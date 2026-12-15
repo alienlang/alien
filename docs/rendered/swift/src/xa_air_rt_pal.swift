@@ -5316,281 +5316,334 @@ private func xaAirRtPalMutBytesWrite() -> Any? {
 
 /// Fast/slow split for automatic post-call trim on outermost `--lib` C-FFI exit.
 private func xaAirRtPalLibExitTrimRoutines() -> Any? {
-    return [
+    return [[
+        "routine",
+        "rt_lib_drop_idle_if_ten",
+        [["tc", "i64"], ["prev", "i64"], ["v", "i64"]],
+        "->",
+        nil,
+        ["attrs", "noguard"],
         [
-            "routine",
-            "rt_lib_drop_idle_if_ten",
-            [["tc", "i64"], ["prev", "i64"], ["v", "i64"]],
-            "->",
-            nil,
-            ["attrs", "noguard"],
+            "if",
             [
-                "if",
-                [
-                    "or",
-                    ["==", "prev", "v"],
-                    ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0], 0],
-                    ["u>=", ["-", ["and", "prev", 7], 1], 6]
-                ],
-                ["ret"]
+                "or",
+                ["==", "prev", "v"],
+                ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0], 0],
+                ["u>=", ["-", ["and", "prev", 7], 1], 6]
+            ],
+            ["ret"]
+        ],
+        [
+            "let*",
+            [
+                ["obj", "i64", ["-", "prev", ["and", "prev", 7]]],
+                ["hdr", "i64", ["if", ["!=", "obj", 0], ["load", "i64", ["i64->ptr", "obj"], 0], 0]],
+                ["os", "i64", ["tc-load", "old-start"]],
+                ["oe", "i64", ["tc-load", "old-end"]],
+                ["in_old", "b1", ["and", ["!=", "os", 0], ["u<", ["-", "obj", "os"], ["-", "oe", "os"]]]]
             ],
             [
-                "let*",
+                "if",
+                ["or", ["!=", ["and", "hdr", 4], 0], ["and", "in_old", ["u>=", ["shr", "hdr", 8], 65536]]],
                 [
-                    ["obj", "i64", ["-", "prev", ["and", "prev", 7]]],
-                    ["hdr", "i64", ["if", ["!=", "obj", 0], ["load", "i64", ["i64->ptr", "obj"], 0], 0]],
-                    ["os", "i64", ["tc-load", "old-start"]],
-                    ["oe", "i64", ["tc-load", "old-end"]],
-                    ["in_old", "b1", ["and", ["!=", "os", 0], ["u<", ["-", "obj", "os"], ["-", "oe", "os"]]]]
-                ],
-                [
-                    "if",
-                    ["or", ["!=", ["and", "hdr", 4], 0], ["and", "in_old", ["u>=", ["shr", "hdr", 8], 65536]]],
-                    ["progn", ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, 0], ["ret"]]
-                ],
-                [
-                    "if",
-                    "in_old",
-                    [
-                        "let*",
-                        [
-                            ["vtg", "i64", ["and", "v", 7]],
-                            ["vo", "i64", ["if", ["u<", ["-", "vtg", 1], 6], ["-", "v", "vtg"], 0]],
-                            ["ns", "i64", ["tc-load", "nursery-start"]],
-                            ["ne", "i64", ["tc-load", "nursery-end"]]
-                        ],
-                        [
-                            "if",
-                            [
-                                "or",
-                                ["==", "vo", 0],
-                                [
-                                    "and",
-                                    ["or", ["==", "ns", 0], ["u>=", ["-", "vo", "ns"], ["-", "ne", "ns"]]],
-                                    ["or", ["==", "os", 0], ["u>=", ["-", "vo", "os"], ["-", "oe", "os"]]],
-                                    ["==", ["and", ["load", "i64", ["i64->ptr", "vo"], 0], 4], 0]
-                                ]
-                            ],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, 0]
-                        ]
-                    ]
+                    "progn",
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, 0],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, 0],
+                    ["ret"]
                 ]
-            ]
-        ],
-        [
-            "routine",
-            "rt_lib_exit_maybe_trim_slow",
-            nil,
-            "->",
-            nil,
-            ["attrs", "noguard"],
+            ],
             [
-                "impl",
-                ["static", ["ret"]],
-                ["windows", ["ret"]],
-                ["wasm32", ["ret"]],
+                "if",
+                "in_old",
                 [
-                    "portable",
+                    "let*",
                     [
-                        "let*",
-                        [
-                            ["tc", "i64", ["tc-load", "base"]],
-                            ["hp", "i64", ["hp-get"]],
-                            ["ns", "i64", ["tc-load", "nursery-start"]],
-                            ["ne", "i64", ["tc-load", "nursery-end"]],
-                            ["os", "i64", ["tc-load", "old-start"]],
-                            ["oe", "i64", ["tc-load", "old-end"]],
-                            ["ob", "i64", ["tc-load", "old-bump"]],
-                            ["as", "i64", ["and", ["tc-load", "old-alt-start"], -2]],
-                            ["ae", "i64", ["tc-load", "old-alt-end"]],
-                            [
-                                "u_nur",
-                                "i64",
-                                ["if", ["and", ["!=", "ns", 0], ["u>=", "hp", "ns"], ["u<=", "hp", "ne"]], ["-", "hp", "ns"], 0]
-                            ],
-                            [
-                                "u_old",
-                                "i64",
-                                ["if", ["and", ["!=", "os", 0], ["u>=", "ob", "os"], ["u<=", "ob", "oe"]], ["-", "ob", "os"], 0]
-                            ],
-                            ["u_los", "i64", ["call", "rt_lib_tc_los_bytes", "tc"]],
-                            [
-                                "u_ten",
-                                "i64",
-                                [
-                                    "if",
-                                    ["u>", "u_old", ["-", 9223372036854775807, "u_los"]],
-                                    9223372036854775807,
-                                    ["+", "u_old", "u_los"]
-                                ]
-                            ],
-                            [
-                                "f_nur",
-                                "i64",
-                                ["if", ["and", ["!=", "ns", 0], ["u>=", "hp", "ns"], ["u<=", "hp", "ne"]], ["-", "ne", "hp"], 0]
-                            ],
-                            [
-                                "f_old",
-                                "i64",
-                                ["if", ["and", ["!=", "os", 0], ["u>=", "ob", "os"], ["u<=", "ob", "oe"]], ["-", "oe", "ob"], 0]
-                            ],
-                            ["f_alt", "i64", ["if", ["and", ["!=", "as", 0], ["u>", "ae", "as"]], ["-", "ae", "as"], 0]],
-                            ["idle0", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],
-                            ["idle_live", "i64", ["if", ["u<", "u_ten", "idle0"], "u_ten", "idle0"]],
-                            [
-                                "thr0",
-                                "i64",
-                                ["if", ["u>", "idle_live", 4611686018427387903], 4611686018427387903, ["shl", "idle_live", 1]]
-                            ],
-                            ["thr", "i64", ["if", ["u>", "thr0", 4194304], "thr0", 4194304]],
-                            ["delta_ten", "i64", ["if", ["u>", "u_ten", "idle_live"], ["-", "u_ten", "idle_live"], 0]],
-                            [
-                                "delta_tot",
-                                "i64",
-                                [
-                                    "if",
-                                    ["u>", "u_nur", ["-", 9223372036854775807, "delta_ten"]],
-                                    9223372036854775807,
-                                    ["+", "u_nur", "delta_ten"]
-                                ]
-                            ],
-                            ["need_gc", "b1", ["and", ["==", ["tc-load", "arena-depth"], 0], ["u>", "delta_tot", "thr"]]],
-                            ["ep", "i64", ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1]],
-                            ["pool_b", "i64", 0]
-                        ],
-                        ["if", ["u<", "u_ten", "idle0"], ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "u_ten"]],
-                        [
-                            "impl",
-                            [
-                                "linux-kernel",
-                                ["set!", "pool_b", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_slab_pool"]], 16]]
-                            ]
-                        ],
-                        [
-                            "let",
-                            [
-                                [
-                                    "loc_trim",
-                                    "b1",
-                                    [
-                                        "and",
-                                        ["!=", "ep", ["load", "i64", ["i64->ptr", ["+", "tc", 70136]], 0]],
-                                        ["or", ["u>", "f_nur", 4194304], ["u>", "f_old", 4194304], ["u>", "f_alt", 4194304]]
-                                    ]
-                                ]
-                            ],
-                            [
-                                "if",
-                                ["and", ["not", "need_gc"], ["not", "loc_trim"]],
-                                [
-                                    "progn",
-                                    [
-                                        "if",
-                                        ["u>", "pool_b", 0],
-                                        ["impl", ["linux-kernel", ["call", "rt_w1s_slab_pool_op", 2, 0, 0]]]
-                                    ],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, "ep"],
-                                    ["ret"]
-                                ]
-                            ]
-                        ],
-                        [
-                            "if",
-                            "need_gc",
-                            [
-                                "progn",
-                                ["tc-store", "is-major", 1],
-                                ["call-void", "rt_gc_run"],
-                                [
-                                    "let*",
-                                    [
-                                        ["l1", "i64", ["tc-load", "gc-bytes-live"]],
-                                        ["l2", "i64", ["call", "rt_lib_tc_los_bytes", "tc"]]
-                                    ],
-                                    [
-                                        "store",
-                                        "i64",
-                                        ["i64->ptr", ["+", "tc", 73800]],
-                                        0,
-                                        ["if", ["u>", "l1", ["-", 9223372036854775807, "l2"]], 9223372036854775807, ["+", "l1", "l2"]]
-                                    ]
-                                ]
-                            ]
-                        ],
-                        [
-                            "let",
-                            [
-                                ["_n", "i64", ["call", "rt_lib_trim_tc_unused", "tc", ["hp-get"], 2097152]],
-                                ["ep2", "i64", ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1]]
-                            ],
-                            [
-                                "impl",
-                                [
-                                    "apple",
-                                    [
-                                        "let",
-                                        [["rlo", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73776]], 0]]],
-                                        [
-                                            "if",
-                                            ["and", ["!=", "rlo", 0], ["u>=", "rlo", ["hp-get"]], ["u<", "rlo", ["hl-get"]]],
-                                            ["hl-set", "rlo"]
-                                        ]
-                                    ]
-                                ]
-                            ],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, "ep2"],
-                            ["ret"]
-                        ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            "routine",
-            "rt_lib_exit_maybe_trim",
-            nil,
-            "->",
-            nil,
-            ["attrs", "noguard"],
-            [
-                "impl",
-                ["static", ["ret"]],
-                ["windows", ["ret"]],
-                ["wasm32", ["ret"]],
-                [
-                    "portable",
+                        ["vtg", "i64", ["and", "v", 7]],
+                        ["vo", "i64", ["if", ["u<", ["-", "vtg", 1], 6], ["-", "v", "vtg"], 0]],
+                        ["ns", "i64", ["tc-load", "nursery-start"]],
+                        ["ne", "i64", ["tc-load", "nursery-end"]]
+                    ],
                     [
-                        "let*",
+                        "if",
                         [
-                            ["tc", "i64", ["tc-load", "base"]],
-                            ["ep", "i64", ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1]],
-                            ["pool_b", "i64", 0]
-                        ],
-                        [
-                            "impl",
-                            [
-                                "linux-kernel",
-                                ["set!", "pool_b", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_slab_pool"]], 16]]
-                            ]
-                        ],
-                        [
-                            "if",
+                            "or",
+                            ["==", "vo", 0],
                             [
                                 "and",
-                                ["==", "ep", ["load", "i64", ["i64->ptr", ["+", "tc", 70136]], 0]],
-                                ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 69704]], 0], 0],
-                                ["==", "pool_b", 0],
-                                ["u<=", ["-", ["hp-get"], ["tc-load", "nursery-start"]], 2097152],
-                                ["u<=", ["-", ["tc-load", "old-bump"], ["tc-load", "old-start"]], 2097152]
-                            ],
-                            ["ret"]
+                                ["or", ["==", "ns", 0], ["u>=", ["-", "vo", "ns"], ["-", "ne", "ns"]]],
+                                ["or", ["==", "os", 0], ["u>=", ["-", "vo", "os"], ["-", "oe", "os"]]],
+                                ["==", ["and", ["load", "i64", ["i64->ptr", "vo"], 0], 4], 0]
+                            ]
                         ],
-                        ["tailcall", "rt_lib_exit_maybe_trim_slow"]
+                        [
+                            "progn",
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, 0],
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, 0]
+                        ]
                     ]
                 ]
             ]
         ]
-    ]
+    ], [
+        "routine",
+        "rt_lib_exit_maybe_trim_slow",
+        nil,
+        "->",
+        nil,
+        ["attrs", "noguard"],
+        [
+            "impl",
+            ["static", ["ret"]],
+            ["windows", ["ret"]],
+            ["wasm32", ["ret"]],
+            [
+                "portable",
+                [
+                    "let*",
+                    [
+                        ["tc", "i64", ["tc-load", "base"]],
+                        ["hp", "i64", ["hp-get"]],
+                        ["ns", "i64", ["tc-load", "nursery-start"]],
+                        ["ne", "i64", ["tc-load", "nursery-end"]],
+                        ["os", "i64", ["tc-load", "old-start"]],
+                        ["oe", "i64", ["tc-load", "old-end"]],
+                        ["ob", "i64", ["tc-load", "old-bump"]],
+                        ["as", "i64", ["and", ["tc-load", "old-alt-start"], -2]],
+                        ["ae", "i64", ["tc-load", "old-alt-end"]],
+                        [
+                            "u_nur",
+                            "i64",
+                            ["if", ["and", ["!=", "ns", 0], ["u>=", "hp", "ns"], ["u<=", "hp", "ne"]], ["-", "hp", "ns"], 0]
+                        ],
+                        [
+                            "u_old",
+                            "i64",
+                            ["if", ["and", ["!=", "os", 0], ["u>=", "ob", "os"], ["u<=", "ob", "oe"]], ["-", "ob", "os"], 0]
+                        ],
+                        ["u_los", "i64", ["call", "rt_lib_tc_los_bytes", "tc"]],
+                        [
+                            "u_ten",
+                            "i64",
+                            [
+                                "if",
+                                ["u>", "u_old", ["-", 9223372036854775807, "u_los"]],
+                                9223372036854775807,
+                                ["+", "u_old", "u_los"]
+                            ]
+                        ],
+                        [
+                            "f_nur",
+                            "i64",
+                            ["if", ["and", ["!=", "ns", 0], ["u>=", "hp", "ns"], ["u<=", "hp", "ne"]], ["-", "ne", "hp"], 0]
+                        ],
+                        [
+                            "f_old",
+                            "i64",
+                            ["if", ["and", ["!=", "os", 0], ["u>=", "ob", "os"], ["u<=", "ob", "oe"]], ["-", "oe", "ob"], 0]
+                        ],
+                        ["f_alt", "i64", ["if", ["and", ["!=", "as", 0], ["u>", "ae", "as"]], ["-", "ae", "as"], 0]],
+                        ["nsz_cur", "i64", ["if", ["and", ["!=", "ns", 0], ["u>", "ne", "ns"]], ["-", "ne", "ns"], 0]],
+                        [
+                            "base_thr",
+                            "i64",
+                            [
+                                "if",
+                                ["u<=", "nsz_cur", 4194304],
+                                4194304,
+                                ["if", ["u>", "nsz_cur", 8388608], 8388608, "nsz_cur"]
+                            ]
+                        ],
+                        ["idle0", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73800]], 0]],
+                        ["idle_live", "i64", ["if", ["u<", "u_ten", "idle0"], "u_ten", "idle0"]],
+                        [
+                            "thr0",
+                            "i64",
+                            ["if", ["u>", "idle_live", 4611686018427387903], 4611686018427387903, ["shl", "idle_live", 1]]
+                        ],
+                        ["thr", "i64", ["if", ["u>", "thr0", "base_thr"], "thr0", "base_thr"]],
+                        ["delta_ten", "i64", ["if", ["u>", "u_ten", "idle_live"], ["-", "u_ten", "idle_live"], 0]],
+                        [
+                            "need_gc",
+                            "b1",
+                            [
+                                "and",
+                                ["==", ["tc-load", "arena-depth"], 0],
+                                ["or", ["u>", "u_nur", "thr"], ["u>", "delta_ten", "thr"]]
+                            ]
+                        ],
+                        ["pool_b", "i64", 0],
+                        ["nf", "i64", 8388608],
+                        ["nf_loc", "i64", 8388608]
+                    ],
+                    ["if", ["u<", "u_ten", "idle0"], ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "u_ten"]],
+                    [
+                        "impl",
+                        [
+                            "linux-kernel",
+                            ["set!", "pool_b", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_slab_pool"]], 16]]
+                        ]
+                    ],
+                    ["impl", ["apple", ["progn", ["set!", "nf", 2097152], ["set!", "nf_loc", 4194304]]]],
+                    [
+                        "let*",
+                        [
+                            [
+                                "ep",
+                                "i64",
+                                [
+                                    "if",
+                                    ["u>", "nsz_cur", "nf_loc"],
+                                    [
+                                        "or",
+                                        ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1],
+                                        4611686018427387904
+                                    ],
+                                    ["+", ["tc-load", "gc-major-cnt"], 1]
+                                ]
+                            ],
+                            [
+                                "loc_trim",
+                                "b1",
+                                [
+                                    "and",
+                                    ["!=", "ep", ["load", "i64", ["i64->ptr", ["+", "tc", 70136]], 0]],
+                                    ["or", ["u>", "f_old", 4194304], ["u>", "f_alt", 4194304], ["u>", "f_nur", "nf_loc"]]
+                                ]
+                            ]
+                        ],
+                        [
+                            "if",
+                            ["and", ["not", "need_gc"], ["not", "loc_trim"]],
+                            [
+                                "progn",
+                                [
+                                    "if",
+                                    ["u>", "pool_b", 0],
+                                    ["impl", ["linux-kernel", ["call", "rt_w1s_slab_pool_op", 2, 0, 0]]]
+                                ],
+                                ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, "ep"],
+                                ["ret"]
+                            ]
+                        ]
+                    ],
+                    [
+                        "if",
+                        "need_gc",
+                        [
+                            "progn",
+                            ["tc-store", "is-major", 1],
+                            ["call-void", "rt_gc_run"],
+                            [
+                                "let*",
+                                [
+                                    ["l1", "i64", ["tc-load", "gc-bytes-live"]],
+                                    ["l2", "i64", ["call", "rt_lib_tc_los_bytes", "tc"]]
+                                ],
+                                [
+                                    "store",
+                                    "i64",
+                                    ["i64->ptr", ["+", "tc", 73800]],
+                                    0,
+                                    ["if", ["u>", "l1", ["-", 9223372036854775807, "l2"]], 9223372036854775807, ["+", "l1", "l2"]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        "let*",
+                        [
+                            ["_n", "i64", ["call", "rt_lib_trim_tc_unused", "tc", ["hp-get"], 2097152, "nf"]],
+                            ["ns2", "i64", ["tc-load", "nursery-start"]],
+                            ["ne2", "i64", ["tc-load", "nursery-end"]],
+                            ["nsz2", "i64", ["if", ["and", ["!=", "ns2", 0], ["u>", "ne2", "ns2"]], ["-", "ne2", "ns2"], 0]],
+                            [
+                                "ep2",
+                                "i64",
+                                [
+                                    "if",
+                                    ["u>", "nsz2", "nf_loc"],
+                                    [
+                                        "or",
+                                        ["+", ["+", ["tc-load", "gc-minor-cnt"], ["tc-load", "gc-major-cnt"]], 1],
+                                        4611686018427387904
+                                    ],
+                                    ["+", ["tc-load", "gc-major-cnt"], 1]
+                                ]
+                            ]
+                        ],
+                        [
+                            "impl",
+                            [
+                                "apple",
+                                [
+                                    "let",
+                                    [["rlo", "i64", ["load", "i64", ["i64->ptr", ["+", "tc", 73776]], 0]]],
+                                    [
+                                        "if",
+                                        ["and", ["!=", "rlo", 0], ["u>=", "rlo", ["hp-get"]], ["u<", "rlo", ["hl-get"]]],
+                                        ["hl-set", "rlo"]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 70136]], 0, "ep2"],
+                        ["ret"]
+                    ]
+                ]
+            ]
+        ]
+    ], [
+        "routine",
+        "rt_lib_exit_maybe_trim",
+        nil,
+        "->",
+        nil,
+        ["attrs", "noguard"],
+        [
+            "impl",
+            ["static", ["ret"]],
+            ["windows", ["ret"]],
+            ["wasm32", ["ret"]],
+            [
+                "portable",
+                [
+                    "let*",
+                    [
+                        ["tc", "i64", ["tc-load", "base"]],
+                        ["ep", "i64", ["+", ["tc-load", "gc-major-cnt"], 1]],
+                        ["pool_b", "i64", 0],
+                        ["ns", "i64", ["tc-load", "nursery-start"]],
+                        ["nsz", "i64", ["-", ["tc-load", "nursery-end"], "ns"]],
+                        ["u_nur", "i64", ["-", ["hp-get"], "ns"]],
+                        ["u_old", "i64", ["-", ["tc-load", "old-bump"], ["tc-load", "old-start"]]],
+                        ["nf_loc", "i64", 8388608]
+                    ],
+                    [
+                        "impl",
+                        [
+                            "linux-kernel",
+                            ["set!", "pool_b", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_slab_pool"]], 16]]
+                        ]
+                    ],
+                    ["impl", ["apple", ["set!", "nf_loc", 4194304]]],
+                    [
+                        "if",
+                        [
+                            "and",
+                            ["==", "ep", ["load", "i64", ["i64->ptr", ["+", "tc", 70136]], 0]],
+                            ["==", ["load", "i64", ["i64->ptr", ["+", "tc", 69704]], 0], 0],
+                            ["==", "pool_b", 0],
+                            ["u<=", "nsz", "nf_loc"],
+                            ["u<=", "u_nur", 4194304],
+                            ["u<=", "u_old", 4194304]
+                        ],
+                        ["ret"]
+                    ],
+                    ["tailcall", "rt_lib_exit_maybe_trim_slow"]
+                ]
+            ]
+        ]
+    ]]
 }
 
 /// No-TC shallow Tier-0 FFI fast-path helpers (return sentinel 15 to bail cleanly to general trampoline).
