@@ -494,12 +494,13 @@ private func xaBeWasmDietSymCore() -> Any? {
             [
                 "let*",
                 [
-                    ["sz", "i64", ["and", ["+", ["+", "n", 16], 7], -8]],
+                    ["sz", "i64", ["and", ["+", "n", 24], -8]],
                     ["p", "i64", ["call", "rt_old_alloc", "sz"]],
                     ["pp", "ptr", ["i64->ptr", "p"]]
                 ],
                 ["store", "i64", "pp", 0, ["or", ["shl", "sz", 8], 16]],
                 ["store", "i64", "pp", 8, "n"],
+                ["store", "i64", "pp", ["-", "sz", 8], 0],
                 ["ret", ["i64->val", ["or", "p", 2]]]
             ]
         ],

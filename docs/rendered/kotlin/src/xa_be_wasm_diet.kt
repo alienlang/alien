@@ -661,12 +661,13 @@ private fun xaBeWasmDietSymCore(): Any? {
             listOf(
                 "let*",
                 listOf(
-                    listOf("sz", "i64", listOf("and", listOf("+", listOf("+", "n", 16L), 7L), -8L)),
+                    listOf("sz", "i64", listOf("and", listOf("+", "n", 24L), -8L)),
                     listOf("p", "i64", listOf("call", "rt_old_alloc", "sz")),
                     listOf("pp", "ptr", listOf("i64->ptr", "p"))
                 ),
                 listOf("store", "i64", "pp", 0L, listOf("or", listOf("shl", "sz", 8L), 16L)),
                 listOf("store", "i64", "pp", 8L, "n"),
+                listOf("store", "i64", "pp", listOf("-", "sz", 8L), 0L),
                 listOf("ret", listOf("i64->val", listOf("or", "p", 2L)))
             )
         ),
