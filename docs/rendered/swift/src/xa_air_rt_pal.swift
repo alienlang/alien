@@ -5277,7 +5277,30 @@ private func xaAirRtPalMutBytesWrite() -> Any? {
                                                 ]
                                             ]
                                         ],
-                                        ["memcpy", ["i64->ptr", "dp"], ["i64->ptr", "sp"], "cnt"]
+                                        [
+                                            "progn",
+                                            [
+                                                "if",
+                                                ["u<=", "cnt", 64],
+                                                [
+                                                    "impl",
+                                                    ["x86-64", ["tailcall", "rt_w1f_u8_copy_short", "v", "dp", "sp", "cnt"]],
+                                                    ["aarch64", ["tailcall", "rt_w1f_u8_copy_short", "v", "dp", "sp", "cnt"]],
+                                                    ["portable", ["progn"]]
+                                                ],
+                                                [
+                                                    "if",
+                                                    ["or", ["u>", "dp", "sp"], ["u>=", ["-", "sp", "dp"], "cnt"], ["u>=", ["-", "sp", "dp"], 128]],
+                                                    [
+                                                        "impl",
+                                                        ["x86-64", ["tailcall", "rt_w1f_u8_copy_avx_ret", "v", "dp", "sp", "cnt"]],
+                                                        ["aarch64", ["tailcall", "rt_w1f_u8_copy_avx_ret", "v", "dp", "sp", "cnt"]],
+                                                        ["portable", ["progn"]]
+                                                    ]
+                                                ]
+                                            ],
+                                            ["memcpy", ["i64->ptr", "dp"], ["i64->ptr", "sp"], "cnt"]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -6061,7 +6084,50 @@ private func xaAirRtPalFfiBufVecs() -> Any? {
                                                     ["store", "i64", ["i64->ptr", "nxt"], -8, 0],
                                                     [
                                                         "impl",
-                                                        ["aarch64", ["call", "rt_ffi_memcpy_raw", ["+", "cur", 16], "p", "nb"]],
+                                                        [
+                                                            "x86-64",
+                                                            [
+                                                                "if",
+                                                                ["u<=", "nb", 64],
+                                                                [
+                                                                    "tailcall",
+                                                                    "rt_w1f_u8_copy_short",
+                                                                    ["i64->val", ["or", "cur", 5]],
+                                                                    ["+", "cur", 16],
+                                                                    "p",
+                                                                    "nb"
+                                                                ],
+                                                                [
+                                                                    "if",
+                                                                    ["u<=", "nb", 2048],
+                                                                    ["tailcall", "rt_w1f_u8_copy_avx_ret", ["i64->val", ["or", "cur", 5]], ["+", "cur", 16], "p", "nb"],
+                                                                    ["memcpy", ["i64->ptr", ["+", "cur", 16]], ["i64->ptr", "p"], "nb"]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            "aarch64",
+                                                            [
+                                                                "if",
+                                                                ["u<=", "nb", 64],
+                                                                [
+                                                                    "tailcall",
+                                                                    "rt_w1f_u8_copy_short",
+                                                                    ["i64->val", ["or", "cur", 5]],
+                                                                    ["+", "cur", 16],
+                                                                    "p",
+                                                                    "nb"
+                                                                ],
+                                                                [
+                                                                    "tailcall",
+                                                                    "rt_w1f_u8_copy_avx_ret",
+                                                                    ["i64->val", ["or", "cur", 5]],
+                                                                    ["+", "cur", 16],
+                                                                    "p",
+                                                                    "nb"
+                                                                ]
+                                                            ]
+                                                        ],
                                                         ["portable", ["memcpy", ["i64->ptr", ["+", "cur", 16]], ["i64->ptr", "p"], "nb"]]
                                                     ]
                                                 ]

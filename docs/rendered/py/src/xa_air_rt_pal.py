@@ -7111,7 +7111,47 @@ def xa_air_rt_pal_mut_bytes_write():
                                                 ]
                                             ]
                                         ],
-                                        [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("sp")], sym("cnt")]
+                                        [
+                                            sym("progn"),
+                                            [
+                                                sym("if"),
+                                                [sym("u<="), sym("cnt"), 64],
+                                                [
+                                                    sym("impl"),
+                                                    [
+                                                        sym("x86-64"),
+                                                        [sym("tailcall"), "rt_w1f_u8_copy_short", sym("v"), sym("dp"), sym("sp"), sym("cnt")]
+                                                    ],
+                                                    [
+                                                        sym("aarch64"),
+                                                        [sym("tailcall"), "rt_w1f_u8_copy_short", sym("v"), sym("dp"), sym("sp"), sym("cnt")]
+                                                    ],
+                                                    [sym("portable"), [sym("progn")]]
+                                                ],
+                                                [
+                                                    sym("if"),
+                                                    [
+                                                        sym("or"),
+                                                        [sym("u>"), sym("dp"), sym("sp")],
+                                                        [sym("u>="), [sym("-"), sym("sp"), sym("dp")], sym("cnt")],
+                                                        [sym("u>="), [sym("-"), sym("sp"), sym("dp")], 128]
+                                                    ],
+                                                    [
+                                                        sym("impl"),
+                                                        [
+                                                            sym("x86-64"),
+                                                            [sym("tailcall"), "rt_w1f_u8_copy_avx_ret", sym("v"), sym("dp"), sym("sp"), sym("cnt")]
+                                                        ],
+                                                        [
+                                                            sym("aarch64"),
+                                                            [sym("tailcall"), "rt_w1f_u8_copy_avx_ret", sym("v"), sym("dp"), sym("sp"), sym("cnt")]
+                                                        ],
+                                                        [sym("portable"), [sym("progn")]]
+                                                    ]
+                                                ]
+                                            ],
+                                            [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("sp")], sym("cnt")]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -8191,8 +8231,48 @@ def xa_air_rt_pal_ffi_buf_vecs():
                                                     [
                                                         sym("impl"),
                                                         [
+                                                            sym("x86-64"),
+                                                            [
+                                                                sym("if"),
+                                                                [sym("u<="), sym("nb"), 64],
+                                                                [
+                                                                    sym("tailcall"),
+                                                                    "rt_w1f_u8_copy_short",
+                                                                    [sym("i64->val"), [sym("or"), sym("cur"), 5]],
+                                                                    [sym("+"), sym("cur"), 16],
+                                                                    sym("p"),
+                                                                    sym("nb")
+                                                                ],
+                                                                [
+                                                                    sym("if"),
+                                                                    [sym("u<="), sym("nb"), 2048],
+                                                                    [sym("tailcall"), "rt_w1f_u8_copy_avx_ret", [sym("i64->val"), [sym("or"), sym("cur"), 5]], [sym("+"), sym("cur"), 16], sym("p"), sym("nb")],
+                                                                    [sym("memcpy"), [sym("i64->ptr"), [sym("+"), sym("cur"), 16]], [sym("i64->ptr"), sym("p")], sym("nb")]
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        [
                                                             sym("aarch64"),
-                                                            [sym("call"), "rt_ffi_memcpy_raw", [sym("+"), sym("cur"), 16], sym("p"), sym("nb")]
+                                                            [
+                                                                sym("if"),
+                                                                [sym("u<="), sym("nb"), 64],
+                                                                [
+                                                                    sym("tailcall"),
+                                                                    "rt_w1f_u8_copy_short",
+                                                                    [sym("i64->val"), [sym("or"), sym("cur"), 5]],
+                                                                    [sym("+"), sym("cur"), 16],
+                                                                    sym("p"),
+                                                                    sym("nb")
+                                                                ],
+                                                                [
+                                                                    sym("tailcall"),
+                                                                    "rt_w1f_u8_copy_avx_ret",
+                                                                    [sym("i64->val"), [sym("or"), sym("cur"), 5]],
+                                                                    [sym("+"), sym("cur"), 16],
+                                                                    sym("p"),
+                                                                    sym("nb")
+                                                                ]
+                                                            ]
                                                         ],
                                                         [
                                                             sym("portable"),

@@ -6579,31 +6579,41 @@ private fun xaAirRtW1dPvecPart19(): Any? {
                         )
                     ),
                     listOf(
-                        "impl",
+                        "let",
                         listOf(
-                            "x86-64",
+                            listOf("dp", "i64", listOf("+", listOf("+", "vw", 11L), "i")),
+                            listOf("sp", "i64", listOf("+", "ws", 14L))
+                        ),
+                        listOf(
+                            "impl",
                             listOf(
-                                "if",
-                                listOf("u<=", "n", 64L),
+                                "x86-64",
                                 listOf(
-                                    "tailcall",
-                                    "rt_w1f_u8_copy_short",
-                                    listOf("i64->val", "vw"),
-                                    listOf("+", listOf("+", "vw", 11L), "i"),
-                                    listOf("+", "ws", 14L),
-                                    "n"
+                                    "if",
+                                    listOf("u<=", "n", 64L),
+                                    listOf("tailcall", "rt_w1f_u8_copy_short", listOf("i64->val", "vw"), "dp", "sp", "n"),
+                                    listOf("tailcall", "rt_w1f_u8_copy_avx_ret", listOf("i64->val", "vw"), "dp", "sp", "n")
+                                )
+                            ),
+                            listOf(
+                                "aarch64",
+                                listOf(
+                                    "if",
+                                    listOf("u<=", "n", 64L),
+                                    listOf("tailcall", "rt_w1f_u8_copy_short", listOf("i64->val", "vw"), "dp", "sp", "n"),
+                                    listOf("tailcall", "rt_w1f_u8_copy_avx_ret", listOf("i64->val", "vw"), "dp", "sp", "n")
+                                )
+                            ),
+                            listOf(
+                                "portable",
+                                listOf(
+                                    "progn",
+                                    listOf("memcpy", listOf("i64->ptr", "dp"), listOf("i64->ptr", "sp"), "n"),
+                                    listOf("ret", listOf("i64->val", "vw"))
                                 )
                             )
-                        ),
-                        listOf("portable", listOf("progn"))
-                    ),
-                    listOf(
-                        "memcpy",
-                        listOf("i64->ptr", listOf("+", listOf("+", "vw", 11L), "i")),
-                        listOf("i64->ptr", listOf("+", "ws", 14L)),
-                        "n"
-                    ),
-                    listOf("ret", listOf("i64->val", "vw"))
+                        )
+                    )
                 )
             )
         ),

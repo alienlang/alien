@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 41 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_routines/0]).
 
@@ -2430,6 +2430,105 @@ xa_air_rt_w1f_blit2d_fill_avx_routines() ->
         ]
     ].
 
+%% Baseline 16-byte SIMD (SSE2 on x86-64, NEON on AArch64) inline fill for 16 <= n <= 128 bytes.
+% local
+xa_air_rt_w1f_u8_fill_v16_body() ->
+    [
+        'let',
+        [[v, [vec, i64, 2], [vbcast, [vec, i64, 2], w64]]],
+        [vstore, [vec, i64, 2], dp, 0, v],
+        [vstore, [vec, i64, 2], dp, ['-', n, 16], v],
+        [
+            'if',
+            ['u>', n, 32],
+            [
+                progn,
+                [vstore, [vec, i64, 2], dp, 16, v],
+                [vstore, [vec, i64, 2], dp, ['-', n, 32], v],
+                [
+                    'if',
+                    ['u>', n, 64],
+                    [
+                        progn,
+                        [vstore, [vec, i64, 2], dp, 32, v],
+                        [vstore, [vec, i64, 2], dp, 48, v],
+                        [vstore, [vec, i64, 2], dp, ['-', n, 64], v],
+                        [vstore, [vec, i64, 2], dp, ['-', n, 48], v]
+                    ]
+                ]
+            ]
+        ],
+        [ret, retv]
+    ].
+
+%% Value-returning AVX2/NEON fill wrapper and frameless 1..128B short-fill routine.
+% local
+xa_air_rt_w1f_u8_fill_short_routines() ->
+    V16 = xa_air_rt_w1f_u8_fill_v16_body(),
+    [
+        [
+            routine,
+            "rt_w1f_u8_fill_avx_ret",
+            [[retv, val], [d, i64], [bv, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard, noinline],
+            ['call-void', "rt_w1f_u8_fill_avx", d, bv, n],
+            [ret, retv]
+        ],
+        [
+            routine,
+            "rt_w1f_u8_fill_short",
+            [[retv, val], [d, i64], [bv, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[dp, ptr, ['i64->ptr', d]], [w64, i64, ['*', ['and', bv, 255], 72340172838076673]]],
+                [
+                    'if',
+                    ['u>=', n, 16],
+                    [
+                        impl,
+                        ['x86-64', V16],
+                        [aarch64, V16],
+                        [portable, [progn, [memset, dp, [trunc, i8, bv], n], [ret, retv]]]
+                    ]
+                ],
+                [
+                    'if',
+                    ['u>=', n, 8],
+                    [progn, [store, i64, dp, 0, w64], [store, i64, dp, ['-', n, 8], w64], [ret, retv]]
+                ],
+                [
+                    'if',
+                    ['u>=', n, 4],
+                    [
+                        'let',
+                        [[w32, i32, [trunc, i32, w64]]],
+                        [store, i32, dp, 0, w32],
+                        [store, i32, dp, ['-', n, 4], w32],
+                        [ret, retv]
+                    ]
+                ],
+                [
+                    'if',
+                    ['u>=', n, 2],
+                    [
+                        'let',
+                        [[w16, i16, [trunc, i16, w64]]],
+                        [store, i16, dp, 0, w16],
+                        [store, i16, dp, ['-', n, 2], w16],
+                        [ret, retv]
+                    ]
+                ],
+                [store, i8, dp, 0, [trunc, i8, bv]],
+                [ret, retv]
+            ]
+        ]
+    ].
+
 %% Baseline 16-byte SIMD (SSE2 on x86-64, NEON on AArch64) inline copy for 16 <= cnt <= 192 bytes.
 %% Zero CPUID checks, zero vzeroupper, and zero nested call overhead.
 % local
@@ -2893,15 +2992,14 @@ xa_air_rt_w1f_u8_fill_eq_routines() ->
                         ],
                         [
                             'let',
-                            [[dp, i64, ['+', ['+', obj, 16], off]]],
+                            [[dp, i64, ['+', ['+', obj, 16], off]], [res, val, ['i64->val', ['or', obj, 5]]]],
                             [
                                 'if',
-                                ['u>=', cnt, 128],
-                                ['call-void', "rt_w1f_u8_fill_avx", dp, [zext, i64, bv], cnt],
-                                [memset, ['i64->ptr', dp], bv, cnt]
+                                ['u>', cnt, 128],
+                                [tailcall, "rt_w1f_u8_fill_avx_ret", res, dp, [zext, i64, bv], cnt],
+                                [tailcall, "rt_w1f_u8_fill_short", res, dp, [zext, i64, bv], cnt]
                             ]
-                        ],
-                        [ret, ['i64->val', ['or', obj, 5]]]
+                        ]
                     ]
                 ]
             ]
@@ -2918,11 +3016,64 @@ xa_air_rt_w1f_u8_fill_eq_routines() ->
         [
             routine,
             "rt_fbip_u8_vec_fill",
-            [[dst, val], [off, val], [cnt, val], [b, val]],
+            [[dst, val], [off_v, val], [cnt_v, val], [byte_v, val]],
             '->',
             [val],
             [attrs, noguard],
-            [tailcall, "rt_w1f_u8_fill", dst, off, cnt, b, 1]
+            [
+                'let',
+                [
+                    [dw, i64, ['val->i64', dst]],
+                    [wo, i64, ['val->i64', off_v]],
+                    [wc, i64, ['val->i64', cnt_v]],
+                    [wb, i64, ['val->i64', byte_v]]
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', dw, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', dw], -5], 248], 248],
+                        ['!=', ['and', ['or', ['or', wo, wc], wb], 7], 0]
+                    ],
+                    [tailcall, "rt_w1f_u8_fill", dst, off_v, cnt_v, byte_v, 1]
+                ],
+                [
+                    'let',
+                    [[off, i64, [sar, wo, 3]], [cnt, i64, [sar, wc, 3]], [dlen, i64, [load, i64, ['i64->ptr', dw], 3]]],
+                    [
+                        'if',
+                        ['or', ['u>', off, dlen], ['u>', cnt, ['-', dlen, off]]],
+                        [tailcall, "rt_w1f_u8_fill", dst, off_v, cnt_v, byte_v, 1]
+                    ],
+                    ['if', ['==', cnt, 0], [ret, dst]],
+                    [
+                        'let',
+                        [[obj0, i64, ['-', dw, 5]]],
+                        [
+                            'if',
+                            [
+                                'or',
+                                ['==', ['tc-load', sandbox], 2],
+                                ['u<', obj0, ['tc-load', 'nursery-start']],
+                                ['u<', obj0, ['tc-load', 'arena-base']],
+                                ['u>=', obj0, ['tc-load', 'nursery-end']]
+                            ],
+                            [tailcall, "rt_w1f_u8_fill", dst, off_v, cnt_v, byte_v, 1]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[dp, i64, ['+', ['+', dw, 11], off]], [bv, i64, ['and', [sar, wb, 3], 255]]],
+                        [
+                            'if',
+                            ['u>', cnt, 128],
+                            [tailcall, "rt_w1f_u8_fill_avx_ret", dst, dp, bv, cnt],
+                            [tailcall, "rt_w1f_u8_fill_short", dst, dp, bv, cnt]
+                        ]
+                    ]
+                ]
+            ]
         ],
         [
             routine,
@@ -7165,16 +7316,17 @@ xa_air_rt_w1f_routines() ->
     _Th15 = xa_append_fast(xa_air_rt_w1f_u8_byte_lut_routines(), _Th14),
     _Th16 = xa_append_fast(xa_air_rt_w1f_u8_fill_eq_routines(), _Th15),
     _Th17 = xa_append_fast(xa_air_rt_w1f_u8_copy_routines(), _Th16),
-    _Th18 = xa_append_fast(xa_air_rt_w1f_blit2d_fill_avx_routines(), _Th17),
-    _Th19 = xa_append_fast(xa_air_rt_w1f_u8_copy_avx_routines(), _Th18),
-    _Th20 = xa_append_fast(xa_air_rt_w1f_u8_word_routines(), _Th19),
-    _Th21 = xa_append_fast(xa_air_rt_w1f_adler32_routines(), _Th20),
-    _Th22 = xa_append_fast(xa_air_rt_w1f_crc32_ieee_routines(), _Th21),
-    _Th23 = xa_append_fast(xa_air_rt_w1f_media_hw_routines(), _Th22),
-    _Th24 = xa_append_fast(xa_air_rt_w1f_crc32c_routines(), _Th23),
-    _Th25 = xa_append_fast(xa_air_rt_w1f_fd_part_3(), _Th24),
-    _Th26 = xa_append_fast(xa_air_rt_w1f_fd_part_2(), _Th25),
-    xa_append_fast(xa_air_rt_w1f_fd_part_1(), _Th26).
+    _Th18 = xa_append_fast(xa_air_rt_w1f_u8_fill_short_routines(), _Th17),
+    _Th19 = xa_append_fast(xa_air_rt_w1f_blit2d_fill_avx_routines(), _Th18),
+    _Th20 = xa_append_fast(xa_air_rt_w1f_u8_copy_avx_routines(), _Th19),
+    _Th21 = xa_append_fast(xa_air_rt_w1f_u8_word_routines(), _Th20),
+    _Th22 = xa_append_fast(xa_air_rt_w1f_adler32_routines(), _Th21),
+    _Th23 = xa_append_fast(xa_air_rt_w1f_crc32_ieee_routines(), _Th22),
+    _Th24 = xa_append_fast(xa_air_rt_w1f_media_hw_routines(), _Th23),
+    _Th25 = xa_append_fast(xa_air_rt_w1f_crc32c_routines(), _Th24),
+    _Th26 = xa_append_fast(xa_air_rt_w1f_fd_part_3(), _Th25),
+    _Th27 = xa_append_fast(xa_air_rt_w1f_fd_part_2(), _Th26),
+    xa_append_fast(xa_air_rt_w1f_fd_part_1(), _Th27).
 
 %% Alien semantics helpers
 
