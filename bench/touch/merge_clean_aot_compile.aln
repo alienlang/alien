@@ -173,8 +173,10 @@
   (methodology str)
   (c11-aot-only bool)
   (strip-outside bool)
+  (dexdump-ok bool)
   (has-emb-gradle bool)
   (gradle-in-proc bool)
+  (gradle-noninc bool)
   (rows (map str LinuxWallRow))
   (embedded-gradle (map str GradleRow)))
 
@@ -187,6 +189,7 @@
   (methodology str)
   (c11-aot-only bool)
   (strip-outside bool)
+  (dexdump-ok bool)
   (rows (map str LinuxPerfRow)))
 
 ;; Aggregated Android Gradle Compose inputs across one or more shard files.
@@ -195,6 +198,8 @@
   (android-sdk str)
   (methodology str)
   (kotlin-in-proc bool)
+  (kotlin-noninc bool)
+  (dexdump-ok bool)
   (rows (map str GradleRow)))
 
 ;; Aggregated macOS iphoneos ARM64 inputs across one or more shard files.
@@ -208,6 +213,21 @@
   (hw-by-id (map str MacHw))
   (single-file bool)
   (first-hw MacHw))
+
+;; Machine-readable provenance booleans derived solely from validated input shards.
+(struct ProvenanceSummary
+  (lin-aot bool)
+  (perf-aot bool)
+  (mac-aot bool)
+  (lin-strip bool)
+  (perf-strip bool)
+  (mac-strip bool)
+  (gr-inproc bool)
+  (gr-noninc bool)
+  (ios-audited bool)
+  (lin-dexdump bool)
+  (perf-dexdump bool)
+  (gr-dexdump bool))
 
 ;; Final validated Linux workload row ready for v1 serialization.
 (struct MergedLinuxRow
@@ -547,15 +567,46 @@
     (t
      (error (cat "merge_clean_aot_compile: missing required c11_core_source_count in strict mode at " label)))))
 
+;; Split one string on a literal separator, appending non-empty fragments in order.
+(def- split-on-sep ((s str) (sep str) (start i64) (acc (list str))) -> (list str)
+  (let ((pos (string-find s sep start)))
+    (if (< pos 0)
+      (reverse (if (< start (len s)) (cons (sub s start (len s)) acc) acc))
+      (split-on-sep s sep (+ pos (len sep))
+                    (if (> pos start) (cons (sub s start pos) acc) acc)))))
+
+;; Split every string in xs on separator sep and flatten results.
+(def- split-list-on-sep ((xs (list str)) (sep str) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (split-list-on-sep (cdr xs) sep (append acc (split-on-sep (car xs) sep 0 nil)))))
+
+;; Repeatedly split a list of fragments on every separator in seps.
+(def- split-on-seps ((xs (list str)) (seps (list str))) -> (list str)
+  (if (null seps)
+    xs
+    (split-on-seps (split-list-on-sep xs (car seps) nil) (cdr seps))))
+
+;; Split text on punctuation and coordinating conjunctions so unrelated disclaimers cannot mask claims.
+(def- split-audit-clauses ((s str)) -> (list str)
+  (split-on-seps
+    (split-clauses-loop (ascii-lower s) 0 (len s) 0 nil)
+    (list " but " " and " " while " " whereas " " however " " although " " though " " by " " with " " yet ")))
+
+;; Split text on punctuation and contrastive conjunctions while keeping single subject-verb phrases intact.
+(def- split-provenance-clauses ((s str)) -> (list str)
+  (split-on-seps
+    (split-clauses-loop (ascii-lower s) 0 (len s) 0 nil)
+    (list " but " " while " " whereas " " however " " although " " though " " yet ")))
+
 ;; Check whether a single lowercased clause contradicts AOT-only C11 provenance.
 (def- aot-clause-contradicts? ((c str)) -> bool
   (or (contains-sub? c "full engine including reload")
       (and (has-any-sub? c (list "aot_only" "alien_touch_aot_only"))
-           (has-any-sub? c (list "without" "disable" "not " "no " "absent" "false"
-                                 "never" "did not" "does not"
-                                 "omits alien_touch_aot_only" "omitted alien_touch_aot_only"
-                                 "omitted -dalien_touch_aot_only" "excludes alien_touch_aot_only"
-                                 "omits aot_only" "omitted aot_only")))
+           (has-any-sub? c (list "without" "disable" "turned off" "turn off" "switched off" "switch off"
+                                 "is off" "was off" "set to off" "not " "no aot" "no -dalien_touch_aot_only"
+                                 "absent" "false" "never" "did not" "does not"
+                                 "omit" "exclud" "skip" "unenabled" "unset" "removed")))
       (and (contains-sub? c "am_reload")
            (has-any-sub? c (list "includ" "link" "with "))
            (not (has-any-sub? c (list "without" "omit" "exclud" "not "))))))
@@ -564,18 +615,26 @@
 (def- any-aot-contradiction? ((cs (list str))) -> bool
   (cond
     ((null cs) nil)
-    ((aot-clause-contradicts? (ascii-lower (car cs))) t)
+    ((aot-clause-contradicts? (car cs)) t)
     (t (any-aot-contradiction? (cdr cs)))))
 
 ;; Check whether a single lowercased clause contradicts in-process non-incremental Gradle provenance.
 (def- gradle-clause-contradicts? ((c str)) -> bool
-  (or (has-any-sub? c (list "out-of-process" "detached compiler" "not in-process"
-                            "without in-process" "no in-process" "in-process=false"
-                            "in-process is false" "in-process disabled" "in-process was disabled"
+  (or (has-any-sub? c (list "out-of-process" "detached compiler" "separate kotlin" "separate compiler"
+                            "not in-process" "without in-process" "no in-process" "not forced in-process"
+                            "in-process=false" "in-process is false" "in-process disabled"
+                            "in-process was disabled" "in-process turned off" "in-process off"
                             "disable in-process" "disabled in-process"
                             "did not force" "did not explicitly force" "does not establish"))
+      (and (contains-sub? c "daemon")
+           (not (has-any-sub? c (list "--no-daemon" "zero compiler daemon" "no daemon"
+                                      "without daemon" "no kotlin daemon" "daemon disabled"
+                                      "disable the kotlin daemon" "disabled the kotlin daemon"
+                                      "not use the kotlin daemon"))))
       (and (contains-sub? c "incremental")
-           (has-any-sub? c (list "incremental=true" "incremental enabled" "with incremental"))
+           (has-any-sub? c (list "incremental=true" "incremental enabled" "incrementality enabled"
+                                 "incremental compilation enabled" "incremental compilation was enabled"
+                                 "incremental on" "with incremental"))
            (not (has-any-sub? c (list "non-incremental" "incremental=false" "disable"
                                       "not enabled" "no incremental" "zero incremental"))))))
 
@@ -583,21 +642,37 @@
 (def- any-gradle-contradiction? ((cs (list str))) -> bool
   (cond
     ((null cs) nil)
-    ((gradle-clause-contradicts? (ascii-lower (car cs))) t)
+    ((gradle-clause-contradicts? (car cs)) t)
     (t (any-gradle-contradiction? (cdr cs)))))
 
-;; Check whether methodology text asserts strip occurred inside timed compilation.
+;; Check whether a single lowercased clause asserts strip occurred inside timed compilation.
+(def- strip-clause-contradicts? ((c str)) -> bool
+  (and (contains-sub? c "strip")
+       (has-any-sub? c (list "inside timing" "within timing" "in timing"
+                             "part of the timed" "part of timing" "in the timed"
+                             "during timing" "during the timed"
+                             "timed build" "timed compilation" "timed link"
+                             "before the clock" "before timing ends" "before stopping the clock"
+                             "was timed" "is timed" "are timed" "were timed"
+                             "include strip" "includes strip" "including strip" "included strip"
+                             "timings include strip" "timed with strip"))))
+
+;; Walk clauses checking for strip-inside-timing contradictions.
+(def- any-strip-contradiction? ((cs (list str))) -> bool
+  (cond
+    ((null cs) nil)
+    ((strip-clause-contradicts? (car cs)) t)
+    (t (any-strip-contradiction? (cdr cs)))))
+
+;; Scan all clauses of methodology text for any assertion that strip occurred inside timing.
 (def- strip-methodology-contradicts? ((meth str)) -> bool
-  (has-any-sub? (ascii-lower meth)
-    (list "strip inside timing" "stripping inside timing" "strip included in timing"
-          "include strip -x" "includes strip -x" "include strip -s" "includes strip -s"
-          "within timing")))
+  (any-strip-contradiction? (split-provenance-clauses meth)))
 
 ;; Derive C11 AOT-only provenance from structured fields (required in strict mode) and reject contradictions.
 (def- resolve-c11-aot-only ((root (map str sym)) (meth str) (expected-srcs i64) (label str)
                             (allow-legacy bool) (warns (list str))) -> (pair bool (list str))
   (let* ((w0 (check-c11-core-count root expected-srcs label allow-legacy warns))
-         (neg (any-aot-contradiction? (split-clauses-loop meth 0 (len meth) 0 nil)))
+         (neg (any-aot-contradiction? (split-provenance-clauses meth)))
          (pos (and (not neg) (contains-sub? meth "ALIEN_TOUCH_AOT_ONLY")))
          (flag (opt-bool root "c11_aot_only" label)))
     (cond
@@ -614,11 +689,15 @@
       (t
        (cons nil (cons (cat "legacy input lacks AOT-only provenance at " label) w0))))))
 
-;; Derive strip_outside_timing provenance (required true in strict mode) and reject contradictions.
+;; Derive strip_outside_timing provenance (required true in strict mode; legacy requires explicit evidence).
 (def- resolve-strip-outside ((root (map str sym)) (meth str) (label str)
                              (allow-legacy bool) (warns (list str))) -> (pair bool (list str))
-  (let ((flag (opt-bool root "strip_outside_timing" label))
-        (neg (strip-methodology-contradicts? meth)))
+  (let* ((flag (opt-bool root "strip_outside_timing" label))
+         (neg (strip-methodology-contradicts? meth))
+         (low (ascii-lower meth))
+         (pos (and (not neg)
+                   (has-any-sub? low (list "stripping occurs outside timing" "strip outside timing"
+                                           "strips outside timing" "strips after timing")))))
     (cond
       ((and (= flag 1) neg)
        (error (cat "merge_clean_aot_compile: contradictory strip_outside_timing methodology at " label)))
@@ -631,14 +710,19 @@
        (error (cat "merge_clean_aot_compile: missing required structured field strip_outside_timing in strict mode at " label)))
       (neg
        (cons nil (cons (cat "legacy methodology includes strip inside timing at " label) warns)))
-      (t (cons t warns)))))
+      (pos (cons t warns))
+      (t
+       (cons nil (cons (cat "legacy input lacks strip_outside_timing provenance at " label) warns))))))
 
-;; Derive Gradle in-process non-incremental Kotlin provenance (required in strict mode) and reject contradictions.
-(def- resolve-gradle-inproc ((root (map str sym)) (meth str) (label str)
-                             (allow-legacy bool) (warns (list str))) -> (pair bool (list str))
+;; Derive both Gradle in-process and non-incremental booleans (both required in strict mode).
+(def- resolve-gradle-strategy ((root (map str sym)) (meth str) (label str)
+                               (allow-legacy bool) (warns (list str))) -> (pair (pair bool bool) (list str))
   (let* ((low (ascii-lower meth))
-         (neg (any-gradle-contradiction? (split-clauses-loop meth 0 (len meth) 0 nil)))
-         (pos (and (not neg) (contains-sub? low "in-process")))
+         (neg (any-gradle-contradiction? (split-provenance-clauses meth)))
+         (pos-inp (and (not neg) (contains-sub? low "in-process")))
+         (pos-noninc (and (not neg)
+                          (has-any-sub? low (list "incrementality disabled" "non-incremental"
+                                                  "incremental=false" "disables incrementality"))))
          (inproc (opt-bool root "gradle_kotlin_in_process" label))
          (inc (opt-bool root "gradle_kotlin_incremental" label)))
     (cond
@@ -646,87 +730,131 @@
        (error (cat "merge_clean_aot_compile: gradle_kotlin_incremental must be false at " label)))
       ((and (not allow-legacy) (= inc -1))
        (error (cat "merge_clean_aot_compile: missing required structured field gradle_kotlin_incremental in strict mode at " label)))
-      ((and (= inproc 1) neg)
-       (error (cat "merge_clean_aot_compile: contradictory Gradle in-process methodology at " label)))
-      ((= inproc 1) (cons t warns))
-      ((= inproc 0)
-       (if allow-legacy
-         (cons nil (cons (cat "legacy non-in-process Gradle provenance at " label) warns))
-         (error (cat "merge_clean_aot_compile: gradle_kotlin_in_process is false in strict mode at " label))))
-      ((not allow-legacy)
+      ((and (not allow-legacy) (= inproc -1))
        (error (cat "merge_clean_aot_compile: missing required structured field gradle_kotlin_in_process in strict mode at " label)))
-      (pos (cons t warns))
+      ((and (not allow-legacy) (= inproc 0))
+       (error (cat "merge_clean_aot_compile: gradle_kotlin_in_process is false in strict mode at " label)))
+      ((and (or (= inproc 1) (= inc 0)) neg)
+       (error (cat "merge_clean_aot_compile: contradictory Gradle Kotlin strategy methodology at " label)))
+      ((and (= inproc 1) (= inc 0))
+       (cons (cons t t) warns))
       (t
-       (cons nil (cons (cat "legacy Gradle input lacks in-process Kotlin provenance at " label) warns))))))
+       (let* ((ok-inp (or (= inproc 1) (and (= inproc -1) pos-inp)))
+              (ok-noninc (or (= inc 0) (and (= inc -1) pos-noninc)))
+              (w1 (if ok-inp warns
+                    (cons (cat "legacy Gradle input lacks in-process Kotlin provenance at " label) warns)))
+              (w2 (if ok-noninc w1
+                    (cons (cat "legacy Gradle input lacks non-incremental Kotlin provenance at " label) w1))))
+         (cons (cons ok-inp ok-noninc) w2))))))
+
+;; Check whether a single lowercased macOS methodology clause contradicts exact-artifact nm audit scope.
+(def- mac-audit-clause-contradicts? ((c str)) -> bool
+  (and (has-any-sub? c (list "audit" "nm" "symbol" "zero-vm" "zero vm" "0 vm"))
+       (has-any-sub? c (list "no nm" "without nm" "no symbol audit" "without symbol audit"
+                             "not established" "unverified" "unaudited"
+                             "did not run" "does not run" "was not run" "not run"
+                             "did not verify" "not verified" "not a verified"
+                             "skip" "omit" "fail" "disable" "turned off" "absent"
+                             "separate link" "separate arm64" "not the measured" "not the timed"))))
+
+;; Walk macOS methodology clauses checking for exact-audit contradictions.
+(def- any-mac-audit-contradiction? ((cs (list str))) -> bool
+  (cond
+    ((null cs) nil)
+    ((mac-audit-clause-contradicts? (car cs)) t)
+    (t (any-mac-audit-contradiction? (cdr cs)))))
 
 ;; Reject macOS methodology text that contradicts exact-artifact pre-strip nm audit scope.
 (def- check-mac-methodology-clean ((meth str) (exact-scope bool) (label str)) -> i64
-  (if (not exact-scope)
-    0
-    (let ((low (ascii-lower meth)))
-      (if (has-any-sub? low
-            (list "no nm" "without nm" "not established" "unverified"
-                  "did not run" "does not run" "did not verify" "not verified"
-                  "omits nm" "skipped nm" "no symbol audit" "without symbol audit"))
-        (error (cat "merge_clean_aot_compile: macOS methodology contradicts exact-artifact symbol audit at " label))
-        0))))
+  (if (and exact-scope (any-mac-audit-contradiction? (split-provenance-clauses meth)))
+    (error (cat "merge_clean_aot_compile: macOS methodology contradicts exact-artifact symbol audit at " label))
+    0))
 
-;; Reject any positive iOS symbol-audit claim inside a single clause when iOS audit is absent.
-(def- check-unaudited-clause ((clause str) (ctx str)) -> i64
-  (let* ((low (ascii-lower clause))
-         (explicit-pass (has-any-sub? low
+;; Reject any positive iOS symbol-audit claim inside one conjunction-split subclause when iOS audit is absent.
+(def- check-unaudited-clause ((low str) (ctx str)) -> i64
+  (let* ((explicit-pass (has-any-sub? low
                           (list "all exact links passed" "exact links passed" "links passed"
                                 "passed nm" "nm -u passed" "nm passed" "audit passed" "audit pass"
                                 "zero_vm_symbols_audit" "final-timed-release-links-before-strip"
                                 "verified 0 vm" "verified zero vm" "0 vm/reload" "zero vm/reload"
                                 "were verified" "was verified" "verified on all" "verified on every"
-                                "verified pre-strip")))
-         (combo-pass (and (has-any-sub? low (list "zero vm" "0 vm" "symbol audit" "nm -u" "exact link"))
-                          (has-any-sub? low (list "pass" "verified" "confirmed" "established"))))
+                                "verified pre-strip" "cleared the pre-strip" "cleared pre-strip"
+                                "cleared the vm" "cleared vm" "cleared symbol"
+                                "no vm or reload symbols" "no vm/reload symbols" "no vm symbols"
+                                "found 0 vm" "found zero vm")))
+         (combo-pass (and (has-any-sub? low (list "zero vm" "0 vm" "vm symbol" "reload symbol"
+                                                  "symbol audit" "symbol check" "nm -u" "exact link"))
+                          (has-any-sub? low (list "pass" "verified" "confirmed" "established"
+                                                  "cleared" "clean" "remain" "zero hits" "0 hits"))))
          (explicit-disclaimer (has-any-sub? low
                                 (list "not verified" "not a verified" "unverified" "unaudited"
                                       "not established" "do not establish" "does not establish"
-                                      "omitted" "omitting" "did not run" "was not run" "not run on"
-                                      "not passed" "did not pass" "cannot claim"))))
+                                      "did not run" "was not run" "not run on"
+                                      "not passed" "did not pass" "cannot claim"
+                                      "audit omitted" "audit was omitted" "omitting zero_vm_symbols_audit"))))
     (if (and (or explicit-pass combo-pass) (not explicit-disclaimer))
-      (error (cat "merge_clean_aot_compile: --meta claims verified iOS symbol audit on unaudited inputs at " ctx ": " clause))
+      (error (cat "merge_clean_aot_compile: --meta claims verified iOS symbol audit on unaudited inputs at " ctx ": " low))
       0)))
 
-;; Validate every clause of a string against unaudited iOS audit claims.
+;; Validate every conjunction-split subclause against unaudited iOS audit claims.
 (def- check-unaudited-clauses ((cs (list str)) (ctx str)) -> i64
   (if (null cs) 0
     (progn (check-unaudited-clause (car cs) ctx)
            (check-unaudited-clauses (cdr cs) ctx))))
 
-;; Validate one metadata string field against unaudited iOS audit claims.
-(def- check-unaudited-str ((s str) (ctx str)) -> i64
-  (check-unaudited-clauses (split-clauses-loop s 0 (len s) 0 nil) ctx))
+;; Reject any --meta clause claiming unconditional in-process/non-incremental Gradle when shards did not establish both.
+(def- check-unverified-gradle-clause ((low str) (ctx str)) -> i64
+  (let* ((claims-gr (has-any-sub? low
+                      (list "in-process" "non-incremental" "incrementality disabled"
+                            "disables incrementality" "without incrementality")))
+         (scoped-or-neg (has-any-sub? low
+                          (list "current runner" "not forced" "not established" "did not establish"
+                                "does not establish" "did not force" "did not explicitly"
+                                "was not" "were not" "not in-process" "legacy or mixed"
+                                "at least one gradle shard" "unverified" "cannot claim"))))
+    (if (and claims-gr (not scoped-or-neg))
+      (error (cat "merge_clean_aot_compile: --meta claims in-process non-incremental Gradle on unverified/mixed inputs at " ctx ": " low))
+      0)))
 
-;; Validate a list of meta notes against unaudited iOS symbol-audit claims.
-(def- check-unaudited-notes ((ns (list str)) (i i64)) -> i64
+;; Validate every provenance clause against unverified/mixed Gradle claims.
+(def- check-unverified-gradle-clauses ((cs (list str)) (ctx str)) -> i64
+  (if (null cs) 0
+    (progn (check-unverified-gradle-clause (car cs) ctx)
+           (check-unverified-gradle-clauses (cdr cs) ctx))))
+
+;; Validate one metadata string field against all derived provenance constraints.
+(def- check-meta-str ((s str) (prov ProvenanceSummary) (ctx str)) -> i64
+  (progn
+    (if (not (provenancesummary-ios-audited prov))
+      (check-unaudited-clauses (split-audit-clauses s) ctx)
+      0)
+    (if (not (and (provenancesummary-gr-inproc prov) (provenancesummary-gr-noninc prov)))
+      (check-unverified-gradle-clauses (split-provenance-clauses s) ctx)
+      0)))
+
+;; Validate a list of meta notes against all derived provenance constraints.
+(def- check-meta-notes ((ns (list str)) (prov ProvenanceSummary) (i i64)) -> i64
   (if (null ns) 0
     (progn
-      (check-unaudited-str (car ns) (cat "meta.notes[" (str i) "]"))
-      (check-unaudited-notes (cdr ns) (+ i 1)))))
+      (check-meta-str (car ns) prov (cat "meta.notes[" (str i) "]"))
+      (check-meta-notes (cdr ns) prov (+ i 1)))))
 
-;; Ensure every field of --meta never contradicts derived iOS symbol-audit provenance.
-(def- check-meta-provenance ((meta MetaBlock) (ios-audited bool)) -> i64
-  (if ios-audited
-    0
-    (progn
-      (check-unaudited-str (metablock-cold-process meta) "meta.cold_process")
-      (check-unaudited-str (metablock-linux-perf-stat meta) "meta.linux_perf_stat")
-      (check-unaudited-str (metablock-stripped-sizes meta) "meta.stripped_sizes_no_demo_assets")
-      (check-unaudited-str (metablock-scope-pf meta) "meta.comparator_scope_notes.pulse_feed")
-      (check-unaudited-str (metablock-scope-ap meta) "meta.comparator_scope_notes.alienpic")
-      (check-unaudited-str (metablock-scope-ios meta) "meta.comparator_scope_notes.ios_runtime_boundary")
-      (check-unaudited-str (metablock-runner-note meta) "meta.reproduce_current_runner")
-      (check-unaudited-str (metablock-cmd-wall meta) "meta.reproduce_commands.linux_wall")
-      (check-unaudited-str (metablock-cmd-perf meta) "meta.reproduce_commands.linux_perf_and_elf_sizes")
-      (check-unaudited-str (metablock-cmd-gradle meta) "meta.reproduce_commands.linux_android_gradle_r8")
-      (check-unaudited-str (metablock-cmd-mac meta) "meta.reproduce_commands.macos_ios_arm64")
-      (check-unaudited-str (linecounts-method (metablock-meta-lines meta)) "meta.source_line_counts.method")
-      (check-unaudited-notes (metablock-notes meta) 0))))
+;; Ensure every field of --meta never contradicts derived iOS audit or Gradle strategy provenance.
+(def- check-meta-provenance ((meta MetaBlock) (prov ProvenanceSummary)) -> i64
+  (progn
+    (check-meta-str (metablock-cold-process meta) prov "meta.cold_process")
+    (check-meta-str (metablock-linux-perf-stat meta) prov "meta.linux_perf_stat")
+    (check-meta-str (metablock-stripped-sizes meta) prov "meta.stripped_sizes_no_demo_assets")
+    (check-meta-str (metablock-scope-pf meta) prov "meta.comparator_scope_notes.pulse_feed")
+    (check-meta-str (metablock-scope-ap meta) prov "meta.comparator_scope_notes.alienpic")
+    (check-meta-str (metablock-scope-ios meta) prov "meta.comparator_scope_notes.ios_runtime_boundary")
+    (check-meta-str (metablock-runner-note meta) prov "meta.reproduce_current_runner")
+    (check-meta-str (metablock-cmd-wall meta) prov "meta.reproduce_commands.linux_wall")
+    (check-meta-str (metablock-cmd-perf meta) prov "meta.reproduce_commands.linux_perf_and_elf_sizes")
+    (check-meta-str (metablock-cmd-gradle meta) prov "meta.reproduce_commands.linux_android_gradle_r8")
+    (check-meta-str (metablock-cmd-mac meta) prov "meta.reproduce_commands.macos_ios_arm64")
+    (check-meta-str (linecounts-method (metablock-meta-lines meta)) prov "meta.source_line_counts.method")
+    (check-meta-notes (metablock-notes meta) prov 0)))
 
 ;; Validates wall-time invariants, enforcing exact small-sample runner formulas in strict mode.
 (def- validate-wall-stat ((st WallStat) (ctx str) (allow-legacy bool) (warns (list str))) -> (list str)
@@ -1033,13 +1161,14 @@
 ;; Decodes and validates all --linux input documents into one LinuxWallBundle.
 (def- ingest-linux-wall-loop ((docs (list (pair str str))) (allow-legacy bool)
                               (has-prev bool) (prev-tc LinuxToolchains) (prev-meth str)
-                              (prev-aot bool) (prev-strip bool)
-                              (prev-has-emb bool) (prev-ginp bool)
+                              (prev-aot bool) (prev-strip bool) (prev-dd bool)
+                              (prev-has-emb bool) (prev-ginp bool) (prev-gnoninc bool)
                               (rows (map str LinuxWallRow)) (grows (map str GradleRow))
                               (warns (list str))) -> (pair LinuxWallBundle (list str))
   (if (null docs)
-    (cons (make-linuxwallbundle prev-tc prev-meth prev-aot prev-strip prev-has-emb
-                                (if prev-has-emb prev-ginp nil) rows grows)
+    (cons (make-linuxwallbundle prev-tc prev-meth prev-aot prev-strip prev-dd prev-has-emb
+                                (if prev-has-emb prev-ginp nil) (if prev-has-emb prev-gnoninc nil)
+                                rows grows)
           warns)
     (let* ((doc (car docs))
            (label (car doc))
@@ -1055,14 +1184,17 @@
            (aot-ok (car raot))
            (rstr (resolve-strip-outside root meth label allow-legacy (cdr raot)))
            (strip-ok (car rstr))
+           (dd-ok (= (opt-bool root "dexdump_available" label) 1))
            (has-emb (and (has root "android_gradle_compose")
                          (> (len (req-vec root "android_gradle_compose" label)) 0)))
-           (rginp (if has-emb
-                    (resolve-gradle-inproc root meth label allow-legacy (cdr rstr))
-                    (cons t (cdr rstr))))
-           (ginp-ok (car rginp))
+           (rgr (if has-emb
+                  (resolve-gradle-strategy root meth label allow-legacy (cdr rstr))
+                  (cons (cons t t) (cdr rstr))))
+           (ginp-ok (car (car rgr)))
+           (gnoninc-ok (cdr (car rgr)))
            (next-has-emb (or prev-has-emb has-emb))
            (next-ginp (if has-emb (if prev-has-emb (and prev-ginp ginp-ok) ginp-ok) prev-ginp))
+           (next-gnoninc (if has-emb (if prev-has-emb (and prev-gnoninc gnoninc-ok) gnoninc-ok) prev-gnoninc))
            (tco (req-obj root "toolchains" label))
            (tc (make-linuxtoolchains
                  (req-str tco "clang" (cat label ".toolchains"))
@@ -1087,7 +1219,7 @@
                 (error (cat "merge_clean_aot_compile: inconsistent Linux wall provenance across shards at " label))
                 0))
            (wv (req-vec root "workloads" label))
-           (r1 (decode-linux-wall-vec wv 0 (len wv) label allow-legacy rows (cdr rginp)))
+           (r1 (decode-linux-wall-vec wv 0 (len wv) label allow-legacy rows (cdr rgr)))
            (r2 (if (has root "android_gradle_compose")
                  (let ((gv (req-vec root "android_gradle_compose" label)))
                    (decode-gradle-vec gv 0 (len gv) label allow-legacy grows (cdr r1)))
@@ -1095,7 +1227,8 @@
       (ingest-linux-wall-loop (cdr docs) allow-legacy t tc meth
                               (if has-prev (and prev-aot aot-ok) aot-ok)
                               (if has-prev (and prev-strip strip-ok) strip-ok)
-                              next-has-emb next-ginp
+                              (if has-prev (and prev-dd dd-ok) dd-ok)
+                              next-has-emb next-ginp next-gnoninc
                               (car r1) (car r2) (cdr r2)))))
 
 ;; Decodes one Linux perf workload row and validates its counter and size invariants.
@@ -1135,11 +1268,11 @@
 ;; Decodes and validates all --linux-perf input documents into one LinuxPerfBundle.
 (def- ingest-linux-perf-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
                               (p-clang str) (p-swift str) (p-kt str) (p-sdk str) (p-meth str)
-                              (p-aot bool) (p-strip bool)
+                              (p-aot bool) (p-strip bool) (p-dd bool)
                               (rows (map str LinuxPerfRow))
                               (warns (list str))) -> (pair LinuxPerfBundle (list str))
   (if (null docs)
-    (cons (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth p-aot p-strip rows) warns)
+    (cons (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth p-aot p-strip p-dd rows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -1154,6 +1287,7 @@
            (aot-ok (car raot))
            (rstr (resolve-strip-outside root meth label allow-legacy (cdr raot)))
            (strip-ok (car rstr))
+           (dd-ok (= (opt-bool root "dexdump_available" label) 1))
            (tco (req-obj root "toolchains" label))
            (cl (req-str tco "clang" (cat label ".toolchains")))
            (sw (req-str tco "swiftc" (cat label ".toolchains")))
@@ -1175,15 +1309,17 @@
       (ingest-linux-perf-loop (cdr docs) allow-legacy t cl sw kt sdk meth
                               (if has-prev (and p-aot aot-ok) aot-ok)
                               (if has-prev (and p-strip strip-ok) strip-ok)
+                              (if has-prev (and p-dd dd-ok) dd-ok)
                               rows2 (cdr rstr)))))
 
 ;; Decodes and validates all --linux-gradle input documents into one GradleBundle.
 (def- ingest-gradle-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
-                          (p-gr str) (p-sdk str) (p-meth str) (p-inproc bool)
+                          (p-gr str) (p-sdk str) (p-meth str)
+                          (p-inproc bool) (p-noninc bool) (p-dd bool)
                           (rows (map str GradleRow))
                           (warns (list str))) -> (pair GradleBundle (list str))
   (if (null docs)
-    (cons (make-gradlebundle p-gr p-sdk p-meth p-inproc rows) warns)
+    (cons (make-gradlebundle p-gr p-sdk p-meth p-inproc p-noninc p-dd rows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -1194,8 +1330,10 @@
            (meth (req-str root "methodology" label))
            (_ (check-clean-provenance meth (cat label ".methodology")))
            (wq (check-quick-flag root label allow-legacy warns))
-           (rip (resolve-gradle-inproc root meth label allow-legacy wq))
-           (inproc (car rip))
+           (rgr (resolve-gradle-strategy root meth label allow-legacy wq))
+           (inproc (car (car rgr)))
+           (noninc (cdr (car rgr)))
+           (dd-ok (= (opt-bool root "dexdump_available" label) 1))
            (tco (req-obj root "toolchains" label))
            (gr (req-str tco "gradle" (cat label ".toolchains")))
            (sdk (req-str tco "android_sdk" (cat label ".toolchains")))
@@ -1206,12 +1344,17 @@
            (_ (check-clean-provenance sdk (cat label ".toolchains.android_sdk")))
            (_ (if (and has-prev
                        (or (not (equal gr p-gr)) (not (equal sdk p-sdk))
-                           (not (equal meth p-meth)) (not (eq inproc p-inproc))))
+                           (not (equal meth p-meth)) (not (eq inproc p-inproc))
+                           (not (eq noninc p-noninc))))
                 (error (cat "merge_clean_aot_compile: inconsistent Gradle provenance across shards at " label))
                 0))
            (gv (req-vec root "android_gradle_compose" label))
-           (r1 (decode-gradle-vec gv 0 (len gv) label allow-legacy rows (cdr rip))))
-      (ingest-gradle-loop (cdr docs) allow-legacy t gr sdk meth inproc (car r1) (cdr r1)))))
+           (r1 (decode-gradle-vec gv 0 (len gv) label allow-legacy rows (cdr rgr))))
+      (ingest-gradle-loop (cdr docs) allow-legacy t gr sdk meth
+                          (if has-prev (and p-inproc inproc) inproc)
+                          (if has-prev (and p-noninc noninc) noninc)
+                          (if has-prev (and p-dd dd-ok) dd-ok)
+                          (car r1) (cdr r1)))))
 
 ;; Decodes a macOS workload's required metrics, checking zero_vm_symbols_audit honestly.
 (def- decode-mac-row ((o (map str sym)) (ctx str) (allow-legacy bool) (exact-scope bool)
@@ -1740,11 +1883,15 @@
       (and (macrow-has-audit (get rows (workloadspec-id (car specs))))
            (all-mac-audited (cdr specs) rows))))
 
-;; Builds canonical v1 methodology notes directly from structured provenance (zero circularity).
-(def- default-meta-block ((aot-wall bool) (aot-perf bool) (gr-inproc bool) (gradle-meth str)
-                          (ios-audited bool) (ap-lin-ios SizeRec) (ap-mac-ios RawWallStat)
+;; Builds canonical v1 methodology notes strictly from validated structured provenance (never copies raw input prose).
+(def- default-meta-block ((prov ProvenanceSummary)
+                          (ap-lin-ios SizeRec) (ap-mac-ios RawWallStat)
                           (warns (list str))) -> MetaBlock
-  (let* ((note0 (cond
+  (let* ((aot-wall (provenancesummary-lin-aot prov))
+         (aot-perf (provenancesummary-perf-aot prov))
+         (gr-ok (and (provenancesummary-gr-inproc prov) (provenancesummary-gr-noninc prov)))
+         (ios-audited (provenancesummary-ios-audited prov))
+         (note0 (cond
                   ((and aot-wall aot-perf)
                    "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c).")
                   (aot-perf
@@ -1753,8 +1900,8 @@
                    "Linux x86-64 wall-time runs used -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; Linux perf/ELF inputs did not establish -DALIEN_TOUCH_AOT_ONLY provenance.")
                   (t
                    "Legacy Linux x86-64 wall and perf/ELF inputs did not establish -DALIEN_TOUCH_AOT_ONLY provenance.")))
-         (note1 (if gr-inproc
-                  gradle-meth
+         (note1 (if gr-ok
+                  "Cold-process clean Android SDK 35 Gradle compilation (Gradle --no-daemon --no-build-cache --no-configuration-cache --offline; Kotlin compiler in-process with incrementality disabled; app/build, .gradle and .kotlin deleted before every trial; downloaded dependencies kept warm) plus separate /usr/bin/perf stat -x , -e instructions:u retired user-space instruction counts and release APK + classes.dex (raw and gzip-9) sizes excluding demo assets."
                   "Legacy or mixed Android SDK 35 Gradle compilation inputs: at least one Gradle shard did not establish in-process non-incremental Kotlin compilation; detached compiler work may not be counted in perf stat."))
          (ios-raw (sizerec-raw-bytes ap-lin-ios))
          (lin-gz (sizerec-gzip9-bytes ap-lin-ios))
@@ -1785,6 +1932,42 @@
       "./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode macos-ios --bin-dir <arm64-bins> --out <work>/macos-ios.json"
       notes
       (make-linecounts nil "" 0 0 0 0 0 0))))
+
+;; Check whether any string in xs contains any needle (case-insensitive).
+(def- any-str-has-any? ((xs (list str)) (needles (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((has-any-sub? (ascii-lower (car xs)) needles) t)
+    (t (any-str-has-any? (cdr xs) needles))))
+
+;; Preserve canonical derived caveats in methodology.notes even when a --meta template omits them.
+(def- attach-derived-caveats ((meta MetaBlock) (prov ProvenanceSummary)) -> MetaBlock
+  (let* ((notes0 (metablock-notes meta))
+         (all-txts (cons (metablock-cold-process meta)
+                         (cons (metablock-stripped-sizes meta) notes0)))
+         (gr-ok (and (provenancesummary-gr-inproc prov) (provenancesummary-gr-noninc prov)))
+         (has-gr-cav (any-str-has-any? all-txts
+                       (list "not forced in-process" "did not establish in-process"
+                             "legacy or mixed android sdk 35 gradle" "did not explicitly disable the kotlin daemon")))
+         (notes1 (if (or gr-ok has-gr-cav)
+                   notes0
+                   (append notes0
+                           (list "Derived provenance caveat: at least one Android SDK 35 Gradle shard did not establish in-process non-incremental Kotlin compilation; detached compiler work may not be counted in perf stat."))))
+         (ios-ok (provenancesummary-ios-audited prov))
+         (has-ios-cav (any-str-has-any? all-txts
+                        (list "not a verified result" "do not establish a symbol audit"
+                              "exact-artifact pre-strip zero-vm symbol audit is not established"
+                              "unaudited" "unverified")))
+         (notes2 (if (or ios-ok has-ios-cav)
+                   notes1
+                   (append notes1
+                           (list "Derived provenance caveat: archived Apple Silicon iphoneos inputs do not establish an exact-artifact pre-strip zero-VM symbol audit.")))))
+    (make-metablock
+      (metablock-cold-process meta) (metablock-linux-perf-stat meta) (metablock-stripped-sizes meta)
+      (metablock-scope-pf meta) (metablock-scope-ap meta) (metablock-scope-ios meta)
+      (metablock-use-runner-note meta) (metablock-runner-note meta)
+      (metablock-cmd-wall meta) (metablock-cmd-perf meta) (metablock-cmd-gradle meta) (metablock-cmd-mac meta)
+      notes2 (metablock-meta-lines meta))))
 
 ;; Resolves physical source_line_counts from measured macOS+Gradle inputs or --meta fallback.
 (def- resolve-line-counts ((mmap (map str MacRow)) (gmap (map str GradleRow))
@@ -1968,8 +2151,29 @@
     (reverse acc)
     (fmt-note-lines (cdr xs) (cons (cat "      " (j/quote-str (car xs))) acc))))
 
-;; Formats the top-level methodology object in canonical v1 shape.
-(def- fmt-methodology ((m MetaBlock)) -> str
+;; Formats a JSON boolean literal.
+(def- fmt-bool ((b bool)) -> str
+  (if b "true" "false"))
+
+;; Formats the machine-readable derived provenance summary block inside methodology.
+(def- fmt-provenance ((p ProvenanceSummary)) -> str
+  (cat "    \"provenance\": {\n"
+       "      \"linux_wall_c11_aot_only\": " (fmt-bool (provenancesummary-lin-aot p)) ",\n"
+       "      \"linux_perf_c11_aot_only\": " (fmt-bool (provenancesummary-perf-aot p)) ",\n"
+       "      \"macos_c11_aot_only\": " (fmt-bool (provenancesummary-mac-aot p)) ",\n"
+       "      \"linux_wall_strip_outside_timing\": " (fmt-bool (provenancesummary-lin-strip p)) ",\n"
+       "      \"linux_perf_strip_outside_timing\": " (fmt-bool (provenancesummary-perf-strip p)) ",\n"
+       "      \"macos_strip_outside_timing\": " (fmt-bool (provenancesummary-mac-strip p)) ",\n"
+       "      \"gradle_kotlin_in_process\": " (fmt-bool (provenancesummary-gr-inproc p)) ",\n"
+       "      \"gradle_kotlin_incremental_disabled\": " (fmt-bool (provenancesummary-gr-noninc p)) ",\n"
+       "      \"macos_exact_zero_vm_symbols_audited\": " (fmt-bool (provenancesummary-ios-audited p)) ",\n"
+       "      \"linux_wall_dexdump_available\": " (fmt-bool (provenancesummary-lin-dexdump p)) ",\n"
+       "      \"linux_perf_dexdump_available\": " (fmt-bool (provenancesummary-perf-dexdump p)) ",\n"
+       "      \"linux_gradle_dexdump_available\": " (fmt-bool (provenancesummary-gr-dexdump p)) "\n"
+       "    },\n"))
+
+;; Formats the top-level methodology object in canonical v1 shape with derived provenance.
+(def- fmt-methodology ((m MetaBlock) (prov ProvenanceSummary)) -> str
   (cat "  \"methodology\": {\n"
        "    \"cold_process\": " (j/quote-str (metablock-cold-process m)) ",\n"
        "    \"linux_perf_stat\": " (j/quote-str (metablock-linux-perf-stat m)) ",\n"
@@ -1987,6 +2191,7 @@
               "      \"linux_android_gradle_r8\": " (j/quote-str (metablock-cmd-gradle m)) ",\n"
               "      \"macos_ios_arm64\": " (j/quote-str (metablock-cmd-mac m)) "\n"
               "    },\n"))
+       (fmt-provenance prov)
        "    \"notes\": [\n" (join-sep (fmt-note-lines (metablock-notes m) nil) ",\n") "\n    ]\n"
        "  }"))
 
@@ -2006,14 +2211,14 @@
          ", \"swiftui_plus_compose\": " (str (+ (linecounts-pf-swift lc) (linecounts-pf-compose lc))) "}\n"
          "  },\n")))
 
-;; Formats the complete v1 merged JSON document.
-(def- fmt-v1-document ((meta MetaBlock) (lc LineCounts) (ltc LinuxToolchains)
-                       (lrows (list MergedLinuxRow)) (gmap (map str GradleRow))
-                       (mac MacBundle) (hw MacHw)) -> str
+;; Formats the complete v1 merged JSON document with canonical derived methodology prose.
+(def- fmt-v1-document ((meta MetaBlock) (prov ProvenanceSummary) (lc LineCounts)
+                       (ltc LinuxToolchains) (lrows (list MergedLinuxRow))
+                       (gmap (map str GradleRow)) (mac MacBundle) (hw MacHw)) -> str
   (let* ((mtc (macbundle-tc mac))
-         (ios-audited (all-mac-audited (canonical-workloads) (macbundle-rows mac)))
+         (ios-audited (provenancesummary-ios-audited prov))
          (mac-meth (if (and ios-audited (macbundle-c11-aot-only mac) (macbundle-strip-outside mac))
-                     (macbundle-methodology mac)
+                     "Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip on the final timed release link via xcrun nm -U). Stripping occurs outside timing. Raw, __TEXT/__text (xcrun size -m), and gzip -9 -n sizes are measured on that stripped Mach-O executable (excluding demo assets)."
                      (cat "Archived cold-process iOS device build on Apple Silicon. "
                           (if (macbundle-c11-aot-only mac)
                             "Alien and C11 release configurations use -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY and -Wl,-dead_strip. "
@@ -2025,7 +2230,7 @@
     (cat "{\n"
          "  \"schema\": \"alien.touch.clean_aot_compile_bench.v1\",\n"
          "  \"benchmark_script\": \"bench/touch/bench_clean_aot_compile.aln\",\n"
-         (fmt-methodology meta) ",\n"
+         (fmt-methodology meta prov) ",\n"
          (fmt-line-counts lc)
          "  \"linux_x86_64\": {\n"
          "    \"platform\": \"linux-x86_64\",\n"
@@ -2124,12 +2329,12 @@
          (empty-ws (make-wallstat 0 0 0 0 0 0))
          (empty-rw (make-rawwallstat empty-ws 0 nil 0 0))
          (empty-hw (make-machw "" empty-rw empty-rw empty-rw))
-         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" nil nil nil nil (map) (map) nil))
+         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" nil nil nil nil nil nil (map) (map) nil))
          (lb (car lin-r))
-         (perf-r (ingest-linux-perf-loop perf-docs allow-legacy nil "" "" "" "" "" nil nil (map) (cdr lin-r)))
+         (perf-r (ingest-linux-perf-loop perf-docs allow-legacy nil "" "" "" "" "" nil nil nil (map) (cdr lin-r)))
          (pb (car perf-r))
          (has-gr (not (null gr-docs)))
-         (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" nil (map) (cdr perf-r)))
+         (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" nil nil nil (map) (cdr perf-r)))
          (gb (car gr-r))
          (mac-r (ingest-mac-loop mac-docs (= (len mac-docs) 1) allow-legacy
                                  nil "" empty-mtc "" nil nil empty-hw (map) (map) (cdr gr-r)))
@@ -2164,21 +2369,27 @@
          (merged-rows (car mr))
          (warns (reverse (cdr mr)))
          (has-emb (linuxwallbundle-has-emb-gradle lb))
-         (gr-meth (if has-gr (gradlebundle-methodology gb) (linuxwallbundle-methodology lb)))
          (gr-inproc (and (if has-gr (gradlebundle-kotlin-in-proc gb) t)
                          (if has-emb (linuxwallbundle-gradle-in-proc lb) t)))
+         (gr-noninc (and (if has-gr (gradlebundle-kotlin-noninc gb) t)
+                         (if has-emb (linuxwallbundle-gradle-noninc lb) t)))
+         (gr-dd (and (if has-gr (gradlebundle-dexdump-ok gb) t)
+                     (if has-emb (linuxwallbundle-dexdump-ok lb) t)))
          (ios-audited (all-mac-audited specs (macbundle-rows mb)))
+         (prov (make-provenancesummary
+                 (linuxwallbundle-c11-aot-only lb) (linuxperfbundle-c11-aot-only pb) (macbundle-c11-aot-only mb)
+                 (linuxwallbundle-strip-outside lb) (linuxperfbundle-strip-outside pb) (macbundle-strip-outside mb)
+                 gr-inproc gr-noninc ios-audited
+                 (linuxwallbundle-dexdump-ok lb) (linuxperfbundle-dexdump-ok pb) gr-dd))
          (ap-merged (car merged-rows))
          (ap-mac-ios (get (macrow-stats (get (macbundle-rows mb) "alienpic")) "alien_direct_arm64_ios_obj"))
-         (meta (if has-meta
-                 (decode-meta-template meta-raw meta-label)
-                 (default-meta-block (linuxwallbundle-c11-aot-only lb)
-                                     (linuxperfbundle-c11-aot-only pb)
-                                     gr-inproc gr-meth ios-audited
-                                     (mergedlinuxrow-ios-obj ap-merged) ap-mac-ios warns)))
-         (_ (check-meta-provenance meta ios-audited))
+         (raw-meta (if has-meta
+                     (decode-meta-template meta-raw meta-label)
+                     (default-meta-block prov (mergedlinuxrow-ios-obj ap-merged) ap-mac-ios warns)))
+         (_ (check-meta-provenance raw-meta prov))
+         (meta (if has-meta (attach-derived-caveats raw-meta prov) raw-meta))
          (lc (resolve-line-counts (macbundle-rows mb) gmap (metablock-meta-lines meta)))
-         (json-out (fmt-v1-document meta lc ltc merged-rows gmap mb hw))
+         (json-out (fmt-v1-document meta prov lc ltc merged-rows gmap mb hw))
          (_ (check-clean-output json-out))
          ;; Self-verify emitted JSON parses cleanly under strict unique-key RFC 8259 parser.
          (_ (parse-json-root json-out "emitted v1 JSON")))
@@ -2338,41 +2549,61 @@
          (p2-ok-obj (parse-json-root "{\"m\":{\"runs\":2,\"insns_u_median\":200,\"insns_u_min\":100,\"insns_u_max\":300}}" "p2-ok"))
          (p2-ok (decode-perf-stat p2-ok-obj "m" "p2-ok"))
          (bad-mac (xa-try (lambda () (check-mac-methodology-clean "No nm ran on the final artifact." t "mac"))))
+         (bad-mac-skip (xa-try (lambda () (check-mac-methodology-clean "The symbol audit was skipped for the timed release links." t "mac"))))
          (empty-m (parse-json-root "{}" "empty"))
          (aot-true (parse-json-root "{\"c11_aot_only\":true,\"c11_core_source_count\":8}" "aot"))
          (aot-bad-cnt (parse-json-root "{\"c11_aot_only\":true,\"c11_core_source_count\":999}" "cnt"))
-         (strip-false (parse-json-root "{\"strip_outside_timing\":false}" "st"))
+         (strip-true (parse-json-root "{\"strip_outside_timing\":true}" "st1"))
+         (strip-false (parse-json-root "{\"strip_outside_timing\":false}" "st0"))
+         (gr-true (parse-json-root "{\"gradle_kotlin_in_process\":true,\"gradle_kotlin_incremental\":false}" "gr1"))
+         (gr-no-inc (parse-json-root "{\"gradle_kotlin_in_process\":true}" "gr0"))
          (bad-lin-miss (xa-try (lambda () (resolve-c11-aot-only empty-m "uses ALIEN_TOUCH_AOT_ONLY" 8 "lin" nil nil))))
          (bad-lin-dis (xa-try (lambda () (resolve-c11-aot-only aot-true "ALIEN_TOUCH_AOT_ONLY was disabled." 8 "lin" nil nil))))
+         (bad-lin-off (xa-try (lambda () (resolve-c11-aot-only aot-true "ALIEN_TOUCH_AOT_ONLY was turned off." 8 "lin" nil nil))))
+         (ok-lin-interp (resolve-c11-aot-only aot-true "-DALIEN_TOUCH_AOT_ONLY so there is no interpreter." 8 "lin" nil nil))
          (bad-lin-cnt (xa-try (lambda () (resolve-c11-aot-only aot-bad-cnt "uses ALIEN_TOUCH_AOT_ONLY" 8 "lin" nil nil))))
          (bad-strip (xa-try (lambda () (resolve-strip-outside strip-false "strip after timing" "mac" nil nil))))
-         (bad-gr-miss (xa-try (lambda () (resolve-gradle-inproc empty-m "in-process Kotlin" "gr" nil nil))))
-         (bad-meta-scope (make-metablock "ok" "ok" "ok" "ok" "ok" "All exact links passed nm -U. iOS symbol audit PASS."
-                                         nil "" "" "" "" "" (list "ok") (make-linecounts nil "" 0 0 0 0 0 0)))
-         (bad-meta-comma (make-metablock "ok" "ok" "ok" "ok" "ok" "ok" nil "" "" "" "" ""
-                                         (list "No demo assets were bundled, and all exact links passed nm -U.")
-                                         (make-linecounts nil "" 0 0 0 0 0 0)))
-         (bad-meta-wo (make-metablock "ok" "ok" "ok" "ok" "ok" "ok" nil "" "" "" "" ""
-                                      (list "Without demo assets, verified 0 VM/reload symbols on release binaries.")
-                                      (make-linecounts nil "" 0 0 0 0 0 0)))
-         (bad-meta-ex (make-metablock "ok" "ok" "ok" "ok" "ok" "ok" nil "" "" "" "" ""
-                                      (list "The symbol audit passed on every exact link without exception.")
-                                      (make-linecounts nil "" 0 0 0 0 0 0)))
+         (bad-strip-tb (xa-try (lambda () (resolve-strip-outside strip-true "Strip -s was part of the timed build." "lin" nil nil))))
+         (bad-strip-clk (xa-try (lambda () (resolve-strip-outside strip-true "runs strip -x before the clock stops." "mac" nil nil))))
+         (leg-strip-miss (resolve-strip-outside empty-m "Cold-process build." "leg" t nil))
+         (bad-gr-miss (xa-try (lambda () (resolve-gradle-strategy empty-m "in-process Kotlin" "gr" nil nil))))
+         (bad-gr-sep (xa-try (lambda () (resolve-gradle-strategy gr-true "Kotlin was compiled by a separate Kotlin compiler daemon." "gr" nil nil))))
+         (bad-gr-dmn (xa-try (lambda () (resolve-gradle-strategy gr-true "Kotlin ran in the Kotlin daemon." "gr" nil nil))))
+         (leg-gr-noinc (resolve-gradle-strategy gr-no-inc "in-process Kotlin" "gr-leg" t nil))
+         (prov-un (make-provenancesummary t t t t t t nil nil nil t t t))
+         (meta-of (lambda ((ios str) (note str))
+                    (make-metablock "ok" "ok" "ok" "ok" "ok" ios nil "" "" "" "" ""
+                                    (list note) (make-linecounts nil "" 0 0 0 0 0 0))))
+         (m1 (xa-try (lambda () (check-meta-provenance (meta-of "All exact links passed nm -U. iOS symbol audit PASS." "ok") prov-un))))
+         (m2 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "No demo assets were bundled, and all exact links passed nm -U.") prov-un))))
+         (m3 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "Without demo assets, verified 0 VM/reload symbols on release binaries.") prov-un))))
+         (m4 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "The symbol audit passed on every exact link without exception.") prov-un))))
+         (m5 (xa-try (lambda () (check-meta-provenance (meta-of "The debug build was unverified but the iOS symbol audit passed on all measured release links." "ok") prov-un))))
+         (m6 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "All exact timed iOS release binaries cleared the pre-strip VM symbol check.") prov-un))))
+         (m7 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "All exact links passed nm -U and debug info was omitted.") prov-un))))
+         (m8 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "Zero VM symbols verified with demo assets omitted.") prov-un))))
+         (m9 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "Release links passed nm -U by omitting am_reload.c.") prov-un))))
+         (m10 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "no VM or reload symbols remain") prov-un))))
+         (m11 (xa-try (lambda () (check-meta-provenance (meta-of "ok" "All Gradle inputs used in-process, non-incremental Kotlin compilation.") prov-un))))
          (ok-meta-leg (make-metablock "ok" "ok" "The archived iOS zero-VM test checked a separate link, not the measured artifacts, so it is not a verified result in this dataset."
                                       "ok" "ok" "ok" nil "" "" "" "" ""
-                                      (list "Archived Apple Silicon iphoneos runs do not establish a symbol audit of the exact timed binaries.")
-                                      (make-linecounts nil "" 0 0 0 0 0 0)))
-         (m1 (xa-try (lambda () (check-meta-provenance bad-meta-scope nil))))
-         (m2 (xa-try (lambda () (check-meta-provenance bad-meta-comma nil))))
-         (m3 (xa-try (lambda () (check-meta-provenance bad-meta-wo nil))))
-         (m4 (xa-try (lambda () (check-meta-provenance bad-meta-ex nil)))))
+                                      (list "Kotlin compilation was not forced in-process, so complete cold counter coverage is not established. The current runner uses in-process Kotlin and disables incrementality."
+                                            "Archived Apple Silicon iphoneos runs do not establish a symbol audit of the exact timed binaries.")
+                                      (make-linecounts nil "" 0 0 0 0 0 0))))
     (if (and (null ok-n3) (= (perfstat-med p2-ok) 200)
-             (= (check-meta-provenance ok-meta-leg nil) 0)
+             (car ok-lin-interp)
+             (not (car leg-strip-miss)) (not (null (cdr leg-strip-miss)))
+             (car (car leg-gr-noinc)) (not (cdr (car leg-gr-noinc)))
+             (= (check-meta-provenance ok-meta-leg prov-un) 0)
              (eq (at bad-n3 0) 'err) (eq (at bad-n2 0) 'err) (eq (at p2-bad 0) 'err)
-             (eq (at bad-mac 0) 'err) (eq (at bad-lin-miss 0) 'err)
-             (eq (at bad-lin-dis 0) 'err) (eq (at bad-lin-cnt 0) 'err)
-             (eq (at bad-strip 0) 'err) (eq (at bad-gr-miss 0) 'err)
-             (eq (at m1 0) 'err) (eq (at m2 0) 'err) (eq (at m3 0) 'err) (eq (at m4 0) 'err))
+             (eq (at bad-mac 0) 'err) (eq (at bad-mac-skip 0) 'err)
+             (eq (at bad-lin-miss 0) 'err) (eq (at bad-lin-dis 0) 'err)
+             (eq (at bad-lin-off 0) 'err) (eq (at bad-lin-cnt 0) 'err)
+             (eq (at bad-strip 0) 'err) (eq (at bad-strip-tb 0) 'err) (eq (at bad-strip-clk 0) 'err)
+             (eq (at bad-gr-miss 0) 'err) (eq (at bad-gr-sep 0) 'err) (eq (at bad-gr-dmn 0) 'err)
+             (eq (at m1 0) 'err) (eq (at m2 0) 'err) (eq (at m3 0) 'err) (eq (at m4 0) 'err)
+             (eq (at m5 0) 'err) (eq (at m6 0) 'err) (eq (at m7 0) 'err) (eq (at m8 0) 'err)
+             (eq (at m9 0) 'err) (eq (at m10 0) 'err) (eq (at m11 0) 'err))
       (progn (print "[PASS] merge_clean_aot_compile self-check fixtures") 0)
       (error "merge_clean_aot_compile: self-check fixture accepted invalid input"))))
 
