@@ -746,7 +746,7 @@ private func xaAirRtW1fCrc32cRoutines() -> Any? {
             [["seed", "i64"], ["base", "i64"], ["len", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             [
                 "let*",
                 [
@@ -833,7 +833,7 @@ private func xaAirRtW1fCrc32cRoutines() -> Any? {
             [["seed", "i64"], ["base", "i64"], ["len", "i64"]],
             "->",
             ["i64"],
-            ["attrs", "noguard"],
+            ["attrs", "noguard", "no-tc"],
             [
                 "impl",
                 [

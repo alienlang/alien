@@ -4627,7 +4627,7 @@ func xaAirOptLvW4EtyP(ety any, gs any) any {
 	} else if alEqual(ety, "i32") {
 		return xaAirOptLvW4OpsP(
 			xaAirOptLvMsTrees(gs, nil),
-			[]any{"v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"},
+			[]any{"v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt"},
 			map[any]any{},
 		)
 	} else if alEqual(ety, "i8") {

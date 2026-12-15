@@ -690,7 +690,7 @@ xa_air_rt_w1f_crc32c_routines() ->
             [[seed, i64], [base, i64], [len, i64]],
             '->',
             [i64],
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [
                 'let*',
                 [
@@ -751,7 +751,7 @@ xa_air_rt_w1f_crc32c_routines() ->
             [[seed, i64], [base, i64], [len, i64]],
             '->',
             [i64],
-            [attrs, noguard],
+            [attrs, noguard, 'no-tc'],
             [
                 impl,
                 [

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 121 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1050,37 +1050,50 @@ def xa_gtyp_inst_poly_eval(tp, min_gid, uvmap, kstk, gid):
 
 # Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
 def xa_gtyp_has_uv_ge_p(stk, min_gid, subst):
+    return xa_gtyp_has_uv_ge_loop(stk, min_gid, subst, None)
+
+# Worker of `xa-gtyp-has-uv-ge-p` deduplicating bound variables via `seen` so shared UV DAGs stay linear-time.
+# local
+def xa_gtyp_has_uv_ge_loop(stk, min_gid, subst, seen):
     if (stk is None):
         return None
     else:
-        t0 = xa_gtyp_deref_raw(head(stk), subst)
+        t0 = head(stk)
         rem = tail(stk)
         if (pairp(t0) and al_equal(head(t0), "uv")):
-            if (nth(1, t0) >= min_gid):
+            id = nth(1, t0)
+            if (al_truthy(subst) and (xa_gtyp_uv_key(id) in subst)):
+                key = xa_gtyp_uv_key(id)
+                if al_truthy(xa_sb_has_p(key, seen)):
+                    return xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen)
+                else:
+                    v = subst.get(key)
+                    return xa_gtyp_has_uv_ge_loop((rem if (v is None) else cons(v, rem)), min_gid, subst, xa_avl_put(key, True, seen))
+            elif (id >= min_gid):
                 return True
             else:
-                return xa_gtyp_has_uv_ge_p(rem, min_gid, subst)
+                return xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen)
         elif (pairp(t0) and (al_equal(head(t0), "g") or al_equal(head(t0), "m"))):
-            return xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(2, t0), rem), min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(2, t0), rem), min_gid, subst, seen)
         elif (pairp(t0) and al_equal(head(t0), "values")):
-            return xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(1, t0), rem), min_gid, subst, seen)
         elif al_truthy(xa_gtyp_or_p(t0)):
-            return xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(1, t0), rem), min_gid, subst, seen)
         elif (al_truthy(xa_gtyp_ja_p(t0)) and pairp(nth(1, t0))):
-            return xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(1, t0), rem), min_gid, subst, seen)
         elif (pairp(t0) and al_equal(head(t0), "?")):
-            return xa_gtyp_has_uv_ge_p(cons(nth(1, t0), rem), min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(cons(nth(1, t0), rem), min_gid, subst, seen)
         elif (pairp(t0) and al_equal(head(t0), "fn")):
-            return xa_gtyp_has_uv_ge_p(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), min_gid, subst, seen)
         elif (pairp(t0) and al_equal(head(t0), "u")):
-            return xa_gtyp_has_uv_ge_p(cons(nth(1, t0), cons(nth(2, t0), rem)), min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(cons(nth(1, t0), cons(nth(2, t0), rem)), min_gid, subst, seen)
         elif al_truthy(xa_gtyp_vn_p(t0)):
             if al_truthy(xa_vlu_len_has_uv_ge_p(nth(3, t0), min_gid, subst)):
                 return True
             else:
-                return xa_gtyp_has_uv_ge_p(cons(nth(2, t0), rem), min_gid, subst)
+                return xa_gtyp_has_uv_ge_loop(cons(nth(2, t0), rem), min_gid, subst, seen)
         else:
-            return xa_gtyp_has_uv_ge_p(rem, min_gid, subst)
+            return xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen)
 
 # Tests whether the current function being checked has no declared parameter or return type annotations
 # and `--strict-types` is not active (gradual untyped legacy mode).

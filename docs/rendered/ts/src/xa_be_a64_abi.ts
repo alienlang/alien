@@ -588,6 +588,7 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
           al_equal(rtName, "rt_b_fx_sub") ||
           al_equal(rtName, "rt_b_member") ||
           al_equal(rtName, "rt_b_num_eq") ||
+          al_equal(rtName, "rt_b_str_eq") ||
           al_equal(rtName, "rt_rem_slot"))) {
           return 2n;
         } else if (al_equal(rtName, "rt_call_clo")) {

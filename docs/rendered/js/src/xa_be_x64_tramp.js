@@ -2426,7 +2426,7 @@ function xaBeX64PpSldLvCtx(ir, noMvRetP, lvCtx) {
     );
     const blksRaw = nth(0n, sp);
     const lblToBid = nth(1n, sp);
-    const retMask = (al_truthy(nth(2n, sp)) ? 61759n : (al_eq(noMvRetP, sym("sr1")) ? 61497n : 61501n));
+    const retMask = (al_truthy(xaBeX64LvHasLcallP(ir, null, null)) ? 131071n : (al_truthy(nth(2n, sp)) ? 61759n : (al_eq(noMvRetP, sym("sr1")) ? 61497n : 61501n)));
     const blks = ((blksRaw === null) ? null : xaBeX64LvPrepBlks(blksRaw, lblToBid, null, retMask, null));
     const liveInM = ((blks === null) ? null : xaBeX64LvSolve(blks, al_len(blks)));
     if ((liveInM === null)) {
@@ -2902,7 +2902,7 @@ function xaBeX64PpSldLastNftP(xs, ok) {
 
 /** Public entry for R25-4: sink pure indexed 32-bit loads past independent branches + exact-CFG `movsxd -> movl` demotion. */
 function xaBeX64PpSinkLd32CmpEx(ir, noMvRetP, lvCtx) {
-  if ((!al_truthy(xaBeX64PpSldHasCandP(ir)))) {
+  if (((!al_truthy(xaBeX64PpSldHasCandP(ir))) || al_truthy(xaBeX64PpLocalCtlP(ir, null, null)))) {
     return cons(ir, lvCtx);
   } else {
     const ltM = xaBeX64PpDm120LblMap(ir, new Map());
@@ -4186,12 +4186,13 @@ function xaBeX64LcfScanPfx1(xs, rem, refM, inTail, rwm, dm, hrw, hd, tl) {
 }
 
 /**
- * Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`) up to `ld3`.
+ * Match `pfx2` (store-free, never reading/writing `keep-m` = `r1i|rv1|r2i|rv2`, never reading RFLAGS
+ * before a full-flag-defining op since `chk` replaces `ld2`'s `shl` flags) up to `ld3`.
  * Returns `(list pfx2 ld3 rw-mask def-mask)` or nil.
  */
 // local
-/** @param {bigint} rem @param {bigint} shk @param {bigint} disp @param {bigint} keepM */
-function xaBeX64LcfScanPfx2(xs, rem, refM, a, lim, shk, disp, keepM, rwm, dm, acc) {
+/** @param {bigint} rem @param {bigint} shk @param {bigint} disp @param {bigint} keepM @param {boolean} fok */
+function xaBeX64LcfScanPfx2(xs, rem, refM, a, lim, shk, disp, keepM, fok, rwm, dm, acc) {
   if (((xs === null) || (rem <= 0n))) {
     return null;
   } else {
@@ -4209,24 +4210,70 @@ function xaBeX64LcfScanPfx2(xs, rem, refM, a, lim, shk, disp, keepM, rwm, dm, ac
       const op = head(ins);
       if ((op === 0n)) {
         if ((al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))) && (!(refM.has(nth(1n, ins)))))) {
-          return xaBeX64LcfScanPfx2(r1, al_wrap((rem - 1n)), refM, a, lim, shk, disp, keepM, rwm, dm, acc);
+          return xaBeX64LcfScanPfx2(r1, al_wrap((rem - 1n)), refM, a, lim, shk, disp, keepM, fok, rwm, dm, acc);
         } else {
           return null;
         }
       } else if (((op === 5n) || (op === 6n))) {
-        if (al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins)))) {
-          return xaBeX64LcfScanPfx2(r1, al_wrap((rem - 1n)), refM, a, lim, shk, disp, keepM, rwm, dm, cons(ins, acc));
+        if ((al_truthy(fok) && al_truthy(xaBeX64PeepLocalLblP(nth(2n, ins))))) {
+          return xaBeX64LcfScanPfx2(r1, al_wrap((rem - 1n)), refM, a, lim, shk, disp, keepM, true, rwm, dm, cons(ins, acc));
         } else {
           return null;
         }
       } else if ((!al_truthy(xaBeX64LcNoStoreP(op)))) {
         return null;
+      } else if (((!al_truthy(fok)) && ((op === 76n) || (op === 140n)))) {
+        return null;
       } else {
         const rwd = xaBeX64LcRwDef(ins);
+        const fok1 = (
+          al_truthy(fok)
+            ? fok
+            : (
+              al_bool((op === 10n)) ||
+              (
+                al_bool((op === 11n)) ||
+                (
+                  al_bool((op === 12n)) ||
+                  (
+                    al_bool((op === 13n)) ||
+                    (
+                      al_bool((op === 22n)) ||
+                      (
+                        al_bool((op === 23n)) ||
+                        (
+                          al_bool((op === 24n)) ||
+                          (
+                            al_bool((op === 25n)) ||
+                            (
+                              al_bool((op === 26n)) ||
+                              (
+                                al_bool((op === 27n)) ||
+                                (
+                                  al_bool((op === 28n)) ||
+                                  (
+                                    al_bool((op === 31n)) ||
+                                    (
+                                      al_bool((op === 32n)) ||
+                                      (al_bool((op === 33n)) || (al_bool((op === 61n)) || al_bool((op === 163n))))
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+        );
         if (((rwd === null) || (!((head(rwd) & keepM) === 0n)))) {
           return null;
         } else {
-          return xaBeX64LcfScanPfx2(r1, al_wrap((rem - 1n)), refM, a, lim, shk, disp, keepM, (rwm | head(rwd)), (dm | tail(rwd)), cons(ins, acc));
+          return xaBeX64LcfScanPfx2(r1, al_wrap((rem - 1n)), refM, a, lim, shk, disp, keepM, fok1, (rwm | head(rwd)), (dm | tail(rwd)), cons(ins, acc));
         }
       }
     }
@@ -4355,7 +4402,7 @@ function xaBeX64LcfMatchFma(xs, rv, r1, r2, a, lim, shk, disp, hdr, ltM) {
                   (!(rres === rw)) &&
                   (!(rres === rt)) &&
                   ((!al_truthy(hmw)) || (!(rw === rdst))) &&
-                  ((rxm & al_wrap((1n << (rw & 63n)))) === 0n) &&
+                  ((rxm & (al_wrap((1n << (rw & 63n))) | al_wrap((1n << (rt & 63n))))) === 0n) &&
                   (head(st) === 43n) &&
                   (nth(1n, st) === a) &&
                   (nth(2n, st) === rw) &&
@@ -4454,7 +4501,7 @@ function xaBeX64LcfTryP0s(p0s, hdr, r1, cands, ltM, refM, noMvRetP, lvCtx) {
       const r2i = nth(0n, ld2);
       const rv2 = nth(1n, ld2);
       const keepM = (al_wrap((1n << (r1i & 63n))) | (al_wrap((1n << (rv1 & 63n))) | (al_wrap((1n << (r2i & 63n))) | al_wrap((1n << (rv2 & 63n))))));
-      const p2 = xaBeX64LcfScanPfx2(nth(8n, ld2), 8n, refM, a, lim, shk, disp, keepM, 0n, 0n, null);
+      const p2 = xaBeX64LcfScanPfx2(nth(8n, ld2), 8n, refM, a, lim, shk, disp, keepM, null, 0n, 0n, null);
       const ld3 = ((p2 === null) ? null : nth(1n, p2));
       const fm = (
         (ld3 === null)
@@ -4512,7 +4559,7 @@ function xaBeX64LcfTryP0s(p0s, hdr, r1, cands, ltM, refM, noMvRetP, lvCtx) {
                         ? (
                           (xaIdxDisp(fi0) <= 2147483600n)
                             ? (
-                              (((allDm | rdstBit) & invM) === 0n)
+                              (((allDm | rdstBit) & (invM | 48n)) === 0n)
                                 ? (
                                   ((keepM & (p1m | al_wrap((1n << (rv & 63n))))) === 0n)
                                     ? (
@@ -4717,7 +4764,7 @@ function xaBeX64PpLcFma(ir, noMvRetP, lvCtx) {
 /** Public entry for R25-5: loop-carried STLF register forwarding + zero-copy 4x fast-loop unroller. */
 function xaBeX64PpLcStlf(ir, noMvRetP, lvCtx) {
   if (((!(al_truthy(xaBeX64LcHasLdstP(ir, null, null)))) ||
-    al_truthy(xaBeX64PpHasIndirectLblP(ir)) ||
+    al_truthy(xaBeX64PpHasIndOr60P(ir)) ||
     (!(al_truthy(xaBeX64PpSldLastNftP(ir, null)))) ||
     al_truthy(xaBeX64PpCsfFrameSplitP(tail(ir), null)))) {
     return ir;

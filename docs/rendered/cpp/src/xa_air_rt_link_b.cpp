@@ -547,6 +547,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(nm, "rt_b_string_length") ||
     al_equal(nm, "rt_b_char_code_at") ||
     al_equal(nm, "rt_b_string_eq_at") ||
+    al_equal(nm, "rt_b_str_eq") ||
     al_equal(nm, "rt_b_string_find") ||
     al_equal(nm, "rt_write_all") ||
     al_equal(nm, "rt_write_cstr"));

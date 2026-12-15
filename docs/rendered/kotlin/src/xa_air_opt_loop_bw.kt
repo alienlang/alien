@@ -5454,7 +5454,7 @@ private fun xaAirOptLhLoops(hdrs: Any?, hm: Any?, predsM: Any?, rn: Any?, rpo: A
     }
 }
 
-// Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+// Key string `(type + imm)` when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
 private fun xaAirOptLvBcKey(ins: Any?): Any? {
     val `as` = xaAirInstArgs(ins)
     if (xaAirOptLicmOpstr(xaAirInstOp(ins)) == "v.broadcast" &&
@@ -5462,7 +5462,7 @@ private fun xaAirOptLvBcKey(ins: Any?): Any? {
         pairp(nth(1L, `as`)) &&
         (nth(1L, `as`)).first == "imm-i" &&
         pairp(xaAirInstDsts(ins))) {
-        return (nth(1L, `as`)).toString()
+        return `as`.toString()
     } else {
         return null
     }
@@ -5499,7 +5499,8 @@ private fun xaAirOptLvBcPick(ks: Any?, cnt: Any?, fst: Any?, cap: Long, allP: An
         val k = ks.first
         val ins = fst[k]
         val nm = nth(0L, xaAirInstDsts(ins).first)
-        if (!sub.containsKey(k) && (allP != null || cnt[k] >= 2L || k == "(imm-i 0)")) {
+        if (!sub.containsKey(k) &&
+            (allP != null || cnt[k] >= 2L || nth(1L, xaAirInstArgs(ins)) == listOf("imm-i", 0L))) {
             return xaAirOptLvBcPick(
                 ks.second,
                 cnt,

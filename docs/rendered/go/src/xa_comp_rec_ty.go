@@ -677,15 +677,21 @@ func xaGtrecUnifyRm(t1 any, t2 any, rem any, subst any, n any) any {
 			}
 		} else if (pairp(dv) && alEqual(alHead(dv), "uv")) {
 			ct := xaGtrecCommonType(fs, subst, alSym("none"))
-			return xaGtypUnifyLoopN(
-				alCons(alCons("sym", dk), rem),
-				xaAvlPut(
-					xaGtypUvKey(nth(1, dv)),
-					func() any { if alEq(ct, alSym("none")) { return nil }; return ct }(),
-					subst,
-				),
-				n,
-			)
+			if ((!(alEq(ct, alSym("none")))) &&
+				(!(ct == nil)) &&
+				alTruthy(xaGtypOccursP(nth(1, dv), []any{ct}, subst))) {
+				return alCons(nil, subst)
+			} else {
+				return xaGtypUnifyLoopN(
+					alCons(alCons("sym", dk), rem),
+					xaAvlPut(
+						xaGtypUvKey(nth(1, dv)),
+						func() any { if alEq(ct, alSym("none")) { return nil }; return ct }(),
+						subst,
+					),
+					n,
+				)
+			}
 		} else {
 			return xaGtypUnifyLoopN(alCons(alCons("sym", dk), xaGtrecPushToOne(fs, dv, rem)), subst, n)
 		}

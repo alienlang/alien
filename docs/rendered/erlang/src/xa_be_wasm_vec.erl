@@ -2640,6 +2640,7 @@ xa_be_wasm_tree_multieval_p(Op, Dty) ->
         (Op =:= "v.f16.widen") orelse
         (Op =:= "v.f16.narrow") orelse
         (Op =:= "v.sdot") orelse
+        (Op =:= "v.umulhs") orelse
         (Op =:= "v.reduce") orelse
         (Op =:= "l.fmin") orelse
         (Op =:= "l.fmax") orelse

@@ -800,7 +800,12 @@ func xaAirRtW1sRtGcRunPreambleStmts(acrPoolP any) any {
 			[]any{
 				alSym("if"),
 				[]any{alSym("!="), []any{alSym("call"), "rt_pal_darwin_reuse_all"}, 0},
-				[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("tc-store"), alSym("is-major"), 0},
+					[]any{alSym("call-void"), "rt_gc_oom"},
+					[]any{alSym("ret")},
+				},
 			},
 		},
 	}, append(
@@ -6134,6 +6139,19 @@ func xaAirRtW1sGcArenaRoutinesBPart09() any {
 					alSym("if"),
 					[]any{alSym("=="), []any{alSym("and"), alSym("rs"), 1}, 0},
 					[]any{alSym("ret")},
+				},
+				[]any{
+					alSym("impl"),
+					[]any{
+						alSym("apple"),
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 73792}},
+							0,
+							0,
+						},
+					},
 				},
 				[]any{alSym("tc-store"), alSym("old-alt-start"), 0},
 				[]any{alSym("tc-store"), alSym("old-alt-end"), 0},

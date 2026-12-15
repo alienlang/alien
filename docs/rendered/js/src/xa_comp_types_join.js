@@ -2760,7 +2760,8 @@ function xaGtypPutInferredSlot(t0, m0, dyn, strictP) {
   if (al_equal(m0, "__het__")) {
     return cons("__het__", dyn);
   } else if ((al_truthy(xaGtypOpenUvP(dm)) && (al_truthy(xaGtypJaP(t0)) || al_truthy(xaGtypEaP(t0))))) {
-    return cons(t0, cons(xaAvlPut(xaGtypUvKey(nth(1n, dm)), t0, subst), tail(dyn)));
+    const s1 = xaGtypBindJaSafe(nth(1n, dm), t0, subst);
+    return cons(xaGtypDerefRaw(dm, s1), cons(s1, tail(dyn)));
   } else if (al_truthy(xaGtypJaWashP(t0, m0, subst))) {
     const jr = xaGtypJoin2Strict(t0, m0, dyn, true);
     if (((head(jr) === null) || al_truthy(xaGtypJaP(head(jr))))) {

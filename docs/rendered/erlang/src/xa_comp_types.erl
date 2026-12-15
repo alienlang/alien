@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 181 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_num_base_mono_p/1, xa_typ_num_res_mono/2, xa_typ_int_lit_type/1, xa_typ_quote_type/1, xa_typ_scalar_pred_target/1, xa_typ_f64_test_vars/5, xa_typ_pred_refine_one/2, xa_typ_pred_refine_nt/2, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/6, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_ann_num_name/2, xa_typ_ann_widen/2, xa_typ_eval_let/5, xa_typ_eval_mty_marker/4, xa_typ_mfld_call/2, xa_typ_mfld_hint/3, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_int_lit_type/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin_k/3, xa_gtyp_or_lim/0, xa_gtyp_or_budget_err/1, xa_gtyp_mk_or_k_in/3, xa_gtyp_mk_or_in/2, xa_gtyp_mk_or_k/2, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_sym_type/2, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_tm_own_tmap/1, xa_gtyp_raw_list/4, xa_gtyp_fresh_tmap_loop/5, xa_gtyp_fresh_tmap_walk/7, xa_gtyp_lr_key/1, xa_gtyp_lr_plain/1, xa_gtyp_lr_get/2, xa_gtyp_lr_plain_list/2, xa_gtyp_lr_roots/1, xa_gtyp_fresh_lr_loop/5, xa_gtyp_lr_push/3, xa_gtyp_gen_app_tm/2, xa_gtyp_lr_push_targs/5, xa_gtyp_tparam_role/3, xa_gtyp_tm_role_items/1, xa_gtyp_trole_key/2, xa_gtyp_trole_loop/6, xa_gtyp_trole_targs/10, xa_gtyp_lr_slot_p/2, xa_gtyp_lr_term/2, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref_raw/2, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk_in/3, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_mk_h/3, xa_gtyp_het_obl/1, xa_gtyp_het_obl_collect/3, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_own_obl/2, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1]).
+-export([xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_num_base_mono_p/1, xa_typ_num_res_mono/2, xa_typ_int_lit_type/1, xa_typ_quote_type/1, xa_typ_scalar_pred_target/1, xa_typ_f64_test_vars/5, xa_typ_pred_refine_one/2, xa_typ_pred_refine_nt/2, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_nullary_adt_literal/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/6, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_ann_num_name/2, xa_typ_ann_widen/2, xa_typ_eval_let/5, xa_typ_eval_mty_marker/4, xa_typ_mfld_call/2, xa_typ_mfld_hint/3, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_strbuf_update_p/2, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_int_lit_type/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin_k/3, xa_gtyp_or_lim/0, xa_gtyp_or_budget_err/1, xa_gtyp_mk_or_k_in/3, xa_gtyp_mk_or_in/2, xa_gtyp_mk_or_k/2, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_eff_add_uniq/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_chk_eff_var_names/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_sym_type/2, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_tm_own_tmap/1, xa_gtyp_raw_list/4, xa_gtyp_fresh_tmap_loop/5, xa_gtyp_fresh_tmap_walk/7, xa_gtyp_lr_key/1, xa_gtyp_lr_plain/1, xa_gtyp_lr_get/2, xa_gtyp_lr_plain_list/2, xa_gtyp_lr_roots/1, xa_gtyp_fresh_lr_loop/5, xa_gtyp_lr_push/3, xa_gtyp_gen_app_tm/2, xa_gtyp_lr_push_targs/5, xa_gtyp_tparam_role/3, xa_gtyp_tm_role_items/1, xa_gtyp_trole_key/2, xa_gtyp_trole_loop/6, xa_gtyp_trole_targs/10, xa_gtyp_lr_slot_p/2, xa_gtyp_lr_term/2, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref_raw/2, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk_in/3, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/5, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_mk_h/3, xa_gtyp_het_obl/1, xa_gtyp_het_obl_collect/3, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_own_obl/2, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1]).
 
 %% Returns the tail (result-producing) expression of a `progn`/`let`/clause body list.
 xa_typ_last_expr(Xs) ->
@@ -4511,65 +4511,103 @@ xa_gtyp_resolve_eval(Tp, Subst, Kstk) ->
         false -> xa_gtyp_resolve_ev(Tp, Subst, Kstk, 0)
     end.
 
+%% Unwinds `xa-gtyp-resolve-ev` past an overflowing `"ja"` leaf back to its outermost frame, collapsing to `("ja" 'over)`.
+% local
+xa_gtyp_resolve_ja_drop(Kstk, Subst) ->
+    case (Kstk =:= nil orelse Kstk =:= []) of
+        true -> ["ja", over];
+        false ->
+            Fr = al_car(Kstk),
+            Rem = al_cdr(Kstk),
+            case ((al_car(Fr) =:= 11) andalso (al_nth(3, Fr) >= 0)) of
+                true -> xa_gtyp_resolve_cont(["ja", over], Subst, Rem, al_nth(3, Fr));
+                false -> xa_gtyp_resolve_ja_drop(Rem, Subst)
+            end
+    end.
+
 %% Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
-%% independent local budget so join provenance never inflates an enclosing type's size budget.
+%% independent local budget (`n < 0`, capped at 1024 nodes with no reset on nested `"ja"`) so join provenance neither
+%% inflates an enclosing type's size budget nor expands exponential `"ja"` DAGs.
 xa_gtyp_resolve_ev(Tp, Subst, Kstk, N) ->
-    D = xa_gtyp_deref_raw(Tp, Subst),
-    _C = xa_gtyp_size_chk_in(N, xa_gtyp_size_lim(), Subst),
-    case ((is_list(D) andalso D =/= []) andalso
-        ((al_car(D) =:= "g") orelse (al_car(D) =:= "m")) andalso
-        al_pairp(al_nth(2, D))) of
-        true -> Args = al_nth(2, D),
-        Lits = xa_nth_safe(3, D),
-        xa_gtyp_resolve_ev(
-            al_car(Args),
-            Subst,
-            al_cons([0, al_car(D), al_nth(1, D), nil, al_cdr(Args), Lits], Kstk),
-            (N + 1)
-        );
-        false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "h") andalso al_pairp(xa_nth_safe(2, D))) of
-            true -> Lits_1 = al_nth(2, D),
-            xa_gtyp_resolve_ev(
-                al_car(Lits_1),
-                Subst,
-                al_cons([8, al_nth(1, D), nil, al_cdr(Lits_1), xa_gtyp_het_obl(D)], Kstk),
-                (N + 1)
-            );
-            false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "values") andalso al_pairp(al_nth(1, D))) of
-                true -> Ts = al_nth(1, D),
-                Expl = xa_nth_safe(2, D),
-                xa_gtyp_resolve_ev(al_car(Ts), Subst, al_cons([5, nil, al_cdr(Ts), Expl], Kstk), (N + 1));
-                false -> case al_truthy(xa_gtyp_or_p(D)) of
-                    true -> Ms = al_nth(1, D),
+    case (N < -1024) of
+        true -> xa_gtyp_resolve_ja_drop(Kstk, Subst);
+        false ->
+            D = xa_gtyp_deref_raw(Tp, Subst),
+            _C = case (N >= 0) of
+                true -> xa_gtyp_size_chk_in(N, xa_gtyp_size_lim(), Subst);
+                false -> true
+            end,
+            N1 = case (N < 0) of
+                true -> al_wrap((N - 1));
+                false -> al_wrap((N + 1))
+            end,
+            case ((is_list(D) andalso D =/= []) andalso
+                ((al_car(D) =:= "g") orelse (al_car(D) =:= "m")) andalso
+                al_pairp(al_nth(2, D))) of
+                true -> Args = al_nth(2, D),
+                Lits = xa_nth_safe(3, D),
+                xa_gtyp_resolve_ev(
+                    al_car(Args),
+                    Subst,
+                    al_cons([0, al_car(D), al_nth(1, D), nil, al_cdr(Args), Lits], Kstk),
+                    N1
+                );
+                false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "h") andalso al_pairp(xa_nth_safe(2, D))) of
+                    true -> Lits_1 = al_nth(2, D),
                     xa_gtyp_resolve_ev(
-                        al_car(Ms),
+                        al_car(Lits_1),
                         Subst,
-                        al_cons([9, nil, al_cdr(Ms), xa_nth_safe(2, D)], Kstk),
-                        (N + 1)
+                        al_cons([8, al_nth(1, D), nil, al_cdr(Lits_1), xa_gtyp_het_obl(D)], Kstk),
+                        N1
                     );
-                    false -> case (al_truthy(xa_gtyp_ja_p(D)) andalso al_pairp(al_nth(1, D))) of
-                        true -> Ms_1 = al_nth(1, D),
-                        xa_gtyp_resolve_ev(al_car(Ms_1), Subst, al_cons([11, nil, al_cdr(Ms_1), (N + 1)], Kstk), 0);
-                        false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "?")) of
-                            true -> xa_gtyp_resolve_ev(al_nth(1, D), Subst, al_cons([6, xa_nth_safe(2, D)], Kstk), (N + 1));
-                            false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "fn")) of
-                                true -> Fps = al_nth(1, D),
-                                Fret = al_nth(2, D),
-                                Feff = xa_gtyp_fn_eff(D),
-                                case (Fps =:= nil orelse Fps =:= []) of
-                                    true -> xa_gtyp_resolve_ev(Fret, Subst, al_cons([2, nil, Feff], Kstk), (N + 1));
-                                    false -> xa_gtyp_resolve_ev(al_car(Fps), Subst, al_cons([1, nil, al_cdr(Fps), Fret, Feff], Kstk), (N + 1))
-                                end;
-                                false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "u")) of
-                                    true -> xa_gtyp_resolve_ev(al_nth(1, D), Subst, al_cons([3, al_nth(2, D)], Kstk), (N + 1));
-                                    false -> case al_truthy(xa_gtyp_vn_p(D)) of
-                                        true -> xa_gtyp_resolve_ev(
-                                            al_nth(2, D),
-                                            Subst,
-                                            al_cons([10, al_nth(1, D), xa_vecn_resolve_len(al_nth(3, D), Subst), xa_nth_safe(4, D)], Kstk),
-                                            (N + 1)
-                                        );
-                                        false -> xa_gtyp_resolve_cont(D, Subst, Kstk, (N + 1))
+                    false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "values") andalso al_pairp(al_nth(1, D))) of
+                        true -> Ts = al_nth(1, D),
+                        Expl = xa_nth_safe(2, D),
+                        xa_gtyp_resolve_ev(al_car(Ts), Subst, al_cons([5, nil, al_cdr(Ts), Expl], Kstk), N1);
+                        false -> case al_truthy(xa_gtyp_or_p(D)) of
+                            true -> Ms = al_nth(1, D),
+                            xa_gtyp_resolve_ev(al_car(Ms), Subst, al_cons([9, nil, al_cdr(Ms), xa_nth_safe(2, D)], Kstk), N1);
+                            false -> case (al_truthy(xa_gtyp_ja_p(D)) andalso al_pairp(al_nth(1, D))) of
+                                true -> Ms_1 = al_nth(1, D),
+                                xa_gtyp_resolve_ev(
+                                    al_car(Ms_1),
+                                    Subst,
+                                    al_cons([
+                                        11,
+                                        nil,
+                                        al_cdr(Ms_1),
+                                        case (N < 0) of
+                                            true -> -1;
+                                            false -> N1
+                                        end
+                                    ], Kstk),
+                                    case (N < 0) of
+                                        true -> N1;
+                                        false -> -1
+                                    end
+                                );
+                                false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "?")) of
+                                    true -> xa_gtyp_resolve_ev(al_nth(1, D), Subst, al_cons([6, xa_nth_safe(2, D)], Kstk), N1);
+                                    false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "fn")) of
+                                        true -> Fps = al_nth(1, D),
+                                        Fret = al_nth(2, D),
+                                        Feff = xa_gtyp_fn_eff(D),
+                                        case (Fps =:= nil orelse Fps =:= []) of
+                                            true -> xa_gtyp_resolve_ev(Fret, Subst, al_cons([2, nil, Feff], Kstk), N1);
+                                            false -> xa_gtyp_resolve_ev(al_car(Fps), Subst, al_cons([1, nil, al_cdr(Fps), Fret, Feff], Kstk), N1)
+                                        end;
+                                        false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "u")) of
+                                            true -> xa_gtyp_resolve_ev(al_nth(1, D), Subst, al_cons([3, al_nth(2, D)], Kstk), N1);
+                                            false -> case al_truthy(xa_gtyp_vn_p(D)) of
+                                                true -> xa_gtyp_resolve_ev(
+                                                    al_nth(2, D),
+                                                    Subst,
+                                                    al_cons([10, al_nth(1, D), xa_vecn_resolve_len(al_nth(3, D), Subst), xa_nth_safe(4, D)], Kstk),
+                                                    N1
+                                                );
+                                                false -> xa_gtyp_resolve_cont(D, Subst, Kstk, N1)
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -4577,7 +4615,6 @@ xa_gtyp_resolve_ev(Tp, Subst, Kstk, N) ->
                     end
                 end
             end
-        end
     end.
 
 %% Continuation step of `xa-gtyp-resolve-eval` rebuilding resolved `"g"`, `"h"`, `"values"`, `"?"`, `"fn"`, and `"u"` terms.
@@ -4703,15 +4740,19 @@ xa_gtyp_resolve_cont(Val, Subst, Kstk, N) ->
                                                     false -> case (Kind =:= 11) of
                                                         true -> Ndone_5 = al_cons(Val, al_nth(1, Fr)),
                                                         Todo_5 = al_nth(2, Fr),
+                                                        On = al_nth(3, Fr),
                                                         case (Todo_5 =:= nil orelse Todo_5 =:= []) of
-                                                            true -> xa_gtyp_resolve_cont(xa_gtyp_mk_ja(lists:reverse(Ndone_5)), Subst, Rem, al_nth(3, Fr));
-                                                            false ->
-                                                                xa_gtyp_resolve_ev(
-                                                                    al_car(Todo_5),
+                                                            true ->
+                                                                xa_gtyp_resolve_cont(
+                                                                    xa_gtyp_mk_ja(lists:reverse(Ndone_5)),
                                                                     Subst,
-                                                                    al_cons([11, Ndone_5, al_cdr(Todo_5), al_nth(3, Fr)], Rem),
-                                                                    N
-                                                                )
+                                                                    Rem,
+                                                                    case (On < 0) of
+                                                                        true -> N;
+                                                                        false -> On
+                                                                    end
+                                                                );
+                                                            false -> xa_gtyp_resolve_ev(al_car(Todo_5), Subst, al_cons([11, Ndone_5, al_cdr(Todo_5), On], Rem), N)
                                                         end;
                                                         false -> Ndone_6 = al_cons(Val, al_nth(2, Fr)),
                                                         Todo_6 = al_nth(3, Fr),
@@ -4935,23 +4976,43 @@ xa_gtyp_fmt_cont_n(Val, Subst, Kstk, N) ->
             end
     end.
 
-%% Explicit-stack occurs check preventing cyclic/infinite unification bindings (bounded by 4x `xa-gtyp-size-lim` nodes).
+%% Explicit-stack occurs check preventing cyclic/infinite unification bindings (including through `"ja"` provenance),
+%% deduplicating bound variables via `seen` and bounded by 4x `xa-gtyp-size-lim` nodes.
 xa_gtyp_occurs_p(Uid, Stk, Subst) ->
-    xa_gtyp_occurs_n(Uid, Stk, Subst, 0).
+    xa_gtyp_occurs_n(Uid, Stk, Subst, 0, nil).
 
-%% Worker of `xa-gtyp-occurs-p` threading the visited-node count `n`.
-xa_gtyp_occurs_n(Uid, Stk, Subst, N) ->
+%% Worker of `xa-gtyp-occurs-p` threading the visited-node count `n` and visited bound-variable set `seen`.
+xa_gtyp_occurs_n(Uid, Stk, Subst, N, Seen) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
-            T0 = xa_gtyp_deref(al_car(Stk), Subst),
+            T0 = al_car(Stk),
             Rem = al_cdr(Stk),
-            N1 = (N + 1),
-            _C = xa_gtyp_size_chk(N1, (4 * xa_gtyp_size_lim())),
+            N1 = al_wrap((N + 1)),
+            _C = xa_gtyp_size_chk_in(N1, (4 * xa_gtyp_size_lim()), Subst),
             case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "uv")) of
-                true -> case (al_nth(1, T0) =:= Uid) of
+                true -> Id = al_nth(1, T0),
+                case (Id =:= Uid) of
                     true -> true;
-                    false -> xa_gtyp_occurs_n(Uid, Rem, Subst, N1)
+                    false -> case (Subst =:= nil orelse Subst =:= []) of
+                        true -> xa_gtyp_occurs_n(Uid, Rem, Subst, N1, Seen);
+                        false -> Key = xa_gtyp_uv_key(Id),
+                        case (al_truthy(xa_sb_has_p(Key, Seen)) orelse al_null(maps:is_key(Key, Subst))) of
+                            true -> xa_gtyp_occurs_n(Uid, Rem, Subst, N1, Seen);
+                            false ->
+                                V = maps:get(Key, Subst, nil),
+                                xa_gtyp_occurs_n(
+                                    Uid,
+                                    case (V =:= nil orelse V =:= []) of
+                                        true -> Rem;
+                                        false -> al_cons(V, Rem)
+                                    end,
+                                    Subst,
+                                    N1,
+                                    xa_avl_put(Key, true, Seen)
+                                )
+                        end
+                    end
                 end;
                 false -> case ((is_list(T0) andalso T0 =/= []) andalso ((al_car(T0) =:= "g") orelse (al_car(T0) =:= "m"))) of
                     true -> S1 = xa_rev_prepend(al_nth(2, T0), Rem),
@@ -4960,7 +5021,7 @@ xa_gtyp_occurs_n(Uid, Stk, Subst, N) ->
                         true -> xa_rev_prepend(Lits, S1);
                         false -> S1
                     end,
-                    xa_gtyp_occurs_n(Uid, S2, Subst, N1);
+                    xa_gtyp_occurs_n(Uid, S2, Subst, N1, Seen);
                     false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "h")) of
                         true -> Lits_1 = xa_nth_safe(2, T0),
                         xa_gtyp_occurs_n(
@@ -4970,23 +5031,27 @@ xa_gtyp_occurs_n(Uid, Stk, Subst, N) ->
                                 false -> Rem
                             end,
                             Subst,
-                            N1
+                            N1,
+                            Seen
                         );
                         false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "values")) of
-                            true -> xa_gtyp_occurs_n(Uid, xa_rev_prepend(al_nth(1, T0), Rem), Subst, N1);
+                            true -> xa_gtyp_occurs_n(Uid, xa_rev_prepend(al_nth(1, T0), Rem), Subst, N1, Seen);
                             false -> case al_truthy(xa_gtyp_or_p(T0)) of
-                                true -> xa_gtyp_occurs_n(Uid, xa_rev_prepend(al_nth(1, T0), Rem), Subst, N1);
-                                false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "?")) of
-                                    true -> xa_gtyp_occurs_n(Uid, al_cons(al_nth(1, T0), Rem), Subst, N1);
-                                    false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "fn")) of
-                                        true -> xa_gtyp_occurs_n(Uid, al_cons(al_nth(2, T0), xa_rev_prepend(al_nth(1, T0), Rem)), Subst, N1);
-                                        false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "u")) of
-                                            true -> xa_gtyp_occurs_n(Uid, [al_nth(1, T0) | al_cons(al_nth(2, T0), Rem)], Subst, N1);
-                                            false -> case al_truthy(xa_gtyp_vn_p(T0)) of
-                                                true -> xa_gtyp_occurs_n(Uid, [al_nth(2, T0) | al_cons(al_nth(3, T0), Rem)], Subst, N1);
-                                                false -> case al_truthy(xa_vlin_p(T0)) of
-                                                    true -> xa_gtyp_occurs_n(Uid, xa_ffi_cstr_saved_regs(al_nth(2, T0), Rem), Subst, N1);
-                                                    false -> xa_gtyp_occurs_n(Uid, Rem, Subst, N1)
+                                true -> xa_gtyp_occurs_n(Uid, xa_rev_prepend(al_nth(1, T0), Rem), Subst, N1, Seen);
+                                false -> case (al_truthy(xa_gtyp_ja_p(T0)) andalso al_pairp(al_nth(1, T0))) of
+                                    true -> xa_gtyp_occurs_n(Uid, xa_rev_prepend(al_nth(1, T0), Rem), Subst, N1, Seen);
+                                    false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "?")) of
+                                        true -> xa_gtyp_occurs_n(Uid, al_cons(al_nth(1, T0), Rem), Subst, N1, Seen);
+                                        false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "fn")) of
+                                            true -> xa_gtyp_occurs_n(Uid, al_cons(al_nth(2, T0), xa_rev_prepend(al_nth(1, T0), Rem)), Subst, N1, Seen);
+                                            false -> case ((is_list(T0) andalso T0 =/= []) andalso (al_car(T0) =:= "u")) of
+                                                true -> xa_gtyp_occurs_n(Uid, [al_nth(1, T0) | al_cons(al_nth(2, T0), Rem)], Subst, N1, Seen);
+                                                false -> case al_truthy(xa_gtyp_vn_p(T0)) of
+                                                    true -> xa_gtyp_occurs_n(Uid, [al_nth(2, T0) | al_cons(al_nth(3, T0), Rem)], Subst, N1, Seen);
+                                                    false -> case al_truthy(xa_vlin_p(T0)) of
+                                                        true -> xa_gtyp_occurs_n(Uid, xa_ffi_cstr_saved_regs(al_nth(2, T0), Rem), Subst, N1, Seen);
+                                                        false -> xa_gtyp_occurs_n(Uid, Rem, Subst, N1, Seen)
+                                                    end
                                                 end
                                             end
                                         end

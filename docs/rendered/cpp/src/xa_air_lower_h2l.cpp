@@ -1634,26 +1634,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     const auto fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn));
     const auto sm_bs = al_if(((mask & int64_t{4}) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, xa_air_fn_blkidx(fn)); });
-    const auto bs1 = al_if(al_is_null(sm_bs), [&]() { return blocks; }, [&]() { return sm_bs; });
-    const auto fn1 = [&]() -> AlVal {
-      if (al_is_null(sm_bs)) {
-        return fn;
-      } else {
-        return xa_air_mk_fn(
-          xa_air_fn_name(fn),
-          xa_air_fn_params(fn),
-          xa_air_fn_rets(fn),
-          xa_air_fn_effects(fn),
-          xa_air_fn_caps(fn),
-          bs1,
-          xa_air_fn_valtbl(fn),
-          xa_air_fn_valord(fn),
-          xa_air_fn_blkidx(fn),
-          xa_air_fn_attrs(fn)
-        );
-      }
-    }();
-    const auto fx_in1 = al_if((al_is_null(sm_bs) || (!((mask & int64_t{3}) == int64_t{3}))), [&]() { return fx_in; }, [&]() { return xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn)); });
+    const auto fn1 = al_if(al_is_null(sm_bs), [&]() { return fn; }, [&]() { return xa_air_opt_rebuild_fn_bi(fn, sm_bs, xa_air_fn_blkidx(fn)); });
+    const auto bs1 = xa_air_fn_blocks(fn1);
+    const auto fx_in1 = al_if((al_is_null(sm_bs) || (!((mask & int64_t{3}) == int64_t{3}))), [&]() { return fx_in; }, [&]() { return xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn1)); });
     const auto tm = [&]() -> AlVal {
       if (!((mask & int64_t{3}) == int64_t{3})) {
         return AlMap{};
@@ -1664,22 +1647,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
     }();
     const auto tb = al_if((al_len(tm) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_blks(bs1, int64_t{0}, nb, tm, nullptr, nullptr); });
-    const auto nbs = al_if(al_is_null(tb), [&]() { return sm_bs; }, [&]() { return tb; });
-    if (al_is_null(nbs)) {
-      return fn;
-    } else {
+    if (!al_is_null(tb)) {
       return xa_air_mk_fn(
-        xa_air_fn_name(fn),
-        xa_air_fn_params(fn),
-        xa_air_fn_rets(fn),
-        xa_air_fn_effects(fn),
-        xa_air_fn_caps(fn),
-        nbs,
-        xa_air_fn_valtbl(fn),
-        xa_air_fn_valord(fn),
-        xa_air_fn_blkidx(fn),
-        xa_air_fn_attrs(fn)
+        xa_air_fn_name(fn1),
+        xa_air_fn_params(fn1),
+        xa_air_fn_rets(fn1),
+        xa_air_fn_effects(fn1),
+        xa_air_fn_caps(fn1),
+        tb,
+        xa_air_fn_valtbl(fn1),
+        xa_air_fn_valord(fn1),
+        xa_air_fn_blkidx(fn1),
+        xa_air_fn_attrs(fn1)
       );
+    } else if (!al_is_null(sm_bs)) {
+      return fn1;
+    } else {
+      return fn;
     }
   }
 }

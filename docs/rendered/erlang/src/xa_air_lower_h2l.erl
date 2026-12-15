@@ -935,29 +935,14 @@ xa_air_l_r1w_fn(Fn) ->
                 true -> nil;
                 false -> xa_air_l_r1w_sarmul_run(Blocks, Nb, FxIn, xa_air_fn_blkidx(Fn))
             end,
-            Bs1 = case (SmBs =:= nil orelse SmBs =:= []) of
-                true -> Blocks;
-                false -> SmBs
-            end,
             Fn1 = case (SmBs =:= nil orelse SmBs =:= []) of
                 true -> Fn;
-                false ->
-                    xa_air_mk_fn(
-                        xa_air_fn_name(Fn),
-                        xa_air_fn_params(Fn),
-                        xa_air_fn_rets(Fn),
-                        xa_air_fn_effects(Fn),
-                        xa_air_fn_caps(Fn),
-                        Bs1,
-                        xa_air_fn_valtbl(Fn),
-                        xa_air_fn_valord(Fn),
-                        xa_air_fn_blkidx(Fn),
-                        xa_air_fn_attrs(Fn)
-                    )
+                false -> xa_air_opt_rebuild_fn_bi(Fn, SmBs, xa_air_fn_blkidx(Fn))
             end,
+            Bs1 = xa_air_fn_blocks(Fn1),
             FxIn1 = case ((SmBs =:= nil orelse SmBs =:= []) orelse (not ((Mask band 3) =:= 3))) of
                 true -> FxIn;
-                false -> xa_air_l_r1w_fx_run(Bs1, Nb, xa_air_fn_blkidx(Fn))
+                false -> xa_air_l_r1w_fx_run(Bs1, Nb, xa_air_fn_blkidx(Fn1))
             end,
             Tm = case (not ((Mask band 3) =:= 3)) of
                 true -> #{};
@@ -970,25 +955,23 @@ xa_air_l_r1w_fn(Fn) ->
                 true -> nil;
                 false -> xa_air_l_r1w_blks(Bs1, 0, Nb, Tm, nil, nil)
             end,
-            Nbs = case (Tb =:= nil orelse Tb =:= []) of
-                true -> SmBs;
-                false -> Tb
-            end,
-            case (Nbs =:= nil orelse Nbs =:= []) of
-                true -> Fn;
-                false ->
-                    xa_air_mk_fn(
-                        xa_air_fn_name(Fn),
-                        xa_air_fn_params(Fn),
-                        xa_air_fn_rets(Fn),
-                        xa_air_fn_effects(Fn),
-                        xa_air_fn_caps(Fn),
-                        Nbs,
-                        xa_air_fn_valtbl(Fn),
-                        xa_air_fn_valord(Fn),
-                        xa_air_fn_blkidx(Fn),
-                        xa_air_fn_attrs(Fn)
-                    )
+            case (not (Tb =:= nil orelse Tb =:= [])) of
+                true -> xa_air_mk_fn(
+                    xa_air_fn_name(Fn1),
+                    xa_air_fn_params(Fn1),
+                    xa_air_fn_rets(Fn1),
+                    xa_air_fn_effects(Fn1),
+                    xa_air_fn_caps(Fn1),
+                    Tb,
+                    xa_air_fn_valtbl(Fn1),
+                    xa_air_fn_valord(Fn1),
+                    xa_air_fn_blkidx(Fn1),
+                    xa_air_fn_attrs(Fn1)
+                );
+                false -> case (not (SmBs =:= nil orelse SmBs =:= [])) of
+                    true -> Fn1;
+                    false -> Fn
+                end
             end
     end.
 

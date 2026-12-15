@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1093,39 +1093,54 @@ pub fn xa_gtyp_inst_poly_eval(tp: Val, min_gid: Val, uvmap: Val, kstk: Val, gid:
 
 /// Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
 pub fn xa_gtyp_has_uv_ge_p(stk: Val, min_gid: Val, subst: Val) -> Val {
+    xa_gtyp_has_uv_ge_loop(stk, min_gid, subst, None)
+}
+
+/// Worker of `xa-gtyp-has-uv-ge-p` deduplicating bound variables via `seen` so shared UV DAGs stay linear-time.
+// local
+fn xa_gtyp_has_uv_ge_loop(stk: Val, min_gid: Val, subst: Val, seen: Val) -> Val {
     if stk.is_none() {
         None
     } else {
-        let t0 = xa_gtyp_deref_raw(head(stk), subst);
+        let t0 = head(stk);
         let rem = tail(stk);
         if (pairp(t0) && (head(t0) == "uv")) {
-            if (nth(1, t0) >= min_gid) {
+            let id = nth(1, t0);
+            if (al_truthy(&(subst)) && subst.contains_key(xa_gtyp_uv_key(id))) {
+                let key = xa_gtyp_uv_key(id);
+                if al_truthy(&(xa_sb_has_p(key, seen))) {
+                    xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen)
+                } else {
+                    let v = subst.get(key);
+                    xa_gtyp_has_uv_ge_loop((if v.is_none() { rem } else { cons(v, rem) }), min_gid, subst, xa_avl_put(key, true, seen))
+                }
+            } else if (id >= min_gid) {
                 true
             } else {
-                xa_gtyp_has_uv_ge_p(rem, min_gid, subst)
+                xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen)
             }
         } else if (pairp(t0) && ((head(t0) == "g") || (head(t0) == "m"))) {
-            xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(2, t0), rem), min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(2, t0), rem), min_gid, subst, seen)
         } else if (pairp(t0) && (head(t0) == "values")) {
-            xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(1, t0), rem), min_gid, subst, seen)
         } else if al_truthy(&(xa_gtyp_or_p(t0))) {
-            xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(1, t0), rem), min_gid, subst, seen)
         } else if (al_truthy(&(xa_gtyp_ja_p(t0))) && pairp(nth(1, t0))) {
-            xa_gtyp_has_uv_ge_p(xa_rev_prepend(nth(1, t0), rem), min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(xa_rev_prepend(nth(1, t0), rem), min_gid, subst, seen)
         } else if (pairp(t0) && (head(t0) == "?")) {
-            xa_gtyp_has_uv_ge_p(cons(nth(1, t0), rem), min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(cons(nth(1, t0), rem), min_gid, subst, seen)
         } else if (pairp(t0) && (head(t0) == "fn")) {
-            xa_gtyp_has_uv_ge_p(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(cons(nth(2, t0), xa_rev_prepend(nth(1, t0), rem)), min_gid, subst, seen)
         } else if (pairp(t0) && (head(t0) == "u")) {
-            xa_gtyp_has_uv_ge_p(cons(nth(1, t0), cons(nth(2, t0), rem)), min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(cons(nth(1, t0), cons(nth(2, t0), rem)), min_gid, subst, seen)
         } else if al_truthy(&(xa_gtyp_vn_p(t0))) {
             if al_truthy(&(xa_vlu_len_has_uv_ge_p(nth(3, t0), min_gid, subst))) {
                 true
             } else {
-                xa_gtyp_has_uv_ge_p(cons(nth(2, t0), rem), min_gid, subst)
+                xa_gtyp_has_uv_ge_loop(cons(nth(2, t0), rem), min_gid, subst, seen)
             }
         } else {
-            xa_gtyp_has_uv_ge_p(rem, min_gid, subst)
+            xa_gtyp_has_uv_ge_loop(rem, min_gid, subst, seen)
         }
     }
 }

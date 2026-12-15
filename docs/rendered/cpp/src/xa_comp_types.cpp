@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -218,6 +218,12 @@ template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) + AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -489,7 +495,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_gtyp_resolve_cont(auto val, auto subst, auto kstk, auto n);
 [[nodiscard]] AlVal xa_gtyp_fmt_eval_n(auto tp, auto subst, auto kstk, auto n);
 [[nodiscard]] AlVal xa_gtyp_fmt_cont_n(auto val, auto subst, auto kstk, auto n);
-[[nodiscard]] AlVal xa_gtyp_occurs_n(auto uid, auto stk, auto subst, auto n);
+[[nodiscard]] AlVal xa_gtyp_occurs_n(auto uid, auto stk, auto subst, auto n, auto seen);
 [[nodiscard]] AlVal xa_gtyp_mk_h(auto ctor, auto ds, auto obl);
 [[nodiscard]] AlVal xa_gtyp_het_obl(auto h);
 [[nodiscard]] AlVal xa_gtyp_het_obl_collect(auto ts, auto subst, auto acc);
@@ -5211,102 +5217,124 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Unwinds `xa-gtyp-resolve-ev` past an overflowing `"ja"` leaf back to its outermost frame, collapsing to `("ja" 'over)`.
+// local
+[[nodiscard]] AlVal xa_gtyp_resolve_ja_drop(auto kstk, auto subst) {
+  if (al_is_null(kstk)) {
+    return al_list("ja", al_sym("over"));
+  } else {
+    const auto fr = al_head(kstk);
+    const auto rem = al_tail(kstk);
+    if (al_equal(al_head(fr), int64_t{11}) && (al_nth(int64_t{3}, fr) >= int64_t{0})) {
+      return xa_gtyp_resolve_cont(al_list("ja", al_sym("over")), subst, rem, al_nth(int64_t{3}, fr));
+    } else {
+      return xa_gtyp_resolve_ja_drop(rem, subst);
+    }
+  }
+}
+
 /// Worker of `xa-gtyp-resolve-eval` threading the visited-node count `n`; `"ja"` leaves resolve their members under an
-/// independent local budget so join provenance never inflates an enclosing type's size budget.
+/// independent local budget (`n < 0`, capped at 1024 nodes with no reset on nested `"ja"`) so join provenance neither
+/// inflates an enclosing type's size budget nor expands exponential `"ja"` DAGs.
 [[nodiscard]] AlVal xa_gtyp_resolve_ev(auto tp, auto subst, auto kstk, auto n) {
-  const auto d = xa_gtyp_deref_raw(tp, subst);
-  [[maybe_unused]] const auto _c = xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst);
-  if (al_is_pair(d) &&
-    (al_equal(al_head(d), "g") || al_equal(al_head(d), "m")) &&
-    al_is_pair(al_nth(int64_t{2}, d))) {
-    const auto args = al_nth(int64_t{2}, d);
-    const auto lits = xa_nth_safe(int64_t{3}, d);
-    return xa_gtyp_resolve_ev(
-      al_head(args),
-      subst,
-      al_cons(al_list(int64_t{0}, al_head(d), al_nth(int64_t{1}, d), nullptr, al_tail(args), lits), kstk),
-      (n + int64_t{1})
-    );
-  } else if (al_is_pair(d) && al_equal(al_head(d), "h") && al_is_pair(xa_nth_safe(int64_t{2}, d))) {
-    const auto lits = al_nth(int64_t{2}, d);
-    return xa_gtyp_resolve_ev(
-      al_head(lits),
-      subst,
-      al_cons(al_list(int64_t{8}, al_nth(int64_t{1}, d), nullptr, al_tail(lits), xa_gtyp_het_obl(d)), kstk),
-      (n + int64_t{1})
-    );
-  } else if (al_is_pair(d) && al_equal(al_head(d), "values") && al_is_pair(al_nth(int64_t{1}, d))) {
-    const auto ts = al_nth(int64_t{1}, d);
-    const auto expl = xa_nth_safe(int64_t{2}, d);
-    return xa_gtyp_resolve_ev(
-      al_head(ts),
-      subst,
-      al_cons(al_list(int64_t{5}, nullptr, al_tail(ts), expl), kstk),
-      (n + int64_t{1})
-    );
-  } else if (al_truthy(xa_gtyp_or_p(d))) {
-    const auto ms = al_nth(int64_t{1}, d);
-    return xa_gtyp_resolve_ev(
-      al_head(ms),
-      subst,
-      al_cons(al_list(int64_t{9}, nullptr, al_tail(ms), xa_nth_safe(int64_t{2}, d)), kstk),
-      (n + int64_t{1})
-    );
-  } else if (al_truthy(xa_gtyp_ja_p(d)) && al_is_pair(al_nth(int64_t{1}, d))) {
-    const auto ms = al_nth(int64_t{1}, d);
-    return xa_gtyp_resolve_ev(
-      al_head(ms),
-      subst,
-      al_cons(al_list(int64_t{11}, nullptr, al_tail(ms), (n + int64_t{1})), kstk),
-      int64_t{0}
-    );
-  } else if (al_is_pair(d) && al_equal(al_head(d), "?")) {
-    return xa_gtyp_resolve_ev(
-      al_nth(int64_t{1}, d),
-      subst,
-      al_cons(al_list(int64_t{6}, xa_nth_safe(int64_t{2}, d)), kstk),
-      (n + int64_t{1})
-    );
-  } else if (al_is_pair(d) && al_equal(al_head(d), "fn")) {
-    const auto fps = al_nth(int64_t{1}, d);
-    const auto fret = al_nth(int64_t{2}, d);
-    const auto feff = xa_gtyp_fn_eff(d);
-    if (al_is_null(fps)) {
+  if (n < int64_t{-1024}) {
+    return xa_gtyp_resolve_ja_drop(kstk, subst);
+  } else {
+    const auto d = xa_gtyp_deref_raw(tp, subst);
+    [[maybe_unused]] const auto _c = al_if((n >= int64_t{0}), [&]() { return xa_gtyp_size_chk_in(n, xa_gtyp_size_lim(), subst); }, [&]() { return true; });
+    const auto n1 = al_if((n < int64_t{0}), [&]() { return al_fx_sub(n, int64_t{1}); }, [&]() { return al_fx_add(n, int64_t{1}); });
+    if (al_is_pair(d) &&
+      (al_equal(al_head(d), "g") || al_equal(al_head(d), "m")) &&
+      al_is_pair(al_nth(int64_t{2}, d))) {
+      const auto args = al_nth(int64_t{2}, d);
+      const auto lits = xa_nth_safe(int64_t{3}, d);
       return xa_gtyp_resolve_ev(
-        fret,
+        al_head(args),
         subst,
-        al_cons(al_list(int64_t{2}, nullptr, feff), kstk),
-        (n + int64_t{1})
+        al_cons(al_list(int64_t{0}, al_head(d), al_nth(int64_t{1}, d), nullptr, al_tail(args), lits), kstk),
+        n1
+      );
+    } else if (al_is_pair(d) && al_equal(al_head(d), "h") && al_is_pair(xa_nth_safe(int64_t{2}, d))) {
+      const auto lits = al_nth(int64_t{2}, d);
+      return xa_gtyp_resolve_ev(
+        al_head(lits),
+        subst,
+        al_cons(al_list(int64_t{8}, al_nth(int64_t{1}, d), nullptr, al_tail(lits), xa_gtyp_het_obl(d)), kstk),
+        n1
+      );
+    } else if (al_is_pair(d) && al_equal(al_head(d), "values") && al_is_pair(al_nth(int64_t{1}, d))) {
+      const auto ts = al_nth(int64_t{1}, d);
+      const auto expl = xa_nth_safe(int64_t{2}, d);
+      return xa_gtyp_resolve_ev(
+        al_head(ts),
+        subst,
+        al_cons(al_list(int64_t{5}, nullptr, al_tail(ts), expl), kstk),
+        n1
+      );
+    } else if (al_truthy(xa_gtyp_or_p(d))) {
+      const auto ms = al_nth(int64_t{1}, d);
+      return xa_gtyp_resolve_ev(
+        al_head(ms),
+        subst,
+        al_cons(al_list(int64_t{9}, nullptr, al_tail(ms), xa_nth_safe(int64_t{2}, d)), kstk),
+        n1
+      );
+    } else if (al_truthy(xa_gtyp_ja_p(d)) && al_is_pair(al_nth(int64_t{1}, d))) {
+      const auto ms = al_nth(int64_t{1}, d);
+      return xa_gtyp_resolve_ev(
+        al_head(ms),
+        subst,
+        al_cons(al_list(
+          int64_t{11},
+          nullptr,
+          al_tail(ms),
+          al_if((n < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return n1; })
+        ), kstk),
+        al_if((n < int64_t{0}), [&]() { return n1; }, [&]() { return int64_t{-1}; })
+      );
+    } else if (al_is_pair(d) && al_equal(al_head(d), "?")) {
+      return xa_gtyp_resolve_ev(
+        al_nth(int64_t{1}, d),
+        subst,
+        al_cons(al_list(int64_t{6}, xa_nth_safe(int64_t{2}, d)), kstk),
+        n1
+      );
+    } else if (al_is_pair(d) && al_equal(al_head(d), "fn")) {
+      const auto fps = al_nth(int64_t{1}, d);
+      const auto fret = al_nth(int64_t{2}, d);
+      const auto feff = xa_gtyp_fn_eff(d);
+      if (al_is_null(fps)) {
+        return xa_gtyp_resolve_ev(fret, subst, al_cons(al_list(int64_t{2}, nullptr, feff), kstk), n1);
+      } else {
+        return xa_gtyp_resolve_ev(
+          al_head(fps),
+          subst,
+          al_cons(al_list(int64_t{1}, nullptr, al_tail(fps), fret, feff), kstk),
+          n1
+        );
+      }
+    } else if (al_is_pair(d) && al_equal(al_head(d), "u")) {
+      return xa_gtyp_resolve_ev(
+        al_nth(int64_t{1}, d),
+        subst,
+        al_cons(al_list(int64_t{3}, al_nth(int64_t{2}, d)), kstk),
+        n1
+      );
+    } else if (al_truthy(xa_gtyp_vn_p(d))) {
+      return xa_gtyp_resolve_ev(
+        al_nth(int64_t{2}, d),
+        subst,
+        al_cons(al_list(
+          int64_t{10},
+          al_nth(int64_t{1}, d),
+          xa_vecn_resolve_len(al_nth(int64_t{3}, d), subst),
+          xa_nth_safe(int64_t{4}, d)
+        ), kstk),
+        n1
       );
     } else {
-      return xa_gtyp_resolve_ev(
-        al_head(fps),
-        subst,
-        al_cons(al_list(int64_t{1}, nullptr, al_tail(fps), fret, feff), kstk),
-        (n + int64_t{1})
-      );
+      return xa_gtyp_resolve_cont(d, subst, kstk, n1);
     }
-  } else if (al_is_pair(d) && al_equal(al_head(d), "u")) {
-    return xa_gtyp_resolve_ev(
-      al_nth(int64_t{1}, d),
-      subst,
-      al_cons(al_list(int64_t{3}, al_nth(int64_t{2}, d)), kstk),
-      (n + int64_t{1})
-    );
-  } else if (al_truthy(xa_gtyp_vn_p(d))) {
-    return xa_gtyp_resolve_ev(
-      al_nth(int64_t{2}, d),
-      subst,
-      al_cons(al_list(
-        int64_t{10},
-        al_nth(int64_t{1}, d),
-        xa_vecn_resolve_len(al_nth(int64_t{3}, d), subst),
-        xa_nth_safe(int64_t{4}, d)
-      ), kstk),
-      (n + int64_t{1})
-    );
-  } else {
-    return xa_gtyp_resolve_cont(d, subst, kstk, (n + int64_t{1}));
   }
 }
 
@@ -5498,18 +5526,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (al_equal(kind, int64_t{11})) {
       const auto ndone = al_cons(val, al_nth(int64_t{1}, fr));
       const auto todo = al_nth(int64_t{2}, fr);
+      const auto on = al_nth(int64_t{3}, fr);
       if (al_is_null(todo)) {
         return xa_gtyp_resolve_cont(
           xa_gtyp_mk_ja(al_reverse(ndone)),
           subst,
           rem,
-          al_nth(int64_t{3}, fr)
+          al_if((on < int64_t{0}), [&]() { return n; }, [&]() { return on; })
         );
       } else {
         return xa_gtyp_resolve_ev(
           al_head(todo),
           subst,
-          al_cons(al_list(int64_t{11}, ndone, al_tail(todo), al_nth(int64_t{3}, fr)), rem),
+          al_cons(al_list(int64_t{11}, ndone, al_tail(todo), on), rem),
           n
         );
       }
@@ -5769,70 +5798,98 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Explicit-stack occurs check preventing cyclic/infinite unification bindings (bounded by 4x `xa-gtyp-size-lim` nodes).
+/// Explicit-stack occurs check preventing cyclic/infinite unification bindings (including through `"ja"` provenance),
+/// deduplicating bound variables via `seen` and bounded by 4x `xa-gtyp-size-lim` nodes.
 [[nodiscard]] AlVal xa_gtyp_occurs_p(auto uid, auto stk, auto subst) {
-  return xa_gtyp_occurs_n(uid, stk, subst, int64_t{0});
+  return xa_gtyp_occurs_n(uid, stk, subst, int64_t{0}, nullptr);
 }
 
-/// Worker of `xa-gtyp-occurs-p` threading the visited-node count `n`.
-[[nodiscard]] AlVal xa_gtyp_occurs_n(auto uid, auto stk, auto subst, auto n) {
+/// Worker of `xa-gtyp-occurs-p` threading the visited-node count `n` and visited bound-variable set `seen`.
+[[nodiscard]] AlVal xa_gtyp_occurs_n(auto uid, auto stk, auto subst, auto n, auto seen) {
   if (al_is_null(stk)) {
     return nullptr;
   } else {
-    const auto t0 = xa_gtyp_deref(al_head(stk), subst);
+    const auto t0 = al_head(stk);
     const auto rem = al_tail(stk);
-    const auto n1 = (n + int64_t{1});
-    [[maybe_unused]] const auto _c = xa_gtyp_size_chk(n1, (int64_t{4} * xa_gtyp_size_lim()));
+    const auto n1 = al_fx_add(n, int64_t{1});
+    [[maybe_unused]] const auto _c = xa_gtyp_size_chk_in(n1, (int64_t{4} * xa_gtyp_size_lim()), subst);
     if (al_is_pair(t0) && al_equal(al_head(t0), "uv")) {
-      if (al_equal(al_nth(int64_t{1}, t0), uid)) {
+      const auto id = al_nth(int64_t{1}, t0);
+      if (al_equal(id, uid)) {
         return true;
+      } else if (al_is_null(subst)) {
+        return xa_gtyp_occurs_n(uid, rem, subst, n1, seen);
       } else {
-        return xa_gtyp_occurs_n(uid, rem, subst, n1);
+        const auto key = xa_gtyp_uv_key(id);
+        if (al_truthy(xa_sb_has_p(key, seen)) || al_is_null(al_has(subst, key))) {
+          return xa_gtyp_occurs_n(uid, rem, subst, n1, seen);
+        } else {
+          const auto v = al_get(subst, key);
+          return xa_gtyp_occurs_n(
+            uid,
+            al_if(al_is_null(v), [&]() { return rem; }, [&]() { return al_cons(v, rem); }),
+            subst,
+            n1,
+            xa_avl_put(key, true, seen)
+          );
+        }
       }
     } else if (al_is_pair(t0) && (al_equal(al_head(t0), "g") || al_equal(al_head(t0), "m"))) {
       const auto s1 = xa_rev_prepend(al_nth(int64_t{2}, t0), rem);
       const auto lits = xa_nth_safe(int64_t{3}, t0);
       const auto s2 = al_if(al_is_pair(lits), [&]() { return xa_rev_prepend(lits, s1); }, [&]() { return s1; });
-      return xa_gtyp_occurs_n(uid, s2, subst, n1);
+      return xa_gtyp_occurs_n(uid, s2, subst, n1, seen);
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "h")) {
       const auto lits = xa_nth_safe(int64_t{2}, t0);
       return xa_gtyp_occurs_n(
         uid,
         al_if(al_is_pair(lits), [&]() { return xa_rev_prepend(lits, rem); }, [&]() { return rem; }),
         subst,
-        n1
+        n1,
+        seen
       );
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "values")) {
-      return xa_gtyp_occurs_n(uid, xa_rev_prepend(al_nth(int64_t{1}, t0), rem), subst, n1);
+      return xa_gtyp_occurs_n(uid, xa_rev_prepend(al_nth(int64_t{1}, t0), rem), subst, n1, seen);
     } else if (al_truthy(xa_gtyp_or_p(t0))) {
-      return xa_gtyp_occurs_n(uid, xa_rev_prepend(al_nth(int64_t{1}, t0), rem), subst, n1);
+      return xa_gtyp_occurs_n(uid, xa_rev_prepend(al_nth(int64_t{1}, t0), rem), subst, n1, seen);
+    } else if (al_truthy(xa_gtyp_ja_p(t0)) && al_is_pair(al_nth(int64_t{1}, t0))) {
+      return xa_gtyp_occurs_n(uid, xa_rev_prepend(al_nth(int64_t{1}, t0), rem), subst, n1, seen);
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "?")) {
-      return xa_gtyp_occurs_n(uid, al_cons(al_nth(int64_t{1}, t0), rem), subst, n1);
+      return xa_gtyp_occurs_n(uid, al_cons(al_nth(int64_t{1}, t0), rem), subst, n1, seen);
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "fn")) {
       return xa_gtyp_occurs_n(
         uid,
         al_cons(al_nth(int64_t{2}, t0), xa_rev_prepend(al_nth(int64_t{1}, t0), rem)),
         subst,
-        n1
+        n1,
+        seen
       );
     } else if (al_is_pair(t0) && al_equal(al_head(t0), "u")) {
       return xa_gtyp_occurs_n(
         uid,
         al_cons(al_nth(int64_t{1}, t0), al_cons(al_nth(int64_t{2}, t0), rem)),
         subst,
-        n1
+        n1,
+        seen
       );
     } else if (al_truthy(xa_gtyp_vn_p(t0))) {
       return xa_gtyp_occurs_n(
         uid,
         al_cons(al_nth(int64_t{2}, t0), al_cons(al_nth(int64_t{3}, t0), rem)),
         subst,
-        n1
+        n1,
+        seen
       );
     } else if (al_truthy(xa_vlin_p(t0))) {
-      return xa_gtyp_occurs_n(uid, xa_ffi_cstr_saved_regs(al_nth(int64_t{2}, t0), rem), subst, n1);
+      return xa_gtyp_occurs_n(
+        uid,
+        xa_ffi_cstr_saved_regs(al_nth(int64_t{2}, t0), rem),
+        subst,
+        n1,
+        seen
+      );
     } else {
-      return xa_gtyp_occurs_n(uid, rem, subst, n1);
+      return xa_gtyp_occurs_n(uid, rem, subst, n1, seen);
     }
   }
 }

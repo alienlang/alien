@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 84 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 86 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1109,7 +1109,8 @@ def xav_a64_pos_r703_cases() -> list[Any]:
                 [sym("ret")]
             ])
         ],
-        ["a64-csp-pos-andbm-gap-raw-spill", None, xav_a64_csp_andbm_gap_dump("xfn_abgap_p1", None)]
+        ["a64-csp-pos-andbm-gap-raw-spill", None, xav_a64_csp_andbm_gap_dump("xfn_abgap_p1", None)],
+        ["a64-csp-pos-nhr-char-code-at", None, xav_a64_csp_nhr_call_dump("xfn_nhr_ok", "rt_b_char_code_at")]
     ]
 
 # Build a `csp-v1` dump testing `and-bm r src 0 2` separated from `cbnz r` by unrelated instructions (`clob-src-p` nil)
@@ -2305,7 +2306,7 @@ def xav_a64_neg_l2_cases() -> list[Any]:
 # Pin fixtures for AArch64 x27 bump bounds/alignment/merge, raw-mv TC with call, and non-x28 TC copy stores.
 # local
 def xav_a64_neg_x27_pin_cases() -> list[Any]:
-    return [
+    return append(xav_a64_neg_nhr_excl_cases(), [
         [
             "a64-neg-x27-cmp-r-signed-gt",
             None,
@@ -2791,6 +2792,230 @@ def xav_a64_neg_x27_pin_cases() -> list[Any]:
                 ]
             ],
             "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]"
+        ]
+    ])
+
+# Build a 2-fn AIR-bound `-v2` dump where callee invokes `(call.rt (sym RT) a b)` and caller claims `sp=0` (NHR demotion).
+# local
+def xav_a64_csp_nhr_call_dump(fname: str, rt_nm: str) -> list[Any]:
+    cnm = (fname + "_cal")
+    cins = [
+        [sym("lbl"), cnm],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("sub-i"), 31, 31, 16],
+        [sym("stur-x"), 31, 29, -8],
+        [sym("bl"), rt_nm],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")]
+    ]
+    mins = [
+        [sym("lbl"), fname],
+        [sym("stp-pre"), 29, 30, 31, -2],
+        [sym("mov-rr"), 29, 31],
+        [sym("sub-i"), 31, 31, 16],
+        [sym("stur-x"), 31, 29, -8],
+        [sym("bl"), cnm],
+        [sym("mov-rr"), 31, 29],
+        [sym("ldp-post"), 29, 30, 31, 2],
+        [sym("ret")]
+    ]
+    return [
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-nhr",
+        None,
+        [
+            sym("air-module"),
+            sym("m"),
+            [
+                sym("func"),
+                string_to_symbol(cnm),
+                [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("r"), sym("val")],
+                        [sym("call.rt"), [sym("sym"), string_to_symbol(rt_nm)], sym("a"), sym("b")]
+                    ],
+                    [sym("ret"), sym("r")]
+                ]
+            ],
+            [
+                sym("func"),
+                string_to_symbol(fname),
+                [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                    [
+                        sym("="),
+                        [sym("r"), sym("val")],
+                        [sym("call"), [sym("sym"), string_to_symbol(cnm)], sym("a"), sym("b")]
+                    ],
+                    [sym("ret"), sym("r")]
+                ]
+            ]
+        ],
+        [
+            [
+                cnm,
+                0,
+                48,
+                None,
+                cins,
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), cnm], [0, 0, sym("main"), 5, 6], [0, 1, sym("main"), 6, 9]],
+                        [
+                            sym("def"),
+                            ["a", [[sym("main"), -2, 0]], "x0"],
+                            ["b", [[sym("main"), -2, 0]], "x1"],
+                            ["r", [[sym("main"), 5, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [5, [sym("air"), 0, 0, sym("main")], 0]]
+                    ],
+                    [sym("air-fn"), cnm],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0], [1, sym("val"), sym("gpr"), 1]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ],
+            [
+                fname,
+                0,
+                48,
+                None,
+                mins,
+                None,
+                [
+                    sym("ev"),
+                    1,
+                    [
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        [sym("imap"), [sym("fn"), fname], [0, 0, sym("main"), 5, 6], [0, 1, sym("main"), 6, 9]],
+                        [
+                            sym("def"),
+                            ["a", [[sym("main"), -2, 0]], "x0"],
+                            ["b", [[sym("main"), -2, 0]], "x1"],
+                            ["r", [[sym("main"), 5, 0]], "x0"]
+                        ],
+                        [sym("use")],
+                        [sym("calls"), [5, [sym("air"), 0, 0, sym("main")], 0]]
+                    ],
+                    [sym("air-fn"), fname],
+                    [
+                        sym("tier2-v1"),
+                        [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                        [sym("layout"), [0, sym("val"), sym("gpr"), 0], [1, sym("val"), sym("gpr"), 1]],
+                        0,
+                        0,
+                        [sym("entry-copy"), 0, 0],
+                        [sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+# Negative AArch64 NHR exclusion fixtures (`rt_w1d_has_nan_mmap`-reaching helpers reading `x27`) and `rt_b_bytes_byte` non-fixnum.
+# local
+def xav_a64_neg_nhr_excl_cases() -> list[Any]:
+    sp_msg = "recorded safepoint bit 0 differs from the recomputed 1"
+    return [
+        ["a64-csp-neg-nhr-rt-b-equal", None, xav_a64_csp_nhr_call_dump("xfn_nhr_n1", "rt_b_equal"), sp_msg],
+        [
+            "a64-csp-neg-nhr-rt-equal-bool",
+            None,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n2", "rt_equal_bool"),
+            sp_msg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-get",
+            None,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n3", "rt_b_map_get"),
+            sp_msg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-has",
+            None,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n4", "rt_b_map_has"),
+            sp_msg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-get-raw",
+            None,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n5", "rt_b_map_get_raw"),
+            sp_msg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-has-raw",
+            None,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n6", "rt_b_map_has_raw"),
+            sp_msg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-get-sym-raw",
+            None,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n7", "rt_b_map_get_sym_raw"),
+            sp_msg
+        ],
+        [
+            "a64-csp-neg-nhr-rt-b-map-has-sym-raw",
+            None,
+            xav_a64_csp_nhr_call_dump("xfn_nhr_n8", "rt_b_map_has_sym_raw"),
+            sp_msg
+        ],
+        [
+            "a64-r14-neg-bytes-byte-not-fixnum",
+            None,
+            xav_a64_csp_t_dump("xfn_bbyte_n1", 2, [
+                [sym("lbl"), "xfn_bbyte_n1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("movz"), 0, 400, 0],
+                [sym("bl"), "rt_b_bytes_byte"],
+                [sym("add-i"), 0, 0, 8],
+                [sym("stur-x"), 0, 29, -24],
+                [sym("movz"), 0, 7, 0],
+                [sym("movz"), 1, 7, 0],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons"
         ]
     ]
 

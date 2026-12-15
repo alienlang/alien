@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 205 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4410,7 +4410,9 @@ function xaBeX64FpxArgsPrivP(args, rem, p) {
     if ((al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-data")))) {
       const nm = xaAirVOpArg1(o);
       const s = (stringp(nm) ? nm : al_str(nm));
-      if ((al_truthy(xaBeX64FpxPrivateLabelP(s)) || (al_truthy(p) && al_truthy(xaSbGetVal(s, p))))) {
+      if ((al_truthy(xaBeX64FpxPrivateLabelP(s)) ||
+        (al_truthy(p) &&
+          (al_truthy(xaSbGetVal(s, p)) || ((!stringp(nm)) && al_truthy(xaSbGetVal(nm, p))))))) {
         return true;
       } else {
         return xaBeX64FpxArgsPrivP(tail(args), rem, p);
@@ -4424,9 +4426,15 @@ function xaBeX64FpxArgsPrivP(args, rem, p) {
       }
     } else if (al_eq(tag, sym("sw-arm"))) {
       const br = xaAirVOpArg2(o);
-      const a2 = ((pairp(br) && al_eq(head(br), sym("blk-ref"))) ? xaAirVOpArg2(br) : null);
-      if (pairp(a2)) {
-        return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem), p);
+      if ((pairp(br) && al_eq(head(br), sym("blk-ref")))) {
+        const a2 = xaAirVOpArg2(br);
+        if (pairp(a2)) {
+          return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem), p);
+        } else {
+          return xaBeX64FpxArgsPrivP(tail(args), rem, p);
+        }
+      } else if (pairp(br)) {
+        return xaBeX64FpxArgsPrivP(cons(br, tail(args)), rem, p);
       } else {
         return xaBeX64FpxArgsPrivP(tail(args), rem, p);
       }
@@ -4434,6 +4442,24 @@ function xaBeX64FpxArgsPrivP(args, rem, p) {
       return xaBeX64FpxArgsPrivP(tail(args), rem, p);
     }
   }
+}
+
+/** True when `call.rt` or `tailcall.rt` carries a non-`imm-sym` callee (`imm-str`, bare string, or symbol) naming a private `rt_*` or `p` key. */
+// local
+/** @returns {boolean} */
+function xaBeX64FpxRtCalleePrivP(op, args, p) {
+  return (
+    (al_equal(op, "call.rt") || al_equal(op, "tailcall.rt"))
+      ? (() => {
+        const cn = xaAirVCalleeName(args);
+        return (
+          stringp(cn)
+            ? al_or(xaBeX64FpxPrivateLabelP(cn), () => (al_truthy(p) ? xaSbGetVal(cn, p) : null))
+            : null
+        );
+      })()
+      : null
+  );
 }
 
 /** True when `op` can trigger FP feature legalization or cached-flag folding. */
@@ -4484,15 +4510,22 @@ function xaBeX64FpxOpInterestingP(op0) {
   );
 }
 
-/** One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists. */
+/** One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, `p` key, or list fixture exists. */
 // local
 /** @param {bigint} b @param {bigint} nb @param {bigint} i @param {bigint} ni @returns {boolean} */
 function xaBeX64FpxUserNeedsP(bs, b, nb, is, i, ni, p) {
   if ((i < ni)) {
     const in_ = al_vec_ref(is, i);
     const op = xaAirInstOp(in_);
+    const as = xaAirInstArgs(in_);
     if ((al_truthy(xaBeX64FpxOpInterestingP(op)) ||
-      al_truthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in_), null, p)))) {
+      (pairp(as) &&
+        al_truthy((() => {
+          const a0 = head(as);
+          return (al_bool((!pairp(a0))) || al_eq(head(a0), sym("imm-str")));
+        })()) &&
+        al_truthy(xaBeX64FpxRtCalleePrivP(op, as, p))) ||
+      al_truthy(xaBeX64FpxArgsPrivP(as, null, p)))) {
       return true;
     } else {
       return xaBeX64FpxUserNeedsP(bs, b, nb, is, al_wrap((i + 1n)), ni, p);
@@ -4502,11 +4535,33 @@ function xaBeX64FpxUserNeedsP(bs, b, nb, is, i, ni, p) {
   } else {
     const blk = al_vec_ref(bs, b);
     const tm = xaAirBlkTerm(blk);
-    if (((!(tm === null)) && al_truthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), null, p)))) {
+    if (((!(tm === null)) &&
+      al_truthy((() => {
+        const tas = xaAirTermArgs(tm);
+        return al_or(
+          (
+            pairp(tas)
+              ? (
+                al_truthy((() => {
+                  const a0 = head(tas);
+                  return (al_bool((!pairp(a0))) || al_eq(head(a0), sym("imm-str")));
+                })())
+                  ? xaBeX64FpxRtCalleePrivP(xaAirTermOp(tm), tas, p)
+                  : null
+              )
+              : null
+          ),
+          () => xaBeX64FpxArgsPrivP(tas, null, p)
+        );
+      })()))) {
       return true;
     } else {
       const nis = xaAirBlkInsts(blk);
-      return xaBeX64FpxUserNeedsP(bs, al_wrap((b + 1n)), nb, nis, 0n, al_len(nis), p);
+      if (vecp(nis)) {
+        return xaBeX64FpxUserNeedsP(bs, al_wrap((b + 1n)), nb, nis, 0n, al_len(nis), p);
+      } else {
+        return true;
+      }
     }
   }
 }
@@ -4515,7 +4570,8 @@ function xaBeX64FpxUserNeedsP(bs, b, nb, is, i, ni, p) {
 function xaBeX64LegalizeFpx(orig, p, runtime) {
   const bs0 = xaAirFnBlocks(orig);
   if (((runtime === null) &&
-    (!(al_truthy(xaBeX64FpxUserNeedsP(bs0, 0n, xaAirVNblks(bs0), null, 0n, 0n, p)))))) {
+    vecp(bs0) &&
+    (!(al_truthy(xaBeX64FpxUserNeedsP(bs0, 0n, al_len(bs0), null, 0n, 0n, p)))))) {
     return orig;
   } else {
     const fn = xaBeX64FpxFold(orig);

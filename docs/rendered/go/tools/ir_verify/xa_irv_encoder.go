@@ -1521,13 +1521,13 @@ func xavCheckFpxEncoding(comp string, td string) (bool, string) {
 	}
 }
 
-// Pin every 256-bit AVX/AVX2 integer/compare/movemask & VEX.128 vmovq opcode 249..260, 268..272 against exact VEX bytes.
+// Pin every 256-bit AVX/AVX2 integer/compare/movemask/shift/blend & VEX.128 vmovq opcode 249..260, 268..276 against exact VEX bytes.
 // local
 // !caps: (!fs !exec)
 func xavCheckAvx2IntEncoding(comp string, td string) (bool, string) {
 	path := xavPathJoin(td, "enc_avx2_int.elf")
-	args := alCat("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) ", "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) ", "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) ", "(268 15 8 12) (269 0 15 8) (270 10 4 10 1) (271 13 10) (272 13 10) (21)) ((46 1)) 0)")
-	hex := alCat("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720", "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8", "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50eac3")
+	args := alCat("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) ", "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) ", "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) ", "(268 15 8 12) (269 0 15 8) (270 10 4 10 1) (271 13 10) (272 13 10) ", "(273 15 8 12) (274 15 8 7) (275 0 15 5) (276 15 8 12 170) (21)) ((46 1)) 0)")
+	hex := alCat("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720", "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8", "c4413d64fcc4c10566c0c4415dc2d201c4417c50eac4417d50ea", "c4413dfafcc4c10572d007c4c17d72f705c4433d02fcaac3")
 	ok, msg := xavRunCmd(
 	[]any{comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path},
 	"AVX2 integer x86 encoder fixture",
@@ -1536,7 +1536,7 @@ func xavCheckAvx2IntEncoding(comp string, td string) (bool, string) {
 		return nil, msg
 	} else {
 		raw := readFile(path)
-		if ((alLen(raw) >= 284) && alTruthy(xavEncHexAtP(raw, 192, hex, 0))) {
+		if ((alLen(raw) >= 307) && alTruthy(xavEncHexAtP(raw, 192, hex, 0))) {
 			return true, "avx2_int_bytes=OK"
 		} else {
 			return nil, "AVX2 integer x86 fixture: text bytes differ"

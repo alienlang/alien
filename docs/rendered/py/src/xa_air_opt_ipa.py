@@ -3458,14 +3458,16 @@ def xa_be_x64_ovf_slot_safe_p(op, ins):
         al_num_eq(op, 262) or
         al_num_eq(op, 264) or
         al_num_eq(op, 265) or
-        ((op >= 268) and (op <= 270))):
+        ((op >= 268) and (op <= 270)) or
+        ((op >= 273) and (op <= 276))):
         return True
     elif (al_num_eq(op, 79) or
         al_num_eq(op, 81) or
         al_num_eq(op, 92) or
         al_num_eq(op, 95) or
         al_num_eq(op, 97) or
-        al_num_eq(op, 114)):
+        al_num_eq(op, 114) or
+        al_num_eq(op, 259)):
         return al_bool((not al_num_eq(nth(2, ins), 5)))
     elif (al_num_eq(op, 57) or
         al_num_eq(op, 58) or
@@ -3659,7 +3661,8 @@ def xa_be_x64_tc_ovf_bad_rbp_op_p(op, ins):
         al_num_eq(op, 262) or
         al_num_eq(op, 264) or
         al_num_eq(op, 265) or
-        ((op >= 268) and (op <= 270))) else (al_bool((not al_num_eq(nth(1, ins), 5))) if (al_num_eq(op, 18) or
+        ((op >= 268) and (op <= 270)) or
+        ((op >= 273) and (op <= 276))) else (al_bool((not al_num_eq(nth(1, ins), 5))) if (al_num_eq(op, 18) or
         al_num_eq(op, 19) or
         al_num_eq(op, 57) or
         al_num_eq(op, 58) or
@@ -3687,7 +3690,8 @@ def xa_be_x64_tc_ovf_bad_rbp_op_p(op, ins):
         al_num_eq(op, 92) or
         al_num_eq(op, 95) or
         al_num_eq(op, 97) or
-        al_num_eq(op, 114)) else ((al_bool((not al_num_eq(nth(1, ins), 5))) and al_bool((not al_num_eq(nth(2, ins), 5)))) if (al_num_eq(op, 29) or
+        al_num_eq(op, 114) or
+        al_num_eq(op, 259)) else ((al_bool((not al_num_eq(nth(1, ins), 5))) and al_bool((not al_num_eq(nth(2, ins), 5)))) if (al_num_eq(op, 29) or
         al_num_eq(op, 30) or
         al_num_eq(op, 69) or
         al_num_eq(op, 78) or

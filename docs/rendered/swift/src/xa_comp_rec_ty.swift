@@ -456,11 +456,15 @@ func xaGtrecUnifyRm(_ t1: Any?, _ t2: Any?, _ rem: Any?, _ subst: Any?, _ n: Any
             }
         } else if (pairp(dv) && dv.0 == "uv") {
             let ct = xaGtrecCommonType(fs, subst, "none")
-            return xaGtypUnifyLoopN(
-                (("sym", dk), rem),
-                xaAvlPut(xaGtypUvKey(nth(1, dv)), (ct == "none" ? nil : ct), subst),
-                n
-            )
+            if (!(ct == "none") && ct != nil && (xaGtypOccursP(nth(1, dv), [ct], subst)) != nil) {
+                return (nil, subst)
+            } else {
+                return xaGtypUnifyLoopN(
+                    (("sym", dk), rem),
+                    xaAvlPut(xaGtypUvKey(nth(1, dv)), (ct == "none" ? nil : ct), subst),
+                    n
+                )
+            }
         } else {
             return xaGtypUnifyLoopN((("sym", dk), xaGtrecPushToOne(fs, dv, rem)), subst, n)
         }

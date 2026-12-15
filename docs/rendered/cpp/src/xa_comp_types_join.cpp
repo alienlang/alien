@@ -3649,7 +3649,8 @@ inline std::string al_string_downcase(std::string s) {
     return al_cons("__het__", dyn);
   } else if (al_truthy(xa_gtyp_open_uv_p(dm)) &&
     (al_truthy(xa_gtyp_ja_p(t0)) || al_truthy(xa_gtyp_ea_p(t0)))) {
-    return al_cons(t0, al_cons(xa_avl_put(xa_gtyp_uv_key(al_nth(int64_t{1}, dm)), t0, subst), al_tail(dyn)));
+    const auto s1 = xa_gtyp_bind_ja_safe(al_nth(int64_t{1}, dm), t0, subst);
+    return al_cons(xa_gtyp_deref_raw(dm, s1), al_cons(s1, al_tail(dyn)));
   } else if (al_truthy(xa_gtyp_ja_wash_p(t0, m0, subst))) {
     const auto jr = xa_gtyp_join2_strict(t0, m0, dyn, true);
     if (al_is_null(al_head(jr)) || al_truthy(xa_gtyp_ja_p(al_head(jr)))) {

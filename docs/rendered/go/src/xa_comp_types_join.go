@@ -3008,7 +3008,8 @@ func xaGtypPutInferredSlot(t0 any, m0 any, dyn any, strictP any) any {
 	if alEqual(m0, "__het__") {
 		return alCons("__het__", dyn)
 	} else if (alTruthy(xaGtypOpenUvP(dm)) && (alTruthy(xaGtypJaP(t0)) || alTruthy(xaGtypEaP(t0)))) {
-		return alCons(t0, alCons(xaAvlPut(xaGtypUvKey(nth(1, dm)), t0, subst), alTail(dyn)))
+		s1 := xaGtypBindJaSafe(nth(1, dm), t0, subst)
+		return alCons(xaGtypDerefRaw(dm, s1), alCons(s1, alTail(dyn)))
 	} else if alTruthy(xaGtypJaWashP(t0, m0, subst)) {
 		jr := xaGtypJoin2Strict(t0, m0, dyn, true)
 		if ((alHead(jr) == nil) || alTruthy(xaGtypJaP(alHead(jr)))) {

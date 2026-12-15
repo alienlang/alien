@@ -1178,24 +1178,27 @@ pub fn xa_be_x64_peep_rt_sv_p(lbl: Val) -> Val {
                                                 (
                                                     (lbl == "rt_b_equal") ||
                                                     (
-                                                        (lbl == "rt_b_bytes_skip_ws") ||
+                                                        (lbl == "rt_b_str_eq") ||
                                                         (
-                                                            (lbl == "rt_b_bytes_find_html_special") ||
+                                                            (lbl == "rt_b_bytes_skip_ws") ||
                                                             (
-                                                                (lbl == "rt_b_bytes_scan_atom") ||
+                                                                (lbl == "rt_b_bytes_find_html_special") ||
                                                                 (
-                                                                    (lbl == "rt_b_bytes_find_byte") ||
+                                                                    (lbl == "rt_b_bytes_scan_atom") ||
                                                                     (
-                                                                        (lbl == "rt_b_map_get") ||
+                                                                        (lbl == "rt_b_bytes_find_byte") ||
                                                                         (
-                                                                            (lbl == "rt_b_map_put") ||
+                                                                            (lbl == "rt_b_map_get") ||
                                                                             (
-                                                                                (lbl == "rt_b_map_get_id_sub") ||
+                                                                                (lbl == "rt_b_map_put") ||
                                                                                 (
-                                                                                    (lbl == "rt_b_map_get_sym_raw") ||
+                                                                                    (lbl == "rt_b_map_get_id_sub") ||
                                                                                     (
-                                                                                        (lbl == "rt_b_map_has_sym_raw") ||
-                                                                                        ((lbl == "rt_b_map_get_str_sub") || ((lbl == "rt_b_reverse") || (lbl == "rt_b_substring")))
+                                                                                        (lbl == "rt_b_map_get_sym_raw") ||
+                                                                                        (
+                                                                                            (lbl == "rt_b_map_has_sym_raw") ||
+                                                                                            ((lbl == "rt_b_map_get_str_sub") || ((lbl == "rt_b_reverse") || (lbl == "rt_b_substring")))
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -5175,7 +5178,7 @@ pub fn xa_be_x64_lv_fold_bt_mask(ins: Val, rem: Val, out: Val, out_lives: Val, l
 }
 
 pub fn xa_be_x64_pp_r2_pass_ex4(ir: Val, no_mv_ret_p: Val, unref_ok_p: Val, hb_lbl_ok_p: Val) -> Val {
-    if ir.is_none() {
+    if (ir.is_none() || al_truthy(&(xa_be_x64_lv_has_lcall_p(ir, None, None)))) {
         ir
     } else {
         let lt1 = xa_be_x64_pp_lbl_tails(ir, HashMap::new());

@@ -515,11 +515,17 @@ function xaGtrecUnifyRm(t1, t2, rem, subst, n) {
       }
     } else if ((pairp(dv) && al_equal(head(dv), "uv"))) {
       const ct = xaGtrecCommonType(fs, subst, sym("none"));
-      return xaGtypUnifyLoopN(
-        cons(cons("sym", dk), rem),
-        xaAvlPut(xaGtypUvKey(nth(1n, dv)), (al_eq(ct, sym("none")) ? null : ct), subst),
-        n
-      );
+      if (((!(al_eq(ct, sym("none")))) &&
+        (!(ct === null)) &&
+        al_truthy(xaGtypOccursP(nth(1n, dv), [ct], subst)))) {
+        return cons(null, subst);
+      } else {
+        return xaGtypUnifyLoopN(
+          cons(cons("sym", dk), rem),
+          xaAvlPut(xaGtypUvKey(nth(1n, dv)), (al_eq(ct, sym("none")) ? null : ct), subst),
+          n
+        );
+      }
     } else {
       return xaGtypUnifyLoopN(cons(cons("sym", dk), xaGtrecPushToOne(fs, dv, rem)), subst, n);
     }

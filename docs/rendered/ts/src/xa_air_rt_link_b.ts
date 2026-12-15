@@ -176,8 +176,11 @@ function xaAirRtCliMinURefOkP(nm: unknown): unknown {
                                                                     (
                                                                       al_equal(nm, "rt_b_string_eq_at") ||
                                                                       (
-                                                                        al_equal(nm, "rt_b_string_find") ||
-                                                                        (al_equal(nm, "rt_write_all") || al_equal(nm, "rt_write_cstr"))
+                                                                        al_equal(nm, "rt_b_str_eq") ||
+                                                                        (
+                                                                          al_equal(nm, "rt_b_string_find") ||
+                                                                          (al_equal(nm, "rt_write_all") || al_equal(nm, "rt_write_cstr"))
+                                                                        )
                                                                       )
                                                                     )
                                                                   )

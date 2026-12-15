@@ -2011,7 +2011,7 @@ pub fn xa_be_x64_collect_ref_lbls(xs: Val, m: Val) -> Val {
                 let lbl = nth(2, ins);
                 xa_be_x64_collect_ref_lbls(tail(xs), (if al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) { map_put(m, lbl, true) } else { m }))
             }
-            7 | 8 | 17 | 47 => {
+            7 | 8 | 9 | 17 | 47 => {
                 let lbl = head(tail(ins));
                 xa_be_x64_collect_ref_lbls(tail(xs), (if al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) { map_put(m, lbl, true) } else { m }))
             }
@@ -2931,7 +2931,7 @@ pub fn xa_be_x64_pp_flags_dead_p(xs: Val, fuel: i64) -> Val {
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if ((op == 9) ||
+        if (((op == 9) && (!(al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))))) ||
             (op == 21) ||
             (op == 10) ||
             (op == 11) ||

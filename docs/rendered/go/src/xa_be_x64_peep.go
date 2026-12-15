@@ -1372,6 +1372,7 @@ func xaBeX64PeepRtSvP(lbl any) any {
 														alEqual(lbl, "rt_b_at") ||
 														alEqual(lbl, "rt_b_cons") ||
 														alEqual(lbl, "rt_b_equal") ||
+														alEqual(lbl, "rt_b_str_eq") ||
 														alEqual(lbl, "rt_b_bytes_skip_ws") ||
 														alEqual(lbl, "rt_b_bytes_find_html_special") ||
 														alEqual(lbl, "rt_b_bytes_scan_atom") ||
@@ -6890,7 +6891,7 @@ func xaBeX64LvFoldBtMask(ins any, rem any, out any, outLives any, lblToBid any, 
 }
 
 func xaBeX64PpR2PassEx4(ir any, noMvRetP any, unrefOkP any, hbLblOkP any) any {
-	if (ir == nil) {
+	if ((ir == nil) || alTruthy(xaBeX64LvHasLcallP(ir, nil, nil))) {
 		return ir
 	} else {
 		lt1 := xaBeX64PpLblTails(ir, map[any]any{})
