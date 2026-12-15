@@ -933,7 +933,8 @@
 
 ;; Grow the shared slab table without mutating the original on mapping failure.
 (def- xa-air-rt-w2p-sbin-register-routines ()
-  '(
+  (xa-air-rt-subst '_ (xa-air-rt-gc-form 1 'mbytes nil)
+   '(
     (routine "rt_w2p_sbin_grow" ((tc i64) (tab i64)) -> (i64)
       (attrs noguard)
       (let* ((cap i64 (if (== tab 0) 0 (load i64 (i64->ptr tab) 0)))
@@ -971,13 +972,12 @@
         (store i64 (i64->ptr slot) 0 (+ len 1))
         (store i64 (i64->ptr tab) 8 (+ len 1))
         (xadd i64 (i64->ptr m) 8 1)
-        (store i64 (i64->ptr (+ tc 69704)) 0 (+ (load i64 (i64->ptr (+ tc 69704)) 0) (load i64 (i64->ptr m) 0)))
-        (store i64 (i64->ptr (+ tc 69712)) 0 (+ (load i64 (i64->ptr (+ tc 69712)) 0) 1))
+        _
         (ret 1)))
     (routine "rt_w2p_sbin_register" ((m i64)) -> (i64)
       (attrs noguard)
       (tailcall "rt_w2p_sbin_register_tc" (tc-load base) m))
-   ))
+   )))
 
 ;; Part 11 of the lock and wire-codec routine bundle assembled by xa-air-rt-w2p-lock-codec-routines: rt_w2p_sbin_release_all_tc .. rt_w2p_enc_u64 (7 routines).
 (def- xa-air-rt-w2p-lock-part-11 ()
@@ -986,6 +986,7 @@
       (attrs noguard no-tc)
       (store i64 (i64->ptr (+ tc 69704)) 0 0)
       (store i64 (i64->ptr (+ tc 69712)) 0 0)
+      (store i64 (i64->ptr (+ tc 69992)) 0 0)
       (let ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0)))
         (if (== tab 0) (ret))
         (let ((len i64 (load i64 (i64->ptr tab) 8))

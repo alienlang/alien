@@ -1234,10 +1234,17 @@
       (list (rec-field (car (s/split-lines (at r 1))) "outcome") live2 (gc-field all "ALLOC_BYTES") (gc-field all "GC_COLLECTIONS")
             (s/parse-uint (rec-field (car (s/split-lines (at r 1))) "vmhwm_kb"))))))
 
-;; The integer value of NAME=<n> in text, or -1.
+;; Finds the first whitespace-delimited token starting with pfx in xs, or nil.
+(def- gc-field-scan ((xs (list str)) (pfx str)) -> any
+  (cond ((null xs) nil)
+        ((s/starts-with (car xs) pfx) (car xs))
+        (t (gc-field-scan (cdr xs) pfx))))
+
+;; The integer value of whitespace-delimited token NAME=<n> in text (start-of-line, space, or newline), or -1.
 (def- gc-field ((text str) (name str)) -> i64
-  (let ((i (string-find text (cat name "=") 0)))
-    (if (fx< i 0) -1 (let ((v (s/parse-uint (car (s/split-ws (sub text (fx+ i (fx+ (len name) 1)) (len text))))))) (if (fixnump v) v -1)))))
+  (let* ((pfx (cat name "="))
+         (tok (gc-field-scan (s/split-ws text) pfx)))
+    (if (null tok) -1 (let ((v (s/parse-uint (sub tok (len pfx) (len tok))))) (if (fixnump v) v -1)))))
 
 ;; ------------------------------------------------------------------------------------------------ timed rounds
 (def- group-mode ((g str) (arm str)) -> str

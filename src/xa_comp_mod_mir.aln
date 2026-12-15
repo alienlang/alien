@@ -1366,7 +1366,7 @@
 
 ;; Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 (def xa-air-m4b-rt-data-cstrs (acc)
-  (->> acc
+  (xa-asm (->> acc
     (xa-rt-data-packed-cstr "m4b_str_t_raw" "t")
     (xa-rt-data-packed-cstr "m4b_str_ok_raw" "ok")
     (xa-rt-data-packed-cstr "m4b_str_err_raw" "err")
@@ -1414,13 +1414,18 @@
     (xa-air-m4b-data-tstr "m4b_msg_bad_cli" "Invalid CLI option\n")
     (xa-air-m4b-data-tstr "m4b_msg_nl" "\n")
     (xa-air-m4b-data-tstr "m4b_msg_dot" ".")
-    (xa-air-m4b-data-tstr "m4b_msg_bench_pfx" "BENCH_MS=")
-    (xa-air-m4b-data-tstr "m4b_msg_gc_pfx" "GC_COLLECTIONS=")
-    (xa-air-m4b-data-tstr "m4b_msg_gc_peak" " PEAK_LIVE=")
-    (xa-air-m4b-data-tstr "m4b_msg_gc_alloc" " ALLOC_BYTES=")
-    (xa-air-m4b-data-tstr "m4b_msg_gc_minor" " MINOR=")
-    (xa-air-m4b-data-tstr "m4b_msg_gc_major" " MAJOR=")
-    (xa-air-m4b-data-tstr "m4b_msg_gc_wswept" " WEAK_SWEPT=")))
+    (xa-air-m4b-data-tstr "m4b_msg_bench_pfx" "BENCH_MS="))
+   (label "m4b_msg_gc_all")
+   (ascii "GC_COLLECTIONS=") (zero-bytes 1)
+   (ascii " PEAK_LIVE=")     (zero-bytes 1)
+   (ascii " ALLOC_BYTES=")   (zero-bytes 1)
+   (ascii " MINOR=")         (zero-bytes 1)
+   (ascii " MAJOR=")         (zero-bytes 1)
+   (ascii " WEAK_SWEPT=")    (zero-bytes 1)
+   (ascii " TRUE_PEAK_LIVE=")(zero-bytes 1)
+   (ascii " PEAK_LOS=")      (zero-bytes 1)
+   (ascii " ARENA_PEAK=")    (zero-bytes 1)
+   (ascii "\n")              (align8)))
 
 ;; Reserve adjacent, independently addressable, file-backed feature flag words.
 (def- xa-air-m4b-rt-data-fpx-flags (acc)

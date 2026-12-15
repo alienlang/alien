@@ -493,6 +493,8 @@
       (xa-acr-x64-zero-qwords 65472 8)
       ;; [69632..69800): jev/sbin/pool/weak-fut/reader-sym cache slots (21 qwords)
       (xa-acr-x64-zero-qwords 69632 21)
+      ;; [69968..70000): GC peak telemetry & live-LOS slots (4 qwords)
+      (xa-acr-x64-zero-qwords 69968 4)
       ;; [122880..123008): ACR scheduler & pool fields (16 qwords, matches AArch64 xa-acr-a64-clear-ir)
       (xa-acr-x64-zero-qwords 122880 16)
       (ret))))
