@@ -1701,12 +1701,16 @@ fun xaBeA64ResolveLocTyped(loc: Any?, simdP: Any?, fr: Any?): Any? {
                 }
                 tag == "raw-slot" -> {
                     val off = xaBeA64FrRawMap(fr)[nth(1L, loc)]
-                    if (off == null) {
-                        error("Missing raw-slot offset: " + (nth(1L, loc)).toString())
-                    } else if (simdP != null) {
-                        return Pair("mem-simd", off)
-                    } else {
-                        return xaBeA64MemXloc(off, fr)
+                    when {
+                        off == null -> {
+                            error("Missing raw-slot offset: " + (nth(1L, loc)).toString())
+                        }
+                        simdP != null -> {
+                            return Pair("mem-simd", off)
+                        }
+                        else -> {
+                            return xaBeA64MemXloc(off, fr)
+                        }
                     }
                 }
                 tag == "simd-slot" -> {
@@ -2262,6 +2266,12 @@ fun xaBeA64LoadConstReg(op: Any?, reg: Any?, boxIntP: Any?, dataMap: Any?, st: A
                 val kind = nth(0L, entry)
                 val payload = nth(1L, entry)
                 when {
+                    kind == "leaf-ro" -> {
+                        return xaBeA64Emit(
+                            listOf("adr-lbl-add", reg, payload, if ((nth(2L, entry)).first == "str") 2L else 5L),
+                            st
+                        )
+                    }
                     kind == "string" -> {
                         return xaBeA64LoadConstReg(listOf("imm-str", payload), reg, boxIntP, dataMap, st)
                     }

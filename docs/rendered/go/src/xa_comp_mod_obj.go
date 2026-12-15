@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 199 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 200 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2196,6 +2196,22 @@ func xaObjX64PthrIr(win64P any, tcR15P any, usesJitP any, preRefs any, saP any) 
 	}
 }
 
+// Emit x86-64 export-c trampolines with packed leaf read-only LUT data and append referenced read-only tables to `cmod`.
+func xaObjX64ExpTrampsRo(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, lmod1 any, uIrs any, skipLeaf any, cmod any) any {
+	expMd := func() any { if (alTruthy(libP) && (!alTruthy(skipLeaf)) && pairp(exps)) { return xaBeLeafModDataPack(xaAirModData(lmod1)) }; return nil }()
+	expIr := xaBeX64EmitExportCTrampsTdData(
+		exps,
+		libPfx,
+		tgtDesc,
+		fnLblMap,
+		libP,
+		func() any { if alTruthy(skipLeaf) { return nil }; return xaAirModFuncs(lmod1) }(),
+		func() any { if alTruthy(skipLeaf) { return nil }; return uIrs }(),
+		expMd,
+	)
+	return alCons(expIr, func() any { if alTruthy(expMd) { return xaBeLeafCmodAddRo(expIr, expMd, cmod, "x86-64") }; return cmod }())
+}
+
 // Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 // !caps: (!fs-ro !try)
 func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, checkP any) any {
@@ -2241,17 +2257,19 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	if (alTruthy(libP) && alTruthy(xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding"))) {
 		return xaObjEmitX64Freestanding(lmod1, cmod0, topFn, exps, exts, cbs, libPfx, tgtDesc, fnLblMap, uIrs)
 	} else {
-		skipLeaf := xaAirVHasAttrP(xaAirModAttrs(lmod), "opt-o0")
-		expIr := xaBeX64EmitExportCTrampsTdData(
+		expPr := xaObjX64ExpTrampsRo(
 			exps,
 			libPfx,
 			tgtDesc,
 			fnLblMap,
 			libP,
-			func() any { if alTruthy(skipLeaf) { return nil }; return xaAirModFuncs(lmod1) }(),
-			func() any { if alTruthy(skipLeaf) { return nil }; return uIrs }(),
-			func() any { if alTruthy(skipLeaf) { return nil }; return xaAirModData(lmod1) }(),
+			lmod1,
+			uIrs,
+			xaAirVHasAttrP(xaAirModAttrs(lmod), "opt-o0"),
+			cmod2,
 		)
+		expIr := alHead(expPr)
+		cmod2_2 := alTail(expPr)
 		cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
 		saP := xaObjSaAnchorP(libP, exps, cbs)
 		cbEnterIr := func() any { if alTruthy(saP) { return xaObjX64StandaloneCbEnterIr(alOr(tcR15P, func() any { return win64P })) }; return nil }()
@@ -2290,13 +2308,27 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			}
 		}()
 		ebRoots := func() any { if alTruthy(ebP) { return xaFfiEbRtRoots() }; return nil }()
-		qsP := alAnd(coffP, func() any { return (!alTruthy(xaCmodSandboxP(cmod2))) })
+		qsP := alAnd(coffP, func() any { return (!alTruthy(xaCmodSandboxP(cmod2_2))) })
 		extraRoots := xaAppendFast(
 			ebRoots,
-			xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, nil, qsP, irRefs, bcloFlbls),
+			xaObjRtRootsForOptsQs(cmod2_2, libP, hasFfi, exactP, nil, qsP, irRefs, bcloFlbls),
 		)
 		ffiFl := func() any { if alTruthy(usesJitP) { return alCons(true, true) }; return xaObjFfiTyFlags(exps, exts, cbs) }()
-		objAlts := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, alHead(ffiFl), alTail(ffiFl), cmod2) }()
+		objAlts := func() any {
+			if alTruthy(usesJitP) {
+				return nil
+			} else {
+				return xaAirRtCompactObjAltsExt(
+					uRefs0,
+					extraRoots,
+					libP,
+					hasFfi,
+					alHead(ffiFl),
+					alTail(ffiFl),
+					cmod2_2,
+				)
+			}
+		}()
 		linkMode := func() any { if alTruthy(usesJitP) { return nil }; return alCons(func() any { if alTruthy(libP) { return alSym("compact-lib") }; return alSym("compact") }(), objAlts) }()
 		if ((!alTruthy(tcR15P)) &&
 			(!alTruthy(win64P)) &&
@@ -2315,7 +2347,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				bcloTbl,
 				bcloRefs0,
 				hasFfi,
-				cmod2,
+				cmod2_2,
 				uIrs,
 				expIr,
 				cbIr,
@@ -2342,7 +2374,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				alAnd(tcR15P, func() any { return (!alTruthy(win64P)) }),
 				xaAirModFuncs(rtMod),
 			)
-			rr := xaObjX64CompileRtTd(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc)
+			rr := xaObjX64CompileRtTd(alHead(pswap), rtLblMap, rtDm, cmod2_2, raTgt, tgtDesc)
 			cmod3 := alHead(rr)
 			rtIrs := alTail(rr)
 			ipr := func() any {
@@ -2714,7 +2746,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 	} else {
 		skipLeaf := xaAirVHasAttrP(xaAirModAttrs(lmod), "opt-o0")
 		expIdx0 := func() any { if (alTruthy(libP) && pairp(exps) && (!alTruthy(skipLeaf))) { return xaBeA64LeafIndex(xaAirModFuncs(lmod1), uIrs, map[any]any{}) }; return nil }()
-		expMd := func() any { if (alTruthy(expIdx0) && pairp(xaAirModData(lmod1))) { return xaBeLeafModDataPack(xaAirModData(lmod1)) }; return nil }()
+		expMd := func() any { if alTruthy(expIdx0) { return xaBeLeafModDataPack(xaAirModData(lmod1)) }; return nil }()
 		expIdx := func() any { if (alTruthy(expIdx0) && alTruthy(expMd)) { return alPut(expIdx0, alSym("xa-leaf-mod-data"), expMd) }; return expIdx0 }()
 		expIr := xaObjA64EmitTrampsIndexedSize(
 			exps,
@@ -2727,6 +2759,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			xaObjLmodOptSizeP(lmod1),
 			nil,
 		)
+		cmod2_2 := func() any { if alTruthy(expMd) { return xaBeLeafCmodAddRo(expIr, expMd, cmod2, "aarch64") }; return cmod2 }()
 		cbIr := xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0))
 		saP := xaObjSaAnchorP(libP, exps, cbs)
 		mainIr0 := func() any {
@@ -2769,12 +2802,26 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 				xaObjA64DarwinMainRoots(
 					appleP,
 					libP,
-					xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, nil, irRefs, bcloFlbls),
+					xaObjRtRootsForOpts(cmod2_2, libP, hasFfi, exactP, nil, irRefs, bcloFlbls),
 				),
 			),
 		)
 		ffiFl := func() any { if alTruthy(usesJitP) { return alCons(true, true) }; return xaObjFfiTyFlags(exps, exts, cbs) }()
-		objAlts := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, alHead(ffiFl), alTail(ffiFl), cmod2) }()
+		objAlts := func() any {
+			if alTruthy(usesJitP) {
+				return nil
+			} else {
+				return xaAirRtCompactObjAltsExt(
+					uRefs0,
+					extraRoots,
+					libP,
+					hasFfi,
+					alHead(ffiFl),
+					alTail(ffiFl),
+					cmod2_2,
+				)
+			}
+		}()
 		linkMode := func() any { if alTruthy(usesJitP) { return nil }; return alCons(func() any { if alTruthy(libP) { return alSym("compact-lib") }; return alSym("compact") }(), objAlts) }()
 		raw := xaAirRtShakenRawFromRefsOpts(tgtDesc, uRefs0, extraRoots, linkMode, nil)
 		rtModData := nth(0, raw)
@@ -2783,7 +2830,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		rtLblMap := nth(3, raw)
 		rtNamesM := xaAirRtRformNamesMap(rtRforms0, map[any]any{})
 		rtDm := xaBeX64BuildDataMapLoop(rtModData, map[any]any{})
-		cmod2p := xaAirPreinternDataLoop(rtModData, cmod2)
+		cmod2p := xaAirPreinternDataLoop(rtModData, cmod2_2)
 		pswap := xaObjA64ApplePthreadSwapRforms(
 			alOr(appleP, func() any { return xaTgtAndroidP(tgtDesc) }),
 			rtRforms0,

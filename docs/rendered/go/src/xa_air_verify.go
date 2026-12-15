@@ -4485,8 +4485,33 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 			},
 		)
 	}()
+	fullPrivP := alEq(privP, true)
+	leafAllocaP := alAnd(
+		alEq(privP, alSym("leaf")),
+		func() any {
+			return alAnd(
+				alEqual(opstr, "l.alloca"),
+				func() any {
+					return alAnd(
+						pairp(args),
+						func() any {
+							return alAnd(
+								alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")),
+								func() any {
+									return func() any {
+										n := xaAirVOpArg1(alHead(args))
+										return (numberp(n) && (!f64p(n)) && (n >= 1) && (n <= 256))
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	e0 := func() any {
-		if ((privP == nil) && (ffiI2pP == nil) && (!((opFlags & 1024) == 0))) {
+		if ((fullPrivP == nil) && (ffiI2pP == nil) && (leafAllocaP == nil) && (!((opFlags & 1024) == 0))) {
 			return xaAirVPushErr(
 				errs,
 				fnName,
@@ -4499,7 +4524,7 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 		}
 	}()
 	e1 := func() any {
-		if alTruthy(privP) {
+		if alTruthy(fullPrivP) {
 			return e0
 		} else {
 			ea := xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0)
@@ -4578,7 +4603,7 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 			}()
 			u2 := ((((usedEff | ceff) | attrEff) | callTrap) | recDiv)
 			e2 := func() any {
-				if alTruthy(privP) {
+				if alTruthy(fullPrivP) {
 					return e1
 				} else {
 					return xaAirVCheckCapAllowed(
@@ -4596,7 +4621,7 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 		}
 	} else if (alEqual(opstr, "call.rt") || alEqual(opstr, "tailcall.rt")) {
 		callTrap := (func() any { if alEqual(opstr, "call.rt") { return 32 }; return 0 }() | rgTrap)
-		u1 := func() any { if (alTruthy(privP) && alTruthy(hasAttrEff)) { return ((usedEff | attrEff) | callTrap) }; return (((usedEff | opEff) | attrEff) | callTrap) }()
+		u1 := func() any { if (alTruthy(fullPrivP) && alTruthy(hasAttrEff)) { return ((usedEff | attrEff) | callTrap) }; return (((usedEff | opEff) | attrEff) | callTrap) }()
 		return alCons(u1, e1)
 	} else if (alEqual(opstr, "call.clo") || alEqual(opstr, "h.mv.call")) {
 		return alCons((((usedEff | opEff) | attrEff) | 32), e1)
@@ -4728,7 +4753,15 @@ func xaAirVCheckCapsAndEffects(fn any, modAttrs any, allowPrivP any, fnMap any, 
 	fnName := xaAirFnName(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
-	privP := alAnd(allowPrivP, func() any { return xaAirVHasAttrP(modAttrs, "privileged") })
+	privP := func() any {
+		if alEq(allowPrivP, alSym("leaf")) {
+			return alSym("leaf")
+		} else if (alTruthy(allowPrivP) && alTruthy(xaAirVHasAttrP(modAttrs, "privileged"))) {
+			return true
+		} else {
+			return nil
+		}
+	}()
 	fnCaps := xaAirFnCaps(fn)
 	declEff := func() any {
 		de := xaAirFnEffects(fn)
@@ -4910,7 +4943,16 @@ func xaAirVVerifyFnOpts2(fn any, modAttrs any, fnMap any, dataMap any, allowPriv
 			e9,
 		)
 		e11 := func() any { if (!((featMask & 8) == 0)) { return xaAirVCheckConsumeUses(fn, rpoNum, rstackM, orderedVars, usesM, e10) }; return e10 }()
-		e12 := xaAirVCheckCapsAndEffects(fn, modAttrs, allowPrivP, fnMap, rpo, succsM, rpoNum, e11)
+		e12 := xaAirVCheckCapsAndEffects(
+			fn,
+			modAttrs,
+			func() any { if ((allowPrivP == nil) && alTruthy(allowLeafBailP)) { return alSym("leaf") }; return allowPrivP }(),
+			fnMap,
+			rpo,
+			succsM,
+			rpoNum,
+			e11,
+		)
 		errs := reverse(e12)
 		return []any{(errs == nil), errs}
 	}

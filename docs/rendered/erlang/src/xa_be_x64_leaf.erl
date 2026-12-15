@@ -1357,9 +1357,14 @@ xa_be_x64_emit_export_c_tramps_td_data(Exps, LibPfx, Td, FnLblMap, LibP, Funcs, 
         true -> xa_be_x64_leaf_index(Funcs, Irs, #{});
         false -> nil
     end,
-    Md = case (al_truthy(Idx0) andalso (is_list(ModData) andalso ModData =/= [])) of
-        true -> xa_be_leaf_mod_data_pack(ModData);
-        false -> nil
+    Md = case ((Idx0 =:= nil orelse Idx0 =:= []) orelse (ModData =:= nil orelse ModData =:= [])) of
+        true -> nil;
+        false -> case ((is_tuple(ModData) andalso element(1, ModData) =:= al_vec) andalso
+            (al_len(ModData) >= 4) andalso
+            (al_at(ModData, 0) =:= 'leaf-mod-data')) of
+            true -> ModData;
+            false -> xa_be_leaf_mod_data_pack(ModData)
+        end
     end,
     Idx = case (al_truthy(Idx0) andalso al_truthy(Md)) of
         true -> al_put(Idx0, 'xa-leaf-mod-data', Md);

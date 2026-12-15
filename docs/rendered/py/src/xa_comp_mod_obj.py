@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 199 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 200 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1665,6 +1665,28 @@ def xa_obj_x64_pthr_ir(win64_p, tc_r15_p, uses_jit_p, pre_refs, sa_p):
     else:
         return xa_be_x64_emit_pthread_start_tramp(sa_p)
 
+# Emit x86-64 export-c trampolines with packed leaf read-only LUT data and append referenced read-only tables to `cmod`.
+def xa_obj_x64_exp_tramps_ro(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, lmod1, u_irs, skip_leaf, cmod):
+    exp_md = (
+        xa_be_leaf_mod_data_pack(xa_air_mod_data(lmod1))
+        if (al_truthy(lib_p) and (not al_truthy(skip_leaf)) and pairp(exps))
+        else None
+    )
+    exp_ir = xa_be_x64_emit_export_c_tramps_td_data(
+        exps,
+        lib_pfx,
+        tgt_desc,
+        fn_lbl_map,
+        lib_p,
+        (None if al_truthy(skip_leaf) else xa_air_mod_funcs(lmod1)),
+        (None if al_truthy(skip_leaf) else u_irs),
+        exp_md
+    )
+    return cons(
+        exp_ir,
+        (xa_be_leaf_cmod_add_ro(exp_ir, exp_md, cmod, "x86-64") if al_truthy(exp_md) else cmod)
+    )
+
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 # !caps: (!fs-ro !try)
 def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, check_p):
@@ -1733,17 +1755,9 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             u_irs
         )
     else:
-        skip_leaf = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "opt-o0")
-        exp_ir = xa_be_x64_emit_export_c_tramps_td_data(
-            exps,
-            lib_pfx,
-            tgt_desc,
-            fn_lbl_map,
-            lib_p,
-            (None if al_truthy(skip_leaf) else xa_air_mod_funcs(lmod1)),
-            (None if al_truthy(skip_leaf) else u_irs),
-            (None if al_truthy(skip_leaf) else xa_air_mod_data(lmod1))
-        )
+        exp_pr = xa_obj_x64_exp_tramps_ro(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, lmod1, u_irs, xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "opt-o0"), cmod2)
+        exp_ir = head(exp_pr)
+        cmod2_2 = tail(exp_pr)
         cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
         sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
         cb_enter_ir = (
@@ -1774,10 +1788,10 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             else xa_obj_x64_irs_rt_refs(cons(entry_ir, cons(cb_enter_ir, cons(exp_ir, cons(cb_ir, u_irs)))), {}, None)
         )
         eb_roots = (xa_ffi_eb_rt_roots() if al_truthy(eb_p) else None)
-        qs_p = (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod2)))) if al_truthy(coff_p) else None)
+        qs_p = (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod2_2)))) if al_truthy(coff_p) else None)
         extra_roots = xa_append_fast(
             eb_roots,
-            xa_obj_rt_roots_for_opts_qs(cmod2, lib_p, has_ffi, exact_p, None, qs_p, ir_refs, bclo_flbls)
+            xa_obj_rt_roots_for_opts_qs(cmod2_2, lib_p, has_ffi, exact_p, None, qs_p, ir_refs, bclo_flbls)
         )
         ffi_fl = (cons(True, True) if al_truthy(uses_jit_p) else xa_obj_ffi_ty_flags(exps, exts, cbs))
         obj_alts = (
@@ -1790,7 +1804,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 has_ffi,
                 head(ffi_fl),
                 tail(ffi_fl),
-                cmod2
+                cmod2_2
             )
         )
         link_mode = (
@@ -1803,7 +1817,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             (not al_truthy(uses_jit_p)) and
             ((tgt_desc is None) or al_equal(xa_tgt_name(tgt_desc), "x86-64-linux")) and
             al_truthy(xa_air_m4b_tmpl_have_p())):
-            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
+            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
         else:
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode)
             rt_mod = head(rt_pr)
@@ -1812,7 +1826,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             rt_mod_data = xa_air_mod_data(rt_mod)
             rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
             pswap = xa_obj_x64_android_pthread_swap((al_bool((not al_truthy(win64_p))) if al_truthy(tc_r15_p) else None), xa_air_mod_funcs(rt_mod))
-            rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc)
+            rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2_2, ra_tgt, tgt_desc)
             cmod3 = head(rr)
             rt_irs = tail(rr)
             ipr = (
@@ -2198,17 +2212,14 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
             if (al_truthy(lib_p) and pairp(exps) and (not al_truthy(skip_leaf)))
             else None
         )
-        exp_md = (
-            xa_be_leaf_mod_data_pack(xa_air_mod_data(lmod1))
-            if (al_truthy(exp_idx0) and pairp(xa_air_mod_data(lmod1)))
-            else None
-        )
+        exp_md = (xa_be_leaf_mod_data_pack(xa_air_mod_data(lmod1)) if al_truthy(exp_idx0) else None)
         exp_idx = (
             map_put(exp_idx0, sym("xa-leaf-mod-data"), exp_md)
             if (al_truthy(exp_idx0) and al_truthy(exp_md))
             else exp_idx0
         )
         exp_ir = xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), xa_obj_lmod_opt_size_p(lmod1), None)
+        cmod2_2 = (xa_be_leaf_cmod_add_ro(exp_ir, exp_md, cmod2, "aarch64") if al_truthy(exp_md) else cmod2)
         cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0))
         sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
         main_ir0 = (None if al_truthy(lib_p) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
@@ -2232,7 +2243,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         eb_roots = (xa_ffi_eb_rt_roots() if al_truthy(eb_p) else None)
         extra_roots = xa_append_fast(
             eb_roots,
-            xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
+            xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2_2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
         )
         ffi_fl = (cons(True, True) if al_truthy(uses_jit_p) else xa_obj_ffi_ty_flags(exps, exts, cbs))
         obj_alts = (
@@ -2245,7 +2256,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
                 has_ffi,
                 head(ffi_fl),
                 tail(ffi_fl),
-                cmod2
+                cmod2_2
             )
         )
         link_mode = (
@@ -2260,7 +2271,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         rt_lbl_map = nth(3, raw)
         rt_names_m = xa_air_rt_rform_names_map(rt_rforms0, {})
         rt_dm = xa_be_x64_build_data_map_loop(rt_mod_data, {})
-        cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2)
+        cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2_2)
         pswap = xa_obj_a64_apple_pthread_swap_rforms((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), rt_rforms0, rt_names_m)
         rr = xa_obj_a64_compile_rt_rforms(head(pswap), tgt_desc, rt_sigs, rt_lbl_map, rt_dm, cmod2p, ra_tgt, (al_bool((not al_truthy(uses_jit_p))) and al_bool((xa_cmod_sandbox_p(cmod2p) is None))))
         cmod3 = head(rr)

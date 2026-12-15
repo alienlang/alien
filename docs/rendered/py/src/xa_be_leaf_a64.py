@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 93 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 94 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -168,9 +168,16 @@ def xa_be_a64_leaf_gw_ok_p(r, amask):
 def xa_be_a64_leaf_base_ok_p(r, s, amask):
     return (xa_be_a64_leaf_gread_p(r, s[0], None) if al_truthy(xa_be_a64_leaf_gw_ok_p(r, amask)) else None)
 
+# Extract optional verified immutable `.rodata` label set from AArch64 mode `mo`, or nil.
+def xa_be_a64_leaf_mo_ro(mo):
+    if (vecp(mo) and (al_len(mo) > 5) and mapp(mo[5])):
+        return mo[5]
+    else:
+        return None
+
 # Transfer of ins under the leaf allowlist (register-only integer / scalar FP forms of `xa-be-a64-leaf-mins`, plus
 # sdiv/udiv, plus private negative `[x29, #off]` RA spills and Wave 4A-3 read-only `[x29, #16+slot]` caller-stack
-# loads when carried in mode mo `#(mem-p spill-lo spill-hi stk-desc)`, plus foreign memory when mem-p); 'fail closes.
+# loads when carried in mode mo `#(mem-p spill-lo spill-hi stk-desc ra-s [ro-lbls])`, plus foreign memory when mem-p); 'fail closes.
 def xa_be_a64_leaf_u_mins(ins, s, amask, mo):
     mem_p = (mo[0] if vecp(mo) else mo)
     __xar_case_k = head(ins)
@@ -192,8 +199,17 @@ def xa_be_a64_leaf_u_mins(ins, s, amask, mo):
         return xa_be_a64_leaf_xfer(ins, s, 4, [1], None, None, sym("g"), None, 0, amask)
     elif al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("neg-r")) or al_equal(__xar_case_k, sym("mvn-r")) or al_equal(__xar_case_k, sym("clz")) or al_equal(__xar_case_k, sym("rbit")) or al_equal(__xar_case_k, sym("rev")) or al_equal(__xar_case_k, sym("rev32")):
         return xa_be_a64_leaf_xfer(ins, s, 3, [2], None, None, sym("g"), None, 0, amask)
-    elif al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("sub-i")) or al_equal(__xar_case_k, sym("add-i12")) or al_equal(__xar_case_k, sym("sub-i12")) or al_equal(__xar_case_k, sym("ror-i32")) or al_equal(__xar_case_k, sym("ror-i64")):
+    elif al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("add-i12")) or al_equal(__xar_case_k, sym("sub-i12")) or al_equal(__xar_case_k, sym("ror-i32")) or al_equal(__xar_case_k, sym("ror-i64")):
         return xa_be_a64_leaf_xfer(ins, s, 4, [2], None, None, sym("g"), None, 0, amask)
+    elif al_equal(__xar_case_k, sym("sub-i")):
+        if al_equal(nth(2, ins), 29):
+            fpx = xa_be_a64_leaf_fp_xfer(ins, s, amask, mo)
+            if al_eq(fpx, sym("none")):
+                return sym("fail")
+            else:
+                return fpx
+        else:
+            return xa_be_a64_leaf_xfer(ins, s, 4, [2], None, None, sym("g"), None, 0, amask)
     elif al_equal(__xar_case_k, sym("ubfm")) or al_equal(__xar_case_k, sym("sbfm")):
         return xa_be_a64_leaf_xfer(ins, s, 5, [2], None, None, sym("g"), None, 0, amask)
     elif al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("orr-bm")) or al_equal(__xar_case_k, sym("eor-bm")) or al_equal(__xar_case_k, sym("and-bm0")) or al_equal(__xar_case_k, sym("orr-bm0")) or al_equal(__xar_case_k, sym("eor-bm0")):
@@ -229,6 +245,12 @@ def xa_be_a64_leaf_u_mins(ins, s, amask, mo):
             return xa_be_a64_leaf_xfer(ins, s, 3, None, None, None, sym("g"), None, 0, amask)
         else:
             return sym("fail")
+    elif al_equal(__xar_case_k, sym("adr-lbl-add")):
+        ro = xa_be_a64_leaf_mo_ro(mo)
+        if (al_truthy(ro) and (nth(2, ins) in ro) and al_truthy(xa_be_x64_leaf_in_p(nth(3, ins), [2, 5]))):
+            return xa_be_a64_leaf_xfer(ins, s, 4, None, None, None, sym("g"), None, 0, amask)
+        else:
+            return sym("fail")
     elif al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")):
         return xa_be_a64_leaf_xfer(ins, s, 4, None, [2, 3], None, sym("f"), None, 0, amask)
     elif al_equal(__xar_case_k, sym("fsqrt-d")) or al_equal(__xar_case_k, sym("frintm-d")) or al_equal(__xar_case_k, sym("frintp-d")) or al_equal(__xar_case_k, sym("frintz-d")) or al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("fcvt-ds")) or al_equal(__xar_case_k, sym("fcvt-sd")):
@@ -255,7 +277,7 @@ def xa_be_a64_leaf_u_mins(ins, s, amask, mo):
         if (not al_eq(fpx, sym("none"))):
             return fpx
         elif al_truthy(mem_p):
-            return xa_be_a64_leaf_u_mem(ins, s, amask)
+            return xa_be_a64_leaf_u_mem(ins, s, amask, mem_p)
         else:
             return sym("fail")
 
@@ -296,7 +318,14 @@ def xa_be_a64_leaf_fp_xfer(ins, s, amask, mo):
             return sym("fail")
     else:
         off = nth(3, ins)
-        if (off < 0):
+        if (al_eq(op, sym("sub-i")) and
+            (xa_be_leaf_mm_al_sz(mo[0]) > 0) and
+            (off > 0) and
+            al_num_eq((off & 7), 0) and
+            (al_wrap((0 - off)) >= mo[1]) and
+            (al_wrap((al_wrap((0 - off)) + 8)) <= mo[2])):
+            return xa_be_a64_leaf_xfer(ins, s, 4, None, None, None, sym("g"), None, 0, amask)
+        elif (off < 0):
             if (al_num_eq((off & 7), 0) and (off >= -256) and (off >= mo[1]) and (al_wrap((off + 8)) <= mo[2])):
                 __xar_case_k = op
                 if al_equal(__xar_case_k, sym("ldur-x")):
@@ -358,12 +387,14 @@ def xa_be_a64_leaf_ldst_size(op):
     else:
         return 0
 
-# Foreign-memory half of the catalogue: scaled unsigned-offset, unscaled simm9 and register-offset GPR / D / S loads
-# and stores, ldp-off / stp-off pair copies, with the base an allowed defined GPR (never sp / x29 / xzr).
-def xa_be_a64_leaf_u_mem(ins, s, amask):
+# Non-spill memory half of the catalogue: scaled unsigned-offset, unscaled simm9 and register-offset GPR / D / S
+# loads and stores, ldp-off / stp-off pair copies, with the base an allowed defined GPR (never sp / x29 / xzr).
+# Mode `'ro` rejects all non-spill stores.
+def xa_be_a64_leaf_u_mem(ins, s, amask, mem_p):
     op = head(ins)
     sz = xa_be_a64_leaf_ldst_size(op)
     off = nth(3, ins)
+    ro_only = xa_be_leaf_mm_ro_only_p(mem_p)
     if al_truthy(xa_be_x64_leaf_in_p(
         op,
         [
@@ -399,13 +430,15 @@ def xa_be_a64_leaf_u_mem(ins, s, amask):
         else:
             return sym("fail")
     elif al_truthy(xa_be_x64_leaf_in_p(op, [sym("str-x"), sym("str-w"), sym("str-h"), sym("str-b")])):
-        if (al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
+        if ((not al_truthy(ro_only)) and
+            al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
             al_truthy(xa_be_a64_leaf_scaled_ok_p(off, sz))):
             return xa_be_a64_leaf_xfer(ins, s, 4, [1], None, True, None, None, 0, amask)
         else:
             return sym("fail")
     elif al_truthy(xa_be_x64_leaf_in_p(op, [sym("stur-x"), sym("stur-w"), sym("stur-h"), sym("stur-b")])):
-        if (al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
+        if ((not al_truthy(ro_only)) and
+            al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
             al_truthy(xa_be_a64_leaf_simm9_p(off))):
             return xa_be_a64_leaf_xfer(ins, s, 4, [1], None, True, None, None, 0, amask)
         else:
@@ -421,7 +454,8 @@ def xa_be_a64_leaf_u_mem(ins, s, amask):
         else:
             return sym("fail")
     elif al_truthy(xa_be_x64_leaf_in_p(op, [sym("str-d"), sym("str-s"), sym("stur-d"), sym("stur-s")])):
-        if (al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
+        if ((not al_truthy(ro_only)) and
+            al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
             al_truthy((
                 xa_be_a64_leaf_scaled_ok_p(off, sz)
                 if al_truthy(xa_be_x64_leaf_in_p(op, [sym("str-d"), sym("str-s")]))
@@ -449,7 +483,8 @@ def xa_be_a64_leaf_u_mem(ins, s, amask):
         else:
             return sym("fail")
     elif al_truthy(xa_be_x64_leaf_in_p(op, [sym("str-rx"), sym("str-rw"), sym("str-rh"), sym("str-rb")])):
-        if (al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
+        if ((not al_truthy(ro_only)) and
+            al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
             al_truthy(xa_be_a64_leaf_base_ok_p(nth(3, ins), s, amask)) and
             al_truthy(xa_be_x64_leaf_in_p(nth(4, ins), [0, 1]))):
             return xa_be_a64_leaf_xfer(ins, s, 5, [1], None, True, None, None, 0, amask)
@@ -463,7 +498,8 @@ def xa_be_a64_leaf_u_mem(ins, s, amask):
         else:
             return sym("fail")
     elif al_truthy(xa_be_x64_leaf_in_p(op, [sym("str-rd"), sym("str-rs")])):
-        if (al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
+        if ((not al_truthy(ro_only)) and
+            al_truthy(xa_be_a64_leaf_base_ok_p(nth(2, ins), s, amask)) and
             al_truthy(xa_be_a64_leaf_base_ok_p(nth(3, ins), s, amask)) and
             al_truthy(xa_be_x64_leaf_in_p(nth(4, ins), [0, 1]))):
             return xa_be_a64_leaf_xfer(ins, s, 5, None, [1], None, None, None, 0, amask)
@@ -476,7 +512,8 @@ def xa_be_a64_leaf_u_mem(ins, s, amask):
         else:
             return sym("fail")
     elif al_eq(op, sym("stp-off")):
-        if (al_truthy(xa_be_a64_leaf_base_ok_p(nth(3, ins), s, amask)) and
+        if ((not al_truthy(ro_only)) and
+            al_truthy(xa_be_a64_leaf_base_ok_p(nth(3, ins), s, amask)) and
             al_truthy(xa_be_a64_leaf_imm7_p(nth(4, ins)))):
             return xa_be_a64_leaf_xfer(ins, s, 5, [1, 2], None, True, None, None, 0, amask)
         else:
@@ -671,6 +708,7 @@ def xa_be_a64_leaf_gw(ins):
             sym("csneg"),
             sym("cset"),
             sym("adr-ldr-x"),
+            sym("adr-lbl-add"),
             sym("fmov-xd"),
             sym("ldr-x"),
             sym("ldr-w"),
@@ -765,7 +803,19 @@ def xa_be_a64_leaf_min_neg_fp_s(xs, ra_s, mn):
     else:
         ins = head(xs)
         op = (head(ins) if pairp(ins) else None)
-        if (al_truthy(xa_be_x64_leaf_in_p(op, [sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")])) and
+        if (al_eq(op, sym("sub-i")) and
+            al_equal(nth(2, ins), 29) and
+            numberp(nth(3, ins)) and
+            (nth(3, ins) > 0)):
+            off = al_wrap((0 - nth(3, ins)))
+            if ((not al_num_eq((off & 7), 0)) or
+                (off > -16) or
+                (off < -4080) or
+                ((ra_s > 0) and (off < al_wrap((0 - ra_s))))):
+                return sym("bad")
+            else:
+                return xa_be_a64_leaf_min_neg_fp_s(tail(xs), ra_s, (off if (off < mn) else mn))
+        elif (al_truthy(xa_be_x64_leaf_in_p(op, [sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")])) and
             al_equal(nth(2, ins), 29) and
             numberp(nth(3, ins)) and
             (nth(3, ins) < 0)):
@@ -833,7 +883,10 @@ def xa_be_a64_leaf_remap_spills(xs, delta, ra_s, new_n, acc):
         ins = head(xs)
         op = (head(ins) if pairp(ins) else None)
         return xa_be_a64_leaf_remap_spills(tail(xs), delta, ra_s, new_n, cons(
-            ((
+            ([sym("sub-i"), nth(1, ins), 29, al_wrap((nth(3, ins) - delta))] if (al_eq(op, sym("sub-i")) and
+                al_equal(nth(2, ins), 29) and
+                numberp(nth(3, ins)) and
+                (nth(3, ins) > 0)) else ((
                 lambda noff:
                     (
                         [op, nth(1, ins), 29, noff]
@@ -853,7 +906,7 @@ def xa_be_a64_leaf_remap_spills(xs, delta, ra_s, new_n, acc):
             )(al_wrap((al_wrap((nth(3, ins) - ra_s)) + delta))) if ((ra_s > 256) and
                 al_truthy(xa_be_x64_leaf_in_p(op, [sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")])) and
                 al_equal(nth(2, ins), 31) and
-                numberp(nth(3, ins))) else ins)),
+                numberp(nth(3, ins))) else ins))),
             acc
         ))
 
@@ -888,11 +941,17 @@ def xa_be_a64_leaf_uses_fp_off_p(xs, off):
     else:
         return xa_be_a64_leaf_uses_fp_off_p(tail(xs), off)
 
-# AArch64 MIR clone of a unified leaf body with optional RA spill unframing and Wave 4A-3 `stk-desc`:
-# returns `#(body tier used-cs spill h ra-s)` or nil.
-def xa_be_a64_leaf_clone_u_ex(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, mem_p, spill_p, stk_desc):
+# AArch64 MIR clone of a unified leaf body with optional RA spill unframing, Wave 4A-3 `stk-desc` (or `#(stk-ro homes ro-lbls)`).
+def xa_be_a64_leaf_clone_u_ex(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, mem_p, spill_p, stk_desc0):
+    srp = (
+        vecp(stk_desc0) and
+        (al_bool(al_num_eq(al_len(stk_desc0), 3)) and al_eq(stk_desc0[0], sym("stk-ro")))
+    )
+    stk_desc = (stk_desc0[1] if al_truthy(srp) else stk_desc0)
+    ro_lbls = (stk_desc0[2] if al_truthy(srp) else None)
     bail = xa_be_leaf_bail_lbl(c_sym)
     stk_p = pairp(stk_desc)
+    ro_p = (mapp(ro_lbls) and al_bool((al_len(ro_lbls) > 0)))
     rest0 = (
         xa_be_a64_leaf_strip_dbg(tail(ir), None)
         if (pairp(ir) and al_equal(head(ir), [sym("lbl"), flbl]))
@@ -914,8 +973,8 @@ def xa_be_a64_leaf_clone_u_ex(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, m
         code = xa_air_list_to_vec(body)
         amask = xa_be_a64_leaf_gmask(cs_p)
         mo = (
-            [mem_p, al_wrap((0 - al_wrap((uf[1] + uf[2])))), al_wrap((0 - uf[1])), stk_desc, ra_s]
-            if ((uf[2] > 0) or al_truthy(stk_p))
+            [mem_p, al_wrap((0 - al_wrap((uf[1] + uf[2])))), al_wrap((0 - uf[1])), stk_desc, ra_s, ro_lbls]
+            if ((uf[2] > 0) or al_truthy(stk_p) or al_truthy(ro_p))
             else mem_p
         )
         init = [al_wrap((al_wrap((1 << (ngpr & 63))) - 1)), al_wrap((al_wrap((1 << (nfpr & 63))) - 1)), 0]
@@ -931,7 +990,9 @@ def xa_be_a64_leaf_clone_u_ex(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, m
             mneg = (xa_be_a64_leaf_min_neg_fp_s(out, ra_s, 0) if al_truthy(stk_p) else 0)
             spill1 = (uf[2] if (not al_truthy(stk_p)) else (al_wrap((-8 - mneg)) if (numberp(mneg) and (mneg < 0)) else 0))
             h1 = (uf[1] if (not al_truthy(stk_p)) else (8 if (numberp(mneg) and (mneg < 0)) else 0))
-            if (al_eq(mneg, sym("bad")) or ((not al_truthy(spill_p)) and (spill1 > 0))):
+            if (al_eq(mneg, sym("bad")) or
+                ((not al_truthy(spill_p)) and (spill1 > 0)) or
+                (not al_truthy(xa_be_leaf_mir_mem_prov_ok_p(out, "aarch64", mem_p, al_wrap((0 - uf[1])), ra_s, bail)))):
                 return None
             else:
                 return [
@@ -2222,13 +2283,18 @@ def xa_be_a64_leaf_ra_tgt_cs():
         ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
     )
 
-# Compile lfn for AArch64 under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan: `(cons ir homes)` or nil.
+# Compile lfn for AArch64 under clone context of c-sym with optional `"leaf-c-abi"` plan (or `(list 'plan-ro p ro-names ro)`).
 def xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, ra_tgt, plan):
+    rp = (pairp(plan) and al_eq(head(plan), sym("plan-ro")))
+    p0 = (nth(1, plan) if al_truthy(rp) else plan)
+    rns = (nth(2, plan) if al_truthy(rp) else None)
+    ro = (nth(3, plan) if al_truthy(rp) else None)
     fm = map_put({}, xa_air_fn_name(lfn), [flbl, ""])
+    dm = xa_be_leaf_ro_add_dm(xa_be_leaf_ctx_data_map(c_sym, p0), rns, ro)
     cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
         xa_be_leaf_nojt_fn(lfn, True),
         fm,
-        xa_be_leaf_ctx_data_map(c_sym, plan),
+        dm,
         xa_cmod_new(),
         None,
         True,
@@ -2241,18 +2307,24 @@ def xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, ra_tgt, plan):
     else:
         meta = nth(2, tail(cr))
         homes = (nth(4, meta) if (pairp(meta) and (xa_list_len(meta) > 4)) else None)
-        return cons(nth(0, tail(cr)), homes)
+        if pairp(rns):
+            return [sym("ir-ro"), nth(0, tail(cr)), homes, xa_be_leaf_ro_sym_set(rns, {})]
+        else:
+            return cons(nth(0, tail(cr)), homes)
 
 # Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
 # classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
 # Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
 def xa_be_a64_leaf_u_clone_checked_ex(ir_h, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, mem_p, spill_p, wits):
-    ir = (head(ir_h) if pairp(ir_h) else None)
-    homes = (tail(ir_h) if pairp(ir_h) else None)
+    r3p = (pairp(ir_h) and al_eq(head(ir_h), sym("ir-ro")))
+    ir = (nth(1, ir_h) if al_truthy(r3p) else (head(ir_h) if pairp(ir_h) else None))
+    homes = (nth(2, ir_h) if al_truthy(r3p) else (tail(ir_h) if pairp(ir_h) else None))
+    ro_lbls = (nth(3, ir_h) if al_truthy(r3p) else None)
+    sd = ([sym("stk-ro"), homes, ro_lbls] if al_truthy(ro_lbls) else homes)
     r = (
         None
         if (ir is None)
-        else xa_be_a64_leaf_clone_u_ex(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, mem_p, spill_p, homes)
+        else xa_be_a64_leaf_clone_u_ex(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty, cs_p, mem_p, spill_p, sd)
     )
     ra_s = (r[5] if ((not (r is None)) and (al_len(r) > 5)) else 0)
     div_ok = (xa_be_a64_leaf_div_ok_s_p(r[0], wits, fixr, ra_s) if (not (r is None)) else None)
@@ -2349,56 +2421,68 @@ def xa_be_a64_leaf_u_try_td_opt_u(d, flbl, idx, td, untag_p, pu):
                             (
                                 lambda wits:
                                     (
-                                        lambda fplan:
+                                        lambda mdata:
                                             (
-                                                lambda plan:
+                                                lambda ro:
                                                     (
-                                                        lambda eps:
+                                                        lambda ro_names:
                                                             (
-                                                                lambda fixr:
+                                                                lambda fplan0:
                                                                     (
-                                                                        lambda rc:
+                                                                        lambda fplan:
                                                                             (
-                                                                                lambda rty:
+                                                                                lambda plan:
                                                                                     (
-                                                                                        lambda mem_p:
+                                                                                        lambda eps:
                                                                                             (
-                                                                                                lambda r0:
+                                                                                                lambda fixr:
                                                                                                     (
-                                                                                                        lambda r1:
+                                                                                                        lambda rc:
                                                                                                             (
-                                                                                                                lambda r:
+                                                                                                                lambda rty:
                                                                                                                     (
-                                                                                                                        None
-                                                                                                                        if (r is None)
-                                                                                                                        else xa_be_a64_leaf_u_assemble(c_sym, ps, r, tags, (cls_list if al_truthy(has_stk_p) else None))
-                                                                                                                    )
-                                                                                                            )((
-                                                                                                                    xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), fplan), flbl, c_sym, fixr, head(rc), tail(rc), rty, None, mem_p, True, wits)
-                                                                                                                    if (r1 is None)
-                                                                                                                    else r1
-                                                                                                                ))
+                                                                                                                        lambda mem_p:
+                                                                                                                            (
+                                                                                                                                lambda r0:
+                                                                                                                                    (
+                                                                                                                                        lambda r1:
+                                                                                                                                            (
+                                                                                                                                                lambda r:
+                                                                                                                                                    (
+                                                                                                                                                        None
+                                                                                                                                                        if (r is None)
+                                                                                                                                                        else xa_be_a64_leaf_u_assemble(c_sym, ps, r, tags, (cls_list if al_truthy(has_stk_p) else None))
+                                                                                                                                                    )
+                                                                                                                                            )((
+                                                                                                                                                    xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), fplan), flbl, c_sym, fixr, head(rc), tail(rc), rty, None, mem_p, True, wits)
+                                                                                                                                                    if (r1 is None)
+                                                                                                                                                    else r1
+                                                                                                                                                ))
+                                                                                                                                    )((
+                                                                                                                                            xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt_cs(), fplan), flbl, c_sym, fixr, head(rc), tail(rc), rty, True, mem_p, True, wits)
+                                                                                                                                            if (r0 is None)
+                                                                                                                                            else r0
+                                                                                                                                        ))
+                                                                                                                            )(xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), plan), flbl, c_sym, fixr, head(rc), tail(rc), rty, None, mem_p, None, wits))
+                                                                                                                    )(xa_be_leaf_mem_mode(lfn, tags, ro_names))
+                                                                                                            )(xa_be_leaf_clone_ret_ty(lfn))
                                                                                                     )((
-                                                                                                            xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt_cs(), fplan), flbl, c_sym, fixr, head(rc), tail(rc), rty, True, mem_p, True, wits)
-                                                                                                            if (r0 is None)
-                                                                                                            else r0
+                                                                                                            xa_be_leaf_cls_reg_counts(cls_list, 0, 0)
+                                                                                                            if al_truthy(has_stk_p)
+                                                                                                            else xa_be_leaf_count_regs(ps, 0, 0)
                                                                                                         ))
-                                                                                            )(xa_be_a64_leaf_u_clone_checked_ex(xa_be_a64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_a64_leaf_ra_tgt(), plan), flbl, c_sym, fixr, head(rc), tail(rc), rty, None, mem_p, None, wits))
-                                                                                    )(xa_be_leaf_mem_ok_p(lfn, tags))
-                                                                            )(xa_be_leaf_clone_ret_ty(lfn))
-                                                                    )((
-                                                                            xa_be_leaf_cls_reg_counts(cls_list, 0, 0)
-                                                                            if al_truthy(has_stk_p)
-                                                                            else xa_be_leaf_count_regs(ps, 0, 0)
-                                                                        ))
-                                                            )((
-                                                                    xa_be_a64_leaf_fix_regs_cls(cls_list, tags, None)
-                                                                    if al_truthy(has_stk_p)
-                                                                    else xa_be_a64_leaf_fix_regs(eps, 0, None)
-                                                                ))
-                                                    )(xa_be_leaf_entry_params(ps, tags))
-                                            )((fplan if al_truthy(has_stk_p) else None))
-                                    )([sym("leaf-c-abi"), cls_list, tags, (xa_tgt_lookup("aarch64-linux") if (td is None) else td)])
+                                                                                            )((
+                                                                                                    xa_be_a64_leaf_fix_regs_cls(cls_list, tags, None)
+                                                                                                    if al_truthy(has_stk_p)
+                                                                                                    else xa_be_a64_leaf_fix_regs(eps, 0, None)
+                                                                                                ))
+                                                                                    )(xa_be_leaf_entry_params(ps, tags))
+                                                                            )((fplan if al_truthy(has_stk_p) else ([sym("plan-ro"), None, ro_names, ro] if pairp(ro_names) else None)))
+                                                                    )(([sym("plan-ro"), fplan0, ro_names, ro] if pairp(ro_names) else fplan0))
+                                                            )([sym("leaf-c-abi"), cls_list, tags, (xa_tgt_lookup("aarch64-linux") if (td is None) else td)])
+                                                    )(xa_be_leaf_fn_ro_lbls(lfn, mdata))
+                                            )(xa_be_leaf_md_ro(mdata))
+                                    )(xa_be_leaf_idx_mod_data(idx))
                             )(nth(2, u))
                     )(nth(1, u))
             )(nth(0, u))
