@@ -2373,9 +2373,19 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
         sexp(al_sym("ret"), int64_t{0})
       ),
       sexp(
-        al_sym("let"),
+        al_sym("let*"),
         sexp(
           sexp(al_sym("tcb"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("base"))),
+          sexp(
+            al_sym("hwm"),
+            al_sym("i64"),
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tcb"), int64_t{73760})),
+              int64_t{0}
+            )
+          ),
           sexp(al_sym("cur"), al_sym("i64"), sexp(al_sym("-"), al_sym("ne"), al_sym("ns"))),
           sexp(al_sym("nne"), al_sym("i64"), al_sym("ne"))
         ),
@@ -2407,8 +2417,37 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             sexp(al_sym(">"), al_sym("cur"), int64_t{0})
           ),
           sexp(
-            al_sym("let"),
-            sexp(sexp(al_sym("tgt"), al_sym("i64"), al_sym("cur"))),
+            al_sym("let*"),
+            sexp(
+              sexp(
+                al_sym("warm"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym("u>"), al_sym("hwm"), al_sym("ne")),
+                    sexp(al_sym("u<="), al_sym("hwm"), al_sym("re"))
+                  ),
+                  sexp(al_sym("-"), al_sym("hwm"), al_sym("ns")),
+                  al_sym("cur")
+                )
+              ),
+              sexp(
+                al_sym("tgt"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("u>="), al_sym("cur"), int64_t{8388608}),
+                    sexp(al_sym("u>"), sexp(al_sym("-"), al_sym("need"), al_sym("ns")), int64_t{8388608})
+                  ),
+                  al_sym("step"),
+                  al_sym("warm")
+                )
+              )
+            ),
             sexp(
               al_sym("while"),
               sexp(
@@ -2489,16 +2528,6 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           sexp(
             al_sym("let*"),
             sexp(
-              sexp(
-                al_sym("hwm"),
-                al_sym("i64"),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tcb"), int64_t{73760})),
-                  int64_t{0}
-                )
-              ),
               sexp(
                 al_sym("pf_lo0"),
                 al_sym("i64"),
@@ -2792,14 +2821,22 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           sexp(al_sym("store-rel"), al_sym("i64"), al_sym("rbp_a"), int64_t{0}, int64_t{0}),
           sexp(al_sym("store-rel"), al_sym("i64"), al_sym("rep_a"), int64_t{0}, int64_t{0}),
           sexp(
-            al_sym("store"),
-            al_sym("i64"),
+            al_sym("let"),
+            sexp(sexp(al_sym("tc"), al_sym("i64"), sexp(al_sym("tc-load"), al_sym("base")))),
             sexp(
-              al_sym("i64->ptr"),
-              sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("base")), int64_t{73768})
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73760})),
+              int64_t{0},
+              int64_t{0}
             ),
-            int64_t{0},
-            int64_t{0}
+            sexp(
+              al_sym("store"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73768})),
+              int64_t{0},
+              int64_t{0}
+            )
           ),
           sexp(
             al_sym("sys-void"),
