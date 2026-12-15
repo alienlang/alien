@@ -1071,7 +1071,21 @@
     (check-err (mt/media-decode-region p-bomb 0 0 2048 2048 lim) "tile PNG 65B prealloc bomb rejected")
     (check-err (mt/media-decode-strips p-bomb 256 lim 0 noop) "tile PNG strips 65B prealloc bomb rejected")
     (check-err (mt/media-decode-region j-bomb 0 0 2048 2048 lim) "tile JPEG 149B prealloc bomb rejected")
-    (check-err (mt/media-decode-strips j-bomb 256 lim 0 noop) "tile JPEG strips 149B prealloc bomb rejected"))
+    (check-err (mt/media-decode-strips j-bomb 256 lim 0 noop) "tile JPEG strips 149B prealloc bomb rejected")
+    ;; Syntactically valid VP8 keyframes with w=0 or h=0 must both report WebP dimensions out of bounds.
+    (let* ((mk-vp8 (lambda ((w i64) (h i64))
+                     (cat "RIFF" (bytes-byte 22) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                          "WEBPVP8 " (bytes-byte 10) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                          (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                          (bytes-byte 157) (bytes-byte 1) (bytes-byte 42)
+                          (bytes-byte (fxand w 255)) (bytes-byte (fxand (fxshr w 8) 255))
+                          (bytes-byte (fxand h 255)) (bytes-byte (fxand (fxshr h 8) 255)))))
+           (r0 (mt/media-probe (funcall mk-vp8 0 16) lim))
+           (r1 (mt/media-probe (funcall mk-vp8 16 0) lim)))
+      (check (and (res/err-p r0) (equal (res/err-err r0) "tile: WebP dimensions out of bounds"))
+             "vp8 w=0 h=16 reports dimensions out of bounds")
+      (check (and (res/err-p r1) (equal (res/err-err r1) "tile: WebP dimensions out of bounds"))
+             "vp8 w=16 h=0 reports dimensions out of bounds")))
   0)
 
 ;; Entrypoint executing all Wave 12+13 Part C tests and returning "MEDIA_TILE_OK".
