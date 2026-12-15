@@ -1633,7 +1633,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return fn;
   } else {
     const auto fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn));
-    const auto sm_bs = al_if(((mask & int64_t{4}) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_sarmul_run(blocks, nb, fx_in); });
+    const auto sm_bs = al_if(((mask & int64_t{4}) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, xa_air_fn_blkidx(fn)); });
     const auto bs1 = al_if(al_is_null(sm_bs), [&]() { return blocks; }, [&]() { return sm_bs; });
     const auto fn1 = [&]() -> AlVal {
       if (al_is_null(sm_bs)) {

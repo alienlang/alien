@@ -805,7 +805,11 @@ def xa_air_l_r1w_fn(fn):
         return fn
     else:
         fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn))
-        sm_bs = (None if al_num_eq((mask & 4), 0) else xa_air_l_r1w_sarmul_run(blocks, nb, fx_in))
+        sm_bs = (
+            None
+            if al_num_eq((mask & 4), 0)
+            else xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, xa_air_fn_blkidx(fn))
+        )
         bs1 = (blocks if (sm_bs is None) else sm_bs)
         fn1 = (
             fn

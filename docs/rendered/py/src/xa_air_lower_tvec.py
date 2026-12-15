@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 277 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 281 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4460,8 +4460,10 @@ def xa_air_l_r1w_fx_def_p(insts, j, fx):
                             al_or(xa_air_l_r1w_fx_arg_p(a0, fx), lambda: xa_air_l_r1w_fx_arg_p(nth(1, as_), fx))
                             if (not al_truthy(xa_air_l_r1w_mulh_next_p(insts, j)))
                             else None
-                        ) if al_equal(op, "l.mul") else ((xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None) if (al_equal(op, "l.add") or
+                        ) if (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf")) else ((xa_air_l_r1w_fx_arg_p(nth(1, as_), fx) if al_truthy(xa_air_l_r1w_fx_arg_p(a0, fx)) else None) if (al_equal(op, "l.add") or
+                            al_equal(op, "l.add.ovf") or
                             al_equal(op, "l.sub") or
+                            al_equal(op, "l.sub.ovf") or
                             al_equal(op, "l.or") or
                             al_equal(op, "l.xor")) else ((
                             (
@@ -4476,7 +4478,10 @@ def xa_air_l_r1w_fx_def_p(insts, j, fx):
                 if pairp(as_)
                 else None
             )
-            if (tail(ds) is None)
+            if ((tail(ds) is None) or
+                al_equal(op, "l.mul.ovf") or
+                al_equal(op, "l.add.ovf") or
+                al_equal(op, "l.sub.ovf"))
             else None
         )
         if pairp(ds)
@@ -4537,9 +4542,93 @@ def xa_air_l_r1w_fx_bind(ps, vs, src_fx, dst_fx):
             else map_del(dst_fx, nm)
         ))
 
-# Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`.
+# Tail-recursively add worklist `wl` vars (and `l.or`/`l.val.bits` sources in `dm`) to `fx`, visiting each var at most once.
 # local
-def xa_air_l_r1w_fx_edges(args, src_fx, blocks, blkidx, in_m, chg):
+def xa_air_l_r1w_br_add(wl, dm, fx, seen):
+    if ((wl is None) or (al_len(fx) >= 512)):
+        return fx
+    else:
+        op = head(wl)
+        rest = tail(wl)
+        if (not al_eq(xa_air_v_op_tag(op), sym("var"))):
+            return xa_air_l_r1w_br_add(rest, dm, fx, seen)
+        else:
+            nm = xa_air_v_op_arg1(op)
+            if (nm in seen):
+                return xa_air_l_r1w_br_add(rest, dm, fx, seen)
+            else:
+                seen1 = map_put(seen, nm, True)
+                fx1 = map_put(fx, nm, True)
+                ins = dm.get(nm)
+                if (ins is None):
+                    return xa_air_l_r1w_br_add(rest, dm, fx1, seen1)
+                else:
+                    o = str(xa_air_inst_op(ins))
+                    as_ = xa_air_inst_args(ins)
+                    if (al_equal(o, "l.val.bits") and pairp(as_)):
+                        return xa_air_l_r1w_br_add(cons(head(as_), rest), dm, fx1, seen1)
+                    elif (al_equal(o, "l.or") and pairp(as_) and pairp(tail(as_))):
+                        return xa_air_l_r1w_br_add(cons(nth(0, as_), cons(nth(1, as_), rest)), dm, fx1, seen1)
+                    else:
+                        return xa_air_l_r1w_br_add(rest, dm, fx1, seen1)
+
+# Build single-block `dst -> ins` map `dm` for `insts[j..n)` (used only for `br` tag0 refinement).
+# local
+def xa_air_l_r1w_br_dm(insts, j, n, dm):
+    if (j >= n):
+        return dm
+    else:
+        ins = al_vec_ref(insts, j)
+        ds = xa_air_inst_dsts(ins)
+        return xa_air_l_r1w_br_dm(insts, al_wrap((j + 1)), n, (map_put(dm, xa_air_v_dst_name(head(ds)), ins) if (pairp(ds) and (tail(ds) is None)) else dm))
+
+# If `tm` is `(br cond t-tgt f-tgt)` testing `(x & 7) == 0` (`l.eq 0` or `l.ne 0`), return `(cons t0-idx refined-fx)`.
+# local
+def xa_air_l_r1w_br_t0(is_, tm, efx):
+    ta = xa_air_term_args(tm)
+    if (not (al_equal(str(xa_air_term_op(tm)), "br") and
+        al_num_eq(xa_list_len(ta), 3) and
+        al_eq(xa_air_v_op_tag(head(ta)), sym("var")))):
+        return None
+    else:
+        dm = xa_air_l_r1w_br_dm(is_, 0, al_len(is_), {})
+        ci = dm.get(xa_air_v_op_arg1(head(ta)))
+        co = ("" if (ci is None) else str(xa_air_inst_op(ci)))
+        ca = (None if (ci is None) else xa_air_inst_args(ci))
+        z0 = (
+            pairp(ca) and
+            (
+                pairp(tail(ca)) and
+                (
+                    al_eq(xa_air_v_op_tag(nth(1, ca)), sym("imm-i")) and
+                    (
+                        al_bool(al_num_eq(xa_air_v_op_arg1(nth(1, ca)), 0)) and
+                        al_eq(xa_air_v_op_tag(nth(0, ca)), sym("var"))
+                    )
+                )
+            )
+        )
+        ai = (
+            dm.get(xa_air_v_op_arg1(nth(0, ca)))
+            if (al_truthy(z0) and (al_equal(co, "l.eq") or al_equal(co, "l.ne")))
+            else None
+        )
+        aa = (
+            xa_air_inst_args(ai)
+            if ((not (ai is None)) and al_equal(str(xa_air_inst_op(ai)), "l.and"))
+            else None
+        )
+        x = (None if (not (pairp(aa) and pairp(tail(aa)))) else (nth(0, aa) if (al_eq(xa_air_v_op_tag(nth(1, aa)), sym("imm-i")) and
+            al_num_eq(xa_air_v_op_arg1(nth(1, aa)), 7)) else (nth(1, aa) if (al_eq(xa_air_v_op_tag(nth(0, aa)), sym("imm-i")) and
+            al_num_eq(xa_air_v_op_arg1(nth(0, aa)), 7)) else None)))
+        if (x is None):
+            return None
+        else:
+            return cons((1 if al_equal(co, "l.eq") else 2), xa_air_l_r1w_br_add([x], dm, efx, {}))
+
+# Propagate exit `src-fx` (and optional `br` tag0 refinement `bt0 = (idx . rfx)`) across terminator edges `args[idx..]`.
+# local
+def xa_air_l_r1w_fx_edges(args, idx, src_fx, bt0, blocks, blkidx, in_m, chg):
     if (args is None):
         return cons(in_m, chg)
     else:
@@ -4549,55 +4638,61 @@ def xa_air_l_r1w_fx_edges(args, src_fx, blocks, blkidx, in_m, chg):
         if ((not numberp(bi)) or
             al_num_eq(bi, 0) or
             al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, bi)), "handler"))):
-            return xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, in_m, chg)
+            return xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, in_m, chg)
         else:
-            efx = xa_air_l_r1w_fx_bind(xa_air_blk_params(al_vec_ref(blocks, bi)), nth(2, br), src_fx, src_fx)
+            sfx = (tail(bt0) if ((not (bt0 is None)) and al_num_eq(idx, head(bt0))) else src_fx)
+            efx = xa_air_l_r1w_fx_bind(xa_air_blk_params(al_vec_ref(blocks, bi)), nth(2, br), sfx, sfx)
             old = in_m.get(bi)
             if (old is None):
-                return xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, map_put(in_m, bi, efx), True)
+                return xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, map_put(in_m, bi, efx), True)
             else:
                 jn = xa_air_l_r1w_fx_inter(map_keys(old), efx, {})
                 if al_num_eq(al_len(jn), al_len(old)):
-                    return xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, in_m, chg)
+                    return xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, in_m, chg)
                 else:
-                    return xa_air_l_r1w_fx_edges(tail(args), src_fx, blocks, blkidx, map_put(in_m, bi, jn), True)
+                    return xa_air_l_r1w_fx_edges(tail(args), al_wrap((idx + 1)), src_fx, bt0, blocks, blkidx, map_put(in_m, bi, jn), True)
 
 # One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
 # local
-def xa_air_l_r1w_fx_pass(blocks, b, nb, blkidx, in_m, chg):
+def xa_air_l_r1w_fx_pass(blocks, b, nb, blkidx, rt0_p, in_m, chg):
     if (b >= nb):
         return cons(in_m, chg)
     else:
         bfx = in_m.get(b)
         if (bfx is None):
-            return xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, in_m, chg)
+            return xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, rt0_p, in_m, chg)
         else:
             blk = al_vec_ref(blocks, b)
             is_ = xa_air_blk_insts(blk)
             tm = xa_air_blk_term(blk)
             efx = xa_air_l_r1w_fx_insts(is_, 0, al_len(is_), bfx)
+            bt0 = (xa_air_l_r1w_br_t0(is_, tm, efx) if (al_truthy(rt0_p) and (not (tm is None))) else None)
             r = (
                 cons(in_m, chg)
                 if (tm is None)
-                else xa_air_l_r1w_fx_edges(xa_air_term_args(tm), efx, blocks, blkidx, in_m, chg)
+                else xa_air_l_r1w_fx_edges(xa_air_term_args(tm), 0, efx, bt0, blocks, blkidx, in_m, chg)
             )
-            return xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, head(r), tail(r))
+            return xa_air_l_r1w_fx_pass(blocks, al_wrap((b + 1)), nb, blkidx, rt0_p, head(r), tail(r))
 
-# Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions).
-def xa_air_l_r1w_fx_fix(blocks, nb, blkidx, in_m, rem):
-    if ((rem <= 0) or (nb > 128)):
+# Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
+def xa_air_l_r1w_fx_fix(blocks, nb, blkidx, rt0_p, in_m, rem):
+    if ((rem <= 0) or (nb > 384)):
         return {}
     else:
-        r = xa_air_l_r1w_fx_pass(blocks, 0, nb, blkidx, in_m, None)
+        r = xa_air_l_r1w_fx_pass(blocks, 0, nb, blkidx, rt0_p, in_m, None)
         if (tail(r) is None):
             return head(r)
         else:
-            return xa_air_l_r1w_fx_fix(blocks, nb, blkidx, head(r), al_wrap((rem - 1)))
+            return xa_air_l_r1w_fx_fix(blocks, nb, blkidx, rt0_p, head(r), al_wrap((rem - 1)))
+
+# Run `xa-air-l-r1w-fx-fix` with optional runtime `br` tag0 refinement (`rt0-p = nil` is MIR-verifier-proven `fx`).
+def xa_air_l_r1w_fx_run_ex(blocks, nb, blkidx, rt0_p):
+    if (nb > 384):
+        return {}
+    else:
+        return xa_air_l_r1w_fx_fix(blocks, nb, blkidx, rt0_p, xa_air_l_r1w_fx_seed(blocks, 0, nb, {}), 12)
 
 # Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty.
 def xa_air_l_r1w_fx_run(blocks, nb, blkidx):
-    if (nb > 128):
-        return {}
-    else:
-        return xa_air_l_r1w_fx_fix(blocks, nb, blkidx, xa_air_l_r1w_fx_seed(blocks, 0, nb, {}), 12)
+    return xa_air_l_r1w_fx_run_ex(blocks, nb, blkidx, None)
 

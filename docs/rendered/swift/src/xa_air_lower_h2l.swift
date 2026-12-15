@@ -796,7 +796,7 @@ func xaAirLR1wFn(_ fn: Any?) -> Any? {
         return fn
     } else {
         let fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-        let smBs = ((mask & 4) == 0 ? nil : xaAirLR1wSarmulRun(blocks, nb, fxIn))
+        let smBs = ((mask & 4) == 0 ? nil : xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn)))
         let bs1 = (smBs == nil ? blocks : smBs)
         let fn1 = ({
             if smBs == nil {

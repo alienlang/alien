@@ -509,7 +509,7 @@
     (if (and (not (fx= (fxand mask 3) 3)) (not (fx= (fxand mask 5) 5)))
       fn
       (let* ((fx-in (xa-air-l-r1w-fx-run blocks nb (xa-air-fn-blkidx fn)))
-             (sm-bs (if (fx= (fxand mask 4) 0) nil (xa-air-l-r1w-sarmul-run blocks nb fx-in)))
+             (sm-bs (if (fx= (fxand mask 4) 0) nil (xa-air-l-r1w-sarmul-run blocks nb fx-in (xa-air-fn-blkidx fn))))
              (bs1 (if (null sm-bs) blocks sm-bs))
              (fn1 (if (null sm-bs) fn
                     (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)

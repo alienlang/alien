@@ -2862,7 +2862,7 @@
 ;; True when `insts[j]` produces a machine-visible `tag0` first destination (`aux.fx`/`tag0` on both x64 and A64).
 (def- xa-air-l-r1w-fx-def-p (insts j fx)
   (let* ((ins (vec-ref insts j)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
-    (and (pairp ds) (null (cdr ds)) (pairp as)
+    (and (pairp ds) (or (null (cdr ds)) (equal op "l.mul.ovf") (equal op "l.add.ovf") (equal op "l.sub.ovf")) (pairp as)
          (let ((dt (str (xa-air-v-param-type (car ds)))) (a0 (car as)))
            (cond
              ((equal op "h.const")
@@ -2880,9 +2880,9 @@
                 (or (and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-l-r1w-fx-arg-p a1 fx))
                     (and (eq (xa-air-v-op-tag a0) 'imm-i) (xa-air-l-r1w-fx-arg-p a0 fx))
                     (and (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0)) (eq (xa-air-v-op-tag a1) 'var) (has fx (xa-air-v-op-arg1 a1))))))
-             ((equal op "l.mul")
+             ((or (equal op "l.mul") (equal op "l.mul.ovf"))
               (and (not (xa-air-l-r1w-mulh-next-p insts j)) (or (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx))))
-             ((or (equal op "l.add") (equal op "l.sub") (equal op "l.or") (equal op "l.xor"))
+             ((or (equal op "l.add") (equal op "l.add.ovf") (equal op "l.sub") (equal op "l.sub.ovf") (equal op "l.or") (equal op "l.xor"))
               (and (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx)))
              ((equal op "l.select") (and (pairp (cddr as)) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx) (xa-air-l-r1w-fx-arg-p (nth 2 as) fx)))
              (t nil))))))
@@ -2915,41 +2915,83 @@
     (let ((nm (xa-air-v-param-name (car ps))))
       (xa-air-l-r1w-fx-bind (cdr ps) (cdr vs) src-fx (if (xa-air-l-r1w-fx-arg-p (car vs) src-fx) (put dst-fx nm t) (del dst-fx nm))))))
 
-;; Propagate exit `src-fx` across terminator edge operands `args` into `(in-m . chg)`.
-(def- xa-air-l-r1w-fx-edges (args src-fx blocks blkidx in-m chg)
+;; Tail-recursively add worklist `wl` vars (and `l.or`/`l.val.bits` sources in `dm`) to `fx`, visiting each var at most once.
+(def- xa-air-l-r1w-br-add (wl dm fx seen)
+  (if (or (null wl) (fx>= (map-len fx) 512)) fx
+    (let ((op (car wl)) (rest (cdr wl)))
+      (if (not (eq (xa-air-v-op-tag op) 'var)) (xa-air-l-r1w-br-add rest dm fx seen)
+        (let ((nm (xa-air-v-op-arg1 op)))
+          (if (has seen nm) (xa-air-l-r1w-br-add rest dm fx seen)
+            (let* ((seen1 (put seen nm t)) (fx1 (put fx nm t)) (ins (get dm nm)))
+              (if (null ins) (xa-air-l-r1w-br-add rest dm fx1 seen1)
+                (let ((o (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+                  (cond ((and (equal o "l.val.bits") (pairp as)) (xa-air-l-r1w-br-add (cons (car as) rest) dm fx1 seen1))
+                        ((and (equal o "l.or") (pairp as) (pairp (cdr as)))
+                         (xa-air-l-r1w-br-add (cons (nth 0 as) (cons (nth 1 as) rest)) dm fx1 seen1))
+                        (t (xa-air-l-r1w-br-add rest dm fx1 seen1))))))))))))
+
+;; Build single-block `dst -> ins` map `dm` for `insts[j..n)` (used only for `br` tag0 refinement).
+(def- xa-air-l-r1w-br-dm (insts j n dm)
+  (if (fx>= j n) dm
+    (let* ((ins (vec-ref insts j)) (ds (xa-air-inst-dsts ins)))
+      (xa-air-l-r1w-br-dm insts (fx+ j 1) n (if (and (pairp ds) (null (cdr ds))) (put dm (xa-air-v-dst-name (car ds)) ins) dm)))))
+
+;; If `tm` is `(br cond t-tgt f-tgt)` testing `(x & 7) == 0` (`l.eq 0` or `l.ne 0`), return `(cons t0-idx refined-fx)`.
+(def- xa-air-l-r1w-br-t0 (is tm efx)
+  (let ((ta (xa-air-term-args tm)))
+    (if (not (and (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len ta) 3) (eq (xa-air-v-op-tag (car ta)) 'var))) nil
+      (let* ((dm (xa-air-l-r1w-br-dm is 0 (vec-len is) (map))) (ci (get dm (xa-air-v-op-arg1 (car ta))))
+             (co (if (null ci) "" (str (xa-air-inst-op ci)))) (ca (if (null ci) nil (xa-air-inst-args ci)))
+             (z0 (and (pairp ca) (pairp (cdr ca)) (eq (xa-air-v-op-tag (nth 1 ca)) 'imm-i) (= (xa-air-v-op-arg1 (nth 1 ca)) 0)
+                      (eq (xa-air-v-op-tag (nth 0 ca)) 'var)))
+             (ai (if (and z0 (or (equal co "l.eq") (equal co "l.ne"))) (get dm (xa-air-v-op-arg1 (nth 0 ca))) nil))
+             (aa (if (and (not (null ai)) (equal (str (xa-air-inst-op ai)) "l.and")) (xa-air-inst-args ai) nil))
+             (x (cond ((not (and (pairp aa) (pairp (cdr aa)))) nil)
+                      ((and (eq (xa-air-v-op-tag (nth 1 aa)) 'imm-i) (= (xa-air-v-op-arg1 (nth 1 aa)) 7)) (nth 0 aa))
+                      ((and (eq (xa-air-v-op-tag (nth 0 aa)) 'imm-i) (= (xa-air-v-op-arg1 (nth 0 aa)) 7)) (nth 1 aa))
+                      (t nil))))
+        (if (null x) nil (cons (if (equal co "l.eq") 1 2) (xa-air-l-r1w-br-add (list x) dm efx (map))))))))
+
+;; Propagate exit `src-fx` (and optional `br` tag0 refinement `bt0 = (idx . rfx)`) across terminator edges `args[idx..]`.
+(def- xa-air-l-r1w-fx-edges (args idx src-fx bt0 blocks blkidx in-m chg)
   (if (null args) (cons in-m chg)
     (let* ((a (car args))
            (br (cond ((eq (xa-air-v-op-tag a) 'blk-ref) a) ((eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a)) (t nil)))
            (bi (if (null br) nil (get blkidx (xa-air-v-op-arg1 br)))))
       (if (or (not (numberp bi)) (fx= bi 0) (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks bi)) "handler"))
-        (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx in-m chg)
-        (let* ((efx (xa-air-l-r1w-fx-bind (xa-air-blk-params (vec-ref blocks bi)) (nth 2 br) src-fx src-fx))
+        (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx in-m chg)
+        (let* ((sfx (if (and (not (null bt0)) (fx= idx (car bt0))) (cdr bt0) src-fx))
+               (efx (xa-air-l-r1w-fx-bind (xa-air-blk-params (vec-ref blocks bi)) (nth 2 br) sfx sfx))
                (old (get in-m bi)))
           (if (null old)
-            (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx (put in-m bi efx) t)
+            (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx (put in-m bi efx) t)
             (let ((jn (xa-air-l-r1w-fx-inter (map-keys old) efx (map))))
               (if (fx= (map-len jn) (map-len old))
-                (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx in-m chg)
-                (xa-air-l-r1w-fx-edges (cdr args) src-fx blocks blkidx (put in-m bi jn) t)))))))))
+                (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx in-m chg)
+                (xa-air-l-r1w-fx-edges (cdr args) (fx+ idx 1) src-fx bt0 blocks blkidx (put in-m bi jn) t)))))))))
 
 ;; One forward pass of the `tag0` dataflow over `blocks[b..nb)`.
-(def- xa-air-l-r1w-fx-pass (blocks b nb blkidx in-m chg)
+(def- xa-air-l-r1w-fx-pass (blocks b nb blkidx rt0-p in-m chg)
   (if (fx>= b nb) (cons in-m chg)
     (let ((bfx (get in-m b)))
       (if (null bfx)
-        (xa-air-l-r1w-fx-pass blocks (fx+ b 1) nb blkidx in-m chg)
+        (xa-air-l-r1w-fx-pass blocks (fx+ b 1) nb blkidx rt0-p in-m chg)
         (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
                (efx (xa-air-l-r1w-fx-insts is 0 (vec-len is) bfx))
-               (r (if (null tm) (cons in-m chg) (xa-air-l-r1w-fx-edges (xa-air-term-args tm) efx blocks blkidx in-m chg))))
-          (xa-air-l-r1w-fx-pass blocks (fx+ b 1) nb blkidx (car r) (cdr r)))))))
+               (bt0 (if (and rt0-p (not (null tm))) (xa-air-l-r1w-br-t0 is tm efx) nil))
+               (r (if (null tm) (cons in-m chg) (xa-air-l-r1w-fx-edges (xa-air-term-args tm) 0 efx bt0 blocks blkidx in-m chg))))
+          (xa-air-l-r1w-fx-pass blocks (fx+ b 1) nb blkidx rt0-p (car r) (cdr r)))))))
 
-;; Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 128` for O(1) compile time on huge functions).
-(def xa-air-l-r1w-fx-fix (blocks nb blkidx in-m rem)
+;; Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
+(def xa-air-l-r1w-fx-fix (blocks nb blkidx rt0-p in-m rem)
   (cond
-    ((or (fx<= rem 0) (fx> nb 128)) (map))
-    (t (let ((r (xa-air-l-r1w-fx-pass blocks 0 nb blkidx in-m nil)))
-         (if (null (cdr r)) (car r) (xa-air-l-r1w-fx-fix blocks nb blkidx (car r) (fx- rem 1)))))))
+    ((or (fx<= rem 0) (fx> nb 384)) (map))
+    (t (let ((r (xa-air-l-r1w-fx-pass blocks 0 nb blkidx rt0-p in-m nil)))
+         (if (null (cdr r)) (car r) (xa-air-l-r1w-fx-fix blocks nb blkidx rt0-p (car r) (fx- rem 1)))))))
+
+;; Run `xa-air-l-r1w-fx-fix` with optional runtime `br` tag0 refinement (`rt0-p = nil` is MIR-verifier-proven `fx`).
+(def xa-air-l-r1w-fx-run-ex (blocks nb blkidx rt0-p)
+  (if (fx> nb 384) (map) (xa-air-l-r1w-fx-fix blocks nb blkidx rt0-p (xa-air-l-r1w-fx-seed blocks 0 nb (map)) 12)))
 
 ;; Run `xa-air-l-r1w-fx-fix` starting from block 0 and every `handler` block seeded empty.
-(def xa-air-l-r1w-fx-run (blocks nb blkidx)
-  (if (fx> nb 128) (map) (xa-air-l-r1w-fx-fix blocks nb blkidx (xa-air-l-r1w-fx-seed blocks 0 nb (map)) 12)))
+(def xa-air-l-r1w-fx-run (blocks nb blkidx) (xa-air-l-r1w-fx-run-ex blocks nb blkidx nil))

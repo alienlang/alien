@@ -2902,12 +2902,12 @@
     (let* ((is (xa-air-blk-insts (vec-ref blocks b))) (r (xa-air-l-r1w-sar3-i is 0 (vec-len is) sm cm)))
       (xa-air-l-r1w-sar3-b blocks (fx+ b 1) nb (car r) (cdr r)))))
 
-;; Count occurrences of keys of `watch` across operand list `ops` (strictly tail-recursive over `blk-ref`/`sw-arm`).
+;; Count occurrences of `watch` keys (or all vars when `watch` is `nil`) across `ops` (strictly tail-recursive).
 (def- xa-air-l-r1w-cnt-ops (ops watch cnt)
   (if (null ops) cnt
     (let* ((a (car ops)) (rest (cdr ops)) (tg (if (pairp a) (car a) nil)))
       (cond
-        ((and (eq tg 'var) (has watch (nth 1 a)))
+        ((and (eq tg 'var) (or (null watch) (has watch (nth 1 a))))
          (let ((nm (nth 1 a))) (xa-air-l-r1w-cnt-ops rest watch (put cnt nm (fx+ (let ((v (get cnt nm))) (if (null v) 0 v)) 1)))))
         ((eq tg 'blk-ref) (xa-air-l-r1w-cnt-ops (xa-append-fast (nth 2 a) rest) watch cnt))
         ((eq tg 'sw-arm) (xa-air-l-r1w-cnt-ops (cons (nth 2 a) rest) watch cnt))
@@ -2920,48 +2920,46 @@
   (if (fx>= b nb) cnt
     (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (c1 (xa-air-l-r1w-cnt-i is 0 (vec-len is) watch cnt)))
       (xa-air-l-r1w-cnt-b blocks (fx+ b 1) nb watch (if (null tm) c1 (xa-air-l-r1w-cnt-ops (xa-air-term-args tm) watch c1))))))
-
-;; If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx`) and `ac` is `(imm-i 8*c)` or hoisted `(var k)` in `cm`,
-;; return `(list w new-c-op k-or-nil)` (`ok-cm` is `nil` on pass 1, or the map of all-uses-rewritten hoisted keys on pass 2).
-(def- xa-air-l-r1w-sm-pair (av ac fx sar3m cm ok-cm)
+;; Collect vars with any use outside `xa-air-l-r1w-clears-p` (or in a terminator) across `blocks[b..nb)`.
+(def- xa-air-l-r1w-nc-i (is j n nc) (if (fx>= j n) nc (let ((ins (vec-ref is j))) (xa-air-l-r1w-nc-i is (fx+ j 1) n (if (xa-air-l-r1w-clears-p ins) nc (xa-air-l-r1w-cnt-ops (xa-air-inst-args ins) nil nc))))))
+(def- xa-air-l-r1w-nc-b (blocks b nb nc) (if (fx>= b nb) nc (let* ((blk (vec-ref blocks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (nc1 (xa-air-l-r1w-nc-i is 0 (vec-len is) nc))) (xa-air-l-r1w-nc-b blocks (fx+ b 1) nb (if (null tm) nc1 (xa-air-l-r1w-cnt-ops (xa-air-term-args tm) nil nc1))))))
+;; If `av` is `(var sr)` (`sr -> w` in `sar3m`, `w` in `fx` or `rt0`+clear-only `p`) and `ac` is `8*c`, return `(list w new-c k)`.
+(def- xa-air-l-r1w-sm-pair (av ac p fx rt0 nc sar3m cm ok-cm)
   (let ((w (if (eq (xa-air-v-op-tag av) 'var) (get sar3m (xa-air-v-op-arg1 av)) nil)))
-    (cond
-      ((or (null w) (not (has fx w))) nil)
-      ((eq (xa-air-v-op-tag ac) 'imm-i)
-       (let ((c (xa-air-v-op-arg1 ac))) (if (and (numberp c) (not (f64p c)) (not (= c 0)) (= (mod c 8) 0)) (list w (list 'imm-i (/ c 8)) nil) nil)))
-      ((eq (xa-air-v-op-tag ac) 'var)
-       (let* ((kn (xa-air-v-op-arg1 ac)) (c (if (equal kn w) nil (get cm kn))) (c8 (if (null c) 0 (/ c 8))))
-         (cond ((null c) nil) ((and (>= c8 -2147483648) (<= c8 2147483647)) (list w (list 'imm-i c8) kn))
-               ((or (null ok-cm) (has ok-cm kn)) (list w ac kn)) (t nil))))
-      (t nil))))
-
-;; Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` in `fx`.
-(def- xa-air-l-r1w-sm-i (insts j n fx sar3m cm ok-cm acc rw krw)
+    (cond ((or (null w) (not (or (has fx w) (and (has rt0 w) (not (has nc p)))))) nil)
+          ((eq (xa-air-v-op-tag ac) 'imm-i)
+           (let ((c (xa-air-v-op-arg1 ac))) (if (and (numberp c) (not (f64p c)) (not (= c 0)) (= (mod c 8) 0)) (list w (list 'imm-i (/ c 8)) nil) nil)))
+          ((eq (xa-air-v-op-tag ac) 'var)
+           (let* ((kn (xa-air-v-op-arg1 ac)) (c (if (equal kn w) nil (get cm kn))) (c8 (if (null c) 0 (/ c 8))))
+             (cond ((null c) nil) ((and (>= c8 -2147483648) (<= c8 2147483647)) (list w (list 'imm-i c8) kn))
+                   ((or (null ok-cm) (has ok-cm kn)) (list w ac kn)) (t nil))))
+          (t nil))))
+;; Rewrite `(l.mul sr C)` -> `(l.mul w C/8)` when `sr = l.sar w 3` and `w` is proven `tag0` (`fx` or `rt0`+clear-only).
+(def- xa-air-l-r1w-sm-i (insts j n fx rt0 nc sar3m cm ok-cm acc rw krw)
   (if (fx>= j n) (list (xa-air-list-to-vec (reverse acc)) rw krw)
     (let* ((ins (vec-ref insts j)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
            (okm (and (equal op "l.mul") (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cddr as)) (not (xa-air-l-r1w-mulh-next-p insts j))))
-           (p0 (if okm (xa-air-l-r1w-sm-pair (nth 0 as) (nth 1 as) fx sar3m cm ok-cm) nil))
-           (p1 (if (and okm (null p0)) (xa-air-l-r1w-sm-pair (nth 1 as) (nth 0 as) fx sar3m cm ok-cm) nil))
+           (dn (if okm (xa-air-v-dst-name (car ds)) "")) (p0 (if okm (xa-air-l-r1w-sm-pair (nth 0 as) (nth 1 as) dn fx rt0 nc sar3m cm ok-cm) nil))
+           (p1 (if (and okm (null p0)) (xa-air-l-r1w-sm-pair (nth 1 as) (nth 0 as) dn fx rt0 nc sar3m cm ok-cm) nil))
            (ni (cond ((not (null p0)) (xa-air-mk-inst ds "l.mul" (list (list 'var (nth 0 p0)) (nth 1 p0)) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                      ((not (null p1)) (xa-air-mk-inst ds "l.mul" (list (nth 1 p1) (list 'var (nth 0 p1))) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                      (t ins)))
            (rw1 (cond ((not (null p0)) (put rw (xa-air-v-op-arg1 (nth 0 as)) t)) ((not (null p1)) (put rw (xa-air-v-op-arg1 (nth 1 as)) t)) (t rw)))
            (kn (cond ((not (null p0)) (nth 2 p0)) ((not (null p1)) (nth 2 p1)) (t nil)))
            (krw1 (if (null kn) krw (put krw kn (fx+ (let ((v (get krw kn))) (if (null v) 0 v)) 1)))))
-      (xa-air-l-r1w-sm-i insts (fx+ j 1) n (xa-air-l-r1w-fx-step insts j fx) sar3m cm ok-cm (cons ni acc) rw1 krw1))))
-;; Apply `xa-air-l-r1w-sm-i` across `blocks[b..nb)` using per-block entry `tag0` sets `fx-in`.
-(def- xa-air-l-r1w-sm-b (blocks b nb fx-in sar3m cm ok-cm acc rw krw)
+      (xa-air-l-r1w-sm-i insts (fx+ j 1) n (xa-air-l-r1w-fx-step insts j fx) (xa-air-l-r1w-fx-step insts j rt0) nc sar3m cm ok-cm (cons ni acc) rw1 krw1))))
+;; Apply `xa-air-l-r1w-sm-i` across `blocks[b..nb)` using per-block entry `tag0` sets `fx-in` and `rt0-in`.
+(def- xa-air-l-r1w-sm-b (blocks b nb fx-in rt0-in nc sar3m cm ok-cm acc rw krw)
   (if (fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) rw krw)
-    (let* ((blk (vec-ref blocks b)) (bfx (get fx-in b)))
-      (if (null bfx) (xa-air-l-r1w-sm-b blocks (fx+ b 1) nb fx-in sar3m cm ok-cm (cons blk acc) rw krw)
-        (let* ((is (xa-air-blk-insts blk)) (r (xa-air-l-r1w-sm-i is 0 (vec-len is) bfx sar3m cm ok-cm nil rw krw)))
-          (xa-air-l-r1w-sm-b blocks (fx+ b 1) nb fx-in sar3m cm ok-cm
+    (let* ((blk (vec-ref blocks b)) (bfx (get fx-in b)) (brt (get rt0-in b)))
+      (if (null bfx) (xa-air-l-r1w-sm-b blocks (fx+ b 1) nb fx-in rt0-in nc sar3m cm ok-cm (cons blk acc) rw krw)
+        (let* ((is (xa-air-blk-insts blk)) (r (xa-air-l-r1w-sm-i is 0 (vec-len is) bfx (if (null brt) bfx brt) nc sar3m cm ok-cm nil rw krw)))
+          (xa-air-l-r1w-sm-b blocks (fx+ b 1) nb fx-in rt0-in nc sar3m cm ok-cm
             (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc) (nth 1 r) (nth 2 r)))))))
-
 ;; Keep hoisted constant keys `k` where every use in the function was rewritten (`krw[k] == tot[k]`).
 (def- xa-air-l-r1w-sm-ok-k (ks krw tot acc)
   (if (null ks) acc (let* ((k (car ks)) (t0 (get tot k))) (xa-air-l-r1w-sm-ok-k (cdr ks) krw tot (if (and (not (null t0)) (fx= (get krw k) t0)) (put acc k t) acc)))))
-;; Drop dead `dead-c` defs with zero remaining uses and divide surviving `ok-cm` `l.add` immediates by 8 (clearing stale facts/attrs).
+;; Drop dead `dead-c` defs with zero remaining uses and divide surviving `ok-cm` `l.add` immediates by 8.
 (def- xa-air-l-r1w-sm-fin-i (insts j n dead-c live ok-cm cm acc)
   (if (fx>= j n) (xa-air-list-to-vec (reverse acc))
     (let* ((ins (vec-ref insts j)) (ds (xa-air-inst-dsts ins)) (nm (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
@@ -2978,16 +2976,24 @@
                 (xa-air-l-r1w-sm-fin-i is 0 (vec-len is) dead-c live ok-cm cm nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc)))))
 ;; Insert all keys in list `ks` into map `a`.
 (def- xa-air-l-r1w-sm-mrg (ks a) (if (null ks) a (xa-air-l-r1w-sm-mrg (cdr ks) (put a (car ks) t))))
-
+;; Return `t` iff any `l.mul` in `blocks[b..nb)` uses a `sar3m` var (skips `rt0`/`nc` when no `sar3+mul` candidate exists).
+(def- xa-air-l-r1w-has-sm-i (is j n s)
+  (if (fx>= j n) nil
+    (let* ((ins (vec-ref is j)) (as (xa-air-inst-args ins)))
+      (if (and (equal (str (xa-air-inst-op ins)) "l.mul") (pairp as) (pairp (cdr as))
+               (or (and (eq (xa-air-v-op-tag (nth 0 as)) 'var) (has s (xa-air-v-op-arg1 (nth 0 as))))
+                   (and (eq (xa-air-v-op-tag (nth 1 as)) 'var) (has s (xa-air-v-op-arg1 (nth 1 as)))))) t (xa-air-l-r1w-has-sm-i is (fx+ j 1) n s)))))
+(def- xa-air-l-r1w-has-sm-b (blocks b nb s)
+  (if (fx>= b nb) nil (let ((is (xa-air-blk-insts (vec-ref blocks b)))) (if (xa-air-l-r1w-has-sm-i is 0 (vec-len is) s) t (xa-air-l-r1w-has-sm-b blocks (fx+ b 1) nb s)))))
 ;; Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
-(def xa-air-l-r1w-sarmul-run (blocks nb fx-in)
+(def xa-air-l-r1w-sarmul-run (blocks nb fx-in blkidx)
   (if (fx= (map-len fx-in) 0) nil
     (let* ((sc (xa-air-l-r1w-sar3-b blocks 0 nb (map) (map))) (sar3m (car sc)) (cm (cdr sc)))
-      (if (fx= (map-len sar3m) 0) nil
-        (let* ((r0 (xa-air-l-r1w-sm-b blocks 0 nb fx-in sar3m cm nil nil (map) (map))) (krw0 (nth 2 r0))
+      (if (or (fx= (map-len sar3m) 0) (not (xa-air-l-r1w-has-sm-b blocks 0 nb sar3m))) nil
+        (let* ((rt0-in (xa-air-l-r1w-fx-run-ex blocks nb blkidx t)) (nc (xa-air-l-r1w-nc-b blocks 0 nb (map)))
+               (r0 (xa-air-l-r1w-sm-b blocks 0 nb fx-in rt0-in nc sar3m cm nil nil (map) (map))) (krw0 (nth 2 r0))
                (ok-cm (if (fx= (map-len krw0) 0) (map) (xa-air-l-r1w-sm-ok-k (map-keys krw0) krw0 (xa-air-l-r1w-cnt-b blocks 0 nb krw0 (map)) (map))))
-               (r (if (fx= (map-len ok-cm) (map-len krw0)) r0 (xa-air-l-r1w-sm-b blocks 0 nb fx-in sar3m cm ok-cm nil (map) (map))))
-               (rw (nth 1 r)))
+               (r (if (fx= (map-len ok-cm) (map-len krw0)) r0 (xa-air-l-r1w-sm-b blocks 0 nb fx-in rt0-in nc sar3m cm ok-cm nil (map) (map)))) (rw (nth 1 r)))
           (if (fx= (map-len rw) 0) nil
             (let* ((dead-c (xa-air-l-r1w-sm-mrg (map-keys (nth 2 r)) rw)) (live (xa-air-l-r1w-cnt-b (nth 0 r) 0 nb dead-c (map))))
               (xa-air-l-r1w-sm-fin (nth 0 r) 0 nb dead-c live ok-cm cm nil))))))))
