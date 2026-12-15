@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 32 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1142,7 +1142,6 @@ fn xa_r5a_color_ir(lbl: Val) -> Val {
 }
 
 /// Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
-/// Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
 // local
 fn xa_r5a_jprog_idct_onto(acc: Val) -> Val {
     let a0 = {
@@ -1343,5 +1342,273 @@ pub fn xa_a64_r5_media_leaf_ir(fname: Val, lbl: Val) -> Val {
     } else {
         None
     }
+}
+
+/// AArch64 VP8L pixel-stream decoder (`xa-r5a-vp8l-port-body`, inlined into `rt_w1r5_vp8l_dec_ext`).
+/// Reloads >= 57 valid LSB-first bits of the VP8L stream at bit position q into bw.
+// local
+fn xa_r5a_vp8l_reload() -> Val {
+    vec![
+        sym("set!"),
+        sym("bw"),
+        vec![
+            sym("shr"),
+            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("rp")], vec![sym("shr"), sym("q"), 3]],
+            vec![sym("and"), sym("q"), 7]
+        ]
+    ]
+}
+
+/// Looks up the 10-bit primary entry at table offset off into e, resolving a len==15 secondary link; e=0 on miss.
+// local
+fn xa_r5a_vp8l_look(off: Val, is_b: Val) -> Val {
+    vec![sym("progn"), vec![sym("set!"), sym("e"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("vt")], vec![sym("+"), off, vec![sym("shl"), vec![sym("and"), sym("bw"), 1023], 2]]]]], vec![sym("if"), vec![sym("=="), vec![sym("and"), (if al_truthy(&(is_b)) { vec![sym("shr"), sym("e"), 8] } else { sym("e") }), 15], 15], vec![sym("let*"), vec![vec![sym("sb"), sym("i64"), if al_truthy(&(is_b)) {
+        vec![sym("and"), sym("e"), 7]
+    } else {
+        vec![sym("and"), vec![sym("shr"), sym("e"), 4], 7]
+    }], vec![sym("ix"), sym("i64"), vec![sym("+"), vec![sym("and"), vec![sym("shr"), sym("e"), (if al_truthy(&(is_b)) { 12 } else { 8 })], 65535], vec![sym("and"), vec![sym("shr"), sym("bw"), 10], vec![sym("-"), vec![sym("shl"), 1, sym("sb")], 1]]]]], vec![sym("if"), vec![sym("or"), vec![sym("<"), sym("sb"), 1], vec![sym(">"), sym("sb"), 5], vec![sym("u>="), sym("ix"), sym("sec_len")]], vec![sym("set!"), sym("e"), 0], vec![sym("set!"), sym("e"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("secp")], vec![sym("shl"), sym("ix"), 2]]]]]]]]
+}
+
+/// Consumes the low `ln` bits of bw (advancing q by ln).
+// local
+fn xa_r5a_vp8l_eat(ln: Val) -> Val {
+    vec![sym("let"), vec![vec![sym("k"), sym("i64"), ln]], vec![sym("set!"), sym("q"), vec![sym("+"), sym("q"), sym("k")]], vec![sym("set!"), sym("bw"), vec![sym("shr"), sym("bw"), sym("k")]]]
+}
+
+/// Reads RFC 9649 prefix symbol `code` (0..39) extra bits into v (unsigned < 4 guard; reloads bw at q first when rl).
+// local
+fn xa_r5a_vp8l_prefix(code: Val, v: Val, rl: Val) -> Val {
+    vec![sym("if"), vec![sym("u<"), code, 4], vec![sym("set!"), v, vec![sym("+"), code, 1]], vec![sym("let"), vec![vec![sym("eb"), sym("i64"), vec![sym("shr"), vec![sym("-"), code, 2], 1]]], (if al_truthy(&(rl)) { xa_r5a_vp8l_reload() } else { vec![sym("progn")] }), vec![sym("set!"), v, vec![sym("+"), vec![sym("+"), vec![sym("shl"), vec![sym("+"), 2, vec![sym("and"), code, 1]], sym("eb")], vec![sym("and"), sym("bw"), vec![sym("-"), vec![sym("shl"), 1, sym("eb")], 1]]], 1]], xa_r5a_vp8l_eat(sym("eb"))]]
+}
+
+/// Stores literal ARGB px at pixel i, updates the color cache, and commits p=q, i+=1.
+// local
+fn xa_r5a_vp8l_emit() -> Val {
+    vec![
+        sym("progn"),
+        vec![
+            sym("store"),
+            sym("i32"),
+            vec![sym("i64->ptr"), sym("dp")],
+            vec![sym("shl"), sym("i"), 2],
+            vec![sym("trunc"), sym("i32"), sym("px")]
+        ],
+        vec![
+            sym("if"),
+            vec![sym(">"), sym("cb"), 0],
+            vec![
+                sym("store"),
+                sym("i32"),
+                vec![sym("i64->ptr"), sym("ccp")],
+                vec![
+                    sym("shl"),
+                    vec![sym("shr"), vec![sym("and"), vec![sym("*"), sym("px"), 506832829], 4294967295], sym("ccsh")],
+                    2
+                ],
+                vec![sym("trunc"), sym("i32"), sym("px")]
+            ]
+        ],
+        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]],
+        vec![sym("set!"), sym("p"), sym("q")]
+    ]
+}
+
+/// Copies ml pixels from distance dist (with color-cache inserts), or sets status -10 on invalid back-reference.
+// local
+fn xa_r5a_vp8l_lz77() -> Val {
+    vec![
+        sym("if"),
+        vec![
+            sym("or"),
+            vec![sym("u>"), sym("dist"), sym("i")],
+            vec![sym("u>"), sym("ml"), vec![sym("-"), sym("n"), sym("i")]]
+        ],
+        vec![sym("set!"), sym("st"), -10],
+        vec![
+            sym("let"),
+            vec![vec![sym("k"), sym("i64"), 0]],
+            vec![
+                sym("while"),
+                vec![sym("<"), sym("k"), sym("ml")],
+                vec![
+                    sym("set!"),
+                    sym("px"),
+                    vec![
+                        sym("zext"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i32"),
+                            vec![sym("i64->ptr"), sym("dp")],
+                            vec![sym("shl"), vec![sym("-"), vec![sym("+"), sym("i"), sym("k")], sym("dist")], 2]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("store"),
+                    sym("i32"),
+                    vec![sym("i64->ptr"), sym("dp")],
+                    vec![sym("shl"), vec![sym("+"), sym("i"), sym("k")], 2],
+                    vec![sym("trunc"), sym("i32"), sym("px")]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">"), sym("cb"), 0],
+                    vec![
+                        sym("store"),
+                        sym("i32"),
+                        vec![sym("i64->ptr"), sym("ccp")],
+                        vec![
+                            sym("shl"),
+                            vec![sym("shr"), vec![sym("and"), vec![sym("*"), sym("px"), 506832829], 4294967295], sym("ccsh")],
+                            2
+                        ],
+                        vec![sym("trunc"), sym("i32"), sym("px")]
+                    ]
+                ],
+                vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 1]]
+            ],
+            vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), sym("ml")]],
+            vec![sym("set!"), sym("p"), sym("q")]
+        ]
+    ]
+}
+
+/// Handles G symbol sym >= 256 (bw past G code): color-cache hit (sym >= 280) or LZ77 back-reference.
+// local
+fn xa_r5a_vp8l_copy() -> Val {
+    vec![sym("if"), vec![sym("u>="), sym("sym"), 280], vec![sym("if"), vec![sym("u>="), vec![sym("-"), sym("sym"), 280], sym("cc_sz")], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), vec![sym("set!"), sym("px"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("ccp")], vec![sym("shl"), vec![sym("-"), sym("sym"), 280], 2]]]], xa_r5a_vp8l_emit()]], vec![sym("let"), vec![vec![sym("lc"), sym("i64"), vec![sym("-"), sym("sym"), 256]], vec![sym("ml"), sym("i64"), 0], vec![sym("dc"), sym("i64"), 0], vec![sym("dv"), sym("i64"), 0], vec![sym("dist"), sym("i64"), 0]], xa_r5a_vp8l_prefix(sym("lc"), sym("ml"), None), xa_r5a_vp8l_look(16384, None), vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), vec![sym("set!"), sym("dc"), vec![sym("and"), vec![sym("shr"), sym("e"), 4], 63]], xa_r5a_vp8l_eat(vec![sym("and"), sym("e"), 15]), vec![sym("if"), vec![sym("u>="), sym("dc"), 40], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), xa_r5a_vp8l_prefix(sym("dc"), sym("dv"), true), vec![sym("if"), vec![sym(">"), sym("dv"), 120], vec![sym("set!"), sym("dist"), vec![sym("-"), sym("dv"), 120]], vec![sym("let"), vec![vec![sym("b"), sym("i64"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("pp")], vec![sym("-"), sym("dv"), 1]]]]], vec![sym("set!"), sym("dist"), vec![sym("+"), vec![sym("*"), vec![sym("shr"), sym("b"), 4], sym("w")], vec![sym("-"), 8, vec![sym("and"), sym("b"), 15]]]], vec![sym("if"), vec![sym("<"), sym("dist"), 1], vec![sym("set!"), sym("dist"), 1]]]], xa_r5a_vp8l_lz77()]]]]]]
+}
+
+/// Decodes R (+4096), B (+8192) and A (+12288, after one reload) following literal green g and emits the pixel.
+// local
+fn xa_r5a_vp8l_rba() -> Val {
+    vec![sym("progn"), xa_r5a_vp8l_look(4096, None), vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("let"), vec![vec![sym("r"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("e"), 16], 255]]], xa_r5a_vp8l_eat(vec![sym("and"), sym("e"), 15]), xa_r5a_vp8l_look(8192, true), vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("let"), vec![vec![sym("b"), sym("i64"), vec![sym("and"), sym("e"), 255]]], vec![sym("set!"), sym("q"), vec![sym("+"), sym("q"), vec![sym("and"), vec![sym("shr"), sym("e"), 8], 15]]], xa_r5a_vp8l_reload(), xa_r5a_vp8l_look(12288, None), vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), vec![sym("set!"), sym("q"), vec![sym("+"), sym("q"), vec![sym("and"), sym("e"), 15]]], vec![sym("set!"), sym("px"), vec![sym("or"), vec![sym("and"), sym("e"), 4278190080], vec![sym("or"), vec![sym("shl"), sym("r"), 16], vec![sym("or"), vec![sym("shl"), sym("g"), 8], sym("b")]]]], xa_r5a_vp8l_emit()]]]]]]]
+}
+
+/// Mode 1 (G-only + const RBA) and mode 2 (four 10-bit channel tables) pixel body.
+// local
+fn xa_r5a_vp8l_m12() -> Val {
+    vec![sym("progn"), xa_r5a_vp8l_look(0, None), vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), vec![sym("set!"), sym("sym"), vec![sym("and"), vec![sym("shr"), sym("e"), 4], 4095]], xa_r5a_vp8l_eat(vec![sym("and"), sym("e"), 15]), vec![sym("if"), vec![sym("u>="), sym("sym"), 256], xa_r5a_vp8l_copy(), vec![sym("let"), vec![vec![sym("g"), sym("i64"), sym("sym")]], vec![sym("if"), vec![sym("=="), sym("mode"), 1], vec![sym("progn"), vec![sym("set!"), sym("px"), vec![sym("or"), sym("cpx"), vec![sym("shl"), sym("g"), 8]]], xa_r5a_vp8l_emit()], xa_r5a_vp8l_rba()]]]]]]
+}
+
+/// Mode 0 (fused G+R at +0, R at +4096, B + const alpha at +8192) pixel body (guards sym >= 256 & primary-only R fusion).
+// local
+fn xa_r5a_vp8l_m0() -> Val {
+    vec![sym("progn"), vec![sym("set!"), sym("e"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("vt")], vec![sym("shl"), vec![sym("and"), sym("bw"), 1023], 2]]]], vec![sym("let"), vec![vec![sym("g"), sym("i64"), -1], vec![sym("r"), sym("i64"), -1], vec![sym("sec"), sym("i64"), 0]], vec![sym("if"), vec![sym("and"), vec![sym("u<"), sym("e"), 16777216], vec![sym("=="), vec![sym("and"), sym("e"), 15], 15]], vec![sym("let*"), vec![vec![sym("sb"), sym("i64"), vec![sym("and"), vec![sym("shr"), sym("e"), 4], 7]], vec![sym("ix"), sym("i64"), vec![sym("+"), vec![sym("and"), vec![sym("shr"), sym("e"), 8], 65535], vec![sym("and"), vec![sym("shr"), sym("bw"), 10], vec![sym("-"), vec![sym("shl"), 1, sym("sb")], 1]]]]], vec![sym("set!"), sym("sec"), 1], vec![sym("if"), vec![sym("or"), vec![sym("<"), sym("sb"), 1], vec![sym(">"), sym("sb"), 5], vec![sym("u>="), sym("ix"), sym("sec_len")]], vec![sym("set!"), sym("e"), 0], vec![sym("set!"), sym("e"), vec![sym("zext"), sym("i64"), vec![sym("load"), sym("i32"), vec![sym("i64->ptr"), sym("secp")], vec![sym("shl"), sym("ix"), 2]]]]]]], vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("e"), 2147483648], 0], vec![sym("progn"), vec![sym("set!"), sym("sym"), vec![sym("and"), vec![sym("shr"), sym("e"), 4], 4095]], vec![sym("if"), vec![sym("u<"), sym("sym"), 256], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), xa_r5a_vp8l_eat(vec![sym("and"), sym("e"), 15]), xa_r5a_vp8l_copy()]]], vec![sym("progn"), vec![sym("set!"), sym("g"), vec![sym("and"), vec![sym("shr"), sym("e"), 8], 255]], vec![sym("if"), vec![sym("and"), vec![sym("=="), sym("sec"), 0], vec![sym("u>="), sym("e"), 16777216]], vec![sym("set!"), sym("r"), vec![sym("and"), vec![sym("shr"), sym("e"), 16], 255]]], xa_r5a_vp8l_eat(vec![sym("and"), sym("e"), 15]), vec![sym("if"), vec![sym("<"), sym("r"), 0], vec![sym("progn"), xa_r5a_vp8l_look(4096, None), vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), vec![sym("set!"), sym("r"), vec![sym("and"), vec![sym("shr"), sym("e"), 16], 255]], xa_r5a_vp8l_eat(vec![sym("and"), sym("e"), 15])]]]], vec![sym("if"), vec![sym(">="), sym("r"), 0], vec![sym("progn"), xa_r5a_vp8l_look(8192, true), vec![sym("if"), vec![sym("=="), sym("e"), 0], vec![sym("set!"), sym("st"), 2], vec![sym("progn"), vec![sym("set!"), sym("q"), vec![sym("+"), sym("q"), vec![sym("and"), vec![sym("shr"), sym("e"), 8], 15]]], vec![sym("set!"), sym("px"), vec![sym("or"), vec![sym("and"), sym("e"), 4278190335], vec![sym("or"), vec![sym("shl"), sym("r"), 16], vec![sym("shl"), sym("g"), 8]]]], xa_r5a_vp8l_emit()]]]]]]]]]
+}
+
+/// Selects the prefix group and run end for pixel i, or sets st=1 at image end / st=2 on bad gid.
+// local
+fn xa_r5a_vp8l_tile() -> Val {
+    vec![
+        sym("if"),
+        vec![sym("u>="), sym("i"), sym("n")],
+        vec![sym("set!"), sym("st"), 1],
+        vec![
+            sym("let*"),
+            vec![
+                vec![sym("y"), sym("i64"), vec![sym("udiv"), sym("i"), sym("w")]],
+                vec![sym("x"), sym("i64"), vec![sym("-"), sym("i"), vec![sym("*"), sym("y"), sym("w")]]],
+                vec![sym("gid"), sym("i64"), 0]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("sh"), 0],
+                vec![sym("set!"), sym("tend"), sym("n")],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("xe"),
+                            sym("i64"),
+                            vec![sym("shl"), vec![sym("+"), vec![sym("shr"), sym("x"), sym("sh")], 1], sym("sh")]
+                        ]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("gid"),
+                        vec![
+                            sym("zext"),
+                            sym("i64"),
+                            vec![
+                                sym("load"),
+                                sym("i32"),
+                                vec![sym("i64->ptr"), sym("pp")],
+                                vec![
+                                    sym("+"),
+                                    sym("moff"),
+                                    vec![
+                                        sym("shl"),
+                                        vec![
+                                            sym("+"),
+                                            vec![sym("*"), vec![sym("shr"), sym("y"), sym("sh")], sym("stride")],
+                                            vec![sym("shr"), sym("x"), sym("sh")]
+                                        ],
+                                        2
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("tend"),
+                        vec![
+                            sym("+"),
+                            vec![sym("-"), sym("i"), sym("x")],
+                            vec![sym("if"), vec![sym("u<"), sym("xe"), sym("w")], sym("xe"), sym("w")]
+                        ]
+                    ]
+                ]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("u>="), sym("gid"), sym("cnt")],
+                vec![sym("set!"), sym("st"), 2],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("set!"),
+                        sym("mode"),
+                        vec![
+                            sym("zext"),
+                            sym("i64"),
+                            vec![
+                                sym("load"),
+                                sym("i32"),
+                                vec![sym("i64->ptr"), sym("pp")],
+                                vec![sym("+"), 128, vec![sym("shl"), sym("gid"), 3]]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("cpx"),
+                        vec![
+                            sym("zext"),
+                            sym("i64"),
+                            vec![
+                                sym("load"),
+                                sym("i32"),
+                                vec![sym("i64->ptr"), sym("pp")],
+                                vec![sym("+"), 132, vec![sym("shl"), sym("gid"), 3]]
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("set!"),
+                        sym("vt"),
+                        vec![sym("+"), sym("pp"), vec![sym("+"), sym("vtabs_off"), vec![sym("*"), sym("gid"), 20480]]]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Inlined AArch64 VP8L pixel-stream decoder body for `rt_w1r5_vp8l_dec_ext` (zero dead x86-64 template stub).
+pub fn xa_r5a_vp8l_port_body() -> Val {
+    vec![sym("let*"), vec![vec![sym("stp"), sym("i64"), vec![sym("+"), sym("dp"), sym("st_off")]], vec![sym("p"), sym("i64"), sym("p0")], vec![sym("i"), sym("i64"), sym("i0")], vec![sym("n"), sym("i64"), sym("n0")], vec![sym("cb"), sym("i64"), sym("cb0")], vec![sym("w"), sym("i64"), sym("w0")], vec![sym("sh"), sym("i64"), sym("sh0")], vec![sym("stride"), sym("i64"), sym("str0")], vec![sym("sec_len"), sym("i64"), vec![sym("shr"), vec![sym("-"), sym("plen"), vec![sym("+"), sym("vtabs_off"), vec![sym("*"), sym("cnt"), 20480]]], 2]], vec![sym("secp"), sym("i64"), vec![sym("+"), sym("pp"), vec![sym("+"), sym("vtabs_off"), vec![sym("*"), sym("cnt"), 20480]]]], vec![sym("ccp"), sym("i64"), vec![sym("+"), sym("dp"), vec![sym("shl"), sym("n"), 2]]], vec![sym("ccsh"), sym("i64"), vec![sym("-"), 32, sym("cb")]], vec![sym("safe"), sym("i64"), vec![sym("shl"), vec![sym("-"), sym("send"), 16], 3]], vec![sym("st"), sym("i64"), 0], vec![sym("tend"), sym("i64"), 0], vec![sym("mode"), sym("i64"), 0], vec![sym("cpx"), sym("i64"), 0], vec![sym("vt"), sym("i64"), 0], vec![sym("q"), sym("i64"), 0], vec![sym("bw"), sym("i64"), 0], vec![sym("e"), sym("i64"), 0], vec![sym("sym"), sym("i64"), 0], vec![sym("px"), sym("i64"), 0]], vec![sym("while"), vec![sym("=="), sym("st"), 0], vec![sym("if"), vec![sym("u>="), sym("i"), sym("tend")], xa_r5a_vp8l_tile(), vec![sym("if"), vec![sym("u>"), sym("p"), sym("safe")], vec![sym("set!"), sym("st"), 1], vec![sym("progn"), vec![sym("set!"), sym("q"), sym("p")], xa_r5a_vp8l_reload(), vec![sym("if"), vec![sym("=="), sym("mode"), 0], xa_r5a_vp8l_m0(), xa_r5a_vp8l_m12()]]]]], vec![sym("let"), vec![vec![sym("y"), sym("i64"), vec![sym("udiv"), sym("i"), sym("w")]]], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("stp")], 0, sym("p")], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("stp")], 8, sym("i")], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("stp")], 16, vec![sym("-"), sym("i"), vec![sym("*"), sym("y"), sym("w")]]], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("stp")], 24, sym("y")], vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("stp")], 72, sym("st")]]]
 }
 

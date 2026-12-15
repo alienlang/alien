@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 20 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 32 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1147,10 +1147,7 @@ function xaR5aColorIr(lbl) {
   );
 }
 
-/**
- * Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
- * Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
- */
+/** Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT! */
 // local
 function xaR5aJprogIdctOnto(acc) {
   const a0 = (() => {
@@ -1351,5 +1348,265 @@ function xaA64R5MediaLeafIr(fname, lbl) {
   } else {
     return null;
   }
+}
+
+/**
+ * AArch64 VP8L pixel-stream decoder (`xa-r5a-vp8l-port-body`, inlined into `rt_w1r5_vp8l_dec_ext`).
+ * Reloads >= 57 valid LSB-first bits of the VP8L stream at bit position q into bw.
+ */
+// local
+function xaR5aVp8lReload() {
+  return [
+    sym("set!"),
+    sym("bw"),
+    [
+      sym("shr"),
+      [sym("load"), sym("i64"), [sym("i64->ptr"), sym("rp")], [sym("shr"), sym("q"), 3n]],
+      [sym("and"), sym("q"), 7n]
+    ]
+  ];
+}
+
+/** Looks up the 10-bit primary entry at table offset off into e, resolving a len==15 secondary link; e=0 on miss. */
+// local
+function xaR5aVp8lLook(off, isB) {
+  return [sym("progn"), [sym("set!"), sym("e"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("vt")], [sym("+"), off, [sym("shl"), [sym("and"), sym("bw"), 1023n], 2n]]]]], [sym("if"), [sym("=="), [sym("and"), (al_truthy(isB) ? [sym("shr"), sym("e"), 8n] : sym("e")), 15n], 15n], [sym("let*"), [[sym("sb"), sym("i64"), (al_truthy(isB) ? [sym("and"), sym("e"), 7n] : [sym("and"), [sym("shr"), sym("e"), 4n], 7n])], [sym("ix"), sym("i64"), [sym("+"), [sym("and"), [sym("shr"), sym("e"), (al_truthy(isB) ? 12n : 8n)], 65535n], [sym("and"), [sym("shr"), sym("bw"), 10n], [sym("-"), [sym("shl"), 1n, sym("sb")], 1n]]]]], [sym("if"), [sym("or"), [sym("<"), sym("sb"), 1n], [sym(">"), sym("sb"), 5n], [sym("u>="), sym("ix"), sym("sec_len")]], [sym("set!"), sym("e"), 0n], [sym("set!"), sym("e"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("secp")], [sym("shl"), sym("ix"), 2n]]]]]]]];
+}
+
+/** Consumes the low `ln` bits of bw (advancing q by ln). */
+// local
+function xaR5aVp8lEat(ln) {
+  return [sym("let"), [[sym("k"), sym("i64"), ln]], [sym("set!"), sym("q"), [sym("+"), sym("q"), sym("k")]], [sym("set!"), sym("bw"), [sym("shr"), sym("bw"), sym("k")]]];
+}
+
+/** Reads RFC 9649 prefix symbol `code` (0..39) extra bits into v (unsigned < 4 guard; reloads bw at q first when rl). */
+// local
+function xaR5aVp8lPrefix(code, v, rl) {
+  return [sym("if"), [sym("u<"), code, 4n], [sym("set!"), v, [sym("+"), code, 1n]], [sym("let"), [[sym("eb"), sym("i64"), [sym("shr"), [sym("-"), code, 2n], 1n]]], (al_truthy(rl) ? xaR5aVp8lReload() : [sym("progn")]), [sym("set!"), v, [sym("+"), [sym("+"), [sym("shl"), [sym("+"), 2n, [sym("and"), code, 1n]], sym("eb")], [sym("and"), sym("bw"), [sym("-"), [sym("shl"), 1n, sym("eb")], 1n]]], 1n]], xaR5aVp8lEat(sym("eb"))]];
+}
+
+/** Stores literal ARGB px at pixel i, updates the color cache, and commits p=q, i+=1. */
+// local
+function xaR5aVp8lEmit() {
+  return [
+    sym("progn"),
+    [
+      sym("store"),
+      sym("i32"),
+      [sym("i64->ptr"), sym("dp")],
+      [sym("shl"), sym("i"), 2n],
+      [sym("trunc"), sym("i32"), sym("px")]
+    ],
+    [
+      sym("if"),
+      [sym(">"), sym("cb"), 0n],
+      [
+        sym("store"),
+        sym("i32"),
+        [sym("i64->ptr"), sym("ccp")],
+        [
+          sym("shl"),
+          [sym("shr"), [sym("and"), [sym("*"), sym("px"), 506832829n], 4294967295n], sym("ccsh")],
+          2n
+        ],
+        [sym("trunc"), sym("i32"), sym("px")]
+      ]
+    ],
+    [sym("set!"), sym("i"), [sym("+"), sym("i"), 1n]],
+    [sym("set!"), sym("p"), sym("q")]
+  ];
+}
+
+/** Copies ml pixels from distance dist (with color-cache inserts), or sets status -10 on invalid back-reference. */
+// local
+function xaR5aVp8lLz77() {
+  return [
+    sym("if"),
+    [
+      sym("or"),
+      [sym("u>"), sym("dist"), sym("i")],
+      [sym("u>"), sym("ml"), [sym("-"), sym("n"), sym("i")]]
+    ],
+    [sym("set!"), sym("st"), -10n],
+    [
+      sym("let"),
+      [[sym("k"), sym("i64"), 0n]],
+      [
+        sym("while"),
+        [sym("<"), sym("k"), sym("ml")],
+        [
+          sym("set!"),
+          sym("px"),
+          [
+            sym("zext"),
+            sym("i64"),
+            [
+              sym("load"),
+              sym("i32"),
+              [sym("i64->ptr"), sym("dp")],
+              [sym("shl"), [sym("-"), [sym("+"), sym("i"), sym("k")], sym("dist")], 2n]
+            ]
+          ]
+        ],
+        [
+          sym("store"),
+          sym("i32"),
+          [sym("i64->ptr"), sym("dp")],
+          [sym("shl"), [sym("+"), sym("i"), sym("k")], 2n],
+          [sym("trunc"), sym("i32"), sym("px")]
+        ],
+        [
+          sym("if"),
+          [sym(">"), sym("cb"), 0n],
+          [
+            sym("store"),
+            sym("i32"),
+            [sym("i64->ptr"), sym("ccp")],
+            [
+              sym("shl"),
+              [sym("shr"), [sym("and"), [sym("*"), sym("px"), 506832829n], 4294967295n], sym("ccsh")],
+              2n
+            ],
+            [sym("trunc"), sym("i32"), sym("px")]
+          ]
+        ],
+        [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+      ],
+      [sym("set!"), sym("i"), [sym("+"), sym("i"), sym("ml")]],
+      [sym("set!"), sym("p"), sym("q")]
+    ]
+  ];
+}
+
+/** Handles G symbol sym >= 256 (bw past G code): color-cache hit (sym >= 280) or LZ77 back-reference. */
+// local
+function xaR5aVp8lCopy() {
+  return [sym("if"), [sym("u>="), sym("sym"), 280n], [sym("if"), [sym("u>="), [sym("-"), sym("sym"), 280n], sym("cc_sz")], [sym("set!"), sym("st"), 2n], [sym("progn"), [sym("set!"), sym("px"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("ccp")], [sym("shl"), [sym("-"), sym("sym"), 280n], 2n]]]], xaR5aVp8lEmit()]], [sym("let"), [[sym("lc"), sym("i64"), [sym("-"), sym("sym"), 256n]], [sym("ml"), sym("i64"), 0n], [sym("dc"), sym("i64"), 0n], [sym("dv"), sym("i64"), 0n], [sym("dist"), sym("i64"), 0n]], xaR5aVp8lPrefix(sym("lc"), sym("ml"), null), xaR5aVp8lLook(16384n, null), [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("progn"), [sym("set!"), sym("dc"), [sym("and"), [sym("shr"), sym("e"), 4n], 63n]], xaR5aVp8lEat([sym("and"), sym("e"), 15n]), [sym("if"), [sym("u>="), sym("dc"), 40n], [sym("set!"), sym("st"), 2n], [sym("progn"), xaR5aVp8lPrefix(sym("dc"), sym("dv"), true), [sym("if"), [sym(">"), sym("dv"), 120n], [sym("set!"), sym("dist"), [sym("-"), sym("dv"), 120n]], [sym("let"), [[sym("b"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("pp")], [sym("-"), sym("dv"), 1n]]]]], [sym("set!"), sym("dist"), [sym("+"), [sym("*"), [sym("shr"), sym("b"), 4n], sym("w")], [sym("-"), 8n, [sym("and"), sym("b"), 15n]]]], [sym("if"), [sym("<"), sym("dist"), 1n], [sym("set!"), sym("dist"), 1n]]]], xaR5aVp8lLz77()]]]]]];
+}
+
+/** Decodes R (+4096), B (+8192) and A (+12288, after one reload) following literal green g and emits the pixel. */
+// local
+function xaR5aVp8lRba() {
+  return [sym("progn"), xaR5aVp8lLook(4096n, null), [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("let"), [[sym("r"), sym("i64"), [sym("and"), [sym("shr"), sym("e"), 16n], 255n]]], xaR5aVp8lEat([sym("and"), sym("e"), 15n]), xaR5aVp8lLook(8192n, true), [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("let"), [[sym("b"), sym("i64"), [sym("and"), sym("e"), 255n]]], [sym("set!"), sym("q"), [sym("+"), sym("q"), [sym("and"), [sym("shr"), sym("e"), 8n], 15n]]], xaR5aVp8lReload(), xaR5aVp8lLook(12288n, null), [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("progn"), [sym("set!"), sym("q"), [sym("+"), sym("q"), [sym("and"), sym("e"), 15n]]], [sym("set!"), sym("px"), [sym("or"), [sym("and"), sym("e"), 4278190080n], [sym("or"), [sym("shl"), sym("r"), 16n], [sym("or"), [sym("shl"), sym("g"), 8n], sym("b")]]]], xaR5aVp8lEmit()]]]]]]];
+}
+
+/** Mode 1 (G-only + const RBA) and mode 2 (four 10-bit channel tables) pixel body. */
+// local
+function xaR5aVp8lM12() {
+  return [sym("progn"), xaR5aVp8lLook(0n, null), [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("progn"), [sym("set!"), sym("sym"), [sym("and"), [sym("shr"), sym("e"), 4n], 4095n]], xaR5aVp8lEat([sym("and"), sym("e"), 15n]), [sym("if"), [sym("u>="), sym("sym"), 256n], xaR5aVp8lCopy(), [sym("let"), [[sym("g"), sym("i64"), sym("sym")]], [sym("if"), [sym("=="), sym("mode"), 1n], [sym("progn"), [sym("set!"), sym("px"), [sym("or"), sym("cpx"), [sym("shl"), sym("g"), 8n]]], xaR5aVp8lEmit()], xaR5aVp8lRba()]]]]]];
+}
+
+/** Mode 0 (fused G+R at +0, R at +4096, B + const alpha at +8192) pixel body (guards sym >= 256 & primary-only R fusion). */
+// local
+function xaR5aVp8lM0() {
+  return [sym("progn"), [sym("set!"), sym("e"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("vt")], [sym("shl"), [sym("and"), sym("bw"), 1023n], 2n]]]], [sym("let"), [[sym("g"), sym("i64"), -1n], [sym("r"), sym("i64"), -1n], [sym("sec"), sym("i64"), 0n]], [sym("if"), [sym("and"), [sym("u<"), sym("e"), 16777216n], [sym("=="), [sym("and"), sym("e"), 15n], 15n]], [sym("let*"), [[sym("sb"), sym("i64"), [sym("and"), [sym("shr"), sym("e"), 4n], 7n]], [sym("ix"), sym("i64"), [sym("+"), [sym("and"), [sym("shr"), sym("e"), 8n], 65535n], [sym("and"), [sym("shr"), sym("bw"), 10n], [sym("-"), [sym("shl"), 1n, sym("sb")], 1n]]]]], [sym("set!"), sym("sec"), 1n], [sym("if"), [sym("or"), [sym("<"), sym("sb"), 1n], [sym(">"), sym("sb"), 5n], [sym("u>="), sym("ix"), sym("sec_len")]], [sym("set!"), sym("e"), 0n], [sym("set!"), sym("e"), [sym("zext"), sym("i64"), [sym("load"), sym("i32"), [sym("i64->ptr"), sym("secp")], [sym("shl"), sym("ix"), 2n]]]]]]], [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("if"), [sym("!="), [sym("and"), sym("e"), 2147483648n], 0n], [sym("progn"), [sym("set!"), sym("sym"), [sym("and"), [sym("shr"), sym("e"), 4n], 4095n]], [sym("if"), [sym("u<"), sym("sym"), 256n], [sym("set!"), sym("st"), 2n], [sym("progn"), xaR5aVp8lEat([sym("and"), sym("e"), 15n]), xaR5aVp8lCopy()]]], [sym("progn"), [sym("set!"), sym("g"), [sym("and"), [sym("shr"), sym("e"), 8n], 255n]], [sym("if"), [sym("and"), [sym("=="), sym("sec"), 0n], [sym("u>="), sym("e"), 16777216n]], [sym("set!"), sym("r"), [sym("and"), [sym("shr"), sym("e"), 16n], 255n]]], xaR5aVp8lEat([sym("and"), sym("e"), 15n]), [sym("if"), [sym("<"), sym("r"), 0n], [sym("progn"), xaR5aVp8lLook(4096n, null), [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("progn"), [sym("set!"), sym("r"), [sym("and"), [sym("shr"), sym("e"), 16n], 255n]], xaR5aVp8lEat([sym("and"), sym("e"), 15n])]]]], [sym("if"), [sym(">="), sym("r"), 0n], [sym("progn"), xaR5aVp8lLook(8192n, true), [sym("if"), [sym("=="), sym("e"), 0n], [sym("set!"), sym("st"), 2n], [sym("progn"), [sym("set!"), sym("q"), [sym("+"), sym("q"), [sym("and"), [sym("shr"), sym("e"), 8n], 15n]]], [sym("set!"), sym("px"), [sym("or"), [sym("and"), sym("e"), 4278190335n], [sym("or"), [sym("shl"), sym("r"), 16n], [sym("shl"), sym("g"), 8n]]]], xaR5aVp8lEmit()]]]]]]]]];
+}
+
+/** Selects the prefix group and run end for pixel i, or sets st=1 at image end / st=2 on bad gid. */
+// local
+function xaR5aVp8lTile() {
+  return [
+    sym("if"),
+    [sym("u>="), sym("i"), sym("n")],
+    [sym("set!"), sym("st"), 1n],
+    [
+      sym("let*"),
+      [
+        [sym("y"), sym("i64"), [sym("udiv"), sym("i"), sym("w")]],
+        [sym("x"), sym("i64"), [sym("-"), sym("i"), [sym("*"), sym("y"), sym("w")]]],
+        [sym("gid"), sym("i64"), 0n]
+      ],
+      [
+        sym("if"),
+        [sym("=="), sym("sh"), 0n],
+        [sym("set!"), sym("tend"), sym("n")],
+        [
+          sym("let"),
+          [[sym("xe"), sym("i64"), [sym("shl"), [sym("+"), [sym("shr"), sym("x"), sym("sh")], 1n], sym("sh")]]],
+          [
+            sym("set!"),
+            sym("gid"),
+            [
+              sym("zext"),
+              sym("i64"),
+              [
+                sym("load"),
+                sym("i32"),
+                [sym("i64->ptr"), sym("pp")],
+                [
+                  sym("+"),
+                  sym("moff"),
+                  [
+                    sym("shl"),
+                    [
+                      sym("+"),
+                      [sym("*"), [sym("shr"), sym("y"), sym("sh")], sym("stride")],
+                      [sym("shr"), sym("x"), sym("sh")]
+                    ],
+                    2n
+                  ]
+                ]
+              ]
+            ]
+          ],
+          [
+            sym("set!"),
+            sym("tend"),
+            [
+              sym("+"),
+              [sym("-"), sym("i"), sym("x")],
+              [sym("if"), [sym("u<"), sym("xe"), sym("w")], sym("xe"), sym("w")]
+            ]
+          ]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("u>="), sym("gid"), sym("cnt")],
+        [sym("set!"), sym("st"), 2n],
+        [
+          sym("progn"),
+          [
+            sym("set!"),
+            sym("mode"),
+            [
+              sym("zext"),
+              sym("i64"),
+              [
+                sym("load"),
+                sym("i32"),
+                [sym("i64->ptr"), sym("pp")],
+                [sym("+"), 128n, [sym("shl"), sym("gid"), 3n]]
+              ]
+            ]
+          ],
+          [
+            sym("set!"),
+            sym("cpx"),
+            [
+              sym("zext"),
+              sym("i64"),
+              [
+                sym("load"),
+                sym("i32"),
+                [sym("i64->ptr"), sym("pp")],
+                [sym("+"), 132n, [sym("shl"), sym("gid"), 3n]]
+              ]
+            ]
+          ],
+          [
+            sym("set!"),
+            sym("vt"),
+            [sym("+"), sym("pp"), [sym("+"), sym("vtabs_off"), [sym("*"), sym("gid"), 20480n]]]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Inlined AArch64 VP8L pixel-stream decoder body for `rt_w1r5_vp8l_dec_ext` (zero dead x86-64 template stub). */
+function xaR5aVp8lPortBody() {
+  return [sym("let*"), [[sym("stp"), sym("i64"), [sym("+"), sym("dp"), sym("st_off")]], [sym("p"), sym("i64"), sym("p0")], [sym("i"), sym("i64"), sym("i0")], [sym("n"), sym("i64"), sym("n0")], [sym("cb"), sym("i64"), sym("cb0")], [sym("w"), sym("i64"), sym("w0")], [sym("sh"), sym("i64"), sym("sh0")], [sym("stride"), sym("i64"), sym("str0")], [sym("sec_len"), sym("i64"), [sym("shr"), [sym("-"), sym("plen"), [sym("+"), sym("vtabs_off"), [sym("*"), sym("cnt"), 20480n]]], 2n]], [sym("secp"), sym("i64"), [sym("+"), sym("pp"), [sym("+"), sym("vtabs_off"), [sym("*"), sym("cnt"), 20480n]]]], [sym("ccp"), sym("i64"), [sym("+"), sym("dp"), [sym("shl"), sym("n"), 2n]]], [sym("ccsh"), sym("i64"), [sym("-"), 32n, sym("cb")]], [sym("safe"), sym("i64"), [sym("shl"), [sym("-"), sym("send"), 16n], 3n]], [sym("st"), sym("i64"), 0n], [sym("tend"), sym("i64"), 0n], [sym("mode"), sym("i64"), 0n], [sym("cpx"), sym("i64"), 0n], [sym("vt"), sym("i64"), 0n], [sym("q"), sym("i64"), 0n], [sym("bw"), sym("i64"), 0n], [sym("e"), sym("i64"), 0n], [sym("sym"), sym("i64"), 0n], [sym("px"), sym("i64"), 0n]], [sym("while"), [sym("=="), sym("st"), 0n], [sym("if"), [sym("u>="), sym("i"), sym("tend")], xaR5aVp8lTile(), [sym("if"), [sym("u>"), sym("p"), sym("safe")], [sym("set!"), sym("st"), 1n], [sym("progn"), [sym("set!"), sym("q"), sym("p")], xaR5aVp8lReload(), [sym("if"), [sym("=="), sym("mode"), 0n], xaR5aVp8lM0(), xaR5aVp8lM12()]]]]], [sym("let"), [[sym("y"), sym("i64"), [sym("udiv"), sym("i"), sym("w")]]], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stp")], 0n, sym("p")], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stp")], 8n, sym("i")], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stp")], 16n, [sym("-"), sym("i"), [sym("*"), sym("y"), sym("w")]]], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stp")], 24n, sym("y")], [sym("store"), sym("i64"), [sym("i64->ptr"), sym("stp")], 72n, sym("st")]]];
 }
 
