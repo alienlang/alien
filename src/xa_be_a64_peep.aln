@@ -1123,7 +1123,14 @@
                 ((fx= (vec-len dv) 0) nil)
                 ;; inserted code (a run far longer than what it replaced): only an instruction of the same opcode
                 ((and long-p (fx< (xa-be-a64-own-nth-op (car ins) iv dv 0 0) 0)) nil)
-                (t (at ov (xa-be-a64-own-source ins iv dv (xa-be-a64-own-op-count xv j0 j (car ins) 0)))))
+                (t (let* ((nth (xa-be-a64-own-op-count xv j0 j (car ins) 0))
+                          (o1 (at ov (xa-be-a64-own-source ins iv dv nth
+                                       (xa-be-a64-own-tail-count xv j0 j ins 0)
+                                       (xa-be-a64-own-imm-count xv j0 j ins 0)))))
+                     (if (and (vecp o1) (vecp po) (not (at po 2)) (not (at o1 2))
+                              (fx= (at o1 0) (at po 0)) (fx< (at o1 1) (at po 1)))
+                       (at ov (xa-be-a64-own-source ins iv dv nth -1 -1))
+                       o1))))
               acc)
         long-p))))
 
@@ -1171,6 +1178,23 @@
 (def xa-be-a64-own-op-count (xv j e op k)
   (cond ((fx>= j e) k) ((eq (car (at xv j)) op) (xa-be-a64-own-op-count xv (fx+ j 1) e op (fx+ k 1))) (t (xa-be-a64-own-op-count xv (fx+ j 1) e op k))))
 
+;; Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+(def xa-be-a64-own-tail-count (xv j e ins k)
+  (cond
+    ((fx>= j e) k)
+    ((and (eq (car (at xv j)) (car ins)) (pairp (cdr (cdr (at xv j)))) (equal (cdr (cdr (at xv j))) (cdr (cdr ins))))
+     (xa-be-a64-own-tail-count xv (fx+ j 1) e ins (fx+ k 1)))
+    (t (xa-be-a64-own-tail-count xv (fx+ j 1) e ins k))))
+
+;; Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+(def xa-be-a64-own-imm-count (xv j e ins k)
+  (cond
+    ((fx>= j e) k)
+    ((and (eq (car (at xv j)) (car ins)) (pairp (cdr (cdr (cdr (at xv j)))))
+          (equal (cdr (cdr (cdr (at xv j)))) (cdr (cdr (cdr ins)))))
+     (xa-be-a64-own-imm-count xv (fx+ j 1) e ins (fx+ k 1)))
+    (t (xa-be-a64-own-imm-count xv (fx+ j 1) e ins k))))
+
 ;; Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
 (def xa-be-a64-own-unused (i lo used acc)
   (cond
@@ -1179,19 +1203,16 @@
     (t (xa-be-a64-own-unused (fx- i 1) lo used (cons i acc)))))
 
 ;; Input index among the non-empty `dv` of the instruction a new instruction `ins` was rewritten from: for a register
-;; move, the last writing its destination (a move a pass adds restores a register whose value the replaced code
-;; computed, such as a shrink-wrap restore of a renamed prefix temporary); else the last of the same opcode writing the
-;; same register (a forwarded reload); else the `nth`
-;; instruction of the same opcode (`nth`: the earlier new instructions of that opcode in the run; several fused
-;; computations keep their order), else the last of the same opcode (a fused computation keeps the opcode of the
-;; instruction computing its value; the moves around it are glue), else the last writing `ins`'s first destination
-;; register (a pair load of two loads, a fused move), else the first.
-(def xa-be-a64-own-source (ins iv dv nth)
+;; move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
+;; tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
+;; tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+(def xa-be-a64-own-source (ins iv dv nth nt ni)
   (let* ((ds (xa-be-a64-ev-dst-regs ins))
          (kw (if (null ds) -1 (xa-be-a64-own-last-writes (car ds) iv dv (vec-len dv))))
          (kwn (if (or (null ds) (member (car ins) '(mov-rr fmov-dd))) -1
                 (xa-be-a64-own-last-nonmov-writes (car ds) iv dv (vec-len dv))))
-         (km0 (if (pairp (cdr (cdr ins))) (xa-be-a64-own-same-tail ins iv dv (vec-len dv)) -1))
+         (km0a (if (pairp (cdr (cdr ins))) (xa-be-a64-own-nth-same-tail ins iv dv 0 nt) -1))
+         (km0 (cond ((fx>= km0a 0) km0a) ((pairp (cdr (cdr ins))) (xa-be-a64-own-same-tail ins iv dv (vec-len dv))) (t -1)))
          (km
            (cond
              ((fx>= km0 0) km0)
@@ -1199,7 +1220,8 @@
                    (member (car ins) '(add-i sub-i adds-i subs-i add-i12 sub-i12
                                        ldur-x ldr-x ldur-w ldr-w ldur-d ldr-d
                                        ubfm sbfm and-bm orr-bm eor-bm tst-bm)))
-              (xa-be-a64-own-same-imm ins iv dv (vec-len dv)))
+              (let ((kia (xa-be-a64-own-nth-same-imm ins iv dv 0 ni)))
+                (if (fx>= kia 0) kia (xa-be-a64-own-same-imm ins iv dv (vec-len dv)))))
              (t -1)))
          (k0 (xa-be-a64-own-nth-op (car ins) iv dv 0 nth))
          (k (if (fx>= k0 0) k0 (xa-be-a64-own-last-op (car ins) iv dv (vec-len dv)))))
@@ -1218,6 +1240,17 @@
       ((fx>= kw 0) kw)
       (t (at dv 0)))))
 
+;; Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+(def xa-be-a64-own-nth-same-tail (ins iv dv i k)
+  (if (or (fx< k 0) (fx>= i (vec-len dv)))
+    -1
+    (let ((prev (at iv (at dv i))))
+      (cond
+        ((not (and (eq (car prev) (car ins)) (equal (cdr (cdr prev)) (cdr (cdr ins)))))
+         (xa-be-a64-own-nth-same-tail ins iv dv (fx+ i 1) k))
+        ((fx= k 0) (at dv i))
+        (t (xa-be-a64-own-nth-same-tail ins iv dv (fx+ i 1) (fx- k 1)))))))
+
 ;; Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
 (def xa-be-a64-own-same-tail (ins iv dv e)
   (if (fx<= e 0)
@@ -1226,6 +1259,18 @@
       (if (and (eq (car prev) (car ins)) (equal (cdr (cdr prev)) (cdr (cdr ins))))
         (at dv (fx- e 1))
         (xa-be-a64-own-same-tail ins iv dv (fx- e 1))))))
+
+;; Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+(def xa-be-a64-own-nth-same-imm (ins iv dv i k)
+  (if (or (fx< k 0) (fx>= i (vec-len dv)))
+    -1
+    (let ((prev (at iv (at dv i))))
+      (cond
+        ((not (and (eq (car prev) (car ins)) (pairp (cdr (cdr (cdr prev))))
+                   (equal (cdr (cdr (cdr prev))) (cdr (cdr (cdr ins))))))
+         (xa-be-a64-own-nth-same-imm ins iv dv (fx+ i 1) k))
+        ((fx= k 0) (at dv i))
+        (t (xa-be-a64-own-nth-same-imm ins iv dv (fx+ i 1) (fx- k 1)))))))
 
 ;; Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
 (def xa-be-a64-own-same-imm (ins iv dv e)

@@ -1705,6 +1705,7 @@
                                      (and (or (equal rop "h.refine") (equal rop "l.copy") (equal rop "h.copy"))
                                           (pairp (cdr rhs))
                                           (let ((sn (xav-air-id (nth 1 rhs)))) (and (stringp sn) (has acc sn))))
+                                     (xav-a64-gc-lsel-fix-p dst rhs acc)
                                      (xav-a64-gc-inst-has-fix-fact-p (cdr (cdr (cdr it)))))))
                      (if (and (stringp dnm) is-fx) (put acc dnm t) acc))))
                acc)))
@@ -1728,9 +1729,9 @@
       (bind (a2 _chg) (xav-a64-gc-bparam-fix-sweep blks jmap bad a1 nil)
         (if (fx= (map-len a2) (map-len acc)) a2 (xav-a64-gc-fn-fix-vars-fp blks cand jmap bad a2 (fx- rem 1)))))))
 
-;; Scan all blocks of `afn` for proven-fixnum SSA names, closing over copies, direct calls, and non-entry non-handler phis.
+;; Scan all blocks of `afn` for proven-fixnum SSA names, closing over entry guards, copies, direct calls, and phis.
 (def- xav-a64-gc-fn-fix-vars-blks (blks (cand xai-str-int-map) (acc xai-str-set)) -> xai-str-set
-  (let ((a1 (xav-a64-gc-fn-fix-vars-blks-raw blks cand acc)))
+  (let ((a1 (xav-a64-gc-fn-fix-vars-blks-raw blks cand (xav-a64-gc-entry-fix-guards blks acc))))
     (if (not (xav-a64-gc-any-nonentry-bparams-p blks nil))
       (let ((a2 (xav-a64-gc-fn-fix-vars-blks-raw blks cand a1)))
         (if (fx= (map-len a2) (map-len a1)) a2 (xav-a64-gc-fn-fix-vars-fp blks cand (map) (map) a2 6)))
