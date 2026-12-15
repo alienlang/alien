@@ -653,10 +653,18 @@
             (res/Err "http1: HTTP status code out of 100..599 range")))
         (res/Err "http1: non-digit HTTP status code"))))
 
-  ;; Returns t when trailer header name is forbidden by RFC 9110 section 6.5.1 (framing or routing fields).
+  ;; Returns t when trailer header name is forbidden by RFC 9110 section 6.5.1 (framing, routing, or connection-control fields).
   (def- forbidden-trailer-name? ((name str)) -> bool
-    (let ((k (special-hdr-kind name)))
-      (and (fx>= k 1) (fx<= k 3))))
+    (let ((n (string-length name)))
+      (case n
+        ((2) (span-ieq-lower? name 0 2 "te"))
+        ((4) (fx= (special-hdr-kind-span name 0 4) 1))
+        ((7) (or (span-ieq-lower? name 0 7 "trailer") (span-ieq-lower? name 0 7 "upgrade")))
+        ((10) (or (fx= (special-hdr-kind-span name 0 10) 4) (span-ieq-lower? name 0 10 "keep-alive")))
+        ((14) (fx= (special-hdr-kind-span name 0 14) 2))
+        ((16) (span-ieq-lower? name 0 16 "proxy-connection"))
+        ((17) (fx= (special-hdr-kind-span name 0 17) 3))
+        (else nil))))
 
   ;; Parses a comma-separated Content-Length field value without Option allocation.
   (def- parse-cl-field-loop ((s str) (i i64) (n i64) (has-cur bool) (cur-val i64)) -> (res/Result i64 str)
