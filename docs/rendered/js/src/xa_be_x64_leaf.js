@@ -1304,7 +1304,9 @@ function xaBeX64EmitExportCTrampsTdData(exps, libPfx, td, fnLblMap, libP, funcs,
       ? xaBeX64LeafIndex(funcs, irs, new Map())
       : null
   );
-  const md = ((al_truthy(idx0) && pairp(modData)) ? xaBeLeafModDataPack(modData) : null);
+  const md = (((idx0 === null) || (modData === null)) ? null : ((vecp(modData) &&
+    (al_len(modData) >= 4n) &&
+    al_eq(al_vec_ref(modData, 0n), sym("leaf-mod-data"))) ? modData : xaBeLeafModDataPack(modData)));
   const idx = ((al_truthy(idx0) && al_truthy(md)) ? mapPut(idx0, sym("xa-leaf-mod-data"), md) : idx0);
   return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, null);
 }

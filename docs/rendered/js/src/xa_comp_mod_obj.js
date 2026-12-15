@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 199 fns, 0 structs | 22 effectful]
+// [Alien pure view (js) | 200 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1829,6 +1829,26 @@ function xaObjX64PthrIr(win64P, tcR15P, usesJitP, preRefs, saP) {
   }
 }
 
+/** Emit x86-64 export-c trampolines with packed leaf read-only LUT data and append referenced read-only tables to `cmod`. */
+function xaObjX64ExpTrampsRo(exps, libPfx, tgtDesc, fnLblMap, libP, lmod1, uIrs, skipLeaf, cmod) {
+  const expMd = (
+    (al_truthy(libP) && (!al_truthy(skipLeaf)) && pairp(exps))
+      ? xaBeLeafModDataPack(xaAirModData(lmod1))
+      : null
+  );
+  const expIr = xaBeX64EmitExportCTrampsTdData(
+    exps,
+    libPfx,
+    tgtDesc,
+    fnLblMap,
+    libP,
+    (al_truthy(skipLeaf) ? null : xaAirModFuncs(lmod1)),
+    (al_truthy(skipLeaf) ? null : uIrs),
+    expMd
+  );
+  return cons(expIr, (al_truthy(expMd) ? xaBeLeafCmodAddRo(expIr, expMd, cmod, "x86-64") : cmod));
+}
+
 /** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
 /** @caps (!fs-ro !try) */
 function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, checkP) {
@@ -1877,17 +1897,9 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   if ((al_truthy(libP) && al_truthy(xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding")))) {
     return xaObjEmitX64Freestanding(lmod1, cmod0, topFn, exps, exts, cbs, libPfx, tgtDesc, fnLblMap, uIrs);
   } else {
-    const skipLeaf = xaAirVHasAttrP(xaAirModAttrs(lmod), "opt-o0");
-    const expIr = xaBeX64EmitExportCTrampsTdData(
-      exps,
-      libPfx,
-      tgtDesc,
-      fnLblMap,
-      libP,
-      (al_truthy(skipLeaf) ? null : xaAirModFuncs(lmod1)),
-      (al_truthy(skipLeaf) ? null : uIrs),
-      (al_truthy(skipLeaf) ? null : xaAirModData(lmod1))
-    );
+    const expPr = xaObjX64ExpTrampsRo(exps, libPfx, tgtDesc, fnLblMap, libP, lmod1, uIrs, xaAirVHasAttrP(xaAirModAttrs(lmod), "opt-o0"), cmod2);
+    const expIr = head(expPr);
+    const cmod2_2 = tail(expPr);
     const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
     const saP = xaObjSaAnchorP(libP, exps, cbs);
     const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
@@ -1914,16 +1926,16 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
         : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs)))), new Map(), null)
     );
     const ebRoots = (al_truthy(ebP) ? xaFfiEbRtRoots() : null);
-    const qsP = (al_truthy(coffP) ? al_bool((!al_truthy(xaCmodSandboxP(cmod2)))) : null);
+    const qsP = (al_truthy(coffP) ? al_bool((!al_truthy(xaCmodSandboxP(cmod2_2)))) : null);
     const extraRoots = xaAppendFast(
       ebRoots,
-      xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, null, qsP, irRefs, bcloFlbls)
+      xaObjRtRootsForOptsQs(cmod2_2, libP, hasFfi, exactP, null, qsP, irRefs, bcloFlbls)
     );
     const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
     const objAlts = (
       al_truthy(usesJitP)
         ? null
-        : xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, head(ffiFl), tail(ffiFl), cmod2)
+        : xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, head(ffiFl), tail(ffiFl), cmod2_2)
     );
     const linkMode = (
       al_truthy(usesJitP)
@@ -1935,7 +1947,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       (!al_truthy(usesJitP)) &&
       ((tgtDesc === null) || al_equal(xaTgtName(tgtDesc), "x86-64-linux")) &&
       al_truthy(xaAirM4bTmplHaveP()))) {
-      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc));
+      return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2_2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode, keptFns, keptFlbls, ebP, xaObjKeepBtblP(libP, lmod1, cmod0, tgtDesc));
     } else {
       const rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, null, linkMode);
       const rtMod = head(rtPr);
@@ -1944,7 +1956,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       const rtModData = xaAirModData(rtMod);
       const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
       const pswap = xaObjX64AndroidPthreadSwap((al_truthy(tcR15P) ? al_bool((!al_truthy(win64P))) : null), xaAirModFuncs(rtMod));
-      const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc);
+      const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod2_2, raTgt, tgtDesc);
       const cmod3 = head(rr);
       const rtIrs = tail(rr);
       const ipr = (
@@ -2296,17 +2308,14 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
         ? xaBeA64LeafIndex(xaAirModFuncs(lmod1), uIrs, new Map())
         : null
     );
-    const expMd = (
-      (al_truthy(expIdx0) && pairp(xaAirModData(lmod1)))
-        ? xaBeLeafModDataPack(xaAirModData(lmod1))
-        : null
-    );
+    const expMd = (al_truthy(expIdx0) ? xaBeLeafModDataPack(xaAirModData(lmod1)) : null);
     const expIdx = (
       (al_truthy(expIdx0) && al_truthy(expMd))
         ? mapPut(expIdx0, sym("xa-leaf-mod-data"), expMd)
         : expIdx0
     );
     const expIr = xaObjA64EmitTrampsIndexedSize(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, xaBeA64UseLseP(cmod0), xaObjLmodOptSizeP(lmod1), null);
+    const cmod2_2 = (al_truthy(expMd) ? xaBeLeafCmodAddRo(expIr, expMd, cmod2, "aarch64") : cmod2);
     const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0));
     const saP = xaObjSaAnchorP(libP, exps, cbs);
     const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
@@ -2330,13 +2339,13 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
     const ebRoots = (al_truthy(ebP) ? xaFfiEbRtRoots() : null);
     const extraRoots = xaAppendFast(
       ebRoots,
-      xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)))
+      xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2_2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)))
     );
     const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
     const objAlts = (
       al_truthy(usesJitP)
         ? null
-        : xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, head(ffiFl), tail(ffiFl), cmod2)
+        : xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, head(ffiFl), tail(ffiFl), cmod2_2)
     );
     const linkMode = (
       al_truthy(usesJitP)
@@ -2350,7 +2359,7 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
     const rtLblMap = nth(3n, raw);
     const rtNamesM = xaAirRtRformNamesMap(rtRforms0, new Map());
     const rtDm = xaBeX64BuildDataMapLoop(rtModData, new Map());
-    const cmod2p = xaAirPreinternDataLoop(rtModData, cmod2);
+    const cmod2p = xaAirPreinternDataLoop(rtModData, cmod2_2);
     const pswap = xaObjA64ApplePthreadSwapRforms((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), rtRforms0, rtNamesM);
     const rr = xaObjA64CompileRtRforms(head(pswap), tgtDesc, rtSigs, rtLblMap, rtDm, cmod2p, raTgt, (al_bool((!al_truthy(usesJitP))) && al_bool((xaCmodSandboxP(cmod2p) === null))));
     const cmod3 = head(rr);

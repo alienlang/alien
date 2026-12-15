@@ -2379,7 +2379,9 @@ function xaBeA64LoadConstReg(op, reg, boxIntP, dataMap, st) {
     } else {
       const kind = nth(0n, entry);
       const payload = nth(1n, entry);
-      if (al_equal(kind, "string")) {
+      if (al_equal(kind, "leaf-ro")) {
+        return xaBeA64Emit([sym("adr-lbl-add"), reg, payload, (al_eq(head(nth(2n, entry)), sym("str")) ? 2n : 5n)], st);
+      } else if (al_equal(kind, "string")) {
         return xaBeA64LoadConstReg([sym("imm-str"), payload], reg, boxIntP, dataMap, st);
       } else if (al_equal(kind, "bytes")) {
         if (stringp(payload)) {

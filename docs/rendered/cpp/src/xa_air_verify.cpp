@@ -6041,9 +6041,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     );
   }();
+  const auto full_priv_p = al_eq(priv_p, true);
+  const auto leaf_alloca_p = al_and(
+    al_eq(priv_p, al_sym("leaf")),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(opstr, "l.alloca"),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_pair(args),
+            [&]() -> AlVal {
+              return al_and(
+                al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-i")),
+                [&]() -> AlVal {
+                  return [&]() -> AlVal {
+                    const auto n = xa_air_v_op_arg1(al_head(args));
+                    return (al_is_int(n) && (!al_is_f64(n)) && (n >= int64_t{1}) && (n <= int64_t{256}));
+                  }();
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
   const auto e0 = [&]() -> AlVal {
-    if (al_is_null(priv_p) &&
+    if (al_is_null(full_priv_p) &&
       al_is_null(ffi_i2p_p) &&
+      al_is_null(leaf_alloca_p) &&
       (!((op_flags & int64_t{1024}) == int64_t{0}))) {
       return xa_air_v_push_err(
         errs,
@@ -6057,7 +6083,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   }();
   const auto e1 = [&]() -> AlVal {
-    if (al_truthy(priv_p)) {
+    if (al_truthy(full_priv_p)) {
       return e0;
     } else {
       const auto ea = xa_air_v_check_cap_allowed(extra_cap, fn_caps, fn_name, blk_name, src, opstr, e0);
@@ -6138,7 +6164,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }();
       const auto u2 = ((((used_eff | ceff) | attr_eff) | call_trap) | rec_div);
       const auto e2 = [&]() -> AlVal {
-        if (al_truthy(priv_p)) {
+        if (al_truthy(full_priv_p)) {
           return e1;
         } else {
           return xa_air_v_check_cap_allowed(
@@ -6156,7 +6182,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   } else if (al_equal(opstr, "call.rt") || al_equal(opstr, "tailcall.rt")) {
     const auto call_trap = ((al_equal(opstr, "call.rt") ? int64_t{32} : int64_t{0}) | rg_trap);
-    const auto u1 = al_if((al_truthy(priv_p) && al_truthy(has_attr_eff)), [&]() { return ((used_eff | attr_eff) | call_trap); }, [&]() { return (((used_eff | op_eff) | attr_eff) | call_trap); });
+    const auto u1 = al_if((al_truthy(full_priv_p) && al_truthy(has_attr_eff)), [&]() { return ((used_eff | attr_eff) | call_trap); }, [&]() { return (((used_eff | op_eff) | attr_eff) | call_trap); });
     return al_cons(u1, e1);
   } else if (al_equal(opstr, "call.clo") || al_equal(opstr, "h.mv.call")) {
     return al_cons((((used_eff | op_eff) | attr_eff) | int64_t{32}), e1);
@@ -6288,12 +6314,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto fn_name = xa_air_fn_name(fn);
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = xa_air_v_nblks(blocks);
-  const auto priv_p = al_and(
-    allow_priv_p,
-    [&]() -> AlVal {
-      return xa_air_v_has_attr_p(mod_attrs, "privileged");
+  const auto priv_p = [&]() -> AlVal {
+    if (al_eq(allow_priv_p, al_sym("leaf"))) {
+      return al_sym("leaf");
+    } else if (al_truthy(allow_priv_p) && al_truthy(xa_air_v_has_attr_p(mod_attrs, "privileged"))) {
+      return true;
+    } else {
+      return nullptr;
     }
-  );
+  }();
   const auto fn_caps = xa_air_fn_caps(fn);
   const auto decl_eff = [&]() -> AlVal {
     const auto de = xa_air_fn_effects(fn);
@@ -6595,7 +6624,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto e12 = xa_air_v_check_caps_and_effects(
       fn,
       mod_attrs,
-      allow_priv_p,
+      al_if((al_is_null(allow_priv_p) && al_truthy(allow_leaf_bail_p)), [&]() { return al_sym("leaf"); }, [&]() { return allow_priv_p; }),
       fn_map,
       rpo,
       succs_m,

@@ -2030,7 +2030,9 @@ def xa_be_a64_load_const_reg(op, reg, box_int_p, data_map, st):
         else:
             kind = nth(0, entry)
             payload = nth(1, entry)
-            if al_equal(kind, "string"):
+            if al_equal(kind, "leaf-ro"):
+                return xa_be_a64_emit([sym("adr-lbl-add"), reg, payload, (2 if al_eq(head(nth(2, entry)), sym("str")) else 5)], st)
+            elif al_equal(kind, "string"):
                 return xa_be_a64_load_const_reg([sym("imm-str"), payload], reg, box_int_p, data_map, st)
             elif al_equal(kind, "bytes"):
                 if stringp(payload):

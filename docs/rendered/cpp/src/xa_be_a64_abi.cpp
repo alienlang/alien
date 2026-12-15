@@ -2805,7 +2805,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       const auto kind = al_nth(int64_t{0}, entry);
       const auto payload = al_nth(int64_t{1}, entry);
-      if (al_equal(kind, "string")) {
+      if (al_equal(kind, "leaf-ro")) {
+        return xa_be_a64_emit(
+          al_list(
+            al_sym("adr-lbl-add"),
+            reg,
+            payload,
+            (al_eq(al_head(al_nth(int64_t{2}, entry)), al_sym("str")) ? int64_t{2} : int64_t{5})
+          ),
+          st
+        );
+      } else if (al_equal(kind, "string")) {
         return xa_be_a64_load_const_reg(
           al_list(al_sym("imm-str"), payload),
           reg,

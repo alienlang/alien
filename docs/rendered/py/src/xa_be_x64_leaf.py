@@ -1071,7 +1071,7 @@ def xa_be_x64_emit_export_c_tramps_td_data(exps, lib_pfx, td, fn_lbl_map, lib_p,
         if (al_truthy(lib_p) and al_truthy(xa_be_x64_leaf_target_p(td)))
         else None
     )
-    md = (xa_be_leaf_mod_data_pack(mod_data) if (al_truthy(idx0) and pairp(mod_data)) else None)
+    md = (None if ((idx0 is None) or (mod_data is None)) else (mod_data if (vecp(mod_data) and (al_len(mod_data) >= 4) and al_eq(mod_data[0], sym("leaf-mod-data"))) else xa_be_leaf_mod_data_pack(mod_data)))
     idx = (map_put(idx0, sym("xa-leaf-mod-data"), md) if (al_truthy(idx0) and al_truthy(md)) else idx0)
     return xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None)
 

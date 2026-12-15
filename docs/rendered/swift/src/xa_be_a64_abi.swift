@@ -1940,7 +1940,9 @@ func xaBeA64LoadConstReg(_ op: Any?, _ reg: Any?, _ boxIntP: Any?, _ dataMap: An
         } else {
             let kind = nth(0, entry)
             let payload = nth(1, entry)
-            if kind == "string" {
+            if kind == "leaf-ro" {
+                return xaBeA64Emit(["adr-lbl-add", reg, payload, ((nth(2, entry)).0 == "str" ? 2 : 5)], st)
+            } else if kind == "string" {
                 return xaBeA64LoadConstReg(["imm-str", payload], reg, boxIntP, dataMap, st)
             } else if kind == "bytes" {
                 if stringp(payload) {

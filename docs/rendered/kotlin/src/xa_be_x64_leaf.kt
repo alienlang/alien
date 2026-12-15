@@ -1243,7 +1243,19 @@ fun xaBeX64EmitExportCTrampsLoopOpt2(exps: Any?, libPfx: Any?, td: Any?, fnLblMa
 fun xaBeX64EmitExportCTrampsTdData(exps: Any?, libPfx: Any?, td: Any?, fnLblMap: Any?, libP: Any?, funcs: Any?, irs: Any?, modData: Any?): Any? {
     val outP = (pairp(exps) && !(td != null && xaTgtWin64AbiP(td) != null))
     val idx0 = if (libP != null && xaBeX64LeafTargetP(td) != null) xaBeX64LeafIndex(funcs, irs, emptyMap()) else null
-    val md = if (idx0 != null && pairp(modData)) xaBeLeafModDataPack(modData) else null
+    val md = run {
+        when {
+            (idx0 == null || modData == null) -> {
+                null
+            }
+            (vecp(modData) && modData.size >= 4L && modData[0] == "leaf-mod-data") -> {
+                modData
+            }
+            else -> {
+                xaBeLeafModDataPack(modData)
+            }
+        }
+    }
     val idx = if (idx0 != null && md != null) (idx0 + ("xa-leaf-mod-data" to md)) else idx0
     return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, outP, null)
 }

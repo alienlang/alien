@@ -150,6 +150,7 @@ func xaBeX64LeafFlagsMayWriteP(ins any) any {
 				3,
 				4,
 				14,
+				15,
 				16,
 				38,
 				39,
@@ -260,6 +261,7 @@ func xaBeA64LeafNzcvMayWriteP(ins any) any {
 				alSym("csinv"),
 				alSym("csneg"),
 				alSym("cset"),
+				alSym("adr-lbl-add"),
 				alSym("ldr-x"),
 				alSym("str-x"),
 				alSym("ldr-w"),
@@ -429,6 +431,7 @@ func xaBeX64LeafPreInsExP(ins any, frameLo any, frameHi any) any {
 						12,
 						13,
 						14,
+						15,
 						21,
 						22,
 						23,
@@ -639,6 +642,7 @@ func xaBeA64LeafPreInsExP(ins any, frameLo any, frameHi any) any {
 						alSym("csinv"),
 						alSym("csneg"),
 						alSym("cset"),
+						alSym("adr-lbl-add"),
 					},
 				),
 				func() any {
@@ -908,123 +912,33 @@ func xaBeLeafX64TouchesFpSpP(ins any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!numberp(op)) {
 		return true
-	} else if alTruthy(xaBeX64LeafInP(op, []any{9, 18, 19, 20, 59, 182})) {
-		return true
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			0,
-			5,
-			6,
-			7,
-			8,
-			21,
-			51,
-			52,
-			83,
-			86,
-			87,
-			88,
-			89,
-			90,
-			91,
-			94,
-			116,
-			117,
-			152,
-			168,
-			184,
-			185,
-			191,
-			267,
-			195,
-		},
-	)) {
-		return nil
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			4,
-			10,
-			11,
-			12,
-			13,
-			16,
-			31,
-			32,
-			33,
-			34,
-			35,
-			36,
-			57,
-			58,
-			61,
-			62,
-			63,
-			64,
-			65,
-			66,
-			67,
-			80,
-			96,
-			115,
-			137,
-			138,
-			141,
-			142,
-			183,
-			207,
-			266,
-		},
-	)) {
-		return xaBeLeafX64FpSpP(nth(1, ins))
-	} else if alTruthy(xaBeX64LeafInP(op, []any{79, 92, 95, 114, 140})) {
-		return xaBeLeafX64FpSpP(nth(2, ins))
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			1,
-			2,
-			14,
-			22,
-			23,
-			24,
-			25,
-			26,
-			27,
-			28,
-			29,
-			30,
-			37,
-			38,
-			56,
-			69,
-			77,
-			78,
-			135,
-			139,
-			143,
-			163,
-			189,
-			245,
-			261,
-			263,
-		},
-	)) {
-		return alOr(xaBeLeafX64FpSpP(nth(1, ins)), func() any { return xaBeLeafX64FpSpP(nth(2, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(op, []any{3, 39, 136, 144})) {
-		return alOr(xaBeLeafX64FpSpP(nth(1, ins)), func() any { return xaBeLeafX64FpSpP(nth(3, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(op, []any{76, 145, 196, 197})) {
-		return alOr(xaBeLeafX64FpSpP(nth(2, ins)), func() any { return xaBeLeafX64FpSpP(nth(3, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(op, []any{40, 41, 42, 43, 44, 45, 120, 148, 187, 188, 246, 247, 248})) {
-		return alOr(
-			xaBeLeafX64FpSpP(nth(1, ins)),
-			func() any {
-				return alOr(xaBeLeafX64FpSpP(nth(2, ins)), func() any { return xaBeLeafX64FpSpP(nth(3, ins)) })
-			},
-		)
 	} else {
-		return alOr(xaBeX64LeafInP(4, alTail(ins)), func() any { return xaBeX64LeafInP(5, alTail(ins)) })
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 9, 18, 19, 20, 59, 182:
+			return true
+		case 0, 5, 6, 7, 8, 21, 51, 52, 83, 86, 87, 88, 89, 90, 91, 94, 116, 117, 152, 168, 184, 185, 191, 267, 195:
+			return nil
+		case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 63, 64, 65, 66, 67, 80, 96, 115, 137, 138, 141, 142, 183, 207, 266:
+			return xaBeLeafX64FpSpP(nth(1, ins))
+		case 79, 92, 95, 114, 140:
+			return xaBeLeafX64FpSpP(nth(2, ins))
+		case 1, 2, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 38, 56, 69, 77, 78, 135, 139, 143, 163, 189, 245, 261, 263:
+			return alOr(xaBeLeafX64FpSpP(nth(1, ins)), func() any { return xaBeLeafX64FpSpP(nth(2, ins)) })
+		case 3, 39, 136, 144:
+			return alOr(xaBeLeafX64FpSpP(nth(1, ins)), func() any { return xaBeLeafX64FpSpP(nth(3, ins)) })
+		case 76, 145, 196, 197:
+			return alOr(xaBeLeafX64FpSpP(nth(2, ins)), func() any { return xaBeLeafX64FpSpP(nth(3, ins)) })
+		case 40, 41, 42, 43, 44, 45, 120, 148, 187, 188, 246, 247, 248:
+			return alOr(
+				xaBeLeafX64FpSpP(nth(1, ins)),
+				func() any {
+					return alOr(xaBeLeafX64FpSpP(nth(2, ins)), func() any { return xaBeLeafX64FpSpP(nth(3, ins)) })
+				},
+			)
+		default:
+			return alOr(xaBeX64LeafInP(4, alTail(ins)), func() any { return xaBeX64LeafInP(5, alTail(ins)) })
+		}
 	}
 }
 
@@ -1044,271 +958,79 @@ func xaBeLeafA64TouchesFpSpP(ins any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!symbolp(op)) {
 		return true
-	} else if alTruthy(xaBeX64LeafInP(op, []any{alSym("bl"), alSym("blr")})) {
-		return true
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("lbl"),
-			alSym("nop"),
-			alSym("ret"),
-			alSym("b"),
-			alSym("bcond"),
-			alSym("fadd-d"),
-			alSym("fsub-d"),
-			alSym("fmul-d"),
-			alSym("fdiv-d"),
-			alSym("fsqrt-d"),
-			alSym("frintm-d"),
-			alSym("frintp-d"),
-			alSym("frintz-d"),
-			alSym("fmov-dd"),
-			alSym("fcvt-ds"),
-			alSym("fcvt-sd"),
-			alSym("fmadd-d"),
-			alSym("fmsub-d"),
-			alSym("fcmp-d"),
-			alSym("fcsel-d"),
-			alSym("v-movi0"),
-			alSym("fmov-di"),
-		},
-	)) {
-		return nil
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("cbz"),
-			alSym("cbnz"),
-			alSym("tbz"),
-			alSym("tbnz"),
-			alSym("cmp-i"),
-			alSym("cmn-i"),
-			alSym("cmp-i12"),
-			alSym("cmn-i12"),
-			alSym("tst-bm"),
-			alSym("tst-bm0"),
-			alSym("movz"),
-			alSym("movn"),
-			alSym("movk"),
-			alSym("cset"),
-			alSym("adr-ldr-x"),
-			alSym("fmov-xd"),
-		},
-	)) {
-		return xaBeLeafA64FpSpP(nth(1, ins))
-	} else if alEq(op, alSym("ccmp-i")) {
-		return xaBeLeafA64FpP(nth(1, ins))
-	} else if alTruthy(xaBeX64LeafInP(op, []any{alSym("fmov-dx"), alSym("scvtf-dx")})) {
-		return xaBeLeafA64FpP(nth(2, ins))
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("mov-rr"),
-			alSym("neg-r"),
-			alSym("mvn-r"),
-			alSym("clz"),
-			alSym("rbit"),
-			alSym("rev"),
-			alSym("rev32"),
-			alSym("add-i"),
-			alSym("sub-i"),
-			alSym("add-i12"),
-			alSym("sub-i12"),
-			alSym("ror-i32"),
-			alSym("ror-i64"),
-			alSym("ubfm"),
-			alSym("sbfm"),
-			alSym("adds-i"),
-			alSym("subs-i"),
-			alSym("adds-i12"),
-			alSym("subs-i12"),
-		},
-	)) {
-		return alOr(xaBeLeafA64FpSpP(nth(1, ins)), func() any { return xaBeLeafA64FpSpP(nth(2, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("and-bm"),
-			alSym("orr-bm"),
-			alSym("eor-bm"),
-			alSym("and-bm0"),
-			alSym("orr-bm0"),
-			alSym("eor-bm0"),
-		},
-	)) {
-		return alOr(xaBeLeafA64FpSpP(nth(1, ins)), func() any { return xaBeLeafA64FpP(nth(2, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("cmp-r"),
-			alSym("cmp-r-asr63"),
-			alSym("tst-r"),
-			alSym("cmp-r-lsl"),
-			alSym("cmp-r-lsr"),
-			alSym("cmp-r-asr"),
-			alSym("tst-r-lsl"),
-			alSym("tst-r-lsr"),
-			alSym("tst-r-asr"),
-		},
-	)) {
-		return alOr(xaBeLeafA64FpP(nth(1, ins)), func() any { return xaBeLeafA64FpP(nth(2, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("add-r"),
-			alSym("sub-r"),
-			alSym("and-r"),
-			alSym("bic-r"),
-			alSym("orr-r"),
-			alSym("orn-r"),
-			alSym("eor-r"),
-			alSym("mul"),
-			alSym("smulh"),
-			alSym("umulh"),
-			alSym("lslv"),
-			alSym("lsrv"),
-			alSym("asrv"),
-			alSym("rorv"),
-			alSym("rorv32"),
-			alSym("sdiv"),
-			alSym("udiv"),
-			alSym("add-r-lsl"),
-			alSym("add-r-lsr"),
-			alSym("add-r-asr"),
-			alSym("sub-r-lsl"),
-			alSym("sub-r-lsr"),
-			alSym("sub-r-asr"),
-			alSym("and-r-lsl"),
-			alSym("and-r-lsr"),
-			alSym("and-r-asr"),
-			alSym("orr-r-lsl"),
-			alSym("orr-r-lsr"),
-			alSym("orr-r-asr"),
-			alSym("eor-r-lsl"),
-			alSym("eor-r-lsr"),
-			alSym("eor-r-asr"),
-			alSym("adds-r"),
-			alSym("subs-r"),
-			alSym("csel"),
-			alSym("csinc"),
-			alSym("csinv"),
-			alSym("csneg"),
-		},
-	)) {
-		return alOr(
-			xaBeLeafA64FpSpP(nth(1, ins)),
-			func() any {
-				return alOr(xaBeLeafA64FpP(nth(2, ins)), func() any { return xaBeLeafA64FpP(nth(3, ins)) })
-			},
-		)
-	} else if alTruthy(xaBeX64LeafInP(op, []any{alSym("madd"), alSym("msub")})) {
-		return alOr(
-			xaBeLeafA64FpSpP(nth(1, ins)),
-			func() any {
-				return alOr(
-					xaBeLeafA64FpP(nth(2, ins)),
-					func() any {
-						return alOr(xaBeLeafA64FpP(nth(3, ins)), func() any { return xaBeLeafA64FpP(nth(4, ins)) })
-					},
-				)
-			},
-		)
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("ldr-x"),
-			alSym("ldr-w"),
-			alSym("ldrsw-x"),
-			alSym("ldr-h"),
-			alSym("ldrsh-x"),
-			alSym("ldr-b"),
-			alSym("ldrsb-x"),
-			alSym("ldur-x"),
-			alSym("ldur-w"),
-			alSym("ldursw-x"),
-			alSym("ldur-h"),
-			alSym("ldursh-x"),
-			alSym("ldur-b"),
-			alSym("ldursb-x"),
-		},
-	)) {
-		return alOr(xaBeLeafA64FpSpP(nth(1, ins)), func() any { return xaBeLeafA64FpSpP(nth(2, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("str-x"),
-			alSym("str-w"),
-			alSym("str-h"),
-			alSym("str-b"),
-			alSym("stur-x"),
-			alSym("stur-w"),
-			alSym("stur-h"),
-			alSym("stur-b"),
-		},
-	)) {
-		return alOr(xaBeLeafA64FpP(nth(1, ins)), func() any { return xaBeLeafA64FpSpP(nth(2, ins)) })
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("ldr-d"),
-			alSym("ldr-s"),
-			alSym("ldur-d"),
-			alSym("ldur-s"),
-			alSym("str-d"),
-			alSym("str-s"),
-			alSym("stur-d"),
-			alSym("stur-s"),
-		},
-	)) {
-		return xaBeLeafA64FpSpP(nth(2, ins))
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("ldr-rx"),
-			alSym("ldr-rw"),
-			alSym("ldr-rh"),
-			alSym("ldr-rb"),
-			alSym("ldrsw-rx"),
-			alSym("ldrsh-rx"),
-			alSym("ldrsb-rx"),
-		},
-	)) {
-		return alOr(
-			xaBeLeafA64FpSpP(nth(1, ins)),
-			func() any {
-				return alOr(xaBeLeafA64FpSpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
-			},
-		)
-	} else if alTruthy(xaBeX64LeafInP(op, []any{alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb")})) {
-		return alOr(
-			xaBeLeafA64FpP(nth(1, ins)),
-			func() any {
-				return alOr(xaBeLeafA64FpSpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
-			},
-		)
-	} else if alTruthy(xaBeX64LeafInP(op, []any{alSym("ldr-rd"), alSym("ldr-rs"), alSym("str-rd"), alSym("str-rs")})) {
-		return alOr(xaBeLeafA64FpSpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
-	} else if alEq(op, alSym("ldp-off")) {
-		return alOr(
-			xaBeLeafA64FpSpP(nth(1, ins)),
-			func() any {
-				return alOr(xaBeLeafA64FpSpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
-			},
-		)
-	} else if alEq(op, alSym("stp-off")) {
-		return alOr(
-			xaBeLeafA64FpP(nth(1, ins)),
-			func() any {
-				return alOr(xaBeLeafA64FpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
-			},
-		)
 	} else {
-		return alOr(
-			xaBeX64LeafInP(29, alTail(ins)),
-			func() any {
-				return alOr(xaBeX64LeafInP(30, alTail(ins)), func() any { return xaBeX64LeafInP(31, alTail(ins)) })
-			},
-		)
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("bl"), alSym("blr"):
+			return true
+		case alSym("lbl"), alSym("nop"), alSym("ret"), alSym("b"), alSym("bcond"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("frintm-d"), alSym("frintp-d"), alSym("frintz-d"), alSym("fmov-dd"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("v-movi0"), alSym("fmov-di"):
+			return nil
+		case alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"), alSym("movz"), alSym("movn"), alSym("movk"), alSym("cset"), alSym("adr-ldr-x"), alSym("adr-lbl-add"), alSym("fmov-xd"):
+			return xaBeLeafA64FpSpP(nth(1, ins))
+		case alSym("ccmp-i"):
+			return xaBeLeafA64FpP(nth(1, ins))
+		case alSym("fmov-dx"), alSym("scvtf-dx"):
+			return xaBeLeafA64FpP(nth(2, ins))
+		case alSym("mov-rr"), alSym("neg-r"), alSym("mvn-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("ror-i32"), alSym("ror-i64"), alSym("ubfm"), alSym("sbfm"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"):
+			return alOr(xaBeLeafA64FpSpP(nth(1, ins)), func() any { return xaBeLeafA64FpSpP(nth(2, ins)) })
+		case alSym("and-bm"), alSym("orr-bm"), alSym("eor-bm"), alSym("and-bm0"), alSym("orr-bm0"), alSym("eor-bm0"):
+			return alOr(xaBeLeafA64FpSpP(nth(1, ins)), func() any { return xaBeLeafA64FpP(nth(2, ins)) })
+		case alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"):
+			return alOr(xaBeLeafA64FpP(nth(1, ins)), func() any { return xaBeLeafA64FpP(nth(2, ins)) })
+		case alSym("add-r"), alSym("sub-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("orn-r"), alSym("eor-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("sdiv"), alSym("udiv"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("adds-r"), alSym("subs-r"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"):
+			return alOr(
+				xaBeLeafA64FpSpP(nth(1, ins)),
+				func() any {
+					return alOr(xaBeLeafA64FpP(nth(2, ins)), func() any { return xaBeLeafA64FpP(nth(3, ins)) })
+				},
+			)
+		case alSym("madd"), alSym("msub"):
+			return alOr(
+				xaBeLeafA64FpSpP(nth(1, ins)),
+				func() any {
+					return alOr(
+						xaBeLeafA64FpP(nth(2, ins)),
+						func() any {
+							return alOr(xaBeLeafA64FpP(nth(3, ins)), func() any { return xaBeLeafA64FpP(nth(4, ins)) })
+						},
+					)
+				},
+			)
+		case alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"):
+			return alOr(xaBeLeafA64FpP(nth(1, ins)), func() any { return xaBeLeafA64FpSpP(nth(2, ins)) })
+		case alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"), alSym("str-d"), alSym("str-s"), alSym("stur-d"), alSym("stur-s"):
+			return xaBeLeafA64FpSpP(nth(2, ins))
+		case alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldr-rh"), alSym("ldr-rb"), alSym("ldrsw-rx"), alSym("ldrsh-rx"), alSym("ldrsb-rx"), alSym("ldp-off"):
+			return alOr(
+				xaBeLeafA64FpSpP(nth(1, ins)),
+				func() any {
+					return alOr(xaBeLeafA64FpSpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
+				},
+			)
+		case alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"):
+			return alOr(
+				xaBeLeafA64FpP(nth(1, ins)),
+				func() any {
+					return alOr(xaBeLeafA64FpSpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
+				},
+			)
+		case alSym("ldr-rd"), alSym("ldr-rs"), alSym("str-rd"), alSym("str-rs"):
+			return alOr(xaBeLeafA64FpSpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
+		case alSym("stp-off"):
+			return alOr(
+				xaBeLeafA64FpP(nth(1, ins)),
+				func() any {
+					return alOr(xaBeLeafA64FpP(nth(2, ins)), func() any { return xaBeLeafA64FpSpP(nth(3, ins)) })
+				},
+			)
+		default:
+			return alOr(
+				xaBeX64LeafInP(29, alTail(ins)),
+				func() any {
+					return alOr(xaBeX64LeafInP(30, alTail(ins)), func() any { return xaBeX64LeafInP(31, alTail(ins)) })
+				},
+			)
+		}
 	}
 }
 
@@ -1435,201 +1157,32 @@ func xaBeA64LeafReadsGprP(ins any, r any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!symbolp(op)) {
 		return true
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("lbl"),
-			alSym("nop"),
-			alSym("b"),
-			alSym("bcond"),
-			alSym("fadd-d"),
-			alSym("fsub-d"),
-			alSym("fmul-d"),
-			alSym("fdiv-d"),
-			alSym("fsqrt-d"),
-			alSym("frintm-d"),
-			alSym("frintp-d"),
-			alSym("frintz-d"),
-			alSym("fmov-dd"),
-			alSym("fcvt-ds"),
-			alSym("fcvt-sd"),
-			alSym("fmadd-d"),
-			alSym("fmsub-d"),
-			alSym("fcmp-d"),
-			alSym("fcsel-d"),
-			alSym("v-movi0"),
-			alSym("fmov-di"),
-			alSym("movz"),
-			alSym("movn"),
-			alSym("cset"),
-			alSym("adr-ldr-x"),
-			alSym("fmov-xd"),
-		},
-	)) {
-		return nil
-	} else if alEq(op, alSym("ret")) {
-		return (((r >= 0) && (r <= 7)) || ((r >= 19) && (r <= 30)))
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("movk"),
-			alSym("cbz"),
-			alSym("cbnz"),
-			alSym("tbz"),
-			alSym("tbnz"),
-			alSym("cmp-i"),
-			alSym("cmn-i"),
-			alSym("cmp-i12"),
-			alSym("cmn-i12"),
-			alSym("tst-bm"),
-			alSym("tst-bm0"),
-			alSym("ccmp-i"),
-		},
-	)) {
-		return alEqual(nth(1, ins), r)
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("mov-rr"),
-			alSym("neg-r"),
-			alSym("mvn-r"),
-			alSym("clz"),
-			alSym("rbit"),
-			alSym("rev"),
-			alSym("rev32"),
-			alSym("add-i"),
-			alSym("sub-i"),
-			alSym("add-i12"),
-			alSym("sub-i12"),
-			alSym("ror-i32"),
-			alSym("ror-i64"),
-			alSym("ubfm"),
-			alSym("sbfm"),
-			alSym("and-bm"),
-			alSym("orr-bm"),
-			alSym("eor-bm"),
-			alSym("and-bm0"),
-			alSym("orr-bm0"),
-			alSym("eor-bm0"),
-			alSym("adds-i"),
-			alSym("subs-i"),
-			alSym("adds-i12"),
-			alSym("subs-i12"),
-			alSym("fmov-dx"),
-			alSym("scvtf-dx"),
-			alSym("ldr-x"),
-			alSym("ldr-w"),
-			alSym("ldrsw-x"),
-			alSym("ldr-h"),
-			alSym("ldrsh-x"),
-			alSym("ldr-b"),
-			alSym("ldrsb-x"),
-			alSym("ldur-x"),
-			alSym("ldur-w"),
-			alSym("ldursw-x"),
-			alSym("ldur-h"),
-			alSym("ldursh-x"),
-			alSym("ldur-b"),
-			alSym("ldursb-x"),
-			alSym("ldr-d"),
-			alSym("ldr-s"),
-			alSym("ldur-d"),
-			alSym("ldur-s"),
-			alSym("str-d"),
-			alSym("str-s"),
-			alSym("stur-d"),
-			alSym("stur-s"),
-		},
-	)) {
-		return alEqual(nth(2, ins), r)
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("cmp-r"),
-			alSym("cmp-r-asr63"),
-			alSym("tst-r"),
-			alSym("cmp-r-lsl"),
-			alSym("cmp-r-lsr"),
-			alSym("cmp-r-asr"),
-			alSym("tst-r-lsl"),
-			alSym("tst-r-lsr"),
-			alSym("tst-r-asr"),
-			alSym("str-x"),
-			alSym("str-w"),
-			alSym("str-h"),
-			alSym("str-b"),
-			alSym("stur-x"),
-			alSym("stur-w"),
-			alSym("stur-h"),
-			alSym("stur-b"),
-		},
-	)) {
-		return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r))
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			alSym("add-r"),
-			alSym("sub-r"),
-			alSym("and-r"),
-			alSym("bic-r"),
-			alSym("orr-r"),
-			alSym("orn-r"),
-			alSym("eor-r"),
-			alSym("mul"),
-			alSym("smulh"),
-			alSym("umulh"),
-			alSym("lslv"),
-			alSym("lsrv"),
-			alSym("asrv"),
-			alSym("rorv"),
-			alSym("rorv32"),
-			alSym("sdiv"),
-			alSym("udiv"),
-			alSym("add-r-lsl"),
-			alSym("add-r-lsr"),
-			alSym("add-r-asr"),
-			alSym("sub-r-lsl"),
-			alSym("sub-r-lsr"),
-			alSym("sub-r-asr"),
-			alSym("and-r-lsl"),
-			alSym("and-r-lsr"),
-			alSym("and-r-asr"),
-			alSym("orr-r-lsl"),
-			alSym("orr-r-lsr"),
-			alSym("orr-r-asr"),
-			alSym("eor-r-lsl"),
-			alSym("eor-r-lsr"),
-			alSym("eor-r-asr"),
-			alSym("adds-r"),
-			alSym("subs-r"),
-			alSym("csel"),
-			alSym("csinc"),
-			alSym("csinv"),
-			alSym("csneg"),
-			alSym("ldr-rx"),
-			alSym("ldr-rw"),
-			alSym("ldr-rh"),
-			alSym("ldr-rb"),
-			alSym("ldrsw-rx"),
-			alSym("ldrsh-rx"),
-			alSym("ldrsb-rx"),
-			alSym("ldr-rd"),
-			alSym("ldr-rs"),
-			alSym("str-rd"),
-			alSym("str-rs"),
-		},
-	)) {
-		return (alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r))
-	} else if alTruthy(xaBeX64LeafInP(op, []any{alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb")})) {
-		return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r))
-	} else if alTruthy(xaBeX64LeafInP(op, []any{alSym("madd"), alSym("msub")})) {
-		return (alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r) || alEqual(nth(4, ins), r))
-	} else if alEq(op, alSym("ldp-off")) {
-		return alEqual(nth(3, ins), r)
-	} else if alEq(op, alSym("stp-off")) {
-		return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r))
 	} else {
-		return true
+		__xar_case_k := op
+		switch __xar_case_k {
+		case alSym("lbl"), alSym("nop"), alSym("b"), alSym("bcond"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("frintm-d"), alSym("frintp-d"), alSym("frintz-d"), alSym("fmov-dd"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("v-movi0"), alSym("fmov-di"), alSym("movz"), alSym("movn"), alSym("cset"), alSym("adr-ldr-x"), alSym("adr-lbl-add"), alSym("fmov-xd"):
+			return nil
+		case alSym("ret"):
+			return (((r >= 0) && (r <= 7)) || ((r >= 19) && (r <= 30)))
+		case alSym("movk"), alSym("cbz"), alSym("cbnz"), alSym("tbz"), alSym("tbnz"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"), alSym("ccmp-i"):
+			return alEqual(nth(1, ins), r)
+		case alSym("mov-rr"), alSym("neg-r"), alSym("mvn-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("ror-i32"), alSym("ror-i64"), alSym("ubfm"), alSym("sbfm"), alSym("and-bm"), alSym("orr-bm"), alSym("eor-bm"), alSym("and-bm0"), alSym("orr-bm0"), alSym("eor-bm0"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"), alSym("str-d"), alSym("str-s"), alSym("stur-d"), alSym("stur-s"):
+			return alEqual(nth(2, ins), r)
+		case alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("str-x"), alSym("str-w"), alSym("str-h"), alSym("str-b"), alSym("stur-x"), alSym("stur-w"), alSym("stur-h"), alSym("stur-b"):
+			return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r))
+		case alSym("add-r"), alSym("sub-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("orn-r"), alSym("eor-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("sdiv"), alSym("udiv"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("adds-r"), alSym("subs-r"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldr-rh"), alSym("ldr-rb"), alSym("ldrsw-rx"), alSym("ldrsh-rx"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("str-rd"), alSym("str-rs"):
+			return (alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r))
+		case alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"):
+			return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r))
+		case alSym("madd"), alSym("msub"):
+			return (alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r) || alEqual(nth(4, ins), r))
+		case alSym("ldp-off"):
+			return alEqual(nth(3, ins), r)
+		case alSym("stp-off"):
+			return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r) || alEqual(nth(3, ins), r))
+		default:
+			return true
+		}
 	}
 }
 
@@ -1642,113 +1195,15 @@ func xaBeA64LeafPureDefGprP(ins any, r any) any {
 				(!(alTruthy(xaBeA64LeafReadsGprP(ins, r)))),
 				func() any {
 					return func() any {
-						op := alHead(ins)
-						return alOr(
-							(alEq(op, alSym("ldp-off")) && (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r))),
-							func() any {
-								return alAnd(
-									xaBeX64LeafInP(
-										op,
-										[]any{
-											alSym("movz"),
-											alSym("movn"),
-											alSym("mov-rr"),
-											alSym("neg-r"),
-											alSym("mvn-r"),
-											alSym("clz"),
-											alSym("rbit"),
-											alSym("rev"),
-											alSym("rev32"),
-											alSym("add-i"),
-											alSym("sub-i"),
-											alSym("add-i12"),
-											alSym("sub-i12"),
-											alSym("ror-i32"),
-											alSym("ror-i64"),
-											alSym("ubfm"),
-											alSym("sbfm"),
-											alSym("and-bm"),
-											alSym("orr-bm"),
-											alSym("eor-bm"),
-											alSym("and-bm0"),
-											alSym("orr-bm0"),
-											alSym("eor-bm0"),
-											alSym("add-r"),
-											alSym("sub-r"),
-											alSym("and-r"),
-											alSym("bic-r"),
-											alSym("orr-r"),
-											alSym("orn-r"),
-											alSym("eor-r"),
-											alSym("mul"),
-											alSym("smulh"),
-											alSym("umulh"),
-											alSym("lslv"),
-											alSym("lsrv"),
-											alSym("asrv"),
-											alSym("rorv"),
-											alSym("rorv32"),
-											alSym("sdiv"),
-											alSym("udiv"),
-											alSym("madd"),
-											alSym("msub"),
-											alSym("add-r-lsl"),
-											alSym("add-r-lsr"),
-											alSym("add-r-asr"),
-											alSym("sub-r-lsl"),
-											alSym("sub-r-lsr"),
-											alSym("sub-r-asr"),
-											alSym("and-r-lsl"),
-											alSym("and-r-lsr"),
-											alSym("and-r-asr"),
-											alSym("orr-r-lsl"),
-											alSym("orr-r-lsr"),
-											alSym("orr-r-asr"),
-											alSym("eor-r-lsl"),
-											alSym("eor-r-lsr"),
-											alSym("eor-r-asr"),
-											alSym("adds-r"),
-											alSym("subs-r"),
-											alSym("adds-i"),
-											alSym("subs-i"),
-											alSym("adds-i12"),
-											alSym("subs-i12"),
-											alSym("csel"),
-											alSym("csinc"),
-											alSym("csinv"),
-											alSym("csneg"),
-											alSym("cset"),
-											alSym("adr-ldr-x"),
-											alSym("fmov-xd"),
-											alSym("ldr-x"),
-											alSym("ldr-w"),
-											alSym("ldrsw-x"),
-											alSym("ldr-h"),
-											alSym("ldrsh-x"),
-											alSym("ldr-b"),
-											alSym("ldrsb-x"),
-											alSym("ldur-x"),
-											alSym("ldur-w"),
-											alSym("ldursw-x"),
-											alSym("ldur-h"),
-											alSym("ldursh-x"),
-											alSym("ldur-b"),
-											alSym("ldursb-x"),
-											alSym("ldr-rx"),
-											alSym("ldr-rw"),
-											alSym("ldr-rh"),
-											alSym("ldr-rb"),
-											alSym("ldrsw-rx"),
-											alSym("ldrsh-rx"),
-											alSym("ldrsb-rx"),
-										},
-									),
-									func() any {
-										return alEqual(nth(1, ins), r)
-									},
-								)
-							},
-						)
+						__xar_case_k := alHead(ins)
+						switch __xar_case_k {
+						case alSym("ldp-off"):
+							return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r))
+						case alSym("movz"), alSym("movn"), alSym("mov-rr"), alSym("neg-r"), alSym("mvn-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("ror-i32"), alSym("ror-i64"), alSym("ubfm"), alSym("sbfm"), alSym("and-bm"), alSym("orr-bm"), alSym("eor-bm"), alSym("and-bm0"), alSym("orr-bm0"), alSym("eor-bm0"), alSym("add-r"), alSym("sub-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("orn-r"), alSym("eor-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("sdiv"), alSym("udiv"), alSym("madd"), alSym("msub"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("adds-r"), alSym("subs-r"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("cset"), alSym("adr-ldr-x"), alSym("adr-lbl-add"), alSym("fmov-xd"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldr-rh"), alSym("ldr-rb"), alSym("ldrsw-rx"), alSym("ldrsh-rx"), alSym("ldrsb-rx"):
+							return alEqual(nth(1, ins), r)
+						default:
+							return nil
+						}
 					}()
 				},
 			)
@@ -1950,6 +1405,12 @@ func xaBeLeafX64StkAt(code any, i any, stkDesc any, flo any, fhi any, win64P any
 		} else {
 			return 0
 		}
+	} else if (alEq(alHead(rm), alSym("bad")) &&
+		alEqual(alHead(ins), 14) &&
+		alEqual(nth(2, ins), 5) &&
+		(!(alTruthy(xaBeLeafX64FpSpP(nth(1, ins))))) &&
+		alTruthy(xaBeLeafPrivSlotP(nth(3, ins), flo, fhi))) {
+		return 0
 	} else if alEq(alHead(rm), alSym("bad")) {
 		return alSym("bad")
 	} else if ((!numberp(alTail(rm))) || (alTail(rm) < 0)) {
@@ -2072,7 +1533,14 @@ func xaBeLeafA64StkAt(code any, i any, stkDesc any, flo any, fhi any, lbls any, 
 			return alSym("bad")
 		}
 	} else if (rm == nil) {
-		if alTruthy(xaBeLeafA64TouchesFpSpP(ins)) {
+		if (alEq(alHead(ins), alSym("sub-i")) &&
+			alEqual(nth(2, ins), 29) &&
+			numberp(nth(3, ins)) &&
+			(nth(3, ins) > 0) &&
+			(!(alTruthy(xaBeLeafA64FpSpP(nth(1, ins))))) &&
+			alTruthy(xaBeLeafPrivSlotP(alWrap((0 - nth(3, ins))), flo, fhi))) {
+			return 0
+		} else if alTruthy(xaBeLeafA64TouchesFpSpP(ins)) {
 			return alSym("bad")
 		} else {
 			return 0
@@ -2489,109 +1957,22 @@ func xaBeX64LeafWritesP(ins any, r any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!numberp(op)) {
 		return true
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			0,
-			5,
-			6,
-			7,
-			8,
-			21,
-			51,
-			191,
-			267,
-			10,
-			13,
-			22,
-			28,
-			91,
-			3,
-			39,
-			136,
-			144,
-			142,
-			41,
-			43,
-			45,
-			188,
-			248,
-			96,
-			115,
-		},
-	)) {
-		return nil
-	} else if alTruthy(xaBeX64LeafInP(op, []any{63, 64, 65, 66})) {
-		return ((r == 0) || (r == 2))
-	} else if (op == 52) {
-		return (r == 2)
-	} else if alTruthy(xaBeX64LeafInP(op, []any{76, 140, 145})) {
-		return alEqual(nth(2, ins), r)
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{83, 86, 87, 88, 89, 90, 94, 95, 114, 116, 117, 152, 168, 184, 185, 195, 196, 197, 79, 92},
-	)) {
-		return nil
-	} else if alTruthy(xaBeX64LeafInP(
-		op,
-		[]any{
-			1,
-			2,
-			4,
-			11,
-			12,
-			14,
-			16,
-			23,
-			24,
-			25,
-			26,
-			27,
-			29,
-			30,
-			31,
-			32,
-			33,
-			34,
-			35,
-			36,
-			37,
-			38,
-			40,
-			42,
-			44,
-			56,
-			57,
-			58,
-			61,
-			62,
-			67,
-			69,
-			77,
-			78,
-			80,
-			120,
-			135,
-			137,
-			138,
-			139,
-			141,
-			143,
-			148,
-			163,
-			183,
-			187,
-			189,
-			207,
-			245,
-			246,
-			247,
-			266,
-		},
-	)) {
-		return alEqual(nth(1, ins), r)
 	} else {
-		return true
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0, 5, 6, 7, 8, 21, 51, 191, 267, 10, 13, 22, 28, 91, 3, 39, 136, 144, 142, 41, 43, 45, 188, 248, 96, 115, 83, 86, 87, 88, 89, 90, 94, 95, 114, 116, 117, 152, 168, 184, 185, 195, 196, 197, 79, 92:
+			return nil
+		case 63, 64, 65, 66:
+			return ((r == 0) || (r == 2))
+		case 52:
+			return (r == 2)
+		case 76, 140, 145:
+			return alEqual(nth(2, ins), r)
+		case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 266:
+			return alEqual(nth(1, ins), r)
+		default:
+			return true
+		}
 	}
 }
 
