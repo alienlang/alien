@@ -2682,6 +2682,32 @@ private func xaAirRtW1nBigPart10() -> Any? {
         ],
         [
             "routine",
+            "rt_w1n_i100_str_init_get",
+            [["w", "i64"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "impl",
+                [
+                    "wasm32",
+                    [
+                        "ret",
+                        ["i64->val", ["or", ["+", ["val->i64", ["data", "rt_d_w1n_i100_strs"]], ["*", "w", 3]], 2]]
+                    ]
+                ],
+                [
+                    "portable",
+                    [
+                        "let",
+                        [["tbl", "i64", ["call", "rt_str_cache_ensure"]]],
+                        ["ret", ["i64->val", ["or", ["+", "tbl", ["*", "w", 3]], 2]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "routine",
             "rt_b_number_to_string",
             [["n", "val"]],
             "->",
@@ -2699,9 +2725,24 @@ private func xaAirRtW1nBigPart10() -> Any? {
                             "if",
                             ["u<=", "w", 792],
                             [
-                                "let",
-                                [["tbl", "i64", ["val->i64", ["data", "rt_d_w1n_i100_strs"]]]],
-                                ["ret", ["i64->val", ["or", ["+", "tbl", ["*", "w", 3]], 2]]]
+                                "impl",
+                                [
+                                    "wasm32",
+                                    [
+                                        "let",
+                                        [["tbl", "i64", ["val->i64", ["data", "rt_d_w1n_i100_strs"]]]],
+                                        ["ret", ["i64->val", ["or", ["+", "tbl", ["*", "w", 3]], 2]]]
+                                    ]
+                                ],
+                                [
+                                    "portable",
+                                    [
+                                        "let",
+                                        [["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_bss_str_cache"]], 0]]],
+                                        ["if", ["==", "tbl", 0], ["tailcall", "rt_w1n_i100_str_init_get", "w"]],
+                                        ["ret", ["i64->val", ["or", ["+", "tbl", ["*", "w", 3]], 2]]]
+                                    ]
+                                ]
                             ]
                         ],
                         [

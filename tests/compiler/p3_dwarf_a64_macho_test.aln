@@ -250,20 +250,20 @@
              (and (fx= (car v1) 0) (fx= (car v2) 0) (fx= (car vp) 0))
              (cat (cdr v1) (cat (cdr v2) (cdr vp))))))))
 
-;; Verify `rt_w1n_fmt_d20_slow` (which pairs `stp x1, x25` after `mov x23, x0`) records all saved callee-saved
+;; Verify `rt_w1s_gc_scan_range_2gen` (which pairs `stp x1, x25` in its prologue) records all saved callee-saved
 ;; registers (`x23`, `x24`, `x25`) in `.debug_frame`.
 (def check-a64-mixed-cs-cfi ((g1 str)) -> i64 (!io !fs-ro !exec !try)
   (let ((dd (find-dwarfdump))
         (nm (find-llvm-tool "llvm-nm")))
     (if (or (null dd) (null nm))
-      (skip-chk "AArch64 mixed-pair callee-saved CFI (rt_w1n_fmt_d20_slow)" "llvm-dwarfdump/llvm-nm")
+      (skip-chk "AArch64 mixed-pair callee-saved CFI (rt_w1s_gc_scan_range_2gen)" "llvm-dwarfdump/llvm-nm")
       (let* ((nr (run-cmd (list nm g1)))
-             (pc (find-nm-sym-hex (cdr nr) "rt_w1n_fmt_d20_slow")))
+             (pc (find-nm-sym-hex (cdr nr) "rt_w1s_gc_scan_range_2gen")))
         (if (null pc)
-          (chk "AArch64 mixed-pair callee-saved CFI locates rt_w1n_fmt_d20_slow symbol" nil "symbol missing")
+          (chk "AArch64 mixed-pair callee-saved CFI locates rt_w1s_gc_scan_range_2gen symbol" nil "symbol missing")
           (let* ((fr (run-cmd (list dd "--debug-frame" g1)))
                  (blk (find-fde-block (cdr fr) pc)))
-            (chk "AArch64 rt_w1n_fmt_d20_slow FDE records all saved x23/x24/x25 across mixed stp x1, x25"
+            (chk "AArch64 rt_w1s_gc_scan_range_2gen FDE records all saved x23/x24/x25 across mixed stp x1, x25"
                  (and (fx= (car fr) 0) (not (null blk))
                       (any-in-p blk (list "DW_CFA_offset: W23" "DW_CFA_offset: X23"))
                       (any-in-p blk (list "DW_CFA_offset: W24" "DW_CFA_offset: X24"))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -9740,6 +9740,234 @@ function xaBeWasmSpecPrintFns(fns: unknown, dm: unknown, acc: unknown): unknown 
       ),
       acc
     ));
+  }
+}
+
+/** True when `fn` mentions any direct `rt_b_str` or `rt_b_equal` call or tail call. */
+// local
+function xaBeWasmFnHasStrP(blks: unknown, bi: unknown, nb: unknown): unknown {
+  if ((bi >= nb)) {
+    return null;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const tm = xaAirBlkTerm(b);
+    const tn = (
+      ((!(tm === null)) && al_equal(al_str(xaAirTermOp(tm)), "tailcall.rt"))
+        ? xaAirVCalleeName(xaAirTermArgs(tm))
+        : null
+    );
+    const hit = (al_equal(tn, "rt_b_str") || al_equal(tn, "rt_b_equal"));
+    if ((al_truthy(hit) ||
+      al_truthy(xaBeWasmInstsHasStrEqP(xaAirBlkInsts(b), 0n, xaAirVNinsts(xaAirBlkInsts(b)))))) {
+      return true;
+    } else {
+      return xaBeWasmFnHasStrP(blks, al_wrap((bi + 1n)), nb);
+    }
+  }
+}
+
+/** True when any instruction in `insts[i..n)` is `(call.rt rt_b_str ...)` or `(call.rt rt_b_equal ...)`. */
+// local
+function xaBeWasmInstsHasStrEqP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const cn = (al_equal(al_str(xaAirInstOp(ins)), "call.rt") ? xaAirVCalleeName(xaAirInstArgs(ins)) : null);
+    if ((al_equal(cn, "rt_b_str") || al_equal(cn, "rt_b_equal"))) {
+      return true;
+    } else {
+      return xaBeWasmInstsHasStrEqP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/**
+ * Eliminate proven-string `(call.rt rt_b_str v)` via SSA var substitution (`subst`), rewrite integer-proven
+ * `rt_b_str` -> `rt_b_number_to_string`, and rewrite string-string `rt_b_equal` -> `rt_b_str_eq` in `insts[i..n)`.
+ */
+// local
+function xaBeWasmSpecStrInsts(insts: unknown, i: unknown, n: unknown, sm: unknown, gm: unknown, fm: unknown, fgm: unknown, acc: unknown, subst: unknown): unknown {
+  if ((i >= n)) {
+    return cons(acc, subst);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const dsts = xaAirInstDsts(ins);
+    const nm = (al_equal(op, "call.rt") ? xaAirVCalleeName(args) : null);
+    const cargs = ((nm === null) ? null : tail(args));
+    const src = xaAirInstSrc(ins);
+    const at = xaAirInstAttrs(ins);
+    if ((al_equal(nm, "rt_b_str") &&
+      (xaListLen(cargs) === 1n) &&
+      al_eq(xaAirVOpTag(head(cargs)), sym("var")) &&
+      pairp(dsts) &&
+      (tail(dsts) === null) &&
+      al_truthy(xaBeWasmAllStrOpsP(cargs, sm, gm)))) {
+      return xaBeWasmSpecStrInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, acc, mapPut(subst, head(head(dsts)), head(cargs)));
+    } else if ((al_equal(nm, "rt_b_str") &&
+      (xaListLen(cargs) === 1n) &&
+      al_eq(xaAirVOpTag(head(cargs)), sym("var")) &&
+      (al_truthy((fm.get(xaAirVOpArg1(head(cargs))) ?? null)) ||
+        ((!(fgm === null)) && al_truthy((fgm.get(xaAirVOpArg1(head(cargs))) ?? null)))))) {
+      return xaBeWasmSpecStrInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(
+        xaAirMkInst(
+          dsts,
+          "call.rt",
+          cons([sym("imm-sym"), "rt_b_number_to_string"], cargs),
+          xaAirInstFacts(ins),
+          src,
+          at
+        ),
+        acc
+      ), subst);
+    } else if ((al_equal(nm, "rt_b_equal") &&
+      (xaListLen(cargs) === 2n) &&
+      al_truthy(xaBeWasmAllStrOpsP(cargs, sm, gm)))) {
+      return xaBeWasmSpecStrInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(
+        xaAirMkInst(
+          dsts,
+          "call.rt",
+          cons([sym("imm-sym"), "rt_b_str_eq"], cargs),
+          xaAirInstFacts(ins),
+          src,
+          at
+        ),
+        acc
+      ), subst);
+    } else {
+      return xaBeWasmSpecStrInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(ins, acc), subst);
+    }
+  }
+}
+
+/**
+ * Rewrite all blocks of one AIR-L function for target-independent string/integer `rt_b_str` and string `rt_b_equal`,
+ * returning `(new-blocks . subst)` where `subst` maps eliminated proven-string `rt_b_str` defs to their argument var.
+ */
+// local
+function xaBeWasmSpecStrBlks(blks: unknown, bi: unknown, nb: unknown, reach: unknown, eff: unknown, feff: unknown, sm: unknown, fm: unknown, acc: unknown, subst: unknown): unknown {
+  if ((bi >= nb)) {
+    return cons(xaAirListToVec(reverse(acc)), subst);
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const bn = xaAirBlkName(b);
+    const gm = (((reach.get(bn) ?? null) === null) ? null : xaBeWasmBlkGm(bn, eff));
+    const fgm = (((reach.get(bn) ?? null) === null) ? null : xaBeWasmBlkGm(bn, feff));
+    const insts = xaAirBlkInsts(b);
+    const ir = xaBeWasmSpecStrInsts(insts, 0n, xaAirVNinsts(insts), sm, gm, fm, fgm, null, subst);
+    const irev = head(ir);
+    const subst1 = tail(ir);
+    const tm = xaAirBlkTerm(b);
+    const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+    const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+    const tnm = (al_equal(top, "tailcall.rt") ? xaAirVCalleeName(targs) : null);
+    const tcargs = ((tnm === null) ? null : tail(targs));
+    const tm1 = ((al_equal(tnm, "rt_b_str") &&
+      (xaListLen(tcargs) === 1n) &&
+      al_eq(xaAirVOpTag(head(tcargs)), sym("var")) &&
+      al_truthy(xaBeWasmAllStrOpsP(tcargs, sm, gm))) ? xaAirMkTerm("ret", tcargs, xaAirTermSrc(tm), xaAirTermAttrs(tm)) : ((al_equal(tnm, "rt_b_str") &&
+      (xaListLen(tcargs) === 1n) &&
+      al_eq(xaAirVOpTag(head(tcargs)), sym("var")) &&
+      (al_truthy((fm.get(xaAirVOpArg1(head(tcargs))) ?? null)) ||
+        ((!(fgm === null)) && al_truthy((fgm.get(xaAirVOpArg1(head(tcargs))) ?? null))))) ? xaAirMkTerm(
+      "tailcall.rt",
+      cons([sym("imm-sym"), "rt_b_number_to_string"], tcargs),
+      xaAirTermSrc(tm),
+      xaAirTermAttrs(tm)
+    ) : ((al_equal(tnm, "rt_b_equal") &&
+      (xaListLen(tcargs) === 2n) &&
+      al_truthy(xaBeWasmAllStrOpsP(tcargs, sm, gm))) ? xaAirMkTerm(
+      "tailcall.rt",
+      cons([sym("imm-sym"), "rt_b_str_eq"], tcargs),
+      xaAirTermSrc(tm),
+      xaAirTermAttrs(tm)
+    ) : tm)));
+    return xaBeWasmSpecStrBlks(blks, al_wrap((bi + 1n)), nb, reach, eff, feff, sm, fm, cons(
+      xaAirMkBlk(
+        xaAirBlkId(b),
+        bn,
+        xaAirBlkParams(b),
+        xaAirListToVec(reverse(irev)),
+        tm1,
+        xaAirBlkAttrs(b)
+      ),
+      acc
+    ), subst1);
+  }
+}
+
+/** Chase `subst` var chain starting at `op` to its surviving root operand (bounded by `rem` hops for termination). */
+// local
+function xaBeWasmChaseSubst(op: unknown, subst: unknown, rem: unknown): unknown {
+  if (((rem <= 0n) || (!(al_eq(xaAirVOpTag(op), sym("var")))))) {
+    return op;
+  } else {
+    const k = xaAirVOpArg1(op);
+    if (subst.has(k)) {
+      return xaBeWasmChaseSubst((subst.get(k) ?? null), subst, al_wrap((rem - 1n)));
+    } else {
+      return op;
+    }
+  }
+}
+
+/** Flatten every entry in `subst` to a direct 1-hop mapping so arbitrarily deep `(str ...)` chains never hit hop caps. */
+// local
+function xaBeWasmFlattenSubstLoop(ks: unknown, subst: unknown, n: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaBeWasmFlattenSubstLoop(tail(ks), subst, n, mapPut(acc, k, xaBeWasmChaseSubst((subst.get(k) ?? null), subst, n)));
+  }
+}
+
+/**
+ * Target-independent flow-sensitive AIR-L pass specializing proven integer `(str x)` -> `rt_b_number_to_string`,
+ * eliminating proven string `(str x)` via flattened SSA substitution (or `ret x` for tail calls), and specializing
+ * proven string-string `rt_b_equal` -> `rt_b_str_eq`.
+ */
+export function xaBeWasmSpecStrFn(fn: unknown): unknown {
+  const blks = xaAirFnBlocks(fn);
+  const nb = xaAirVNblks(blks);
+  if (((nb <= 0n) || (!(al_truthy(xaBeWasmFnHasStrP(blks, 0n, nb)))))) {
+    return fn;
+  } else {
+    const entry = xaAirBlkName(xaAirVBlkAt(blks, 0n));
+    const p0 = xaBeWasmSfSeedParams(xaAirFnParams(fn), new Map(), new Map());
+    const p1 = xaBeWasmSfSeedParams(xaAirBlkParams(xaAirVBlkAt(blks, 0n)), head(p0), tail(p0));
+    const st = xaBeWasmSfBlks(blks, 0n, nb, new Map(), head(p1), tail(p1), new Map(), new Map());
+    const reach = xaBeWasmCfgReach([entry], new Map(), nth(3n, st));
+    const rcfg = xaBeWasmBuildReachCfg(blks, 0n, nb, reach, nth(3n, st), new Map(), new Map(), new Map());
+    const sg = xaBeWasmSeedGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), new Map());
+    const eff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), sg);
+    const fg = xaBeWasmSeedFixGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), new Map());
+    const feff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), fg);
+    const sm = xaBeWasmBparamStrs(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), eff, nth(0n, st));
+    const fm = xaBeWasmBparamStrs(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), feff, nth(1n, st));
+    const res = xaBeWasmSpecStrBlks(blks, 0n, nb, reach, eff, feff, sm, fm, null, new Map());
+    const nblks = head(res);
+    const subst0 = tail(res);
+    const ns = al_len(subst0);
+    if ((ns > 0n)) {
+      const subst = xaBeWasmFlattenSubstLoop(mapKeys(subst0), subst0, ns, new Map());
+      return xaAirOptRebuildFn(fn, xaAirOptApplySubstBlks(nblks, 0n, nb, subst, null));
+    } else {
+      return xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        nblks,
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        xaAirFnAttrs(fn)
+      );
+    }
   }
 }
 

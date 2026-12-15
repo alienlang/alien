@@ -5580,6 +5580,7 @@ xa_air_opt_l_fn_pre(Fn0) ->
         false -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(F4))
     end.
 
+%% Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization).
 xa_air_opt_l_fn(Fn0) ->
     xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(Fn0)).
 

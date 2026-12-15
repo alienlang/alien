@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 64 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -447,7 +447,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto b10 = [&]() -> AlVal {
     if (al_truthy(xa_air_rt_diet_has_sub_p(nm, "map")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "hnode")) ||
-      al_truthy(xa_air_rt_diet_has_sub_p(nm, "parse_lisp")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "json"))) {
       return (b9 | int64_t{1024});
     } else {
@@ -626,6 +625,51 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+// local
+[[nodiscard]] AlVal xa_air_rt_refs_use_hot_sym_p(auto refs) {
+  if (al_is_null(refs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto nm = al_head(refs);
+    return (al_is_str(nm) &&
+      (al_equal(nm, "rt_b_string_to_symbol") ||
+        al_equal(nm, "rt_clo_string_to_symbol") ||
+        al_equal(nm, "rt_b_sym") ||
+        al_equal(nm, "rt_clo_sym") ||
+        al_equal(nm, "rt_b_slice_to_symbol") ||
+        al_equal(nm, "rt_clo_slice_to_symbol") ||
+        al_equal(nm, "rt_str_range_to_sym") ||
+        al_equal(nm, "rt_b_parse_lisp") ||
+        al_equal(nm, "rt_clo_parse_lisp")));
+  }())) {
+    return true;
+  } else {
+    return xa_air_rt_refs_use_hot_sym_p(al_tail(refs));
+  }
+}
+
+/// True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+// local
+[[nodiscard]] AlVal xa_air_rt_refs_use_eb_p(auto refs) {
+  if (al_is_null(refs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto nm = al_head(refs);
+    return (al_is_str(nm) &&
+      (al_equal(nm, "rt_ext_bytes_from_str") ||
+        al_equal(nm, "rt_clo_ext_bytes_from_str") ||
+        al_equal(nm, "rt_ffi_ext_bytes_wrap") ||
+        al_equal(nm, "rt_clo_ffi_ext_bytes_wrap") ||
+        al_equal(nm, "rt_ffi_cmutbytes_to_val") ||
+        al_equal(nm, "rt_b_ext_bytes_from_str")));
+  }())) {
+    return true;
+  } else {
+    return xa_air_rt_refs_use_eb_p(al_tail(refs));
+  }
+}
+
 /// Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 // local
 [[nodiscard]] AlVal xa_air_rt_append_cli_zero_alts(auto u_all, auto cmod, auto cli_main_p, auto all_zero_p, auto has_repl_p, auto scalar_p, auto cli_args_p, auto ubits, auto acc) {
@@ -680,6 +724,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }();
   if ((!al_truthy(cli_main_p)) && al_truthy(all_zero_p) && al_truthy(scalar_p)) {
     return al_cons(al_cons("rt_cli_emit_result", "rt_cli_emit_result_scalar"), a1);
+  } else if ((!al_truthy(cli_main_p)) && al_truthy(xa_air_m4b_exports_no_ret_pair_p(cmod))) {
+    return al_cons(al_cons("rt_cli_emit_result", "rt_cli_emit_result_nopair"), a1);
   } else {
     return a1;
   }
@@ -714,8 +760,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return (!(al_truthy(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", extra_roots))));
     }
   );
-  const auto a0 = xa_air_rt_standalone_jit_alts();
-  const auto a1 = al_if(al_truthy(par_p), [&]() { return a0; }, [&]() { return al_cons(al_cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0); });
+  const auto a0 = al_cons(al_cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xa_air_rt_standalone_jit_alts());
+  const auto a1 = [&]() -> AlVal {
+    if (al_truthy(par_p)) {
+      return a0;
+    } else {
+      return xa_append_fast(
+        sexp(
+          al_cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+          al_cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
+          al_cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+          al_cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+          al_cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet")
+        ),
+        a0
+      );
+    }
+  }();
   const auto a2 = [&]() -> AlVal {
     if (al_truthy(par_p) ||
       al_truthy(xa_air_rt_refs_use_apply_p(u_both)) ||
@@ -727,15 +788,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_cons(al_cons("rt_apply_list", "rt_apply_list_plain"), a1);
     }
   }();
-  const auto a3 = al_if(al_truthy(daemon_p), [&]() { return a2; }, [&]() { return al_cons(al_cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), a2); });
+  const auto a3 = al_if(al_truthy(daemon_p), [&]() { return a2; }, [&]() { return al_cons(al_cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), al_cons(al_cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)))); });
   const auto a3b = al_if(((!al_is_null(cmod)) && al_is_null(xa_cmod_xcmprof(cmod))), [&]() { return al_cons(al_cons("rt_print_profile", "rt_print_profile_empty"), a3); }, [&]() { return a3; });
   const auto a3c = al_if(al_truthy(clo_p), [&]() { return a3b; }, [&]() { return al_cons(al_cons("rt_err_arity_clo", "rt_err_arity"), a3b); });
-  const auto a3d = al_if(al_truthy(try_p), [&]() { return a3c; }, [&]() { return al_cons(al_cons("rt_fatal_str", "rt_fatal_str_plain"), a3c); });
+  const auto a3c1 = [&]() -> AlVal {
+    if (al_truthy(xa_air_rt_in_list_p("rt_err_i64_val", u_both)) ||
+      al_truthy(xa_air_rt_in_list_p("rt_err_i64_val", extra_roots))) {
+      return a3c;
+    } else {
+      return al_cons(al_cons("rt_err_i64_msg", "rt_err_type"), a3c);
+    }
+  }();
+  const auto a3c2 = [&]() -> AlVal {
+    if (al_truthy(arena_p)) {
+      return a3c1;
+    } else {
+      return xa_append_fast(
+        sexp(
+          al_cons("rt_arena_unwind_to", "rt_pal_futex_table_destroy"),
+          al_cons("rt_arena_unwind_to_depth", "rt_pal_futex_table_destroy"),
+          al_cons("rt_w1s_sync_arenas", "rt_pal_futex_table_destroy"),
+          al_cons("rt_w1s_arena_grow", "rt_pal_futex_table_init")
+        ),
+        a3c1
+      );
+    }
+  }();
+  const auto a3d = al_if(al_truthy(try_p), [&]() { return a3c2; }, [&]() { return al_cons(al_cons("rt_fatal_str", "rt_fatal_str_plain"), a3c2); });
   const auto ubits = xa_air_rt_diet_scan_bits(u_both, int64_t{0});
   const auto no_consts = ((!al_is_null(cmod)) &&
     al_is_null(xa_cmod_xcmsymord(cmod)) &&
     al_is_null(xa_cmod_xcmbigord(cmod)) &&
     al_is_null(xa_cmod_xcmquos(cmod)));
+  const auto no_qs = (al_is_null(cmod) || al_is_null(xa_qs_static_quos(xa_cmod_xcmquos(cmod), nullptr)));
   const auto scalar_p = al_and(
     (!al_truthy(par_p)),
     [&]() -> AlVal {
@@ -801,11 +886,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
-  const auto a3f = al_if(al_truthy(no_sym_p), [&]() { return al_cons(al_cons("rt_intern_buf", "rt_intern_t_only"), al_cons(al_cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e)); }, [&]() { return a3e; });
+  const auto st_sym_p = ((!al_truthy(no_sym_p)) &&
+    (!al_truthy(par_p)) &&
+    (!al_truthy(xa_air_rt_refs_use_hot_sym_p(u_both))));
+  const auto a3f = [&]() -> AlVal {
+    if (al_truthy(no_sym_p)) {
+      return al_cons(al_cons("rt_intern_buf", "rt_intern_t_only"), al_cons(al_cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a3e));
+    } else if (al_truthy(st_sym_p)) {
+      return al_cons(al_cons("rt_intern_buf", "rt_st_intern_buf_ptr"), al_cons(al_cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"), al_cons(al_cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a3e)));
+    } else {
+      return a3e;
+    }
+  }();
   const auto a3g = [&]() -> AlVal {
-    if (al_truthy(par_p) || (!al_truthy(no_consts))) {
+    if (al_truthy(par_p) || (!al_truthy(no_qs))) {
       return a3f;
-    } else if (al_truthy(scalar_p)) {
+    } else if (al_truthy(no_consts) && al_truthy(scalar_p)) {
       return al_cons(al_cons("rt_freeze_const_globals", "rt_freeze_noop"), a3f);
     } else {
       return al_cons(al_cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a3f);
@@ -815,9 +911,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (!((bits & int64_t{16384}) == int64_t{0})) {
     return a3g;
   } else {
-    const auto a4 = al_if(((bits & int64_t{1}) == int64_t{0}), [&]() { return xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3g); }, [&]() { return a3g; });
+    const auto eb_p = al_or(
+      xa_air_rt_refs_use_eb_p(u_both),
+      [&]() -> AlVal {
+        return xa_air_rt_refs_use_eb_p(extra_roots);
+      }
+    );
+    const auto a3h = al_if(al_truthy(eb_p), [&]() { return a3g; }, [&]() { return al_cons(al_cons("rt_ext_bytes_prescan_no_host", "rt_pal_futex_table_destroy"), al_cons(al_cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3g)); });
+    const auto a3i = al_if(((!al_truthy(par_p)) && (!al_truthy(eb_p)) && ((bits & int64_t{258}) == int64_t{0})), [&]() { return al_cons(al_cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3h); }, [&]() { return a3h; });
+    const auto a4 = [&]() -> AlVal {
+      if ((bits & int64_t{1}) == int64_t{0}) {
+        return xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3i);
+      } else if (((ubits & int64_t{1}) == int64_t{0}) && al_truthy(xa_air_m4b_exports_no_arg_flt_p(cmod))) {
+        return al_cons(al_cons("rt_f64_parse_str", "rt_f64_parse_str_diet"), xa_append_fast(xa_air_rt_no_flt_except_parse_alts(), a3i));
+      } else if ((ubits & int64_t{1}) == int64_t{0}) {
+        return al_cons(al_cons("rt_f64_parse_str", "rt_f64_parse_str_diet"), al_cons(al_cons("rt_ryu_format", "rt_w1n_ryu_diet"), a3i));
+      } else {
+        return a3i;
+      }
+    }();
     const auto a5 = al_if(((bits & int64_t{2}) == int64_t{0}), [&]() { return xa_append_fast(xa_air_rt_no_fut_elf_alts(), a4); }, [&]() { return a4; });
-    const auto a6 = xa_air_rt_append_sub_elf_alts(bits, a5);
+    const auto a5b = al_if(((bits & int64_t{508}) == int64_t{0}), [&]() { return al_cons(al_cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a5))); }, [&]() { return a5; });
+    const auto a6 = xa_air_rt_append_sub_elf_alts(bits, a5b);
     if ((!al_truthy(arena_p)) &&
       (!al_truthy(par_p)) &&
       (!al_truthy(try_p)) &&
@@ -909,7 +1024,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   );
-  const auto a0 = xa_append_fast(
+  const auto a0 = al_cons(al_cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xa_append_fast(
     xa_air_rt_standalone_jit_alts(),
     xa_append_fast(
       xa_air_rt_nonjit_sb_alts(),
@@ -918,7 +1033,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons("rt_ffi_sb_cap_i64", "rt_err_type")
       )
     )
-  );
+  ));
   const auto a1a = [&]() -> AlVal {
     if (al_truthy(par_p)) {
       return a0;
@@ -928,6 +1043,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
           al_cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
           al_cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
+          al_cons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
           al_cons("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
         ),
         xa_append_fast(xa_air_rt_compact_nopar_alts(), a0)
@@ -1060,8 +1176,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(all_val_p)) {
       return a3;
     } else {
-      const auto a4 = al_if(((bits & int64_t{1}) == int64_t{0}), [&]() { return xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3); }, [&]() { return a3; });
-      return xa_air_rt_append_sub_obj_alts(bits, a4);
+      const auto eb_p = al_or(
+        xa_air_rt_refs_use_eb_p(u_refs),
+        [&]() -> AlVal {
+          return xa_air_rt_refs_use_eb_p(extra_roots);
+        }
+      );
+      const auto a3b = al_if(al_truthy(eb_p), [&]() { return a3; }, [&]() { return al_cons(al_cons("rt_ext_bytes_prescan_no_host", "rt_aot_jit_unwind"), al_cons(al_cons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"), a3)); });
+      const auto a3c = al_if(((!al_truthy(par_p)) && (!al_truthy(eb_p)) && ((bits & int64_t{258}) == int64_t{0})), [&]() { return al_cons(al_cons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"), a3b); }, [&]() { return a3b; });
+      const auto a4 = al_if(((bits & int64_t{1}) == int64_t{0}), [&]() { return xa_append_fast(xa_air_rt_no_flt_elf_alts(), a3c); }, [&]() { return a3c; });
+      const auto a4b = al_if(((bits & int64_t{508}) == int64_t{0}), [&]() { return al_cons(al_cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"), al_cons(al_cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4))); }, [&]() { return a4; });
+      return xa_air_rt_append_sub_obj_alts(bits, a4b);
     }
   }
 }
@@ -1974,7 +2099,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_has_sse42",
     "rt_mmap_tab",
     "rt_uring_tab",
-    "rt_slab_pool"
+    "rt_slab_pool",
+    "rt_bss_str_cache"
   );
   const auto all = xa_append_fast(
     al_map_keys(lmap),

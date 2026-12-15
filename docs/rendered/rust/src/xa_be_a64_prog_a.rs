@@ -286,6 +286,8 @@ fn xa_be_a64_rt_data_hw_tail_opts(tgt_desc: Val, minos: Val, shani_p: Val) -> Va
         vec![
             vec![sym("lbl"), "rt_has_avx2_fma"],
             vec![sym("u64"), 1],
+            vec![sym("lbl"), "rt_bss_str_cache"],
+            vec![sym("u64"), 0],
             vec![sym("lbl"), "rt_has_sha_ni"],
             vec![sym("u64"), (if al_truthy(&(apple_p)) { 1 } else { 0 })],
             vec![sym("lbl"), "rt_has_sse42"],

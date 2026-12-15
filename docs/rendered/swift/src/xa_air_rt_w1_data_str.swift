@@ -459,10 +459,27 @@ private func xaAirRtW1dSlicePart02() -> Any? {
                                     "b",
                                     "i64",
                                     ["zext", "i64", ["load", "i8", ["i64->ptr", ["+", ["-", ["val->i64", "bstr"], 2], 16]], "off"]]
-                                ],
-                                ["tbl", "i64", ["val->i64", ["data", "rt_d_byte_strs"]]]
+                                ]
                             ],
-                            ["ret", ["i64->val", ["or", ["+", "tbl", ["*", "b", 24]], 2]]]
+                            [
+                                "impl",
+                                [
+                                    "wasm32",
+                                    [
+                                        "ret",
+                                        ["i64->val", ["or", ["+", ["val->i64", ["data", "rt_d_byte_strs"]], ["*", "b", 24]], 2]]
+                                    ]
+                                ],
+                                [
+                                    "portable",
+                                    [
+                                        "let",
+                                        [["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_bss_str_cache"]], 0]]],
+                                        ["if", ["==", "tbl", 0], ["tailcall", "rt_w1d_byte_str_init_get", "b"]],
+                                        ["ret", ["i64->val", ["or", ["+", ["+", "tbl", 2400], ["*", "b", 24]], 2]]]
+                                    ]
+                                ]
+                            ]
                         ]
                     ],
                     [

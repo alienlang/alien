@@ -2679,7 +2679,8 @@ private fun xaAirM4bRtDataFpxFlags(acc: Any?): Any? {
     val __th_2 = xaRtDataQ("rt_has_avx2_fma", 0L, __th_1)
     val __th_3 = xaRtDataQ("rt_has_f16c", 0L, __th_2)
     val __th_4 = xaRtDataQ("rt_has_sse41", 0L, __th_3)
-    return xaRtDataQ("rt_has_avx512vl_dq", 0L, __th_4)
+    val __th_5 = xaRtDataQ("rt_has_avx512vl_dq", 0L, __th_4)
+    return xaRtDataQ("rt_bss_str_cache", 0L, __th_5)
 }
 
 // Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)

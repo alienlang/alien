@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 209 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 216 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs_live/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_meta/18, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_collect/5, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3, xa_air_m4b_scan_sexp_bclos/4, xa_air_m4b_collect_blks_bclos/5, xa_air_m4b_filter_bclos/3, xa_air_m4b_base_nm/1, xa_air_m4b_blks_has_cycle_p/2, xa_air_m4b_opt_l_fn_pre/1, xa_air_m4b_opt_l_fn_post_ro/2, xa_air_m4b_opt_l_fn/1]).
+-export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs_live/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_exports_no_ret_pair_p/1, xa_air_m4b_exports_no_arg_flt_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_meta/18, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_collect/5, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3, xa_air_m4b_scan_sexp_bclos/4, xa_air_m4b_collect_blks_bclos/5, xa_air_m4b_filter_bclos/3, xa_air_m4b_base_nm/1, xa_air_m4b_blks_has_cycle_p/2, xa_air_m4b_opt_l_fn_pre/1, xa_air_m4b_opt_l_fn_post_ro/2, xa_air_m4b_opt_l_fn/1]).
 
 %% Smallest cons-cell count shipped as a global-DAG static image; 4 packs small quoted lists off `xa_init_program`.
 xa_qs_min_cells() ->
@@ -873,15 +873,130 @@ xa_air_m4b_generic_cli_roots() ->
         "rt_cli_emit_result"
     ].
 
-%% Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+%% True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`).
 % local
-xa_air_m4b_exports_arity_loop(Names, Cmod, Funs, Mode) ->
+xa_air_m4b_scalar_gk_ok_p(Gk, Mode) ->
+    case (not is_list(Gk)) of
+        true -> nil;
+        false -> case (Mode =:= nopair) of
+            true -> ((not (Gk =:= "pair")) andalso (not (Gk =:= "list")));
+            false -> case (Mode =:= noflt) of
+                true -> (not al_null(xa_str_in(
+    Gk,
+    "fix",
+    "int",
+    "bigint",
+    "string",
+    "symbol",
+    "pid",
+    "slice",
+    "strbuf",
+    "ext-bytes",
+    "mut-bytes",
+    "closure",
+    "i64-vec",
+    "i32-vec",
+    "u8-vec",
+    "raw-i64-struct"
+)));
+                false -> nil
+            end
+        end
+    end.
+
+%% True when every union member descriptor in `ds` satisfies `mode`.
+% local
+xa_air_m4b_guard_list_ok_p(Ds, Mode) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_m4b_guard_desc_ok_p(al_car(Ds), Mode)) of
+            true -> xa_air_m4b_guard_list_ok_p(al_cdr(Ds), Mode);
+            false -> nil
+        end
+    end.
+
+%% True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+%% satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+% local
+xa_air_m4b_guard_desc_ok_p(D, Mode) ->
+    case is_list(D) of
+        true -> xa_air_m4b_scalar_gk_ok_p(D, Mode);
+        false -> case (not (is_list(D) andalso D =/= [])) of
+            true -> nil;
+            false -> case (al_car(D) =:= opt) of
+                true -> xa_air_m4b_guard_desc_ok_p(al_nth(1, D), Mode);
+                false -> case (al_car(D) =:= 'or') of
+                    true -> case al_pairp(al_cdr(D)) of
+                        true ->
+                            xa_air_m4b_guard_list_ok_p(al_cdr(D), Mode);
+                        false -> nil
+                    end;
+                    false -> case ((al_car(D) =:= symlit) orelse (al_car(D) =:= 'raw-i64-struct')) of
+                        true -> true;
+                        false -> case (al_car(D) =:= tvec) of
+                            true -> case (Mode =:= noflt) of
+                                true -> (not al_null(xa_str_in(al_nth(1, D), "i64-vec", "i32-vec", "u8-vec")));
+                                false -> true
+                            end;
+                            false -> case ((al_car(D) =:= rec) orelse
+                                (al_car(D) =:= pvec) orelse
+                                (al_car(D) =:= tup) orelse
+                                (al_car(D) =:= struct) orelse
+                                (al_car(D) =:= adt) orelse
+                                (al_car(D) =:= 'raw-f64-struct')) of
+                                true -> (not (Mode =:= noflt));
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+%% When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+% local
+xa_air_m4b_tc_enforced_ok_p(Tc, Cmod, Mode, ParamP, Allowbig) ->
+    Sg = xa_air_l_cmod_struct_ret_guard(Tc, Cmod),
+    case ((not (Sg =:= nil orelse Sg =:= [])) andalso
+        ((not al_truthy(ParamP)) orelse
+            is_list(Sg) orelse
+            (not al_null(xa_air_l_cmod_struct_guard_expr(p, Tc, Cmod))))) of
+        true -> xa_air_m4b_guard_desc_ok_p(Sg, Mode);
+        false -> Ts = xa_air_l_cmod_type_sym_name(Tc, Allowbig),
+        Gk = case (Ts =:= nil orelse Ts =:= []) of
+            true -> nil;
+            false -> xa_air_l_cmod_guard_kind_str(Ts)
+        end,
+        case (Gk =:= nil orelse Gk =:= []) of
+            true -> nil;
+            false -> xa_air_m4b_scalar_gk_ok_p(Gk, Mode)
+        end
+    end.
+
+%% True when every parameter type in `pts` has an enforced runtime guard proving it cannot accept an `f64` value.
+% local
+xa_air_m4b_pts_non_flt_p(Pts, Cmod, Allowbig) ->
+    case (Pts =:= nil orelse Pts =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_m4b_tc_enforced_ok_p(al_car(Pts), Cmod, noflt, true, Allowbig)) of
+            true -> xa_air_m4b_pts_non_flt_p(al_cdr(Pts), Cmod, Allowbig);
+            false -> nil
+        end
+    end.
+
+%% Check every exported function in `names` against `funs`/`ftypes`: `'zero` requires arity 0, `'repl` checks any
+%% arity 2 or -1 `--repl-step` export (matching full CLI diagnostics and EOF behavior), `'nopair` proves every
+%% export has an enforced non-pair return guard, and `'noargflt` proves every export param rejects `f64`.
+% local
+xa_air_m4b_exports_arity_loop(Names, Cmod, Funs, Ftypes, Mode) ->
     case (Names =:= nil orelse Names =:= []) of
-        true -> (Mode =:= zero);
+        true -> ((Mode =:= zero) orelse (Mode =:= nopair) orelse (Mode =:= noargflt));
         false ->
             Nm = al_car(Names),
             case (not al_truthy(xa_air_m4b_export_p(Cmod, Nm))) of
-                true -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Mode);
+                true -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Ftypes, Mode);
                 false ->
                     Rec = xa_sb_get_val(Nm, Funs),
                     Ar = case (is_list(Rec) andalso Rec =/= []) of
@@ -890,12 +1005,66 @@ xa_air_m4b_exports_arity_loop(Names, Cmod, Funs, Mode) ->
                     end,
                     case (Mode =:= zero) of
                         true -> case (is_number(Ar) andalso (Ar =:= 0)) of
-                            true -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Mode);
+                            true -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Ftypes, Mode);
                             false -> nil
                         end;
-                        false -> case (is_number(Ar) andalso ((Ar =:= 2) orelse (Ar =:= -1))) of
-                            true -> true;
-                            false -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Mode)
+                        false -> case (Mode =:= nopair) of
+                            true -> Thit = case (Ftypes =:= nil orelse Ftypes =:= []) of
+                                true -> nil;
+                                false -> xa_sb_get(Nm, Ftypes)
+                            end,
+                            Rt0 = case ((is_list(Thit) andalso Thit =/= []) andalso al_pairp(al_cdr(Thit))) of
+                                true -> al_cdr(al_cdr(Thit));
+                                false -> 0
+                            end,
+                            Rt = xa_air_l_cmod_guard_ret_type(Nm, Rt0, Cmod),
+                            Body0 = case (is_list(Rec) andalso Rec =/= []) of
+                                true -> al_nth(3, Rec);
+                                false -> nil
+                            end,
+                            Obody1 = case (Body0 =:= nil orelse Body0 =:= []) of
+                                true -> [nil];
+                                false -> Body0
+                            end,
+                            case ((not ((Rt =:= 1) andalso al_truthy(xa_air_l_cmod_raw_i64_ref_p(Nm, Obody1, Cmod)))) andalso
+                                al_truthy(xa_air_m4b_tc_enforced_ok_p(Rt, Cmod, nopair, nil, nil))) of
+                                true -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Ftypes, Mode);
+                                false -> nil
+                            end;
+                            false -> case (Mode =:= noargflt) of
+                                true -> case (is_number(Ar) andalso (Ar =:= 0)) of
+                                    true -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Ftypes, Mode);
+                                    false -> case ((not is_number(Ar)) orelse (Ar < 0) orelse (Ftypes =:= nil orelse Ftypes =:= [])) of
+                                        true -> nil;
+                                        false -> Thit_1 = xa_sb_get(Nm, Ftypes),
+                                        Pts = case ((is_list(Thit_1) andalso Thit_1 =/= []) andalso al_pairp(al_cdr(Thit_1))) of
+                                            true -> al_car(al_cdr(Thit_1));
+                                            false -> nil
+                                        end,
+                                        Rt0_1 = case ((is_list(Thit_1) andalso Thit_1 =/= []) andalso al_pairp(al_cdr(Thit_1))) of
+                                            true -> al_cdr(al_cdr(Thit_1));
+                                            false -> 0
+                                        end,
+                                        Body0_1 = case (is_list(Rec) andalso Rec =/= []) of
+                                            true -> al_nth(3, Rec);
+                                            false -> nil
+                                        end,
+                                        Obody1_1 = case (Body0_1 =:= nil orelse Body0_1 =:= []) of
+                                            true -> [nil];
+                                            false -> Body0_1
+                                        end,
+                                        Allowbig = xa_air_l_cmod_raw_i64_ctor_p(Nm, Rt0_1, Obody1_1, Cmod),
+                                        case ((xa_list_len(Pts) =:= Ar) andalso al_truthy(xa_air_m4b_pts_non_flt_p(Pts, Cmod, Allowbig))) of
+                                            true -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Ftypes, Mode);
+                                            false -> nil
+                                        end
+                                    end
+                                end;
+                                false -> case (is_number(Ar) andalso ((Ar =:= 2) orelse (Ar =:= -1))) of
+                                    true -> true;
+                                    false -> xa_air_m4b_exports_arity_loop(al_cdr(Names), Cmod, Funs, Ftypes, Mode)
+                                end
+                            end
                         end
                     end
             end
@@ -905,7 +1074,7 @@ xa_air_m4b_exports_arity_loop(Names, Cmod, Funs, Mode) ->
 xa_air_m4b_exports_all_zero_p(Cmod) ->
     case (not (Cmod =:= nil orelse Cmod =:= [])) of
         true ->
-            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(Cmod), Cmod, xa_cmod_xcmfuns(Cmod), zero);
+            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(Cmod), Cmod, xa_cmod_xcmfuns(Cmod), nil, zero);
         false -> nil
     end.
 
@@ -913,7 +1082,47 @@ xa_air_m4b_exports_all_zero_p(Cmod) ->
 xa_air_m4b_exports_has_repl_step_p(Cmod) ->
     case (not (Cmod =:= nil orelse Cmod =:= [])) of
         true ->
-            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(Cmod), Cmod, xa_cmod_xcmfuns(Cmod), repl);
+            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(Cmod), Cmod, xa_cmod_xcmfuns(Cmod), nil, repl);
+        false -> nil
+    end.
+
+%% True when every exported function in `cmod` has a concrete non-pair return type (safe for `rt_cli_emit_result_nopair`).
+xa_air_m4b_exports_no_ret_pair_p(Cmod) ->
+    Tt = case (Cmod =:= nil orelse Cmod =:= []) of
+        true -> nil;
+        false -> xa_cmod_typtbl(Cmod)
+    end,
+    Ft = case (is_list(Tt) andalso Tt =/= []) of
+        true -> al_car(Tt);
+        false -> nil
+    end,
+    case (not (Cmod =:= nil orelse Cmod =:= [])) of
+        true ->
+            case (not (Ft =:= nil orelse Ft =:= [])) of
+                true ->
+                    xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(Cmod), Cmod, xa_cmod_xcmfuns(Cmod), Ft, nopair);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when every exported function in `cmod` has concrete non-float parameters (so no `--call` can receive an `f64`).
+xa_air_m4b_exports_no_arg_flt_p(Cmod) ->
+    Tt = case (Cmod =:= nil orelse Cmod =:= []) of
+        true -> nil;
+        false -> xa_cmod_typtbl(Cmod)
+    end,
+    Ft = case (is_list(Tt) andalso Tt =/= []) of
+        true -> al_car(Tt);
+        false -> nil
+    end,
+    case (not (Cmod =:= nil orelse Cmod =:= [])) of
+        true ->
+            case (not (Ft =:= nil orelse Ft =:= [])) of
+                true ->
+                    xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(Cmod), Cmod, xa_cmod_xcmfuns(Cmod), Ft, noargflt);
+                false -> nil
+            end;
         false -> nil
     end.
 
@@ -5998,10 +6207,12 @@ xa_air_m4b_opt_l_fn_post_ro(Fn, RoFns) ->
                         end
                     end,
                     Q18 = xa_air_opt_r1_sink_cold_fn(Q17b),
-                    case al_null(xa_air_wproof_calls_of(Q18)) of
-                        true -> Q18;
-                        false -> xa_air_wproof_l_check(Q18)
-                    end
+                    xa_be_wasm_spec_str_fn(
+                        case al_null(xa_air_wproof_calls_of(Q18)) of
+                            true -> Q18;
+                            false -> xa_air_wproof_l_check(Q18)
+                        end
+                    )
             end
     end.
 

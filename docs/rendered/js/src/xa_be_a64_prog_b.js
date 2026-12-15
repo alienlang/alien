@@ -822,16 +822,13 @@ function xaBeA64CollectUdataLbls(udata, m) {
   }
 }
 
-/** True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`. */
+/** True when AArch64/x86-64 runtime `.data` label `nm` must be retained for `live-lbls`. */
 function xaBeA64RtDataKeepLblP(nm, liveLbls) {
   return al_or(
     xaSbHasP(nm, liveLbls),
-    () => al_or(
-      xaRtBssBufferP(nm),
-      () => (
-        al_equal(nm, "rt_jit_symtab") ||
-        (al_bool((al_len(nm) >= 7n)) && al_equal(al_sub(nm, 0n, 7n), "rt_clo_"))
-      )
+    () => (
+      al_equal(nm, "rt_jit_symtab") ||
+      (al_bool((al_len(nm) >= 7n)) && al_equal(al_sub(nm, 0n, 7n), "rt_clo_"))
     )
   );
 }

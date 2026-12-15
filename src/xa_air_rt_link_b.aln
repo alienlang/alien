@@ -7,7 +7,6 @@
                (fxor bits 256) bits))
          (b9 (if (xa-air-rt-diet-has-sub-p nm "pvec") (fxor b8 512) b8))
          (b10 (if (or (xa-air-rt-diet-has-sub-p nm "map") (xa-air-rt-diet-has-sub-p nm "hnode")
-                      (xa-air-rt-diet-has-sub-p nm "parse_lisp")
                       (xa-air-rt-diet-has-sub-p nm "json"))
                 (fxor b9 1024) b9))
          (b11 (if (or (string-eq-at nm 0 "rt_b_pfold") (string-eq-at nm 0 "rt_clo_pfold")
@@ -135,6 +134,32 @@
      t)
     (t (xa-air-rt-refs-use-sym-p (cdr refs)))))
 
+;; True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live).
+(def- xa-air-rt-refs-use-hot-sym-p (refs)
+  (cond
+    ((null refs) nil)
+    ((let ((nm (car refs)))
+       (and (stringp nm)
+            (or (equal nm "rt_b_string_to_symbol") (equal nm "rt_clo_string_to_symbol")
+                (equal nm "rt_b_sym") (equal nm "rt_clo_sym")
+                (equal nm "rt_b_slice_to_symbol") (equal nm "rt_clo_slice_to_symbol")
+                (equal nm "rt_str_range_to_sym") (equal nm "rt_b_parse_lisp")
+                (equal nm "rt_clo_parse_lisp"))))
+     t)
+    (t (xa-air-rt-refs-use-hot-sym-p (cdr refs)))))
+
+;; True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle.
+(def- xa-air-rt-refs-use-eb-p (refs)
+  (cond
+    ((null refs) nil)
+    ((let ((nm (car refs)))
+       (and (stringp nm)
+            (or (equal nm "rt_ext_bytes_from_str") (equal nm "rt_clo_ext_bytes_from_str")
+                (equal nm "rt_ffi_ext_bytes_wrap") (equal nm "rt_clo_ffi_ext_bytes_wrap")
+                (equal nm "rt_ffi_cmutbytes_to_val") (equal nm "rt_b_ext_bytes_from_str"))))
+     t)
+    (t (xa-air-rt-refs-use-eb-p (cdr refs)))))
+
 ;; Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 (def- xa-air-rt-append-cli-zero-alts (u-all cmod cli-main-p all-zero-p has-repl-p scalar-p cli-args-p ubits acc)
   (let* ((a0 (if (or cli-main-p has-repl-p) acc (cons '("rt_cli_run_repl" . "rt_err_arity") acc)))
@@ -167,9 +192,12 @@
                             (cons '("rt_b_car" . "rt_err_arity") b5) b5)))
                  (if (and scalar-p (not (xa-air-rt-in-list-p "rt_b_cdr" u-all)))
                    (cons '("rt_b_cdr" . "rt_err_arity") b6) b6)))))
-    (if (and (not cli-main-p) all-zero-p scalar-p)
-      (cons '("rt_cli_emit_result" . "rt_cli_emit_result_scalar") a1)
-      a1)))
+    (cond
+      ((and (not cli-main-p) all-zero-p scalar-p)
+       (cons '("rt_cli_emit_result" . "rt_cli_emit_result_scalar") a1))
+      ((and (not cli-main-p) (xa-air-m4b-exports-no-ret-pair-p cmod))
+       (cons '("rt_cli_emit_result" . "rt_cli_emit_result_nopair") a1))
+      (t a1))))
 
 ;; Build the compact standalone ELF alias list with full module/export/profile context (`u-all` = user+bclo+init refs).
 (def xa-air-rt-compact-elf-alts-ext (u-refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p)
@@ -180,20 +208,44 @@
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both)))
          (cli-args-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-both) (xa-air-rt-in-list-p "rt_clo_cli_args" u-both)))
          (all-zero-eff (and all-zero-p (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
-         (a0 (xa-air-rt-standalone-jit-alts))
-         (a1 (if par-p a0 (cons '("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar") a0)))
+         (a0 (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") (xa-air-rt-standalone-jit-alts)))
+         (a1 (if par-p
+               a0
+               (xa-append-fast
+                 '(("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
+                   ("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
+                   ("rt_w2p_sbin_drop" . "rt_w1s_los_drop")
+                   ("rt_w2p_sbin_release_all_tc" . "rt_w1s_los_release_all_tc")
+                   ("rt_w1s_gc_scan_major_loop_sbin" . "rt_w1s_gc_scan_major_loop_sbin_diet"))
+                 a0)))
          (a2 (cond
                ((or par-p (xa-air-rt-refs-use-apply-p u-both) (xa-air-rt-refs-use-apply-p extra-roots)) a1)
                ((and (not cli-main-p) all-zero-p) (cons '("rt_apply_list" . "rt_apply_list_zero") a1))
                (t (cons '("rt_apply_list" . "rt_apply_list_plain") a1))))
-         (a3 (if daemon-p a2 (cons '("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon") a2)))
+         (a3 (if daemon-p
+               a2
+               (cons '("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon")
+                 (cons '("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
+                   (cons '("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar")
+                     (cons '("rt_w1s_helper_reap" . "rt_pal_futex_table_destroy") a2))))))
          (a3b (if (and (not (null cmod)) (null (xa-cmod-xcmprof cmod)))
                 (cons '("rt_print_profile" . "rt_print_profile_empty") a3) a3))
          (a3c (if clo-p a3b (cons '("rt_err_arity_clo" . "rt_err_arity") a3b)))
-         (a3d (if try-p a3c (cons '("rt_fatal_str" . "rt_fatal_str_plain") a3c)))
+         (a3c1 (if (or (xa-air-rt-in-list-p "rt_err_i64_val" u-both) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots))
+                 a3c (cons '("rt_err_i64_msg" . "rt_err_type") a3c)))
+         (a3c2 (if arena-p
+                 a3c1
+                 (xa-append-fast
+                   '(("rt_arena_unwind_to" . "rt_pal_futex_table_destroy")
+                     ("rt_arena_unwind_to_depth" . "rt_pal_futex_table_destroy")
+                     ("rt_w1s_sync_arenas" . "rt_pal_futex_table_destroy")
+                     ("rt_w1s_arena_grow" . "rt_pal_futex_table_init"))
+                   a3c1)))
+         (a3d (if try-p a3c2 (cons '("rt_fatal_str" . "rt_fatal_str_plain") a3c2)))
          (ubits (xa-air-rt-diet-scan-bits u-both 0))
          (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                          (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))))
+         (no-qs (or (null cmod) (null (xa-qs-static-quos (xa-cmod-xcmquos cmod) nil))))
          (scalar-p (and (not par-p) (not try-p) (not clo-p) (not arena-p) no-consts
                         (fx= (fxand ubits 16383) 0) (fx= (fxand ubits 16384) 0)
                         (xa-air-rt-cli-min-u-refs-ok-p u-both)))
@@ -201,22 +253,49 @@
          (no-sym-p (and (not par-p) (not try-p) (or cli-main-p all-zero-eff)
                         (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                         (not (xa-air-rt-refs-use-sym-p u-both))))
-         (a3f (if no-sym-p
-                (cons '("rt_intern_buf" . "rt_intern_t_only")
-                  (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop") a3e))
-                a3e))
+         (st-sym-p (and (not no-sym-p) (not par-p) (not (xa-air-rt-refs-use-hot-sym-p u-both))))
+         (a3f (cond
+                (no-sym-p
+                 (cons '("rt_intern_buf" . "rt_intern_t_only")
+                   (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop") a3e)))
+                (st-sym-p
+                 (cons '("rt_intern_buf" . "rt_st_intern_buf_ptr")
+                   (cons '("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
+                     (cons '("rt_b_string_to_symbol" . "rt_st_string_to_symbol") a3e))))
+                (t a3e)))
          (a3g (cond
-                ((or par-p (not no-consts)) a3f)
-                (scalar-p (cons '("rt_freeze_const_globals" . "rt_freeze_noop") a3f))
+                ((or par-p (not no-qs)) a3f)
+                ((and no-consts scalar-p) (cons '("rt_freeze_const_globals" . "rt_freeze_noop") a3f))
                 (t (cons '("rt_freeze_const_globals" . "rt_freeze_soft_init") a3f))))
          (bits (if (and (not cli-main-p) (not all-zero-p))
                  (xa-air-rt-diet-scan-bits extra-roots ubits)
                  ubits)))
     (if (not (fx= (fxand bits 16384) 0))
       a3g
-      (let* ((a4 (if (fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3g) a3g))
+      (let* ((eb-p (or (xa-air-rt-refs-use-eb-p u-both) (xa-air-rt-refs-use-eb-p extra-roots)))
+             (a3h (if eb-p
+                    a3g
+                    (cons '("rt_ext_bytes_prescan_no_host" . "rt_pal_futex_table_destroy")
+                      (cons '("rt_ext_bytes_prescan_no_host_chk" . "rt_lib_stop_threads_nopar") a3g))))
+             (a3i (if (and (not par-p) (not eb-p) (fx= (fxand bits 258) 0))
+                    (cons '("rt_w1d_fmt_cold" . "rt_w1d_fmt_obj_str") a3h)
+                    a3h))
+             (a4 (cond
+                   ((fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3i))
+                   ((and (fx= (fxand ubits 1) 0) (xa-air-m4b-exports-no-arg-flt-p cmod))
+                    (cons '("rt_f64_parse_str" . "rt_f64_parse_str_diet")
+                      (xa-append-fast (xa-air-rt-no-flt-except-parse-alts) a3i)))
+                   ((fx= (fxand ubits 1) 0)
+                    (cons '("rt_f64_parse_str" . "rt_f64_parse_str_diet")
+                      (cons '("rt_ryu_format" . "rt_w1n_ryu_diet") a3i)))
+                   (t a3i)))
              (a5 (if (fx= (fxand bits 2) 0) (xa-append-fast (xa-air-rt-no-fut-elf-alts) a4) a4))
-             (a6 (xa-air-rt-append-sub-elf-alts bits a5)))
+             (a5b (if (fx= (fxand bits 508) 0)
+                    (cons '("rt_w1d_eq_rec_pack" . "rt_lib_stop_threads_nopar")
+                      (cons '("rt_w1d_hash_d_pack" . "rt_lib_stop_threads_nopar")
+                        (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a5)))
+                    a5))
+             (a6 (xa-air-rt-append-sub-elf-alts bits a5b)))
         (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-eff))
           (xa-append-fast (xa-air-rt-cli-min-elf-alts) a6)
           a6)))))
@@ -275,15 +354,17 @@
          (try-p (or par-p (xa-air-rt-refs-use-try-p u-refs) (xa-air-rt-refs-use-try-p extra-roots)))
          (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots)))
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p extra-roots)))
-         (a0 (xa-append-fast (xa-air-rt-standalone-jit-alts)
-               (xa-append-fast (xa-air-rt-nonjit-sb-alts)
-                 '(("rt_ffi_sb_cap_val" . "rt_err_type")
-                   ("rt_ffi_sb_cap_i64" . "rt_err_type")))))
+         (a0 (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet")
+               (xa-append-fast (xa-air-rt-standalone-jit-alts)
+                 (xa-append-fast (xa-air-rt-nonjit-sb-alts)
+                   '(("rt_ffi_sb_cap_val" . "rt_err_type")
+                     ("rt_ffi_sb_cap_i64" . "rt_err_type"))))))
          (a1a (if par-p a0
                 (xa-append-fast
                   '(("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
                     ("rt_w2p_sbin_drop" . "rt_w1s_los_drop")
                     ("rt_w2p_sbin_release_all_tc" . "rt_w1s_los_release_all_tc")
+                    ("rt_w1s_gc_scan_major_loop_sbin" . "rt_w1s_gc_scan_major_loop_sbin_diet")
                     ("rt_w2p_sym_young_clear" . "rt_lib_stop_threads_nopar"))
                   (xa-append-fast (xa-air-rt-compact-nopar-alts) a0))))
          (a1 (if (not lib-p) a1a
@@ -331,8 +412,21 @@
       (let* ((a3 (if (fx= (fxand bits 2) 0) (xa-append-fast (xa-air-rt-no-fut-elf-alts) a2e) a2e)))
         (if all-val-p
           a3
-          (let ((a4 (if (fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3) a3)))
-            (xa-air-rt-append-sub-obj-alts bits a4)))))))
+          (let* ((eb-p (or (xa-air-rt-refs-use-eb-p u-refs) (xa-air-rt-refs-use-eb-p extra-roots)))
+                 (a3b (if eb-p
+                        a3
+                        (cons '("rt_ext_bytes_prescan_no_host" . "rt_aot_jit_unwind")
+                          (cons '("rt_ext_bytes_prescan_no_host_chk" . "rt_lib_stop_threads_nopar") a3))))
+                 (a3c (if (and (not par-p) (not eb-p) (fx= (fxand bits 258) 0))
+                        (cons '("rt_w1d_fmt_cold" . "rt_w1d_fmt_obj_str") a3b)
+                        a3b))
+                 (a4 (if (fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3c) a3c))
+                 (a4b (if (fx= (fxand bits 508) 0)
+                        (cons '("rt_w1d_eq_rec_pack" . "rt_lib_stop_threads_nopar")
+                          (cons '("rt_w1d_hash_d_pack" . "rt_lib_stop_threads_nopar")
+                            (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a4)))
+                        a4)))
+            (xa-air-rt-append-sub-obj-alts bits a4b)))))))
 
 ;; True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
 (def- xa-air-rt-ref-uses-clo-p (nm)
@@ -798,7 +892,7 @@
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
                         "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_media_hw_flags" "rt_proc_tab"
-                        "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sse41" "rt_has_avx512vl_dq" "rt_has_sha_ni" "rt_has_sse42" "rt_mmap_tab" "rt_uring_tab" "rt_slab_pool"))
+                        "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sse41" "rt_has_avx512vl_dq" "rt_has_sha_ni" "rt_has_sse42" "rt_mmap_tab" "rt_uring_tab" "rt_slab_pool" "rt_bss_str_cache"))
          (all (xa-append-fast (map-keys lmap)
                 (xa-append-fast tramps
                   (xa-append-fast globals (map-keys bclo))))))

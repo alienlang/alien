@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w2p_append/2, xa_air_rt_w2p_concat_rev/2, xa_air_rt_w2p_concat/1, xa_air_rt_w2p_lc256_rev/2, xa_air_rt_w2p_mask8_entry_rev/3, xa_air_rt_w2p_mask8_rev/2, xa_air_rt_w2p_data/0, xa_air_rt_w2p_lc_binds/3, xa_air_rt_w2p_cls_binds/3, xa_air_rt_w2p_sym_probe_opt/3, xa_air_rt_w2p_sym_probe/2, xa_air_rt_w2p_up_binds/3, xa_air_rt_w2p_cls_miss/4, xa_air_rt_w2p_sym_lookup_short/6, xa_air_rt_w2p_sym_lookup/5, xa_air_rt_w2p_sym_match/2, xa_air_rt_w2p_intern_short_classes/3, xa_air_rt_w2p_intern_ptr_routine/1, xa_air_rt_w2p_intern_str_short_routine/0, xa_air_rt_w2p_srsym_routine/0, xa_air_rt_w2p_intern_long_routine/1, xa_air_rt_w2p_sym_hash_tail/0, xa_air_rt_w2p_sym_hash_let/2, xa_air_rt_w2p_sym_hash_routine/0, xa_air_rt_w2p_intern_xlong_core_routine/0, xa_air_rt_w2p_raw_miss_routines/0, xa_air_rt_w2p_intern_xlong_routine/0, xa_air_rt_w2p_intern_xlong_fold_routine/0, xa_air_rt_w2p_sym_tail_routines/0, xa_air_rt_w2p_sym_routines/0, xa_air_rt_w2p_actor_routines/0, xa_air_rt_w2p_sym_sweep_routines/0, xa_air_rt_w2p_routines/0]).
 
@@ -3824,6 +3824,355 @@ xa_air_rt_w2p_sym_sweep_routines() ->
         ]
     ].
 
+%% First half of compact single-threaded symbol interner: hash, chain probe, arena-safe string alloc, and link helpers.
+% local
+xa_air_rt_w2p_st_sym_part_a() ->
+    [
+        [
+            routine,
+            "rt_st_sym_hash",
+            [[buf, i64], [n, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[h, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, n],
+                    [
+                        'let*',
+                        [
+                            [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]],
+                            [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
+                        ],
+                        ['set!', h, ['*', ['xor', h, c], 1099511628211]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                [ret, ['xor', h, [shr, h, 33]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_st_intern_probe",
+            [[cur_in, i64], [buf, i64], [n, i64], [h, i64], [ci, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[cur, i64, cur_in]],
+                [
+                    while,
+                    ['!=', cur, 0],
+                    [
+                        'if',
+                        ['==', [load, i64, ['i64->ptr', cur], 16], h],
+                        [
+                            'let*',
+                            [
+                                [nm, i64, ['-', [load, i64, ['i64->ptr', cur], 8], 2]],
+                                [nlen, i64, [load, i64, ['i64->ptr', nm], 8]]
+                            ],
+                            [
+                                'if',
+                                ['==', nlen, n],
+                                [
+                                    'let',
+                                    [[k, i64, 0], [eqp, i64, 1]],
+                                    [
+                                        while,
+                                        ['<', k, n],
+                                        [
+                                            'let*',
+                                            [
+                                                [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], k]]],
+                                                [c, i64, ['if', ['and', ['!=', ci, 0], ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
+                                            ],
+                                            [
+                                                'if',
+                                                ['!=', c, [zext, i64, [load, i8, ['i64->ptr', ['+', nm, 16]], k]]],
+                                                [progn, ['set!', eqp, 0], [break]]
+                                            ]
+                                        ],
+                                        ['set!', k, ['+', k, 1]]
+                                    ],
+                                    ['if', ['!=', eqp, 0], [ret, ['i64->val', ['or', cur, 3]]]]
+                                ]
+                            ]
+                        ]
+                    ],
+                    ['set!', cur, [load, i64, ['i64->ptr', cur], 24]]
+                ],
+                [ret, [nil]]
+            ]
+        ],
+        [
+            routine,
+            "rt_st_intern_str",
+            [[n, i64]],
+            '->',
+            [val],
+            ['if', ['==', ['tc-load', 'arena-depth'], 0], [tailcall, "rt_str_alloc", n]],
+            [
+                'let*',
+                [
+                    [sz, i64, ['and', ['+', ['+', n, 16], 8], -8]],
+                    [p, i64, [call, "rt_old_alloc", sz]],
+                    [pp, ptr, ['i64->ptr', p]]
+                ],
+                [store, i64, pp, 0, ['or', [shl, sz, 8], 16]],
+                [store, i64, pp, 8, n],
+                [store, i64, pp, ['-', sz, 8], 0],
+                [ret, ['i64->val', ['or', p, 2]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_st_intern_link",
+            [[nm, val], [h, i64]],
+            '->',
+            [val],
+            [
+                'let*',
+                [
+                    [in_ar, i64, ['if', ['!=', ['tc-load', 'arena-depth'], 0], 1, 0]],
+                    [p, i64, ['if', ['!=', in_ar, 0], [call, "rt_old_alloc", 32], [call, "rt_alloc", 32]]],
+                    [pp, ptr, ['i64->ptr', p]],
+                    [bkt, i64, ['and', h, 16383]],
+                    [slot_a, i64, ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0], [shl, bkt, 3]]],
+                    [head, i64, [load, i64, ['i64->ptr', slot_a], 0]]
+                ],
+                [store, i64, pp, 0, 8216],
+                [store, val, pp, 8, nm],
+                [store, i64, pp, 16, h],
+                [store, i64, pp, 24, head],
+                [store, i64, ['i64->ptr', slot_a], 0, p],
+                [
+                    'if',
+                    ['!=', in_ar, 0],
+                    ['tc-store', 'weak-sym-dirty', ['or', ['tc-load', 'weak-sym-dirty'], 2]],
+                    ['call-void', "rt_w2p_sym_young", bkt]
+                ],
+                [ret, ['i64->val', ['or', p, 3]]]
+            ]
+        ]
+    ].
+
+%% Second half of compact single-threaded symbol interner: 1-pass `rt_st_intern_buf_ptr` and `rt_st_string_to_symbol`.
+% local
+xa_air_rt_w2p_st_sym_part_b() ->
+    [
+        [
+            routine,
+            "rt_st_intern_buf_ptr",
+            [[buf, i64], [n, i64]],
+            '->',
+            [val],
+            [
+                'if',
+                ['<=', n, 512],
+                [
+                    'let',
+                    [
+                        [tmp_i, i64, ['ptr->i64', [alloca, 512]]],
+                        [h, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]],
+                        [i, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['<', i, n],
+                        [
+                            'let*',
+                            [
+                                [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]],
+                                [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
+                            ],
+                            [store, i8, ['i64->ptr', tmp_i], i, [trunc, i8, c]],
+                            ['set!', h, ['*', ['xor', h, c], 1099511628211]],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ],
+                    ['set!', h, ['xor', h, [shr, h, 33]]],
+                    [
+                        'let*',
+                        [
+                            [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
+                            [bkt, i64, ['and', h, 16383]],
+                            [slot_a, i64, ['+', bkts, [shl, bkt, 3]]],
+                            [head, i64, [load, i64, ['i64->ptr', slot_a], 0]]
+                        ],
+                        [
+                            'if',
+                            ['!=', head, 0],
+                            [
+                                'let',
+                                [[hit, val, [call, "rt_st_intern_probe", head, tmp_i, n, h, 0]]],
+                                ['if', ['!=', ['val->i64', hit], 7], [ret, hit]]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', n, 0],
+                            [tailcall, "rt_st_intern_link", [load, val, ['i64->ptr', ['sym-addr', "rt_val_empty_str"]], 0], h]
+                        ],
+                        [
+                            'if',
+                            ['==', ['tc-load', 'arena-depth'], 0],
+                            [
+                                'let*',
+                                [
+                                    [ssz, i64, ['and', ['+', n, 24], -8]],
+                                    [hp, i64, ['hp-get']],
+                                    ['end', i64, ['+', ['+', hp, ssz], 32]]
+                                ],
+                                [
+                                    'if',
+                                    ['and', ['u>=', 'end', hp], ['u<=', 'end', ['hl-get']]],
+                                    [
+                                        'let*',
+                                        [
+                                            [sp, ptr, ['i64->ptr', hp]],
+                                            [yp, i64, ['+', hp, ssz]],
+                                            [ypp, ptr, ['i64->ptr', yp]],
+                                            [wa, i64, ['+', ['+', bkts, 131072], [shl, [shr, bkt, 6], 3]]]
+                                        ],
+                                        ['hp-set', 'end'],
+                                        [store, i64, sp, 0, ['or', [shl, ssz, 8], 16]],
+                                        [store, i64, sp, 8, n],
+                                        [store, i64, sp, ['-', ssz, 8], 0],
+                                        [memcpy, ['ptr+', sp, 16], ['i64->ptr', tmp_i], n],
+                                        [store, i64, ypp, 0, 8216],
+                                        [store, i64, ypp, 8, ['or', hp, 2]],
+                                        [store, i64, ypp, 16, h],
+                                        [store, i64, ypp, 24, head],
+                                        [store, i64, ['i64->ptr', slot_a], 0, yp],
+                                        [
+                                            store,
+                                            i64,
+                                            ['i64->ptr', wa],
+                                            0,
+                                            ['or', [load, i64, ['i64->ptr', wa], 0], [shl, 1, ['and', bkt, 63]]]
+                                        ],
+                                        ['tc-store', 'weak-sym-dirty', ['or', ['tc-load', 'weak-sym-dirty'], 1]],
+                                        [ret, ['i64->val', ['or', yp, 3]]]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [[nm, val, [call, "rt_st_intern_str", n]]],
+                            [memcpy, ['i64->ptr', ['+', ['-', ['val->i64', nm], 2], 16]], ['i64->ptr', tmp_i], n],
+                            [tailcall, "rt_st_intern_link", nm, h]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                'let*',
+                [
+                    [h, i64, [call, "rt_st_sym_hash", buf, n]],
+                    [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
+                    [head, i64, [load, i64, ['i64->ptr', ['+', bkts, [shl, ['and', h, 16383], 3]]], 0]]
+                ],
+                [
+                    'if',
+                    ['!=', head, 0],
+                    [
+                        'let',
+                        [[hit, val, [call, "rt_st_intern_probe", head, buf, n, h, 1]]],
+                        ['if', ['!=', ['val->i64', hit], 7], [ret, hit]]
+                    ]
+                ],
+                [
+                    'let',
+                    [[nm, val, [call, "rt_st_intern_str", n]], [i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, n],
+                        [
+                            'let*',
+                            [
+                                [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]],
+                                [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
+                            ],
+                            [store, i8, ['i64->ptr', ['+', ['-', ['val->i64', nm], 2], 16]], i, [trunc, i8, c]],
+                            ['set!', i, ['+', i, 1]]
+                        ]
+                    ],
+                    [tailcall, "rt_st_intern_link", nm, h]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_st_string_to_symbol",
+            [[s, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]]],
+                ['if', ['!=', ['and', ws, 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]],
+                [
+                    'let',
+                    [[slen, i64, [load, i64, ['i64->ptr', ['-', ws, 2]], 8]]],
+                    ['if', ['<=', slen, 512], [tailcall, "rt_st_intern_buf_ptr", ['+', ['-', ws, 2], 16], slen]],
+                    [
+                        'let*',
+                        [
+                            [h, i64, [call, "rt_st_sym_hash", ['+', ['-', ws, 2], 16], slen]],
+                            [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
+                            [head, i64, [load, i64, ['i64->ptr', ['+', bkts, [shl, ['and', h, 16383], 3]]], 0]]
+                        ],
+                        [
+                            'if',
+                            ['!=', head, 0],
+                            [
+                                'let',
+                                [[hit, val, [call, "rt_st_intern_probe", head, ['+', ['-', ws, 2], 16], slen, h, 1]]],
+                                ['if', ['!=', ['val->i64', hit], 7], [ret, hit]]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [[nm, val, [call, "rt_st_intern_str", slen]], [i, i64, 0]],
+                            [
+                                'let',
+                                [
+                                    [src, i64, ['+', ['-', ['val->i64', s], 2], 16]],
+                                    [dst, i64, ['+', ['-', ['val->i64', nm], 2], 16]]
+                                ],
+                                [
+                                    while,
+                                    ['<', i, slen],
+                                    [
+                                        'let*',
+                                        [
+                                            [c0, i64, [zext, i64, [load, i8, ['i64->ptr', src], i]]],
+                                            [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
+                                        ],
+                                        [store, i8, ['i64->ptr', dst], i, [trunc, i8, c]],
+                                        ['set!', i, ['+', i, 1]]
+                                    ]
+                                ]
+                            ],
+                            [tailcall, "rt_st_intern_link", nm, h]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Assemble compact single-threaded symbol interner routines.
+% local
+xa_air_rt_w2p_st_sym_core() ->
+    xa_append_fast(xa_air_rt_w2p_st_sym_part_a(), xa_air_rt_w2p_st_sym_part_b()).
+
 %% Public export concatenating all Wave 2 Parallel Alien-S v2 routines across the 4 shards
 %% in exact template order.
 xa_air_rt_w2p_routines() ->
@@ -3836,7 +4185,8 @@ xa_air_rt_w2p_routines() ->
             xa_air_rt_w2p_actor_routines(),
             xa_air_rt_w2p_tcp_routines(),
             xa_air_rt_w2p_pool_grow_routines(),
-            xa_air_rt_w2p_sym_sweep_routines()
+            xa_air_rt_w2p_sym_sweep_routines(),
+            xa_air_rt_w2p_st_sym_core()
         ]
     ).
 
