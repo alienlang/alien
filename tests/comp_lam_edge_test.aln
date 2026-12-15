@@ -91,6 +91,9 @@
 ;; Polymorphic forged CompABD seal closure returning true without the private admission token.
 (def- (fake-abd-seal a b c) ((_k a) (_m b) (_d c)) -> bool t)
 
+;; Wrong-arity forged CompABD seal: consumers must never call a seal slot (calling it would raise an arity mismatch).
+(def- (one-arg-seal a) ((k a)) -> a k)
+
 ;; Verifies H2 (subnormal-safe low-load Paris/Walker), H5 (forged ply/strength/improper stack), and M2 (forged CompABD).
 (def- review-regressions-ok? ((h Fixtures)) -> bool
   (let* ((lim (fixtures-lim h)) (m (fixtures-mat h)) (p (fixtures-ply h)) (s (fixtures-s h)) (env (fixtures-env h))
@@ -206,9 +209,10 @@
          ;; Same unique plies in non-palindrome order [p0, p1, p0, p1] forces general path for exact parity check.
          (f-gen (ok (l/comp-first-ply-factors (list p0 p1 p0 p1) u-mem env s-asym -0.4 lim)))
          (f-z (ok (l/comp-first-ply-factors (list p0 p1 p1 p0) u-zero env s -0.4 lim))))
-    (and (r/err-p (l/comp-laminate-solve bad-sym-splice (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0 0.0))))
-         (r/err-p (l/comp-abd-matrix bad-sym-splice))
-         (r/err-p (l/comp-abd-matrix bad-sym-seal))
+    (and (equal (l/comp-laminate-solve bad-sym-splice (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0 0.0)))
+                (l/comp-laminate-solve sym2 (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0 0.0))))
+         (equal (l/comp-abd-matrix bad-sym-splice) (l/comp-abd-matrix sym2))
+         (equal (l/comp-abd-matrix bad-sym-seal) (l/comp-abd-matrix sym1))
          (r/err-p (l/comp-abd-matrix bad-relay-sp))
          (r/err-p (l/comp-laminate-solve bad-relay-sp (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0 0.0))))
          (r/err-p (l/comp-engineering-moduli bad-relay-sp 0.3))
@@ -724,6 +728,99 @@
          (lanes-are? (pal-a-lanes m lim env 1.5707963267948966 0.7853981633974483 -0.7853981633974483)
            24.64234363767074 17.881020848310566 4.523093408065799e-17 1.9576960738706207e-15 19.36646297627606))))
 
+;; Verifies Swing-236 CompABD relay-forgery seal across 50-lane f64-vec (is-sym 0/1) & SymPack (is-sym 1/2), plus L1 band parity.
+(def- swing236-abd-relay-forgery-ok? ((fx Fixtures)) -> bool
+  (let* ((lim (fixtures-lim fx)) (env (fixtures-env fx)) (s (fixtures-s fx))
+         (m1 (ok (l/comp-lamina 12.0 3.0 1.1 0.2)))
+         (p0 (ok (l/comp-ply m1 0.0 0.05 0.0 0.0 0.0 0.0)))
+         (p1 (ok (l/comp-ply m1 0.32 0.05 0.0 0.0 0.0 0.0)))
+         (p2 (ok (l/comp-ply m1 -0.24 0.05 0.0 0.0 0.0 0.0)))
+         (p-hy (ok (l/comp-ply m1 0.25 0.1 1.0e-5 2.0e-5 0.0 0.0)))
+         (ld (f64-vec-from-list '(0.7 0.3 0.45 0.02 -0.01 0.01)))
+         (ld-m (f64-vec-from-list '(0.7 0.3 0.45 0.0 0.0 0.0)))
+         ;; 1. Asymmetric 50-lane f64-vec (is-sym=0.0) + relay closure over garbage/singular/1-ULP/wrong-meta payloads.
+         (a-full (ok (l/comp-abd (list p0 p1) env lim)))
+         (afv (let ((z (if (eq 0 1) (vec) a-full))) z))
+         (af-m (at afv 1)) (af-d (at afv 2)) (af-r (make-relay (at afv 3) af-m af-d))
+         (v50-zero (f64-vec-make 50 0.0))
+         (v50-ones (f64-vec-make 50 1.0))
+         (v50-ulp (f64-vec-set (f64-vec-scale af-d 1.0) 45 (bits->f64 (+ (f64->bits (f64-vec-ref af-d 45)) 1))))
+         (v50-nan (f64-vec-set (f64-vec-scale af-d 1.0) 19 (f64/ 0.0 0.0)))
+         (bad-f-zero (vec '__struct_comp_laminate/compabd af-m v50-zero af-r))
+         (bad-f-ones (vec '__struct_comp_laminate/compabd af-m v50-ones af-r))
+         (bad-f-ulp (vec '__struct_comp_laminate/compabd af-m v50-ulp af-r))
+         (bad-f-nan (vec '__struct_comp_laminate/compabd af-m v50-nan af-r))
+         (bad-f-mode (vec '__struct_comp_laminate/compabd (forge-put af-m 2 1.0) af-d af-r))
+         (bad-f-neg-h (vec '__struct_comp_laminate/compabd (forge-put af-m 1 -0.1) af-d af-r))
+         ;; 2. Symmetric 50-lane f64-vec (is-sym=1.0, nonzero env) + relay closure over forged B/unused/factor lanes.
+         (a-vsym (ok (l/comp-abd (list p-hy p-hy) (f64-vec-from-list '(10.0 0.0 0.0 0.0)) lim)))
+         (asv (let ((z (if (eq 0 1) (vec) a-vsym))) z))
+         (as-m (at asv 1)) (as-d (at asv 2)) (as-r (make-relay (at asv 3) as-m as-d))
+         (vs-bad-b (f64-vec-set (f64-vec-scale as-d 1.0) 6 0.5))
+         (vs-bad-u (f64-vec-set (f64-vec-scale as-d 1.0) 33 1.0))
+         (vs-bad-47 (f64-vec-set (f64-vec-scale as-d 1.0) 47 0.0))
+         (vs-bad-f (f64-vec-set (f64-vec-scale as-d 1.0) 45 (f64+ (f64-vec-ref as-d 45) 1.0e-6)))
+         (bad-vs-b (vec '__struct_comp_laminate/compabd as-m vs-bad-b as-r))
+         (bad-vs-u (vec '__struct_comp_laminate/compabd as-m vs-bad-u as-r))
+         (bad-vs-47 (vec '__struct_comp_laminate/compabd as-m vs-bad-47 as-r))
+         (bad-vs-f (vec '__struct_comp_laminate/compabd as-m vs-bad-f as-r))
+         (bad-vs-m0 (vec '__struct_comp_laminate/compabd (forge-put as-m 2 0.0) as-d as-r))
+         ;; 3. SymPack is-sym=2.0 + relay closure over forged invA, singular D, wrong alias, and scale-skewed invA.
+         (a-sp2 (ok (l/comp-abd (list p0 p1 p2 p2 p1 p0) env lim)))
+         (sp2v (let ((z (if (eq 0 1) (vec) a-sp2))) z))
+         (s2-m (at sp2v 1)) (s2-d (at sp2v 2)) (s2-r (make-relay (at sp2v 3) s2-m s2-d))
+         (bad-s2-inv (vec '__struct_comp_laminate/compabd s2-m (put s2-d 3 (forge-put (at s2-d 3) 1 0.0)) s2-r))
+         (bad-s2-sd (let ((sd-bad (forge-put (at s2-d 2) 1 -1.0)))
+                      (vec '__struct_comp_laminate/compabd s2-m (put (put s2-d 2 sd-bad) 4 sd-bad) s2-r)))
+         (bad-s2-al (vec '__struct_comp_laminate/compabd s2-m (put s2-d 4 (at s2-d 1)) s2-r))
+         (bad-s2-m (vec '__struct_comp_laminate/compabd (forge-put s2-m 2 0.0) s2-d s2-r))
+         ;; 3c. 1-ULP forged invA lane, and 1-ULP forged A lane with the stale invA, both behind a relay seal.
+         (bad-s2-iulp (vec '__struct_comp_laminate/compabd s2-m (put s2-d 3 (ulp-forge (at s2-d 3) 1 1)) s2-r))
+         (bad-s2-aulp (let ((sa-bad (ulp-forge (at s2-d 1) 1 1)))
+                        (vec '__struct_comp_laminate/compabd s2-m (put (put s2-d 1 sa-bad) 5 sa-bad) s2-r)))
+         ;; 3d. Wrong-arity seal over the genuine payload: no raise, genuine-identical result.
+         (ar1-abd (vec '__struct_comp_laminate/compabd s2-m s2-d one-arg-seal))
+         ;; 3b. Extreme-anisotropy SymPack (is-sym=2.0) + scale-skewed forged invA lane.
+         (m-an (ok (l/comp-lamina 1.0e20 1.0e-10 1.0e-10 0.0)))
+         (pa0 (ok (l/comp-ply m-an 0.0 0.1 0.0 0.0 0.0 0.0)))
+         (a-an (ok (l/comp-abd (list pa0 pa0 pa0 pa0) env lim)))
+         (anv (let ((z (if (eq 0 1) (vec) a-an))) z))
+         (an-m (at anv 1)) (an-d (at anv 2)) (an-r (make-relay (at anv 3) an-m an-d))
+         (bad-an-inv (vec '__struct_comp_laminate/compabd an-m (put an-d 3 (forge-put (at an-d 3) 1 1.0)) an-r))
+         ;; 4. SymPack is-sym=1.0 (cold Cholesky SymPack via extreme low E) + relay closure over 1-ULP forged Cholesky.
+         (m-lo (ok (l/comp-lamina 1.0e-300 1.0e-300 1.0e-300 0.0)))
+         (pl0 (ok (l/comp-ply m-lo 0.0 0.1 0.0 0.0 0.0 0.0)))
+         (a-sp1 (ok (l/comp-abd (list pl0 pl0 pl0 pl0) env lim)))
+         (sp1v (let ((z (if (eq 0 1) (vec) a-sp1))) z))
+         (s1-m (at sp1v 1)) (s1-d (at sp1v 2)) (s1-r (make-relay (at sp1v 3) s1-m s1-d))
+         (bad-s1-la (vec '__struct_comp_laminate/compabd s1-m (put s1-d 4 (ulp-forge (at s1-d 4) 4 1)) s1-r))
+         ;; 5. L1 band parity: mval in (1e-70, 1e-35) and (1e35, 1e70) in factors-mem-scan-fast vs comp-ply-failure.
+         (u-tiny (f64-vec-from-list '(1.0e-50 -2.0e-50 1.5e-50 0.0 0.0 0.0)))
+         (u-big (f64-vec-from-list '(1.0e50 -2.0e50 1.5e50 0.0 0.0 0.0)))
+         (f-tiny-pal (ok (l/comp-first-ply-factors (list p0 p1 p1 p0) u-tiny env s -0.4 lim)))
+         (f-tiny-gen (ok (l/comp-first-ply-factors (list p0 p1 p0 p1) u-tiny env s -0.4 lim)))
+         (f-big-pal (ok (l/comp-first-ply-factors (list p0 p1 p1 p0) u-big env s -0.4 lim)))
+         (f-big-gen (ok (l/comp-first-ply-factors (list p0 p1 p0 p1) u-big env s -0.4 lim))))
+    (and (r/err-p (l/comp-laminate-solve bad-f-zero ld)) (r/err-p (l/comp-abd-matrix bad-f-zero))
+         (r/err-p (l/comp-abd-environment bad-f-zero)) (r/err-p (l/comp-engineering-moduli bad-f-zero 0.2))
+         (r/err-p (l/comp-laminate-solve bad-f-ones ld)) (r/err-p (l/comp-abd-matrix bad-f-ones))
+         (r/err-p (l/comp-laminate-solve bad-f-ulp ld)) (r/err-p (l/comp-abd-matrix bad-f-ulp))
+         (r/err-p (l/comp-laminate-solve bad-f-nan ld)) (r/err-p (l/comp-abd-environment bad-f-nan))
+         (r/err-p (l/comp-laminate-solve bad-f-mode ld)) (r/err-p (l/comp-abd-matrix bad-f-neg-h))
+         (r/err-p (l/comp-laminate-solve bad-vs-b ld)) (r/err-p (l/comp-laminate-solve bad-vs-u ld))
+         (r/err-p (l/comp-laminate-solve bad-vs-47 ld)) (r/err-p (l/comp-laminate-solve bad-vs-f ld))
+         (r/err-p (l/comp-abd-matrix bad-vs-m0))
+         (r/err-p (l/comp-laminate-solve bad-s2-inv ld-m)) (r/err-p (l/comp-abd-matrix bad-s2-inv))
+         (r/err-p (l/comp-laminate-solve bad-s2-sd ld-m)) (r/err-p (l/comp-abd-matrix bad-s2-sd))
+         (r/err-p (l/comp-laminate-solve bad-s2-al ld-m)) (r/err-p (l/comp-abd-matrix bad-s2-m))
+         (r/err-p (l/comp-laminate-solve bad-s2-iulp ld-m)) (r/err-p (l/comp-engineering-moduli bad-s2-iulp 0.3))
+         (r/err-p (l/comp-laminate-solve bad-s2-aulp ld-m)) (r/err-p (l/comp-abd-matrix bad-s2-aulp))
+         (equal (l/comp-laminate-solve ar1-abd ld-m) (l/comp-laminate-solve a-sp2 ld-m))
+         (equal (l/comp-abd-matrix ar1-abd) (l/comp-abd-matrix a-sp2))
+         (r/ok-p (l/comp-laminate-solve a-an ld-m)) (r/err-p (l/comp-laminate-solve bad-an-inv ld-m))
+         (r/err-p (l/comp-laminate-solve bad-s1-la ld-m)) (r/err-p (l/comp-abd-matrix bad-s1-la))
+         (vec4-rel-ok? f-tiny-pal f-tiny-gen 1.0e-12) (vec4-rel-ok? f-big-pal f-big-gen 1.0e-12))))
+
 ;; Completes only after every trial returned without raising or publishing a nonfinite success.
 (def main () -> str
   (let* ((lim (l/comp-default-limits)) (short (ok (l/comp-limits 1 1 1)))
@@ -737,6 +834,7 @@
              (pade-and-mono-regressions-ok? fx) (sym-pal-cancel-overflow-ok? fx) (sym-inv-and-scan-ok? fx)
              (fused-identity-regressions-ok? fx) (cofactor-and-hashin-hu-ok? fx) (forged-raw-f64-rejected? fx)
              (fast-trig-abd-scan-boundaries-ok? fx) (reciprocity-trig-subnormal-ok?) (low-hu-and-pal-forgery-ok? fx)
-             (swing203-forgery-regressions-ok? fx) (ulp-strength-forgeries-rejected?) (swing216-parity-ok? fx))
+             (swing203-forgery-regressions-ok? fx) (ulp-strength-forgeries-rejected?) (swing216-parity-ok? fx)
+             (swing236-abd-relay-forgery-ok? fx))
       "COMP_LAM_EDGE_OK trials=51200 finite=4800 rejected=46400 raises=0 nonfinite_ok=0 ALL_TESTS_PASSED"
       (error (cat "unexpected finite control count " (str n))))))
