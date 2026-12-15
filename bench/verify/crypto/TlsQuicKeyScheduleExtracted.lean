@@ -310,7 +310,7 @@ def swap32_int (__xal_var_v : Int) : Int :=
 
 /-- Alien type: (iv : List UInt8) -> (pn : Int) -> List UInt8 -/
 def pn_nonce (__xal_var_iv : AVal) (__xal_var_pn : AVal) : AVal :=
-  (aGuardTy (aIsStr __xal_var_iv) __xal_var_iv (aGuard (aIn61 __xal_var_pn) (let __xal_ret := ((fun __xal_var_w1 __xal_var_w2 => (aStrAppend (aStrAppend (aSubstring __xal_var_iv (AVal.int 0) (AVal.int 4)) (aBytesU32 __xal_var_w1)) (aBytesU32 __xal_var_w2))) (aFxXor (aBytesU32At __xal_var_iv (AVal.int 4)) (swap32 (aFxShr __xal_var_pn (AVal.int 32)))) (aFxXor (aBytesU32At __xal_var_iv (AVal.int 8)) (swap32 __xal_var_pn))); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))))
+  (aGuardTy (aIsStr __xal_var_iv) __xal_var_iv (aGuard (aIn61 __xal_var_pn) (let __xal_ret := (if aTruth (let __xal_or := (aNot (aFxEq (aLen __xal_var_iv) (AVal.int 12))); if aTruth __xal_or then __xal_or else (aFxLt __xal_var_pn (AVal.int 0))) then (AVal.str ([] : List UInt8)) else ((fun __xal_var_w1 __xal_var_w2 => (aStrAppend (aStrAppend (aSubstring __xal_var_iv (AVal.int 0) (AVal.int 4)) (aBytesU32 __xal_var_w1)) (aBytesU32 __xal_var_w2))) (aFxXor (aBytesU32At __xal_var_iv (AVal.int 4)) (swap32 (aFxShr __xal_var_pn (AVal.int 32)))) (aFxXor (aBytesU32At __xal_var_iv (AVal.int 8)) (swap32 __xal_var_pn)))); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))))
 
 /-- Alien type: (long : Bool) -> (b0 : Int) -> Bool -/
 def reserved_set (__xal_var_long : AVal) (__xal_var_b0 : AVal) : AVal :=
