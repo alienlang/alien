@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 109 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -711,10 +711,82 @@ func xaRefWrVar() any {
 	return alSym("__xa_rv")
 }
 
-// Container parts `(kind key-type elem-type)` a declared binder type denotes, peeling `(? ...)` and following
-// container-alias chains; nil when the type is no container.
-func xaRefWrParts(rawt any, rtab any, tnames any) any {
-	return xaRefCtrParts(xaRefCtabFinal(rawt, rtab, 0), tnames)
+// Key variable of a generated dynamic-key record write check; reserved in the `__xa_` namespace.
+func xaRefWrKvar() any {
+	return alSym("__xa_rk")
+}
+
+// Receiver variable of a generated dynamic-key record write check; preserves left-to-right evaluation order.
+func xaRefWrCvar() any {
+	return alSym("__xa_rc")
+}
+
+// Container or record parts a declared binder type denotes, peeling `(? ...)` and following container and record
+// alias chains: `(kind key-type elem-type)` for containers, `("record" unique-p fields)` for records, or nil.
+func xaRefWrParts(rawt any, rtab any, tnames any, tpset any) any {
+	t1 := xaRefCtabFinal(rawt, rtab, 0)
+	cp := xaRefCtrParts(t1, tnames)
+	if (!(cp == nil)) {
+		return cp
+	} else {
+		rt := xaRefRecalTgt(t1, xaRefRatab(rtab, tnames), tpset)
+		if (rt == nil) {
+			return nil
+		} else {
+			pr := xaRecParse(rt)
+			return []any{"record", nth(3, pr), xaRecPFields(pr)}
+		}
+	}
+}
+
+// Canonical lowercase key string `":k"` of a quoted symbol key `(quote :k)`, or nil for any dynamic expression.
+func xaRefWrStaticKey(k any) any {
+	if (pairp(k) &&
+		alTruthy(xaAsmProperListP(k)) &&
+		alEqual(xaListLen(k), 2) &&
+		symbolp(alHead(k)) &&
+		alEqual(xaRefLow(alHead(k)), "quote") &&
+		symbolp(nth(1, k)) &&
+		(!(nth(1, k) == nil))) {
+		return xaRefLow(nth(1, k))
+	} else {
+		return nil
+	}
+}
+
+// Raw field type of record key `ks` in parsed `fields`, or nil when absent.
+func xaRefWrRecField(fields any, ks any) any {
+	if (fields == nil) {
+		return nil
+	} else if alEqual(nth(0, alHead(fields)), ks) {
+		return nth(2, alHead(fields))
+	} else {
+		return xaRefWrRecField(alTail(fields), ks)
+	}
+}
+
+// True when `parts` from `xa-ref-wr-parts` matches container/record propagation mode `mode`.
+func xaRefWrKindOkP(parts any, mode any) any {
+	if (parts == nil) {
+		return nil
+	} else {
+		k := nth(0, parts)
+		if alEqual(mode, "vec") {
+			return alEqual(k, "vec")
+		} else if alEqual(mode, "pvec") {
+			return alEqual(k, "pvec")
+		} else if alEqual(mode, "list") {
+			return alEqual(k, "list")
+		} else if alEqual(mode, "map") {
+			return (alEqual(k, "map") || alEqual(k, "record"))
+		} else if alEqual(mode, "put") {
+			return (alEqual(k, "vec") || alEqual(k, "map") || alEqual(k, "record"))
+		} else if alEqual(mode, "seq") {
+			return (alEqual(k, "vec") || alEqual(k, "pvec") || alEqual(k, "list"))
+		} else {
+			return nil
+		}
+	}
 }
 
 // Name a `let` / `let*` binding, `lambda` parameter or `bind` variable entry introduces (`x`, `(x T)`, `(x init)`,
@@ -764,13 +836,198 @@ func xaRefWrRecv(c any) any {
 	}
 }
 
-// One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer names a tracked binder of
-// `oenv` (directly or through `progn`) inherits that binder's declared type, so `(let ((ys xs)) ...)` keeps the
-// write check; every other entry goes through `xa-ref-wr-bnd`.
-func xaRefWrLetBnd(b any, oenv any) any {
-	init := func() any { if (pairp(b) && symbolp(alHead(b)) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xaRefWrRecv(nth(1, b)) }; return nil }()
-	ty := func() any { if (symbolp(init) && (!(init == nil))) { return xaSbGetVal(xaRefLow(init), oenv) }; return nil }()
-	if ((ty == nil) || alEqual(ty, " ?sh")) {
+// Underlying binder symbol (or `c` itself) of a receiver expression for diagnostic messages, peeling `progn`,
+// `__xa_contract_check`, generated dynamic-key `let`, and chained container/record update calls.
+func xaRefWrRecvName(c any, depth any) any {
+	c1 := xaRefWrRecv(c)
+	if ((!pairp(c1)) || (!alTruthy(xaAsmProperListP(c1))) || (depth >= 32)) {
+		return c1
+	} else if (symbolp(alHead(c1)) &&
+		alEqual(xaRefLow(alHead(c1)), "__xa_contract_check") &&
+		pairp(alTail(c1))) {
+		return xaRefWrRecvName(nth(1, c1), (depth + 1))
+	} else if (symbolp(alHead(c1)) &&
+		alEqual(xaRefLow(alHead(c1)), "let") &&
+		alEqual(xaListLen(c1), 3) &&
+		pairp(nth(1, c1)) &&
+		pairp(alHead(nth(1, c1))) &&
+		alEq(alHead(alHead(nth(1, c1))), xaRefWrCvar()) &&
+		pairp(alTail(alHead(nth(1, c1))))) {
+		return xaRefWrRecvName(nth(1, alHead(nth(1, c1))), (depth + 1))
+	} else if (symbolp(alHead(c1)) && alEqual(xaRefLow(alHead(c1)), "funcall") && pairp(alTail(c1))) {
+		return xaRefWrRecvName(alTail(c1), (depth + 1))
+	} else if (symbolp(alHead(c1)) &&
+		pairp(alTail(c1)) &&
+		alTruthy(xaStrIn(
+			xaRefLow(alHead(c1)),
+			"vec-set",
+			"vec-push",
+			"vec-append",
+			"put",
+			"map-put",
+			"pvec-set",
+			"pvec-push",
+			"map-merge",
+			"del",
+			"map-remove",
+			"at",
+			"vec-ref",
+			"pvec-ref",
+			"get",
+			"map-get",
+			"car",
+			"first",
+			"cdr",
+			"rest",
+		))) {
+		return xaRefWrRecvName(nth(1, c1), (depth + 1))
+	} else {
+		return c1
+	}
+}
+
+// Unwraps an unshadowed `(funcall fn args...)` call into `(fn args...)`, leaving every other form unchanged.
+func xaRefWrUnfuncall(e any, env any) any {
+	if (pairp(e) &&
+		symbolp(alHead(e)) &&
+		alEqual(xaRefLow(alHead(e)), "funcall") &&
+		pairp(alTail(e)) &&
+		symbolp(nth(1, e)) &&
+		(!(nth(1, e) == nil)) &&
+		(xaSbGetVal("funcall", env) == nil)) {
+		return alTail(e)
+	} else {
+		return e
+	}
+}
+
+// Tail-recursive tracked-type resolver for receiver and `let` initializer expressions across `progn`,
+// `__xa_contract_check`, chained writes, and container/record element reads; returns raw type or nil.
+func xaRefWrEtypeGo(e any, env any, cx any, depth any, kstk any) any {
+	e1 := xaRefWrRecv(e)
+	if (depth >= 32) {
+		return xaRefWrEtypeRet(nil, env, cx, kstk)
+	} else if (symbolp(e1) && (!(e1 == nil))) {
+		ty := xaSbGetVal(xaRefLow(e1), env)
+		return xaRefWrEtypeRet(
+			func() any { if ((ty == nil) || alEqual(ty, " ?sh")) { return nil }; return ty }(),
+			env,
+			cx,
+			kstk,
+		)
+	} else if (!(pairp(e1) && alTruthy(xaAsmProperListP(e1)) && symbolp(alHead(e1)))) {
+		return xaRefWrEtypeRet(nil, env, cx, kstk)
+	} else if (alEqual(xaRefLow(alHead(e1)), "__xa_contract_check") && pairp(alTail(e1))) {
+		return xaRefWrEtypeGo(nth(1, e1), env, cx, (depth + 1), kstk)
+	} else if (alEqual(xaRefLow(alHead(e1)), "let") &&
+		alEqual(xaListLen(e1), 3) &&
+		pairp(nth(1, e1)) &&
+		pairp(alHead(nth(1, e1))) &&
+		alEq(alHead(alHead(nth(1, e1))), xaRefWrCvar()) &&
+		pairp(alTail(alHead(nth(1, e1))))) {
+		return xaRefWrEtypeGo(nth(1, alHead(nth(1, e1))), env, cx, (depth + 1), kstk)
+	} else {
+		call := xaRefWrUnfuncall(e1, env)
+		hs := xaRefLow(alHead(call))
+		n := xaListLen(call)
+		nd := (depth + 1)
+		if (!(xaSbGetVal(hs, env) == nil)) {
+			return xaRefWrEtypeRet(nil, env, cx, kstk)
+		} else if ((alEqual(n, 4) && alEqual(hs, "vec-set")) || (alEqual(n, 3) && alEqual(hs, "vec-push"))) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("keep"), "vec"}, kstk))
+		} else if ((alEqual(n, 4) && alEqual(hs, "pvec-set")) || (alEqual(n, 3) && alEqual(hs, "pvec-push"))) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("keep"), "pvec"}, kstk))
+		} else if (alEqual(n, 4) && alEqual(hs, "put")) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("keep"), "put"}, kstk))
+		} else if ((alEqual(n, 4) && alEqual(hs, "map-put")) ||
+			(alEqual(n, 3) && alTruthy(xaStrIn(hs, "del", "map-remove")))) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("keep"), "map"}, kstk))
+		} else if (alEqual(n, 3) && alEqual(hs, "vec-append")) {
+			return xaRefWrEtypeGo(
+				nth(1, call),
+				env,
+				cx,
+				nd,
+				alCons([]any{alSym("or2"), "vec", nth(2, call), nd}, kstk),
+			)
+		} else if (alEqual(n, 3) && alEqual(hs, "map-merge")) {
+			return xaRefWrEtypeGo(
+				nth(1, call),
+				env,
+				cx,
+				nd,
+				alCons([]any{alSym("or2"), "map", nth(2, call), nd}, kstk),
+			)
+		} else if (alEqual(n, 3) && alTruthy(xaStrIn(hs, "at", "vec-ref"))) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("elem"), "seq"}, kstk))
+		} else if (alEqual(n, 3) && alEqual(hs, "pvec-ref")) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("elem"), "pvec"}, kstk))
+		} else if (alEqual(n, 2) && alTruthy(xaStrIn(hs, "car", "first"))) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("elem"), "list"}, kstk))
+		} else if (alEqual(n, 2) && alTruthy(xaStrIn(hs, "cdr", "rest"))) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("keep"), "list"}, kstk))
+		} else if (alEqual(n, 3) && alTruthy(xaStrIn(hs, "get", "map-get"))) {
+			return xaRefWrEtypeGo(nth(1, call), env, cx, nd, alCons([]any{alSym("get"), nth(2, call)}, kstk))
+		} else {
+			return xaRefWrEtypeRet(nil, env, cx, kstk)
+		}
+	}
+}
+
+// Continuation worker of `xa-ref-wr-etype-go`, projecting container/record types through pending frames.
+func xaRefWrEtypeRet(ty any, env any, cx any, kstk any) any {
+	if (kstk == nil) {
+		return ty
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		tag := alHead(fr)
+		parts := func() any { if (ty == nil) { return nil }; return xaRefWrParts(ty, nth(0, cx), nth(1, cx), nth(2, cx)) }()
+		if alEq(tag, alSym("keep")) {
+			return xaRefWrEtypeRet(
+				func() any { if alTruthy(xaRefWrKindOkP(parts, nth(1, fr))) { return ty }; return nil }(),
+				env,
+				cx,
+				rem,
+			)
+		} else if alEq(tag, alSym("or2")) {
+			if alTruthy(xaRefWrKindOkP(parts, nth(1, fr))) {
+				return xaRefWrEtypeRet(ty, env, cx, rem)
+			} else {
+				return xaRefWrEtypeGo(nth(2, fr), env, cx, nth(3, fr), alCons([]any{alSym("keep"), nth(1, fr)}, rem))
+			}
+		} else if alEq(tag, alSym("elem")) {
+			return xaRefWrEtypeRet(
+				func() any { if alTruthy(xaRefWrKindOkP(parts, nth(1, fr))) { return nth(2, parts) }; return nil }(),
+				env,
+				cx,
+				rem,
+			)
+		} else {
+			k := func() any { if (parts == nil) { return "" }; return nth(0, parts) }()
+			if alEqual(k, "map") {
+				return xaRefWrEtypeRet(nth(2, parts), env, cx, rem)
+			} else if alEqual(k, "record") {
+				ks := xaRefWrStaticKey(nth(1, fr))
+				return xaRefWrEtypeRet(
+					func() any { if (ks == nil) { return nil }; return xaRefWrRecField(nth(2, parts), ks) }(),
+					env,
+					cx,
+					rem,
+				)
+			} else {
+				return xaRefWrEtypeRet(nil, env, cx, rem)
+			}
+		}
+	}
+}
+
+// One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer resolves to a tracked
+// refined container/record type (directly, through `progn`, chained writes, or element/field reads) inherits that
+// type; every other entry goes through `xa-ref-wr-bnd`.
+func xaRefWrLetBnd(b any, oenv any, cx any) any {
+	ty := func() any { if (pairp(b) && symbolp(alHead(b)) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return xaRefWrEtypeGo(nth(1, b), oenv, cx, 0, nil) }; return nil }()
+	if (ty == nil) {
 		return xaRefWrBnd(b, true)
 	} else {
 		return alCons(alHead(b), ty)
@@ -778,11 +1035,11 @@ func xaRefWrLetBnd(b any, oenv any) any {
 }
 
 // Extends `env` with every binding of a parallel `let` list, initializers read in the outer scope `oenv`.
-func xaRefWrEnvLets(env any, bs any, oenv any) any {
+func xaRefWrEnvLets(env any, bs any, oenv any, cx any) any {
 	if (pairp(bs) == nil) {
 		return env
 	} else {
-		return xaRefWrEnvLets(xaRefWrEnvAdd(env, xaRefWrLetBnd(alHead(bs), oenv)), alTail(bs), oenv)
+		return xaRefWrEnvLets(xaRefWrEnvAdd(env, xaRefWrLetBnd(alHead(bs), oenv, cx)), alTail(bs), oenv, cx)
 	}
 }
 
@@ -854,7 +1111,7 @@ func xaRefWrLetItems(bs any, env any, acc any) any {
 
 // Plan items of a sequential `let*` binding list: each initializer under the scope its predecessors extend;
 // returns `(items . body-env)`.
-func xaRefWrLetstarItems(bs any, env any, acc any) any {
+func xaRefWrLetstarItems(bs any, env any, cx any, acc any) any {
 	if (bs == nil) {
 		return alCons(reverse(acc), env)
 	} else if (pairp(bs) == nil) {
@@ -864,7 +1121,8 @@ func xaRefWrLetstarItems(bs any, env any, acc any) any {
 		alEqual(xaListLen(alHead(bs)), 2)) {
 		return xaRefWrLetstarItems(
 			alTail(bs),
-			xaRefWrEnvAdd(env, xaRefWrLetBnd(alHead(bs), env)),
+			xaRefWrEnvAdd(env, xaRefWrLetBnd(alHead(bs), env, cx)),
+			cx,
 			alCons([]any{
 				alSym("s"),
 				[]any{alCons(alSym("r"), alHead(alHead(bs))), []any{alSym("e"), nth(1, alHead(bs)), env}},
@@ -874,6 +1132,7 @@ func xaRefWrLetstarItems(bs any, env any, acc any) any {
 		return xaRefWrLetstarItems(
 			alTail(bs),
 			xaRefWrEnvAdd(env, xaRefWrBnd(alHead(bs), true)),
+			cx,
 			alCons(alCons(alSym("r"), alHead(bs)), acc),
 		)
 	}
@@ -931,13 +1190,13 @@ func xaRefWrLamItems(x any, env any) any {
 }
 
 // Plan of the binding forms (`let`, `let*`, `par-let`, `lambda`, `bind`, `mv-let`) for the write-check walk.
-func xaRefWrPlanBind(x any, hs any, env any) any {
+func xaRefWrPlanBind(x any, hs any, env any, cx any) any {
 	if alEqual(hs, "lambda") {
 		return xaRefWrLamItems(x, env)
 	} else if alTruthy(xaStrIn(hs, "let", "par-let")) {
-		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("s"), xaRefWrLetItems(nth(1, x), env, nil)}, xaRefWrItems(alTail(alTail(x)), xaRefWrEnvLets(env, nth(1, x), env), nil)))
+		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("s"), xaRefWrLetItems(nth(1, x), env, nil)}, xaRefWrItems(alTail(alTail(x)), xaRefWrEnvLets(env, nth(1, x), env, cx), nil)))
 	} else if alEqual(hs, "let*") {
-		r := xaRefWrLetstarItems(nth(1, x), env, nil)
+		r := xaRefWrLetstarItems(nth(1, x), env, cx, nil)
 		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("s"), alHead(r)}, xaRefWrItems(alTail(alTail(x)), alTail(r), nil)))
 	} else {
 		return alCons(alCons(alSym("r"), alHead(x)), alCons(alCons(alSym("r"), nth(1, x)), alCons([]any{alSym("e"), nth(2, x), env}, xaRefWrItems(alTail(alTail(alTail(x))), xaRefWrEnvAdds(env, nth(1, x), nil), nil))))
@@ -946,7 +1205,7 @@ func xaRefWrPlanBind(x any, hs any, env any) any {
 
 // Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
 // then-branch while keeping the else-branch under the outer scope `env`.
-func xaRefWrPlanSome(x any, hs any, env any) any {
+func xaRefWrPlanSome(x any, hs any, env any, cx any) any {
 	bs0 := nth(1, x)
 	rest := alTail(alTail(x))
 	isIf := alEqual(hs, "if-some")
@@ -956,10 +1215,10 @@ func xaRefWrPlanSome(x any, hs any, env any) any {
 		symbolp(alHead(bs0)) &&
 		alTruthy(xaAsmProperListP(bs0)) &&
 		alEqual(xaListLen(bs0), 2)) {
-		benv := xaRefWrEnvAdd(env, xaRefWrLetBnd(bs0, env))
+		benv := xaRefWrEnvAdd(env, xaRefWrLetBnd(bs0, env, cx))
 		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("s"), []any{alCons(alSym("r"), alHead(bs0)), []any{alSym("e"), nth(1, bs0), env}}}, xaAppendFast(xaRefWrItems(thenEs, benv, nil), xaRefWrItems(elseEs, env, nil))))
 	} else if pairp(bs0) {
-		r := xaRefWrLetstarItems(bs0, env, nil)
+		r := xaRefWrLetstarItems(bs0, env, cx, nil)
 		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("s"), alHead(r)}, xaAppendFast(xaRefWrItems(thenEs, alTail(r), nil), xaRefWrItems(elseEs, env, nil))))
 	} else {
 		return xaRefWrItems(x, env, nil)
@@ -981,7 +1240,7 @@ func xaRefWrPlanIfm(x any, hs any, env any) any {
 
 // Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
 // walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
-func xaRefWrPlan(x any, env any) any {
+func xaRefWrPlan(x any, env any, cx any) any {
 	hs := func() any { if symbolp(alHead(x)) { return xaRefLow(alHead(x)) }; return "" }()
 	if (xaAsmProperListP(x) == nil) {
 		return xaRefWrItems(x, env, nil)
@@ -990,11 +1249,11 @@ func xaRefWrPlan(x any, env any) any {
 	} else if (alTruthy(xaStrIn(hs, "let", "let*", "par-let", "lambda")) &&
 		pairp(alTail(x)) &&
 		pairp(alTail(alTail(x)))) {
-		return xaRefWrPlanBind(x, hs, env)
+		return xaRefWrPlanBind(x, hs, env, cx)
 	} else if (alTruthy(xaStrIn(hs, "bind", "mv-let")) && (xaListLen(x) >= 3)) {
-		return xaRefWrPlanBind(x, hs, env)
+		return xaRefWrPlanBind(x, hs, env, cx)
 	} else if (alTruthy(xaStrIn(hs, "if-some", "when-some")) && (xaListLen(x) >= 3)) {
-		return xaRefWrPlanSome(x, hs, env)
+		return xaRefWrPlanSome(x, hs, env, cx)
 	} else if (alTruthy(xaStrIn(hs, "if-match", "when-match")) && (xaListLen(x) >= 4)) {
 		return xaRefWrPlanIfm(x, hs, env)
 	} else if (alTruthy(xaStrIn(hs, "match", "case")) && pairp(alTail(x))) {
@@ -1008,6 +1267,15 @@ func xaRefWrPlan(x any, env any) any {
 		return alCons(alCons(alSym("r"), alHead(x)), alCons(alCons(alSym("r"), nth(1, x)), xaRefWrItems(alTail(alTail(x)), benv, nil)))
 	} else {
 		return xaRefWrItems(x, env, nil)
+	}
+}
+
+// Re-attaches an outer `funcall` head when `fhead` is non-nil, returning `call` unchanged otherwise.
+func xaRefWrCall(fhead any, call any) any {
+	if (fhead == nil) {
+		return call
+	} else {
+		return alCons(fhead, call)
 	}
 }
 
@@ -1028,10 +1296,120 @@ func xaRefWrWrap(expr any, etype any, cx any, hs any, nm any) any {
 	}
 }
 
+// Copies parsed record `fields` with every field marked optional so `xa-rec-refine-fields` checks only present keys.
+func xaRefWrRecOptFields(fields any, acc any) any {
+	if (fields == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fields)
+		return xaRefWrRecOptFields(alTail(fields), alCons([]any{nth(0, f), nil, nth(2, f)}, acc))
+	}
+}
+
+// Predicate checking every refined field of `fields` that is present on map `__xa_rv`, or nil when none is refined.
+func xaRefWrRecMergePred(fields any, cx any) any {
+	p := xaRecRefineFields(
+		xaRefWrRecOptFields(fields, nil),
+		xaRefWrVar(),
+		nth(0, cx),
+		nth(1, cx),
+		nth(2, cx),
+		nth(3, cx),
+		xaRefRatab(nth(0, cx), nth(1, cx)),
+		1,
+		nil,
+	)
+	if (p == nil) {
+		return nil
+	} else {
+		return []any{alSym("if"), []any{alSym("__xa_b_mapp"), xaRefWrVar()}, p, true}
+	}
+}
+
+// Wraps a map merged into (or resulting from merging into) a refined record in a present-fields contract check.
+func xaRefWrWrapRecMerge(expr any, fields any, cx any, hs any, nm any) any {
+	p := xaRefWrRecMergePred(fields, cx)
+	if (p == nil) {
+		return expr
+	} else {
+		return []any{
+			alSym("__xa_contract_check"),
+			expr,
+			xaRefWrVar(),
+			p,
+			alCat("Contract violation: ", alCat(hs, alCat(" entries merged into ", alCat(alStr(nm), " failed refinement check")))),
+		}
+	}
+}
+
+// Conjunction checking written value `rv` against the refinement predicate of whichever field in `fields` matches
+// dynamic key `rk`, or nil when no field in `fields` is refined.
+func xaRefWrRecDynPred(fields any, rk any, rv any, cx any, acc any) any {
+	if (fields == nil) {
+		return acc
+	} else {
+		f := alHead(fields)
+		r := xaRefTypePred(nth(2, f), rv, nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx))
+		gp := func() any {
+			if (r == nil) {
+				return nil
+			} else {
+				return []any{
+					alSym("or"),
+					[]any{
+						alSym("__xa_b_not"),
+						[]any{alSym("__xa_b_equal"), rk, []any{alSym("quote"), alSym(nth(0, f))}},
+					},
+					alTail(r),
+				}
+			}
+		}()
+		return xaRefWrRecDynPred(alTail(fields), rk, rv, cx, xaRefConj(acc, gp))
+	}
+}
+
+// Rewrites `(put r k v)` or `(map-put r k v)` on a refined record binder: static quoted keys check only the target
+// field's type; dynamic keys bind receiver and key left-to-right and check `v` against any matching refined field.
+func xaRefWrRecPut(node any, fhead any, c any, k any, v any, fields any, rc any, hs any, cx any) any {
+	ks := xaRefWrStaticKey(k)
+	if (!(ks == nil)) {
+		ft := xaRefWrRecField(fields, ks)
+		return xaRefWrCall(
+			fhead,
+			func() any { if (ft == nil) { return node }; return []any{alHead(node), c, k, xaRefWrWrap(v, ft, cx, hs, rc)} }(),
+		)
+	} else {
+		dp := xaRefWrRecDynPred(fields, xaRefWrKvar(), xaRefWrVar(), cx, nil)
+		if (dp == nil) {
+			return xaRefWrCall(fhead, node)
+		} else {
+			return []any{
+				alSym("let"),
+				[]any{[]any{xaRefWrCvar(), c}, []any{xaRefWrKvar(), k}},
+				xaRefWrCall(
+					fhead,
+					[]any{
+						alHead(node),
+						xaRefWrCvar(),
+						xaRefWrKvar(),
+						[]any{
+							alSym("__xa_contract_check"),
+							v,
+							xaRefWrVar(),
+							dp,
+							alCat("Contract violation: ", alCat(hs, alCat(" element written into ", alCat(alStr(rc), " failed refinement check")))),
+						},
+					},
+				),
+			}
+		}
+	}
+}
+
 // Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
 // `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
-// `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
-// key and element are checked; every other node is returned unchanged.
+// `(funcall vec-set ...)`, whose container or record is tracked in scope with a refined element/field type;
+// every other node is returned unchanged.
 func xaRefWrFix(node any, env any, cx any) any {
 	hs := func() any { if (pairp(node) && symbolp(alHead(node))) { return xaRefLow(alHead(node)) }; return "" }()
 	if (alEqual(hs, "funcall") &&
@@ -1039,51 +1417,69 @@ func xaRefWrFix(node any, env any, cx any) any {
 		symbolp(nth(1, node)) &&
 		(!(nth(1, node) == nil)) &&
 		(xaSbGetVal("funcall", env) == nil)) {
-		return alCons(alHead(node), xaRefWrFixDirect(alTail(node), env, cx))
+		return xaRefWrFixDirect(alTail(node), alHead(node), env, cx)
 	} else {
-		return xaRefWrFixDirect(node, env, cx)
+		return xaRefWrFixDirect(node, nil, env, cx)
 	}
 }
 
-// Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+// Looks up the container or record parts of receiver expression `c` in scope `env`, returning `(name . parts)` or nil.
 func xaRefWrRecvParts(c any, hs any, env any, cx any) any {
-	rc := xaRefWrRecv(c)
-	ty := func() any { if (symbolp(rc) && (!(rc == nil)) && (xaSbGetVal(hs, env) == nil)) { return xaSbGetVal(xaRefLow(rc), env) }; return nil }()
-	if ((ty == nil) || alEqual(ty, " ?sh")) {
+	if (!(xaSbGetVal(hs, env) == nil)) {
 		return nil
 	} else {
-		return alCons(rc, xaRefWrParts(ty, nth(0, cx), nth(1, cx)))
+		ty := xaRefWrEtypeGo(c, env, cx, 0, nil)
+		if (ty == nil) {
+			return nil
+		} else {
+			return alCons(xaRefWrRecvName(c, 0), xaRefWrParts(ty, nth(0, cx), nth(1, cx), nth(2, cx)))
+		}
 	}
 }
 
 // Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
-// refined binder of matching container kind `want` (`"vec"` or `"map"`).
-func xaRefWrMergeFix(node any, hs any, want any, env any, cx any) any {
+// refined container or record of matching kind `want` (`"vec"` or `"map"`).
+func xaRefWrMergeFix(node any, fhead any, hs any, want any, env any, cx any) any {
 	a := nth(1, node)
 	b := nth(2, node)
 	pa := xaRefWrRecvParts(a, hs, env, cx)
 	pb := xaRefWrRecvParts(b, hs, env, cx)
-	aOk := ((!(pa == nil)) && (!(alTail(pa) == nil)) && alEqual(nth(0, alTail(pa)), want))
-	bOk := ((!(pb == nil)) && (!(alTail(pb) == nil)) && alEqual(nth(0, alTail(pb)), want))
-	if (alTruthy(aOk) && alTruthy(bOk)) {
-		return []any{
-			alHead(node),
-			xaRefWrWrapAll(a, alTail(pb), cx, hs, alHead(pb)),
-			xaRefWrWrapAll(b, alTail(pa), cx, hs, alHead(pa)),
+	ak := func() any { if ((!(pa == nil)) && (!(alTail(pa) == nil))) { return nth(0, alTail(pa)) }; return "" }()
+	bk := func() any { if ((!(pb == nil)) && (!(alTail(pb) == nil))) { return nth(0, alTail(pb)) }; return "" }()
+	aRec := (alEqual(want, "map") && alEqual(ak, "record"))
+	bRec := (alEqual(want, "map") && alEqual(bk, "record"))
+	aOk := alEqual(ak, want)
+	bOk := alEqual(bk, want)
+	b1 := func() any {
+		if alTruthy(aOk) {
+			return xaRefWrWrapAll(b, alTail(pa), cx, hs, alHead(pa))
+		} else if alTruthy(aRec) {
+			return xaRefWrWrapRecMerge(b, nth(2, alTail(pa)), cx, hs, alHead(pa))
+		} else {
+			return b
 		}
-	} else if alTruthy(aOk) {
-		return []any{alHead(node), a, xaRefWrWrapAll(b, alTail(pa), cx, hs, alHead(pa))}
-	} else if alTruthy(bOk) {
-		return []any{alHead(node), xaRefWrWrapAll(a, alTail(pb), cx, hs, alHead(pb)), b}
+	}()
+	a1 := func() any {
+		if alTruthy(bOk) {
+			return xaRefWrWrapAll(a, alTail(pb), cx, hs, alHead(pb))
+		} else if (alTruthy(bRec) && alTruthy(nth(1, alTail(pb)))) {
+			return xaRefWrWrapRecMerge(a, nth(2, alTail(pb)), cx, hs, alHead(pb))
+		} else {
+			return a
+		}
+	}()
+	call := xaRefWrCall(fhead, []any{alHead(node), a1, b1})
+	if (alTruthy(bRec) && (nth(1, alTail(pb)) == nil)) {
+		return xaRefWrWrapRecMerge(call, nth(2, alTail(pb)), cx, hs, alHead(pb))
 	} else {
-		return node
+		return call
 	}
 }
 
-// `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-// container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-// see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
-func xaRefWrFixDirect(node any, env any, cx any) any {
+// `xa-ref-wr-fix` of a direct call node (or the callee-and-arguments tail of `(funcall ...)` when `fhead` is non-nil):
+// checks writes into any tracked refined container or record (directly, through `progn`, `let` aliases, chained
+// writes, or element/field reads).
+func xaRefWrFixDirect(node any, fhead any, env any, cx any) any {
 	hs := func() any { if (pairp(node) && symbolp(alHead(node))) { return xaRefLow(alHead(node)) }; return "" }()
 	n := func() any {
 		if alTruthy(xaStrIn(
@@ -1103,11 +1499,11 @@ func xaRefWrFixDirect(node any, env any, cx any) any {
 		}
 	}()
 	if (alEqual(n, 3) && alEqual(hs, "vec-append")) {
-		return xaRefWrMergeFix(node, hs, "vec", env, cx)
+		return xaRefWrMergeFix(node, fhead, hs, "vec", env, cx)
 	} else if (alEqual(n, 3) && alEqual(hs, "map-merge")) {
-		return xaRefWrMergeFix(node, hs, "map", env, cx)
+		return xaRefWrMergeFix(node, fhead, hs, "map", env, cx)
 	} else if (n <= 2) {
-		return node
+		return xaRefWrCall(fhead, node)
 	} else {
 		c := nth(1, node)
 		rp := xaRefWrRecvParts(c, hs, env, cx)
@@ -1115,22 +1511,33 @@ func xaRefWrFixDirect(node any, env any, cx any) any {
 		parts := func() any { if (rp == nil) { return nil }; return alTail(rp) }()
 		kind := func() any { if (parts == nil) { return "" }; return nth(0, parts) }()
 		if (alEqual(n, 4) && alEqual(kind, "vec") && alTruthy(xaStrIn(hs, "vec-set", "put"))) {
-			return []any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)}
+			return xaRefWrCall(
+				fhead,
+				[]any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)},
+			)
 		} else if (alEqual(n, 3) && alEqual(kind, "vec") && alEqual(hs, "vec-push")) {
-			return []any{alHead(node), c, xaRefWrWrap(nth(2, node), nth(2, parts), cx, hs, rc)}
+			return xaRefWrCall(fhead, []any{alHead(node), c, xaRefWrWrap(nth(2, node), nth(2, parts), cx, hs, rc)})
 		} else if (alEqual(n, 4) && alEqual(kind, "map") && alTruthy(xaStrIn(hs, "put", "map-put"))) {
-			return []any{
-				alHead(node),
-				c,
-				xaRefWrWrap(nth(2, node), nth(1, parts), cx, hs, rc),
-				xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc),
-			}
+			return xaRefWrCall(
+				fhead,
+				[]any{
+					alHead(node),
+					c,
+					xaRefWrWrap(nth(2, node), nth(1, parts), cx, hs, rc),
+					xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc),
+				},
+			)
+		} else if (alEqual(n, 4) && alEqual(kind, "record") && alTruthy(xaStrIn(hs, "put", "map-put"))) {
+			return xaRefWrRecPut(node, fhead, c, nth(2, node), nth(3, node), nth(2, parts), rc, hs, cx)
 		} else if (alEqual(n, 4) && alEqual(kind, "pvec") && alEqual(hs, "pvec-set")) {
-			return []any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)}
+			return xaRefWrCall(
+				fhead,
+				[]any{alHead(node), c, nth(2, node), xaRefWrWrap(nth(3, node), nth(2, parts), cx, hs, rc)},
+			)
 		} else if (alEqual(n, 3) && alEqual(kind, "pvec") && alEqual(hs, "pvec-push")) {
-			return []any{alHead(node), c, xaRefWrWrap(nth(2, node), nth(2, parts), cx, hs, rc)}
+			return xaRefWrCall(fhead, []any{alHead(node), c, xaRefWrWrap(nth(2, node), nth(2, parts), cx, hs, rc)})
 		} else {
-			return node
+			return xaRefWrCall(fhead, node)
 		}
 	}
 }
@@ -1159,7 +1566,7 @@ func xaRefWrEval(x any, env any, cx any, kstk any) any {
 	} else if (symbolp(alHead(x)) && alTruthy(xaStrIn(xaRefLow(alHead(x)), "quote", "quasiquote"))) {
 		return xaRefWrCont(x, cx, kstk)
 	} else {
-		return xaRefWrStep(cx, alCons([]any{alSym("n"), xaRefWrPlan(x, env), nil, env, nil}, kstk))
+		return xaRefWrStep(cx, alCons([]any{alSym("n"), xaRefWrPlan(x, env, cx), nil, env, nil}, kstk))
 	}
 }
 
@@ -1310,16 +1717,16 @@ func xaRefWrCont(v any, cx any, kstk any) any {
 	}
 }
 
-// True when a definition's parameters declare a container type, the cheap gate for the write-check walk.
-func xaRefWrAnyCtrP(ps any, rtab any, tnames any) any {
+// True when a definition's parameters declare a container or record type, the cheap gate for the write-check walk.
+func xaRefWrAnyCtrP(ps any, rtab any, tnames any, tpset any) any {
 	if (pairp(ps) == nil) {
 		return nil
 	} else if (pairp(alHead(ps)) &&
 		pairp(alTail(alHead(ps))) &&
-		(!(xaRefWrParts(nth(1, alHead(ps)), rtab, tnames) == nil))) {
+		(!(xaRefWrParts(nth(1, alHead(ps)), rtab, tnames, tpset) == nil))) {
 		return true
 	} else {
-		return xaRefWrAnyCtrP(alTail(ps), rtab, tnames)
+		return xaRefWrAnyCtrP(alTail(ps), rtab, tnames, tpset)
 	}
 }
 
@@ -1355,7 +1762,7 @@ func xaRefWrBindersP(stk any, n any) any {
 
 // Write-check walk of one definition body (a list of forms) under the scope of its raw parameter list `ps`.
 func xaRefWrBody(body any, ps any, rtab any, tnames any, tpset any, ctx any) any {
-	if ((xaRefWrAnyCtrP(ps, rtab, tnames) == nil) && (xaRefWrBindersP([]any{body}, 0) == nil)) {
+	if ((xaRefWrAnyCtrP(ps, rtab, tnames, tpset) == nil) && (xaRefWrBindersP([]any{body}, 0) == nil)) {
 		return body
 	} else {
 		return xaRefWrEval(body, xaRefWrEnvAdds(nil, ps, nil), []any{rtab, tnames, tpset, ctx}, nil)

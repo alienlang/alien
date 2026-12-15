@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 94 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_len_idx_p/1, xa_ref_ctr_parts/2, xa_ref_talias_target_p/2, xa_ref_ctr_alias_entry/3, xa_ref_collect_ctr_aliases/3, xa_ref_ctr_acyclic_p/4, xa_ref_ctr_acyc_walk/6, xa_ref_ctr_acyc_type/7, xa_ref_ctr_acyc_push/2, xa_ref_ctr_prune/5, xa_ref_type_kids/2, xa_ref_spec_leaves/3, xa_ref_el_var/0, xa_ref_el_lam/5, xa_ref_ctr_uniq_chk/3, xa_ref_ctr_pred/6, xa_ref_ctr_type_pred/6, xa_ref_ctr_alias_pred/6, xa_ref_ctab_final/3, xa_ref_ctr_strip/3, xa_ref_ctr_strip_items/4, xa_ref_ctr_scan_p/1, xa_ref_ctr_scan_loop/2, xa_ref_ctr_scan_rec/2, xa_ref_ctr_used/2, xa_ref_ctr_helper/1, xa_ref_defines_p/2, xa_ref_ctr_add_helpers/1, xa_ref_ctr_helpers_for/4, xa_ref_wr_var/0, xa_ref_wr_parts/3, xa_ref_wr_bnd/2, xa_ref_wr_env_add/2, xa_ref_wr_recv/1, xa_ref_wr_let_bnd/2, xa_ref_wr_env_lets/3, xa_ref_wr_env_adds/3, xa_ref_wr_env_shadow/2, xa_ref_wr_items/3, xa_ref_wr_let_items/3, xa_ref_wr_letstar_items/3, xa_ref_wr_clause_items/4, xa_ref_wr_cond_items/3, xa_ref_wr_lam_items/2, xa_ref_wr_plan_bind/3, xa_ref_wr_plan_some/3, xa_ref_wr_plan_ifm/3, xa_ref_wr_plan/2, xa_ref_wr_wrap/5, xa_ref_wr_fix/3, xa_ref_wr_recv_parts/4, xa_ref_wr_merge_fix/5, xa_ref_wr_fix_direct/3, xa_ref_wr_wrap_all/5, xa_ref_wr_eval/4, xa_ref_wr_pat_items/3, xa_ref_wr_pat_rec_items/3, xa_ref_wr_pat/4, xa_ref_wr_step/2, xa_ref_wr_cont/3, xa_ref_wr_any_ctr_p/3, xa_ref_wr_binders_p/2, xa_ref_wr_body/6, xa_ref_mark_lim/0, xa_ref_mark_clean_p/2, xa_ref_mark_err/1, xa_ref_chk_level/2, xa_ref_chk_levels/2, xa_ref_chk_mark/2, xa_ref_mark_top_type_p/1, xa_ref_chk_type_mark/3, xa_ref_mark_shape_p/1, xa_ref_foreign_raw/3, xa_ref_plain_ctr_target/1, xa_ref_foreign_resolve/4, xa_ref_foreign_levels/3, xa_ref_foreign_tabs/3, xa_ref_foreign_tnames/2, xa_ref_add_foreign/3, xa_ref_foreign_ctr_aliases/2, xa_ref_foreign_rec_aliases/2, xa_ref_foreign_split/5, xa_ref_build_tabs/3, xa_ref_lower_ctab/5, xa_ref_ctr_rec_set/5, xa_ref_ctr_reaches_p/6, xa_ref_chk_ctr_self/4, xa_ref_fv_chk_type_forms/2, xa_ref_fv_chk_type/4, xa_ref_own_mark/3, xa_ref_ctr_final_form/2, xa_ref_ctab_opt_p/3, xa_ref_export_marks/2, xa_ref_export_loop/4]).
+-export([xa_ref_len_idx_p/1, xa_ref_ctr_parts/2, xa_ref_talias_target_p/2, xa_ref_ctr_alias_entry/3, xa_ref_collect_ctr_aliases/3, xa_ref_ctr_acyclic_p/4, xa_ref_ctr_acyc_walk/6, xa_ref_ctr_acyc_type/7, xa_ref_ctr_acyc_push/2, xa_ref_ctr_prune/5, xa_ref_type_kids/2, xa_ref_spec_leaves/3, xa_ref_el_var/0, xa_ref_el_lam/5, xa_ref_ctr_uniq_chk/3, xa_ref_ctr_pred/6, xa_ref_ctr_type_pred/6, xa_ref_ctr_alias_pred/6, xa_ref_ctab_final/3, xa_ref_ctr_strip/3, xa_ref_ctr_strip_items/4, xa_ref_ctr_scan_p/1, xa_ref_ctr_scan_loop/2, xa_ref_ctr_scan_rec/2, xa_ref_ctr_used/2, xa_ref_ctr_helper/1, xa_ref_defines_p/2, xa_ref_ctr_add_helpers/1, xa_ref_ctr_helpers_for/4, xa_ref_wr_var/0, xa_ref_wr_kvar/0, xa_ref_wr_cvar/0, xa_ref_wr_parts/4, xa_ref_wr_static_key/1, xa_ref_wr_rec_field/2, xa_ref_wr_kind_ok_p/2, xa_ref_wr_bnd/2, xa_ref_wr_env_add/2, xa_ref_wr_recv/1, xa_ref_wr_recv_name/2, xa_ref_wr_unfuncall/2, xa_ref_wr_etype_go/5, xa_ref_wr_etype_ret/4, xa_ref_wr_let_bnd/3, xa_ref_wr_env_lets/4, xa_ref_wr_env_adds/3, xa_ref_wr_env_shadow/2, xa_ref_wr_items/3, xa_ref_wr_let_items/3, xa_ref_wr_letstar_items/4, xa_ref_wr_clause_items/4, xa_ref_wr_cond_items/3, xa_ref_wr_lam_items/2, xa_ref_wr_plan_bind/4, xa_ref_wr_plan_some/4, xa_ref_wr_plan_ifm/3, xa_ref_wr_plan/3, xa_ref_wr_call/2, xa_ref_wr_wrap/5, xa_ref_wr_rec_opt_fields/2, xa_ref_wr_rec_merge_pred/2, xa_ref_wr_wrap_rec_merge/5, xa_ref_wr_rec_dyn_pred/5, xa_ref_wr_rec_put/9, xa_ref_wr_fix/3, xa_ref_wr_recv_parts/4, xa_ref_wr_merge_fix/6, xa_ref_wr_fix_direct/4, xa_ref_wr_wrap_all/5, xa_ref_wr_eval/4, xa_ref_wr_pat_items/3, xa_ref_wr_pat_rec_items/3, xa_ref_wr_pat/4, xa_ref_wr_step/2, xa_ref_wr_cont/3, xa_ref_wr_any_ctr_p/4, xa_ref_wr_binders_p/2, xa_ref_wr_body/6, xa_ref_mark_lim/0, xa_ref_mark_clean_p/2, xa_ref_mark_err/1, xa_ref_chk_level/2, xa_ref_chk_levels/2, xa_ref_chk_mark/2, xa_ref_mark_top_type_p/1, xa_ref_chk_type_mark/3, xa_ref_mark_shape_p/1, xa_ref_foreign_raw/3, xa_ref_plain_ctr_target/1, xa_ref_foreign_resolve/4, xa_ref_foreign_levels/3, xa_ref_foreign_tabs/3, xa_ref_foreign_tnames/2, xa_ref_add_foreign/3, xa_ref_foreign_ctr_aliases/2, xa_ref_foreign_rec_aliases/2, xa_ref_foreign_split/5, xa_ref_build_tabs/3, xa_ref_lower_ctab/5, xa_ref_ctr_rec_set/5, xa_ref_ctr_reaches_p/6, xa_ref_chk_ctr_self/4, xa_ref_fv_chk_type_forms/2, xa_ref_fv_chk_type/4, xa_ref_own_mark/3, xa_ref_ctr_final_form/2, xa_ref_ctab_opt_p/3, xa_ref_export_marks/2, xa_ref_export_loop/4]).
 
 %% True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
 %% compound linear length expression headed by `+`, `-` or `*`.
@@ -568,10 +568,80 @@ xa_ref_ctr_helpers_for(Nms, Used, Forms, Acc) ->
 xa_ref_wr_var() ->
     '__xa_rv'.
 
-%% Container parts `(kind key-type elem-type)` a declared binder type denotes, peeling `(? ...)` and following
-%% container-alias chains; nil when the type is no container.
-xa_ref_wr_parts(Rawt, Rtab, Tnames) ->
-    xa_ref_ctr_parts(xa_ref_ctab_final(Rawt, Rtab, 0), Tnames).
+%% Key variable of a generated dynamic-key record write check; reserved in the `__xa_` namespace.
+xa_ref_wr_kvar() ->
+    '__xa_rk'.
+
+%% Receiver variable of a generated dynamic-key record write check; preserves left-to-right evaluation order.
+xa_ref_wr_cvar() ->
+    '__xa_rc'.
+
+%% Container or record parts a declared binder type denotes, peeling `(? ...)` and following container and record
+%% alias chains: `(kind key-type elem-type)` for containers, `("record" unique-p fields)` for records, or nil.
+xa_ref_wr_parts(Rawt, Rtab, Tnames, Tpset) ->
+    T1 = xa_ref_ctab_final(Rawt, Rtab, 0),
+    Cp = xa_ref_ctr_parts(T1, Tnames),
+    case (not (Cp =:= nil orelse Cp =:= [])) of
+        true -> Cp;
+        false ->
+            Rt = xa_ref_recal_tgt(T1, xa_ref_ratab(Rtab, Tnames), Tpset),
+            case (Rt =:= nil orelse Rt =:= []) of
+                true -> nil;
+                false ->
+                    Pr = xa_rec_parse(Rt),
+                    ["record", al_nth(3, Pr), xa_rec_p_fields(Pr)]
+            end
+    end.
+
+%% Canonical lowercase key string `":k"` of a quoted symbol key `(quote :k)`, or nil for any dynamic expression.
+xa_ref_wr_static_key(K) ->
+    case ((is_list(K) andalso K =/= []) andalso
+        al_truthy(xa_asm_proper_list_p(K)) andalso
+        (xa_list_len(K) =:= 2) andalso
+        is_atom(al_car(K)) andalso
+        (xa_ref_low(al_car(K)) =:= "quote") andalso
+        is_atom(al_nth(1, K)) andalso
+        (not al_null(al_nth(1, K)))) of
+        true -> xa_ref_low(al_nth(1, K));
+        false -> nil
+    end.
+
+%% Raw field type of record key `ks` in parsed `fields`, or nil when absent.
+xa_ref_wr_rec_field(Fields, Ks) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> nil;
+        false -> case (al_nth(0, al_car(Fields)) =:= Ks) of
+            true -> al_nth(2, al_car(Fields));
+            false -> xa_ref_wr_rec_field(al_cdr(Fields), Ks)
+        end
+    end.
+
+%% True when `parts` from `xa-ref-wr-parts` matches container/record propagation mode `mode`.
+xa_ref_wr_kind_ok_p(Parts, Mode) ->
+    case (Parts =:= nil orelse Parts =:= []) of
+        true -> nil;
+        false ->
+            K = al_nth(0, Parts),
+            case (Mode =:= "vec") of
+                true -> (K =:= "vec");
+                false -> case (Mode =:= "pvec") of
+                    true -> (K =:= "pvec");
+                    false -> case (Mode =:= "list") of
+                        true -> (K =:= "list");
+                        false -> case (Mode =:= "map") of
+                            true -> ((K =:= "map") orelse (K =:= "record"));
+                            false -> case (Mode =:= "put") of
+                                true -> ((K =:= "vec") orelse (K =:= "map") orelse (K =:= "record"));
+                                false -> case (Mode =:= "seq") of
+                                    true -> ((K =:= "vec") orelse (K =:= "pvec") orelse (K =:= "list"));
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
 
 %% Name a `let` / `let*` binding, `lambda` parameter or `bind` variable entry introduces (`x`, `(x T)`, `(x init)`,
 %% `((x T) init)`), with its declared type when the entry carries one: `(name . type-or-nil)`, or nil.
@@ -623,31 +693,242 @@ xa_ref_wr_recv(C) ->
         false -> C
     end.
 
-%% One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer names a tracked binder of
-%% `oenv` (directly or through `progn`) inherits that binder's declared type, so `(let ((ys xs)) ...)` keeps the
-%% write check; every other entry goes through `xa-ref-wr-bnd`.
-xa_ref_wr_let_bnd(B, Oenv) ->
-    Init = case ((is_list(B) andalso B =/= []) andalso
+%% Underlying binder symbol (or `c` itself) of a receiver expression for diagnostic messages, peeling `progn`,
+%% `__xa_contract_check`, generated dynamic-key `let`, and chained container/record update calls.
+xa_ref_wr_recv_name(C, Depth) ->
+    C1 = xa_ref_wr_recv(C),
+    case ((not (is_list(C1) andalso C1 =/= [])) orelse
+        (not al_truthy(xa_asm_proper_list_p(C1))) orelse
+        (Depth >= 32)) of
+        true -> C1;
+        false -> case (is_atom(al_car(C1)) andalso
+            (xa_ref_low(al_car(C1)) =:= "__xa_contract_check") andalso
+            al_pairp(al_cdr(C1))) of
+            true -> xa_ref_wr_recv_name(al_nth(1, C1), (Depth + 1));
+            false -> case (is_atom(al_car(C1)) andalso
+                (xa_ref_low(al_car(C1)) =:= "let") andalso
+                (xa_list_len(C1) =:= 3) andalso
+                al_pairp(al_nth(1, C1)) andalso
+                al_pairp(al_car(al_nth(1, C1))) andalso
+                (al_car(al_car(al_nth(1, C1))) =:= xa_ref_wr_cvar()) andalso
+                al_pairp(al_cdr(al_car(al_nth(1, C1))))) of
+                true -> xa_ref_wr_recv_name(al_nth(1, al_car(al_nth(1, C1))), (Depth + 1));
+                false -> case (is_atom(al_car(C1)) andalso
+                    (xa_ref_low(al_car(C1)) =:= "funcall") andalso
+                    al_pairp(al_cdr(C1))) of
+                    true -> xa_ref_wr_recv_name(al_cdr(C1), (Depth + 1));
+                    false -> case (is_atom(al_car(C1)) andalso
+                        al_pairp(al_cdr(C1)) andalso
+                        al_truthy(xa_str_in(
+                            xa_ref_low(al_car(C1)),
+                            "vec-set",
+                            "vec-push",
+                            "vec-append",
+                            "put",
+                            "map-put",
+                            "pvec-set",
+                            "pvec-push",
+                            "map-merge",
+                            "del",
+                            "map-remove",
+                            "at",
+                            "vec-ref",
+                            "pvec-ref",
+                            "get",
+                            "map-get",
+                            "car",
+                            "first",
+                            "cdr",
+                            "rest"
+                        ))) of
+                        true -> xa_ref_wr_recv_name(al_nth(1, C1), (Depth + 1));
+                        false -> C1
+                    end
+                end
+            end
+        end
+    end.
+
+%% Unwraps an unshadowed `(funcall fn args...)` call into `(fn args...)`, leaving every other form unchanged.
+xa_ref_wr_unfuncall(E, Env) ->
+    case ((is_list(E) andalso E =/= []) andalso
+        is_atom(al_car(E)) andalso
+        (xa_ref_low(al_car(E)) =:= "funcall") andalso
+        al_pairp(al_cdr(E)) andalso
+        is_atom(al_nth(1, E)) andalso
+        (not al_null(al_nth(1, E))) andalso
+        al_null(xa_sb_get_val("funcall", Env))) of
+        true -> al_cdr(E);
+        false -> E
+    end.
+
+%% Tail-recursive tracked-type resolver for receiver and `let` initializer expressions across `progn`,
+%% `__xa_contract_check`, chained writes, and container/record element reads; returns raw type or nil.
+xa_ref_wr_etype_go(E, Env, Cx, Depth, Kstk) ->
+    E1 = xa_ref_wr_recv(E),
+    case (Depth >= 32) of
+        true -> xa_ref_wr_etype_ret(nil, Env, Cx, Kstk);
+        false -> case (is_atom(E1) andalso (not (E1 =:= nil orelse E1 =:= []))) of
+            true -> Ty = xa_sb_get_val(xa_ref_low(E1), Env),
+            xa_ref_wr_etype_ret(
+                case ((Ty =:= nil orelse Ty =:= []) orelse (Ty =:= " ?sh")) of
+                    true -> nil;
+                    false -> Ty
+                end,
+                Env,
+                Cx,
+                Kstk
+            );
+            false -> case (not ((is_list(E1) andalso E1 =/= []) andalso
+                al_truthy(xa_asm_proper_list_p(E1)) andalso
+                is_atom(al_car(E1)))) of
+                true -> xa_ref_wr_etype_ret(nil, Env, Cx, Kstk);
+                false -> case ((xa_ref_low(al_car(E1)) =:= "__xa_contract_check") andalso al_pairp(al_cdr(E1))) of
+                    true -> xa_ref_wr_etype_go(al_nth(1, E1), Env, Cx, (Depth + 1), Kstk);
+                    false -> case ((xa_ref_low(al_car(E1)) =:= "let") andalso
+                        (xa_list_len(E1) =:= 3) andalso
+                        al_pairp(al_nth(1, E1)) andalso
+                        al_pairp(al_car(al_nth(1, E1))) andalso
+                        (al_car(al_car(al_nth(1, E1))) =:= xa_ref_wr_cvar()) andalso
+                        al_pairp(al_cdr(al_car(al_nth(1, E1))))) of
+                        true -> xa_ref_wr_etype_go(al_nth(1, al_car(al_nth(1, E1))), Env, Cx, (Depth + 1), Kstk);
+                        false -> Call = xa_ref_wr_unfuncall(E1, Env),
+                        Hs = xa_ref_low(al_car(Call)),
+                        N = xa_list_len(Call),
+                        Nd = (Depth + 1),
+                        case (not al_null(xa_sb_get_val(Hs, Env))) of
+                            true -> xa_ref_wr_etype_ret(nil, Env, Cx, Kstk);
+                            false -> case (((N =:= 4) andalso (Hs =:= "vec-set")) orelse ((N =:= 3) andalso (Hs =:= "vec-push"))) of
+                                true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([keep, "vec"], Kstk));
+                                false -> case (((N =:= 4) andalso (Hs =:= "pvec-set")) orelse ((N =:= 3) andalso (Hs =:= "pvec-push"))) of
+                                    true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([keep, "pvec"], Kstk));
+                                    false -> case ((N =:= 4) andalso (Hs =:= "put")) of
+                                        true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([keep, "put"], Kstk));
+                                        false -> case (((N =:= 4) andalso (Hs =:= "map-put")) orelse
+                                            ((N =:= 3) andalso al_truthy(xa_str_in(Hs, "del", "map-remove")))) of
+                                            true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([keep, "map"], Kstk));
+                                            false -> case ((N =:= 3) andalso (Hs =:= "vec-append")) of
+                                                true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([or2, "vec", al_nth(2, Call), Nd], Kstk));
+                                                false -> case ((N =:= 3) andalso (Hs =:= "map-merge")) of
+                                                    true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([or2, "map", al_nth(2, Call), Nd], Kstk));
+                                                    false -> case ((N =:= 3) andalso al_truthy(xa_str_in(Hs, "at", "vec-ref"))) of
+                                                        true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([elem, "seq"], Kstk));
+                                                        false -> case ((N =:= 3) andalso (Hs =:= "pvec-ref")) of
+                                                            true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([elem, "pvec"], Kstk));
+                                                            false -> case ((N =:= 2) andalso al_truthy(xa_str_in(Hs, "car", "first"))) of
+                                                                true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([elem, "list"], Kstk));
+                                                                false -> case ((N =:= 2) andalso al_truthy(xa_str_in(Hs, "cdr", "rest"))) of
+                                                                    true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([keep, "list"], Kstk));
+                                                                    false -> case ((N =:= 3) andalso al_truthy(xa_str_in(Hs, "get", "map-get"))) of
+                                                                        true -> xa_ref_wr_etype_go(al_nth(1, Call), Env, Cx, Nd, al_cons([get, al_nth(2, Call)], Kstk));
+                                                                        false -> xa_ref_wr_etype_ret(nil, Env, Cx, Kstk)
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Continuation worker of `xa-ref-wr-etype-go`, projecting container/record types through pending frames.
+xa_ref_wr_etype_ret(Ty, Env, Cx, Kstk) ->
+    case (Kstk =:= nil orelse Kstk =:= []) of
+        true -> Ty;
+        false ->
+            Fr = al_car(Kstk),
+            Rem = al_cdr(Kstk),
+            Tag = al_car(Fr),
+            Parts = case (Ty =:= nil orelse Ty =:= []) of
+                true -> nil;
+                false -> xa_ref_wr_parts(Ty, al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx))
+            end,
+            case (Tag =:= keep) of
+                true -> xa_ref_wr_etype_ret(
+                    case al_truthy(xa_ref_wr_kind_ok_p(Parts, al_nth(1, Fr))) of
+                        true -> Ty;
+                        false -> nil
+                    end,
+                    Env,
+                    Cx,
+                    Rem
+                );
+                false -> case (Tag =:= or2) of
+                    true -> case al_truthy(xa_ref_wr_kind_ok_p(Parts, al_nth(1, Fr))) of
+                        true -> xa_ref_wr_etype_ret(Ty, Env, Cx, Rem);
+                        false -> xa_ref_wr_etype_go(al_nth(2, Fr), Env, Cx, al_nth(3, Fr), al_cons([keep, al_nth(1, Fr)], Rem))
+                    end;
+                    false -> case (Tag =:= elem) of
+                        true -> xa_ref_wr_etype_ret(
+                            case al_truthy(xa_ref_wr_kind_ok_p(Parts, al_nth(1, Fr))) of
+                                true -> al_nth(2, Parts);
+                                false -> nil
+                            end,
+                            Env,
+                            Cx,
+                            Rem
+                        );
+                        false -> K = case (Parts =:= nil orelse Parts =:= []) of
+                            true -> "";
+                            false -> al_nth(0, Parts)
+                        end,
+                        case (K =:= "map") of
+                            true -> xa_ref_wr_etype_ret(al_nth(2, Parts), Env, Cx, Rem);
+                            false -> case (K =:= "record") of
+                                true -> Ks = xa_ref_wr_static_key(al_nth(1, Fr)),
+                                xa_ref_wr_etype_ret(
+                                    case (Ks =:= nil orelse Ks =:= []) of
+                                        true -> nil;
+                                        false -> xa_ref_wr_rec_field(al_nth(2, Parts), Ks)
+                                    end,
+                                    Env,
+                                    Cx,
+                                    Rem
+                                );
+                                false -> xa_ref_wr_etype_ret(nil, Env, Cx, Rem)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% One `let` binding `(nm init)` as a scope entry: an untyped binding whose initializer resolves to a tracked
+%% refined container/record type (directly, through `progn`, chained writes, or element/field reads) inherits that
+%% type; every other entry goes through `xa-ref-wr-bnd`.
+xa_ref_wr_let_bnd(B, Oenv, Cx) ->
+    Ty = case ((is_list(B) andalso B =/= []) andalso
         is_atom(al_car(B)) andalso
         al_pairp(al_cdr(B)) andalso
         al_null(al_cdr(al_cdr(B)))) of
-        true -> xa_ref_wr_recv(al_nth(1, B));
+        true -> xa_ref_wr_etype_go(al_nth(1, B), Oenv, Cx, 0, nil);
         false -> nil
     end,
-    Ty = case (is_atom(Init) andalso (not (Init =:= nil orelse Init =:= []))) of
-        true -> xa_sb_get_val(xa_ref_low(Init), Oenv);
-        false -> nil
-    end,
-    case ((Ty =:= nil orelse Ty =:= []) orelse (Ty =:= " ?sh")) of
+    case (Ty =:= nil orelse Ty =:= []) of
         true -> xa_ref_wr_bnd(B, true);
         false -> al_cons(al_car(B), Ty)
     end.
 
 %% Extends `env` with every binding of a parallel `let` list, initializers read in the outer scope `oenv`.
-xa_ref_wr_env_lets(Env, Bs, Oenv) ->
+xa_ref_wr_env_lets(Env, Bs, Oenv, Cx) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> Env;
-        false -> xa_ref_wr_env_lets(xa_ref_wr_env_add(Env, xa_ref_wr_let_bnd(al_car(Bs), Oenv)), al_cdr(Bs), Oenv)
+        false ->
+            xa_ref_wr_env_lets(
+                xa_ref_wr_env_add(Env, xa_ref_wr_let_bnd(al_car(Bs), Oenv, Cx)),
+                al_cdr(Bs),
+                Oenv,
+                Cx
+            )
     end.
 
 %% Extends the scope with every entry of a binding or parameter list.
@@ -716,7 +997,7 @@ xa_ref_wr_let_items(Bs, Env, Acc) ->
 
 %% Plan items of a sequential `let*` binding list: each initializer under the scope its predecessors extend;
 %% returns `(items . body-env)`.
-xa_ref_wr_letstar_items(Bs, Env, Acc) ->
+xa_ref_wr_letstar_items(Bs, Env, Cx, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> al_cons(lists:reverse(Acc), Env);
         false -> case al_null((is_list(Bs) andalso Bs =/= [])) of
@@ -726,12 +1007,14 @@ xa_ref_wr_letstar_items(Bs, Env, Acc) ->
                 (xa_list_len(al_car(Bs)) =:= 2)) of
                 true -> xa_ref_wr_letstar_items(
                     al_cdr(Bs),
-                    xa_ref_wr_env_add(Env, xa_ref_wr_let_bnd(al_car(Bs), Env)),
+                    xa_ref_wr_env_add(Env, xa_ref_wr_let_bnd(al_car(Bs), Env, Cx)),
+                    Cx,
                     al_cons([s, [al_cons(r, al_car(al_car(Bs))), [e, al_nth(1, al_car(Bs)), Env]]], Acc)
                 );
                 false -> xa_ref_wr_letstar_items(
                     al_cdr(Bs),
                     xa_ref_wr_env_add(Env, xa_ref_wr_bnd(al_car(Bs), true)),
+                    Cx,
                     al_cons(al_cons(r, al_car(Bs)), Acc)
                 )
             end
@@ -794,13 +1077,13 @@ xa_ref_wr_lam_items(X, Env) ->
 end)].
 
 %% Plan of the binding forms (`let`, `let*`, `par-let`, `lambda`, `bind`, `mv-let`) for the write-check walk.
-xa_ref_wr_plan_bind(X, Hs, Env) ->
+xa_ref_wr_plan_bind(X, Hs, Env, Cx) ->
     case (Hs =:= "lambda") of
         true -> xa_ref_wr_lam_items(X, Env);
         false -> case al_truthy(xa_str_in(Hs, "let", "par-let")) of
-            true -> [al_cons(r, al_car(X)) | al_cons([s, xa_ref_wr_let_items(al_nth(1, X), Env, nil)], xa_ref_wr_items(al_cdr(al_cdr(X)), xa_ref_wr_env_lets(Env, al_nth(1, X), Env), nil))];
+            true -> [al_cons(r, al_car(X)) | al_cons([s, xa_ref_wr_let_items(al_nth(1, X), Env, nil)], xa_ref_wr_items(al_cdr(al_cdr(X)), xa_ref_wr_env_lets(Env, al_nth(1, X), Env, Cx), nil))];
             false -> case (Hs =:= "let*") of
-                true -> R = xa_ref_wr_letstar_items(al_nth(1, X), Env, nil),
+                true -> R = xa_ref_wr_letstar_items(al_nth(1, X), Env, Cx, nil),
                 [al_cons(r, al_car(X)) | al_cons([s, al_car(R)], xa_ref_wr_items(al_cdr(al_cdr(X)), al_cdr(R), nil))];
                 false -> [al_cons(r, al_car(X)) | [al_cons(r, al_nth(1, X)) | al_cons([e, al_nth(2, X), Env], xa_ref_wr_items(al_cdr(al_cdr(al_cdr(X))), xa_ref_wr_env_adds(Env, al_nth(1, X), nil), nil))]]
             end
@@ -809,7 +1092,7 @@ xa_ref_wr_plan_bind(X, Hs, Env) ->
 
 %% Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
 %% then-branch while keeping the else-branch under the outer scope `env`.
-xa_ref_wr_plan_some(X, Hs, Env) ->
+xa_ref_wr_plan_some(X, Hs, Env, Cx) ->
     Bs0 = al_nth(1, X),
     Rest = al_cdr(al_cdr(X)),
     IsIf = (Hs =:= "if-some"),
@@ -829,10 +1112,10 @@ xa_ref_wr_plan_some(X, Hs, Env) ->
         is_atom(al_car(Bs0)) andalso
         al_truthy(xa_asm_proper_list_p(Bs0)) andalso
         (xa_list_len(Bs0) =:= 2)) of
-        true -> Benv = xa_ref_wr_env_add(Env, xa_ref_wr_let_bnd(Bs0, Env)),
+        true -> Benv = xa_ref_wr_env_add(Env, xa_ref_wr_let_bnd(Bs0, Env, Cx)),
         [al_cons(r, al_car(X)) | al_cons([s, [al_cons(r, al_car(Bs0)), [e, al_nth(1, Bs0), Env]]], xa_append_fast(xa_ref_wr_items(ThenEs, Benv, nil), xa_ref_wr_items(ElseEs, Env, nil)))];
         false -> case (is_list(Bs0) andalso Bs0 =/= []) of
-            true -> R = xa_ref_wr_letstar_items(Bs0, Env, nil),
+            true -> R = xa_ref_wr_letstar_items(Bs0, Env, Cx, nil),
             [al_cons(r, al_car(X)) | al_cons([s, al_car(R)], xa_append_fast(xa_ref_wr_items(ThenEs, al_cdr(R), nil), xa_ref_wr_items(ElseEs, Env, nil)))];
             false -> xa_ref_wr_items(X, Env, nil)
         end
@@ -862,7 +1145,7 @@ xa_ref_wr_plan_ifm(X, Hs, Env) ->
 
 %% Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
 %% walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
-xa_ref_wr_plan(X, Env) ->
+xa_ref_wr_plan(X, Env, Cx) ->
     Hs = case is_atom(al_car(X)) of
         true -> xa_ref_low(al_car(X));
         false -> ""
@@ -874,11 +1157,11 @@ xa_ref_wr_plan(X, Env) ->
             false -> case (al_truthy(xa_str_in(Hs, "let", "let*", "par-let", "lambda")) andalso
                 al_pairp(al_cdr(X)) andalso
                 al_pairp(al_cdr(al_cdr(X)))) of
-                true -> xa_ref_wr_plan_bind(X, Hs, Env);
+                true -> xa_ref_wr_plan_bind(X, Hs, Env, Cx);
                 false -> case (al_truthy(xa_str_in(Hs, "bind", "mv-let")) andalso (xa_list_len(X) >= 3)) of
-                    true -> xa_ref_wr_plan_bind(X, Hs, Env);
+                    true -> xa_ref_wr_plan_bind(X, Hs, Env, Cx);
                     false -> case (al_truthy(xa_str_in(Hs, "if-some", "when-some")) andalso (xa_list_len(X) >= 3)) of
-                        true -> xa_ref_wr_plan_some(X, Hs, Env);
+                        true -> xa_ref_wr_plan_some(X, Hs, Env, Cx);
                         false -> case (al_truthy(xa_str_in(Hs, "if-match", "when-match")) andalso (xa_list_len(X) >= 4)) of
                             true -> xa_ref_wr_plan_ifm(X, Hs, Env);
                             false -> case (al_truthy(xa_str_in(Hs, "match", "case")) andalso al_pairp(al_cdr(X))) of
@@ -902,6 +1185,13 @@ xa_ref_wr_plan(X, Env) ->
         end
     end.
 
+%% Re-attaches an outer `funcall` head when `fhead` is non-nil, returning `call` unchanged otherwise.
+xa_ref_wr_call(Fhead, Call) ->
+    case (Fhead =:= nil orelse Fhead =:= []) of
+        true -> Call;
+        false -> al_cons(Fhead, Call)
+    end.
+
 %% Wraps a written element `expr` in the `__xa_contract_check` marker testing it against `etype` (lowered to an
 %% active check under `--check-contracts`, to `expr` itself otherwise); unchanged when `etype` is unrefined.
 xa_ref_wr_wrap(Expr, Etype, Cx, Hs, Nm) ->
@@ -921,10 +1211,108 @@ xa_ref_wr_wrap(Expr, Etype, Cx, Hs, Nm) ->
             ]
     end.
 
+%% Copies parsed record `fields` with every field marked optional so `xa-rec-refine-fields` checks only present keys.
+xa_ref_wr_rec_opt_fields(Fields, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Fields),
+            xa_ref_wr_rec_opt_fields(al_cdr(Fields), al_cons([al_nth(0, F), nil, al_nth(2, F)], Acc))
+    end.
+
+%% Predicate checking every refined field of `fields` that is present on map `__xa_rv`, or nil when none is refined.
+xa_ref_wr_rec_merge_pred(Fields, Cx) ->
+    P = xa_rec_refine_fields(
+        xa_ref_wr_rec_opt_fields(Fields, nil),
+        xa_ref_wr_var(),
+        al_nth(0, Cx),
+        al_nth(1, Cx),
+        al_nth(2, Cx),
+        al_nth(3, Cx),
+        xa_ref_ratab(al_nth(0, Cx), al_nth(1, Cx)),
+        1,
+        nil
+    ),
+    case (P =:= nil orelse P =:= []) of
+        true -> nil;
+        false -> ['if', ['__xa_b_mapp', xa_ref_wr_var()], P, true]
+    end.
+
+%% Wraps a map merged into (or resulting from merging into) a refined record in a present-fields contract check.
+xa_ref_wr_wrap_rec_merge(Expr, Fields, Cx, Hs, Nm) ->
+    P = xa_ref_wr_rec_merge_pred(Fields, Cx),
+    case (P =:= nil orelse P =:= []) of
+        true -> Expr;
+        false ->
+            [
+                '__xa_contract_check',
+                Expr,
+                xa_ref_wr_var(),
+                P,
+                ("Contract violation: " ++ (Hs ++ (" entries merged into " ++ (al_str(Nm) ++ " failed refinement check"))))
+            ]
+    end.
+
+%% Conjunction checking written value `rv` against the refinement predicate of whichever field in `fields` matches
+%% dynamic key `rk`, or nil when no field in `fields` is refined.
+xa_ref_wr_rec_dyn_pred(Fields, Rk, Rv, Cx, Acc) ->
+    case (Fields =:= nil orelse Fields =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Fields),
+            R = xa_ref_type_pred(al_nth(2, F), Rv, al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx), al_nth(3, Cx)),
+            Gp = case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false -> ['or', ['__xa_b_not', ['__xa_b_equal', Rk, [quote, al_sym(al_nth(0, F))]]], al_cdr(R)]
+            end,
+            xa_ref_wr_rec_dyn_pred(al_cdr(Fields), Rk, Rv, Cx, xa_ref_conj(Acc, Gp))
+    end.
+
+%% Rewrites `(put r k v)` or `(map-put r k v)` on a refined record binder: static quoted keys check only the target
+%% field's type; dynamic keys bind receiver and key left-to-right and check `v` against any matching refined field.
+xa_ref_wr_rec_put(Node, Fhead, C, K, V, Fields, Rc, Hs, Cx) ->
+    Ks = xa_ref_wr_static_key(K),
+    case (not (Ks =:= nil orelse Ks =:= [])) of
+        true ->
+            Ft = xa_ref_wr_rec_field(Fields, Ks),
+            xa_ref_wr_call(
+                Fhead,
+                case (Ft =:= nil orelse Ft =:= []) of
+                    true -> Node;
+                    false -> [al_car(Node), C, K, xa_ref_wr_wrap(V, Ft, Cx, Hs, Rc)]
+                end
+            );
+        false ->
+            Dp = xa_ref_wr_rec_dyn_pred(Fields, xa_ref_wr_kvar(), xa_ref_wr_var(), Cx, nil),
+            case (Dp =:= nil orelse Dp =:= []) of
+                true -> xa_ref_wr_call(Fhead, Node);
+                false ->
+                    [
+                        'let',
+                        [[xa_ref_wr_cvar(), C], [xa_ref_wr_kvar(), K]],
+                        xa_ref_wr_call(
+                            Fhead,
+                            [
+                                al_car(Node),
+                                xa_ref_wr_cvar(),
+                                xa_ref_wr_kvar(),
+                                [
+                                    '__xa_contract_check',
+                                    V,
+                                    xa_ref_wr_var(),
+                                    Dp,
+                                    ("Contract violation: " ++ (Hs ++ (" element written into " ++ (al_str(Rc) ++ " failed refinement check"))))
+                                ]
+                            ]
+                        )
+                    ]
+            end
+    end.
+
 %% Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
 %% `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
-%% `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
-%% key and element are checked; every other node is returned unchanged.
+%% `(funcall vec-set ...)`, whose container or record is tracked in scope with a refined element/field type;
+%% every other node is returned unchanged.
 xa_ref_wr_fix(Node, Env, Cx) ->
     Hs = case ((is_list(Node) andalso Node =/= []) andalso is_atom(al_car(Node))) of
         true -> xa_ref_low(al_car(Node));
@@ -935,56 +1323,65 @@ xa_ref_wr_fix(Node, Env, Cx) ->
         is_atom(al_nth(1, Node)) andalso
         (not al_null(al_nth(1, Node))) andalso
         al_null(xa_sb_get_val("funcall", Env))) of
-        true -> al_cons(al_car(Node), xa_ref_wr_fix_direct(al_cdr(Node), Env, Cx));
-        false -> xa_ref_wr_fix_direct(Node, Env, Cx)
+        true -> xa_ref_wr_fix_direct(al_cdr(Node), al_car(Node), Env, Cx);
+        false -> xa_ref_wr_fix_direct(Node, nil, Env, Cx)
     end.
 
-%% Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+%% Looks up the container or record parts of receiver expression `c` in scope `env`, returning `(name . parts)` or nil.
 xa_ref_wr_recv_parts(C, Hs, Env, Cx) ->
-    Rc = xa_ref_wr_recv(C),
-    Ty = case (is_atom(Rc) andalso
-        (not (Rc =:= nil orelse Rc =:= [])) andalso
-        al_null(xa_sb_get_val(Hs, Env))) of
-        true -> xa_sb_get_val(xa_ref_low(Rc), Env);
-        false -> nil
-    end,
-    case ((Ty =:= nil orelse Ty =:= []) orelse (Ty =:= " ?sh")) of
+    case (not al_null(xa_sb_get_val(Hs, Env))) of
         true -> nil;
-        false -> al_cons(Rc, xa_ref_wr_parts(Ty, al_nth(0, Cx), al_nth(1, Cx)))
+        false ->
+            Ty = xa_ref_wr_etype_go(C, Env, Cx, 0, nil),
+            case (Ty =:= nil orelse Ty =:= []) of
+                true -> nil;
+                false -> al_cons(xa_ref_wr_recv_name(C, 0), xa_ref_wr_parts(Ty, al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx)))
+            end
     end.
 
 %% Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
-%% refined binder of matching container kind `want` (`"vec"` or `"map"`).
-xa_ref_wr_merge_fix(Node, Hs, Want, Env, Cx) ->
+%% refined container or record of matching kind `want` (`"vec"` or `"map"`).
+xa_ref_wr_merge_fix(Node, Fhead, Hs, Want, Env, Cx) ->
     A = al_nth(1, Node),
     B = al_nth(2, Node),
     Pa = xa_ref_wr_recv_parts(A, Hs, Env, Cx),
     Pb = xa_ref_wr_recv_parts(B, Hs, Env, Cx),
-    AOk = ((not (Pa =:= nil orelse Pa =:= [])) andalso
-        (not al_null(al_cdr(Pa))) andalso
-        (al_nth(0, al_cdr(Pa)) =:= Want)),
-    BOk = ((not (Pb =:= nil orelse Pb =:= [])) andalso
-        (not al_null(al_cdr(Pb))) andalso
-        (al_nth(0, al_cdr(Pb)) =:= Want)),
-    case (al_truthy(AOk) andalso al_truthy(BOk)) of
-        true -> [
-            al_car(Node),
-            xa_ref_wr_wrap_all(A, al_cdr(Pb), Cx, Hs, al_car(Pb)),
-            xa_ref_wr_wrap_all(B, al_cdr(Pa), Cx, Hs, al_car(Pa))
-        ];
-        false -> case al_truthy(AOk) of
-            true -> [al_car(Node), A, xa_ref_wr_wrap_all(B, al_cdr(Pa), Cx, Hs, al_car(Pa))];
-            false -> case al_truthy(BOk) of
-                true -> [al_car(Node), xa_ref_wr_wrap_all(A, al_cdr(Pb), Cx, Hs, al_car(Pb)), B];
-                false -> Node
-            end
+    Ak = case ((not (Pa =:= nil orelse Pa =:= [])) andalso (not al_null(al_cdr(Pa)))) of
+        true -> al_nth(0, al_cdr(Pa));
+        false -> ""
+    end,
+    Bk = case ((not (Pb =:= nil orelse Pb =:= [])) andalso (not al_null(al_cdr(Pb)))) of
+        true -> al_nth(0, al_cdr(Pb));
+        false -> ""
+    end,
+    ARec = ((Want =:= "map") andalso (Ak =:= "record")),
+    BRec = ((Want =:= "map") andalso (Bk =:= "record")),
+    AOk = (Ak =:= Want),
+    BOk = (Bk =:= Want),
+    B1 = case al_truthy(AOk) of
+        true -> xa_ref_wr_wrap_all(B, al_cdr(Pa), Cx, Hs, al_car(Pa));
+        false -> case al_truthy(ARec) of
+            true -> xa_ref_wr_wrap_rec_merge(B, al_nth(2, al_cdr(Pa)), Cx, Hs, al_car(Pa));
+            false -> B
         end
+    end,
+    A1 = case al_truthy(BOk) of
+        true -> xa_ref_wr_wrap_all(A, al_cdr(Pb), Cx, Hs, al_car(Pb));
+        false -> case (al_truthy(BRec) andalso al_truthy(al_nth(1, al_cdr(Pb)))) of
+            true -> xa_ref_wr_wrap_rec_merge(A, al_nth(2, al_cdr(Pb)), Cx, Hs, al_car(Pb));
+            false -> A
+        end
+    end,
+    Call = xa_ref_wr_call(Fhead, [al_car(Node), A1, B1]),
+    case (al_truthy(BRec) andalso al_null(al_nth(1, al_cdr(Pb)))) of
+        true -> xa_ref_wr_wrap_rec_merge(Call, al_nth(2, al_cdr(Pb)), Cx, Hs, al_car(Pb));
+        false -> Call
     end.
 
-%% `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-%% container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-%% see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
-xa_ref_wr_fix_direct(Node, Env, Cx) ->
+%% `xa-ref-wr-fix` of a direct call node (or the callee-and-arguments tail of `(funcall ...)` when `fhead` is non-nil):
+%% checks writes into any tracked refined container or record (directly, through `progn`, `let` aliases, chained
+%% writes, or element/field reads).
+xa_ref_wr_fix_direct(Node, Fhead, Env, Cx) ->
     Hs = case ((is_list(Node) andalso Node =/= []) andalso is_atom(al_car(Node))) of
         true -> xa_ref_low(al_car(Node));
         false -> ""
@@ -1004,11 +1401,11 @@ xa_ref_wr_fix_direct(Node, Env, Cx) ->
         false -> 0
     end,
     case ((N =:= 3) andalso (Hs =:= "vec-append")) of
-        true -> xa_ref_wr_merge_fix(Node, Hs, "vec", Env, Cx);
+        true -> xa_ref_wr_merge_fix(Node, Fhead, Hs, "vec", Env, Cx);
         false -> case ((N =:= 3) andalso (Hs =:= "map-merge")) of
-            true -> xa_ref_wr_merge_fix(Node, Hs, "map", Env, Cx);
+            true -> xa_ref_wr_merge_fix(Node, Fhead, Hs, "map", Env, Cx);
             false -> case (N =< 2) of
-                true -> Node;
+                true -> xa_ref_wr_call(Fhead, Node);
                 false -> C = al_nth(1, Node),
                 Rp = xa_ref_wr_recv_parts(C, Hs, Env, Cx),
                 Rc = case (Rp =:= nil orelse Rp =:= []) of
@@ -1024,21 +1421,39 @@ xa_ref_wr_fix_direct(Node, Env, Cx) ->
                     false -> al_nth(0, Parts)
                 end,
                 case ((N =:= 4) andalso (Kind =:= "vec") andalso al_truthy(xa_str_in(Hs, "vec-set", "put"))) of
-                    true -> [al_car(Node), C, al_nth(2, Node), xa_ref_wr_wrap(al_nth(3, Node), al_nth(2, Parts), Cx, Hs, Rc)];
+                    true -> xa_ref_wr_call(
+                        Fhead,
+                        [al_car(Node), C, al_nth(2, Node), xa_ref_wr_wrap(al_nth(3, Node), al_nth(2, Parts), Cx, Hs, Rc)]
+                    );
                     false -> case ((N =:= 3) andalso (Kind =:= "vec") andalso (Hs =:= "vec-push")) of
-                        true -> [al_car(Node), C, xa_ref_wr_wrap(al_nth(2, Node), al_nth(2, Parts), Cx, Hs, Rc)];
+                        true -> xa_ref_wr_call(
+                            Fhead,
+                            [al_car(Node), C, xa_ref_wr_wrap(al_nth(2, Node), al_nth(2, Parts), Cx, Hs, Rc)]
+                        );
                         false -> case ((N =:= 4) andalso (Kind =:= "map") andalso al_truthy(xa_str_in(Hs, "put", "map-put"))) of
-                            true -> [
-                                al_car(Node),
-                                C,
-                                xa_ref_wr_wrap(al_nth(2, Node), al_nth(1, Parts), Cx, Hs, Rc),
-                                xa_ref_wr_wrap(al_nth(3, Node), al_nth(2, Parts), Cx, Hs, Rc)
-                            ];
-                            false -> case ((N =:= 4) andalso (Kind =:= "pvec") andalso (Hs =:= "pvec-set")) of
-                                true -> [al_car(Node), C, al_nth(2, Node), xa_ref_wr_wrap(al_nth(3, Node), al_nth(2, Parts), Cx, Hs, Rc)];
-                                false -> case ((N =:= 3) andalso (Kind =:= "pvec") andalso (Hs =:= "pvec-push")) of
-                                    true -> [al_car(Node), C, xa_ref_wr_wrap(al_nth(2, Node), al_nth(2, Parts), Cx, Hs, Rc)];
-                                    false -> Node
+                            true -> xa_ref_wr_call(
+                                Fhead,
+                                [
+                                    al_car(Node),
+                                    C,
+                                    xa_ref_wr_wrap(al_nth(2, Node), al_nth(1, Parts), Cx, Hs, Rc),
+                                    xa_ref_wr_wrap(al_nth(3, Node), al_nth(2, Parts), Cx, Hs, Rc)
+                                ]
+                            );
+                            false -> case ((N =:= 4) andalso (Kind =:= "record") andalso al_truthy(xa_str_in(Hs, "put", "map-put"))) of
+                                true -> xa_ref_wr_rec_put(Node, Fhead, C, al_nth(2, Node), al_nth(3, Node), al_nth(2, Parts), Rc, Hs, Cx);
+                                false -> case ((N =:= 4) andalso (Kind =:= "pvec") andalso (Hs =:= "pvec-set")) of
+                                    true -> xa_ref_wr_call(
+                                        Fhead,
+                                        [al_car(Node), C, al_nth(2, Node), xa_ref_wr_wrap(al_nth(3, Node), al_nth(2, Parts), Cx, Hs, Rc)]
+                                    );
+                                    false -> case ((N =:= 3) andalso (Kind =:= "pvec") andalso (Hs =:= "pvec-push")) of
+                                        true -> xa_ref_wr_call(
+                                            Fhead,
+                                            [al_car(Node), C, xa_ref_wr_wrap(al_nth(2, Node), al_nth(2, Parts), Cx, Hs, Rc)]
+                                        );
+                                        false -> xa_ref_wr_call(Fhead, Node)
+                                    end
                                 end
                             end
                         end
@@ -1070,7 +1485,7 @@ xa_ref_wr_eval(X, Env, Cx, Kstk) ->
         true -> xa_ref_wr_cont(X, Cx, Kstk);
         false -> case (is_atom(al_car(X)) andalso al_truthy(xa_str_in(xa_ref_low(al_car(X)), "quote", "quasiquote"))) of
             true -> xa_ref_wr_cont(X, Cx, Kstk);
-            false -> xa_ref_wr_step(Cx, al_cons([n, xa_ref_wr_plan(X, Env), nil, Env, nil], Kstk))
+            false -> xa_ref_wr_step(Cx, al_cons([n, xa_ref_wr_plan(X, Env, Cx), nil, Env, nil], Kstk))
         end
     end.
 
@@ -1193,15 +1608,15 @@ xa_ref_wr_cont(V, Cx, Kstk) ->
             )
     end.
 
-%% True when a definition's parameters declare a container type, the cheap gate for the write-check walk.
-xa_ref_wr_any_ctr_p(Ps, Rtab, Tnames) ->
+%% True when a definition's parameters declare a container or record type, the cheap gate for the write-check walk.
+xa_ref_wr_any_ctr_p(Ps, Rtab, Tnames, Tpset) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> nil;
         false -> case (al_pairp(al_car(Ps)) andalso
             al_pairp(al_cdr(al_car(Ps))) andalso
-            (not al_null(xa_ref_wr_parts(al_nth(1, al_car(Ps)), Rtab, Tnames)))) of
+            (not al_null(xa_ref_wr_parts(al_nth(1, al_car(Ps)), Rtab, Tnames, Tpset)))) of
             true -> true;
-            false -> xa_ref_wr_any_ctr_p(al_cdr(Ps), Rtab, Tnames)
+            false -> xa_ref_wr_any_ctr_p(al_cdr(Ps), Rtab, Tnames, Tpset)
         end
     end.
 
@@ -1236,7 +1651,8 @@ xa_ref_wr_binders_p(Stk, N) ->
 
 %% Write-check walk of one definition body (a list of forms) under the scope of its raw parameter list `ps`.
 xa_ref_wr_body(Body, Ps, Rtab, Tnames, Tpset, Ctx) ->
-    case (al_null(xa_ref_wr_any_ctr_p(Ps, Rtab, Tnames)) andalso al_null(xa_ref_wr_binders_p([Body], 0))) of
+    case (al_null(xa_ref_wr_any_ctr_p(Ps, Rtab, Tnames, Tpset)) andalso
+        al_null(xa_ref_wr_binders_p([Body], 0))) of
         true -> Body;
         false -> xa_ref_wr_eval(Body, xa_ref_wr_env_adds(nil, Ps, nil), [Rtab, Tnames, Tpset, Ctx], nil)
     end.
