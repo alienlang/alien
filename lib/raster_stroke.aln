@@ -661,35 +661,41 @@
                                                    (fx- nsegs 1) tx0 ty0 ok0)))
              (emit-stroke-subs! (cdr subs) ebuf ecap hw cap join mlim)))))))
 
-  ;; Single-pass #505-BCE bounding-box scan finalizing a direct stroke edge buffer into rp/Edges,
-  ;; populating header bbox slots data[1..4].
+  ;; Single-pass #505-BCE bounding-box and finiteness scan finalizing a direct stroke edge buffer into rp/Edges,
+  ;; populating header bbox slots data[1..4] and rejecting non-finite coordinates via NaN-sticky nf.
   (def- stroke-bbox-loop ((ebuf !f64-vec) (cnt i64) (i i64) (end i64)
-                          (mnx f64) (mny f64) (mxx f64) (mxy f64)) -> rp/Edges
+                          (mnx f64) (mny f64) (mxx f64) (mxy f64) (nf f64)) -> (res/Result rp/Edges str)
     (if (fx>= i end)
-      (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 4 mxy)))
-        (rp/make-edges ebuf cnt mnx mny mxx mxy))
+      (if (f64= nf 0.0)
+        (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
+               ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
+               ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx))
+               ((ebuf !f64-vec) (f64-vec-set ebuf 4 mxy)))
+          (res/Ok (rp/make-edges ebuf cnt mnx mny mxx mxy)))
+        (res/Err "raster: stroke coordinate overflow"))
       (let* ((x0 (f64-vec-ref ebuf i)) (y0 (f64-vec-ref ebuf (fx+ i 1)))
              (x1 (f64-vec-ref ebuf (fx+ i 2))) (y1 (f64-vec-ref ebuf (fx+ i 3)))
              (lox (if (f64< x0 x1) x0 x1)) (hix (if (f64> x0 x1) x0 x1))
-             (loy (if (f64< y0 y1) y0 y1)) (hiy (if (f64> y0 y1) y0 y1)))
+             (loy (if (f64< y0 y1) y0 y1)) (hiy (if (f64> y0 y1) y0 y1))
+             (nf1 (f64+ nf (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- x1 x1) (f64- y1 y1))))))
         (stroke-bbox-loop ebuf cnt (fx+ i 4) end
                           (if (f64< mnx lox) mnx lox) (if (f64< mny loy) mny loy)
-                          (if (f64> mxx hix) mxx hix) (if (f64> mxy hiy) mxy hiy)))))
+                          (if (f64> mxx hix) mxx hix) (if (f64> mxy hiy) mxy hiy)
+                          nf1))))
 
-  ;; Finalizes a direct stroke edge buffer, reporting Err if the max-edges ceiling was exceeded.
+  ;; Finalizes a direct stroke edge buffer, reporting Err if edge limits or coordinate finiteness were exceeded.
   (def- finish-stroke-edges ((ebuf !f64-vec)) -> (res/Result rp/Edges str)
     (let ((cnt (f64->int (f64-vec-ref ebuf 0))))
       (cond
         ((fx< cnt 0) (res/Err "raster: stroke edges exceed limit"))
         ((fx= cnt 0) (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0)))
-        (t (let ((x0 (f64-vec-ref ebuf 5)) (y0 (f64-vec-ref ebuf 6))
-                 (x1 (f64-vec-ref ebuf 7)) (y1 (f64-vec-ref ebuf 8)))
-             (res/Ok (stroke-bbox-loop ebuf cnt 9 (fx+ 5 (fxshl cnt 2))
-                                       (if (f64< x0 x1) x0 x1) (if (f64< y0 y1) y0 y1)
-                                       (if (f64> x0 x1) x0 x1) (if (f64> y0 y1) y0 y1))))))))
+        (t (let* ((x0 (f64-vec-ref ebuf 5)) (y0 (f64-vec-ref ebuf 6))
+                  (x1 (f64-vec-ref ebuf 7)) (y1 (f64-vec-ref ebuf 8))
+                  (nf0 (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- x1 x1) (f64- y1 y1)))))
+             (stroke-bbox-loop ebuf cnt 9 (fx+ 5 (fxshl cnt 2))
+                               (if (f64< x0 x1) x0 x1) (if (f64< y0 y1) y0 y1)
+                               (if (f64> x0 x1) x0 x1) (if (f64> y0 y1) y0 y1)
+                               nf0))))))
 
   ;; Expands path p into a fillable Path representing its stroked outline (caps, joins, dashes).
   (def stroke-path ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Path str)
