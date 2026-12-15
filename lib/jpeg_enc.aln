@@ -1829,11 +1829,7 @@
            (fast444-ok (and (not opt) (fx= (enccfg-dri cfg) 0) (fx>= (enccfg-max-out cfg) 4096) (eq sub 'y444))))
       (cond
         ((or (and geom-ok (not opt)) fast444-ok) (encode-fast-direct cfg))
-        ((and geom-ok opt)
-         (if (and (fx<= (enccfg-mcu-cols cfg) 16) (fx<= (enccfg-mcu-rows cfg) 16)
-                  (fx<= (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg)) 64))
-           (with-arena (encode-opt-direct cfg))
-           (encode-opt-direct cfg)))
+        ((and geom-ok opt) (encode-opt-direct cfg))
         (t (res/Err "")))))
 
   ;; Band-tokenized portable JPEG encoder for bounded images when R5 direct encoding is inapplicable.
@@ -1929,8 +1925,8 @@
                                       dri max-out zz (fdct/build-cat-lut)
                                       q0 r0 q1 r1 qp0 qp1)))))))))
 
-  ;; Encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream with explicit JpegEncOpts.
-  (def jpeg-encode-opts ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
+  ;; Validates config and encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream.
+  (def- encode-opts-inner ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
     (match (validate-cfg im opts)
       ((res/Err e) (res/Err e))
       ((res/Ok cfg)
@@ -1940,8 +1936,7 @@
            ((res/Err e0)
             (if (fx> (len e0) 0)
               (res/Err e0)
-              (let* ((tot (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg)))
-                     (sub (enccfg-sub cfg))
+              (let* ((tot (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg))) (sub (enccfg-sub cfg))
                      (blk-per-mcu (cond ((eq sub 'y420) 6) ((eq sub 'y444) 3) (t 1)))
                      (worst-tok-bytes (fx* tot (fx+ (fx* blk-per-mcu 256) 4))))
                 (if (and (fx<= tot 65536) (fx>= (enccfg-max-out cfg) 65536) (fx<= worst-tok-bytes 33554432))
@@ -1954,6 +1949,13 @@
                          (emit-jpeg cfg (huffset-dc0 hts) (huffset-ac0 hts) (huffset-dc1 hts) (huffset-ac1 hts) strip)))
                       (let (((h0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 1168 0) 132 (enccfg-dri cfg)) 133 tot)))
                         (pass1-and-emit! cfg 0 0 strip h0)))))))))))))
+
+  ;; Encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream with explicit JpegEncOpts.
+  (def jpeg-encode-opts ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
+    (let ((w (img/image-width im)) (h (img/image-height im)))
+      (if (and (fx> w 0) (fx<= w 256) (fx> h 0) (fx<= h 256) (fx<= (fx* w h) 16384))
+        (with-arena (encode-opts-inner im opts))
+        (encode-opts-inner im opts))))
 
   ;; Encodes an 8-bit Gray8 or RGB8 Image using quality (1..100), 'auto subsampling, and 2-pass Huffman optimization.
   (def jpeg-encode ((im img/Image) (quality i64)) -> (res/Result str str)
