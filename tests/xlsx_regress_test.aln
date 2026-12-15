@@ -6,6 +6,7 @@
 (import xlsx_types :as xt)
 (import xlsx_write :as xw)
 (import xlsx_formula :as xf)
+(import xlsx_formula_parse :as xfp)
 (import xlsx_xml_stream :as xxs)
 (import archive :as arc)
 (import result :as r)
@@ -436,13 +437,38 @@
               (t (error (cat "unknown tag: " tag))))))
     (if ok (cat "PASS:" tag) (error (cat "FAIL:" tag)))))
 
-;; Run all 14 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
+;; Regression: slice bounds in xlsx-parse-{i64,f64}-slice, strict ISO date syntax, and cross-sheet 3D range rejection.
+(def- test-slice-iso-cross-sheet () -> bool !io
+  (let ((i64-oob (bind (_v ok) (xt/xlsx-parse-i64-slice "123" 0 10) ok))
+        (i64-neg (bind (_v ok) (xt/xlsx-parse-i64-slice "123" -1 2) ok))
+        (f64-oob (bind (_v ok) (xt/xlsx-parse-f64-slice "1.5" 0 10) ok))
+        (f64-neg (bind (_v ok) (xt/xlsx-parse-f64-slice "1.5" -1 2) ok)))
+    (and
+      (chk "xlsx-parse-i64-slice rejects OOB and negative start" (and (not i64-oob) (not i64-neg)))
+      (chk "xlsx-parse-f64-slice rejects OOB and negative start" (and (not f64-oob) (not f64-neg)))
+      (chk "xlsx-parse-iso-date rejects signed fields, trailing garbage, and truncated time"
+           (and (r/none-p (xt/xlsx-parse-iso-date "2024-+1-+2" nil))
+                (r/none-p (xt/xlsx-parse-iso-date "2024-01-02GARBAGE" nil))
+                (r/none-p (xt/xlsx-parse-iso-date "2024-01-02T12:34" nil))
+                (r/none-p (xt/xlsx-parse-iso-date "2024-01-02T12:34:56." nil))
+                (r/some-p (xt/xlsx-parse-iso-date "2024-01-02" nil))
+                (r/some-p (xt/xlsx-parse-iso-date "2024-01-02T12:34:56" nil))
+                (r/some-p (xt/xlsx-parse-iso-date "2024-01-02T12:34:56.500Z" nil))))
+      (chk "xlsx-parse-formula-ast rejects cross-sheet 3D ranges and allows same-sheet ranges"
+           (and (r/err-p (xfp/xlsx-parse-formula-ast "Sheet1!A1:Sheet2!B2" 32))
+                (r/err-p (xfp/xlsx-parse-formula-ast "A1:Sheet2!B2" 32))
+                (r/err-p (xfp/xlsx-parse-formula-ast "'Sheet 1'!A1:'Sheet 2'!B2" 32))
+                (r/ok-p (xfp/xlsx-parse-formula-ast "Sheet1!A1:sheet1!B2" 32))
+                (r/ok-p (xfp/xlsx-parse-formula-ast "'Sheet 1'!A1:'sheet 1'!B2" 32)))))))
+
+;; Run all 15 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
 (def- run-all ((tscale i64)) -> str (!io !try)
   (let* ((r1 (test-c1)) (r2 (test-c2)) (r3 (test-h1)) (r4 (test-h2 tscale))
          (r5 (test-h3)) (r6 (test-h4)) (r7 (test-h5 tscale)) (r8 (test-m2))
          (r9 (test-m3)) (r10 (test-m4)) (r11 (test-m5)) (r12 (test-m7))
-         (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale)))
-    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14)
+         (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale))
+         (r15 (test-slice-iso-cross-sheet)))
+    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15)
       "ALL_TESTS_PASSED"
       (error "REGRESSION_SUITE_FAILED"))))
 

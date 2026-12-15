@@ -131,6 +131,9 @@
     (assert-true "str repeat rejects NaN" (raises-with-p (lambda () (s/repeat "a" (/ 0.0 0.0))) "integer"))
     (assert-true "str pad-left rejects >64MiB upfront" (raises-with-p (lambda () (s/pad-left "x" 67108865 " ")) "exceeds maximum"))
     (assert-true "str pad-right rejects NaN" (raises-with-p (lambda () (s/pad-right "x" (/ 0.0 0.0) " ")) "integer"))
+    (assert-true "str trunc rejects float max-len" (raises-with-p (lambda () (s/trunc "abcdef" 2.5 ".")) "integer"))
+    (assert-true "str trunc rejects NaN max-len" (raises-with-p (lambda () (s/trunc "abcdef" (/ 0.0 0.0) ".")) "integer"))
+    (assert-equal "str trunc valid int works" "ab." (s/trunc "abcdef" 3 "."))
     "ALL_TESTS_PASSED"))
 
 ;; Entry point for the raising-path regression suite.

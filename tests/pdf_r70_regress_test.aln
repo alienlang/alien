@@ -431,7 +431,22 @@
                     (check "R576 ASCIIHex odd final digit over max-out" "pdf: decoded stream exceeds limit"
                            (lambda () -> str (match (pf/asciihex-decode "414" 1) ((r/Ok s) s) ((r/Err e) e))) b)
                     (check "R576 ASCIIHex negative max-out" "pdf: decoded stream exceeds limit"
-                           (lambda () -> str (match (pf/asciihex-decode "" -1) ((r/Ok s) s) ((r/Err e) e))) b)))
+                           (lambda () -> str (match (pf/asciihex-decode "" -1) ((r/Ok s) s) ((r/Err e) e))) b)
+                    (check "pdf_obj 18-digit integer 999999999999999990 exact" "999999999999999990"
+                           (lambda () -> str (match (po/parse-object "999999999999999990")
+                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) b)
+                    (check "pdf_obj negative 18-digit integer -999999999999999990 exact" "-999999999999999990"
+                           (lambda () -> str (match (po/parse-object "-999999999999999990")
+                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) b)
+                    (check "pdf_obj 19-digit integer saturates to 10^18 - 1" "999999999999999999"
+                           (lambda () -> str (match (po/parse-object "1000000000000000000")
+                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) b)
+                    (check "pdf_obj number-token rejects out-of-bounds and negative offsets" "OK"
+                           (lambda () -> str (if (and (not (po/number-token "1" 10 20))
+                                                      (not (po/number-token "1" -1 1))
+                                                      (not (po/number-token "1" 0 5))
+                                                      (po/number-token "1" 0 1))
+                                               "OK" "BAD")) b)))
          (ok (count-true all 0)))
     (if (fx= ok (length all)) (cat "PDF_R70_OK ALL_TESTS_PASSED cases=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " R70 cases"))))
 
