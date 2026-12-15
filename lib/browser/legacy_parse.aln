@@ -251,7 +251,7 @@
   (def- fp-void-tag? ((tg str)) -> bool
     (or (equal tg "br") (equal tg "hr") (equal tg "img")))
 
-  ;; Exact single-atom selector grammar matching `rules-simple-only?` (no combinators, no internal ws, no compound selectors, tracks quotes in {...}).
+  ;; Exact single-atom selector grammar matching `rules-simple-only?` (CSS Syntax 4.3.10 ASCII idents; rejects comments/nesting).
   (def- fp-css-atom-ok? ((s str) (i i64) (end i64)) -> bool
     (let* ((a (fp-skip-ws s i end))
            (b (let ((e0 end)) (if (and (fx> e0 a) (_cu/ws?-2 (byte s (fx- e0 1)))) (fp-trim-r s e0 a) e0))))
@@ -260,11 +260,26 @@
         ((and (fx= (fx- b a) 1) (fx= (byte s a) 42)) t)
         (t
          (let ((st (if (or (fx= (byte s a) 46) (fx= (byte s a) 35)) (fx+ a 1) a)))
-           (and (fx< st b) (fp-css-id-ok? s st b)))))))
+           (fp-css-ident-ok? s st b))))))
 
   (def- fp-trim-r ((s str) (i i64) (lo i64)) -> i64
     (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (fp-trim-r s (fx- i 1) lo) i))
 
+  ;; True when ASCII byte b may start a plain CSS identifier (a-z, A-Z, _).
+  (def- fp-css-id-start? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; True when s[i, end) is a valid plain ASCII CSS identifier per CSS Syntax 4.3.10.
+  (def- fp-css-ident-ok? ((s str) (i i64) (end i64)) -> bool
+    (and (fx< i end)
+         (let ((b0 (byte s i)))
+           (if (fx= b0 45)
+             (and (fx< (fx+ i 1) end)
+                  (let ((b1 (byte s (fx+ i 1))))
+                    (and (or (fp-css-id-start? b1) (fx= b1 45)) (fp-css-id-ok? s (fx+ i 2) end))))
+             (and (fp-css-id-start? b0) (fp-css-id-ok? s (fx+ i 1) end))))))
+
+  ;; True when every byte in s[i, end) is a plain ASCII CSS identifier continuation character.
   (def- fp-css-id-ok? ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end) t
       (let ((b (byte s i)))
@@ -272,6 +287,7 @@
                 (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))
           (fp-css-id-ok? s (fx+ i 1) end) nil))))
 
+  ;; True iff stylesheet css[i, n) contains only flat simple-atom rules (bails on CSS comments `/*` or nested `{`).
   (def- fp-css-simple-only? ((css str) (i i64) (n i64) (in-blk bool) (q i64) (sel-st i64)) -> bool
     (if (fx>= i n)
       (and (not in-blk) (fx= q 0) (fx>= (fp-skip-ws css sel-st n) n))
@@ -283,9 +299,12 @@
               (cond ((and (fx= b 92) (fx< (fx+ i 1) n)) (fp-css-simple-only? css (fx+ i 2) n t q sel-st))
                     ((fx= b q) (fp-css-simple-only? css (fx+ i 1) n t 0 sel-st))
                     (t (fp-css-simple-only? css (fx+ i 1) n t q sel-st))))
+             ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte css (fx+ i 1)) 42)) nil)
+             ((fx= b 123) nil)
              ((or (fx= b 34) (fx= b 39)) (fp-css-simple-only? css (fx+ i 1) n t b sel-st))
              ((fx= b 125) (fp-css-simple-only? css (fx+ i 1) n nil 0 (fx+ i 1)))
              (t (fp-css-simple-only? css (fx+ i 1) n t 0 sel-st))))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte css (fx+ i 1)) 42)) nil)
           ((fx= b 123)
            (if (fp-css-atom-ok? css sel-st i)
              (fp-css-simple-only? css (fx+ i 1) n t 0 (fx+ i 1)) nil))
