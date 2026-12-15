@@ -95,6 +95,7 @@ typedef struct {
     double disk_ms;
     char err_msg[192];
     bool in_session;
+    const RtState *sess_owner;
     char sess_leaf[NAME_MAX + 1];
     bool sess_registered;
 } RtCkptJobRecord;
@@ -107,6 +108,7 @@ typedef struct {
     uint32_t world_size;
     bool sync_mode;
     bool do_fsync;
+    bool sess_reserved;
     RtPathRef pref;
     RtCkptStageItem *items;
     uint32_t n_items;
@@ -163,6 +165,7 @@ typedef struct {
     /* Active write job owned by writer thread while writer_busy == true */
     uint64_t w_job_id;
     RtPathRef w_pref;
+    bool w_sess_reserved;
     RtCkptHeader w_hdr;
     RtCkptTensorDesc *w_descs;
     uint32_t w_n_descs;
@@ -171,6 +174,9 @@ typedef struct {
     uint64_t w_data_bytes;
     bool w_do_fsync;
     double w_snap_ms;
+    /* Reachability anchors for active writer buffers (cleared after free; never freed by fork child). */
+    RtCkptTensorDesc *inflight_descs;
+    uint8_t *inflight_data;
 
     /* Recent job status ring (protected by mu) */
     RtCkptJobRecord hist[RT_CKPT_MAX_HISTORY];
@@ -234,18 +240,29 @@ static RtCkptJobRecord *rt_ackpt_alloc_rec_locked(uint64_t job_id) {
     return r;
 }
 
-/* Registers completed session-local checkpoint files under g_rt_pg_sess_mu. */
-static void rt_ackpt_register_sess_locked(RtCkptJobRecord *rec) {
+/* Idempotent fallback registration for completed session-local checkpoint files under g_rt_pg_sess_mu.
+ * Uses only live_st's dir_fd (never dereferencing a potentially stale rec->sess_owner pointer). */
+static void rt_ackpt_register_sess_locked(const RtState *live_st, RtCkptJobRecord *rec) {
     if (!rec || !rec->in_session || rec->sess_registered || rec->state != RT_CKPT_ST_DONE) return;
     pthread_mutex_lock(&g_rt_pg_sess_mu);
-    if (rt_pg_session_find_locked(rec->sess_leaf) < 0 && g_rt_pg_nsess < RT_PG_MAX_SESSION_FILES) {
-        memcpy(g_rt_pg_sess_files[g_rt_pg_nsess++], rec->sess_leaf, strlen(rec->sess_leaf) + 1);
-    }
+    bool ok = rt_pg_register_session_locked(rec->sess_owner, rec->sess_leaf);
     pthread_mutex_unlock(&g_rt_pg_sess_mu);
-    rec->sess_registered = true;
+    if (ok) {
+        rec->sess_registered = true;
+    } else {
+        if (live_st && live_st == rec->sess_owner && live_st->dir_fd >= 0 && rec->sess_leaf[0] != '\0') {
+            (void)unlinkat(live_st->dir_fd, rec->sess_leaf, 0);
+        }
+        rec->state = RT_CKPT_ST_ERROR;
+        snprintf(rec->err_msg, sizeof(rec->err_msg), "failed to register session directory checkpoint");
+    }
 }
 
 static void rt_ackpt_free_staging(RtCkptStaging *sg) {
+    if (sg->sess_reserved && sg->pref.in_session) {
+        rt_pg_release_session_reservation(sg->pref.owner, sg->pref.leaf);
+        sg->sess_reserved = false;
+    }
     rt_pg_release(&sg->pref);
     free(sg->items);
     free(sg->hash_tab);
@@ -341,6 +358,8 @@ static void *rt_ackpt_writer_main(void *arg) {
         uint64_t jid = g_ackpt.w_job_id;
         RtPathRef pref = g_ackpt.w_pref;
         g_ackpt.w_pref.dirfd = -1;
+        bool sess_reserved = g_ackpt.w_sess_reserved;
+        g_ackpt.w_sess_reserved = false;
         RtCkptHeader hdr = g_ackpt.w_hdr;
         RtCkptTensorDesc *descs = g_ackpt.w_descs;
         uint32_t n_descs = g_ackpt.w_n_descs;
@@ -349,6 +368,13 @@ static void *rt_ackpt_writer_main(void *arg) {
         uint64_t data_bytes = g_ackpt.w_data_bytes;
         bool do_fsync = g_ackpt.w_do_fsync;
         unsigned long long tag = ++g_ackpt.tmp_tag;
+        g_ackpt.inflight_descs = descs;
+        g_ackpt.inflight_data = data_owned ? data : NULL;
+        g_ackpt.w_descs = NULL;
+        g_ackpt.w_n_descs = 0;
+        g_ackpt.w_data = NULL;
+        g_ackpt.w_data_owned = false;
+        g_ackpt.w_data_bytes = 0;
         g_ackpt.has_work = false;
 
         RtCkptJobRecord *rec = rt_ackpt_find_rec_locked(jid);
@@ -361,6 +387,19 @@ static void *rt_ackpt_writer_main(void *arg) {
                                               do_fsync, tag, prog_ptr, werr, sizeof(werr));
         double disk_ms = rt_ackpt_now_ms() - t0;
 
+        bool sess_registered = false;
+        if (ok && pref.in_session) {
+            if (rt_pg_commit_session_reservation(pref.owner, pref.leaf, sess_reserved)) {
+                sess_registered = true;
+            } else {
+                (void)unlinkat(pref.dirfd, pref.leaf, 0);
+                ok = false;
+                snprintf(werr, sizeof(werr), "failed to register session directory checkpoint");
+            }
+        } else if (!ok && sess_reserved && pref.in_session) {
+            rt_pg_release_session_reservation(pref.owner, pref.leaf);
+        }
+
         rt_pg_release(&pref);
         free(descs);
         if (data_owned) free(data);
@@ -372,12 +411,15 @@ static void *rt_ackpt_writer_main(void *arg) {
             if (ok) {
                 rec->state = RT_CKPT_ST_DONE;
                 rec->bytes_written = rec->total_bytes;
+                if (sess_registered) rec->sess_registered = true;
             } else {
                 rec->state = RT_CKPT_ST_ERROR;
                 snprintf(rec->err_msg, sizeof(rec->err_msg), "%s", werr);
             }
         }
         g_ackpt.last_disk_ms = disk_ms;
+        g_ackpt.inflight_descs = NULL;
+        g_ackpt.inflight_data = NULL;
         g_ackpt.w_descs = NULL;
         g_ackpt.w_data = NULL;
         g_ackpt.w_data_owned = false;
@@ -435,14 +477,14 @@ static bool rt_ackpt_ensure_init(RtState *st, char *errcode, char *errbuf, size_
 }
 
 /* Wait for any active background write to finish so staging buffer can be safely reused/freed. */
-static void rt_ackpt_wait_writer_idle(void) {
+static void rt_ackpt_wait_writer_idle(const RtState *live_st) {
     if (!g_ackpt.mu_init) return;
     pthread_mutex_lock(&g_ackpt.mu);
     while (g_ackpt.writer_busy) {
         pthread_cond_wait(&g_ackpt.cv_done, &g_ackpt.mu);
     }
     for (int i = 0; i < RT_CKPT_MAX_HISTORY; ++i) {
-        rt_ackpt_register_sess_locked(&g_ackpt.hist[i]);
+        rt_ackpt_register_sess_locked(live_st, &g_ackpt.hist[i]);
     }
     pthread_mutex_unlock(&g_ackpt.mu);
 }
@@ -453,7 +495,7 @@ static bool rt_ackpt_alloc_pinned(RtState *st, size_t bytes, char *errcode, char
         snprintf(errbuf, errsz, "CKPT_ASYNC_INIT pinned_bytes exceeds limit");
         return false;
     }
-    rt_ackpt_wait_writer_idle();
+    rt_ackpt_wait_writer_idle(st);
     if (g_ackpt.pinned_buf) {
         if (g_ackpt.pinned_is_cu && g_ackpt.cuMemFreeHost) (void)g_ackpt.cuMemFreeHost(g_ackpt.pinned_buf);
         else free(g_ackpt.pinned_buf);
@@ -536,7 +578,11 @@ static void rt_async_ckpt_shutdown(RtState *st) {
             pthread_cond_wait(&g_ackpt.cv_done, &g_ackpt.mu);
         }
         for (int i = 0; i < RT_CKPT_MAX_HISTORY; ++i) {
-            rt_ackpt_register_sess_locked(&g_ackpt.hist[i]);
+            rt_ackpt_register_sess_locked(st, &g_ackpt.hist[i]);
+            if (g_ackpt.hist[i].sess_owner == st) {
+                g_ackpt.hist[i].sess_owner = NULL;
+                g_ackpt.hist[i].in_session = false;
+            }
         }
         g_ackpt.thread_stop = true;
         pthread_cond_broadcast(&g_ackpt.cv_work);
@@ -578,6 +624,33 @@ static void rt_async_ckpt_shutdown(RtState *st) {
         g_ackpt.mu_init = false;
     }
     g_ackpt.initialized = false;
+}
+
+/* Drops inherited async checkpoint state in a fork() child without touching parent threads,
+ * CUDA driver APIs, or parent-owned files on disk. */
+static inline void rt_async_ckpt_fork_drop_all(void) {
+    if (!g_ackpt.initialized && !g_ackpt.mu_init) return;
+    if (g_ackpt.staging.pref.dirfd >= 0) close(g_ackpt.staging.pref.dirfd);
+    free(g_ackpt.staging.items);
+    free(g_ackpt.staging.hash_tab);
+    if (g_ackpt.w_pref.dirfd >= 0) close(g_ackpt.w_pref.dirfd);
+    free(g_ackpt.w_descs);
+    if (g_ackpt.w_data_owned) free(g_ackpt.w_data);
+    for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) {
+        if (g_ackpt.readers[i].in_use) {
+            if (g_ackpt.readers[i].fd >= 0) close(g_ackpt.readers[i].fd);
+            free(g_ackpt.readers[i].descs);
+            free(g_ackpt.readers[i].hash_tab);
+        }
+    }
+    if (g_ackpt.pinned_buf && !g_ackpt.pinned_is_cu) free(g_ackpt.pinned_buf);
+    for (int i = 0; i < 2; ++i) {
+        if (g_ackpt.bounce[i] && !g_ackpt.bounce_is_cu[i]) free(g_ackpt.bounce[i]);
+    }
+    memset(&g_ackpt, 0, sizeof(g_ackpt));
+    g_ackpt.staging.pref.dirfd = -1;
+    g_ackpt.w_pref.dirfd = -1;
+    for (int i = 0; i < RT_CKPT_MAX_OPEN; ++i) g_ackpt.readers[i].fd = -1;
 }
 
 /* Helper: reset optimizer round bookkeeping if handle is a registered optim state. */
@@ -1231,9 +1304,11 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
                 }
             }
         }
+        bool sess_reserved = false;
         if (pref.in_session) {
             pthread_mutex_lock(&g_rt_pg_sess_mu);
-            bool sess_full = (rt_pg_session_find_locked(pref.leaf) < 0 && g_rt_pg_nsess >= RT_PG_MAX_SESSION_FILES);
+            bool sess_full = rt_pg_owner_quota_full_locked(pref.owner, pref.leaf);
+            bool res_ok = !sess_full && rt_pg_reserve_session_locked(pref.owner, pref.leaf);
             pthread_mutex_unlock(&g_rt_pg_sess_mu);
             if (sess_full) {
                 rt_pg_release(&pref);
@@ -1241,9 +1316,17 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
                 snprintf(errbuf, errsz, "too many files in the session directory (64)");
                 return -1;
             }
+            if (!res_ok) {
+                rt_pg_release(&pref);
+                strcpy(errcode, "ERR_OOM");
+                snprintf(errbuf, errsz, "CKPT_ASYNC_BEGIN: out of memory tracking session directory files");
+                return -1;
+            }
+            sess_reserved = true;
         }
         uint32_t *ht = (uint32_t *)calloc(RT_CKPT_HASH_CAP, sizeof(uint32_t));
         if (!ht) {
+            if (sess_reserved) rt_pg_release_session_reservation(pref.owner, pref.leaf);
             rt_pg_release(&pref);
             strcpy(errcode, "ERR_OOM");
             snprintf(errbuf, errsz, "CKPT_ASYNC_BEGIN: hash table allocation failed");
@@ -1257,6 +1340,7 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
         g_ackpt.staging.world_size = (uint32_t)world;
         g_ackpt.staging.sync_mode = (sync_mode != 0);
         g_ackpt.staging.do_fsync = (do_fsync != 0);
+        g_ackpt.staging.sess_reserved = sess_reserved;
         g_ackpt.staging.pref = pref;
         g_ackpt.staging.items = NULL;
         g_ackpt.staging.n_items = 0;
@@ -1342,7 +1426,7 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
             return -1;
         }
         /* Ensure any prior background write finished before reusing pinned staging buffer. */
-        rt_ackpt_wait_writer_idle();
+        rt_ackpt_wait_writer_idle(st);
 
         RtCkptStaging *sg = &g_ackpt.staging;
         size_t desc_bytes = 0;
@@ -1383,9 +1467,11 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
         hdr.flags = sg->do_fsync ? 1u : 0u;
         uint64_t total_file_bytes = sizeof(RtCkptHeader) + (uint64_t)desc_bytes + sg->total_data_bytes;
 
-        /* Transfer ownership of path ref out of staging. */
+        /* Transfer ownership of path ref and session-dir reservation out of staging. */
         RtPathRef pref = sg->pref;
         sg->pref.dirfd = -1;
+        bool sess_reserved = sg->sess_reserved;
+        sg->sess_reserved = false;
         bool sync_mode = sg->sync_mode;
         bool do_fsync = sg->do_fsync;
         uint32_t n_descs = sg->n_items;
@@ -1400,8 +1486,21 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
                                                   do_fsync, ++g_ackpt.tmp_tag, &prog, werr, sizeof(werr));
             double disk_ms = rt_ackpt_now_ms() - t_disk0;
             bool in_sess = pref.in_session;
+            const RtState *sowner = pref.owner;
             char sleaf[NAME_MAX + 1];
             memcpy(sleaf, pref.leaf, sizeof(sleaf));
+            bool sess_registered = false;
+            if (ok && in_sess) {
+                if (rt_pg_commit_session_reservation(sowner, sleaf, sess_reserved)) {
+                    sess_registered = true;
+                } else {
+                    (void)unlinkat(pref.dirfd, pref.leaf, 0);
+                    ok = false;
+                    snprintf(werr, sizeof(werr), "failed to register session directory checkpoint");
+                }
+            } else if (!ok && sess_reserved && in_sess) {
+                rt_pg_release_session_reservation(sowner, sleaf);
+            }
             rt_pg_release(&pref);
             free(descs);
             if (data_owned) free(host_data);
@@ -1413,10 +1512,11 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
             rec->snap_ms = snap_ms;
             rec->disk_ms = disk_ms;
             rec->in_session = in_sess;
+            rec->sess_owner = sowner;
             memcpy(rec->sess_leaf, sleaf, sizeof(sleaf));
+            rec->sess_registered = sess_registered;
             rec->state = ok ? RT_CKPT_ST_DONE : RT_CKPT_ST_ERROR;
             if (!ok) snprintf(rec->err_msg, sizeof(rec->err_msg), "%s", werr);
-            rt_ackpt_register_sess_locked(rec);
             g_ackpt.total_jobs++;
             g_ackpt.last_snap_ms = snap_ms;
             g_ackpt.last_disk_ms = disk_ms;
@@ -1433,6 +1533,9 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
 
         /* Non-blocking async path: hand snapshot to background POSIX writer thread and return immediately! */
         if (!rt_ackpt_start_writer_thread(errcode, errbuf, errsz)) {
+            if (sess_reserved && pref.in_session) {
+                rt_pg_release_session_reservation(pref.owner, pref.leaf);
+            }
             rt_pg_release(&pref);
             free(descs);
             if (data_owned) free(host_data);
@@ -1447,9 +1550,11 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
         rec->snap_ms = snap_ms;
         rec->disk_ms = 0.0;
         rec->in_session = pref.in_session;
+        rec->sess_owner = pref.owner;
         memcpy(rec->sess_leaf, pref.leaf, sizeof(rec->sess_leaf));
         g_ackpt.w_job_id = jid;
         g_ackpt.w_pref = pref;
+        g_ackpt.w_sess_reserved = sess_reserved;
         g_ackpt.w_hdr = hdr;
         g_ackpt.w_descs = descs;
         g_ackpt.w_n_descs = n_descs;
@@ -1484,7 +1589,7 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
             snprintf(errbuf, errsz, "CKPT_ASYNC_POLL: unknown job_id");
             return -1;
         }
-        rt_ackpt_register_sess_locked(rec);
+        rt_ackpt_register_sess_locked(st, rec);
         RtCkptJobRecord snap = *rec;
         pthread_mutex_unlock(&g_ackpt.mu);
         snprintf(payload, payload_sz, "%s %" PRIu64 " %" PRIu64 " %.3f %.3f",
@@ -1528,7 +1633,7 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
             rec = rt_ackpt_find_rec_locked(jid);
             if (!rec) break;
         }
-        if (rec) rt_ackpt_register_sess_locked(rec);
+        if (rec) rt_ackpt_register_sess_locked(st, rec);
         RtCkptJobRecord snap;
         memset(&snap, 0, sizeof(snap));
         if (rec) snap = *rec;

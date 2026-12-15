@@ -1055,7 +1055,7 @@ typedef struct {
 } RtStState;
 
 #ifndef RT_STATE_HAS_SAFETENSORS
-#define RT_ST_SIDETABLE_CAP 32
+#define RT_ST_SIDETABLE_CAP 64
 static pthread_mutex_t g_rt_st_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     const RtState *owner;
@@ -1148,59 +1148,27 @@ static double rt_st_now(void) {
     } while (0)
 
 /* ---------------------------------------------------------------------------
- * SIGBUS guard around reads of the mapping
+ * SIGBUS guard around reads of the mapping (uses rt_common.h's chaining guard)
  * ------------------------------------------------------------------------- */
-static _Thread_local sigjmp_buf g_rt_st_jmp;
-static _Thread_local volatile sig_atomic_t g_rt_st_guard = 0;
-
-static void rt_st_sigbus(int sig) {
-    if (g_rt_st_guard) {
-        g_rt_st_guard = 0;
-        siglongjmp(g_rt_st_jmp, 1);
-    }
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
 
 /* Copies n bytes out of a mapping; returns false if the pages vanished (SIGBUS). */
 static bool rt_st_guarded_copy(void *dst, const void *src, size_t n) {
-    struct sigaction sa, old;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = rt_st_sigbus;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGBUS, &sa, &old) != 0) return false;
-    bool ok = true;
-    if (sigsetjmp(g_rt_st_jmp, 1) == 0) {
-        g_rt_st_guard = 1;
-        memcpy(dst, src, n);
-        g_rt_st_guard = 0;
-    } else {
-        ok = false;
-    }
-    g_rt_st_guard = 0;
-    sigaction(SIGBUS, &old, NULL);
-    return ok;
+    return rt_memcpy_sigbus_guarded(dst, src, n);
 }
 
 /* Copies `rows` rows of n bytes (source stride src_stride, destination stride dst_stride) out of a mapping under ONE
  * SIGBUS guard. Returns false if the pages vanished. */
 static bool rt_st_guarded_copy_rows(uint8_t *dst, size_t dst_stride, const uint8_t *src, size_t src_stride, size_t n,
                                     uint64_t rows) {
-    struct sigaction sa, old;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = rt_st_sigbus;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGBUS, &sa, &old) != 0) return false;
-    bool ok = true;
-    if (sigsetjmp(g_rt_st_jmp, 1) == 0) {
-        g_rt_st_guard = 1;
+    if (rows == 0 || n == 0) return true;
+    if (!rt_sigbus_init()) return false;
+    volatile bool ok = false;
+    RT_SIGBUS_TRY_BEGIN()
         for (uint64_t i = 0; i < rows; ++i) memcpy(dst + i * dst_stride, src + i * src_stride, n);
-        g_rt_st_guard = 0;
-    } else {
+        ok = true;
+    RT_SIGBUS_CATCH()
         ok = false;
-    }
-    g_rt_st_guard = 0;
-    sigaction(SIGBUS, &old, NULL);
+    RT_SIGBUS_TRY_END()
     return ok;
 }
 
@@ -3253,6 +3221,24 @@ RT_ST_UNUSED static void rt_safetensors_teardown(RtState *st) {
         if (s->mod) st->cu.cuModuleUnload(s->mod);
     }
     free(s);
+}
+
+/* Drops every inherited safetensors side-table entry in a fork() child: unmaps and closes child
+ * file descriptors and frees child heap state without calling CUDA or unlinking parent files. */
+RT_ST_UNUSED static void rt_safetensors_fork_drop_all(void) {
+#ifndef RT_STATE_HAS_SAFETENSORS
+    pthread_mutex_lock(&g_rt_st_mu);
+    for (int i = 0; i < RT_ST_SIDETABLE_CAP; ++i) {
+        RtStState *s = g_rt_st_slots[i].state;
+        g_rt_st_slots[i].owner = NULL;
+        g_rt_st_slots[i].state = NULL;
+        if (!s) continue;
+        for (int f = 0; f < RT_ST_MAX_FILES; ++f) rt_st_close_file(&s->files[f]);
+        for (int w = 0; w < RT_ST_MAX_WRITERS; ++w) rt_st_writer_reset(&s->writers[w]);
+        free(s);
+    }
+    pthread_mutex_unlock(&g_rt_st_mu);
+#endif
 }
 
 /* ---------------------------------------------------------------------------

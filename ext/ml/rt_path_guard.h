@@ -38,6 +38,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +60,8 @@ typedef struct {
     int dirfd;               /* parent directory of the leaf (owned; -1 when unset) */
     char leaf[NAME_MAX + 1]; /* final path component */
     bool unsafe;             /* ALIEN_ML_ALLOW_UNSAFE_PATHS: legacy semantics */
-    bool in_session;         /* the parent directory is the daemon's own session directory */
+    bool in_session;         /* the parent directory is the session's own directory */
+    const RtState *owner;    /* owning runtime state for session-scoped file tracking */
 } RtPathRef;
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -69,29 +72,260 @@ typedef struct {
 
 /* Files written into the session directory itself are session-scoped: they are removed at teardown
  * (rt_pg_cleanup_session, called from rt_safetensors_teardown before the session dir is rmdir'ed), so a client
- * cannot leak them or keep the session directory from being removed. */
+ * cannot leak them or keep the session directory from being removed. Entries are indexed by owner hash bucket
+ * (each owner holds <= RT_PG_MAX_SESSION_FILES = 64 nodes) so lookup, quota counting, and cleanup are strictly
+ * O(owner_entries <= 64) = O(1) bounded regardless of concurrent session count. */
 #define RT_PG_MAX_SESSION_FILES 64
-static pthread_mutex_t g_rt_pg_sess_mu = PTHREAD_MUTEX_INITIALIZER;
-static char g_rt_pg_sess_files[RT_PG_MAX_SESSION_FILES][NAME_MAX + 1];
-static int g_rt_pg_nsess;
+#define RT_PG_OWNER_BUCKETS 128
+typedef struct RtPgSessNode {
+    char leaf[NAME_MAX + 1];
+    uint32_t pending; /* active in-flight reservations (e.g. staging/writing async checkpoints) */
+    bool committed;   /* true once committed on disk and owed cleanup at teardown */
+    struct RtPgSessNode *next;
+} RtPgSessNode;
 
-static int rt_pg_session_find_locked(const char *leaf) {
-    for (int i = 0; i < g_rt_pg_nsess; ++i) {
-        if (strcmp(g_rt_pg_sess_files[i], leaf) == 0) return i;
+typedef struct RtPgOwnerBucket {
+    const RtState *owner;
+    size_t count;
+    RtPgSessNode *head;
+    struct RtPgOwnerBucket *next;
+} RtPgOwnerBucket;
+
+static pthread_mutex_t g_rt_pg_sess_mu = PTHREAD_MUTEX_INITIALIZER;
+static RtPgOwnerBucket *g_rt_pg_buckets[RT_PG_OWNER_BUCKETS] = {0};
+static size_t g_rt_pg_nsess = 0;
+
+static size_t rt_pg_owner_hash(const RtState *owner) {
+    uintptr_t x = (uintptr_t)owner;
+    x ^= x >> 16;
+    x *= (uintptr_t)0x9e3779b97f4a7c15ULL;
+    x ^= x >> 32;
+    return (size_t)(x & (RT_PG_OWNER_BUCKETS - 1u));
+}
+
+static RtPgOwnerBucket *rt_pg_owner_find_locked(const RtState *owner) {
+    for (RtPgOwnerBucket *ob = g_rt_pg_buckets[rt_pg_owner_hash(owner)]; ob != NULL; ob = ob->next) {
+        if (ob->owner == owner) return ob;
     }
-    return -1;
+    return NULL;
+}
+
+static RtPgOwnerBucket *rt_pg_owner_get_or_create_locked(const RtState *owner) {
+    RtPgOwnerBucket *ob = rt_pg_owner_find_locked(owner);
+    if (ob != NULL) return ob;
+    ob = (RtPgOwnerBucket *)calloc(1, sizeof(*ob));
+    if (ob == NULL) return NULL;
+    size_t b = rt_pg_owner_hash(owner);
+    ob->owner = owner;
+    ob->next = g_rt_pg_buckets[b];
+    g_rt_pg_buckets[b] = ob;
+    return ob;
+}
+
+static void rt_pg_owner_remove_if_empty_locked(const RtState *owner) {
+    size_t b = rt_pg_owner_hash(owner);
+    RtPgOwnerBucket **pp = &g_rt_pg_buckets[b];
+    while (*pp != NULL) {
+        if ((*pp)->owner == owner) {
+            if ((*pp)->count == 0u && (*pp)->head == NULL) {
+                RtPgOwnerBucket *dead = *pp;
+                *pp = dead->next;
+                free(dead);
+            }
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static RtPgSessNode *rt_pg_session_find_locked(RtPgOwnerBucket *ob, const char *leaf) {
+    if (!ob) return NULL;
+    for (RtPgSessNode *nd = ob->head; nd != NULL; nd = nd->next) {
+        if (strcmp(nd->leaf, leaf) == 0) return nd;
+    }
+    return NULL;
+}
+
+RT_PG_UNUSED static size_t rt_pg_owner_count_locked(const RtState *owner) {
+    RtPgOwnerBucket *ob = rt_pg_owner_find_locked(owner);
+    return ob ? ob->count : 0u;
+}
+
+/* Returns true iff registering leaf for owner would exceed owner's 64-file session-dir quota
+ * (counting both committed files and active pending reservations). */
+RT_PG_UNUSED static bool rt_pg_owner_quota_full_locked(const RtState *owner, const char *leaf) {
+    RtPgOwnerBucket *ob = rt_pg_owner_find_locked(owner);
+    if (!ob) return false;
+    if (rt_pg_session_find_locked(ob, leaf) != NULL) return false;
+    return ob->count >= RT_PG_MAX_SESSION_FILES;
+}
+
+/* Reserves a session-dir quota slot for (owner, leaf) before staging/async writes begin. */
+RT_PG_UNUSED static bool rt_pg_reserve_session_locked(const RtState *owner, const char *leaf) {
+    RtPgOwnerBucket *ob = rt_pg_owner_get_or_create_locked(owner);
+    if (!ob) return false;
+    RtPgSessNode *nd = rt_pg_session_find_locked(ob, leaf);
+    if (nd != NULL) {
+        if (nd->pending == UINT32_MAX) return false;
+        nd->pending++;
+        return true;
+    }
+    if (ob->count >= RT_PG_MAX_SESSION_FILES) {
+        rt_pg_owner_remove_if_empty_locked(owner);
+        return false;
+    }
+    nd = (RtPgSessNode *)calloc(1, sizeof(*nd));
+    if (!nd) {
+        rt_pg_owner_remove_if_empty_locked(owner);
+        return false;
+    }
+    memcpy(nd->leaf, leaf, strlen(leaf) + 1);
+    nd->pending = 1u;
+    nd->committed = false;
+    nd->next = ob->head;
+    ob->head = nd;
+    ob->count++;
+    g_rt_pg_nsess++;
+    return true;
+}
+
+/* Releases a previously acquired reservation (e.g. on abort or failed write). Frees owner bucket if empty. */
+RT_PG_UNUSED static void rt_pg_release_session_reservation(const RtState *owner, const char *leaf) {
+    pthread_mutex_lock(&g_rt_pg_sess_mu);
+    RtPgOwnerBucket *ob = rt_pg_owner_find_locked(owner);
+    if (ob != NULL) {
+        RtPgSessNode **pp = &ob->head;
+        while (*pp != NULL) {
+            if (strcmp((*pp)->leaf, leaf) == 0) {
+                RtPgSessNode *nd = *pp;
+                if (nd->pending > 0u) nd->pending--;
+                if (!nd->committed && nd->pending == 0u) {
+                    *pp = nd->next;
+                    free(nd);
+                    ob->count--;
+                    g_rt_pg_nsess--;
+                    rt_pg_owner_remove_if_empty_locked(owner);
+                }
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+    }
+    pthread_mutex_unlock(&g_rt_pg_sess_mu);
+}
+
+/* Registers leaf under owner's session-dir tracking list (O(owner_entries <= 64)). */
+RT_PG_UNUSED static bool rt_pg_register_session_locked(const RtState *owner, const char *leaf) {
+    RtPgOwnerBucket *ob = rt_pg_owner_get_or_create_locked(owner);
+    if (!ob) return false;
+    RtPgSessNode *nd = rt_pg_session_find_locked(ob, leaf);
+    if (nd != NULL) {
+        nd->committed = true;
+        return true;
+    }
+    if (ob->count >= RT_PG_MAX_SESSION_FILES) {
+        rt_pg_owner_remove_if_empty_locked(owner);
+        return false;
+    }
+    nd = (RtPgSessNode *)calloc(1, sizeof(*nd));
+    if (!nd) {
+        rt_pg_owner_remove_if_empty_locked(owner);
+        return false;
+    }
+    memcpy(nd->leaf, leaf, strlen(leaf) + 1);
+    nd->pending = 0u;
+    nd->committed = true;
+    nd->next = ob->head;
+    ob->head = nd;
+    ob->count++;
+    g_rt_pg_nsess++;
+    return true;
+}
+
+/* Atomically converts a reserved slot into a committed session-dir entry (or registers directly if unreserved). */
+RT_PG_UNUSED static bool rt_pg_commit_session_reservation(const RtState *owner, const char *leaf, bool had_reservation) {
+    pthread_mutex_lock(&g_rt_pg_sess_mu);
+    RtPgOwnerBucket *ob = rt_pg_owner_find_locked(owner);
+    RtPgSessNode *nd = rt_pg_session_find_locked(ob, leaf);
+    bool ok = false;
+    if (nd != NULL) {
+        nd->committed = true;
+        if (had_reservation && nd->pending > 0u) nd->pending--;
+        ok = true;
+    } else {
+        ok = rt_pg_register_session_locked(owner, leaf);
+    }
+    pthread_mutex_unlock(&g_rt_pg_sess_mu);
+    return ok;
+}
+
+RT_PG_UNUSED static bool rt_pg_buckets_empty_locked(void) {
+    for (size_t b = 0; b < RT_PG_OWNER_BUCKETS; ++b) {
+        if (g_rt_pg_buckets[b] != NULL) return false;
+    }
+    return true;
+}
+
+RT_PG_UNUSED static size_t rt_pg_session_count(void) {
+    pthread_mutex_lock(&g_rt_pg_sess_mu);
+    size_t n = g_rt_pg_nsess;
+    pthread_mutex_unlock(&g_rt_pg_sess_mu);
+    return n;
 }
 
 RT_PG_UNUSED static void rt_pg_cleanup_session(RtState *st) {
     pthread_mutex_lock(&g_rt_pg_sess_mu);
-    for (int i = 0; i < g_rt_pg_nsess; ++i) {
-        struct stat sb;
-        if (st->dir_fd >= 0 && fstatat(st->dir_fd, g_rt_pg_sess_files[i], &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
-            S_ISREG(sb.st_mode)) {
-            (void)unlinkat(st->dir_fd, g_rt_pg_sess_files[i], 0);
+    size_t b = rt_pg_owner_hash(st);
+    RtPgOwnerBucket **pp = &g_rt_pg_buckets[b];
+    RtPgOwnerBucket *ob = NULL;
+    while (*pp != NULL) {
+        if ((*pp)->owner == st) {
+            ob = *pp;
+            *pp = ob->next;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    if (ob != NULL) {
+        RtPgSessNode *nd = ob->head;
+        while (nd != NULL) {
+            RtPgSessNode *next = nd->next;
+            struct stat sb;
+            if (nd->committed && st->dir_fd >= 0 &&
+                fstatat(st->dir_fd, nd->leaf, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISREG(sb.st_mode)) {
+                (void)unlinkat(st->dir_fd, nd->leaf, 0);
+            }
+            free(nd);
+            nd = next;
+        }
+        if (g_rt_pg_nsess >= ob->count) g_rt_pg_nsess -= ob->count;
+        else g_rt_pg_nsess = 0u;
+        free(ob);
+    }
+    pthread_mutex_unlock(&g_rt_pg_sess_mu);
+}
+
+/* Drops and frees all inherited session-file entries in a fork() child without unlinking parent files.
+ * Called lazily from ffi_fork_drop_inherited() on normal post-fork entry (not inside a signal/atfork handler). */
+RT_PG_UNUSED static void rt_pg_fork_drop_all(void) {
+    pthread_mutex_lock(&g_rt_pg_sess_mu);
+    for (size_t b = 0; b < RT_PG_OWNER_BUCKETS; ++b) {
+        RtPgOwnerBucket *ob = g_rt_pg_buckets[b];
+        g_rt_pg_buckets[b] = NULL;
+        while (ob != NULL) {
+            RtPgOwnerBucket *onext = ob->next;
+            RtPgSessNode *nd = ob->head;
+            while (nd != NULL) {
+                RtPgSessNode *nnext = nd->next;
+                free(nd);
+                nd = nnext;
+            }
+            free(ob);
+            ob = onext;
         }
     }
-    g_rt_pg_nsess = 0;
+    g_rt_pg_nsess = 0u;
     pthread_mutex_unlock(&g_rt_pg_sess_mu);
 }
 
@@ -194,6 +428,7 @@ RT_PG_UNUSED static bool rt_pg_resolve(const RtState *st, const char *path, bool
     ref->leaf[0] = '\0';
     ref->unsafe = rt_pg_unsafe();
     ref->in_session = false;
+    ref->owner = st;
     *code = "ERR_INVALID_ARG";
     *msg = RT_PG_MSG_POLICY;
     size_t plen = strlen(path);
@@ -335,6 +570,7 @@ RT_PG_UNUSED static bool rt_pg_resolve_n(const RtState *st, const char *path, si
         ref->leaf[0] = '\0';
         ref->unsafe = rt_pg_unsafe();
         ref->in_session = false;
+        ref->owner = st;
         *code = "ERR_INVALID_ARG";
         *msg = RT_PG_MSG_POLICY;
         return false;
@@ -363,22 +599,49 @@ RT_PG_UNUSED static int rt_pg_create_tmp(const RtPathRef *ref, unsigned long lon
  * euid. On failure the temp file is removed and msg says why (without errno detail). */
 RT_PG_UNUSED static bool rt_pg_commit_tmp(const RtPathRef *ref, const char *tmp, const char **msg) {
     pthread_mutex_lock(&g_rt_pg_sess_mu);
-    if (ref->in_session && rt_pg_session_find_locked(ref->leaf) < 0 && g_rt_pg_nsess >= RT_PG_MAX_SESSION_FILES) {
+    RtPgOwnerBucket *ob = ref->in_session ? rt_pg_owner_find_locked(ref->owner) : NULL;
+    bool need_track = ref->in_session && rt_pg_session_find_locked(ob, ref->leaf) == NULL;
+    if (need_track && ob && ob->count >= RT_PG_MAX_SESSION_FILES) {
         pthread_mutex_unlock(&g_rt_pg_sess_mu);
         unlinkat(ref->dirfd, tmp, 0);
         *msg = "too many files in the session directory (64); use a path under an allowed root";
         return false;
     }
+    RtPgOwnerBucket *new_ob = NULL;
+    RtPgSessNode *new_nd = NULL;
+    if (need_track) {
+        if (!ob) {
+            new_ob = (RtPgOwnerBucket *)calloc(1, sizeof(*new_ob));
+            if (!new_ob) {
+                pthread_mutex_unlock(&g_rt_pg_sess_mu);
+                unlinkat(ref->dirfd, tmp, 0);
+                *msg = "out of memory tracking session directory files";
+                return false;
+            }
+        }
+        new_nd = (RtPgSessNode *)calloc(1, sizeof(*new_nd));
+        if (!new_nd) {
+            free(new_ob);
+            pthread_mutex_unlock(&g_rt_pg_sess_mu);
+            unlinkat(ref->dirfd, tmp, 0);
+            *msg = "out of memory tracking session directory files";
+            return false;
+        }
+    }
     if (!ref->unsafe) {
         struct stat sb;
         if (fstatat(ref->dirfd, ref->leaf, &sb, AT_SYMLINK_NOFOLLOW) == 0) {
             if (!S_ISREG(sb.st_mode) || sb.st_uid != geteuid()) {
+                free(new_nd);
+                free(new_ob);
                 pthread_mutex_unlock(&g_rt_pg_sess_mu);
                 unlinkat(ref->dirfd, tmp, 0);
                 *msg = RT_PG_MSG_REPLACE;
                 return false;
             }
         } else if (errno != ENOENT) {
+            free(new_nd);
+            free(new_ob);
             pthread_mutex_unlock(&g_rt_pg_sess_mu);
             unlinkat(ref->dirfd, tmp, 0);
             *msg = RT_PG_MSG_WALK;
@@ -386,13 +649,33 @@ RT_PG_UNUSED static bool rt_pg_commit_tmp(const RtPathRef *ref, const char *tmp,
         }
     }
     if (renameat(ref->dirfd, tmp, ref->dirfd, ref->leaf) != 0) {
+        free(new_nd);
+        free(new_ob);
         pthread_mutex_unlock(&g_rt_pg_sess_mu);
         unlinkat(ref->dirfd, tmp, 0);
         *msg = RT_PG_MSG_REPLACE;
         return false;
     }
-    if (ref->in_session && rt_pg_session_find_locked(ref->leaf) < 0) {
-        memcpy(g_rt_pg_sess_files[g_rt_pg_nsess++], ref->leaf, strlen(ref->leaf) + 1);
+    if (ref->in_session) {
+        if (need_track) {
+            if (!ob) {
+                size_t b = rt_pg_owner_hash(ref->owner);
+                new_ob->owner = ref->owner;
+                new_ob->next = g_rt_pg_buckets[b];
+                g_rt_pg_buckets[b] = new_ob;
+                ob = new_ob;
+            }
+            memcpy(new_nd->leaf, ref->leaf, strlen(ref->leaf) + 1);
+            new_nd->pending = 0u;
+            new_nd->committed = true;
+            new_nd->next = ob->head;
+            ob->head = new_nd;
+            ob->count++;
+            g_rt_pg_nsess++;
+        } else {
+            RtPgSessNode *existing = rt_pg_session_find_locked(ob, ref->leaf);
+            if (existing) existing->committed = true;
+        }
     }
     pthread_mutex_unlock(&g_rt_pg_sess_mu);
     return true;

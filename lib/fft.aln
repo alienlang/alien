@@ -17,15 +17,15 @@
           complexvec-re complexvec-im complex-vec-len
           ComplexMatrix complexmatrix-p complex-matrix-new
           complexmatrix-rows complexmatrix-cols complexmatrix-re complexmatrix-im
-          StftResult stftresult-p stftresult-frames stftresult-bins stftresult-re stftresult-im
+          StftResult make-stftresult stftresult-p stftresult-frames stftresult-bins stftresult-re stftresult-im
           stft-magnitude
           FftPlan fftplan-p fftplan-n fftplan-kind fft-plan-create
           fft ifft fft-with-plan ifft-with-plan fft-real
           rfft irfft rfft-with-plan irfft-with-plan
           fft2 ifft2 fft2-par ifft2-par
           convolve convolve-circular correlate
-          window-hann window-hamming window-blackman window-kaiser
-          stft)
+          window-hann window-hann-periodic window-hamming window-blackman window-kaiser
+          stft istft istft-opts)
 
   (import result :as res)
   (import ml.math_pure :as mp)
@@ -76,7 +76,11 @@
   ;; Returns the flat row-major imaginary buffer of a ComplexMatrix.
   (def complexmatrix-im ((m fp/ComplexMatrix)) -> f64-vec (fp/complexmatrix-im m))
 
-  ;; Predicate returning t for an StftResult record.
+  ;; Constructs a StftResult from frame/bin counts and flat row-major real/imaginary buffers.
+  (def make-stftresult ((frames i64) (bins i64) (re f64-vec) (im f64-vec)) -> fp/StftResult
+    (fp/make-stftresult frames bins re im))
+
+  ;; Returns t if s is a StftResult.
   (def stftresult-p ((s fp/StftResult)) -> bool (fp/stftresult-p s))
 
   ;; Returns the frame count of an StftResult spectrogram.
@@ -212,8 +216,9 @@
     (if (fx> k half-m)
       (fp/make-complexvec ore oim)
       (let* ((mk (fx- m k))
-             (c (f64-vec-ref cosines k))
-             (s (f64-vec-ref sines k))
+             (qtr (fx= (fxshl k 1) m))
+             (c (if qtr 0.0 (f64-vec-ref cosines k)))
+             (s (if qtr 1.0 (f64-vec-ref sines k)))
              (zr1 (f64-vec-ref zre k)) (zi1 (f64-vec-ref zim k))
              (zr2 (f64-vec-ref zre mk)) (zi2 (f64-vec-ref zim mk))
              (er (fft-half-sum zr1 zr2))
@@ -368,8 +373,9 @@
     (if (fx> k half-m)
       (cons zre zim)
       (let* ((mk (fx- m k))
-             (c (f64-vec-ref cosines k))
-             (s (f64-vec-ref sines k))
+             (qtr (fx= (fxshl k 1) m))
+             (c (if qtr 0.0 (f64-vec-ref cosines k)))
+             (s (if qtr 1.0 (f64-vec-ref sines k)))
              (xr1 (f64-vec-ref xre k)) (xi1 (f64-vec-ref xim k))
              (xr2 (f64-vec-ref xre mk)) (xi2 (f64-vec-ref xim mk))
              (er (fft-half-sum xr1 xr2))
@@ -791,6 +797,15 @@
   (def window-hann ((n i64)) -> (res/Result f64-vec str)
     (make-cos-window n 0.5 0.5 0.0))
 
+  ;; Returns periodic Hann window of length n matching torch.hann_window(n, periodic=True).
+  (def window-hann-periodic ((n i64)) -> (res/Result f64-vec str)
+    (cond
+      ((fx<= n 0) (res/Err "fft: window length must be positive"))
+      ((fx> n (fp/fft-max-len)) (res/Err "fft: window length exceeds maximum limit"))
+      ((fx= n 1) (res/Ok (f64-vec-from-list (list 1.0))))
+      (t (res/Ok (cos-window-loop (fp/alloc-zeros-f64 n) 0 n
+                   (f64/ (fp/fft-two-pi) (f64 n)) 0.5 0.5 0.0)))))
+
   ;; Returns symmetric Hamming window of length n matching numpy.hamming(n).
   (def window-hamming ((n i64)) -> (res/Result f64-vec str)
     (make-cos-window n 0.54 0.46 0.0))
@@ -913,6 +928,1041 @@
                     0.0
                     (let ((q (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* q q))))))))
         (mag-loop re im (f64-vec-set dst i val) (fx+ i 1) n))))
+
+  ;; Immutable synthesis parameters shared across all frames.
+  (struct IstftCtx
+    (re f64-vec) (im f64-vec) (win f64-vec) (win-hi f64-vec) (win-lo f64-vec)
+    (win-shift i64) (sig-shift i64) (ovf-lim f64) (plan fp/FftPlan)
+    (nframes i64) (win-sz i64) (hop i64) (bins i64) (full-len i64))
+
+  ;; Fast flat 2-component TwoSum + certified error bound plus O(1)-update mutable flat Shewchuk expansion arena.
+  (struct IstftAcc
+    (hi f64-vec) (lo f64-vec) (err f64-vec)
+    (head i64-vec) (pool-m f64-vec) (pool-e i64-vec) (pool-next i64-vec))
+
+  (defmacro f64-fin-m (x) `(let ((_fx# ,x)) (f64= (f64- _fx# _fx#) 0.0)))
+  (defmacro f64-abs-m (x) `(let ((_ax# ,x)) (if (f64< _ax# 0.0) (f64- 0.0 _ax#) _ax#)))
+  (def- f64-finite-p ((x f64)) -> bool (f64-fin-m x))
+  (def- f64-abs ((x f64)) -> f64 (f64-abs-m x))
+  (def- p2-64 () -> f64 1.8446744073709551616e19)
+  (def- p2-n64 () -> f64 5.42101086242752217003726400434970855712890625e-20)
+  (def- p2-40 () -> f64 1099511627776.0)
+  (def- p2-32 () -> f64 4294967296.0)
+  (def- p2-n32 () -> f64 2.3283064365386962890625e-10)
+  (def- p2-53 () -> f64 9007199254740992.0)
+  (def- p2-n53 () -> f64 1.1102230246251565404236316680908203125e-16)
+  (def- p2-n900 () -> f64 1.183079784524278588424532944462511530345721495740774636895312971316300800547107902579935821121691351749257406035133290785560650236404231807587857723774e-271)
+
+  ;; Normalizes finite non-zero x*2^e into (m . e') with |m| in [0.5, 1.0) via exact power-of-two shifts.
+  (def- istft-frexp ((x f64) (e i64)) -> (pair f64 i64)
+    (if (or (not (f64-finite-p x)) (f64= x 0.0))
+      (cons x 0)
+      (let ((a (f64-abs x)))
+        (cond
+          ((not (f64< a (p2-64))) (istft-frexp (f64* x (p2-n64)) (fx+ e 64)))
+          ((f64< a (p2-n64)) (istft-frexp (f64* x (p2-64)) (fx- e 64)))
+          ((not (f64< a 256.0)) (istft-frexp (f64* x 0.00390625) (fx+ e 8)))
+          ((f64< a 0.00390625) (istft-frexp (f64* x 256.0) (fx- e 8)))
+          ((not (f64< a 1.0)) (istft-frexp (f64* x 0.5) (fx+ e 1)))
+          ((f64< a 0.5) (istft-frexp (f64* x 2.0) (fx- e 1)))
+          (t (cons x e))))))
+
+  ;; Scales x by exact 2^e (|e| <= 2048; clamps > 2048 to +/-Inf and < -2048 to 0.0).
+  (def- istft-ldexp-raw ((x f64) (e i64)) -> f64
+    (cond
+      ((or (not (f64-finite-p x)) (f64= x 0.0) (fx= e 0)) x)
+      ((fx> e 2048) (if (f64< x 0.0) (f64/ -1.0 0.0) (f64/ 1.0 0.0)))
+      ((fx< e -2048) 0.0)
+      ((fx>= e 64) (istft-ldexp-raw (f64* x (p2-64)) (fx- e 64)))
+      ((fx<= e -64) (istft-ldexp-raw (f64* x (p2-n64)) (fx+ e 64)))
+      ((fx>= e 8) (istft-ldexp-raw (f64* x 256.0) (fx- e 8)))
+      ((fx<= e -8) (istft-ldexp-raw (f64* x 0.00390625) (fx+ e 8)))
+      ((fx> e 0) (istft-ldexp-raw (f64* x 2.0) (fx- e 1)))
+      (t (istft-ldexp-raw (f64* x 0.5) (fx+ e 1)))))
+
+  ;; Error-free Veltkamp/Dekker TwoProd for normalized |a|, |b| in [0.5, 2.0) or safe normal range.
+  (def- istft-twoprod ((a f64) (b f64)) -> (pair f64 f64)
+    (let* ((p (f64* a b))
+           (c (f64* 134217729.0 a)) (ah (f64- c (f64- c a))) (al (f64- a ah))
+           (d (f64* 134217729.0 b)) (bh (f64- d (f64- d b))) (bl (f64- b bh)))
+      (cons p (f64+ (f64+ (f64+ (f64- (f64* ah bh) p) (f64* ah bl)) (f64* al bh)) (f64* al bl)))))
+
+  ;; Error-free scaled TwoSum of normalized terms a=(am . ae) and b=(bm . be), returning (lo . hi).
+  (def- istft-scaled-twosum ((a (pair f64 i64)) (b (pair f64 i64)))
+    -> (pair (list (pair f64 i64)) (list (pair f64 i64)))
+    (let* ((big (if (fx>= (cdr a) (cdr b)) a b))
+           (sml (if (fx>= (cdr a) (cdr b)) b a))
+           (ebig (cdr big)) (diff (fx- ebig (cdr sml))))
+      (if (fx>= diff 55)
+        (cons (list sml) (list big))
+        (let* ((ma (car big)) (mb (istft-ldexp-raw (car sml) (fx- 0 diff)))
+               (s (f64+ ma mb)) (bv (f64- s ma)) (av (f64- s bv))
+               (err (f64+ (f64- ma av) (f64- mb bv))))
+          (cons (if (f64= err 0.0) nil (list (istft-frexp err ebig)))
+                (if (f64= s 0.0) nil (list (istft-frexp s ebig))))))))
+
+  (def- istft-rev-terms ((xs (list (pair f64 i64))) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null xs) acc (istft-rev-terms (cdr xs) (cons (car xs) acc))))
+
+  (def- istft-append-rev ((rev-xs (list (pair f64 i64))) (ys (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null rev-xs) ys (istft-append-rev (cdr rev-xs) (cons (car rev-xs) ys))))
+
+  (def- istft-exp-grow-loop ((xs (list (pair f64 i64))) (q (pair f64 i64))
+                             (rev-out (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null xs)
+      (istft-rev-terms (cons q rev-out) nil)
+      (let* ((p (istft-scaled-twosum q (car xs)))
+             (rev1 (if (null (car p)) rev-out (cons (car (car p)) rev-out))))
+        (if (null (cdr p))
+          (istft-append-rev rev1 (cdr xs))
+          (istft-exp-grow-loop (cdr xs) (car (cdr p)) rev1)))))
+
+  (def- istft-exp-grow ((xs (list (pair f64 i64))) (term (pair f64 i64))) -> (list (pair f64 i64))
+    (if (f64= (car term) 0.0) xs (istft-exp-grow-loop xs term nil)))
+
+  ;; Checks whether an expansion list is already sorted by non-decreasing exponent (O(L) fast path).
+  (def- istft-exp-sorted-asc-p ((xs (list (pair f64 i64)))) -> bool
+    (if (or (null xs) (null (cdr xs)))
+      t
+      (and (fx<= (cdr (car xs)) (cdr (car (cdr xs)))) (istft-exp-sorted-asc-p (cdr xs)))))
+
+  ;; O(L log L) merge sort by ascending exponent (with O(L) fast-path when already sorted; L <= 39 in istft).
+  (def- istft-exp-split ((xs (list (pair f64 i64))) (a (list (pair f64 i64)))
+                         (b (list (pair f64 i64)))) -> (pair (list (pair f64 i64)) (list (pair f64 i64)))
+    (if (null xs) (cons a b) (istft-exp-split (cdr xs) b (cons (car xs) a))))
+
+  (def- istft-exp-merge ((a (list (pair f64 i64))) (b (list (pair f64 i64)))
+                         (rev (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (cond
+      ((null a) (istft-append-rev rev b))
+      ((null b) (istft-append-rev rev a))
+      ((fx<= (cdr (car a)) (cdr (car b))) (istft-exp-merge (cdr a) b (cons (car a) rev)))
+      (t (istft-exp-merge a (cdr b) (cons (car b) rev)))))
+
+  (def- istft-exp-msort ((xs (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (istft-exp-split xs nil nil)))
+        (istft-exp-merge (istft-exp-msort (car sp)) (istft-exp-msort (cdr sp)) nil))))
+
+  (def- istft-exp-sort-asc ((xs (list (pair f64 i64))) (_acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (istft-exp-sorted-asc-p xs) xs (istft-exp-msort xs)))
+
+  (def- istft-exp-comp-down ((desc (list (pair f64 i64))) (q (pair f64 i64))
+                             (asc-out (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null desc)
+      (cons q asc-out)
+      (let* ((p (istft-scaled-twosum q (car desc))) (lo (car p)) (hi (cdr p)))
+        (cond
+          ((null hi) (if (null (cdr desc)) asc-out (istft-exp-comp-down (cdr (cdr desc)) (car (cdr desc)) asc-out)))
+          ((null lo) (istft-exp-comp-down (cdr desc) (car hi) asc-out))
+          (t (istft-exp-comp-down (cdr desc) (car lo) (cons (car hi) asc-out)))))))
+
+  (def- istft-exp-comp-up ((asc (list (pair f64 i64))) (q (pair f64 i64))
+                           (rev-out (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null asc)
+      (istft-rev-terms (cons q rev-out) nil)
+      (let* ((p (istft-scaled-twosum q (car asc))) (lo (car p)) (hi (cdr p)))
+        (cond
+          ((null hi) (if (null (cdr asc)) (istft-rev-terms rev-out nil)
+                       (istft-exp-comp-up (cdr (cdr asc)) (car (cdr asc)) rev-out)))
+          ((null lo) (istft-exp-comp-up (cdr asc) (car hi) rev-out))
+          (t (istft-exp-comp-up (cdr asc) (car hi) (cons (car lo) rev-out)))))))
+
+  ;; Compresses a scaled expansion into ascending non-overlapping form (strongest term last).
+  (def- istft-exp-compress ((xs (list (pair f64 i64))) (fuel i64)) -> (list (pair f64 i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let* ((sorted (istft-exp-sort-asc xs nil))
+             (desc (istft-rev-terms sorted nil))
+             (c1 (istft-exp-comp-down (cdr desc) (car desc) nil))
+             (c2 (if (or (null c1) (null (cdr c1))) c1 (istft-exp-comp-up (cdr c1) (car c1) nil)))
+             (td (istft-rev-terms c2 nil)))
+        (if (and (fx> fuel 0) (not (null td)) (not (null (cdr td)))
+                 (fx< (fx- (cdr (car td)) (cdr (car (cdr td)))) 52))
+          (istft-exp-compress c2 (fx- fuel 1))
+          c2))))
+
+  (def- istft-exp-top ((xs (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (let ((c (istft-exp-compress xs 8)))
+      (if (null c) nil (list (car (istft-rev-terms c nil))))))
+
+  (def- istft-exp-sign ((xs (list (pair f64 i64)))) -> i64
+    (let ((top (istft-exp-top xs)))
+      (cond ((null top) 0) ((f64> (car (car top)) 0.0) 1) (t -1))))
+
+  (def- istft-exp-neg ((xs (list (pair f64 i64))) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null xs) (istft-rev-terms acc nil)
+      (istft-exp-neg (cdr xs) (cons (cons (f64- 0.0 (car (car xs))) (cdr (car xs))) acc))))
+
+  (def- istft-exp-shift ((xs (list (pair f64 i64))) (sh i64) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null xs) (istft-rev-terms acc nil)
+      (istft-exp-shift (cdr xs) sh (cons (cons (car (car xs)) (fx+ (cdr (car xs)) sh)) acc))))
+
+  (def- istft-exp-add ((xs (list (pair f64 i64))) (ys (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null ys) xs (istft-exp-add (istft-exp-grow xs (car ys)) (cdr ys))))
+
+  ;; Computes xs + (cm * 2^ce) * ys exactly for |cm| in [0.5, 1.0) and normalized expansion ys.
+  (def- istft-exp-add-mul ((xs (list (pair f64 i64))) (ys (list (pair f64 i64)))
+                           (cm f64) (ce i64)) -> (list (pair f64 i64))
+    (if (or (null ys) (f64= cm 0.0))
+      xs
+      (let* ((y0 (car ys)) (pe (fx+ ce (cdr y0))) (tp (istft-twoprod cm (car y0)))
+             (xs1 (istft-exp-grow xs (istft-frexp (car tp) pe)))
+             (xs2 (if (f64= (cdr tp) 0.0) xs1 (istft-exp-grow xs1 (istft-frexp (cdr tp) pe)))))
+        (istft-exp-add-mul xs2 (cdr ys) cm ce))))
+
+  ;; Exact integer grid refinement: given 0 <= k0 and step = 2^g * D, finds exact round-to-nearest-even k.
+  (def- istft-refine-down ((r (list (pair f64 i64))) (step (list (pair f64 i64))) (k i64)) -> (pair i64 (list (pair f64 i64)))
+    (if (and (fx> k 0) (fx< (istft-exp-sign r) 0))
+      (istft-refine-down (istft-exp-compress (istft-exp-add r step) 8) step (fx- k 1))
+      (cons k r)))
+
+  (def- istft-refine-up ((r (list (pair f64 i64))) (step (list (pair f64 i64)))
+                         (neg-step (list (pair f64 i64))) (k i64)) -> (pair i64 (list (pair f64 i64)))
+    (let ((rnext (istft-exp-compress (istft-exp-add r neg-step) 8)))
+      (if (fx>= (istft-exp-sign rnext) 0)
+        (istft-refine-up rnext step neg-step (fx+ k 1))
+        (cons k r))))
+
+  (def- istft-refine-k ((n-pos (list (pair f64 i64))) (d-exp (list (pair f64 i64)))
+                        (g i64) (k0 i64)) -> i64
+    (let* ((step (istft-exp-shift d-exp g nil))
+           (neg-step (istft-exp-neg step nil))
+           (r0 (if (fx= k0 0) n-pos
+                 (let ((kn (istft-frexp (f64 k0) g)))
+                   (istft-exp-compress (istft-exp-add-mul n-pos d-exp (f64- 0.0 (car kn)) (cdr kn)) 8))))
+           (p1 (istft-refine-down r0 step k0))
+           (p2 (istft-refine-up (cdr p1) step neg-step (car p1)))
+           (kf (car p2))
+           (rf (cdr p2))
+           (cmp (istft-exp-sign (istft-exp-add (istft-exp-shift rf 1 nil) neg-step))))
+      (cond
+        ((fx> cmp 0) (fx+ kf 1))
+        ((fx< cmp 0) kf)
+        ((fx= (fxand kf 1) 1) (fx+ kf 1))
+        (t kf))))
+
+  ;; Exact single-rounded IEEE 754 binary64 (normal + subnormal) round-to-nearest-even division N_exp / D_exp.
+  (def- istft-exact-div-sub ((n-pos (list (pair f64 i64))) (d-exp (list (pair f64 i64)))
+                             (qm f64) (qe i64) (sgn f64)) -> f64
+    (let* ((est (istft-ldexp-raw qm (fx+ qe 1074)))
+           (k0 (if (f64< est 0.0) 0 (let ((ki (f64->int est))) (if (fx> ki 4503599627370495) 4503599627370495 ki))))
+           (kf (istft-refine-k n-pos d-exp -1074 k0)))
+      (f64* sgn (bits->f64 (u64 kf)))))
+
+  (def- istft-exact-div-exp ((n-exp (list (pair f64 i64))) (d-exp (list (pair f64 i64)))) -> f64
+    (let ((nc (istft-exp-compress n-exp 8)) (dc (istft-exp-compress d-exp 8)))
+      (if (or (null nc) (null dc))
+        0.0
+        (let* ((ntop (car (istft-rev-terms nc nil))) (dtop (car (istft-rev-terms dc nil)))
+               (nh (car ntop)) (en (cdr ntop)) (dh (car dtop)) (ed (cdr dtop)))
+          (cond
+            ((or (not (f64-finite-p nh)) (not (f64-finite-p dh))) (f64/ 1.0 0.0))
+            ((f64= nh 0.0) 0.0)
+            (t
+             (let* ((neg-p (f64< nh 0.0)) (sgn (if neg-p -1.0 1.0))
+                    (n-pos (if neg-p (istft-exp-neg nc nil) nc))
+                    (q0 (istft-frexp (f64/ (f64-abs nh) dh) (fx- en ed)))
+                    (qm (car q0)) (qe (cdr q0)))
+               (cond
+                 ((fx> qe 1025) (f64* sgn (f64/ 1.0 0.0)))
+                 ((fx< qe -1076) (f64* sgn 0.0))
+                 ((fx<= qe -1022) (istft-exact-div-sub n-pos dc qm qe sgn))
+                 (t
+                  (let* ((s-lo (istft-exp-sign (istft-exp-add n-pos (istft-exp-neg (istft-exp-shift dc (fx- qe 1) nil) nil))))
+                         (s-hi (if (fx< s-lo 0) -1
+                                 (istft-exp-sign (istft-exp-add n-pos (istft-exp-neg (istft-exp-shift dc qe nil) nil)))))
+                         (e (cond ((fx< s-lo 0) (fx- qe 1)) ((fx>= s-hi 0) (fx+ qe 1)) (t qe))))
+                    (cond
+                      ((fx<= e -1022) (istft-exact-div-sub n-pos dc qm qe sgn))
+                      ((fx> e 1024) (f64* sgn (f64/ 1.0 0.0)))
+                      (t
+                       (let* ((k0 (cond
+                                    ((fx> e qe) 4503599627370496)
+                                    ((fx< e qe) 9007199254740991)
+                                    (t (let ((ki (f64->int (f64* qm (p2-53)))))
+                                         (cond
+                                           ((fx< ki 4503599627370496) 4503599627370496)
+                                           ((fx> ki 9007199254740991) 9007199254740991)
+                                           (t ki))))))
+                              (kf (istft-refine-k n-pos dc (fx- e 53) k0)))
+                         (cond
+                           ((fx= kf 9007199254740992)
+                            (if (fx>= e 1024) (f64* sgn (f64/ 1.0 0.0)) (f64* sgn (istft-ldexp-raw 1.0 e))))
+                           (t (f64* sgn (istft-ldexp-raw (f64* (f64 kf) (p2-n53)) e)))))))))))))))))
+
+  ;; Window precomputation helpers: Veltkamp splits for fast Dekker TwoProd and exact w^2 per tap.
+  (def- istft-prep-win ((win f64-vec) (i i64) (n i64)
+                        (wh !f64-vec) (wl !f64-vec) (w2h !f64-vec) (w2l !f64-vec)) -> (pair (pair f64-vec f64-vec) (pair f64-vec f64-vec))
+    (if (fx>= i n)
+      (cons (cons wh wl) (cons w2h w2l))
+      (let* ((w (f64-vec-ref win i)) (aw (f64-abs w)))
+        (if (or (f64= aw 0.0) (f64> aw 1.0e100) (f64< aw 1.0e-100))
+          (istft-prep-win win (fx+ i 1) n wh wl
+                          (f64-vec-set w2h i (if (f64= aw 0.0) 0.0 -1.0)) w2l)
+          (let* ((c (f64* 134217729.0 w)) (hi (f64- c (f64- c w))) (lo (f64- w hi))
+                 (p (f64* w w))
+                 (pe (f64+ (f64+ (f64- (f64* hi hi) p) (f64* 2.0 (f64* hi lo))) (f64* lo lo))))
+            (istft-prep-win win (fx+ i 1) n (f64-vec-set wh i hi) (f64-vec-set wl i lo)
+                            (f64-vec-set w2h i p) (f64-vec-set w2l i pe)))))))
+
+  ;; Zero-subtraction O(win + full-len) per-hop-residue prefix/suffix + K-block prefix/suffix 2-component
+  ;; window-squared sums (K = nframes). Shared scan handles both forward (dir=1) and backward (dir=-1) passes.
+  (def- istft-wsum-scan ((w2h f64-vec) (w2l f64-vec) (i i64) (win-sz i64) (hop i64) (blk i64) (dir i64)
+                         (vh !f64-vec) (vl !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (if (fx> dir 0) (fx>= i win-sz) (fx< i 0))
+      (cons vh vl)
+      (let* ((has-adj
+               (if (fx> dir 0)
+                 (and (fx>= i hop) (or (fx<= blk 0) (not (fx= (fxmod (fx/ i hop) blk) 0))))
+                 (and (fx< hop win-sz) (fx< i (fx- win-sz hop))
+                      (or (fx<= blk 0) (not (fx= (fxmod (fx/ i hop) blk) (fx- blk 1)))))))
+             (ai (if has-adj (if (fx> dir 0) (fx- i hop) (fx+ i hop)) 0))
+             (ah (if has-adj (f64-vec-ref vh ai) 0.0)) (al (if has-adj (f64-vec-ref vl ai) 0.0))
+             (p (f64-vec-ref w2h i)) (ni (fx+ i dir)))
+        (cond
+          ((f64= p 0.0) (istft-wsum-scan w2h w2l ni win-sz hop blk dir (f64-vec-set vh i ah) (f64-vec-set vl i al)))
+          ((or (f64< p 0.0) (f64< ah 0.0))
+           (istft-wsum-scan w2h w2l ni win-sz hop blk dir (f64-vec-set vh i -1.0) (f64-vec-set vl i 0.0)))
+          (t
+           (let ((s (f64+ ah p)))
+             (if (or (not (f64-finite-p s)) (f64> s 1.0e200))
+               (istft-wsum-scan w2h w2l ni win-sz hop blk dir (f64-vec-set vh i -1.0) (f64-vec-set vl i 0.0))
+               (let* ((bv (f64- s ah)) (av (f64- s bv))
+                      (nl (f64+ (f64+ al (f64+ (f64- ah av) (f64- p bv))) (f64-vec-ref w2l i))))
+                 (istft-wsum-scan w2h w2l ni win-sz hop blk dir (f64-vec-set vh i s) (f64-vec-set vl i nl))))))))))
+
+  (def- istft-wsum-fill ((ph f64-vec) (pl f64-vec) (sh f64-vec) (sl f64-vec)
+                         (bph f64-vec) (bpl f64-vec) (bsh f64-vec) (bsl f64-vec)
+                         (idx i64) (full-len i64) (win-sz i64) (hop i64) (nframes i64)
+                         (wh !f64-vec) (wl !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= idx full-len)
+      (cons wh wl)
+      (let* ((f-lo (if (fx< idx win-sz) 0 (fx+ (fx/ (fx- idx win-sz) hop) 1)))
+             (q (fx/ idx hop)) (last-f (fx- nframes 1)) (f-hi (if (fx< q last-f) q last-f)))
+        (if (fx> f-lo f-hi)
+          (istft-wsum-fill ph pl sh sl bph bpl bsh bsl (fx+ idx 1) full-len win-sz hop nframes wh wl)
+          (let* ((t-lo (fx- idx (fx* f-hi hop))) (t-hi (fx- idx (fx* f-lo hop)))
+                 (res
+                   (cond
+                     ((fx< t-lo hop) (cons (f64-vec-ref ph t-hi) (f64-vec-ref pl t-hi)))
+                     ((or (fx>= hop win-sz) (fx>= t-hi (fx- win-sz hop))) (cons (f64-vec-ref sh t-lo) (f64-vec-ref sl t-lo)))
+                     ((fx= (fxmod (fx/ t-lo hop) nframes) 0) (cons (f64-vec-ref bph t-hi) (f64-vec-ref bpl t-hi)))
+                     (t
+                      (let ((ah (f64-vec-ref bsh t-lo)) (al (f64-vec-ref bsl t-lo))
+                            (bh (f64-vec-ref bph t-hi)) (bl (f64-vec-ref bpl t-hi)))
+                        (cond
+                          ((or (f64< ah 0.0) (f64< bh 0.0)) (cons -1.0 0.0))
+                          ((f64= ah 0.0) (cons bh bl))
+                          ((f64= bh 0.0) (cons ah al))
+                          (t
+                           (let ((s (f64+ ah bh)))
+                             (if (or (not (f64-finite-p s)) (f64> s 1.0e200))
+                               (cons -1.0 0.0)
+                               (let* ((bv (f64- s ah)) (av (f64- s bv)))
+                                 (cons s (f64+ (f64+ al bl) (f64+ (f64- ah av) (f64- bh bv))))))))))))))
+            (istft-wsum-fill ph pl sh sl bph bpl bsh bsl (fx+ idx 1) full-len win-sz hop nframes
+                             (f64-vec-set wh idx (car res)) (f64-vec-set wl idx (cdr res))))))))
+
+  (def- istft-wsum-loop2 ((w2h f64-vec) (w2l f64-vec) (nframes i64) (win-sz i64) (hop i64) (full-len i64)) -> (pair f64-vec f64-vec)
+    (let* ((pr (istft-wsum-scan w2h w2l 0 win-sz hop 0 1 (f64-vec-make win-sz 0.0) (f64-vec-make win-sz 0.0)))
+           (sr (istft-wsum-scan w2h w2l (fx- win-sz 1) win-sz hop 0 -1 (f64-vec-make win-sz 0.0) (f64-vec-make win-sz 0.0)))
+           (need-blk (and (fx< hop win-sz) (fx< nframes (fx/ (fx+ (fx- win-sz 1) hop) hop))))
+           (bp (if need-blk (istft-wsum-scan w2h w2l 0 win-sz hop nframes 1 (f64-vec-make win-sz 0.0) (f64-vec-make win-sz 0.0)) pr))
+           (bs (if need-blk (istft-wsum-scan w2h w2l (fx- win-sz 1) win-sz hop nframes -1 (f64-vec-make win-sz 0.0) (f64-vec-make win-sz 0.0)) sr)))
+      (istft-wsum-fill (car pr) (cdr pr) (car sr) (cdr sr) (car bp) (cdr bp) (car bs) (cdr bs)
+                       0 full-len win-sz hop nframes (f64-vec-make full-len 0.0) (f64-vec-make full-len 0.0))))
+
+  ;; Computes exact scaled Shewchuk expansion of sum_f win[idx - f*hop]^2 on demand for extreme/near-tie positions.
+  (def- istft-exact-wsum-loop ((win f64-vec) (idx i64) (hop i64) (f i64) (f-hi i64)
+                               (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (fx> f f-hi)
+      acc
+      (let ((w (f64-vec-ref win (fx- idx (fx* f hop)))))
+        (if (f64= w 0.0)
+          (istft-exact-wsum-loop win idx hop (fx+ f 1) f-hi acc)
+          (let* ((wn (istft-frexp w 0)) (pe (fx+ (cdr wn) (cdr wn)))
+                 (tp (istft-twoprod (car wn) (car wn)))
+                 (a1 (istft-exp-grow acc (istft-frexp (car tp) pe)))
+                 (a2 (if (f64= (cdr tp) 0.0) a1 (istft-exp-grow a1 (istft-frexp (cdr tp) pe)))))
+            (istft-exact-wsum-loop win idx hop (fx+ f 1) f-hi a2))))))
+
+  (def- istft-exact-wsum-exp ((win f64-vec) (idx i64) (hop i64) (win-sz i64) (nframes i64)) -> (list (pair f64 i64))
+    (let* ((f-lo (if (fx< idx win-sz) 0 (fx/ (fx+ (fx- idx win-sz) hop) hop)))
+           (f-hi0 (fx/ idx hop))
+           (f-hi (if (fx>= f-hi0 nframes) (fx- nframes 1) f-hi0)))
+      (istft-exact-wsum-loop win idx hop f-lo f-hi nil)))
+
+  (def- istft-win-minmax ((win f64-vec) (i i64) (n i64) (wmin f64) (wmax f64)) -> (pair f64 f64)
+    (if (fx>= i n) (cons wmin wmax)
+      (let* ((a (f64-abs (f64-vec-ref win i)))
+             (nmax (if (f64> a wmax) a wmax))
+             (nmin (if (and (f64> a 0.0) (or (f64= wmin 0.0) (f64< a wmin))) a wmin)))
+        (istft-win-minmax win (fx+ i 1) n nmin nmax))))
+
+  ;; O(1)-amortized mutable flat arena helpers.
+  (def- istft-arena-read ((node i64) (pm f64-vec) (pe i64-vec) (pn i64-vec)
+                          (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (fx< node 0) (istft-rev-terms acc nil)
+      (istft-arena-read (i64-vec-ref pn node) pm pe pn
+                        (cons (cons (f64-vec-ref pm node) (i64-vec-ref pe node)) acc))))
+
+  (def- istft-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst (istft-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- istft-copy-f64 ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (istft-copy-f64 src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  (def- istft-migrate-2 ((hi f64) (lo f64)) -> (list (pair f64 i64))
+    (let ((e0 (if (f64= hi 0.0) nil (list (istft-frexp hi 0)))))
+      (if (f64= lo 0.0) e0 (istft-exp-grow e0 (istft-frexp lo 0)))))
+
+  (def- istft-exp-add-prod ((xs (list (pair f64 i64))) (sample f64) (fe i64) (wi f64)) -> (list (pair f64 i64))
+    (let* ((sn (istft-frexp sample fe)) (wn (istft-frexp wi 0))
+           (pe (fx+ (cdr sn) (cdr wn))) (tp (istft-twoprod (car sn) (car wn)))
+           (xs1 (istft-exp-grow xs (istft-frexp (car tp) pe))))
+      (if (f64= (cdr tp) 0.0) xs1 (istft-exp-grow xs1 (istft-frexp (cdr tp) pe)))))
+
+  (def- istft-arena-write-cont ((ctx IstftCtx) (rev-terms (list (pair f64 i64))) (next-node i64) (ret-fast bool)
+                                (exact-only bool) (frame f64-vec) (fe i64) (next-frames (list (pair f64-vec i64)))
+                                (f i64) (off i64) (i i64) (idx i64)
+                                (hi !f64-vec) (lo !f64-vec) (err !f64-vec)
+                                (hd !i64-vec) (fh i64) (plen i64) (pcap i64)
+                                (pm !f64-vec) (pe !i64-vec) (pn !i64-vec)) -> (res/Result IstftAcc str)
+    (if (null rev-terms)
+      (let (((hd2 !i64-vec) (i64-vec-set hd idx next-node)))
+        (if ret-fast
+          (istft-add-frame-fast ctx frame next-frames f off (fx+ i 1) hi lo err hd2 fh plen pcap pm pe pn)
+          (istft-add-frame-exact ctx exact-only frame fe next-frames f off (fx+ i 1) hi lo err hd2 fh plen pcap pm pe pn)))
+      (let ((t0 (car rev-terms)))
+        (cond
+          ((fx>= fh 0)
+           (let ((nf (i64-vec-ref pn fh)))
+             (istft-arena-write-cont ctx (cdr rev-terms) fh ret-fast exact-only frame fe next-frames f off i idx
+                                     hi lo err hd nf plen pcap
+                                     (f64-vec-set pm fh (car t0)) (i64-vec-set pe fh (cdr t0))
+                                     (i64-vec-set pn fh next-node))))
+          ((fx< plen pcap)
+           (istft-arena-write-cont ctx (cdr rev-terms) plen ret-fast exact-only frame fe next-frames f off i idx
+                                   hi lo err hd fh (fx+ plen 1) pcap
+                                   (f64-vec-set pm plen (car t0)) (i64-vec-set pe plen (cdr t0))
+                                   (i64-vec-set pn plen next-node)))
+          (t
+           (let* ((ncap (if (fx<= pcap 0) 256 (fxshl pcap 1)))
+                  ((nm !f64-vec) (istft-copy-f64 pm (f64-vec-make ncap 0.0) 0 plen))
+                  ((ne !i64-vec) (istft-copy-i64 pe (i64-vec-make ncap 0) 0 plen))
+                  ((nn !i64-vec) (istft-copy-i64 pn (i64-vec-make ncap -1) 0 plen)))
+             (istft-arena-write-cont ctx (cdr rev-terms) plen ret-fast exact-only frame fe next-frames f off i idx
+                                     hi lo err hd fh (fx+ plen 1) ncap
+                                     (f64-vec-set nm plen (car t0)) (i64-vec-set ne plen (cdr t0))
+                                     (i64-vec-set nn plen next-node))))))))
+
+  (def- istft-arena-pop-update ((ctx IstftCtx) (node i64) (rev-acc (list (pair f64 i64)))
+                                (sample f64) (wi f64) (ret-fast bool) (exact-only bool)
+                                (frame f64-vec) (fe i64) (next-frames (list (pair f64-vec i64)))
+                                (f i64) (off i64) (i i64) (idx i64)
+                                (hi !f64-vec) (lo !f64-vec) (err !f64-vec)
+                                (hd !i64-vec) (fh i64) (plen i64) (pcap i64)
+                                (pm !f64-vec) (pe !i64-vec) (pn !i64-vec)) -> (res/Result IstftAcc str)
+    (if (fx>= node 0)
+      (let ((m0 (f64-vec-ref pm node)) (e0 (i64-vec-ref pe node)) (nxt (i64-vec-ref pn node)))
+        (istft-arena-pop-update ctx nxt (cons (cons m0 e0) rev-acc) sample wi ret-fast exact-only frame fe next-frames
+                                f off i idx hi lo err hd node plen pcap pm pe (i64-vec-set pn node fh)))
+      (let ((new-exp (istft-exp-add-prod (istft-rev-terms rev-acc nil) sample fe wi)))
+        (istft-arena-write-cont ctx (if (null new-exp) nil (istft-rev-terms new-exp nil))
+                                (if (null new-exp) -2 -1) ret-fast exact-only frame fe next-frames f off i idx
+                                hi lo err hd fh plen pcap pm pe pn))))
+
+  ;; Promotes or updates single sample idx in the O(1) flat arena (preserving err[idx] for interval certification).
+  (def- istft-promote-sample ((ctx IstftCtx) (h i64) (sample f64) (wi f64) (ret-fast bool) (exact-only bool)
+                              (frame f64-vec) (fe i64) (next-frames (list (pair f64-vec i64)))
+                              (f i64) (off i64) (i i64) (idx i64)
+                              (hi !f64-vec) (lo !f64-vec) (err !f64-vec)
+                              (hd !i64-vec) (fh i64) (plen i64) (pcap i64)
+                              (pm !f64-vec) (pe !i64-vec) (pn !i64-vec)) -> (res/Result IstftAcc str)
+    (let (((hd1 !i64-vec) (if (fx> (i64-vec-len hd) 0) hd (i64-vec-make (istftctx-full-len ctx) -1))))
+      (if (fx>= h 0)
+        (istft-arena-pop-update ctx h nil sample wi ret-fast exact-only frame fe next-frames f off i idx
+                                hi lo err hd1 fh plen pcap pm pe pn)
+        (let* ((cur (if (fx= h -1)
+                      (istft-migrate-2 (f64-vec-ref hi idx) (f64-vec-ref lo idx))
+                      nil))
+               (ne (istft-exp-add-prod cur sample fe wi)))
+          (istft-arena-write-cont ctx (if (null ne) nil (istft-rev-terms ne nil))
+                                  (if (null ne) -2 -1) ret-fast exact-only frame fe next-frames f off i idx
+                                  hi lo err hd1 fh plen pcap pm pe pn)))))
+
+  ;; Dynamic exponent-band frame scanning & peeling.
+  (def- istft-scan-frame ((re f64-vec) (im f64-vec) (off i64) (i i64) (bins i64)
+                          (fmax f64) (fmin f64)) -> (pair f64 f64)
+    (if (fx>= i bins) (cons fmax fmin)
+      (let* ((ar (f64-abs-m (f64-vec-ref re (fx+ off i)))) (am (f64-abs-m (f64-vec-ref im (fx+ off i))))
+             (f1 (if (f64> ar fmax) ar fmax)) (f2 (if (f64> am f1) am f1))
+             (n1 (if (and (f64> ar 0.0) (or (f64= fmin 0.0) (f64< ar fmin))) ar fmin))
+             (n2 (if (and (f64> am 0.0) (or (f64= n1 0.0) (f64< am n1))) am n1)))
+        (istft-scan-frame re im off (fx+ i 1) bins f2 n2))))
+
+  (def- istft-copy-scale2 ((src f64-vec) (off i64) (shift i64) (i i64) (bins i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i bins) dst
+      (istft-copy-scale2 src off shift (fx+ i 1) bins
+                         (f64-vec-set dst i (istft-ldexp-raw (f64-vec-ref src (fx+ off i)) shift)))))
+
+  (def- istft-next-band-max ((re f64-vec) (im f64-vec) (off i64) (upper f64) (i i64) (bins i64) (acc f64)) -> f64
+    (if (fx>= i bins) acc
+      (let* ((ar (f64-abs (f64-vec-ref re (fx+ off i)))) (am (f64-abs (f64-vec-ref im (fx+ off i))))
+             (a1 (if (and (f64> ar acc) (not (f64> ar upper))) ar acc))
+             (a2 (if (and (f64> am a1) (not (f64> am upper))) am a1)))
+        (istft-next-band-max re im off upper (fx+ i 1) bins a2))))
+
+  (def- istft-copy-exp-band ((src f64-vec) (off i64) (has-up bool) (upper f64) (lo-lim f64)
+                             (shift i64) (i i64) (bins i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i bins) dst
+      (let* ((v (f64-vec-ref src (fx+ off i))) (av (f64-abs v))
+             (take (and (f64> av lo-lim) (or (not has-up) (not (f64> av upper))))))
+        (istft-copy-exp-band src off has-up upper lo-lim shift (fx+ i 1) bins
+                             (if take (f64-vec-set dst i (istft-ldexp-raw v shift)) dst)))))
+
+  (def- istft-peel-bands ((ctx IstftCtx) (off i64) (fsh i64) (has-up bool) (upper f64) (cur-max f64)
+                          (acc (list (pair f64-vec i64)))) -> (res/Result (list (pair f64-vec i64)) str)
+    (if (not (f64> cur-max 0.0)) (res/Ok acc)
+      (let* ((bins (istftctx-bins ctx)) (fe (cdr (istft-frexp cur-max 0)))
+             (fe-adj (fx- fe fsh))
+             (fast-band (and (fx>= fe-adj -250) (fx<= fe-adj 250)))
+             (shift (if fast-band (fx- 0 fsh) (fx- 0 fe)))
+             (out-fe (if fast-band 0 fe-adj))
+             (lo-lim (f64* cur-max (p2-n32)))
+             (fre (istft-copy-exp-band (istftctx-re ctx) off has-up upper lo-lim shift 0 bins (f64-vec-make bins 0.0)))
+             (fim (istft-copy-exp-band (istftctx-im ctx) off has-up upper lo-lim shift 0 bins (f64-vec-make bins 0.0))))
+        (match (fp/complex-vec-new fre fim)
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok cv)
+           (match (irfft-with-plan cv (istftctx-win-sz ctx) (istftctx-plan ctx))
+             ((res/Err msg) (res/Err msg))
+             ((res/Ok frame)
+              (let ((nxt (if (f64= lo-lim 0.0) 0.0
+                           (istft-next-band-max (istftctx-re ctx) (istftctx-im ctx) off lo-lim 0 bins 0.0))))
+                (istft-peel-bands ctx off fsh t lo-lim nxt
+                                  (cons (cons frame out-fe) acc))))))))))
+
+  ;; Dispatches a peeled band list: bands with fe == 0 use zero-alloc fast path unless exact-only is set.
+  (def- istft-dispatch-bands ((ctx IstftCtx) (exact-only bool) (bframes (list (pair f64-vec i64))) (f i64) (off i64)
+                              (hi !f64-vec) (lo !f64-vec) (err !f64-vec)
+                              (hd !i64-vec) (fh i64) (plen i64) (pcap i64)
+                              (pm !f64-vec) (pe !i64-vec) (pn !i64-vec)) -> (res/Result IstftAcc str)
+    (if (null bframes)
+      (istft-frames-loop ctx exact-only (fx+ f 1) hi lo err hd fh plen pcap pm pe pn)
+      (let* ((bf0 (car bframes)) (fr (car bf0)) (fe (cdr bf0)) (rest (cdr bframes)))
+        (if (and (not exact-only) (fx= fe 0))
+          (istft-add-frame-fast ctx fr rest f off 0 hi lo err hd fh plen pcap pm pe pn)
+          (let (((hd1 !i64-vec) (if (fx> (i64-vec-len hd) 0) hd (i64-vec-make (istftctx-full-len ctx) -1))))
+            (istft-add-frame-exact ctx exact-only fr fe rest f off 0 hi lo err hd1 fh plen pcap pm pe pn))))))
+
+  ;; Exact O(1)-amortized overlap-add into mutable flat Shewchuk arena.
+  (def- istft-add-frame-exact ((ctx IstftCtx) (exact-only bool) (frame f64-vec) (fe i64)
+                               (next-frames (list (pair f64-vec i64))) (f i64) (off i64) (i i64)
+                               (hi !f64-vec) (lo !f64-vec) (err !f64-vec)
+                               (hd !i64-vec) (fh i64) (plen i64) (pcap i64)
+                               (pm !f64-vec) (pe !i64-vec) (pn !i64-vec)) -> (res/Result IstftAcc str)
+    (if (fx>= i (istftctx-win-sz ctx))
+      (istft-dispatch-bands ctx exact-only next-frames f off hi lo err hd fh plen pcap pm pe pn)
+      (let ((wi (f64-vec-ref (istftctx-win ctx) i)) (sample (f64-vec-ref frame i)))
+        (if (or (f64= wi 0.0) (f64= sample 0.0))
+          (istft-add-frame-exact ctx exact-only frame fe next-frames f off (fx+ i 1) hi lo err hd fh plen pcap pm pe pn)
+          (let ((idx (fx+ off i)))
+            (istft-promote-sample ctx (i64-vec-ref hd idx) sample wi nil exact-only frame fe next-frames f off i idx
+                                  hi lo err hd fh plen pcap pm pe pn))))))
+
+  ;; Zero-allocation flat 2-component exact Dekker TwoProd + TwoSum + certified error-bound fast path.
+  ;; Inlined macros (f64-abs-m / f64-fin-m) keep the self-tail-recursive inner loop completely call-free!
+  (def- istft-add-frame-fast ((ctx IstftCtx) (frame f64-vec) (next-frames (list (pair f64-vec i64)))
+                              (f i64) (off i64) (i i64)
+                              (hi !f64-vec) (lo !f64-vec) (err !f64-vec)
+                              (hd !i64-vec) (fh i64) (plen i64) (pcap i64)
+                              (pm !f64-vec) (pe !i64-vec) (pn !i64-vec)) -> (res/Result IstftAcc str)
+    (if (fx>= i (istftctx-win-sz ctx))
+      (istft-dispatch-bands ctx nil next-frames f off hi lo err hd fh plen pcap pm pe pn)
+      (let ((wi (f64-vec-ref (istftctx-win ctx) i)) (sample (f64-vec-ref frame i)))
+        (if (or (f64= wi 0.0) (f64= sample 0.0))
+          (istft-add-frame-fast ctx frame next-frames f off (fx+ i 1) hi lo err hd fh plen pcap pm pe pn)
+          (let* ((idx (fx+ off i))
+                 (h (if (fx> (i64-vec-len hd) 0) (i64-vec-ref hd idx) -1))
+                 (asamp (f64-abs-m sample)) (awi (f64-abs-m wi))
+                 (prod (f64* sample wi)) (a (f64-vec-ref hi idx)) (s (f64+ a prod)))
+            (if (or (not (fx= h -1)) (f64> asamp 1.0e100) (f64< asamp 1.0e-100)
+                    (f64> awi 1.0e100) (f64< awi 1.0e-100)
+                    (f64= prod 0.0) (not (f64-fin-m prod)) (not (f64-fin-m s))
+                    (f64> (f64-abs-m a) 1.0e250))
+              (istft-promote-sample ctx h sample wi t nil frame 0 next-frames f off i idx
+                                    hi lo err hd fh plen pcap pm pe pn)
+              (let* ((c (f64* 134217729.0 sample)) (sh (f64- c (f64- c sample))) (sl (f64- sample sh))
+                     (wh (f64-vec-ref (istftctx-win-hi ctx) i)) (wl (f64-vec-ref (istftctx-win-lo ctx) i))
+                     (perr (f64+ (f64+ (f64+ (f64- (f64* sh wh) prod) (f64* sh wl)) (f64* sl wh)) (f64* sl wl)))
+                     (bv (f64- s a)) (av (f64- s bv)) (e1 (f64+ (f64- a av) (f64- prod bv)))
+                     (lo1 (f64-vec-ref lo idx)))
+                (if (and (f64= e1 0.0) (f64= perr 0.0))
+                  (istft-add-frame-fast ctx frame next-frames f off (fx+ i 1) (f64-vec-set hi idx s) lo err
+                                        hd fh plen pcap pm pe pn)
+                  (let* ((ls (f64+ (f64+ lo1 e1) perr))
+                         (esum (f64+ (f64+ (f64-abs-m lo1) (f64-abs-m e1)) (f64-abs-m perr)))
+                         (estep (if (and (f64= lo1 0.0) (or (f64= e1 0.0) (f64= perr 0.0)))
+                                  0.0 (f64* 2.5e-16 esum))))
+                    (if (and (f64= estep 0.0) (or (f64= ls 0.0) (not (f64< (f64-abs-m ls) 1.0e-280))))
+                      (istft-add-frame-fast ctx frame next-frames f off (fx+ i 1) (f64-vec-set hi idx s)
+                                            (f64-vec-set lo idx ls) err hd fh plen pcap pm pe pn)
+                      (let* ((eb (f64-vec-ref err idx))
+                             (ne0 (f64* (f64+ eb estep) 1.00000000000001))
+                             (ne1 (if (and (not (f64= ls 0.0)) (f64< (f64-abs-m ls) 1.0e-280))
+                                    (f64+ ne0 1.0e-290) ne0)))
+                        (istft-add-frame-fast ctx frame next-frames f off (fx+ i 1) (f64-vec-set hi idx s)
+                                              (f64-vec-set lo idx ls) (f64-vec-set err idx ne1)
+                                              hd fh plen pcap pm pe pn))))))))))))
+
+  ;; Dispatches each STFT frame through single-band fast path, extreme single-band scaling, or dynamic band peeling.
+  ;; Single-band vs multi-band selection (fmax <= fmin * 2^40) depends solely on the frame itself, matching
+  ;; istft-exact-sample-loop identically for frame-order and non-overlapping-frame bit invariance.
+  ;; When exact-only is t, accumulates every frame directly into the exact flat Shewchuk arena in O(N log win).
+  (def- istft-frames-loop ((ctx IstftCtx) (exact-only bool) (f i64)
+                           (hi !f64-vec) (lo !f64-vec) (err !f64-vec)
+                           (hd !i64-vec) (fh i64) (plen i64) (pcap i64)
+                           (pm !f64-vec) (pe !i64-vec) (pn !i64-vec)) -> (res/Result IstftAcc str)
+    (if (fx>= f (istftctx-nframes ctx))
+      (res/Ok (make-istftacc hi lo err hd pm pe pn))
+      (let* ((bins (istftctx-bins ctx)) (off (fx* f bins))
+             (fsh (if exact-only (istftctx-win-shift ctx) (fx+ (istftctx-win-shift ctx) (istftctx-sig-shift ctx))))
+             (sc (istft-scan-frame (istftctx-re ctx) (istftctx-im ctx) off 0 bins 0.0 0.0))
+             (fmax (car sc)) (fmin (cdr sc))
+             (single-band (not (f64> fmax (f64* fmin (p2-40)))))
+             (fmax-sh (if (fx= fsh 0) fmax (istft-ldexp-raw fmax (fx- 0 fsh))))
+             (fmin-sh (if (fx= fsh 0) fmin (istft-ldexp-raw fmin (fx- 0 fsh))))
+             (sb-fast (and (not exact-only) single-band (f64-finite-p fmax-sh) (f64> fmin-sh 0.0)
+                           (not (f64> fmax-sh 1.0e80)) (not (f64< fmin-sh 1.0e-80)))))
+        (cond
+          ((f64= fmax 0.0) (istft-frames-loop ctx exact-only (fx+ f 1) hi lo err hd fh plen pcap pm pe pn))
+          (sb-fast
+           (let* ((fre (if (fx= fsh 0)
+                         (fp/copy-f64-into (istftctx-re ctx) off (f64-vec-make bins 0.0) 0 0 bins)
+                         (istft-copy-scale2 (istftctx-re ctx) off (fx- 0 fsh) 0 bins (f64-vec-make bins 0.0))))
+                  (fim (if (fx= fsh 0)
+                         (fp/copy-f64-into (istftctx-im ctx) off (f64-vec-make bins 0.0) 0 0 bins)
+                         (istft-copy-scale2 (istftctx-im ctx) off (fx- 0 fsh) 0 bins (f64-vec-make bins 0.0)))))
+             (match (fp/complex-vec-new fre fim)
+               ((res/Err msg) (res/Err msg))
+               ((res/Ok cv)
+                (match (irfft-with-plan cv (istftctx-win-sz ctx) (istftctx-plan ctx))
+                  ((res/Err msg) (res/Err msg))
+                  ((res/Ok frame)
+                   (istft-add-frame-fast ctx frame nil f (fx* f (istftctx-hop ctx)) 0
+                                         hi lo err hd fh plen pcap pm pe pn)))))))
+          (single-band
+           (let* ((fe (cdr (istft-frexp fmax 0)))
+                  (fre (istft-copy-scale2 (istftctx-re ctx) off (fx- 0 fe) 0 bins (f64-vec-make bins 0.0)))
+                  (fim (istft-copy-scale2 (istftctx-im ctx) off (fx- 0 fe) 0 bins (f64-vec-make bins 0.0))))
+             (match (fp/complex-vec-new fre fim)
+               ((res/Err msg) (res/Err msg))
+               ((res/Ok cv)
+                (match (irfft-with-plan cv (istftctx-win-sz ctx) (istftctx-plan ctx))
+                  ((res/Err msg) (res/Err msg))
+                  ((res/Ok frame)
+                   (let (((hd1 !i64-vec) (if (fx> (i64-vec-len hd) 0) hd (i64-vec-make (istftctx-full-len ctx) -1))))
+                     (istft-add-frame-exact ctx exact-only frame (fx- fe fsh) nil f (fx* f (istftctx-hop ctx)) 0
+                                            hi lo err hd1 fh plen pcap pm pe pn))))))))
+          (t
+           (match (istft-peel-bands ctx off fsh nil 0.0 fmax nil)
+             ((res/Err msg) (res/Err msg))
+             ((res/Ok bframes)
+              (istft-dispatch-bands ctx exact-only bframes f (fx* f (istftctx-hop ctx))
+                                    hi lo err hd fh plen pcap pm pe pn))))))))
+
+  ;; Exact single-sample recomputation from overlapping frames (invoked only on uncertified cancellation/ties).
+  (def- istft-exact-sample-bands ((bframes (list (pair f64-vec i64))) (tap i64) (wi f64)
+                                  (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null bframes) acc
+      (let* ((bf (car bframes)) (samp (f64-vec-ref (car bf) tap)))
+        (istft-exact-sample-bands (cdr bframes) tap wi
+                                  (if (f64= samp 0.0) acc (istft-exp-add-prod acc samp (cdr bf) wi))))))
+
+  (def- istft-exact-sample-loop ((ctx IstftCtx) (idx i64) (f i64) (f-hi i64)
+                                 (acc (list (pair f64 i64)))) -> (res/Result (list (pair f64 i64)) str)
+    (if (fx> f f-hi)
+      (res/Ok acc)
+      (let* ((tap (fx- idx (fx* f (istftctx-hop ctx)))) (wi (f64-vec-ref (istftctx-win ctx) tap)))
+        (if (f64= wi 0.0)
+          (istft-exact-sample-loop ctx idx (fx+ f 1) f-hi acc)
+          (let* ((bins (istftctx-bins ctx)) (off (fx* f bins)) (ws (istftctx-win-shift ctx))
+                 (sc (istft-scan-frame (istftctx-re ctx) (istftctx-im ctx) off 0 bins 0.0 0.0))
+                 (fmax (car sc)) (fmin (cdr sc))
+                 (single-band (not (f64> fmax (f64* fmin (p2-40))))))
+            (cond
+              ((f64= fmax 0.0) (istft-exact-sample-loop ctx idx (fx+ f 1) f-hi acc))
+              (single-band
+               (let* ((fe (cdr (istft-frexp fmax 0)))
+                      (fre (istft-copy-scale2 (istftctx-re ctx) off (fx- 0 fe) 0 bins (f64-vec-make bins 0.0)))
+                      (fim (istft-copy-scale2 (istftctx-im ctx) off (fx- 0 fe) 0 bins (f64-vec-make bins 0.0))))
+                 (match (fp/complex-vec-new fre fim)
+                   ((res/Err msg) (res/Err msg))
+                   ((res/Ok cv)
+                    (match (irfft-with-plan cv (istftctx-win-sz ctx) (istftctx-plan ctx))
+                      ((res/Err msg) (res/Err msg))
+                      ((res/Ok frame)
+                       (let ((samp (f64-vec-ref frame tap)))
+                         (istft-exact-sample-loop ctx idx (fx+ f 1) f-hi
+                                                  (if (f64= samp 0.0) acc (istft-exp-add-prod acc samp (fx- fe ws) wi))))))))))
+              (t
+               (match (istft-peel-bands ctx off ws nil 0.0 fmax nil)
+                 ((res/Err msg) (res/Err msg))
+                 ((res/Ok bframes)
+                  (istft-exact-sample-loop ctx idx (fx+ f 1) f-hi
+                                           (istft-exact-sample-bands bframes tap wi acc)))))))))))
+
+  (def- istft-exact-sample-exp ((ctx IstftCtx) (idx i64)) -> (res/Result (list (pair f64 i64)) str)
+    (let* ((hop (istftctx-hop ctx)) (wsz (istftctx-win-sz ctx)) (nf (istftctx-nframes ctx))
+           (f-lo (if (fx< idx wsz) 0 (fx/ (fx+ (fx- idx wsz) hop) hop)))
+           (f-hi0 (fx/ idx hop))
+           (f-hi (if (fx>= f-hi0 nf) (fx- nf 1) f-hi0)))
+      (istft-exact-sample-loop ctx idx f-lo f-hi nil)))
+
+  ;; Fast O(1) certified quotient for compressed expansions in normalized exponent space (en - ed in [-950, 950]),
+  ;; avoiding expensive exact-div on promoted positions regardless of absolute scale. Returns NaN if uncertified.
+  (def- istft-exp-fast-cert ((nc (list (pair f64 i64))) (dc (list (pair f64 i64))) (eb f64) (eb-shift i64)) -> f64
+    (if (or (null nc) (null dc) (not (f64-fin-m eb)))
+      (f64/ 0.0 0.0)
+      (let* ((nr (istft-rev-terms nc nil)) (dr (istft-rev-terms dc nil))
+             (nt (car nr)) (dt (car dr)) (en (cdr nt)) (ed (cdr dt))
+             (dq (fx- en ed)))
+        (if (and (fx>= dq -950) (fx<= dq 950))
+          (let* ((hi (car nt))
+                 (lo (if (null (cdr nr)) 0.0
+                       (let* ((n2 (car (cdr nr))) (de (fx- (cdr n2) en)))
+                         (if (fx> de -200) (istft-ldexp-raw (car n2) de) 0.0))))
+                 (ntail (if (or (null (cdr nr)) (null (cdr (cdr nr))))
+                          (if (and (not (null (cdr nr))) (fx<= (fx- (cdr (car (cdr nr))) en) -200))
+                            (f64* 2.0 (istft-ldexp-raw 1.0 -200)) 0.0)
+                          (let ((de3 (fx- (cdr (car (cdr (cdr nr)))) en)))
+                            (if (fx> de3 -200) (f64* 2.0 (istft-ldexp-raw 1.0 de3))
+                              (f64* 2.0 (istft-ldexp-raw 1.0 -200))))))
+                 (dh (car dt))
+                 (dl (if (null (cdr dr)) 0.0
+                       (let* ((d2 (car (cdr dr))) (de (fx- (cdr d2) ed)))
+                         (if (fx> de -200) (istft-ldexp-raw (car d2) de) 0.0))))
+                 (dtail (if (or (null (cdr dr)) (null (cdr (cdr dr))))
+                          (if (and (not (null (cdr dr))) (fx<= (fx- (cdr (car (cdr dr))) ed) -200))
+                            (f64* 2.0 (istft-ldexp-raw 1.0 -200)) 0.0)
+                          (let ((df3 (fx- (cdr (car (cdr (cdr dr)))) ed)))
+                            (if (fx> df3 -200) (f64* 2.0 (istft-ldexp-raw 1.0 df3))
+                              (f64* 2.0 (istft-ldexp-raw 1.0 -200))))))
+                 (eb-s (if (f64= eb 0.0) 0.0
+                         (let* ((ef (istft-frexp eb (fx- eb-shift en))) (ee (cdr ef)))
+                           (cond
+                             ((fx> ee 100) (f64/ 1.0 0.0))
+                             ((fx< ee -200) (istft-ldexp-raw 1.0 -200))
+                             (t (istft-ldexp-raw (car ef) ee))))))
+                 (ahi (f64-abs-m hi))
+                 (q0 (f64/ (f64+ hi lo) dh)) (aq0 (f64-abs-m q0))
+                 (p0 (f64* q0 dh)) (ap0 (f64-abs-m p0)))
+            (if (and (f64> ahi 0.0) (f64-fin-m eb-s)
+                     (not (f64< aq0 0.25)) (not (f64> aq0 4.0))
+                     (not (f64< ap0 (f64* 0.5 ahi))) (not (f64> ap0 (f64* 2.0 ahi)))
+                     (f64> (f64* hi p0) 0.0)
+                     (f64< (f64-abs-m dl) (f64* dh 1.0e-8))
+                     (f64< (f64-abs-m lo) (f64* ahi 1.0e-10)))
+              (let* ((cq (f64* 134217729.0 q0)) (qh (f64- cq (f64- cq q0))) (ql (f64- q0 qh))
+                     (cd (f64* 134217729.0 dh)) (dh1 (f64- cd (f64- cd dh))) (dl1 (f64- dh dh1))
+                     (pe (f64+ (f64+ (f64+ (f64- (f64* qh dh1) p0) (f64* qh dl1)) (f64* ql dh1)) (f64* ql dl1)))
+                     (rest (f64- (f64+ (f64- (f64- hi p0) pe) lo) (f64* q0 dl)))
+                     (bound (f64* 0.5 (f64- aq0 (f64- aq0 (f64* aq0 1.3322676295501878e-16)))))
+                     (tot-eb (f64+ (f64+ (f64* 2.0 eb-s) ntail) (f64+ (f64* aq0 dtail) (f64* 1.0e-22 (f64* aq0 dh))))))
+                (if (f64< (f64+ (f64-abs-m rest) tot-eb) (f64* bound dh))
+                  (istft-ldexp-raw q0 dq)
+                  (let* ((q1 (f64+ q0 (f64/ rest dh))) (aq1 (f64-abs-m q1))
+                         (p1 (f64* q1 dh)) (ap1 (f64-abs-m p1)))
+                    (if (and (not (f64< aq1 0.25)) (not (f64> aq1 4.0))
+                             (not (f64< ap1 (f64* 0.5 ahi))) (not (f64> ap1 (f64* 2.0 ahi)))
+                             (f64> (f64* hi p1) 0.0))
+                      (let* ((cq1 (f64* 134217729.0 q1)) (qh1 (f64- cq1 (f64- cq1 q1))) (ql1 (f64- q1 qh1))
+                             (pe1 (f64+ (f64+ (f64+ (f64- (f64* qh1 dh1) p1) (f64* qh1 dl1)) (f64* ql1 dh1)) (f64* ql1 dl1)))
+                             (rest1 (f64- (f64+ (f64- (f64- hi p1) pe1) lo) (f64* q1 dl)))
+                             (bound1 (f64* 0.5 (f64- aq1 (f64- aq1 (f64* aq1 1.3322676295501878e-16)))))
+                             (tot-eb1 (f64+ (f64+ (f64* 2.0 eb-s) ntail) (f64+ (f64* aq1 dtail) (f64* 1.0e-22 (f64* aq1 dh))))))
+                        (if (f64< (f64+ (f64-abs-m rest1) tot-eb1) (f64* bound1 dh)) (istft-ldexp-raw q1 dq) (f64/ 0.0 0.0)))
+                      (f64/ 0.0 0.0)))))
+              (f64/ 0.0 0.0)))
+          (f64/ 0.0 0.0)))))
+
+  ;; Finalizes remaining [i..n) samples directly from the exact O(N log win) arena (zero per-sample IRFFT).
+  (def- istft-norm-exact-loop ((ctx IstftCtx) (ex IstftAcc) (wsum-hi f64-vec)
+                               (center bool) (start i64) (i i64) (n i64)
+                               (dst !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx>= i n)
+      (res/Ok dst)
+      (let* ((idx (fx+ start i))
+             (dh (f64-vec-ref wsum-hi idx))
+             (h (i64-vec-ref (istftacc-head ex) idx)))
+        (cond
+          ((f64= dh 0.0)
+           (let ((nz (if (fx< h 0) nil
+                       (not (null (istft-exp-top
+                                    (istft-arena-read h (istftacc-pool-m ex) (istftacc-pool-e ex)
+                                                      (istftacc-pool-next ex) nil)))))))
+             (if (or center nz (and (fx> idx 0) (fx< idx (fx- (istftctx-full-len ctx) 1))))
+               (res/Err "fft: istft window has zero or non-finite energy (NOLA violated)")
+               (istft-norm-exact-loop ctx ex wsum-hi center start (fx+ i 1) n (f64-vec-set dst i 0.0)))))
+          ((fx< h 0)
+           (istft-norm-exact-loop ctx ex wsum-hi center start (fx+ i 1) n (f64-vec-set dst i 0.0)))
+          (t
+           (let* ((nc (istft-exp-compress
+                        (istft-arena-read h (istftacc-pool-m ex) (istftacc-pool-e ex)
+                                          (istftacc-pool-next ex) nil) 8))
+                  (dc (istft-exp-compress
+                        (istft-exact-wsum-exp (istftctx-win ctx) idx (istftctx-hop ctx)
+                                              (istftctx-win-sz ctx) (istftctx-nframes ctx)) 8))
+                  (qf (istft-exp-fast-cert nc dc 0.0 0))
+                  (v
+                    (cond
+                      ((f64-fin-m qf) qf)
+                      ((null nc) 0.0)
+                      (t (istft-exact-div-exp nc dc)))))
+             (if (not (f64-fin-m v))
+               (res/Err "fft: numerical overflow")
+               (istft-norm-exact-loop ctx ex wsum-hi center start (fx+ i 1) n (f64-vec-set dst i v)))))))))
+
+  ;; Interval-certified resolver for an expansion n-exp with error bound eb. Returns (value . used-exact-recompute);
+  ;; when allow-rec is nil and recomputation is needed, returns (NaN . t) to trigger O(N log win) bulk exact pass.
+  (def- istft-resolve-exp-eb ((ctx IstftCtx) (idx i64) (n-exp (list (pair f64 i64))) (eb f64)
+                              (allow-rec bool)) -> (res/Result (pair f64 bool) str)
+    (let* ((dc (istft-exp-compress
+                 (istft-exact-wsum-exp (istftctx-win ctx) idx (istftctx-hop ctx) (istftctx-win-sz ctx) (istftctx-nframes ctx)) 8))
+           (ss (istftctx-sig-shift ctx))
+           (nc0 (istft-exp-compress n-exp 8))
+           (nc (if (fx= ss 0) nc0 (istft-exp-shift nc0 ss nil)))
+           (qf (istft-exp-fast-cert nc dc eb ss)))
+      (cond
+        ((f64-fin-m qf) (res/Ok (cons qf nil)))
+        ((f64= eb 0.0) (res/Ok (cons (if (null nc) 0.0 (istft-exact-div-exp nc dc)) nil)))
+        ((f64-fin-m eb)
+         (let* ((e2 (f64* 2.0 eb))
+                (et (istft-frexp e2 ss))
+                (q-lo (istft-exact-div-exp (istft-exp-grow nc (cons (f64- 0.0 (car et)) (cdr et))) dc))
+                (q-hi (istft-exact-div-exp (istft-exp-grow nc et) dc)))
+           (cond
+             ((and (f64-fin-m q-lo) (f64-fin-m q-hi) (u64= (f64->bits q-lo) (f64->bits q-hi)))
+              (res/Ok (cons q-lo nil)))
+             (allow-rec
+              (match (istft-exact-sample-exp ctx idx)
+                ((res/Err msg) (res/Err msg))
+                ((res/Ok n-ex) (res/Ok (cons (istft-exact-div-exp n-ex dc) t)))))
+             (t (res/Ok (cons (f64/ 0.0 0.0) t))))))
+        (allow-rec
+         (match (istft-exact-sample-exp ctx idx)
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok n-ex) (res/Ok (cons (istft-exact-div-exp n-ex dc) t)))))
+        (t (res/Ok (cons (f64/ 0.0 0.0) t))))))
+
+  ;; Finalizes fast-path slots (inlined O(1) zero-alloc 3-op ulp_down certification) and exact slots (0-ULP exact).
+  ;; Switches once to an O(N log win) bulk exact pass once ex-cnt >= 32 and ex-cnt * ov >= 2 * nframes.
+  (def- istft-norm-loop ((ctx IstftCtx) (acc IstftAcc) (wsum-hi f64-vec) (wsum-lo f64-vec) (max-ov-ok bool)
+                         (center bool) (start i64) (i i64) (n i64) (ex-cnt i64)
+                         (dst !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx>= i n)
+      (res/Ok dst)
+      (let* ((idx (fx+ start i))
+             (dh (f64-vec-ref wsum-hi idx))
+             (hd (istftacc-head acc))
+             (h (if (fx> (i64-vec-len hd) 0) (i64-vec-ref hd idx) -1)))
+        (cond
+          ((f64= dh 0.0)
+           (let ((nz (cond
+                       ((fx= h -1)
+                        (or (not (f64= (f64-vec-ref (istftacc-hi acc) idx) 0.0))
+                            (not (f64= (f64-vec-ref (istftacc-lo acc) idx) 0.0))))
+                       ((fx= h -2) nil)
+                       (t (not (null (istft-exp-top
+                                       (istft-arena-read h (istftacc-pool-m acc) (istftacc-pool-e acc)
+                                                         (istftacc-pool-next acc) nil))))))))
+             (if (or center nz (and (fx> idx 0) (fx< idx (fx- (istftctx-full-len ctx) 1))))
+               (res/Err "fft: istft window has zero or non-finite energy (NOLA violated)")
+               (istft-norm-loop ctx acc wsum-hi wsum-lo max-ov-ok center start (fx+ i 1) n ex-cnt
+                                (f64-vec-set dst i 0.0)))))
+          ((and (fx= h -1) (f64> dh 0.0) max-ov-ok)
+           (let ((hi (f64-vec-ref (istftacc-hi acc) idx))
+                 (lo (f64-vec-ref (istftacc-lo acc) idx))
+                 (eb (f64-vec-ref (istftacc-err acc) idx)))
+             (cond
+               ((or (not (f64-fin-m hi)) (not (f64-fin-m lo)))
+                (res/Err "fft: numerical overflow"))
+               ((and (f64= hi 0.0) (f64= lo 0.0) (f64= eb 0.0))
+                (istft-norm-loop ctx acc wsum-hi wsum-lo max-ov-ok center start (fx+ i 1) n ex-cnt
+                                 (f64-vec-set dst i 0.0)))
+               (t
+                (let* ((dl (f64-vec-ref wsum-lo idx))
+                       (ahi (f64-abs-m hi))
+                       (qf
+                         (if (and (f64> ahi 0.0) (not (f64< dh 1.0e-120)) (not (f64> dh 1.0e120))
+                                  (f64-fin-m eb)
+                                  (f64< (f64-abs-m dl) (f64* dh 1.0e-8))
+                                  (f64< (f64-abs-m lo) (f64* ahi 1.0e-10)))
+                           (let* ((q0 (f64/ (f64+ hi lo) dh)) (aq0 (f64-abs-m q0))
+                                  (p0 (f64* q0 dh)) (ap0 (f64-abs-m p0)))
+                             (if (and (not (f64< aq0 1.0e-120)) (not (f64> aq0 1.0e120))
+                                      (not (f64< ap0 (f64* 0.5 ahi))) (not (f64> ap0 (f64* 2.0 ahi)))
+                                      (f64> (f64* hi p0) 0.0))
+                               (let* ((cq (f64* 134217729.0 q0)) (qh (f64- cq (f64- cq q0))) (ql (f64- q0 qh))
+                                      (cd (f64* 134217729.0 dh)) (dh1 (f64- cd (f64- cd dh))) (dl1 (f64- dh dh1))
+                                      (pe (f64+ (f64+ (f64+ (f64- (f64* qh dh1) p0) (f64* qh dl1)) (f64* ql dh1)) (f64* ql dl1)))
+                                      (rest (f64- (f64+ (f64- (f64- hi p0) pe) lo) (f64* q0 dl)))
+                                      (bound (f64* 0.5 (f64- aq0 (f64- aq0 (f64* aq0 1.3322676295501878e-16)))))
+                                      (qdh (f64* aq0 dh)))
+                                 (if (f64< (f64+ (f64+ (f64-abs-m rest) (f64* 2.0 eb)) (f64* 1.0e-22 qdh)) (f64* bound dh))
+                                   q0
+                                   (let* ((q1 (f64+ q0 (f64/ rest dh))) (aq1 (f64-abs-m q1))
+                                          (p1 (f64* q1 dh)) (ap1 (f64-abs-m p1)))
+                                     (if (and (not (f64< aq1 1.0e-120)) (not (f64> aq1 1.0e120))
+                                              (not (f64< ap1 (f64* 0.5 ahi))) (not (f64> ap1 (f64* 2.0 ahi)))
+                                              (f64> (f64* hi p1) 0.0))
+                                       (let* ((cq1 (f64* 134217729.0 q1)) (qh1 (f64- cq1 (f64- cq1 q1))) (ql1 (f64- q1 qh1))
+                                              (pe1 (f64+ (f64+ (f64+ (f64- (f64* qh1 dh1) p1) (f64* qh1 dl1)) (f64* ql1 dh1)) (f64* ql1 dl1)))
+                                              (rest1 (f64- (f64+ (f64- (f64- hi p1) pe1) lo) (f64* q1 dl)))
+                                              (bound1 (f64* 0.5 (f64- aq1 (f64- aq1 (f64* aq1 1.3322676295501878e-16)))))
+                                              (qdh1 (f64* aq1 dh)))
+                                         (if (f64< (f64+ (f64+ (f64-abs-m rest1) (f64* 2.0 eb)) (f64* 1.0e-22 qdh1)) (f64* bound1 dh))
+                                           q1 (f64/ 0.0 0.0)))
+                                       (f64/ 0.0 0.0)))))
+                               (f64/ 0.0 0.0)))
+                           (f64/ 0.0 0.0)))
+                       (ss (istftctx-sig-shift ctx))
+                       (qf-out
+                         (cond
+                           ((not (f64-fin-m qf)) qf)
+                           ((fx= ss 0) qf)
+                           (t
+                            (let ((eq (cdr (istft-frexp qf 0))))
+                              (if (and (fx>= (fx+ eq ss) -1020) (fx<= (fx+ eq ss) 1022))
+                                (istft-ldexp-raw qf ss) (f64/ 0.0 0.0)))))))
+                  (if (f64-fin-m qf-out)
+                    (istft-norm-loop ctx acc wsum-hi wsum-lo max-ov-ok center start (fx+ i 1) n ex-cnt
+                                     (f64-vec-set dst i qf-out))
+                    (let* ((ov (if (fx>= (istftctx-hop ctx) (istftctx-win-sz ctx)) 1
+                                 (fx/ (fx+ (fx- (istftctx-win-sz ctx) 1) (istftctx-hop ctx)) (istftctx-hop ctx))))
+                           (bulk-now (and (fx>= ex-cnt 32) (fx>= (fx* ex-cnt ov) (fx* 2 (istftctx-nframes ctx))))))
+                      (match (istft-resolve-exp-eb ctx idx (istft-migrate-2 hi lo) eb (not bulk-now))
+                        ((res/Err msg) (res/Err msg))
+                        ((res/Ok pr)
+                         (let ((v (car pr)) (used-rec (cdr pr)))
+                           (cond
+                             ((and used-rec bulk-now)
+                              (match (istft-frames-loop ctx t 0
+                                                        (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                                                        (i64-vec-make (istftctx-full-len ctx) -2) -1 0 0
+                                                        (f64-vec-make 0 0.0) (i64-vec-make 0 0) (i64-vec-make 0 -1))
+                                ((res/Err msg) (res/Err msg))
+                                ((res/Ok ex) (istft-norm-exact-loop ctx ex wsum-hi center start i n dst))))
+                             ((not (f64-fin-m v)) (res/Err "fft: numerical overflow"))
+                             (t
+                              (istft-norm-loop ctx acc wsum-hi wsum-lo max-ov-ok center start (fx+ i 1) n
+                                               (if used-rec (fx+ ex-cnt 1) ex-cnt)
+                                               (f64-vec-set dst i v))))))))))))))
+          (t
+           (let* ((eb (f64-vec-ref (istftacc-err acc) idx))
+                  (xs (cond
+                        ((fx= h -1)
+                         (istft-migrate-2 (f64-vec-ref (istftacc-hi acc) idx) (f64-vec-ref (istftacc-lo acc) idx)))
+                        ((fx= h -2) nil)
+                        (t (istft-arena-read h (istftacc-pool-m acc) (istftacc-pool-e acc) (istftacc-pool-next acc) nil))))
+                  (ov (if (fx>= (istftctx-hop ctx) (istftctx-win-sz ctx)) 1
+                        (fx/ (fx+ (fx- (istftctx-win-sz ctx) 1) (istftctx-hop ctx)) (istftctx-hop ctx))))
+                  (bulk-now (and (fx>= ex-cnt 32) (fx>= (fx* ex-cnt ov) (fx* 2 (istftctx-nframes ctx))))))
+             (match (istft-resolve-exp-eb ctx idx xs eb (not bulk-now))
+               ((res/Err msg) (res/Err msg))
+               ((res/Ok pr)
+                (let ((v (car pr)) (used-rec (cdr pr)))
+                  (cond
+                    ((and used-rec bulk-now)
+                     (match (istft-frames-loop ctx t 0
+                                               (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                                               (i64-vec-make (istftctx-full-len ctx) -2) -1 0 0
+                                               (f64-vec-make 0 0.0) (i64-vec-make 0 0) (i64-vec-make 0 -1))
+                       ((res/Err msg) (res/Err msg))
+                       ((res/Ok ex) (istft-norm-exact-loop ctx ex wsum-hi center start i n dst))))
+                    ((not (f64-fin-m v)) (res/Err "fft: numerical overflow"))
+                    (t
+                     (istft-norm-loop ctx acc wsum-hi wsum-lo max-ov-ok center start (fx+ i 1) n
+                                      (if used-rec (fx+ ex-cnt 1) ex-cnt)
+                                      (f64-vec-set dst i v)))))))))))))
+
+  ;; Computes Inverse STFT with optional center trimming and target length (length == 0 keeps full span).
+  ;; Uncentered synthesis treats zero boundary taps (such as win[0] == 0 or win[N-1] == 0 on symmetric Hann)
+  ;; at outer edge samples as 0.0 while enforcing strict NOLA (non-zero window energy) on interior samples.
+  (def istft-opts ((s fp/StftResult) (win-size i64) (hop-size i64) (window f64-vec)
+                   (center bool) (length i64)) -> (res/Result f64-vec str)
+    (let* ((frames (fp/stftresult-frames s)) (bins (fp/stftresult-bins s))
+           (re (fp/stftresult-re s)) (im (fp/stftresult-im s)) (exp-bins (fx+ (fxshr win-size 1) 1)))
+      (cond
+        ((or (fx<= win-size 0) (fx<= hop-size 0)) (res/Err "fft: istft win-size and hop-size must be positive"))
+        ((fx< length 0) (res/Err "fft: istft target length must be non-negative"))
+        ((not (fx= (f64-vec-len window) win-size)) (res/Err "fft: istft window length must match win-size"))
+        ((not (fp/f64-vec-all-finite-p window)) (res/Err "fft: istft window contains non-finite values"))
+        ((or (fx<= frames 0) (not (fx= bins exp-bins))) (res/Err "fft: istft invalid StftResult dimensions"))
+        ((let ((tot (fp/checked-mul-max frames bins (fp/fft-max-len))))
+           (or (fx< tot 0) (not (fx= (f64-vec-len re) tot)) (not (fx= (f64-vec-len im) tot))))
+         (res/Err "fft: istft StftResult buffer length mismatch"))
+        ((not (and (fp/f64-vec-all-finite-p re) (fp/f64-vec-all-finite-p im)))
+         (res/Err "fft: istft StftResult contains non-finite values"))
+        (t
+         (let* ((wmm (istft-win-minmax window 0 win-size 0.0 0.0)) (wmin (car wmm)) (wmax (cdr wmm)))
+           (if (or (not (f64-finite-p wmax)) (not (f64> wmax 0.0)))
+             (res/Err "fft: istft window has zero or non-finite energy")
+             (let* ((span (fp/checked-mul-max (fx- frames 1) hop-size (fp/fft-max-len)))
+                    (full-len (if (fx< span 0) -1 (fx+ win-size span)))
+                    (pad (if center (fxshr win-size 1) 0))
+                    (avail (if (fx< full-len 0) -1 (fx- full-len (fx* 2 pad))))
+                    (out-len (if (fx> length 0) length avail)))
+               (cond
+                 ((or (fx< full-len 0) (fx> full-len (fp/fft-max-len)))
+                  (res/Err "fft: istft output exceeds maximum length"))
+                 ((or (fx<= out-len 0) (fx> out-len (fx- full-len pad)))
+                  (res/Err "fft: istft requested length exceeds available frames"))
+                 (t
+                  (let* ((plain-ok (and (not (f64< wmin 1.0e-100)) (not (f64> wmax 1.0e100))
+                                        (f64< (f64* (f64 frames) (f64* wmax wmax)) 1.0e200)))
+                         (unif-ok (and (not plain-ok) (f64> wmin 0.0)
+                                       (fx<= (fx- (cdr (istft-frexp wmax 0)) (cdr (istft-frexp wmin 0))) 160)))
+                         (ws (if unif-ok (cdr (istft-frexp wmax 0)) 0))
+                         (smm (istft-scan-frame re im 0 0 (f64-vec-len re) 0.0 0.0))
+                         (smax (car smm)) (smin (cdr smm))
+                         (smax-ws (if (fx= ws 0) smax (istft-ldexp-raw smax (fx- 0 ws))))
+                         (unif-sig (and (f64> smax 0.0) (f64> smin 0.0)
+                                        (or (not (f64-finite-p smax-ws)) (f64> smax-ws 1.0e60) (f64< smax-ws 1.0e-60))
+                                        (fx<= (fx- (cdr (istft-frexp smax 0)) (cdr (istft-frexp smin 0))) 200)))
+                         (ss (if unif-sig (fx- (cdr (istft-frexp smax 0)) ws) 0))
+                         (ewin (if (fx= ws 0) window (istft-copy-scale2 window 0 (fx- 0 ws) 0 win-size (f64-vec-make win-size 0.0))))
+                         (wp (istft-prep-win ewin 0 win-size
+                                             (f64-vec-make win-size 0.0) (f64-vec-make win-size 0.0)
+                                             (f64-vec-make win-size 0.0) (f64-vec-make win-size 0.0)))
+                         (wh-v (car (car wp))) (wl-v (cdr (car wp)))
+                         (w2h (car (cdr wp))) (w2l (cdr (cdr wp)))
+                         (wsum2 (istft-wsum-loop2 w2h w2l frames win-size hop-size full-len))
+                         (max-ov-ok (if (fx>= hop-size win-size) t
+                                      (fx<= (fx/ (fx+ (fx- win-size 1) hop-size) hop-size) 16384)))
+                         (pn (if (and (fx>= win-size 4) (fx= (fxand win-size 1) 0)) (fxshr win-size 1) win-size))
+                         (ovf-lim (f64/ 1.7976931348623157e308 (f64* 16.0 (f64 win-size)))))
+                    (match (fc/fft-plan-create-for pn (if (fx= pn win-size) 'complex 'inverse))
+                      ((res/Err msg) (res/Err msg))
+                      ((res/Ok plan)
+                       (let ((ctx (make-istftctx re im ewin wh-v wl-v ws ss ovf-lim plan frames win-size hop-size bins full-len)))
+                         (match (istft-frames-loop ctx nil 0
+                                                   (f64-vec-make full-len 0.0) (f64-vec-make full-len 0.0)
+                                                   (f64-vec-make full-len 0.0)
+                                                   (i64-vec-make 0 -1) -1 0 0
+                                                   (f64-vec-make 0 0.0) (i64-vec-make 0 0) (i64-vec-make 0 -1))
+                           ((res/Err msg) (res/Err msg))
+                           ((res/Ok acc)
+                            (istft-norm-loop ctx acc (car wsum2) (cdr wsum2) max-ov-ok
+                                             center pad 0 out-len 0
+                                             (f64-vec-make out-len 0.0)))))))))))))))))
+
+  ;; Computes uncentered Inverse STFT matching stft with window-squared overlap-add normalization.
+  (def istft ((s fp/StftResult) (win-size i64) (hop-size i64) (window f64-vec)) -> (res/Result f64-vec str)
+    (istft-opts s win-size hop-size window nil 0))
 
   ;; Validates StftResult and returns overflow-safe flat row-major magnitude spectrogram sqrt(re^2 + im^2).
   (def stft-magnitude ((s fp/StftResult)) -> (res/Result f64-vec str)

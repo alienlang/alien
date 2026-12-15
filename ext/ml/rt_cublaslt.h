@@ -177,6 +177,14 @@ typedef struct {
     RtLtAlgo algo[RT_LT_FAM_BUCKETS];
 } RtLtFamily;
 
+#define RT_LT_MAX_GRAPH_STREAMS 18
+
+typedef struct {
+    CUstream stream;
+    CUdeviceptr ws;
+    RtLtScratch *scratch;
+} RtLtGraphWsSlot;
+
 struct RtCublasLt {
     void *lib;
     RtLtHandle handle;
@@ -190,16 +198,21 @@ struct RtCublasLt {
      * bufs (so a recycled CUstream address gets fresh buffers) and freed once no graph is live. */
     RtLtStreamBufs *retired;
     int n_retired, cap_retired;
-    /* Public graph replay may select any stream and run asynchronously. A
-     * private workspace lease keeps each graph disjoint from other graphs
-     * and eager GEMMs, even after the capture stream is freed. PLAN_RUN
-     * replays are synchronous and share one separate workspace. */
-    CUdeviceptr graph_ws[RT_MAX_CGRAPHS];
-    CUdeviceptr spare_graph_ws[RT_LT_GRAPH_RESERVES], plan_ws;
+    /* Public graph replay may select any stream and run asynchronously, and a single
+     * graph may capture concurrent branches on distinct streams. Keying private
+     * workspace and transpose-scratch leases by (graph_id, capture_stream) keeps every
+     * graph and every concurrent branch stream disjoint from other graphs, sibling
+     * branches, and eager GEMMs. PLAN_RUN replays are synchronous and share one workspace. */
+    RtLtGraphWsSlot graph_ws[RT_MAX_CGRAPHS][RT_LT_MAX_GRAPH_STREAMS];
+    int n_graph_ws[RT_MAX_CGRAPHS];
+    int total_graph_slots;
+    int live_graph_ws_total;
+    CUdeviceptr spare_graph_ws[RT_MAX_CGRAPHS * RT_LT_MAX_GRAPH_STREAMS], plan_ws;
     int n_spare_graph_ws;
     uint64_t graph_ws_recycled;
-    RtLtScratch *graph_scratch[RT_MAX_CGRAPHS];
-    RtLtStreamBufs spare_transpose, plan_transpose;
+    bool reap_pending;
+    RtLtStreamBufs spare_transpose[RT_LT_MAX_GRAPH_STREAMS], plan_transpose;
+    size_t max_transpose_bytes;
     CUevent tune_start, tune_stop;
     CUresult (*event_query)(CUevent);
     CUmodule silu_gemm_mod;
@@ -287,21 +300,110 @@ static bool rt_lt_graphs_live(const RtState *st) {
     return false;
 }
 
+#ifdef ALIEN_ML_RT_FFI_SELFTEST
+static int g_st_ws_graph_scans = 0;
+#define RT_LT_NOTE_GRAPH_SCAN() (g_st_ws_graph_scans++)
+#else
+#define RT_LT_NOTE_GRAPH_SCAN() ((void)0)
+#endif
+
 static CUdeviceptr rt_lt_recycle_workspace(RtState *st);
 
-/* After graph destruction, refill the reserve from idle allocations and
- * release retired stream storage once no replay can still reference it. */
+/* Single-sweep O(G) reclaim after graph destruction (with O(1) steady-state fast-path):
+ * refills the reserve bank (up to RT_LT_GRAPH_RESERVES) from dead graphs, frees excess
+ * workspaces immediately, drains dead-graph transpose scratch slots (recycling up to
+ * RT_LT_MAX_GRAPH_STREAMS largest heads into spare_transpose[]), trims excess spares
+ * above RT_LT_GRAPH_RESERVES and superseded generations/retired streams once no graph
+ * is live, and clears reap_pending. If called during capture (e.g. mid-capture CGRAPH_FREE),
+ * defers reclaim by setting reap_pending = true for CGRAPH_END / next capture. */
 static void rt_cublaslt_reap_retired(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!lt || st->cu.is_capturing) return;
-    while (lt->n_spare_graph_ws < RT_LT_GRAPH_RESERVES) {
-        CUdeviceptr ptr = rt_lt_recycle_workspace(st);
-        if (!ptr) break;
-        lt->spare_graph_ws[lt->n_spare_graph_ws++] = ptr;
+    if (!lt) return;
+    if (st->cu.is_capturing) {
+        lt->reap_pending = true;
+        return;
     }
-    if (lt->n_retired == 0 || rt_lt_graphs_live(st)) return;
-    for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
-    lt->n_retired = 0;
+    if (!lt->reap_pending && lt->total_graph_slots == 0 && lt->n_retired == 0 &&
+        lt->n_spare_graph_ws <= RT_LT_GRAPH_RESERVES) {
+        return;
+    }
+    RT_LT_NOTE_GRAPH_SCAN();
+    bool any_cgraph_live = false;
+    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+        if (st->cgraphs[i].in_use) {
+            any_cgraph_live = true;
+            continue;
+        }
+        int cnt = lt->n_graph_ws[i];
+        if (cnt == 0) continue;
+        for (int k = 0; k < cnt; ++k) {
+            CUdeviceptr ws = lt->graph_ws[i][k].ws;
+            if (ws) {
+                lt->graph_ws[i][k].ws = 0;
+                lt->live_graph_ws_total--;
+                if (lt->n_spare_graph_ws < RT_LT_GRAPH_RESERVES) {
+                    lt->spare_graph_ws[lt->n_spare_graph_ws++] = ws;
+                    lt->graph_ws_recycled++;
+                } else {
+                    st->cu.cuMemFree_v2(ws);
+                }
+            }
+            RtLtScratch *sc = lt->graph_ws[i][k].scratch;
+            lt->graph_ws[i][k].scratch = NULL;
+            if (!sc) continue;
+            /* Dead graph i's private scratch generations are unreferenced by any other graph. */
+            if (sc->previous) {
+                rt_lt_free_scratch(st, sc->previous);
+                sc->previous = NULL;
+            }
+            int target = -1;
+            size_t smallest = sc->bytes;
+            for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+                if (!lt->spare_transpose[s].scratch) {
+                    target = s;
+                    break;
+                }
+                if (lt->spare_transpose[s].scratch->bytes < smallest) {
+                    smallest = lt->spare_transpose[s].scratch->bytes;
+                    target = s;
+                }
+            }
+            if (target >= 0) {
+                rt_lt_free_scratch(st, lt->spare_transpose[target].scratch);
+                lt->spare_transpose[target].scratch = sc;
+            } else {
+                rt_lt_free_scratch(st, sc);
+            }
+        }
+        memset(lt->graph_ws[i], 0, (size_t)cnt * sizeof(RtLtGraphWsSlot));
+        lt->n_graph_ws[i] = 0;
+        lt->total_graph_slots -= cnt;
+    }
+    bool graphs_live = any_cgraph_live;
+    if (!graphs_live) {
+        for (int i = 0; i < RT_MAX_PLANS; ++i) {
+            if (st->plans[i] && rt_plan_graph_live(st->plans[i])) {
+                graphs_live = true;
+                break;
+            }
+        }
+    }
+    if (!graphs_live) {
+        while (lt->n_spare_graph_ws > RT_LT_GRAPH_RESERVES) {
+            CUdeviceptr excess = lt->spare_graph_ws[--lt->n_spare_graph_ws];
+            lt->spare_graph_ws[lt->n_spare_graph_ws] = 0;
+            if (excess) st->cu.cuMemFree_v2(excess);
+        }
+        for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+            if (lt->spare_transpose[s].scratch && lt->spare_transpose[s].scratch->previous) {
+                rt_lt_free_scratch(st, lt->spare_transpose[s].scratch->previous);
+                lt->spare_transpose[s].scratch->previous = NULL;
+            }
+        }
+        for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
+        lt->n_retired = 0;
+    }
+    lt->reap_pending = false;
 }
 
 /* STREAM_FREE hook (the stream is already synchronized): detaches the stream's workspace and
@@ -362,10 +464,13 @@ static void rt_cublaslt_shutdown(RtState *st) {
     for (int i = 0; i < lt->n_bufs; ++i) rt_lt_free_bufs(st, &lt->bufs[i]);
     for (int i = 0; i < lt->n_retired; ++i) rt_lt_free_bufs(st, &lt->retired[i]);
     for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-        if (lt->graph_ws[i]) st->cu.cuMemFree_v2(lt->graph_ws[i]);
-        rt_lt_free_scratch(st, lt->graph_scratch[i]);
+        for (int k = 0; k < lt->n_graph_ws[i]; ++k) {
+            if (lt->graph_ws[i][k].ws) st->cu.cuMemFree_v2(lt->graph_ws[i][k].ws);
+            rt_lt_free_scratch(st, lt->graph_ws[i][k].scratch);
+        }
+        lt->n_graph_ws[i] = 0;
     }
-    rt_lt_free_bufs(st, &lt->spare_transpose);
+    for (int k = 0; k < RT_LT_MAX_GRAPH_STREAMS; ++k) rt_lt_free_bufs(st, &lt->spare_transpose[k]);
     rt_lt_free_bufs(st, &lt->plan_transpose);
     for (int i = 0; i < lt->n_spare_graph_ws; ++i) st->cu.cuMemFree_v2(lt->spare_graph_ws[i]);
     if (lt->plan_ws) st->cu.cuMemFree_v2(lt->plan_ws);
@@ -757,6 +862,26 @@ static uint64_t rt_lt_select_budget_ns(void) {
     return RT_LT_SELECT_BUDGET_NS;
 }
 
+/* Scratch cap for cuBLASLt autotuning (default 128 MiB; ALIEN_ML_LT_TUNE_SCRATCH_MB overrides with
+ * strict ASCII digits, 0 disables temporary tuning scratch, values > 2048 saturate to 2048 MiB). */
+static size_t rt_lt_tune_scratch_cap(void) {
+    const char *env = getenv("ALIEN_ML_LT_TUNE_SCRATCH_MB");
+    if (env && env[0]) {
+        uint64_t mb = 0;
+        bool valid = true;
+        for (const char *p = env; *p; ++p) {
+            if (*p < '0' || *p > '9') { valid = false; break; }
+            if (mb <= UINT64_C(2048)) mb = mb * UINT64_C(10) + (uint64_t)(*p - '0');
+        }
+        if (valid) {
+            if (mb > UINT64_C(2048)) mb = UINT64_C(2048);
+            uint64_t bytes = mb * UINT64_C(1048576);
+            if (bytes <= (uint64_t)SIZE_MAX) return (size_t)bytes;
+        }
+    }
+    return RT_LT_TUNE_SCRATCH_MAX_BYTES;
+}
+
 /* Returns true when a cold cuBLASLt epilogue shape should run empirical autotuning immediately
  * (explicit LT_GEMM_PREPARE, PLAN_RUN warmup before CUDA Graph capture, or ALIEN_ML_LT_TUNE_MIN_HITS=1). */
 static bool rt_lt_should_tune_now(RtState *st, bool prepare) {
@@ -844,7 +969,7 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     if (out_bytes <= available && max_ws <= ((available - out_bytes) & ~(size_t)255u)) {
         available = (available - out_bytes) & ~(size_t)255u;
         out = (void *)(uintptr_t)(bufs->workspace + available);
-    } else if (out_bytes <= RT_LT_TUNE_SCRATCH_MAX_BYTES) {
+    } else if (out_bytes <= rt_lt_tune_scratch_cap()) {
         if (st->cu.cuMemAlloc_v2(&scratch_out, out_bytes) != CUDA_SUCCESS || !scratch_out) return first;
         st->cuda_allocs++;
         st->lt_tune_scratch_allocs++;
@@ -1307,15 +1432,27 @@ static bool rt_lt_slot_fits(const RtSlot *s, RtDtype dtype, int64_t elems) {
            s->dev_ptr && s->dev_ptr % 256 == 0;
 }
 
-/* Slots become reusable only after graph exec teardown and its replay drain. */
+/* Slots become reusable only after graph exec teardown and its replay drain.
+ * Short-circuits in O(1) when no graph holds a workspace (live_graph_ws_total == 0). */
 static CUdeviceptr rt_lt_recycle_workspace(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || lt->live_graph_ws_total == 0) return 0;
+    RT_LT_NOTE_GRAPH_SCAN();
     for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-        if (lt->graph_ws[i] && !st->cgraphs[i].in_use) {
-            CUdeviceptr ws = lt->graph_ws[i];
-            lt->graph_ws[i] = 0;
-            lt->graph_ws_recycled++;
-            return ws;
+        if (st->cgraphs[i].in_use) continue;
+        for (int k = lt->n_graph_ws[i] - 1; k >= 0; --k) {
+            if (lt->graph_ws[i][k].ws) {
+                CUdeviceptr ws = lt->graph_ws[i][k].ws;
+                lt->graph_ws[i][k].ws = 0;
+                lt->live_graph_ws_total--;
+                lt->graph_ws_recycled++;
+                if (!lt->graph_ws[i][k].scratch) {
+                    lt->graph_ws[i][k] = lt->graph_ws[i][--lt->n_graph_ws[i]];
+                    memset(&lt->graph_ws[i][lt->n_graph_ws[i]], 0, sizeof(RtLtGraphWsSlot));
+                    lt->total_graph_slots--;
+                }
+                return ws;
+            }
         }
     }
     return 0;
@@ -1332,6 +1469,11 @@ static CUdeviceptr rt_lt_alloc_workspace(RtState *st) {
     return ptr;
 }
 
+static int rt_lt_total_graph_ws(const RtState *st) {
+    const struct RtCublasLt *lt = st->cublaslt;
+    return lt ? (lt->n_spare_graph_ws + lt->live_graph_ws_total) : 0;
+}
+
 /* Bank a bounded set of workspaces before capture so several graphs may be
  * captured consecutively. During capture one can only claim or recycle. */
 static void rt_lt_warm_graph_workspace(RtState *st) {
@@ -1341,16 +1483,105 @@ static void rt_lt_warm_graph_workspace(RtState *st) {
         if (!lt->plan_ws) lt->plan_ws = rt_lt_alloc_workspace(st);
         return;
     }
+    /* O(1) steady-state fast-path: once RT_LT_GRAPH_RESERVES workspaces exist across spares + live
+     * graphs and no reap is pending, skip scanning the graph table on every eager GEMM. */
+    if (!lt->reap_pending && lt->n_spare_graph_ws + lt->live_graph_ws_total >= RT_LT_GRAPH_RESERVES) {
+        return;
+    }
     while (lt->n_spare_graph_ws < RT_LT_GRAPH_RESERVES) {
         CUdeviceptr ptr = rt_lt_recycle_workspace(st);
-        if (!ptr) ptr = rt_lt_alloc_workspace(st);
+        if (!ptr) {
+            if (lt->n_spare_graph_ws + lt->live_graph_ws_total >= RT_LT_GRAPH_RESERVES) break;
+            ptr = rt_lt_alloc_workspace(st);
+        }
         if (!ptr) break;
         lt->spare_graph_ws[lt->n_spare_graph_ws++] = ptr;
     }
 }
 
+static int rt_streams_capture_count(const RtState *st); /* rt_cuda_streams.h */
+
+static bool rt_lt_prepare_graph_transposes(RtState *st, size_t bytes, char *errbuf, size_t errsz) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || bytes == 0) return true;
+    if (bytes > lt->max_transpose_bytes) lt->max_transpose_bytes = bytes;
+    int want = rt_streams_capture_count(st);
+    if (want < 1) want = 1;
+    if (want > RT_LT_MAX_GRAPH_STREAMS) want = RT_LT_MAX_GRAPH_STREAMS;
+    /* Count all adequate (>= bytes) spares across the entire pool before allocating, so e.g.
+     * {4 KiB, 8 KiB} spares satisfy a 1-stream 8 KiB prepare with zero new allocations. */
+    int have = 0;
+    for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS; ++s) {
+        if (lt->spare_transpose[s].scratch && lt->spare_transpose[s].scratch->bytes >= bytes) have++;
+    }
+    if (have >= want) return true;
+    for (int s = 0; s < RT_LT_MAX_GRAPH_STREAMS && have < want; ++s) {
+        if (lt->spare_transpose[s].scratch && lt->spare_transpose[s].scratch->bytes >= bytes) continue;
+        /* Prefer recycling an idle dead-graph transpose buffer before allocating (O(1) skip when 0 slots). */
+        if (lt->total_graph_slots > 0) {
+            RT_LT_NOTE_GRAPH_SCAN();
+            for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+                if (st->cgraphs[i].in_use) continue;
+                for (int j = lt->n_graph_ws[i] - 1; j >= 0; --j) {
+                    RtLtScratch *sc = lt->graph_ws[i][j].scratch;
+                    if (sc && sc->bytes >= bytes) {
+                        lt->graph_ws[i][j].scratch = NULL;
+                        if (!lt->graph_ws[i][j].ws) {
+                            lt->graph_ws[i][j] = lt->graph_ws[i][--lt->n_graph_ws[i]];
+                            memset(&lt->graph_ws[i][lt->n_graph_ws[i]], 0, sizeof(RtLtGraphWsSlot));
+                            lt->total_graph_slots--;
+                        }
+                        /* Dead graph i's scratch and unclaimed spare_transpose[s] are unreferenced by any live graph. */
+                        rt_lt_free_scratch(st, sc->previous);
+                        sc->previous = NULL;
+                        rt_lt_free_scratch(st, lt->spare_transpose[s].scratch);
+                        lt->spare_transpose[s].scratch = sc;
+                        have++;
+                        goto ready;
+                    }
+                }
+            }
+        }
+        if (!rt_lt_prepare_transpose(st, &lt->spare_transpose[s], bytes, errbuf, errsz)) return false;
+        if (lt->spare_transpose[s].scratch && lt->spare_transpose[s].scratch->previous) {
+            rt_lt_free_scratch(st, lt->spare_transpose[s].scratch->previous);
+            lt->spare_transpose[s].scratch->previous = NULL;
+        }
+        have++;
+    ready:;
+    }
+    return true;
+}
+
+/* Lazily provision spare graph workspaces (and any prepared transpose scratch)
+ * right before CGRAPH_BEGIN enters capture: 1 spare for single-stream capture,
+ * or 1 per live capture stream when multiple streams exist, so concurrent
+ * branches in one graph each receive a disjoint private workspace and scratch
+ * without bloating eager sessions beyond RT_LT_GRAPH_RESERVES (4 x 32 MiB). */
+static void rt_lt_ensure_cgraph_workspace(RtState *st) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || st->cu.is_capturing || (!lt->handle && !st->cublas.cublasSetWorkspace_v2)) return;
+    if (lt->reap_pending) rt_cublaslt_reap_retired(st);
+    int want = rt_streams_capture_count(st);
+    if (want < 1) want = 1;
+    if (want > RT_LT_MAX_GRAPH_STREAMS) want = RT_LT_MAX_GRAPH_STREAMS;
+    int max_cap = (RT_MAX_CGRAPHS - 1) * RT_LT_MAX_GRAPH_STREAMS;
+    while (lt->n_spare_graph_ws < want) {
+        CUdeviceptr ptr = rt_lt_recycle_workspace(st);
+        if (!ptr && rt_lt_total_graph_ws(st) < max_cap)
+            ptr = rt_lt_alloc_workspace(st);
+        if (!ptr || lt->n_spare_graph_ws >= max_cap) break;
+        lt->spare_graph_ws[lt->n_spare_graph_ws++] = ptr;
+    }
+    if (lt->n_spare_graph_ws > RT_LT_GRAPH_RESERVES) lt->reap_pending = true;
+    if (lt->max_transpose_bytes > 0) {
+        char eb[128] = {0};
+        (void)rt_lt_prepare_graph_transposes(st, lt->max_transpose_bytes, eb, sizeof(eb));
+    }
+}
+
 /* Computes 256-byte-aligned scratch slices for A, B, optional bias, and optional acc C_in of a forward cuBLASLt entry,
- * capping A+B+bias and C_in independently at RT_LT_TUNE_SCRATCH_MAX_BYTES (128 MiB each, matching D's cap). */
+ * capping A+B+bias and C_in independently at rt_lt_tune_scratch_cap() (default 128 MiB each, matching D's cap). */
 static bool rt_lt_cgraph_scratch_layout(RtLtKey key, size_t *a_bytes_out, size_t *b_bytes_out,
                                         size_t *bias_bytes_out, size_t *c_bytes_out, size_t *total_out,
                                         int64_t *a_elems_out, int64_t *b_elems_out, int64_t *c_elems_out) {
@@ -1358,14 +1589,19 @@ static bool rt_lt_cgraph_scratch_layout(RtLtKey key, size_t *a_bytes_out, size_t
         return false;
     size_t esz = rt_dtype_size(key.dtype);
     if (!esz) return false;
+    size_t scratch_cap = rt_lt_tune_scratch_cap();
+    if (scratch_cap == 0) return false;
     uint64_t a_rows = key.ta ? (uint64_t)key.m : (uint64_t)key.k;
     uint64_t a_cols = key.ta ? (uint64_t)key.k : (uint64_t)key.m;
     uint64_t b_rows = key.tb ? (uint64_t)key.k : (uint64_t)key.n;
     uint64_t b_cols = key.tb ? (uint64_t)key.n : (uint64_t)key.k;
     if (a_cols - 1u > UINT64_MAX / (uint64_t)key.lda || b_cols - 1u > UINT64_MAX / (uint64_t)key.ldb)
         return false;
-    uint64_t a_elems = (a_cols - 1u) * (uint64_t)key.lda + a_rows;
-    uint64_t b_elems = (b_cols - 1u) * (uint64_t)key.ldb + b_rows;
+    uint64_t a_stride = (a_cols - 1u) * (uint64_t)key.lda;
+    uint64_t b_stride = (b_cols - 1u) * (uint64_t)key.ldb;
+    if (a_stride > UINT64_MAX - a_rows || b_stride > UINT64_MAX - b_rows) return false;
+    uint64_t a_elems = a_stride + a_rows;
+    uint64_t b_elems = b_stride + b_rows;
     uint64_t c_elems = 0u;
     if (key.acc) {
         if ((uint64_t)key.m - 1u > UINT64_MAX / (uint64_t)key.ldc) return false;
@@ -1373,14 +1609,16 @@ static bool rt_lt_cgraph_scratch_layout(RtLtKey key, size_t *a_bytes_out, size_t
         if (c_stride > UINT64_MAX - (uint64_t)key.n) return false;
         c_elems = c_stride + (uint64_t)key.n;
     }
-    uint64_t max_elems = (uint64_t)(RT_LT_TUNE_SCRATCH_MAX_BYTES / esz);
+    uint64_t max_elems = (uint64_t)(scratch_cap / esz);
     if (a_elems > max_elems || b_elems > max_elems || c_elems > max_elems) return false;
+    if (rt_lt_ep_has_bias(key.ep) && (uint64_t)key.n > max_elems) return false;
     size_t a_b = ((size_t)a_elems * esz + 255u) & ~(size_t)255u;
     size_t b_b = ((size_t)b_elems * esz + 255u) & ~(size_t)255u;
     size_t bi_b = rt_lt_ep_has_bias(key.ep) ? (((size_t)key.n * esz + 255u) & ~(size_t)255u) : 0u;
     size_t c_b = key.acc ? (((size_t)c_elems * esz + 255u) & ~(size_t)255u) : 0u;
-    if (a_b > RT_LT_TUNE_SCRATCH_MAX_BYTES || b_b > RT_LT_TUNE_SCRATCH_MAX_BYTES - a_b ||
-        bi_b > RT_LT_TUNE_SCRATCH_MAX_BYTES - a_b - b_b || c_b > RT_LT_TUNE_SCRATCH_MAX_BYTES)
+    if (a_b > scratch_cap || b_b > scratch_cap - a_b ||
+        bi_b > scratch_cap - a_b - b_b || c_b > scratch_cap ||
+        a_b + b_b + bi_b > SIZE_MAX - c_b)
         return false;
     *a_bytes_out = a_b;
     *b_bytes_out = b_b;
@@ -1469,21 +1707,52 @@ static bool rt_cublaslt_tune_pending_for_cgraph(RtState *st) {
     return !st->poisoned;
 }
 
+static RtLtGraphWsSlot *rt_lt_find_or_add_graph_slot(struct RtCublasLt *lt, int gid, CUstream cur) {
+    int n = lt->n_graph_ws[gid];
+    for (int k = 0; k < n; ++k) {
+        if (lt->graph_ws[gid][k].stream == cur) return &lt->graph_ws[gid][k];
+    }
+    if (n >= RT_LT_MAX_GRAPH_STREAMS) return NULL;
+    RtLtGraphWsSlot *slot = &lt->graph_ws[gid][n];
+    memset(slot, 0, sizeof(*slot));
+    slot->stream = cur;
+    lt->n_graph_ws[gid] = n + 1;
+    lt->total_graph_slots++;
+    return slot;
+}
+
 /* PLAN_RUN graph launches are synchronized before the daemon accepts another
- * request. Public graphs can overlap each other and eager launches instead. */
+ * request. Public graphs can overlap each other, eager launches, and sibling
+ * capture streams inside the same graph, so leases are keyed by (gid, stream). */
 static CUdeviceptr rt_lt_claim_graph_workspace(RtState *st) {
     struct RtCublasLt *lt = st->cublaslt;
     if (st->plan_own_capture) return lt->plan_ws;
     int gid = st->cu.capturing_gid;
     if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use) return 0;
-    /* BEGIN drains all streams before reusing a discarded graph's slot. */
-    if (!lt->graph_ws[gid]) {
-        /* Prefer a retired allocation so consecutive frees refill without allocation. */
-        lt->graph_ws[gid] = rt_lt_recycle_workspace(st);
-        if (!lt->graph_ws[gid] && lt->n_spare_graph_ws > 0)
-            lt->graph_ws[gid] = lt->spare_graph_ws[--lt->n_spare_graph_ws];
+    CUstream cur = st->cu.stream;
+    int n = lt->n_graph_ws[gid];
+    for (int k = 0; k < n; ++k) {
+        if (lt->graph_ws[gid][k].stream == cur) {
+            if (lt->graph_ws[gid][k].ws) return lt->graph_ws[gid][k].ws;
+            CUdeviceptr ws = lt->n_spare_graph_ws > 0 ? lt->spare_graph_ws[--lt->n_spare_graph_ws]
+                                                      : rt_lt_recycle_workspace(st);
+            if (ws) {
+                lt->graph_ws[gid][k].ws = ws;
+                lt->live_graph_ws_total++;
+            }
+            return ws;
+        }
     }
-    return lt->graph_ws[gid];
+    if (n >= RT_LT_MAX_GRAPH_STREAMS) return 0;
+    /* Take an already-provisioned spare in O(1); only scan dead graphs when spares are empty. */
+    CUdeviceptr ws = lt->n_spare_graph_ws > 0 ? lt->spare_graph_ws[--lt->n_spare_graph_ws]
+                                              : rt_lt_recycle_workspace(st);
+    if (!ws) return 0;
+    RtLtGraphWsSlot *slot = rt_lt_find_or_add_graph_slot(lt, gid, cur);
+    if (!slot) return 0;
+    slot->ws = ws;
+    lt->live_graph_ws_total++;
+    return ws;
 }
 
 /* The classic fallback may share a lease with preceding Lt nodes on this graph. */
@@ -1494,8 +1763,9 @@ static CUdeviceptr rt_cublaslt_classic_graph_workspace(RtState *st) {
     return rt_lt_claim_graph_workspace(st);
 }
 
-/* Lease transpose scratch independently of eager work. Larger generations may
- * join the lease, but a captured transform keeps its original address. */
+/* Lease transpose scratch independently of eager work AND per (gid, capture_stream)
+ * so concurrent capture branches in one graph never alias transpose buffers. Larger
+ * generations may join the lease, while captured transforms keep their original address. */
 static RtLtScratch *rt_lt_claim_graph_transpose(RtState *st, size_t bytes) {
     struct RtCublasLt *lt = st->cublaslt;
     if (st->plan_own_capture) {
@@ -1504,24 +1774,50 @@ static RtLtScratch *rt_lt_claim_graph_transpose(RtState *st, size_t bytes) {
     }
     int gid = st->cu.capturing_gid;
     if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].in_use) return NULL;
-    RtLtScratch *held = lt->graph_scratch[gid];
-    if (held && held->bytes >= bytes) return held;
-    RtLtScratch **source = &lt->spare_transpose.scratch;
-    if (!*source || (*source)->bytes < bytes) {
-        for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
-            if (!st->cgraphs[i].in_use && lt->graph_scratch[i] && lt->graph_scratch[i]->bytes >= bytes) {
-                source = &lt->graph_scratch[i];
-                break;
+    CUstream cur = st->cu.stream;
+    for (int k = 0; k < lt->n_graph_ws[gid]; ++k) {
+        if (lt->graph_ws[gid][k].stream == cur &&
+            lt->graph_ws[gid][k].scratch && lt->graph_ws[gid][k].scratch->bytes >= bytes) {
+            return lt->graph_ws[gid][k].scratch;
+        }
+    }
+    RtLtScratch **source = NULL;
+    int dead_gid = -1, dead_k = -1;
+    for (int k = 0; k < RT_LT_MAX_GRAPH_STREAMS; ++k) {
+        if (lt->spare_transpose[k].scratch && lt->spare_transpose[k].scratch->bytes >= bytes) {
+            source = &lt->spare_transpose[k].scratch;
+            break;
+        }
+    }
+    if (!source && lt->total_graph_slots > 0) {
+        RT_LT_NOTE_GRAPH_SCAN();
+        for (int i = 1; i < RT_MAX_CGRAPHS && !source; ++i) {
+            if (st->cgraphs[i].in_use) continue;
+            for (int k = 0; k < lt->n_graph_ws[i]; ++k) {
+                if (lt->graph_ws[i][k].scratch && lt->graph_ws[i][k].scratch->bytes >= bytes) {
+                    source = &lt->graph_ws[i][k].scratch;
+                    dead_gid = i;
+                    dead_k = k;
+                    break;
+                }
             }
         }
     }
+    if (!source || !*source || (*source)->bytes < bytes) return NULL;
+    RtLtGraphWsSlot *slot = rt_lt_find_or_add_graph_slot(lt, gid, cur);
+    if (!slot) return NULL;
+    RtLtScratch *held = slot->scratch;
     RtLtScratch *fresh = *source;
-    if (!fresh || fresh->bytes < bytes) return NULL;
     *source = NULL;
+    if (dead_gid > 0 && !lt->graph_ws[dead_gid][dead_k].ws) {
+        lt->graph_ws[dead_gid][dead_k] = lt->graph_ws[dead_gid][--lt->n_graph_ws[dead_gid]];
+        memset(&lt->graph_ws[dead_gid][lt->n_graph_ws[dead_gid]], 0, sizeof(RtLtGraphWsSlot));
+        lt->total_graph_slots--;
+    }
     RtLtScratch *last = fresh;
     while (last->previous) last = last->previous;
     last->previous = held;
-    lt->graph_scratch[gid] = fresh;
+    slot->scratch = fresh;
     return fresh;
 }
 
@@ -3146,7 +3442,7 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
         snprintf(errbuf, errsz, "cuBLASLt is unavailable on this driver");
         return -1;
     }
-    rt_cublaslt_reap_retired(st);
+    if (lt && lt->reap_pending) rt_cublaslt_reap_retired(st);
     int silu_tile = 0;
     unsigned int silu_gx = 0, silu_gy = 0;
     if (!c_in && !st->deterministic && rt_lt_silu_gemm_eligible(key, &silu_tile, &silu_gx, &silu_gy) &&
@@ -3185,8 +3481,12 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
             }
         } else {
             if (!rt_lt_prepare_transpose(st, bufs, bytes, errbuf, errsz) ||
-                (st->plan_warmup_dry && !rt_lt_prepare_transpose(st, &lt->plan_transpose, bytes, errbuf, errsz)) ||
-                (!rt_lt_prepare_transpose(st, &lt->spare_transpose, bytes, errbuf, errsz) && prepare)) {
+                (st->plan_warmup_dry && !rt_lt_prepare_transpose(st, &lt->plan_transpose, bytes, errbuf, errsz))) {
+                strcpy(errcode, "ERR_CUDA");
+                return -1;
+            }
+            if (bytes > lt->max_transpose_bytes) lt->max_transpose_bytes = bytes;
+            if (prepare && !rt_lt_prepare_graph_transposes(st, bytes, errbuf, errsz)) {
                 strcpy(errcode, "ERR_CUDA");
                 return -1;
             }
@@ -3242,6 +3542,30 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
                                      char *errcode, char *errbuf, size_t errsz) {
     if (strcmp(verb, "LT_SYM_STATS") == 0 || strcmp(verb, "LT_SYM_PREPARE") == 0)
         return rt_lt_sym_verb(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    bool acc_prepare = strcmp(verb, "LT_GEMM_ACC_PREPARE") == 0;
+    if (acc_prepare || strcmp(verb, "LT_GEMM_ACC") == 0) {
+        RtLtKey key = {0};
+        uint64_t ah, bh, ch, dh, biash;
+        if (ntoks != 14 || !(key.ep = rt_lt_parse_epilogue_ex(toks[3], &key.tf32)) ||
+            !rt_parse_u64(toks[4], &ah) || !rt_parse_u64(toks[5], &bh) ||
+            !rt_parse_u64(toks[6], &ch) || !rt_parse_u64(toks[7], &dh) ||
+            !rt_parse_int(toks[8], &key.m) || !rt_parse_int(toks[9], &key.n) || !rt_parse_int(toks[10], &key.k) ||
+            !rt_parse_int(toks[11], &key.ta) || !rt_parse_int(toks[12], &key.tb) ||
+            !rt_parse_u64(toks[13], &biash)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "%s expects ep A B C D M N K ta tb bias", verb);
+            return -1;
+        }
+        RtSlot *cs = rt_lookup_handle(st, ch);
+        if (!cs) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "%s: invalid C accumulator handle", verb);
+            return -1;
+        }
+        return rt_cublaslt_gemm_acc(st, key, acc_prepare, rt_lookup_handle(st, ah), rt_lookup_handle(st, bh),
+                                    cs, rt_lookup_handle(st, dh), rt_lookup_handle(st, biash),
+                                    biash != 0, NULL, errcode, errbuf, errsz);
+    }
     bool prepare = strcmp(verb, "LT_GEMM_PREPARE") == 0;
     if (!prepare && strcmp(verb, "LT_GEMM") != 0) return 0;
 
