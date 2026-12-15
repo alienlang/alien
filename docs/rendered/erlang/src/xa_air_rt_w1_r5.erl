@@ -3018,7 +3018,14 @@ xa_air_rt_w1r5_jpeg_emit_ext_routine() ->
                                     impl,
                                     [wasm32, [progn]],
                                     [windows, [progn]],
-                                    [aarch64, [progn]],
+                                    [
+                                        aarch64,
+                                        [
+                                            'if',
+                                            ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0],
+                                            ['call-void', "rt_r5_jenc_hw", 14, dp, rp, pp, cnt]
+                                        ]
+                                    ],
                                     [
                                         portable,
                                         [
@@ -3337,11 +3344,7 @@ xa_air_rt_w1r5_jpeg_enc_row_ext_routine() ->
                         aarch64,
                         [
                             'if',
-                            [
-                                'and',
-                                ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0],
-                                ['or', ['==', mode, 0], ['==', mode, 1], ['==', mode, 11], ['==', mode, 12], ['==', mode, 13]]
-                            ],
+                            ['!=', ['and', [call, "rt_w1f_media_hw_flags"], 4], 0],
                             [
                                 'let',
                                 [[fbm, i64, ['or', 15, ['or', [shl, mode, 4], [shl, stride, 16]]]], [ry, i64, 0]],
