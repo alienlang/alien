@@ -10,7 +10,8 @@
           decode-444-r5-direct-work decode-422-r5-direct-work decode-gray-r5-direct-work
           decode-420-scaled-r5-direct
           prog-idct-r5-hw-ok? prog-ac-r5-scan prog-dc-r5-scan prog-dc-scatter-r5!
-          prog-render-420-r5 prog-render-420-r5-into! prog-render-420-scaled-r5)
+          prog-render-420-r5 prog-render-420-r5-into! prog-render-420-scaled-r5
+          prog-budget-end prog-skip-ac prog-skip-ac-count prog-scatter-dc! prog-copy-dc! prog-render-dc8 prog-dc8-memory-ok?)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -1270,8 +1271,9 @@
            ((c4 !u8-vec) (put-s64-le! c3 (fx+ st-off 24) 0))
            ((c5 !u8-vec) (put-s64-le! c4 (fx+ st-off 32) nblks))
            ((c6 !u8-vec) (put-s64-le! c5 (fx+ st-off 40) 0))
-           ((c7 !u8-vec) (put-s64-le! c6 (fx+ st-off 48) prm)))
-      (u8-vec-png-unfilter-row 19 mode c7 st-off data end htab 0 0)))
+           ((c7 !u8-vec) (put-s64-le! c6 (fx+ st-off 48) prm))
+           ((c8 !u8-vec) (put-s64-le! c7 (fx+ st-off 56) 0)))
+      (u8-vec-png-unfilter-row 19 mode c8 st-off data end htab 0 0)))
 
   ;; Builds 9216-byte R5 flt=19 mode=3 DC table [t0_fused(4096) | t1_fused(4096) | t0_slow(512) | t1_slow(512)].
   (def- build-prog-dc-tab ((dc0 i64-vec) (dc1 i64-vec)) -> u8-vec
@@ -1405,40 +1407,42 @@
         ((fx= st 2) nil)
         (t (prog-plane-safe? c qt 0 nblks)))))
 
-  ;; Renders rows r..rend-1 of one scaled progressive MCU strip (Y at 0, Cb at ms*pw, Cr at 2*ms*pw) via flt=9 bpp=3,
-  ;; then tail-continues MCU rows reusing both cur-s and cpack with zero per-row allocations.
-  (def- prog-scaled-rows! ((dst !u8-vec) (sw i64) (sh i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
-                           (q0 u8-vec) (q1 u8-vec) (q2 u8-vec) (bw0 i64) (bh0 i64) (bw1 i64)
-                           (ym i64) (cm i64) (ms i64) (pw i64) (my i64) (mrows i64)
-                           (r i64) (rend i64) (cur-s !u8-vec) (cpack !u8-vec)) -> !u8-vec
-    (if (fx>= r rend)
-      (prog-render-420-scaled-loop! dst sw sh c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 ym cm ms pw (fx+ my 1) mrows cur-s cpack)
-      (let* ((y (fx+ (fx* my ms) r))
-             (doff (fx* y (fx* sw 3)))
-             (yoff (fx* r pw))
-             (cboff (fx+ (fx* ms pw) (fx* r pw)))
-             (croff (fx+ (fx* (fxshl ms 1) pw) (fx* r pw)))
-             ((cp1 !u8-vec) (u8-vec-copy cpack 0 cur-s cboff sw))
-             ((cp2 !u8-vec) (u8-vec-copy cp1 sw cur-s croff sw))
-             ((d1 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst doff cur-s yoff cp2 0 sw)))
-        (prog-scaled-rows! d1 sw sh c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 ym cm ms pw my mrows (fx+ r 1) rend cur-s cp2))))
-
-  ;; Streaming 1-MCU-row scaled progressive 4:2:0 loop (eff-s in {2,4,8}, ZERO full-frame planes, ONE L1-hot strip).
+  ;; Strict self-tail 1-MCU-row scaled progressive 4:2:0 loop (eff-s in {2,4,8}, ZERO full-frame planes, O(1) stack on Wasm no-tail-call).
+  ;; State r < 0 decodes MCU row my into cur-s; 0 <= r < rend renders scanline r to RGB24 via flt=9 bpp=3; r >= rend advances my+1.
   (def- prog-render-420-scaled-loop! ((dst !u8-vec) (sw i64) (sh i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
                                       (q0 u8-vec) (q1 u8-vec) (q2 u8-vec)
                                       (bw0 i64) (bh0 i64) (bw1 i64) (ym i64) (cm i64) (ms i64) (pw i64)
-                                      (my i64) (mrows i64) (cur-s !u8-vec) (cpack !u8-vec)) -> !u8-vec
-    (if (fx>= my mrows)
-      dst
-      (let* ((yby0 (fxshl my 1)) (ny (imin 2 (fx- bh0 yby0)))
-             (cb-base (fx* ms pw)) (cr-base (fxshl cb-base 1))
-             ((s1 !u8-vec) (u8-vec-png-unfilter-row 19 ym cur-s bw0 c0 yby0 q0 0 ny))
+                                      (my i64) (mrows i64) (r i64) (rend i64)
+                                      (cur-s !u8-vec) (cpack !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= my mrows) dst)
+      ((fx< r 0)
+       (let* ((yby0 (fxshl my 1))
+              (ny (imin 2 (fx- bh0 yby0)))
+              (cb-base (fx* ms pw))
+              (cr-base (fxshl cb-base 1))
+             ((s1 !u8-vec) (if (and (fx= ym 8) (fx= (len c0) (fxshl (fx* bw0 bh0) 1)))
+                              (prog-dc-row! cur-s 0 c0 (fx* yby0 bw0)
+                                            (u16->s16 (fxor (u8-vec-ref q0 0) (fxshl (u8-vec-ref q0 1) 8)))
+                                            0 (fx* bw0 ny))
+               (u8-vec-png-unfilter-row 19 ym cur-s bw0 c0 yby0 q0 0 ny)))
              ((s2 !u8-vec) (u8-vec-png-unfilter-row 19 cm s1 bw1 c1 my q1 cb-base 1))
              ((s3 !u8-vec) (u8-vec-png-unfilter-row 19 cm s2 bw1 c2 my q2 cr-base 1))
-             (rend (imin ms (fx- sh (fx* my ms)))))
-        (prog-scaled-rows! dst sw sh c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 ym cm ms pw my mrows 0 rend s3 cpack))))
+              (nr (imin ms (fx- sh (fx* my ms)))))
+         (prog-render-420-scaled-loop! dst sw sh c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 ym cm ms pw my mrows 0 nr s3 cpack)))
+      ((fx>= r rend)
+       (prog-render-420-scaled-loop! dst sw sh c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 ym cm ms pw (fx+ my 1) mrows -1 0 cur-s cpack))
+      (t (let* ((y (fx+ (fx* my ms) r))
+                (doff (fx* y (fx* sw 3)))
+                (yoff (fx* r pw))
+                (cboff (fx+ (fx* ms pw) (fx* r pw)))
+                (croff (fx+ (fx* (fxshl ms 1) pw) (fx* r pw)))
+                ((cp1 !u8-vec) (u8-vec-copy cpack 0 cur-s cboff sw))
+                ((cp2 !u8-vec) (u8-vec-copy cp1 sw cur-s croff sw))
+                ((d1 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst doff cur-s yoff cp2 0 sw)))
+           (prog-render-420-scaled-loop! d1 sw sh c0 c1 c2 q0 q1 q2 bw0 bh0 bw1 ym cm ms pw my mrows (fx+ r 1) rend cur-s cp2)))))
 
-  ;; Renders scaled 4:2:0 progressive JPEG (eff-s in {2, 4, 8}) directly to RGB24 u8-vec using 1-MCU-row streaming!
+  ;; Streams scaled 4:2:0 to RGB24; Y is full 128-byte blocks or exactly 2 bytes/block at scale 8.
   (def prog-render-420-scaled-r5 ((w i64) (h i64) (eff-s i64) (max-bytes i64)
                                   (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
                                   (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
@@ -1457,7 +1461,8 @@
               (fx< bw0 1) (fx> bw0 4096) (fx< bh0 1) (fx> bh0 4096)
               (fx< bw1 1) (fx> bw1 4096) (fx< bh1 1) (fx> bh1 4096)
               (not (fx= bw0 (fxshl bw1 1))) (fx< bh0 (fxshr (fx+ h 7) 3)) (fx< bh1 mrows)
-              (fx< (u8-vec-len c0) (fxshl (fx* bw0 bh0) 7))
+              (and (fx< (len c0) (fxshl (fx* bw0 bh0) 7))
+                   (not (and (fx= eff-s 8) (fx= (len c0) (fxshl (fx* bw0 bh0) 1)))))
               (fx< (u8-vec-len c1) (fxshl (fx* bw1 bh1) 7))
               (fx< (u8-vec-len c2) (fxshl (fx* bw1 bh1) 7))
               (fx< (i64-vec-len qt0) 64) (fx< (i64-vec-len qt1) 64) (fx< (i64-vec-len qt2) 64)
@@ -1471,9 +1476,161 @@
         (let ((q0 (build-prog-qzz-u8 qt0)) (q1 (build-prog-qzz-u8 qt1)) (q2 (build-prog-qzz-u8 qt2)))
           (ops/freeze-u8-local
             (prog-render-420-scaled-loop! (u8-vec-make out-b 0) sw sh c0 c1 c2 q0 q1 q2
-                                          bw0 bh0 bw1 ym cm ms pw 0 mrows
+                                          bw0 bh0 bw1 ym cm ms pw 0 mrows -1 0
                                           (u8-vec-make (fx* (fx* ms pw) 3) 0)
                                           (u8-vec-make (fxshl sw 1) 0)))))))
+
+  ;; Bounds entropy/restart searches by remaining byte work without overflowing even for maximum fixnum budgets.
+  (def prog-budget-end ((n i64) (pos i64) (rw i64)) -> i64
+    (cond ((or (fx< n 0) (fx< pos 0) (fx> pos n)) -1)
+      ((and (fx>= rw 0) (fx< rw (fx- n pos))) (fx+ pos rw)) (t n)))
+
+  ;; Scans data[pos..stop) for byte 255 using SIMD bytes-find-byte when unbounded and 4-byte SWAR when bounded.
+  (def- find-ff-in ((data str) (pos i64) (stop i64)) -> i64
+    (cond
+      ((fx>= pos stop) -1)
+      ((fx= stop (len data)) (bytes-find-byte data pos 255))
+      ((and (fx<= (fx+ pos 4) stop)
+            (let ((w (bytes-u32-at data pos)))
+              (fx= (fxand (fxand (fx- (fxxor w 4294967295) 16843009) w) 2155905152) 0)))
+       (find-ff-in data (fx+ pos 4) stop))
+      ((fx= (byte data pos) 255) pos)
+      (t (find-ff-in data (fx+ pos 1) stop))))
+
+  ;; Skips unused AC symbols without Huffman validation, checking framing and exact restart count in bounded spans.
+  ;; Returns the marker prefix unconsumed, -1 for bad framing/truncation, or -3 for exhausted work.
+  (def- prog-skip-ac-loop ((data str) (n i64) (pos i64) (dri i64) (rst i64) (seen bool) (rw i64) (need i64)) -> (values i64 i64)
+    (if (or (fx< pos 0) (fx< n pos) (fx> n (len data)) (fx< dri 0) (fx> dri 65535) (fx< rst 0) (fx> rst 7))
+      (values -1 0)
+    (let* ((limit (if (and (fx>= rw 0) (fx< rw (fx- n pos))) (fx+ pos rw) n))
+             (ff (find-ff-in data pos limit)))
+      (cond
+          ((fx< ff 0) (values (if (fx< limit n) -3 -1) 0))
+        ((fx>= (fx+ ff 1) n) (values -1 0))
+        ((and (fx>= rw 0) (fx< (fx- limit ff) 2)) (values -3 0))
+        (t (let* ((mk (byte data (fx+ ff 1)))
+                  (used (fx+ (fx- ff pos) 2))
+                  (rw1 (if (fx>= rw 0) (fx- rw used) -1))
+                  (had (or seen (fx> ff pos))))
+             (cond
+               ((fx= mk 0) (prog-skip-ac-loop data n (fx+ ff 2) dri rst t rw1 need))
+               ((fx= mk 255) (prog-skip-ac-loop data n (fx+ ff 1) dri rst had (if (fx>= rw 0) (fx+ rw1 1) -1) need))
+               ((and (fx>= mk 208) (fx<= mk 215))
+                (if (or (fx= dri 0) (fx= need 0) (not (fx= mk (fx+ 208 rst))) (not had))
+                  (values -1 0)
+                  (prog-skip-ac-loop data n (fx+ ff 2) dri (fxand (fx+ rst 1) 7) nil rw1 (if (fx> need 0) (fx- need 1) -1))))
+               ((or (not had) (fx> need 0)
+                    (not (or (fx= mk 217) (fx= mk 218) (fx= mk 196) (fx= mk 219) (fx= mk 221)
+                      (and (fx>= mk 224) (fx<= mk 239)) (fx= mk 254)))) (values -1 0))
+               (t (values ff (if (fx>= rw 0) (fx- rw (fx- ff pos)) -1))))))))))
+
+  ;; Framing-only skip for direct callers that do not know the scan's block count; entropy symbols are discarded.
+  (def prog-skip-ac ((data str) (n i64) (pos i64) (dri i64) (rst i64) (seen bool) (rw i64)) -> (values i64 i64)
+    (prog-skip-ac-loop data n pos dri rst seen rw -1))
+
+  ;; Validates the exact number and order of restart markers while discarding an unused AC scan.
+  (def prog-skip-ac-count ((data str) (n i64) (pos i64) (dri i64) (rw i64) (nblks i64)) -> (values i64 i64)
+    (if (or (fx< nblks 1) (fx> nblks 16777216) (fx< dri 0) (fx> dri 65535)) (values -1 0)
+      (prog-skip-ac-loop data n pos dri 0 nil rw (if (fx> dri 0) (fx/ (fx- nblks 1) dri) 0))))
+
+  ;; Stores first-pass or refinement DC values into either 2-byte compact (sh=1) or 128-byte full (sh=7) block planes.
+  (def- prog-scatter-dc-loop! ((dc i32-vec) (coef !u8-vec) (i i64) (n i64) (refine bool) (sh i64)) -> !u8-vec
+    (if (fx>= i n) coef
+      (let* ((o (fxshl i sh)) (dv (i32-vec-ref dc i))
+             (v (fxand (if refine (fxor (fxor (u8-vec-ref coef o) (fxshl (u8-vec-ref coef (fx+ o 1)) 8)) dv) dv) 65535))
+             ((c1 !u8-vec) (u8-vec-set coef o (fxand v 255))))
+        (prog-scatter-dc-loop! dc (u8-vec-set c1 (fx+ o 1) (fxshr v 8)) (fx+ i 1) n refine sh))))
+
+  ;; Rejects invalid scatter ranges without mutation; valid calls preserve exact signed DC and OR refinement.
+  (def prog-scatter-dc! ((dc i32-vec) (coef !u8-vec) (i i64) (n i64) (refine bool) (stride i64)) -> !u8-vec
+    (let ((sh (cond ((fx= stride 2) 1) ((fx= stride 128) 7) (t 0))))
+      (if (or (fx= sh 0) (fx< i 0) (fx< n i) (fx> n (len dc)) (fx> n (fxshr (len coef) sh))) coef
+        (prog-scatter-dc-loop! dc coef i n refine sh))))
+
+  ;; Transfers native DC output into compact planes without allocating 64-coefficient blocks.
+  (def- prog-copy-dc-loop! ((coef !u8-vec) (dc &u8-vec) (src i64) (i i64) (n i64) (refine bool)) -> !u8-vec
+    (if (fx>= i n) coef
+      (let* ((o (fxshl i 1)) (so (fx+ src o))
+             (v (fxor (u8-vec-ref dc so) (fxshl (u8-vec-ref dc (fx+ so 1)) 8)))
+             (nv (if refine (fxor v (fxor (u8-vec-ref coef o) (fxshl (u8-vec-ref coef (fx+ o 1)) 8))) v))
+             ((c1 !u8-vec) (u8-vec-set coef o (fxand nv 255))))
+        (prog-copy-dc-loop! (u8-vec-set c1 (fx+ o 1) (fxshr nv 8)) dc src (fx+ i 1) n refine))))
+
+  ;; Bounds-checks compact native DC transfers before mutation, including offsets and partial trailing lanes.
+  (def prog-copy-dc! ((coef !u8-vec) (dc &u8-vec) (src i64) (i i64) (n i64) (refine bool)) -> !u8-vec
+    (if (or (fx< i 0) (fx< n i) (fx< src 0) (fx> src (len dc))
+            (fx> n (fxshr (fx- (len dc) src) 1)) (fx> n (fxshr (len coef) 1))) coef
+      (prog-copy-dc-loop! coef dc src i n refine)))
+
+  ;; Expands a compact DC row using the exact signed mode-8 IJG formula, including signed quantization wrap.
+  (def- prog-dc-row! ((dst !u8-vec) (off i64) (c &u8-vec) (base i64) (q i64) (x i64) (n i64)) -> !u8-vec
+    (if (fx>= x n) dst
+      (let* ((o (fxshl (fx+ base x) 1))
+             (dc (u16->s16 (fxor (u8-vec-ref c o) (fxshl (u8-vec-ref c (fx+ o 1)) 8))))
+             (raw (fx+ 128 (fxshr (fx+ (fx* dc q) 4) 3)))
+             (v (cond ((fx< raw 0) 0) ((fx> raw 255) 255) (t raw))))
+        (prog-dc-row! (u8-vec-set dst (fx+ off x) v) off c base q (fx+ x 1) n))))
+
+  ;; Renders grayscale or 4:4:4 compact DC planes with one reusable Y/Cb/Cr row and exact existing color conversion.
+  (def- prog-dc8-rows! ((dst !u8-vec) (row !u8-vec) (cp !u8-vec) (sw i64) (sh i64) (nf i64)
+                       (c0 u8-vec) (c1 u8-vec) (c2 u8-vec) (q0 i64) (q1 i64) (q2 i64)
+                       (bw0 i64) (bw1 i64) (bw2 i64) (y i64)) -> !u8-vec
+    (if (fx>= y sh) dst
+      (let* (((r0 !u8-vec) (prog-dc-row! row 0 c0 (fx* y bw0) q0 0 sw)))
+        (if (fx= nf 1)
+          (prog-dc8-rows! (u8-vec-copy dst (fx* y sw) r0 0 sw) r0 cp sw sh nf c0 c1 c2 q0 q1 q2 bw0 bw1 bw2 (fx+ y 1))
+          (let* (((r1 !u8-vec) (prog-dc-row! r0 sw c1 (fx* y bw1) q1 0 sw))
+                 ((r2 !u8-vec) (prog-dc-row! r1 (fxshl sw 1) c2 (fx* y bw2) q2 0 sw))
+                 ((cp1 !u8-vec) (u8-vec-copy cp 0 r2 sw (fxshl sw 1)))
+                 ((d1 !u8-vec) (u8-vec-png-unfilter-row 9 3 dst (fx* (fx* y sw) 3) r2 0 cp1 0 sw)))
+            (prog-dc8-rows! d1 r2 cp1 sw sh nf c0 c1 c2 q0 q1 q2 bw0 bw1 bw2 (fx+ y 1)))))))
+
+  ;; Sums actual retained plane bytes and transient scalar DC buffers, keeping all arithmetic within frame caps.
+  (def- prog-dc8-memory-sum ((w i64) (h i64) (bw i64-vec) (bh i64-vec) (hs i64-vec) (mh i64) (nf i64) (i i64) (sum i64) (ac-temp i64)) -> i64
+    (if (fx>= i nf) (fx+ sum ac-temp)
+      (let* ((wi (i64-vec-ref bw i)) (hi (i64-vec-ref bh i)) (hs0 (i64-vec-ref hs i))
+             (den (fxshl mh 3)) (full (fx= hs0 mh)) (nb (fx* wi hi)))
+        (if (or (fx< hs0 1) (fx> hs0 mh) (fx< wi (fx/ (fx+ (fx* w hs0) (fx- den 1)) den))
+                (fx> wi 8192) (fx< hi (fxshr (fx+ h (if full 7 31)) (if full 3 5)))
+                (fx> hi 8192) (fx> nb 4194303)) -1
+          (prog-dc8-memory-sum w h bw bh hs mh nf (fx+ i 1)
+            (fx+ sum (fx+ (fx* nb (if full 6 132)) 64))
+            (imax ac-temp (if full 0 (fx+ (fxshl nb 7) 64))))))))
+
+  ;; Admits output, retained planes, DC and portable-AC temporaries, tables and reusable strips consistently on all targets.
+  (def prog-dc8-memory-ok? ((w i64) (h i64) (nf i64) (bw i64-vec) (bh i64-vec) (hs i64-vec) (mh i64) (mwb i64)) -> bool
+    (if (or (fx< w 1) (fx> w 65535) (fx< h 1) (fx> h 65535) (not (or (fx= nf 1) (fx= nf 3)))
+            (fx< (len bw) nf) (fx< (len bh) nf) (fx< (len hs) nf)
+            (fx< mh 1) (fx> mh 4) (fx< mwb 0) (fx> mwb 1073741824)) nil
+      (let* ((planes (prog-dc8-memory-sum w h bw bh hs mh nf 0 0 0))
+             (sw (fxshr (fx+ w 7) 3)) (sh (fxshr (fx+ h 7) 3))
+             (work (fx+ planes (fx+ (fx* (fx* sw sh) nf) (fx+ 393216 (fx* (i64-vec-ref bw 0) 16))))))
+        (and (fx>= planes 0) (fx<= work mwb)))))
+
+  ;; Validates all nf compact DC planes' block geometry, DQT[0] range, and 2-byte/block backing length.
+  (def- dc8-planes-ok? ((c0 u8-vec) (c1 u8-vec) (c2 u8-vec) (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
+                        (bw i64-vec) (bh i64-vec) (sw i64) (sh i64) (nf i64) (i i64)) -> bool
+    (if (fx>= i nf) t
+      (let ((bwi (i64-vec-ref bw i)) (bhi (i64-vec-ref bh i))
+            (ci (cond ((fx= i 0) c0) ((fx= i 1) c1) (t c2)))
+            (qi (cond ((fx= i 0) qt0) ((fx= i 1) qt1) (t qt2))))
+        (and (fx>= bwi sw) (fx<= bwi 8192) (fx>= bhi sh) (fx<= bhi 8192)
+             (fx>= (len qi) 64) (fx>= (i64-vec-ref qi 0) 1) (fx<= (i64-vec-ref qi 0) 65535)
+             (fx>= (len ci) (fxshl (fx* bwi bhi) 1))
+             (dc8-planes-ok? c0 c1 c2 qt0 qt1 qt2 bw bh sw sh nf (fx+ i 1))))))
+
+  ;; Validates compact grayscale/4:4:4 planes before row rendering; returns empty on invalid geometry or budget.
+  (def prog-render-dc8 ((w i64) (h i64) (nf i64) (max-bytes i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
+                       (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec) (bw i64-vec) (bh i64-vec)) -> u8-vec
+    (let* ((sw (fxshr (fx+ w 7) 3)) (sh (fxshr (fx+ h 7) 3)) (out (fx* (fx* sw sh) nf)))
+      (if (or (fx< w 1) (fx> w 65535) (fx< h 1) (fx> h 65535) (not (or (fx= nf 1) (fx= nf 3)))
+              (fx< (len bw) nf) (fx< (len bh) nf) (fx> out (imin max-bytes (ops/max-u8-vec-bytes)))
+              (not (dc8-planes-ok? c0 c1 c2 qt0 qt1 qt2 bw bh sw sh nf 0)))
+        (u8-vec-make 0 0)
+        (ops/freeze-u8-local (prog-dc8-rows! (u8-vec-make out 0) (u8-vec-make (fx* sw nf) 0) (u8-vec-make (fxshl sw 1) 0)
+          sw sh nf c0 c1 c2 (i64-vec-ref qt0 0) (if (fx= nf 3) (i64-vec-ref qt1 0) 0)
+          (if (fx= nf 3) (i64-vec-ref qt2 0) 0)
+          (i64-vec-ref bw 0) (if (fx= nf 3) (i64-vec-ref bw 1) 0) (if (fx= nf 3) (i64-vec-ref bw 2) 0) 0)))))
 
   ;; Renders full 4:2:0 progressive YCbCr image to RGB24 u8-vec using L2-hot 96 KiB streaming (flt=19 m=2 + flt=10 bpp=11).
   ;; Returns empty u8-vec if HW IDCT is unavailable, dims exceed leaf bounds, or any dequantized block exceeds s16 IDCT range.
