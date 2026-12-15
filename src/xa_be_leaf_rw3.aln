@@ -419,7 +419,10 @@
           (let* ((w (nth 4 m))
                  (r0 (xa-be-leaf-rw-r3eq-apply-all ref1 (nth 3 cl) w))
                  (r1 (xa-be-leaf-rw-fold-guards r0 (nth 0 cl)))
-                 (r2 (xa-be-leaf-rw-collapse-q r1 r (xa-be-leaf-rw-diamond-heads r1 r (get r1 "order") nil nil)))
+                 (kp (xa-be-leaf-rw-r3-keep-p (nth 3 m) (get r1 "cret")))
+                 (r2k (if kp (xa-be-leaf-rw-collapse-q-keep r1 r (xa-be-leaf-rw-diamond-heads r1 r (get r1 "order") nil nil) nil)
+                        (cons (xa-be-leaf-rw-collapse-q r1 r (xa-be-leaf-rw-diamond-heads r1 r (get r1 "order") nil nil)) nil)))
+                 (r2 (car r2k))
                  (sw (xa-append-fast (xa-be-leaf-rw-tag-eqs ref1 (nth 2 cl) nil) (xa-append-fast (nth 2 cl) (nth 1 cl))))
                  (r3 (if (eq r2 'fail) 'fail (xa-be-leaf-rw-sweep (xa-be-leaf-rw-r3-apply r2 jn m r w) sw))))
             (if (or (eq r3 'fail) (not (xa-be-leaf-rw-closure-empty-p r3 (cons w (xa-be-leaf-rw-list-rm pset r)))))
@@ -427,8 +430,27 @@
               (xa-be-leaf-rw-dirty
                 (xa-be-leaf-rw-log
                   (put (xa-be-leaf-rw-retype-all r3 (xa-be-leaf-rw-list-rm pset r) "i64") "rp"
-                    (xa-be-leaf-rw-rp-all (get r3 "rp") (cons w (xa-be-leaf-rw-list-rm pset r)) (if signed-p 'signed 'unsigned)))
+                    (xa-be-leaf-rw-rp-all (xa-be-leaf-rw-rp-all (get r3 "rp") (cons w (xa-be-leaf-rw-list-rm pset r)) (if signed-p 'signed 'unsigned))
+                      (cdr r2k) 'unsigned))
                   (list 'R3 jn (nth 3 m)))))))))))
+;; True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only.
+(def xa-be-leaf-rw-r3-keep-p (rsym cret) (and (equal rsym "rt_ffi_read_i64") (equal cret "u64")))
+;; R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
+;; the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
+;; result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
+;; `ret` consumer reads a raw word, and only R5/R5u64 (unsigned boxes) put a kept parameter under a `ret`. Returns
+;; `(ref . kept-params)`, or `('fail)` (also when a join would be the entry block).
+(def xa-be-leaf-rw-collapse-q-keep (ref q heads acc)
+  (if (null heads)
+    (cons ref acc)
+    (let ((m (xa-be-leaf-rw-r4-match ref (car heads) q)))
+      (if (or (null m) (equal (nth 2 m) (car (get ref "order"))))
+        (cons 'fail nil)
+        (let* ((hn (car heads)) (jn (nth 2 m)) (pn (car (car (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref jn)))))
+               (r1 (xa-be-leaf-rw-retype-param ref pn "i64"))
+               (r2 (xa-be-leaf-rw-set-term r1 hn (xa-air-mk-term "jump" (list (list 'blk-ref jn (list (list 'var q)))) nil nil)))
+               (r3 (xa-be-leaf-rw-rm-blks r2 (list (nth 0 m) (nth 1 m)))))
+          (xa-be-leaf-rw-collapse-q-keep (xa-be-leaf-rw-log r3 (list 'R4k hn jn)) q (cdr heads) (cons pn acc)))))))
 (def xa-be-leaf-rw-rp-all (m ns v) (if (null ns) m (xa-be-leaf-rw-rp-all (put m (car ns) v) (cdr ns) v)))
 (def xa-be-leaf-rw-fold-guards (ref gs)
   (if (null gs)

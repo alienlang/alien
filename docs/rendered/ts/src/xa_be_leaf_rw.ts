@@ -1843,16 +1843,46 @@ export function xaBeLeafRwR10s(ref: unknown, bn: unknown): unknown {
     const pbn = nth(0n, head(rs));
     const as = nth(2n, head(rs));
     const r1 = xaBeLeafRwR10sSubst(ref, ps, as);
-    const r2 = xaBeLeafRwR10sDrop(r1, pbn, bn, al_wrap((xaListLen(ps) - 1n)));
-    return xaBeLeafRwDirty(xaBeLeafRwLog(r2, [sym("r10s"), bn]));
+    const r2 = (
+      al_eq(r1, sym("fail"))
+        ? sym("fail")
+        : xaBeLeafRwR10sDrop(r1, pbn, bn, al_wrap((xaListLen(ps) - 1n)))
+    );
+    if (al_eq(r2, sym("fail"))) {
+      return sym("fail");
+    } else {
+      return xaBeLeafRwDirty(xaBeLeafRwLog(r2, [sym("r10s"), bn]));
+    }
   }
 }
 
+/**
+ * Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+ * as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+ * a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+ * different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+ * `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
+ */
 export function xaBeLeafRwR10sSubst(ref: unknown, ps: unknown, as: unknown): unknown {
   if (((ps === null) || (as === null))) {
     return ref;
   } else {
-    return xaBeLeafRwR10sSubst(xaBeLeafRwSubst(ref, xaAirVParamName(head(ps)), head(as)), tail(ps), tail(as));
+    const pn = xaAirVParamName(head(ps));
+    const an = xaBeLeafRwVname(head(as));
+    const rp = (mapp((ref.get("rp") ?? null)) ? (ref.get("rp") ?? null) : new Map());
+    const vb = (((ref.get("vb") ?? null) === null) ? new Map() : (ref.get("vb") ?? null));
+    const prp = (rp.has(pn) ? (rp.get(pn) ?? null) : null);
+    const arp = ((al_truthy(an) && rp.has(an)) ? (rp.get(an) ?? null) : null);
+    if (((al_truthy(prp) && (an === null)) ||
+      (al_truthy(prp) && al_truthy(arp) && (!(al_eq(prp, arp)))))) {
+      return sym("fail");
+    } else {
+      const r1 = xaBeLeafRwSubst(ref, pn, head(as));
+      const m1 = (al_truthy(prp) ? mapDel(((arp === null) ? mapPut(rp, an, prp) : rp), pn) : rp);
+      const r2 = mapPut(r1, "rp", m1);
+      const r3 = ((al_truthy(an) && vb.has(pn)) ? mapPut(r2, "vb", mapPut(vb, an, true)) : r2);
+      return xaBeLeafRwR10sSubst(r3, tail(ps), tail(as));
+    }
   }
 }
 
@@ -2012,11 +2042,7 @@ export function xaBeLeafRwR10mSubst(ref: unknown, tps: unknown, jargs: unknown):
       return sym("fail");
     } else {
       const r1 = xaBeLeafRwSubst(ref, pnm, head(jargs));
-      const r2 = (
-        (al_truthy(prp) && (arp === null))
-          ? mapPut(r1, "rp", mapPut((r1.get("rp") ?? null), anm, prp))
-          : r1
-      );
+      const r2 = (al_truthy(prp) ? mapPut(r1, "rp", mapDel(mapPut((r1.get("rp") ?? null), anm, prp), pnm)) : r1);
       const r3 = (vb.has(pnm) ? mapPut(r2, "vb", mapPut(vb, anm, true)) : r2);
       return xaBeLeafRwR10mSubst(r3, tail(tps), tail(jargs));
     }

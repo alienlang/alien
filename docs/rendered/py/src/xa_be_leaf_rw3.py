@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -863,7 +863,16 @@ def xa_be_leaf_rw_r3(ref, jn):
             w = nth(4, m)
             r0 = xa_be_leaf_rw_r3eq_apply_all(ref1, nth(3, cl), w)
             r1 = xa_be_leaf_rw_fold_guards(r0, nth(0, cl))
-            r2 = xa_be_leaf_rw_collapse_q(r1, r, xa_be_leaf_rw_diamond_heads(r1, r, r1.get("order"), None, None))
+            kp = xa_be_leaf_rw_r3_keep_p(nth(3, m), r1.get("cret"))
+            r2k = (
+                xa_be_leaf_rw_collapse_q_keep(r1, r, xa_be_leaf_rw_diamond_heads(r1, r, r1.get("order"), None, None), None)
+                if al_truthy(kp)
+                else cons(
+                    xa_be_leaf_rw_collapse_q(r1, r, xa_be_leaf_rw_diamond_heads(r1, r, r1.get("order"), None, None)),
+                    None
+                )
+            )
+            r2 = head(r2k)
             sw = xa_append_fast(
                 xa_be_leaf_rw_tag_eqs(ref1, nth(2, cl), None),
                 xa_append_fast(nth(2, cl), nth(1, cl))
@@ -879,10 +888,39 @@ def xa_be_leaf_rw_r3(ref, jn):
             else:
                 return xa_be_leaf_rw_dirty(
                     xa_be_leaf_rw_log(
-                        map_put(xa_be_leaf_rw_retype_all(r3, xa_be_leaf_rw_list_rm(pset, r), "i64"), "rp", xa_be_leaf_rw_rp_all(r3.get("rp"), cons(w, xa_be_leaf_rw_list_rm(pset, r)), (sym("signed") if al_truthy(signed_p) else sym("unsigned")))),
+                        map_put(xa_be_leaf_rw_retype_all(r3, xa_be_leaf_rw_list_rm(pset, r), "i64"), "rp", xa_be_leaf_rw_rp_all(xa_be_leaf_rw_rp_all(r3.get("rp"), cons(w, xa_be_leaf_rw_list_rm(pset, r)), (sym("signed") if al_truthy(signed_p) else sym("unsigned"))), tail(r2k), sym("unsigned"))),
                         [sym("r3"), jn, nth(3, m)]
                     )
                 )
+
+# True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only.
+def xa_be_leaf_rw_r3_keep_p(rsym, cret):
+    return (al_equal(rsym, "rt_ffi_read_i64") and al_equal(cret, "u64"))
+
+# R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
+# the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
+# result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
+# `ret` consumer reads a raw word, and only R5/R5u64 (unsigned boxes) put a kept parameter under a `ret`. Returns
+# `(ref . kept-params)`, or `('fail)` (also when a join would be the entry block).
+def xa_be_leaf_rw_collapse_q_keep(ref, q, heads, acc):
+    if (heads is None):
+        return cons(ref, acc)
+    else:
+        m = xa_be_leaf_rw_r4_match(ref, head(heads), q)
+        if ((m is None) or al_equal(nth(2, m), head(ref.get("order")))):
+            return cons(sym("fail"), None)
+        else:
+            hn = head(heads)
+            jn = nth(2, m)
+            pn = head(head(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(ref, jn))))
+            r1 = xa_be_leaf_rw_retype_param(ref, pn, "i64")
+            r2 = xa_be_leaf_rw_set_term(
+                r1,
+                hn,
+                xa_air_mk_term("jump", [[sym("blk-ref"), jn, [[sym("var"), q]]]], None, None)
+            )
+            r3 = xa_be_leaf_rw_rm_blks(r2, [nth(0, m), nth(1, m)])
+            return xa_be_leaf_rw_collapse_q_keep(xa_be_leaf_rw_log(r3, [sym("r4k"), hn, jn]), q, tail(heads), cons(pn, acc))
 
 def xa_be_leaf_rw_rp_all(m, ns, v):
     if (ns is None):
