@@ -2702,18 +2702,21 @@ func xavA64CspRename(st []any, pairs []any, gcs map[any]any) []any {
 			return alNarrow[map[any]any](alPut(m, k, rn(t1)))
 		}, map[any]any{}, alAt(st, 64)))
 		return alMapFold(func(s2 []any, k int64, nm any) []any {
+			cur := func() any { if (k >= 0) { return alAt(s2, k) }; return alMapGetOr(alAt(s2, 64), k, alSym("unk")) }()
+			t1 := xavA64CspTokAdd(cur, nm)
+			t2 := func() any { if (pairp(t1) && alTruthy(xavA64CspTag0P(cur, gcs)) && (!(alTruthy(xavA64CspTag0P(t1, gcs))))) { return alCons(alSym("f0"), alTail(t1)) }; return t1 }()
 			if (k >= 0) {
-				return alNarrow[[]any](alPut(s2, k, xavA64CspTokAdd(alAt(s2, k), nm)))
+				return alNarrow[[]any](alPut(s2, k, t2))
 			} else {
-				return alNarrow[[]any](alPut(s2, 64, alPut(alAt(s2, 64), k, xavA64CspTokAdd(alMapGetOr(alAt(s2, 64), k, alSym("unk")), nm))))
+				return alNarrow[[]any](alPut(s2, 64, alPut(alAt(s2, 64), k, t2)))
 			}
 		}, s1, hits)
 	}
 }
 
 // Token `x` renamed (xav-a64-csp-rename): a replaced entry token, or a value token without the redefined names `tos`
-// and with every name `gm` maps one of its names to (preserving `fxk`/`gcok` if the last name of a GC-safe word is
-// dropped); any other token unchanged.
+// and with every name `gm` maps one of its names to (preserving `f0` when an already-proven `tag0` word gains an alias
+// of wider type, and `tag0`/`fxk`/`gcok` if the last name of a GC-safe word is dropped); any other token unchanged.
 // local
 func xavA64CspRenTok(x any, gm map[any]any, tm map[any]any, tos map[any]any, gcs map[any]any) any {
 	ns := xavA64CspTnames(x)
@@ -2722,7 +2725,7 @@ func xavA64CspRenTok(x any, gm map[any]any, tm map[any]any, tos map[any]any, gcs
 	} else if (ns == nil) {
 		return x
 	} else {
-		r := xavA64CspTmk(
+		r0 := xavA64CspTmk(
 			alHead(x),
 			xavListFold(
 				func(acc []any, nm any) []any {
@@ -2735,6 +2738,7 @@ func xavA64CspRenTok(x any, gm map[any]any, tm map[any]any, tos map[any]any, gcs
 				ns,
 			),
 		)
+		r := func() any { if (pairp(r0) && alTruthy(xavA64CspTag0P(x, gcs)) && (!(alTruthy(xavA64CspTag0P(r0, gcs))))) { return alCons(alSym("f0"), alTail(r0)) }; return r0 }()
 		if ((!(alEq(r, alSym("unk")))) &&
 			((!(alTruthy(xavA64CspDpJoinP(x, gcs)))) || alTruthy(xavA64CspDpJoinP(r, gcs)))) {
 			return r

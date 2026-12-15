@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2817,10 +2817,95 @@ func xaBeA64EvStubRetP(ir any, os any) any {
 	}
 }
 
+// True when an unmatched stub body starting at `ir`/`os` pushes the frame (`stp-pre 29 30 31 -2`) and ends in a
+// call-free unconditional branch `b`/`b-far` (an out-of-line shrink-wrap prologue bridge).
+// local
+func xaBeA64EvStubProP(ir any, os any) any {
+	return alAnd(
+		pairp(ir),
+		func() any {
+			return alAnd(
+				pairp(os),
+				func() any {
+					return alAnd(
+						(alHead(os) == nil),
+						func() any {
+							return alAnd(
+								alEqual(alHead(ir), []any{alSym("stp-pre"), 29, 30, 31, -2}),
+								func() any {
+									return xaBeA64EvStubProTailP(alTail(ir), alTail(os))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tail of xa-be-a64-ev-stub-pro-p: all unmatched, no labels or calls, ending in `b`/`b-far`.
+// local
+func xaBeA64EvStubProTailP(ir any, os any) any {
+	if ((ir == nil) || (os == nil) || (!(alHead(os) == nil))) {
+		return nil
+	} else if alEq(alHead(alHead(ir)), alSym("lbl")) {
+		return nil
+	} else if alTruthy(member(alHead(alHead(ir)), []any{alSym("bl"), alSym("blr")})) {
+		return nil
+	} else if alTruthy(member(alHead(alHead(ir)), []any{alSym("b"), alSym("b-far")})) {
+		return true
+	} else if alTruthy(member(alHead(alHead(ir)), []any{alSym("brk"), alSym("ret"), alSym("br")})) {
+		return nil
+	} else {
+		return xaBeA64EvStubProTailP(alTail(ir), alTail(os))
+	}
+}
+
+// True when some remaining `(lbl _)` in `ir`/`os` already has a non-nil AIR owner (more hot blocks follow).
+// local
+func xaBeA64EvHasHotLblP(ir any, os any) any {
+	if ((ir == nil) || (os == nil)) {
+		return nil
+	} else if (alEq(alHead(alHead(ir)), alSym("lbl")) && (!(alHead(os) == nil))) {
+		return true
+	} else {
+		return xaBeA64EvHasHotLblP(alTail(ir), alTail(os))
+	}
+}
+
+// True when an unmatched stub body starting at `ir` holds only noreturn trap calls followed by `brk` and ends in
+// `brk` (an appended shrink-wrap cold trap stub).
+// local
+func xaBeA64EvStubTrapP(ir any) any {
+	if (ir == nil) {
+		return nil
+	} else if alEq(alHead(alHead(ir)), alSym("lbl")) {
+		return nil
+	} else if alEq(alHead(alHead(ir)), alSym("brk")) {
+		return true
+	} else if alEq(alHead(alHead(ir)), alSym("blr")) {
+		return nil
+	} else if alEq(alHead(alHead(ir)), alSym("bl")) {
+		return alAnd(
+			xaBeA64CspEvNoreturnP(nth(1, alHead(ir))),
+			func() any {
+				return (pairp(alTail(ir)) && alEq(alHead(alHead(alTail(ir))), alSym("brk")))
+			},
+		)
+	} else if alTruthy(member(alHead(alHead(ir)), []any{alSym("ret"), alSym("b"), alSym("b-far"), alSym("br")})) {
+		return nil
+	} else {
+		return xaBeA64EvStubTrapP(alTail(ir))
+	}
+}
+
 // Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 // cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 // label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
-// shrink-wrap exit stubs); `cold-p`: the cold tail began, `stub`: the current stub owner, on `acc`.
+// shrink-wrap exit stubs), and any unmatched out-of-line shrink-wrap prologue bridge, call-free exit stub, or tail trap
+// stub gets its prologue/cold owner even before any cold range; `cold-p`: the cold tail began, `stub`: the current stub
+// owner, on `acc`.
 func xaBeA64EvStubs(ir any, os any, coldP any, stub any, acc any, bo any) any {
 	if ((ir == nil) || (os == nil)) {
 		return reverse(acc)
@@ -2832,6 +2917,8 @@ func xaBeA64EvStubs(ir any, os any, coldP any, stub any, acc any, bo any) any {
 		s1 := func() any {
 			if (!(o == nil)) {
 				return nil
+			} else if (alTruthy(lblP) && alTruthy(xaBeA64EvStubProP(alTail(ir), alTail(os)))) {
+				return []any{-1, -1, nil, 0}
 			} else if (alTruthy(c1) && alTruthy(lblP)) {
 				if (vecp(bw) &&
 					(!(alTruthy(alAt(bw, 2)))) &&
@@ -2841,6 +2928,18 @@ func xaBeA64EvStubs(ir any, os any, coldP any, stub any, acc any, bo any) any {
 				} else {
 					return []any{-1, -1, true}
 				}
+			} else if (alTruthy(lblP) &&
+				alTruthy(xaBeA64EvStubTrapP(alTail(ir))) &&
+				(!(alTruthy(xaBeA64EvHasHotLblP(alTail(ir), alTail(os)))))) {
+				return []any{-1, -1, true}
+			} else if (alTruthy(lblP) && alTruthy(xaBeA64EvStubRetP(alTail(ir), alTail(os)))) {
+				if alTruthy(xaBeA64EvHasHotLblP(alTail(ir), alTail(os))) {
+					return []any{-1, -1, nil, 0}
+				} else {
+					return []any{-1, -1, true}
+				}
+			} else if alTruthy(lblP) {
+				return nil
 			} else {
 				return stub
 			}

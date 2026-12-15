@@ -513,7 +513,7 @@ private func xavA64CspInState(_ b: Int64, _ cfg: [Any], _ outs: [AnyHashable: An
                     v[Int(ps)].0 == "lbl")
                 let ch = ((bid >= 0 && !(dupLbl != nil)) ? xavA64CspEdgeRen(ax, xavA64CspEdgeOwner(cfg, ov, p, 4), bid, tw) : nil)
                 let r0 = (pairp(ch) ? xavA64CspBadSelClob(o1, xavA64CspRenameChain(o1, ch, ax[8]), v, cfg, p, ch, ax[8]) : o1)
-                let r = (bid >= 0 ? xavA64CspEdgeMovSync(r0, v, cfg, p) : r0)
+                let r = (bid >= 0 ? xavA64CspEdgeMovSync(r0, v, cfg, p, ax[8]) : r0)
                 if acc == nil {
                     return r
                 } else {

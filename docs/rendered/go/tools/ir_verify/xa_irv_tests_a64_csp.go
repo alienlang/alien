@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 70 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 75 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -356,7 +356,7 @@ func xavA64CspFCall(fname string, ins []any) []any {
 // Positive machine-only csp-v1 fixtures.
 // local
 func xavA64CspPosCases() []any {
-	return append(xavA64CspPosR1074Cases(), append([]any{
+	return append(xavA64CspPosR1074Cases(), append(xavA64CspPosTag0Cases(), append([]any{
 		[]any{"a64-csp-pos-trap-user", nil, xavA64CspTDump("xfn_csp3", 5, xavA64CspFTrapu("xfn_csp3"))},
 		[]any{
 			"a64-csp-pos-trap-user-far-scrub",
@@ -739,7 +739,7 @@ func xavA64CspPosCases() []any {
 				},
 			),
 		},
-	}, xavA64PosR703Cases()))
+	}, xavA64PosR703Cases())))
 }
 
 // Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
@@ -5763,6 +5763,350 @@ func xavA64CspNegR1074Cases() []any {
 	}
 }
 
+// Build an A-CSP dump testing `l.select` tag0 propagation and `f0` preservation across a loop phi merge: `w0`/`w1`/`w2`
+// are `(fix)` params (`w0` in `x19`), `brc` selects `w1`/`w2` (or an unproven heap `val` when `bad-p`), and a loop
+// back-edge passes `w0` into `mr` via `mov-rr 1 19` before a cold `rt_b_cons` safepoint.
+// local
+func xavA64CspTag0SelDump(fname string, badP bool) []any {
+	w2p := func() any { if alTruthy(badP) { return []any{alSym("w2"), alSym("val")} }; return []any{alSym("w2"), alSym("val"), []any{alSym("fix")}} }()
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-tag0-sel",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{
+					[]any{alSym("w0"), alSym("val"), []any{alSym("fix")}},
+					[]any{alSym("w1"), alSym("val"), []any{alSym("fix")}},
+					w2p,
+					[]any{alSym("c"), alSym("b1")},
+				},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{
+						[]any{alSym("w0"), alSym("val"), []any{alSym("fix")}},
+						[]any{alSym("w1"), alSym("val"), []any{alSym("fix")}},
+						w2p,
+						[]any{alSym("c"), alSym("b1")},
+					},
+					[]any{alSym("attrs"), alSym("loop-header")},
+					[]any{
+						alSym("="),
+						[]any{alSym("r"), alSym("val")},
+						[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("w0"), alSym("w1")},
+					},
+					[]any{alSym("br"), alSym("c"), alSym("b1"), alSym("b2")},
+				},
+				[]any{alSym("block"), alSym("b1"), nil, []any{alSym("jump"), alSym("mrg"), alSym("w0")}},
+				[]any{
+					alSym("block"),
+					alSym("b2"),
+					nil,
+					[]any{
+						alSym("="),
+						[]any{alSym("brc"), alSym("val")},
+						[]any{alSym("l.select"), alSym("c"), alSym("w1"), alSym("w2")},
+					},
+					[]any{alSym("jump"), alSym("mrg"), alSym("brc")},
+				},
+				[]any{
+					alSym("block"),
+					alSym("mrg"),
+					[]any{[]any{alSym("mr"), alSym("val")}},
+					[]any{alSym("attrs"), alSym("cold")},
+					[]any{
+						alSym("="),
+						[]any{alSym("r2"), alSym("val")},
+						[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("r"), alSym("mr")},
+					},
+					[]any{
+						alSym("br"),
+						alSym("c"),
+						alSym("done"),
+						[]any{alSym("entry"), alSym("w0"), alSym("w1"), alSym("w2"), alSym("c")},
+					},
+				},
+				[]any{alSym("block"), alSym("done"), nil, []any{alSym("ret"), alSym("mr")}},
+			},
+		},
+		[]any{
+			[]any{
+				fname,
+				4,
+				64,
+				true,
+				[]any{
+					[]any{alSym("lbl"), fname},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 64},
+					[]any{alSym("movz"), 16, 4, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("stp-off"), 21, 20, 29, -4},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -40},
+					[]any{alSym("stur-x"), 23, 29, -48},
+					[]any{alSym("mov-rr"), 19, 0},
+					[]any{alSym("mov-rr"), 20, 1},
+					[]any{alSym("mov-rr"), 21, 2},
+					[]any{alSym("mov-rr"), 23, 3},
+					[]any{alSym("lbl"), ".Lent"},
+					[]any{alSym("mov-rr"), 0, 19},
+					[]any{alSym("mov-rr"), 1, 20},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("stur-x"), 0, 29, -40},
+					[]any{alSym("cbnz"), 23, ".Lb1"},
+					[]any{alSym("cmp-i"), 23, 0},
+					[]any{alSym("csel"), 1, 20, 21, "eq"},
+					[]any{alSym("b"), ".Lmrg"},
+					[]any{alSym("lbl"), ".Lb1"},
+					[]any{alSym("mov-rr"), 1, 19},
+					[]any{alSym("lbl"), ".Lmrg"},
+					[]any{alSym("ldur-x"), 0, 29, -40},
+					[]any{alSym("stur-x"), 1, 29, -56},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 1, 29, -56},
+					[]any{alSym("cbnz"), 23, ".Ldone"},
+					[]any{alSym("b"), ".Lent"},
+					[]any{alSym("lbl"), ".Ldone"},
+					[]any{alSym("mov-rr"), 0, 1},
+					[]any{alSym("ldur-x"), 23, 29, -48},
+					[]any{alSym("ldp-off"), 21, 20, 29, -4},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						4,
+						8,
+						[]any{
+							alSym("imap"),
+							[]any{alSym("fn"), fname},
+							[]any{0, 0, alSym("main"), 14, 19},
+							[]any{0, 1, alSym("main"), 19, 20},
+							[]any{2, 0, alSym("main"), 20, 22},
+							[]any{2, 1, alSym("main"), 22, 23},
+							[]any{1, 0, alSym("main"), 23, 25},
+							[]any{3, 0, alSym("main"), 25, 30},
+							[]any{3, 1, alSym("main"), 30, 32},
+							[]any{4, 0, alSym("main"), 32, 40},
+						},
+						[]any{
+							alSym("def"),
+							[]any{"w0", []any{[]any{alSym("main"), -2, 0}}, "x19"},
+							[]any{"w1", []any{[]any{alSym("main"), -2, 0}}, "x20"},
+							[]any{"w2", []any{[]any{alSym("main"), -2, 0}}, "x21"},
+							[]any{"c", []any{[]any{alSym("main"), -2, 0}}, "x23"},
+							[]any{"mr", []any{[]any{alSym("main"), -2, 0}}, "x1"},
+							[]any{"r", []any{[]any{alSym("main"), 17, 0}}, "x0"},
+							[]any{"brc", []any{[]any{alSym("main"), 21, 0}}, "x1"},
+							[]any{"r2", []any{[]any{alSym("main"), 28, 0}}, "x0"},
+						},
+						[]any{alSym("use")},
+						[]any{
+							alSym("calls"),
+							[]any{17, []any{alSym("air"), 0, 0, alSym("main")}, 1},
+							[]any{28, []any{alSym("air"), 3, 0, alSym("main")}, 1},
+						},
+						[]any{alSym("site"), 28, []any{alSym("plan"), []any{"x1", alSym("raw"), -56}}},
+					},
+					[]any{alSym("air-fn"), fname},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("val"), alSym("val"), alSym("val"), alSym("b1")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{
+							alSym("layout"),
+							[]any{0, alSym("val"), alSym("gpr"), 0},
+							[]any{1, alSym("val"), alSym("gpr"), 1},
+							[]any{2, alSym("val"), alSym("gpr"), 2},
+							[]any{3, alSym("b1"), alSym("gpr"), 3},
+						},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Build an A-CSP dump testing `l.shl` of a `tag0` masked `i64` by 1 stored into a GC slot (positive), vs shifting an
+// unproven raw `i64` by 1 into a GC slot (negative when `bad-p`).
+// local
+func xavA64CspTag0ShlDump(fname string, badP bool) []any {
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-tag0-shl",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("x"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("x"), alSym("i64")}},
+					func() any {
+						if alTruthy(badP) {
+							return []any{
+								alSym("="),
+								[]any{alSym("m"), alSym("i64")},
+								[]any{alSym("l.and"), alSym("x"), []any{alSym("i"), 2097145}},
+							}
+						} else {
+							return []any{
+								alSym("="),
+								[]any{alSym("m"), alSym("i64")},
+								[]any{alSym("l.and"), alSym("x"), []any{alSym("i"), 2097144}},
+							}
+						}
+					}(),
+					[]any{
+						alSym("="),
+						[]any{alSym("s"), alSym("i64")},
+						[]any{alSym("l.shl"), alSym("m"), []any{alSym("i"), 1}},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("r"), alSym("val")},
+						[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("a"), alSym("a")},
+					},
+					[]any{alSym("ret"), alSym("r")},
+				},
+			},
+		},
+		[]any{
+			[]any{
+				fname,
+				2,
+				32,
+				true,
+				[]any{
+					[]any{alSym("lbl"), fname},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 32},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					func() any { if alTruthy(badP) { return []any{alSym("and-bm"), 2, 1, 0, 10} }; return []any{alSym("and-bm"), 2, 1, 61, 17} }(),
+					[]any{alSym("ubfm"), 2, 2, 63, 62},
+					[]any{alSym("stur-x"), 2, 29, -24},
+					[]any{alSym("mov-rr"), 1, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						2,
+						7,
+						[]any{
+							alSym("imap"),
+							[]any{alSym("fn"), fname},
+							[]any{0, 0, alSym("main"), 8, 9},
+							[]any{0, 1, alSym("main"), 9, 11},
+							[]any{0, 2, alSym("main"), 11, 13},
+							[]any{0, 3, alSym("main"), 13, 17},
+						},
+						[]any{
+							alSym("def"),
+							[]any{"a", []any{[]any{alSym("main"), -2, 0}}, "x0"},
+							[]any{"x", []any{[]any{alSym("main"), -2, 0}}, "x1"},
+							[]any{"m", []any{[]any{alSym("main"), 8, 0}}, "x2"},
+							[]any{"s", []any{[]any{alSym("main"), 9, 0}}, "x2"},
+							[]any{"r", []any{[]any{alSym("main"), 12, 0}}, "x0"},
+						},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{12, []any{alSym("air"), 0, 2, alSym("main")}, 1}},
+					},
+					[]any{alSym("air-fn"), fname},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("val"), alSym("i64")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{
+							alSym("layout"),
+							[]any{0, alSym("val"), alSym("gpr"), 0},
+							[]any{1, alSym("i64"), alSym("gpr"), 1},
+						},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Positive A-CSP fixtures for `l.select`/`l.shl` tag0 propagation and `f0` preservation on loop-phi edge renames.
+// local
+func xavA64CspPosTag0Cases() []any {
+	return []any{
+		[]any{"a64-csp-pos-tag0-lselect-phi", nil, xavA64CspTag0SelDump("xfn_t0sel_p", nil)},
+		[]any{"a64-csp-pos-tag0-lshl-masked", nil, xavA64CspTag0ShlDump("xfn_t0shl_p", nil)},
+	}
+}
+
+// Negative A-CSP fixtures proving unproven `l.select` heap-val arms and unmasked `l.shl` raw i64s are still rejected.
+// local
+func xavA64CspNegTag0Cases() []any {
+	return []any{
+		[]any{
+			"a64-csp-neg-tag0-lselect-heap-arm",
+			nil,
+			xavA64CspTag0SelDump("xfn_t0sel_n", true),
+			"val mr live across a cold safepoint is in no root register or GC slot",
+		},
+		[]any{
+			"a64-csp-neg-tag0-lshl-raw-gcslot",
+			nil,
+			xavA64CspTag0ShlDump("xfn_t0shl_n", true),
+			"stores the raw i64 value s into a GC slot",
+		},
+	}
+}
+
 // All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 func xavA64NegCspCases() []any {
@@ -5784,7 +6128,10 @@ func xavA64NegCspCases() []any {
 									xavA64NegGcBm0CselCases(),
 									append(
 										xavA64NegR703Cases(),
-										append(xavA64NegL2Cases(), append(xavA64CspNegR1074Cases(), xavA64NegX27PinCases())),
+										append(
+											xavA64NegL2Cases(),
+											append(xavA64CspNegR1074Cases(), append(xavA64CspNegTag0Cases(), xavA64NegX27PinCases())),
+										),
 									),
 								),
 							),
@@ -6646,6 +6993,13 @@ func xavA64CspSimdVmovSrc() string {
 	return alCat("(struct Pose (x f64) (y f64) (th f64))\n", "(def fcos-w (x)\n", "  (if (f64> x 100.0) (fcos-w (f64- x 1.0)) (f64- 1.0 (f64* 0.5 (f64* x x)))))\n", "(def fsin-w (x)\n", "  (if (f64> x 100.0) (fsin-w (f64- x 1.0)) (f64- x (f64* 0.16666666666666666 (f64* x (f64* x x))))))\n", "(def- wrap ((x f64)) -> f64 (if (f64> x 3.14) (wrap (f64- x 6.28)) x))\n", "(def- compose ((a Pose) (b Pose)) -> Pose\n", "  (let* ((u (wrap (Pose-th a))) (v (wrap (Pose-th b)))\n", "         (c (fcos-w u)) (s (fsin-w u)) (x (Pose-x b)) (y (Pose-y b)))\n", "    (make-Pose (f64+ (Pose-x a) (f64- (f64* c x) (f64* s y)))\n", "               (f64+ (Pose-y a) (f64+ (f64* s x) (f64* c y))) (wrap (f64+ u v)))))\n", "(def se2-compose ((a Pose) (b Pose)) -> Pose (compose a b))\n", "(def main () -> i64\n", "  (let* ((r1 (se2-compose (make-Pose 1.5 -2.0 0.25) (make-Pose 3.0 4.0 0.5)))\n", "         (r2 (se2-compose r1 (make-Pose -1.0 2.5 -0.3))))\n", "    (if (f64> (Pose-x r2) 0.0) 1 0)))\n", "(main)\n")
 }
 
+// Kernel exercising -O2 multi-bridge shrink-wrapping (`(pro)` prologue bridges + leaf exit stub + cold
+// `rt_b_i64_vec_ref` safepoints in a 4-wide OR-accumulation loop) under [A-CSP] `--strict-binding`.
+// local
+func xavA64CspSwLanesSrc() string {
+	return alCat("(def- lanes-ok? ((v i64-vec) (i i64) (n i64) (acc i64)) -> bool\n", "  (if (fx>= i n)\n", "    (fx= (fxand acc -4294967296) 0)\n", "    (let ((x0 (i64-vec-ref v i)) (x1 (i64-vec-ref v (fx+ i 1)))\n", "          (x2 (i64-vec-ref v (fx+ i 2))) (x3 (i64-vec-ref v (fx+ i 3))))\n", "      (if (and (fixnump x0) (fixnump x1) (fixnump x2) (fixnump x3))\n", "        (lanes-ok? v (fx+ i 4) n (fxor acc (fxor (fxor x0 x1) (fxor x2 x3))))\n", "        nil))))\n", "(def check-lanes-a ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 1 0))\n", "(def check-lanes-b ((v i64-vec) (dim i64)) -> i64 (if (lanes-ok? v 0 (fx* dim 32) 0) 2 0))\n", "(def main () -> i64 (let ((v (i64-vec-make 64 7))) (fx+ (check-lanes-a v 2) (check-lanes-b v 2))))\n", "(main)\n")
+}
+
 // Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 // !caps: (!fs !exec !try)
 func xavA64CspRealCases(comp string, td string) any {
@@ -6655,6 +7009,7 @@ func xavA64CspRealCases(comp string, td string) any {
 	fd := xavA64CspRealDump(comp, td, "a64_csp_r5ub_shift", xavA64CspR5ubShiftSrc(), true)
 	fe := xavA64CspRealDump(comp, td, "a64_csp_fused_sel", xavA64CspFusedSelChainSrc(), true)
 	ff := xavA64CspRealDump(comp, td, "a64_csp_simd_vmov", xavA64CspSimdVmovSrc(), true)
+	fg := xavA64CspRealDump(comp, td, "a64_csp_sw_lanes", xavA64CspSwLanesSrc(), true)
 	if stringp(fa) {
 		return fa
 	} else if stringp(fb) {
@@ -6667,6 +7022,8 @@ func xavA64CspRealCases(comp string, td string) any {
 		return fe
 	} else if stringp(ff) {
 		return ff
+	} else if stringp(fg) {
+		return fg
 	} else {
 		pick := xavA64CspPickSite(nth(4, fa), 0)
 		pfar := xavA64CspPickFar(nth(4, fb), 0)
@@ -6677,7 +7034,7 @@ func xavA64CspRealCases(comp string, td string) any {
 		} else {
 			far := xavA64CspFarMuts(fb, pfar)
 			return []any{
-				alCons([]any{"a64-csp-real-pos", nil, fa}, alCons([]any{"a64-csp-real-ptw-rng-o2", nil, fc}, alCons([]any{"a64-csp-real-r5ub-shift-o2", nil, fd}, alCons([]any{"a64-csp-real-fused-sel-chain-o2", nil, fe}, alCons([]any{"a64-csp-real-simd-vmov-o2", nil, ff}, nth(0, far)))))),
+				alCons([]any{"a64-csp-real-pos", nil, fa}, alCons([]any{"a64-csp-real-ptw-rng-o2", nil, fc}, alCons([]any{"a64-csp-real-r5ub-shift-o2", nil, fd}, alCons([]any{"a64-csp-real-fused-sel-chain-o2", nil, fe}, alCons([]any{"a64-csp-real-simd-vmov-o2", nil, ff}, alCons([]any{"a64-csp-real-sw-lanes-o2", nil, fg}, nth(0, far))))))),
 				append(
 					xavA64CspSiteMuts(fa, pick),
 					append(xavA64CspCaptureMut(fa, pick), append(xavA64CspBindMuts(fa, nth(0, pick)), nth(1, far))),

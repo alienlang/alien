@@ -3877,6 +3877,36 @@ xav_a64_pos_r1074_cases() ->
             )
         ],
         [
+            "a64-pos-gc-ldur-keep-ci",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_ldci_p",
+                2,
+                [
+                    [lbl, "xfn_ldci_p"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['and-bm', 6, 0, 0, 2],
+                    ['cmp-i', 6, 0],
+                    ['ldur-x', 2, 29, -24],
+                    [bcond, "ne", ".Lno"],
+                    [ubfm, 2, 0, 62, 61],
+                    ['stur-x', 2, 29, -24],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Lno"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            )
+        ],
+        [
             "a64-pos-r1074-sa-find-k48-x19-bl",
             true,
             [
@@ -4064,6 +4094,37 @@ xav_a64_neg_r1074_cases() ->
                     ['cmp-i', 1, 0],
                     [bcond, "ne", ".Lno"],
                     ['ldur-x', 0, 29, -24],
+                    [ubfm, 2, 0, 62, 61],
+                    ['stur-x', 2, 29, -24],
+                    [bl, "rt_b_cons"],
+                    [lbl, ".Lno"],
+                    ['ldur-x', 19, 29, -16],
+                    ['mov-rr', 31, 29],
+                    ['ldp-post', 29, 30, 31, 2],
+                    [ret]
+                ]
+            ),
+            "R1 violation"
+        ],
+        [
+            "a64-neg-gc-ldur-clob-ci",
+            nil,
+            xav_a64_csp_t_dump(
+                "xfn_ldci_n",
+                2,
+                [
+                    [lbl, "xfn_ldci_n"],
+                    ['stp-pre', 29, 30, 31, -2],
+                    ['mov-rr', 29, 31],
+                    ['sub-i', 31, 31, 32],
+                    [movz, 16, 2, 0],
+                    ['stp-off', 19, 16, 29, -2],
+                    [movz, 16, 7, 0],
+                    ['stur-x', 16, 29, -24],
+                    ['and-bm', 6, 0, 0, 2],
+                    ['cmp-i', 6, 0],
+                    ['ldur-x', 0, 29, -24],
+                    [bcond, "ne", ".Lno"],
                     [ubfm, 2, 0, 62, 61],
                     ['stur-x', 2, 29, -24],
                     [bl, "rt_b_cons"],

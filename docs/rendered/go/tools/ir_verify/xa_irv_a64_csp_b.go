@@ -816,7 +816,7 @@ func xavA64CspInState(b int64, cfg []any, outs map[any]any, ax []any, bstart map
 					alEq(alHead(alAt(v, ps)), alSym("lbl")))
 				ch := func() any { if ((bid >= 0) && (!alTruthy(dupLbl))) { return xavA64CspEdgeRen(ax, xavA64CspEdgeOwner(cfg, ov, p, 4), bid, tw) }; return nil }()
 				r0 := func() any { if pairp(ch) { return xavA64CspBadSelClob(o1, xavA64CspRenameChain(o1, ch, alAt(ax, 8)), v, cfg, p, ch, alAt(ax, 8)) }; return o1 }()
-				r := func() any { if (bid >= 0) { return xavA64CspEdgeMovSync(r0, v, cfg, p) }; return r0 }()
+				r := func() any { if (bid >= 0) { return xavA64CspEdgeMovSync(r0, v, cfg, p, alAt(ax, 8)) }; return r0 }()
 				if (acc == nil) {
 					return r
 				} else {

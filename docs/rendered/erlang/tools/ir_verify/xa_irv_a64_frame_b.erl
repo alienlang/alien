@@ -6334,7 +6334,27 @@ xav_a64_gc_step_ldx(Ins, St0) ->
                             end
                     end
             end,
-            S1 = xav_a64_gc_upd_gpr(St0, Rd, TagP, nil, PfP, nil, nil, 0, -2),
+            KeepCi = ((Rd >= 0) andalso
+                (Rd < 31) andalso
+                (not (Rd =:= al_at(St0, 13))) andalso
+                ((al_at(St0, 12) band xav_bit(Rd)) =:= 0)),
+            S1 = xav_a64_gc_upd_gpr(
+                St0,
+                Rd,
+                TagP,
+                nil,
+                PfP,
+                nil,
+                nil,
+                case al_truthy(KeepCi) of
+                    true -> al_at(St0, 12);
+                    false -> 0
+                end,
+                case al_truthy(KeepCi) of
+                    true -> al_at(St0, 13);
+                    false -> -2
+                end
+            ),
             S2 = case (al_truthy(IsFp) andalso (W < 16) andalso (Sk =:= 4) andalso (Rd >= 0) andalso (Rd < 31)) of
                 true -> al_put(S1, 15, al_put(al_at(S1, 15), al_wrap((600 + Rd)), 1));
                 false -> case ((not al_truthy(IsFp)) andalso
