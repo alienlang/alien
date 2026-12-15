@@ -793,6 +793,577 @@
           (assert-true (f64< (max-diff-loop y5 y5-ref 0 5 0.0) 1.0e-12) "irfft n=5 matches zeroed DC imag")))
       t)))
 
+;; Reflect-pads a signal on both ends by pad samples for centered STFT testing.
+(def- test-reflect-pad ((sig f64-vec) (pad i64) (i i64) (tot i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i tot)
+    dst
+    (let* ((n (f64-vec-len sig))
+           (si (cond
+                 ((fx< i pad) (fx- pad i))
+                 ((fx< i (fx+ pad n)) (fx- i pad))
+                 (t (fx- (fx- (fx* 2 n) 2) (fx- i pad))))))
+      (test-reflect-pad sig pad (fx+ i 1) tot (f64-vec-set dst i (f64-vec-ref sig si))))))
+
+;; Scales an f64-vec by factor s into dst.
+(def- test-scale-vec ((v f64-vec) (s f64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (test-scale-vec v s (fx+ i 1) n (f64-vec-set dst i (f64* (f64-vec-ref v i) s)))))
+
+;; Tests window-hann-periodic, make-stftresult, istft, and istft-opts roundtrip and guards.
+(def- test-periodic-hann-and-istft () -> bool
+  (let* ((w8 (ok-v (fft/window-hann-periodic 8) "hann-periodic 8"))
+         (w1 (ok-v (fft/window-hann-periodic 1) "hann-periodic 1"))
+         (w64 (ok-v (fft/window-hann-periodic 64) "hann-periodic 64"))
+         (w64-tiny (test-scale-vec w64 1.0e-6 0 64 (f64-vec-make 64 0.0)))
+         (w64-huge (test-scale-vec w64 1.0e155 0 64 (f64-vec-make 64 0.0)))
+         (sig (gen-sig 256 777))
+         ;; Uncentered STFT -> iSTFT roundtrip on interior (50% overlap periodic Hann satisfies COLA=1)
+         (st-u (ok-stft (fft/stft sig 64 32 w64) "stft uncentered"))
+         (rec-u (ok-v (fft/istft st-u 64 32 w64) "istft uncentered"))
+         ;; Centered STFT (reflect-padded by nfft/2=32) -> istft-opts roundtrip over the full signal length
+         (sig-pad (test-reflect-pad sig 32 0 320 (f64-vec-make 320 0.0)))
+         (st-c (ok-stft (fft/stft sig-pad 64 16 w64) "stft centered"))
+         (rec-c (ok-v (fft/istft-opts st-c 64 16 w64 t 256) "istft centered"))
+         ;; Scale-invariant tiny (1e-6) and huge (1e155) windows roundtrip accurately without underflow/overflow
+         (st-tiny (ok-stft (fft/stft sig-pad 64 16 w64-tiny) "stft tiny window"))
+         (rec-tiny (ok-v (fft/istft-opts st-tiny 64 16 w64-tiny t 256) "istft tiny window"))
+         (st-huge (ok-stft (fft/stft sig-pad 64 16 w64-huge) "stft huge window"))
+         (rec-huge (ok-v (fft/istft-opts st-huge 64 16 w64-huge t 256) "istft huge window"))
+         ;; Valid nonzero small-tap windows [1, 1e-6, 1, 1], [1, 1e-170, 1, 1], and [1, 1e-300, 1, 1] roundtrip cleanly
+         (w4-small (f64-vec-set (f64-vec-make 4 1.0) 1 1.0e-6))
+         (sig8 (gen-sig 8 911))
+         (st-w4 (ok-stft (fft/stft sig8 4 4 w4-small) "stft small-tap window"))
+         (rec-w4 (ok-v (fft/istft st-w4 4 4 w4-small) "istft small-tap window"))
+         (w4-170 (f64-vec-set (f64-vec-make 4 1.0) 1 1.0e-170))
+         (sig4-imp (f64-vec-set (f64-vec-make 4 0.0) 1 1.0))
+         (st-w4-170 (ok-stft (fft/stft sig4-imp 4 4 w4-170) "stft 1e-170-tap window"))
+         (rec-w4-170 (ok-v (fft/istft st-w4-170 4 4 w4-170) "istft 1e-170-tap window"))
+         (w4-300 (f64-vec-set (f64-vec-make 4 1.0) 1 1.0e-300))
+         (st-w4-300 (ok-stft (fft/stft sig4-imp 4 4 w4-300) "stft 1e-300-tap window"))
+         (rec-w4-300 (ok-v (fft/istft st-w4-300 4 4 w4-300) "istft 1e-300-tap window"))
+         ;; High-overlap overflow-safe accumulation: 3+ overlapping frames of 7e307 must not overflow acc[pos]
+         (w4-huge (f64-vec-make 4 1.0e155))
+         (sig6-152 (f64-vec-set (f64-vec-make 6 0.0) 2 7.0e152))
+         (st-152 (ok-stft (fft/stft sig6-152 4 1 w4-huge) "stft 1e155 win 7e152 hop=1"))
+         (rec-152 (ok-v (fft/istft st-152 4 1 w4-huge) "istft 1e155 win 7e152 hop=1"))
+         (w4-unit (f64-vec-make 4 1.0))
+         (sig6-307 (f64-vec-set (f64-vec-make 6 0.0) 2 7.0e307))
+         (st-307 (ok-stft (fft/stft sig6-307 4 1 w4-unit) "stft unit win 7e307 hop=1"))
+         (rec-307 (ok-v (fft/istft st-307 4 1 w4-unit) "istft unit win 7e307 hop=1"))
+         ;; Extreme Probe A: 4-tap 0.125 window, hop=1, DBL_MAX impulse (both 3-frame and 4-frame overlap)
+         (w4-oct (f64-vec-make 4 0.125))
+         (sig6-max (f64-vec-set (f64-vec-make 6 0.0) 2 1.7976931348623157e308))
+         (st-max6 (ok-stft (fft/stft sig6-max 4 1 w4-oct) "stft 0.125 win DBL_MAX len=6"))
+         (rec-max6 (ok-v (fft/istft st-max6 4 1 w4-oct) "istft 0.125 win DBL_MAX len=6"))
+         (sig7-max (f64-vec-set (f64-vec-make 7 0.0) 3 1.7976931348623157e308))
+         (st-max7 (ok-stft (fft/stft sig7-max 4 1 w4-oct) "stft 0.125 win DBL_MAX len=7"))
+         (rec-max7 (ok-v (fft/istft st-max7 4 1 w4-oct) "istft 0.125 win DBL_MAX len=7"))
+         ;; Extreme Probe B: asymmetric [1e-150, 1e-250] window, hop=1, bins [1e200,-1e200] & [0,0] -> ~1e250
+         (w2-asym (f64-vec-from-list (list 1.0e-150 1.0e-250)))
+         (st-asym (fft/make-stftresult 2 2
+                                       (f64-vec-from-list (list 1.0e200 -1.0e200 0.0 0.0))
+                                       (f64-vec-make 4 0.0)))
+         (rec-asym (ok-v (fft/istft st-asym 2 1 w2-asym) "istft asym [1e-150, 1e-250] 1e200"))
+         ;; Pre-FFT Probe 1 (subnormal underflow): re=[5e-324, 0], win=[1e-300, 1e-300] -> ~2.4703282292062327e-24
+         (w2-sub (f64-vec-make 2 1.0e-300))
+         (st-sub (fft/make-stftresult 1 2 (f64-vec-from-list (list 5.0e-324 0.0)) (f64-vec-make 2 0.0)))
+         (rec-sub (ok-v (fft/istft st-sub 2 1 w2-sub) "istft subnormal pre-FFT scaling"))
+         ;; Pre-FFT Probe 2 (huge-frame spurious overflow): n_fft=8, M=DBL_MAX, win=[2.0]*8 -> sample 1 ~1.085e308
+         (dbl-max 1.7976931348623157e308)
+         (neg-max (f64- 0.0 dbl-max))
+         (w8-two (f64-vec-make 8 2.0))
+         (st-big8 (fft/make-stftresult 1 5
+                                       (f64-vec-from-list (list dbl-max dbl-max 0.0 neg-max neg-max))
+                                       (f64-vec-from-list (list 0.0 neg-max neg-max neg-max 0.0))))
+         (rec-big8 (ok-v (fft/istft st-big8 8 1 w8-two) "istft n_fft=8 DBL_MAX pre-FFT scaling"))
+         ;; Genuine mathematical overflow: re=[DBL_MAX, DBL_MAX], win=[0.5, 0.5] -> Err("fft: numerical overflow")
+         (st-ovf (fft/make-stftresult 1 2 (f64-vec-from-list (list dbl-max dbl-max)) (f64-vec-make 2 0.0)))
+         ;; Multi-scale frame probes (huge bin + tiny/subnormal bin preserved via hi/lo split)
+         (w4-ms (f64-vec-from-list (list 2.0 1.0e-200 2.0 1.0e-200)))
+         (st-ms (fft/make-stftresult 1 3
+                                     (f64-vec-from-list (list dbl-max 0.0 dbl-max))
+                                     (f64-vec-from-list (list 0.0 1.0e-200 0.0))))
+         (rec-ms (ok-v (fft/istft st-ms 4 1 w4-ms) "istft multi-scale DBL_MAX + 1e-200"))
+         (w4-ms-sub (f64-vec-from-list (list 2.0 1.0e-300 2.0 1.0e-300)))
+         (st-ms-sub (fft/make-stftresult 1 3
+                                         (f64-vec-from-list (list dbl-max 0.0 dbl-max))
+                                         (f64-vec-from-list (list 0.0 5.0e-324 0.0))))
+         (rec-ms-sub (ok-v (fft/istft st-ms-sub 4 1 w4-ms-sub) "istft multi-scale DBL_MAX + 5e-324"))
+         ;; Catastrophic cancellation probes (exact Shewchuk expansion preserves small terms before large terms cancel)
+         (st-canc3 (fft/make-stftresult 3 3
+                                        (f64-vec-from-list (list 1.0e308 0.0 0.0 4.0 0.0 0.0 -1.0e308 0.0 0.0))
+                                        (f64-vec-make 9 0.0)))
+         (rec-canc3 (ok-v (fft/istft st-canc3 4 1 w4-unit) "istft cancellation [1e308, 4, -1e308]"))
+         (st-canc3-ord (fft/make-stftresult 3 3
+                                            (f64-vec-from-list (list 1.0e308 0.0 0.0 -1.0e308 0.0 0.0 4.0 0.0 0.0))
+                                            (f64-vec-make 9 0.0)))
+         (rec-canc3-ord (ok-v (fft/istft st-canc3-ord 4 1 w4-unit) "istft cancellation [1e308, -1e308, 4]"))
+         (st-canc5 (fft/make-stftresult 5 3
+                                        (f64-vec-from-list (list 1.0e308 0.0 0.0
+                                                                 1.0e150 0.0 0.0
+                                                                 4.0 0.0 0.0
+                                                                 -1.0e308 0.0 0.0
+                                                                 -1.0e150 0.0 0.0))
+                                        (f64-vec-make 15 0.0)))
+         (rec-canc5 (ok-v (fft/istft st-canc5 4 1 w4-unit) "istft 5-frame cancellation"))
+         ;; 5-frame multi-tier overlap with 8-tap unit window (pos=4..7 sums all 5 frames -> 1/5)
+         (w8-unit (f64-vec-make 8 1.0))
+         (st-canc5-all (fft/make-stftresult 5 5
+                                            (f64-vec-from-list (list 1.0e308 0.0 0.0 0.0 0.0
+                                                                     1.0e150 0.0 0.0 0.0 0.0
+                                                                     8.0 0.0 0.0 0.0 0.0
+                                                                     -1.0e308 0.0 0.0 0.0 0.0
+                                                                     -1.0e150 0.0 0.0 0.0 0.0))
+                                            (f64-vec-make 25 0.0)))
+         (rec-canc5-all (ok-v (fft/istft st-canc5-all 8 1 w8-unit) "istft 5-frame 8-tap cancellation"))
+         ;; Normal-range 3-tier fast-path promotion probe: [1e80, 1e40, 8, -1e80, -1e40] on 8-tap unit window
+         (st-canc-fast (fft/make-stftresult 5 5
+                                             (f64-vec-from-list (list 1.0e80 0.0 0.0 0.0 0.0
+                                                                      1.0e40 0.0 0.0 0.0 0.0
+                                                                      8.0 0.0 0.0 0.0 0.0
+                                                                      -1.0e80 0.0 0.0 0.0 0.0
+                                                                      -1.0e40 0.0 0.0 0.0 0.0))
+                                             (f64-vec-make 25 0.0)))
+         (rec-canc-fast (ok-v (fft/istft st-canc-fast 8 1 w8-unit) "istft fast-path 3-tier promotion"))
+         ;; Order-independence reproducers (exact multi-tier promotion whenever TwoSum residual is nonzero)
+         (p2-83 9.671406556917033e24)
+         (p2-200 1.6069380442589903e60)
+         (p2-100 1.2676506002282294e30)
+         (p2-50 1125899906842624.0)
+         (p2-n51 4.440892098500626e-16)
+         (p2-n49 1.7763568394002505e-15)
+         (p2-n60 8.673617379884035e-19)
+         (p2-n52 2.220446049250313e-16)
+         (p2-n113 9.62964972193618e-35)
+         (c-m2 (f64* 3.0 p2-n51))
+         (e-m2 (f64- -8.0 p2-n49))
+         (st-ord-a (fft/make-stftresult 5 5
+                                        (f64-vec-from-list (list p2-83 0.0 0.0 0.0 0.0
+                                                                 8.0 0.0 0.0 0.0 0.0
+                                                                 c-m2 0.0 0.0 0.0 0.0
+                                                                 (f64- 0.0 p2-83) 0.0 0.0 0.0 0.0
+                                                                 e-m2 0.0 0.0 0.0 0.0))
+                                        (f64-vec-make 25 0.0)))
+         (st-ord-b (fft/make-stftresult 5 5
+                                        (f64-vec-from-list (list p2-83 0.0 0.0 0.0 0.0
+                                                                 (f64- 0.0 p2-83) 0.0 0.0 0.0 0.0
+                                                                 8.0 0.0 0.0 0.0 0.0
+                                                                 c-m2 0.0 0.0 0.0 0.0
+                                                                 e-m2 0.0 0.0 0.0 0.0))
+                                        (f64-vec-make 25 0.0)))
+         (rec-ord-a (ok-v (fft/istft st-ord-a 8 1 w8-unit) "istft order-indep A"))
+         (rec-ord-b (ok-v (fft/istft st-ord-b 8 1 w8-unit) "istft order-indep B"))
+         (st-n6-a (fft/make-stftresult 6 5
+                                       (f64-vec-from-list (list p2-200 0.0 0.0 0.0 0.0
+                                                                p2-100 0.0 0.0 0.0 0.0
+                                                                (f64+ p2-50 8.0) 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-200) 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-100) 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-50) 0.0 0.0 0.0 0.0))
+                                       (f64-vec-make 30 0.0)))
+         (st-n6-b (fft/make-stftresult 6 5
+                                       (f64-vec-from-list (list p2-200 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-200) 0.0 0.0 0.0 0.0
+                                                                p2-100 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-100) 0.0 0.0 0.0 0.0
+                                                                (f64+ p2-50 8.0) 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-50) 0.0 0.0 0.0 0.0))
+                                       (f64-vec-make 30 0.0)))
+         (rec-n6-a (ok-v (fft/istft st-n6-a 8 1 w8-unit) "istft 6-frame order A"))
+         (rec-n6-b (ok-v (fft/istft st-n6-b 8 1 w8-unit) "istft 6-frame order B"))
+         (op-b (f64* p2-n60 (f64+ 1.0 p2-n52)))
+         (st-op-a (fft/make-stftresult 5 5
+                                       (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0
+                                                                op-b 0.0 0.0 0.0 0.0
+                                                                p2-n113 0.0 0.0 0.0 0.0
+                                                                -1.0 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-n60) 0.0 0.0 0.0 0.0))
+                                       (f64-vec-make 25 0.0)))
+         (st-op-b (fft/make-stftresult 5 5
+                                       (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0
+                                                                -1.0 0.0 0.0 0.0 0.0
+                                                                op-b 0.0 0.0 0.0 0.0
+                                                                (f64- 0.0 p2-n60) 0.0 0.0 0.0 0.0
+                                                                p2-n113 0.0 0.0 0.0 0.0))
+                                       (f64-vec-make 25 0.0)))
+         (rec-op-a (ok-v (fft/istft st-op-a 8 1 w8-unit) "istft 3-tier tiny residual A"))
+         (rec-op-b (ok-v (fft/istft st-op-b 8 1 w8-unit) "istft 3-tier tiny residual B"))
+         ;; Dynamic exponent-band splitting probes (no hardcoded 2^-500 cutoff): M=DBL_MAX & M=1e80 with 1e-100 bin
+         (w8-band (f64-vec-set (f64-vec-make 8 1.0) 0 1.0e-100))
+         (st-band-max (fft/make-stftresult 1 5
+                                           (f64-vec-from-list (list neg-max dbl-max 0.0 1.0e-100 neg-max))
+                                           (f64-vec-make 5 0.0)))
+         (rec-band-max (ok-v (fft/istft st-band-max 8 1 w8-band) "istft dynamic band DBL_MAX + 1e-100"))
+         (st-band-80 (fft/make-stftresult 1 5
+                                          (f64-vec-from-list (list -1.0e80 1.0e80 0.0 1.0e-100 -1.0e80))
+                                          (f64-vec-make 5 0.0)))
+         (rec-band-80 (ok-v (fft/istft st-band-80 8 1 w8-band) "istft dynamic band 1e80 + 1e-100"))
+         ;; Exact sticky-bit tie-breaking probe: [8, 2^-50, 2^-104, 0] with 2^-400 window -> exact round-up above midpoint
+         (p2-n400 3.8725919148493182735941736889962270698026856936221149576302213301875229140199375304237245214553159160521265008542031215452427978515625e-121)
+         (p2-n50 8.881784197001252e-16)
+         (p2-n104 4.930380657631324e-32)
+         (w8-sticky (f64-vec-make 8 p2-n400))
+         (st-sticky (fft/make-stftresult 4 5
+                                         (f64-vec-from-list (list 8.0 0.0 0.0 0.0 0.0
+                                                                  p2-n50 0.0 0.0 0.0 0.0
+                                                                  p2-n104 0.0 0.0 0.0 0.0
+                                                                  0.0 0.0 0.0 0.0 0.0))
+                                         (f64-vec-make 20 0.0)))
+         (rec-sticky (ok-v (fft/istft st-sticky 8 1 w8-sticky) "istft exact sticky-bit tie-breaking"))
+         ;; Explicit make-stftresult constructor roundtrip
+         (rebuilt (fft/make-stftresult (fft/stftresult-frames st-c) (fft/stftresult-bins st-c)
+                                       (fft/stftresult-re st-c) (fft/stftresult-im st-c)))
+         (rec-r (ok-v (fft/istft-opts rebuilt 64 16 w64 t 256) "istft rebuilt")))
+    (assert-true (f64< (fabs (f64-vec-ref w8 0)) 1.0e-15) "hann-periodic w[0] == 0")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref w8 4) 1.0)) 1.0e-15) "hann-periodic w[N/2] == 1")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref w8 1) (f64-vec-ref w8 7))) 1.0e-15) "hann-periodic symmetry")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref w1 0) 1.0)) 1.0e-15) "hann-periodic len 1")
+    (assert-true (fx= (f64-vec-len rec-u) 256) "istft uncentered length")
+    (assert-true (f64< (max-diff-loop sig rec-u 32 224 0.0) 1.0e-11) "istft uncentered interior roundtrip")
+    (assert-true (fx= (f64-vec-len rec-c) 256) "istft centered length")
+    (assert-true (f64< (max-diff-loop sig rec-c 0 256 0.0) 1.0e-11) "istft centered full roundtrip")
+    (assert-true (f64< (max-diff-loop sig rec-tiny 0 256 0.0) 1.0e-11) "istft 1e-6 window roundtrip")
+    (assert-true (f64< (max-diff-loop sig rec-huge 0 256 0.0) 1.0e-11) "istft 1e155 window roundtrip")
+    (assert-true (f64< (max-diff-loop sig8 rec-w4 0 8 0.0) 1.0e-9) "istft [1, 1e-6, 1, 1] hop=4 roundtrip")
+    (assert-true (f64< (max-diff-loop sig4-imp rec-w4-170 0 4 0.0) 1.0e-12) "istft [1, 1e-170, 1, 1] hop=4 roundtrip")
+    (assert-true (f64< (max-diff-loop sig4-imp rec-w4-300 0 4 0.0) 1.0e-12) "istft [1, 1e-300, 1, 1] hop=4 roundtrip")
+    (assert-true (f64< (f64/ (max-diff-loop sig6-152 rec-152 0 6 0.0) 7.0e152) 1.0e-12)
+                 "istft 1e155 win 7e152 hop=1 no overlap overflow")
+    (assert-true (f64< (f64/ (max-diff-loop sig6-307 rec-307 0 6 0.0) 7.0e307) 1.0e-12)
+                 "istft unit win 7e307 hop=1 no overlap overflow")
+    (assert-true (f64= (f64-vec-ref rec-max6 2) 1.7976931348623157e308)
+                 "istft 0.125 win DBL_MAX len=6 exact bit-for-bit")
+    (assert-true (f64= (f64-vec-ref rec-max7 3) 1.7976931348623157e308)
+                 "istft 0.125 win DBL_MAX len=7 (4-frame overlap) exact bit-for-bit")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-asym 1) 1.0e250)) 1.0e250) 1.0e-12)
+                 "istft asym [1e-150, 1e-250] hop=1 recovers 1e250 without intermediate overflow")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-sub 0) 2.4703282292062327e-24)) 2.4703282292062327e-24) 1.0e-12)
+                 "istft subnormal re=[5e-324, 0] win=[1e-300, 1e-300] sample 0")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-sub 1) 2.4703282292062327e-24)) 2.4703282292062327e-24) 1.0e-12)
+                 "istft subnormal re=[5e-324, 0] win=[1e-300, 1e-300] sample 1")
+    (assert-true (let ((want (f64* dbl-max (f64/ (f64+ 1.0 (f64sqrt 2.0)) 4.0))))
+                   (f64< (f64/ (fabs (f64- (f64-vec-ref rec-big8 1) want)) want) 1.0e-12))
+                 "istft n_fft=8 DBL_MAX win=[2]*8 sample 1 == DBL_MAX*(1+sqrt(2))/4 without spurious irfft overflow")
+    (assert-true (match (fft/istft st-ovf 2 1 (f64-vec-make 2 0.5))
+                   ((r/Err m) (equal m "fft: numerical overflow"))
+                   ((r/Ok _) nil))
+                 "istft genuine mathematical overflow returns Err(fft: numerical overflow)")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-ms 1) -0.5)) 1.0e-12)
+                 "istft multi-scale DBL_MAX + 1e-200 sample 1 == -0.5")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-ms 3) 0.5)) 1.0e-12)
+                 "istft multi-scale DBL_MAX + 1e-200 sample 3 == +0.5")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-ms-sub 1) -2.4703282292062327e-24)) 2.4703282292062327e-24) 1.0e-12)
+                 "istft multi-scale DBL_MAX + 5e-324 sample 1 exact")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-ms-sub 3) 2.4703282292062327e-24)) 2.4703282292062327e-24) 1.0e-12)
+                 "istft multi-scale DBL_MAX + 5e-324 sample 3 exact")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-canc3 2) (f64/ 1.0 3.0))) 1.0e-12)
+                 "istft [1e308, 4, -1e308] sample 2 == 1/3")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-canc3 3) (f64/ 1.0 3.0))) 1.0e-12)
+                 "istft [1e308, 4, -1e308] sample 3 == 1/3")
+    (assert-true (f64= (f64-vec-ref rec-canc3 2) (f64-vec-ref rec-canc3-ord 2))
+                 "istft [1e308, 4, -1e308] matches [1e308, -1e308, 4] bit-for-bit")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-canc5 3) 6.25e148)) 6.25e148) 1.0e-12)
+                 "istft 5-frame [1e308, 1e150, 4, -1e308, -1e150] 4-tap pos=3 cancels 1e308 leaving 1e150/16")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-canc5-all 4) 0.2)) 1.0e-12)
+                 "istft 5-frame [1e308, 1e150, 8, -1e308, -1e150] 8-tap center == 1/5")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-canc-fast 4) 0.2)) 1.0e-12)
+                 "istft fast-path 3-tier promotion [1e80, 1e40, 8, -1e80, -1e40] == 1/5")
+    (assert-true (f64= (f64-vec-ref rec-ord-a 4) (f64-vec-ref rec-ord-b 4))
+                 "istft order-indep [2^83, 8, 3*2^-51, -2^83, -8-2^-49] exact bit-for-bit")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-ord-a 4) -1.1102230246251566e-17)) 1.0e-30)
+                 "istft [2^83, 8, 3*2^-51, -2^83, -8-2^-49] == -1.1102230246251566e-17")
+    (assert-true (f64= (f64-vec-ref rec-n6-a 5) (f64-vec-ref rec-n6-b 5))
+                 "istft 6-frame [2^200, 2^100, 2^50+8, -2^200, -2^100, -2^50] order-independent")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-n6-a 5) (f64/ 1.0 6.0))) 1.0e-15)
+                 "istft 6-frame [2^200, 2^100, 2^50+8, -2^200, -2^100, -2^50] == 1/6")
+    (assert-true (f64= (f64-vec-ref rec-op-a 4) (f64-vec-ref rec-op-b 4))
+                 "istft 3-tier tiny residual [1, 2^-60*(1+2^-52), 2^-113, -1, -2^-60] order-independent")
+    (assert-true (let ((want (f64/ (f64* 3.0 p2-n113) 40.0)))
+                   (f64< (f64/ (fabs (f64- (f64-vec-ref rec-op-a 4) want)) want) 1.0e-14))
+                 "istft 3-tier tiny residual == 3*2^-113 / 40")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-band-max 0) 0.25)) 1.0e-12)
+                 "istft dynamic band DBL_MAX + 1e-100 sample 0 == 0.25")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref rec-band-80 0) 0.25)) 1.0e-12)
+                 "istft dynamic band 1e80 + 1e-100 sample 0 == 0.25")
+    ;; Exact sticky-bit tie-break: at pos=3 (4-frame overlap, wsum=4), sum is (1 + 2^-53 + 2^-107)/(4*2^-400)
+    ;; = (0.25 + 2^-55 + 2^-109) * 2^400 -> strictly above midpoint of 0.25*2^400, must round UP by +1 ULP!
+    (assert-true (let* ((base (f64/ 0.25 p2-n400))
+                        (ulp-up (f64* base (f64+ 1.0 p2-n52))))
+                   (f64= (f64-vec-ref rec-sticky 3) ulp-up))
+                 "istft exact sticky-bit tie-breaking rounds strictly above midpoint UP by 1 ULP")
+    (assert-true (f64< (max-diff-loop sig rec-r 0 256 0.0) 1.0e-11) "istft rebuilt full roundtrip")
+    ;; Error guards (including huge length fixnum-overflow guard, zero window, and NOLA gap)
+    (assert-err (fft/window-hann-periodic 0) "hann-periodic 0")
+    (assert-err (fft/window-hann-periodic -4) "hann-periodic neg")
+    (assert-err (fft/istft st-u 64 0 w64) "istft hop=0")
+    (assert-err (fft/istft st-u 32 16 w64) "istft win mismatch")
+    (assert-err (fft/istft st-u 64 32 (f64-vec-make 64 0.0)) "istft all-zero window")
+    (assert-err (fft/istft st-u 64 128 w64) "istft NOLA gap hop > win")
+    (assert-err (fft/istft-opts st-c 64 16 w64 t -1) "istft neg length")
+    (assert-err (fft/istft-opts st-c 64 16 w64 t 1152921504606846975) "istft huge length no wrap")
+    (assert-err (fft/istft-opts st-c 64 16 w64 t 1000) "istft length > available")
+    (assert-err (fft/istft-opts (fft/make-stftresult 1 33 (f64-vec-make 33 0.0) (f64-vec-make 33 0.0)) 64 16 w64 t 0)
+                "istft single centered frame has zero avail")
+    t))
+
+;; Typed helper writing a list of DC values into frame slot 0 of an STFT real spectrum buffer.
+(def- istft-mk-dc ((xs (list f64)) (n i64) (f i64) (dst !f64-vec)) -> f64-vec
+  (if (null xs) dst
+    (istft-mk-dc (cdr xs) n (fx+ f 1) (f64-vec-set dst (fx* f n) (car xs)))))
+
+;; Typed helper filling alternating +val / -val DC frames for O(N log win) bulk cancellation regression.
+(def- istft-fill-alt-dc ((nf i64) (bins i64) (val f64) (f i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= f nf) dst
+    (istft-fill-alt-dc nf bins val (fx+ f 1)
+                       (f64-vec-set dst (fx* f bins) (if (fx= (fxand f 1) 0) val (f64- 0.0 val))))))
+
+;; Verifies every interior sample in [lo..hi) is exact 0.0.
+(def- istft-all-zero-range-p ((v f64-vec) (i i64) (hi i64)) -> bool
+  (cond
+    ((fx>= i hi) t)
+    ((f64= (f64-vec-ref v i) 0.0) (istft-all-zero-range-p v (fx+ i 1) hi))
+    (t nil)))
+
+;; Exact-arithmetic iSTFT regressions: non-dyadic Dekker TwoProd fast path, 40-bit spectral band peeling,
+;; 0-ULP single-rounded quotient and subnormal rounding, exact window energy, and permutation invariance.
+(def- test-istft-exact-arithmetic () -> bool
+  (let* (;; Non-dyadic window w=0.7 with catastrophic cancellation: 8*[1e20, 1e-120, -1e20] -> sample 2 == 1e-120/(3*0.7)
+         (re-07 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 15 0.0) 0 8.0e20) 5 8.0e-120) 10 -8.0e20))
+         (rec-07 (ok-v (fft/istft (fft/make-stftresult 3 5 re-07 (f64-vec-make 15 0.0)) 8 1 (f64-vec-make 8 0.7))
+                       "istft w=0.7 cancellation"))
+         (exp-07 (f64/ 1.0e-120 2.1))
+         ;; Non-dyadic window w=1+2^-27 permutation invariance
+         (w27 (f64+ 1.0 7.450580596923828e-9))
+         (av 1.2345678901234567e10)
+         (bv 3.141592653589793e-5)
+         (re-p1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0)
+                  0 (f64* 8.0 av)) 5 (f64* 8.0 bv)) 10 (f64* -8.0 av)) 15 (f64* -8.0 bv)))
+         (re-p2 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0)
+                  0 (f64* 8.0 bv)) 5 (f64* 8.0 av)) 10 (f64* -8.0 av)) 15 (f64* -8.0 bv)))
+         (rec-p1 (ok-v (fft/istft (fft/make-stftresult 4 5 re-p1 (f64-vec-make 20 0.0)) 8 1 (f64-vec-make 8 w27))
+                       "istft w27 perm 1"))
+         (rec-p2 (ok-v (fft/istft (fft/make-stftresult 4 5 re-p2 (f64-vec-make 20 0.0)) 8 1 (f64-vec-make 8 w27))
+                       "istft w27 perm 2"))
+         ;; Quiet spectral band separated by 60 bits: 4-pt unity window, hop 1, [1, 2^-60, 0] + [-1, 0, 0] -> sample 2 == -2^-62
+         (re-q60 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+                   0 1.0) 1 8.67361737988403547205962240695953369140625e-19) 3 -1.0))
+         (rec-q60 (ok-v (fft/istft (fft/make-stftresult 2 3 re-q60 (f64-vec-make 6 0.0)) 4 1 (f64-vec-make 4 1.0))
+                        "istft 60-bit band peel"))
+         ;; Single-rounded fast quotient cases: [12, 2^-50*10/..., 0] and [1, 2^-54, 0, 0, 0, 0] and unit permutations
+         (re-q12 (f64-vec-set (f64-vec-set (f64-vec-make 9 0.0) 0 12.0) 3 1.1102230246251565e-15))
+         (rec-q12 (ok-v (fft/istft (fft/make-stftresult 3 3 re-q12 (f64-vec-make 9 0.0)) 4 1 (f64-vec-make 4 1.0))
+                        "istft 12 + eps / 12"))
+         (re-q54 (f64-vec-set (f64-vec-set (f64-vec-make 30 0.0) 0 1.0) 5 5.551115123125783e-17))
+         (rec-q54 (ok-v (fft/istft (fft/make-stftresult 6 5 re-q54 (f64-vec-make 30 0.0)) 8 1 (f64-vec-make 8 1.0))
+                        "istft [1, 2^-54, 0, 0, 0, 0]"))
+         (p2-n106 (f64* 1.1102230246251565e-16 1.1102230246251565e-16))
+         (re-u1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 9 0.0) 0 p2-n106) 3 -1.0) 6 -1.1102230246251568e-16))
+         (re-u2 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 9 0.0) 0 -1.0) 3 p2-n106) 6 -1.1102230246251568e-16))
+         (rec-u1 (ok-v (fft/istft (fft/make-stftresult 3 3 re-u1 (f64-vec-make 9 0.0)) 4 1 (f64-vec-make 4 1.0))
+                       "istft unit perm 1"))
+         (rec-u2 (ok-v (fft/istft (fft/make-stftresult 3 3 re-u2 (f64-vec-make 9 0.0)) 4 1 (f64-vec-make 4 1.0))
+                       "istft unit perm 2"))
+         ;; Mixed-scale window [1e300, 1e-300, 1, 1] exact denominator
+         (w-mix (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 1.0e300) 1 1.0e-300) 2 1.0) 3 1.0))
+         (re-mix (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 12 0.0) 0 4.0) 3 4.0) 6 4.0) 9 4.0))
+         (rec-mix (ok-v (fft/istft (fft/make-stftresult 4 3 re-mix (f64-vec-make 12 0.0)) 4 1 w-mix)
+                        "istft mixed-scale window"))
+         ;; Exact single-rounded subnormal outputs (zero multi-step ldexp double-rounding)
+         (smin (bits->f64 (u64 1)))
+         (re-s88 (f64-vec-set (f64-vec-make 40 0.0) 0 (f64* 88.0 smin)))
+         (rec-s88 (ok-v (fft/istft (fft/make-stftresult 8 5 re-s88 (f64-vec-make 40 0.0)) 8 1 (f64-vec-make 8 1.0))
+                        "istft subnormal 88*smin / 64"))
+         (w-s3 (f64-vec-set (f64-vec-make 4 1.0) 1 (f64+ 1.0 2.220446049250313e-16)))
+         (re-s3 (f64-vec-set (f64-vec-make 6 0.0) 0 (f64* 12.0 smin)))
+         (rec-s3 (ok-v (fft/istft (fft/make-stftresult 2 3 re-s3 (f64-vec-make 6 0.0)) 4 1 w-s3)
+                       "istft subnormal 3*smin / (2+2^-51)"))
+         (w-s1 (f64-vec-set (f64-vec-make 4 1.0) 1 (f64- 1.0 1.1102230246251565e-16)))
+         (re-s1 (f64-vec-set (f64-vec-make 6 0.0) 3 (f64* 4.0 smin)))
+         (rec-s1 (ok-v (fft/istft (fft/make-stftresult 2 3 re-s1 (f64-vec-make 6 0.0)) 4 1 w-s1)
+                       "istft subnormal smin / (2-2^-52)"))
+         (p2-500 (bits->f64 (u64-shl (u64 1523) 52)))
+         (p2-n574 (bits->f64 (u64-shl (u64 449) 52)))
+         (re-sbw (f64-vec-set (f64-vec-make 40 0.0) 0 (f64* 8.0 (f64* (f64+ 0.5 1.1102230246251565e-16) p2-n574))))
+         (rec-sbw (ok-v (fft/istft (fft/make-stftresult 8 5 re-sbw (f64-vec-make 40 0.0)) 8 1 (f64-vec-make 8 p2-500))
+                        "istft subnormal bigwin [2^500]*8")))
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-07 2) exp-07)) exp-07) 1.0e-14)
+                 "istft w=0.7 cancellation recovers 1e-120/(3*0.7)")
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-p1 3)) (f64->bits (f64-vec-ref rec-p2 3)))
+                 "istft w=1+2^-27 permutation invariant bit-for-bit")
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-q60 2))
+                       (f64->bits -2.1684043449710088680149056017398834228515625e-19))
+                 "istft 60-bit quiet spectral band sample 2 == -2^-62 bit-exact")
+    ;; Exact rational: (12 + 1.1102230246251565e-15) / 12 = 1 + 5/12 * 2^-52 -> rounds DOWN to 1.0 (double-rounding wrongly gives 1+2^-52)!
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-q12 2)) (f64->bits 1.0))
+                 "istft [12, 10*2^-53, 0] / 12 rounds to exact 1.0 (0 ULP)")
+    ;; Exact rational: (1 + 2^-54) / 48 -> exact IEEE binary64 bits
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-q54 5)) (u64 4581662020911584598))
+                 "istft [1, 2^-54, 0, 0, 0, 0] sample 5 bit-exact (0 ULP)")
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-u1 2)) (f64->bits (f64-vec-ref rec-u2 2)))
+                 "istft unit-window [2^-106, -1, -eps] permutation invariant bit-for-bit")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref rec-mix 3) 1.0e-300)) 1.0e-300) 1.0e-12)
+                 "istft mixed-scale [1e300, 1e-300, 1, 1] sample 3 == 1e-300")
+    ;; Subnormal exact single-rounding assertions:
+    ;; 88 * smin / (8 * 8) = 1.375 * smin -> rounds to 1 * smin (NOT 2 * smin!)
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-s88 7)) (u64 1))
+                 "istft subnormal 88*smin/64 == 1*smin (no double-rounding)")
+    ;; 3 * smin * (1+2^-52) / (1 + (1+2^-52)^2) = 1.4999999999999998 * smin -> rounds to 1 * smin (NOT 2 * smin!)
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-s3 1)) (u64 1))
+                 "istft subnormal 3*smin/(2+2^-51) == 1*smin (no double-rounding)")
+    ;; smin * 1.0 / (1 + (1-2^-53)^2) = smin / (2 - 2^-52 + 2^-106) = 0.5000000000000001 * smin -> rounds UP to 1 * smin (NOT 0!)
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-s1 1)) (u64 1))
+                 "istft subnormal smin/(2-2^-52) == 1*smin (no double-rounding)")
+    ;; At pos 0 (1-frame overlap): (0.5 + 2^-53) * 2^-574 / 2^500 = (0.5 + 2^-53) * 2^-1074 -> rounds UP to 1 * smin!
+    (assert-true (u64= (f64->bits (f64-vec-ref rec-sbw 0)) (u64 1))
+                 "istft subnormal [2^500]*8 pos 0 == 1*smin (no double-rounding)")
+    ;; Exact-sample recomputation under ws != 0 frame scaling (both orders) + consistent signed -0.0 underflow:
+    (let* (;; 1. win=[1e-160]*8, hop=1, sample=[1e-160, 0.3e-160, -1e-160, -0.3e-160, 1e148, -1e148, 1e-160, 0] -> out[7]=0.125
+           (d1a (list 8.0e-160 2.4e-160 -8.0e-160 -2.4e-160 8.0e148 -8.0e148 8.0e-160 0.0))
+           (d1b (list 0.0 8.0e-160 -8.0e148 8.0e148 -2.4e-160 -8.0e-160 2.4e-160 8.0e-160))
+           (r1a (ok-v (fft/istft (fft/make-stftresult 8 5 (istft-mk-dc d1a 5 0 (f64-vec-make 40 0.0)) (f64-vec-make 40 0.0))
+                                 8 1 (f64-vec-make 8 1.0e-160)) "istft ws<0 overflow-safe fwd"))
+           (r1b (ok-v (fft/istft (fft/make-stftresult 8 5 (istft-mk-dc d1b 5 0 (f64-vec-make 40 0.0)) (f64-vec-make 40 0.0))
+                                 8 1 (f64-vec-make 8 1.0e-160)) "istft ws<0 overflow-safe rev"))
+           ;; 2. win=[1e125]*7+[1e155], hop=1, sample=[1e155, 0.3e155, -1e155, -0.3e155, 1e-170, 0, 0, 0] -> out[6]=1.4285714285714287e-296
+           (w2 (f64-vec-set (f64-vec-make 8 1.0e125) 7 1.0e155))
+           (d2a (list 8.0e155 2.4e155 -8.0e155 -2.4e155 8.0e-170 0.0 0.0 0.0))
+           (d2b (list 0.0 0.0 8.0e-170 -2.4e155 -8.0e155 2.4e155 8.0e155 0.0))
+           (r2a (ok-v (fft/istft (fft/make-stftresult 8 5 (istft-mk-dc d2a 5 0 (f64-vec-make 40 0.0)) (f64-vec-make 40 0.0))
+                                 8 1 w2) "istft ws>0 underflow-safe fwd"))
+           (r2b (ok-v (fft/istft (fft/make-stftresult 8 5 (istft-mk-dc d2b 5 0 (f64-vec-make 40 0.0)) (f64-vec-make 40 0.0))
+                                 8 1 w2) "istft ws>0 underflow-safe rev"))
+           ;; 3. win=[1e155]*8, hop=1, sample=[1e155, 0.3e155, -1e155, -0.3e155, 4.5e-169*4] -> out[7]=0.0
+           (d3a (list 8.0e155 2.4e155 -8.0e155 -2.4e155 3.6e-168 3.6e-168 3.6e-168 3.6e-168))
+           (d3b (list 3.6e-168 3.6e-168 3.6e-168 3.6e-168 -2.4e155 -8.0e155 2.4e155 8.0e155))
+           (r3a (ok-v (fft/istft (fft/make-stftresult 8 5 (istft-mk-dc d3a 5 0 (f64-vec-make 40 0.0)) (f64-vec-make 40 0.0))
+                                 8 1 (f64-vec-make 8 1.0e155)) "istft ws>0 subnormal-underflow fwd"))
+           (r3b (ok-v (fft/istft (fft/make-stftresult 8 5 (istft-mk-dc d3b 5 0 (f64-vec-make 40 0.0)) (f64-vec-make 40 0.0))
+                                 8 1 (f64-vec-make 8 1.0e155)) "istft ws>0 subnormal-underflow rev"))
+           ;; 4. centered length=1, w=2^-900, DC=[40w, 2^-49*w, 3*2^-50*w, 2^200, -2^200] -> 1.0 (both orders)
+           (w4 (bits->f64 (u64-shl (u64 123) 52)))
+           (p2-n49 (bits->f64 (u64-shl (u64 974) 52)))
+           (p2-n50 (bits->f64 (u64-shl (u64 973) 52)))
+           (p2-200 (bits->f64 (u64-shl (u64 1223) 52)))
+           (d4a (list (f64* 40.0 w4) (f64* p2-n49 w4) (f64* 3.0 (f64* p2-n50 w4)) p2-200 (f64- 0.0 p2-200)))
+           (d4b (list (f64- 0.0 p2-200) p2-200 (f64* 3.0 (f64* p2-n50 w4)) (f64* p2-n49 w4) (f64* 40.0 w4)))
+           (r4a (ok-v (fft/istft-opts (fft/make-stftresult 5 5 (istft-mk-dc d4a 5 0 (f64-vec-make 25 0.0)) (f64-vec-make 25 0.0))
+                                      8 1 (f64-vec-make 8 w4) t 1) "istft w=2^-900 centered fwd"))
+           (r4b (ok-v (fft/istft-opts (fft/make-stftresult 5 5 (istft-mk-dc d4b 5 0 (f64-vec-make 25 0.0)) (f64-vec-make 25 0.0))
+                                      8 1 (f64-vec-make 8 w4) t 1) "istft w=2^-900 centered rev"))
+           ;; 5. centered length=1, w=2^900, DC=[32w, 2^-49*w, 2^-49*w, 2^-800] -> 1.0 + 1 ULP (both orders)
+           (w5 (bits->f64 (u64-shl (u64 1923) 52)))
+           (p2-n800 (bits->f64 (u64-shl (u64 223) 52)))
+           (d5a (list (f64* 32.0 w5) (f64* p2-n49 w5) (f64* p2-n49 w5) p2-n800))
+           (d5b (list p2-n800 (f64* p2-n49 w5) (f64* p2-n49 w5) (f64* 32.0 w5)))
+           (r5a (ok-v (fft/istft-opts (fft/make-stftresult 4 5 (istft-mk-dc d5a 5 0 (f64-vec-make 20 0.0)) (f64-vec-make 20 0.0))
+                                      8 1 (f64-vec-make 8 w5) t 1) "istft w=2^900 centered fwd"))
+           (r5b (ok-v (fft/istft-opts (fft/make-stftresult 4 5 (istft-mk-dc d5b 5 0 (f64-vec-make 20 0.0)) (f64-vec-make 20 0.0))
+                                      8 1 (f64-vec-make 8 w5) t 1) "istft w=2^900 centered rev"))
+           ;; 6. Negative underflow preserves signed -0.0 (0x8000000000000000) consistently
+           (r6 (ok-v (fft/istft (fft/make-stftresult 1 5 (f64-vec-set (f64-vec-make 5 0.0) 0 (f64- 0.0 smin)) (f64-vec-make 5 0.0))
+                                8 8 (f64-vec-make 8 1024.0)) "istft negative underflow signed zero"))
+           ;; 7. 4-pt hop-1 win=2^500 multi-bin 35-bit span: frame-order AND non-overlapping-frame bit invariance
+           (p2-n35 (bits->f64 (u64-shl (u64 988) 52)))
+           (p2-n300 (bits->f64 (u64-shl (u64 723) 52)))
+           (re-inv-a (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 12 0.0)
+                       0 1.0) 2 p2-n35) 3 -1.0) 6 0.5))
+           (re-inv-b (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 12 0.0)
+                       0 0.5) 3 -1.0) 6 1.0) 8 p2-n35))
+           (re-inv-no (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 24 0.0)
+                        0 1.0) 2 p2-n35) 3 -1.0) 6 0.5) 21 p2-n300))
+           (rec-inv-a (ok-v (fft/istft (fft/make-stftresult 4 3 re-inv-a (f64-vec-make 12 0.0))
+                                       4 1 (f64-vec-make 4 p2-500)) "istft 4pt win=2^500 order A"))
+           (rec-inv-b (ok-v (fft/istft (fft/make-stftresult 4 3 re-inv-b (f64-vec-make 12 0.0))
+                                       4 1 (f64-vec-make 4 p2-500)) "istft 4pt win=2^500 order B"))
+           (rec-inv-no (ok-v (fft/istft (fft/make-stftresult 8 3 re-inv-no (f64-vec-make 24 0.0))
+                                        4 1 (f64-vec-make 4 p2-500)) "istft 4pt win=2^500 non-overlapping frame"))
+           ;; 8. Single-frame huge hop (win-sz=2, hop=1152921504606846975, nframes=1) does not wrap win-sz+hop
+           (re-hh (f64-vec-set (f64-vec-make 2 0.0) 0 2.0))
+           (rec-hh (ok-v (fft/istft (fft/make-stftresult 1 2 re-hh (f64-vec-make 2 0.0))
+                                    2 1152921504606846975 (f64-vec-make 2 1.0)) "istft single-frame huge hop")))
+      (assert-true (u64= (f64->bits (f64-vec-ref r1a 7)) (f64->bits 0.125)) "istft ws<0 fwd == 0.125")
+      (assert-true (u64= (f64->bits (f64-vec-ref r1b 7)) (f64->bits 0.125)) "istft ws<0 rev == 0.125")
+      (assert-true (u64= (f64->bits (f64-vec-ref r2a 6)) (f64->bits 1.4285714285714287e-296)) "istft ws>0 mixed fwd exact")
+      (assert-true (u64= (f64->bits (f64-vec-ref r2b 6)) (f64->bits 1.4285714285714287e-296)) "istft ws>0 mixed rev exact")
+      (assert-true (u64= (f64->bits (f64-vec-ref r3a 7)) (u64 0)) "istft ws>0 subnormal underflow fwd == 0.0")
+      (assert-true (u64= (f64->bits (f64-vec-ref r3b 7)) (u64 0)) "istft ws>0 subnormal underflow rev == 0.0")
+      (assert-true (u64= (f64->bits (f64-vec-ref r4a 0)) (f64->bits 1.0)) "istft w=2^-900 centered fwd == 1.0")
+      (assert-true (u64= (f64->bits (f64-vec-ref r4b 0)) (f64->bits 1.0)) "istft w=2^-900 centered rev == 1.0")
+      (assert-true (u64= (f64->bits (f64-vec-ref r5a 0)) (u64 4607182418800017409)) "istft w=2^900 centered fwd == 1.0+1ULP")
+      (assert-true (u64= (f64->bits (f64-vec-ref r5b 0)) (u64 4607182418800017409)) "istft w=2^900 centered rev == 1.0+1ULP")
+      (assert-true (u64= (f64->bits (f64-vec-ref r6 0)) (u64-shl (u64 1) 63)) "istft negative underflow == -0.0 bit-exact")
+      (assert-true (u64= (f64->bits (f64-vec-ref rec-inv-a 2)) (f64->bits (f64-vec-ref rec-inv-b 2)))
+                   "istft 4pt win=2^500 35-bit span frame-order bit-invariant")
+      (assert-true (u64= (f64->bits (f64-vec-ref rec-inv-a 2)) (f64->bits (f64-vec-ref rec-inv-no 2)))
+                   "istft 4pt win=2^500 35-bit span non-overlapping-frame bit-invariant")
+      (assert-true (and (fx= (f64-vec-len rec-hh) 2)
+                        (u64= (f64->bits (f64-vec-ref rec-hh 0)) (f64->bits 1.0))
+                        (u64= (f64->bits (f64-vec-ref rec-hh 1)) (f64->bits 1.0)))
+                   "istft single-frame huge hop returns [1.0, 1.0]"))
+    ;; Alternating-sign +1.1/-1.1 bulk cancellation across 128 frames (O(N log win)):
+    ;; Constant window cancels to exact 0.0; periodic Hann cancels to ~1e-16 triggering bulk exact fallback.
+    (let* ((wh256 (ok-v (fft/window-hann-periodic 256) "hann 256 for alt cancel"))
+           (nf-alt 128)
+           (bins-alt 129)
+           (re-alt (istft-fill-alt-dc nf-alt bins-alt (f64* 256.0 1.1) 0 (f64-vec-make (fx* nf-alt bins-alt) 0.0)))
+           (st-alt (fft/make-stftresult nf-alt bins-alt re-alt (f64-vec-make (fx* nf-alt bins-alt) 0.0)))
+           (rec-rect (ok-v (fft/istft st-alt 256 64 (f64-vec-make 256 1.0)) "istft alt +1.1/-1.1 rect"))
+           (rec-hann (ok-v (fft/istft st-alt 256 64 wh256) "istft alt +1.1/-1.1 Hann")))
+      (assert-true (istft-all-zero-range-p rec-rect 256 (fx- (f64-vec-len rec-rect) 256))
+                   "istft alternating +1.1/-1.1 rect interior cancels to exact 0.0")
+      (assert-true (u64= (f64->bits (f64-vec-ref rec-hann 64)) (f64->bits 2.2000000000000006))
+                   "istft alternating +1.1/-1.1 Hann boundary y[64] exact bit match")
+      (assert-true (u64= (f64->bits (f64-vec-ref rec-hann 128)) (f64->bits 0.4400000000000001))
+                   "istft alternating +1.1/-1.1 Hann boundary y[128] exact bit match")
+      (assert-true (u64= (f64->bits (f64-vec-ref rec-hann 256)) (f64->bits -4.0708177569589076e-17))
+                   "istft alternating +1.1/-1.1 Hann interior y[256] exact bit match")
+      (assert-true (u64= (f64->bits (f64-vec-ref rec-hann 512)) (f64->bits -4.0708177569589076e-17))
+                   "istft alternating +1.1/-1.1 Hann interior y[512] exact bit match")
+      (assert-true (u64= (f64->bits (f64-vec-ref rec-hann 576)) (f64->bits 4.0708177569589076e-17))
+                   "istft alternating +1.1/-1.1 Hann interior y[576] exact bit match"))
+    ;; Exact quarter-turn twiddle test: win=hop=4, X[1] = i * 2^500, win=[2^-600, 1, 2^-600, 1] -> [0, -2^499, 0, 2^499]
+    (let* ((p500 (bits->f64 (u64-shl (u64 1523) 52)))
+           (p499 (bits->f64 (u64-shl (u64 1522) 52)))
+           (m600 (bits->f64 (u64-shl (u64 423) 52)))
+           (wq4 (f64-vec-from-list (list m600 1.0 m600 1.0)))
+           (stq4 (fft/make-stftresult 1 3 (f64-vec-from-list (list 0.0 0.0 0.0)) (f64-vec-from-list (list 0.0 p500 0.0))))
+           (rq4 (ok-v (fft/istft stq4 4 4 wq4) "istft win=hop=4 X[1]=i*2^500 exact quarter-turn")))
+      (assert-true (and (f64= (f64-vec-ref rq4 0) 0.0)
+                        (u64= (f64->bits (f64-vec-ref rq4 1)) (f64->bits (f64- 0.0 p499)))
+                        (f64= (f64-vec-ref rq4 2) 0.0)
+                        (u64= (f64->bits (f64-vec-ref rq4 3)) (f64->bits p499)))
+                   "istft exact quarter-turn twiddle avoids cos(pi/2) residual overflow"))
+    ;; Short-frame Branch-3 K-block prefix-suffix regressions (F < W/H):
+    ;; 1) Hann 512, hop=128, NF=2; 2) Hann 1024, hop=1, NF=64; 3) 4pt win=[9e-5, 1, 1, 1], hop=1, center=nil & t.
+    (let* ((w512 (ok-v (fft/window-hann 512) "hann 512"))
+           (s512 (f64-vec-make 640 1.25))
+           (st512 (match (fft/stft s512 512 128 w512) ((r/Ok v) v) ((r/Err m) (error m))))
+           (r512 (ok-v (fft/istft st512 512 128 w512) "istft 512 hop=128 NF=2"))
+           (w1024 (ok-v (fft/window-hann 1024) "hann 1024"))
+           (s1024 (f64-vec-make 1087 0.75))
+           (st1024 (match (fft/stft s1024 1024 1 w1024) ((r/Ok v) v) ((r/Err m) (error m))))
+           (r1024 (ok-v (fft/istft st1024 1024 1 w1024) "istft 1024 hop=1 NF=64"))
+           (w4e (f64-vec-from-list (list 9.0e-5 1.0 1.0 1.0)))
+           (s4e (f64-vec-from-list (list 1.0 -2.0 3.0 -4.0 5.0)))
+           (st4e (match (fft/stft s4e 4 1 w4e) ((r/Ok v) v) ((r/Err m) (error m))))
+           (r4e (ok-v (fft/istft st4e 4 1 w4e) "istft 4pt [9e-5,1,1,1] uncentered"))
+           (r4ec (ok-v (fft/istft-opts st4e 4 1 w4e t 0) "istft 4pt [9e-5,1,1,1] centered")))
+      (assert-true (and (f64< (fabs (f64- (f64-vec-ref r512 200) 1.25)) 1.0e-12)
+                        (f64< (fabs (f64- (f64-vec-ref r512 320) 1.25)) 1.0e-12)
+                        (f64< (fabs (f64- (f64-vec-ref r512 440) 1.25)) 1.0e-12))
+                   "istft Hann 512 hop=128 NF=2 Branch-3 roundtrip exact")
+      (assert-true (and (f64< (fabs (f64- (f64-vec-ref r1024 100) 0.75)) 1.0e-12)
+                        (f64< (fabs (f64- (f64-vec-ref r1024 512) 0.75)) 1.0e-12)
+                        (f64< (fabs (f64- (f64-vec-ref r1024 900) 0.75)) 1.0e-12))
+                   "istft Hann 1024 hop=1 NF=64 Branch-3 roundtrip exact")
+      (assert-true (and (f64< (fabs (f64- (f64-vec-ref r4e 0) 1.0)) 1.0e-10)
+                        (f64< (fabs (f64- (f64-vec-ref r4e 2) 3.0)) 1.0e-12)
+                        (f64< (fabs (f64- (f64-vec-ref r4e 4) 5.0)) 1.0e-12)
+                        (f64< (fabs (f64- (f64-vec-ref r4ec 0) 3.0)) 1.0e-12))
+                   "istft 4pt win=[9e-5,1,1,1] hop=1 uncentered & centered roundtrip exact"))
+    t))
+
 ;; Runs all fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -804,6 +1375,8 @@
     (test-fft2)
     (test-conv-corr)
     (test-windows-stft)
+    (test-periodic-hann-and-istft)
+    (test-istft-exact-arithmetic)
     (test-hostile)
     (test-review-regressions)
     (test-numerical-and-plan-guards)

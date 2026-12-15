@@ -3199,7 +3199,7 @@ typedef struct {
 } RtAnnHdrProbe;
 
 static bool rt_ann_read_hdr_crc_guarded(RtAnnHdrProbe *volatile vp) {
-    rt_sigbus_init();
+    if (!rt_sigbus_init()) return false;
     volatile bool ok = false;
     RT_SIGBUS_TRY_BEGIN()
         RtAnnHdrProbe *p = vp;

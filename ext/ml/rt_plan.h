@@ -1049,6 +1049,17 @@ static void rt_plans_free_all(RtState *st) {
     }
 }
 
+/* Fork-child host-only plan teardown: frees CPU heap structures without invoking any GPU driver API. */
+static inline void rt_plans_fork_drop_all(RtState *st) {
+    if (!st) return;
+    for (int i = 1; i < RT_MAX_PLANS; ++i) {
+        if (st->plans[i]) {
+            rt_plan_free_struct(st->plans[i]);
+            st->plans[i] = NULL;
+        }
+    }
+}
+
 /* Plan ids are (generation << RT_PLAN_SLOT_BITS) | slot, like slot handles: the
  * 23-bit generation keeps every id a positive int, and a stale or double-freed
  * id is refused instead of naming a plan created later in the same slot. */

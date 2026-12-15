@@ -1012,7 +1012,14 @@ static bool rt_qd_pack_mapped_fd(RtState *st, int fd, void *mm, size_t map_len, 
     }
     rt_wp_hugepage_hint(st->slots[slot].host_ptr, (size_t)w_n);
     rt_wp_hugepage_hint(sc_slot->host_ptr, sc_bytes);
-    rt_sigbus_init();
+    if (!rt_sigbus_init()) {
+        free(sc_tmp);
+        rt_free_slot_idx(st, slot);
+        *out_h = 0;
+        munmap(mm, map_len);
+        close(fd);
+        return rt_qd_err(errcode, errbuf, errsz, "IO_ERROR", "SIGBUS guard install failed");
+    }
     RtQdPackTask task;
     task.f = f;
     task.raw = (const uint8_t *)mm + delta;
