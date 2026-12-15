@@ -246,7 +246,7 @@
         "runtime.dom_jpeg.median_us": 4065,
         "runtime.dom_png.insns": 811239063,
         "runtime.dom_png.median_us": 9401,
-        "runtime.hot_hpack.insns": 306249332,
+        "runtime.hot_hpack.insns": 296071299,
         "runtime.hot_hpack.median_us": 3907,
         "runtime.hot_json.insns": 707315040,
         "runtime.hot_json.median_us": 7305,
