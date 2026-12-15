@@ -428,13 +428,87 @@
     (check (and aml-ok lwr-ok (>= (we/webpage-content-h pg120) 0))
            "wasm32-deep-tree-aml-html-layout-a11y-reader-webengine-stack-safety" p)))
 
+;; Find style-id of the first NK-P node in an AmlNode list, or -1.
+(def- find-p-sid-lp ((ns (list ast/AmlNode))) -> i64
+  (if (null ns)
+    -1
+    (let ((nd (car ns)))
+      (if (= (ast/amlnode-kind nd) (ast/NK-P))
+        (ast/amlnode-style-id nd)
+        (let ((r (find-p-sid-lp (ast/amlnode-children nd))))
+          (if (>= r 0) r (find-p-sid-lp (cdr ns))))))))
+
+;; Find style-id of the deepest leaf NK-BOX node in an AmlNode list, or -1.
+(def- find-leaf-box-sid-lp ((ns (list ast/AmlNode))) -> i64
+  (if (null ns)
+    -1
+    (let* ((nd (car ns))
+           (r (find-leaf-box-sid-lp (ast/amlnode-children nd))))
+      (cond
+        ((>= r 0) r)
+        ((and (= (ast/amlnode-kind nd) (ast/NK-BOX)) (null (ast/amlnode-children nd)))
+         (ast/amlnode-style-id nd))
+        (t (find-leaf-box-sid-lp (cdr ns)))))))
+
+;; Parse and lower html, returning fg-rgba of either the first <p> or deepest leaf box.
+(def- lowered-fg-lp ((html str) (leaf-box? bool) (lims lim/BrowserLimits)) -> i64
+  (let* ((ld (match (lh/legacy-parse-html html lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (ad (match (lh/legacy-lower-to-aml-doc ld 800 nil lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (kids (ast/amlnode-children (ast/amldoc-root ad)))
+         (sid (if leaf-box? (find-leaf-box-sid-lp kids) (find-p-sid-lp kids))))
+    (ast/computedstyle-fg-rgba (at (ast/amldoc-styles ad) sid))))
+
+;; Regressions for legacy_html & legacy_parse simple-sheet fast path: quirks truthy-0 gate, cascade sort,
+;; form-feed class whitespace, CSS comment/nesting smuggling, CSS4 ident start, SVG namespace, and work budget.
+(def test-legacy-fastpath-soundness ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (pad (rep-str-r789 "aaaaaaaaaa" 120 (strbuf-new 1280)))
+         (want 287454207)
+         (want2 572662527)
+         (dflt (ast/computedstyle-fg-rgba (ast/default-computed-style)))
+         (css-cas "* { color: #ff0000; } p { color: #00ff00; } .card { color: #0000ff; } #hero { color: #112233; }")
+         (c-sm (lowered-fg-lp (cat "<!doctype html><html><head><style>" css-cas "</style></head><body><p id=\"hero\" class=\"card\">hi</p></body></html>") nil lims))
+         (c-bg (lowered-fg-lp (cat "<!doctype html><html><head><style>" css-cas "</style></head><body><p id=\"hero\" class=\"card\">hi</p><div>" pad "</div></body></html>") nil lims))
+         (css-cls ".a { color: #111111; } .b { color: #222222; }")
+         (c-cl-sm (lowered-fg-lp (cat "<!doctype html><html><head><style>" css-cls "</style></head><body><p class=\"a b\">hi</p></body></html>") nil lims))
+         (c-cl-bg (lowered-fg-lp (cat "<!doctype html><html><head><style>" css-cls "</style></head><body><p class=\"a b\">hi</p><div>" pad "</div></body></html>") nil lims))
+         (c-cl-rv (lowered-fg-lp (cat "<!doctype html><html><head><style>" css-cls "</style></head><body><p class=\"b a\">hi</p><div>" pad "</div></body></html>") nil lims))
+         (css-st "* { color: #111111; } * { color: #222222; }")
+         (c-st-bg (lowered-fg-lp (cat "<!doctype html><html><head><style>" css-st "</style></head><body><p>hi</p><div>" pad "</div></body></html>") nil lims))
+         (p (check (and (= c-sm want) (= c-bg want) (= c-cl-sm want2) (= c-cl-bg want2) (= c-cl-rv want2) (= c-st-bg want2))
+                   "legacy-fastpath-css-cascade-specificity-and-source-order" p0))
+         (ff (bytes-byte 12))
+         (c-ff (lowered-fg-lp (cat "<!doctype html><html><head><style>.bar { color: #112233; }</style></head><body><p class=\"foo" ff "bar\">hi</p></body></html>") nil lims))
+         (c-ff-bg (lowered-fg-lp (cat "<!doctype html><html><head><style>.bar { color: #112233; }</style></head><body><p class=\"foo" ff "bar\">hi</p><div>" pad "</div></body></html>") nil lims))
+         (css-smug "a { /* \" */ color: #111111; } section > p { color: #112233; /* \" */ }")
+         (c-smug (lowered-fg-lp (cat "<!doctype html><html><head><style>" css-smug "</style></head><body><section><p>hi</p></section><div>" pad "</div></body></html>") nil lims))
+         (c-inv1 (lowered-fg-lp (cat "<!doctype html><html><head><style>.123 { color: #112233; }</style></head><body><p class=\"123\">hi</p><div>" pad "</div></body></html>") nil lims))
+         (c-inv2 (lowered-fg-lp (cat "<!doctype html><html><head><style>.-1 { color: #112233; }</style></head><body><p class=\"-1\">hi</p><div>" pad "</div></body></html>") nil lims))
+         (c-val (lowered-fg-lp (cat "<!doctype html><html><head><style>.-foo { color: #112233; }</style></head><body><p class=\"-foo\">hi</p><div>" pad "</div></body></html>") nil lims))
+         (p (check (and (= c-ff want) (= c-ff-bg want) (= c-smug want) (= c-inv1 dflt) (= c-inv2 dflt) (= c-val want))
+                   "legacy-fastpath-ff-class-comment-smuggle-and-ident-start" p))
+         (c-qk (lowered-fg-lp "<html><head><style>.Card { color: #112233; }</style></head><body><p class=\"card\">hi</p></body></html>" nil lims))
+         (c-nq (lowered-fg-lp "<!doctype html><html><head><style>.Card { color: #112233; }</style></head><body><p class=\"card\">hi</p></body></html>" nil lims))
+         (c-svg-lo (lowered-fg-lp "<!doctype html><html><head><style>lineargradient { color: #112233; }</style></head><body><svg><linearGradient></linearGradient></svg></body></html>" t lims))
+         (c-svg-cc (lowered-fg-lp "<!doctype html><html><head><style>linearGradient { color: #112233; }</style></head><body><svg><linearGradient></linearGradient></svg></body></html>" t lims))
+         (lims100 (lim/make-browserlimits 4194304 16777216 128 5 128 50000 2048 8 32768 4194304
+                    3686400 8388608 4194304 33554432 524288 4194304 64 4096 8388608 100000 8
+                    100 1000000 20000000 16384 8388608 10000 32 256 100 4 4 67108864))
+         (css105 (rep-str-r789 "* { color: #112233; } " 105 (strbuf-new 2560)))
+         (ld-wsm (match (lh/legacy-parse-html (cat "<!doctype html><html><head><style>" css105 "</style></head><body><p>hi</p></body></html>") lims100) ((res/Ok d) d) ((res/Err e) (error e))))
+         (ld-wbg (match (lh/legacy-parse-html (cat "<!doctype html><html><head><style>" css105 "</style></head><body><p>hi</p><div>" pad "</div></body></html>") lims100) ((res/Ok d) d) ((res/Err e) (error e))))
+         (wsm-err (res/err-p (lh/legacy-lower-to-aml-doc ld-wsm 800 nil lims100)))
+         (wbg-err (res/err-p (lh/legacy-lower-to-aml-doc ld-wbg 800 nil lims100))))
+    (check (and (= c-qk want) (= c-nq dflt) (= c-svg-lo dflt) (= c-svg-cc want) wsm-err wbg-err)
+           "legacy-fastpath-quirks-svg-ns-and-selector-work-budget" p)))
+
 ;; main.
 (def main () -> i64 !io
   (let* ((p1 (test-a11y 0))
          (p2 (test-find p1))
          (p3 (test-paint p2))
          (p4 (test-js-kinds (test-js p3)))
-         (p5 (test-deep-tree-wasm-seals (test-layout-wasm-seals (test-js-wasm-seals p4)))))
+         (p5 (test-legacy-fastpath-soundness (test-deep-tree-wasm-seals (test-layout-wasm-seals (test-js-wasm-seals p4))))))
     (if (< p5 0)
       (error "FAIL: test_browser_r106 failed")
       (progn (print (cat "[PASS] test_browser_r106: " (str p5) "/" (str p5) " regression checks PASSED\nALL_TESTS_PASSED\n")) 0))))

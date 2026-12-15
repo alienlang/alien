@@ -16,6 +16,7 @@
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
+  (import html5_tags :as h5t)
   (import css_selector :as cs)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
@@ -160,14 +161,11 @@
 
   ;; Split space-separated HTML class attribute into individual class names (fallback when raw-doc is nil).
   (def- split-classes-loop ((s str) (i0 i64) (n i64) (acc (list str))) -> (list str)
-    (let ((i (skip-ws s i0 n)))
-      (if (>= i n)
+    (let ((i (fp-skip-ws s i0 n)))
+      (if (fx>= i n)
         (reverse acc)
-        (let ((e (scan-ws-end s i n)))
+        (let ((e (fp-ws-end s i n)))
           (split-classes-loop s e n (cons (sub s i e) acc))))))
-
-  (def- scan-ws-end ((s str) (i i64) (n i64)) -> i64
-    (if (or (>= i n) (hws? (byte s i))) i (scan-ws-end s (+ i 1) n)))
 
   ;; Resolve style for one LegacyNode using full CSS Selectors Level 4 against raw-doc when available.
   (def- resolve-node-style ((nd LegacyNode) (sheet css/CssSheet) (compiled (list css/CompiledRule))
@@ -238,10 +236,10 @@
   (def- class-cands-go ((idx (map str (list css/CompiledRule))) (s str) (i0 i64) (n i64)
                         (seen (map str bool)) (acc (list css/CompiledRule)))
       -> (list css/CompiledRule)
-    (let ((i (skip-ws s i0 n)))
+    (let ((i (fp-skip-ws s i0 n)))
       (if (fx>= i n)
         acc
-        (let* ((e (scan-ws-end s i n))
+        (let* ((e (fp-ws-end s i n))
                (cls (fast-downcase (if (and (fx= i 0) (fx= e n)) s (sub s i e)))))
           (if (has seen cls)
             (class-cands-go idx s e n seen acc)
@@ -256,7 +254,11 @@
            (cls (get-or attrs "class" "")))
       (if (fx= (len cls) 0) c2 (class-cands-go idx cls 0 (len cls) (map) c2))))
 
-  ;; True when every raw CssRule in `rs` is a single simple tag, .class, or #id selector (zero internal . or #).
+  ;; True when ASCII byte b may start a plain CSS identifier (a-z, A-Z, _).
+  (def- ascii-id-start? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; True when every byte in s[i, n) is a plain ASCII CSS identifier continuation character.
   (def- single-atom-sel? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
@@ -264,13 +266,24 @@
                 (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))
           (single-atom-sel? s (fx+ i 1) n) nil))))
 
+  ;; True when s[i, n) is a valid CSS Syntax 4.3.10 ASCII identifier (rejects leading digits and lone/digit-followed `-`).
+  (def- simple-ident? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((b0 (byte s i)))
+           (if (fx= b0 45)
+             (and (fx< (fx+ i 1) n)
+                  (let ((b1 (byte s (fx+ i 1))))
+                    (and (or (ascii-id-start? b1) (fx= b1 45)) (single-atom-sel? s (fx+ i 2) n))))
+             (and (ascii-id-start? b0) (single-atom-sel? s (fx+ i 1) n))))))
+
+  ;; True when every raw CssRule in `rs` is a single simple `*`, tag, `.class`, or `#id` selector with a valid CSS ident.
   (def- rules-simple-only? ((rs (list css/CssRule))) -> bool
     (if (null rs) t
       (let* ((sel (css/cssrule-selector (car rs))) (n (len sel)))
         (if (and (fx> n 0)
                  (or (and (fx= n 1) (fx= (byte sel 0) 42))
-                     (and (fx> n 1) (or (fx= (byte sel 0) 46) (fx= (byte sel 0) 35)) (single-atom-sel? sel 1 n))
-                     (single-atom-sel? sel 0 n)))
+                     (and (fx> n 1) (or (fx= (byte sel 0) 46) (fx= (byte sel 0) 35)) (simple-ident? sel 1 n))
+                     (simple-ident? sel 0 n)))
           (rules-simple-only? (cdr rs)) nil))))
 
   (def- fp-ws-end ((s str) (i i64) (n i64)) -> i64
@@ -282,7 +295,8 @@
         (let ((e (fp-ws-end s i0 n)))
           (if (and (fx= (fx- e i0) wn) (string-eq-at s i0 w)) t (has-cls-word? s w e n wn))))))
 
-  (def- match-simple-cand? ((sel str) (tg str) (attrs (map str str))) -> bool
+  ;; Match one simple `*`/`.class`/`#id`/tag selector against element (tg, html-ns?, attrs) in non-quirks mode.
+  (def- match-simple-cand? ((sel str) (tg str) (html-ns? bool) (attrs (map str str))) -> bool
     (let ((n (len sel)))
       (cond
         ((fx= n 0) nil)
@@ -291,13 +305,22 @@
          (let ((cl (get-or attrs "class" "")) (want (sub sel 1 n)))
            (and (fx> (len cl) 0) (has-cls-word? cl want 0 (len cl) (len want)))))
         ((fx= (byte sel 0) 35) (equal (get-or attrs "id" "") (sub sel 1 n)))
-        (t (equal tg (bytes-ascii-downcase sel))))))
+        (html-ns? (equal tg (bytes-ascii-downcase sel)))
+        (t (equal tg sel)))))
 
-  (def- match-simple-cands ((cands (list css/CompiledRule)) (tg str) (attrs (map str str)) (acc (list css/CssRule))) -> (list css/CssRule)
-    (if (null cands) (reverse acc)
-      (let* ((r (css/compiledrule-rule (car cands)))
-             (hit (match-simple-cand? (css/cssrule-selector r) tg attrs)))
-        (match-simple-cands (cdr cands) tg attrs (if hit (cons r acc) acc)))))
+  ;; Match candidate simple rules under max-work budget and return matches sorted in CSS cascade order.
+  (def- match-simple-cands ((cands (list css/CompiledRule)) (tg str) (html-ns? bool) (attrs (map str str))
+                            (work i64) (max-work i64) (acc (list css/CssRule)) (cnt i64))
+      -> (res/Result (list css/CssRule) str)
+    (cond
+      ((null cands)
+       (res/Ok (if (fx<= cnt 1) acc (css/css-sort-rules (reverse acc) cnt))))
+      ((fx>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+      (t
+       (let* ((r (css/compiledrule-rule (car cands)))
+              (hit (match-simple-cand? (css/cssrule-selector r) tg html-ns? attrs)))
+         (match-simple-cands (cdr cands) tg html-ns? attrs (fx+ work 1) max-work
+                             (if hit (cons r acc) acc) (if hit (fx+ cnt 1) cnt))))))
 
   ;; Resolve & intern style for one LegacyNode with bucketed rule filtering, O(1) simple-sheet `(tg, cls)`
   ;; caching, and O(1) single-rule caching. Returns `(sid . disp-none?)` paired with updated StyleTab.
@@ -308,12 +331,14 @@
            (inline-s (get-or attrs "style" ""))
            (has-inl (fx> (len inline-s) 0))
            (nid (legacynode-dom-id nd))
+           (ns (if (or (null hdoc) (fx< nid 0)) 'html (h5/html-namespace hdoc nid)))
+           (html-ns? (eq ns 'html))
            (idv (if simple? (get-or attrs "id" "") "x"))
-           (can-sc (and simple? (not has-inl) (fx= (len idv) 0)))
+           (can-sc (and simple? html-ns? (not has-inl) (fx= (len idv) 0)))
            (sck (if can-sc (cat tg (bytes-byte 0) (get-or attrs "class" "")) "")))
       (if (and can-sc (has (styletab-scache tab) sck))
         (res/Ok (cons (get (styletab-scache tab) sck) tab))
-        (let ((r (resolve-intern-node-miss nd tg attrs inline-s has-inl nid simple? sheet cidx hdoc lims tab)))
+        (let ((r (resolve-intern-node-miss nd tg ns attrs inline-s has-inl nid simple? sheet cidx hdoc lims tab)))
           (if (not can-sc)
             r
             (match r
@@ -324,7 +349,8 @@
                                          (styletab-rcache t1) (put (styletab-scache t1) sck res-p))))
                  (res/Ok (cons res-p t2))))))))))
 
-  (def- resolve-intern-node-miss ((nd LegacyNode) (tg str) (attrs (map str str)) (inline-s str) (has-inl bool)
+  ;; Cache-miss style resolution and interning for one element node (simple-sheet fast path or full CSS4).
+  (def- resolve-intern-node-miss ((nd LegacyNode) (tg str) (ns sym) (attrs (map str str)) (inline-s str) (has-inl bool)
                                   (nid i64) (simple? bool) (sheet css/CssSheet) (cidx (map str (list css/CompiledRule)))
                                   (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (tab StyleTab)) -> (res/Result (pair (pair i64 bool) StyleTab) str)
     (if (or simple? (and (not (null hdoc)) (fx>= nid 0)))
@@ -333,7 +359,10 @@
           (res/Ok (cons (cons 0 nil) tab))
           (let ((mres
                   (cond
-                    (simple? (res/Ok (match-simple-cands cands tg attrs nil)))
+                    (simple?
+                     (let* ((html-ns? (eq ns 'html))
+                            (match-tg (if (eq ns 'svg) (h5t/html-svg-tag-case tg) tg)))
+                       (match-simple-cands cands match-tg html-ns? attrs 0 (lim/browserlimits-max-selector-work lims) nil 0)))
                     ((null hdoc) (res/Ok nil))
                     (t
                      (css/css-match-html-node cands hdoc nid (lim/browserlimits-max-selector-work lims))))))
@@ -470,7 +499,7 @@
         ((res/Ok sheet)
          (let* ((hdoc (legacydoc-raw-doc ldoc))
                 (simple? (and (rules-simple-only? (css/csssheet-rules sheet))
-                              (or (null hdoc) (not (h5/htmldoc-quirks hdoc)))))
+                              (or (null hdoc) (not (fx= (h5/htmldoc-quirks hdoc) 1)))))
                 (compiled (if simple? (css/css-wrap-sheet-rules sheet) (css/css-compile-sheet-selectors sheet)))
                 (cidx (index-compiled-go compiled (map)))
                 (d0 (ast/default-computed-style))
