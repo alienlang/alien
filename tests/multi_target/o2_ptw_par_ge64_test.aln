@@ -42,8 +42,10 @@
       "")
     "(def ptw-leaf ((v !i64-vec) (i i64) (d i64)) -> !i64-vec\n"
     "  (let ((x (i64-vec-ref v i))) (i64-vec-set v i (fx+ x d))))\n"
-    "(def ptw-mid ((v !i64-vec) (i i64) (n i64) (d i64)) -> !i64-vec\n"
+    "(def ptw-mid-b ((v !i64-vec) (i i64) (n i64) (d i64)) -> !i64-vec\n"
     "  (if (fx>= i n) v (ptw-mid (ptw-leaf v i (fx+ d i)) (fx+ i 1) n d)))\n"
+    "(def ptw-mid ((v !i64-vec) (i i64) (n i64) (d i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v (ptw-mid-b (ptw-leaf v i (fx+ d i)) (fx+ i 1) n d)))\n"
     "(def ptw-outer ((v !i64-vec) (n i64) (rounds i64)) -> !i64-vec\n"
     "  (if (fx<= rounds 0) v (ptw-outer (ptw-mid v 0 n rounds) n (fx- rounds 1))))\n"
     "(def ptw-i32-leaf ((v !i32-vec) (i i64) (d i64)) -> !i32-vec\n"

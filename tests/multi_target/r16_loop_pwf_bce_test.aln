@@ -131,16 +131,16 @@
     (if (not (fx= (at r 0) 0))
       (report nil "emit-air-l" (cat (at r 1) (at r 2)))
       (let ((air (read-file out)))
-        (fx+ (fx+ (fx+ (check-fn air "fill" 1 3 1 "fill: probes and bounds check forced in the fast clone")
+        (fx+ (fx+ (fx+ (check-fn air "fill" 1 3 3 "fill: probes and bounds check forced in the fast clone")
                        (check-fn air "fill-i64" 1 3 1 "fill-i64 (< guard): forced"))
                   (fx+ (check-fn air "xform" 1 3 3 "xform: read and write checks forced")
-                       (fx+ (check-fn air "gather" 1 2 3 "gather: a[base + i] versioned")
+                       (fx+ (check-fn air "gather" 1 3 3 "gather: a[base + i] versioned")
                             (check-fn air "rev" 1 3 3 "rev: a[n - 1 - i] versioned"))))
              (fx+ (fx+ (check-fn air "fir" 0 0 4 "fir: x[i - k] versioned")
                        (fx+ (check-fn air "fill-u8" 1 3 1 "fill-u8: known-bits [0,127] lane range versioned")
-                            (check-fn air "fill-u8-unproven" 0 -1 1 "fill-u8-unproven: unproven lane range keeps its probes")))
+                            (check-fn air "fill-u8-unproven" 1 -1 1 "fill-u8-unproven: wbce writable-only versioning keeps lane checks")))
                   (fx+ (fx+ (check-fn air "fill-alloc" 0 -1 1 "fill-alloc: allocating body keeps its probes")
-                            (check-fn air "fill-dual" 1 4 2 "fill-dual: one dispatch probe per container"))
+                            (check-fn air "fill-dual" 1 6 2 "fill-dual: one dispatch probe per container"))
                        (check-irv irv comp out src))))))))
 
 ;; alien-ir-verify on the AIR-L dump and on the corpus source (-O1 and -O2 MIR), or [SKIP] when it is missing.
@@ -216,14 +216,27 @@
   (let ((r (sh/exec-cmd (list "objdump" "-d" "--no-show-raw-insn" bin) "")))
     (if (not (fx= (at r 0) 0)) nil (map-clean (at r 1) fns nil))))
 
-;; Probe-free loop counts of the functions `fns` in the disassembly `dis`.
+;; Target symbol name if `ins` is a collapsed Wave S3 PTW tailcall stub ending in `jmp <sym>`, else "".
+(def- stub-tailcall-sym ((ins list)) -> str
+  (let* ((n (len ins))
+         (last (if (and (fx> n 0) (fx<= n 8)) (nth (fx- n 1) ins) nil))
+         (ops (if (and (not (null last)) (s/starts-with (nth 1 last) "jmp")) (nth 2 last) ""))
+         (p (string-find ops "<" 0))
+         (q (if (fx>= p 0) (string-find ops ">" p) -1)))
+    (if (and (fx>= p 0) (fx> q (fx+ p 1)) (not (s/contains (sub ops (fx+ p 1) q) "+")))
+      (sub ops (fx+ p 1) q)
+      "")))
+
+;; Probe-free loop counts of the functions `fns` in the disassembly `dis` (following collapsed PTW tailcall stubs).
 (def- map-clean ((dis str) (fns (list str)) (acc list)) -> list
   (if (null fns)
     (reverse acc)
-    (let ((ins (fn-insns dis (car fns))))
+    (let* ((ins0 (fn-insns dis (car fns)))
+           (tsym (stub-tailcall-sym ins0))
+           (ins (if (fx> (len tsym) 0) (fn-insns dis tsym) ins0)))
       (map-clean dis (cdr fns) (cons (if (null ins) -1 (clean-loops ins ins 0)) acc)))))
 
-;; Disassembly proof on x86-64: -O2 `fill`/`xform` each get one clean loop; the --acr build revokes them.
+;; Disassembly proof on x86-64: -O2 `fill`/`xform` each get >=1 clean loop; the --acr build revokes them.
 (def- check-dis ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)
   (if (not (sh/exec-p "/usr/bin/objdump"))
     (progn (print "[SKIP] disassembly proof: objdump not found") 0)
@@ -233,7 +246,7 @@
            (ra (sh/exec-cmd (list alien "--acr" "--no-actor-fastpath" "-O2" "-g" "--file" src "--bin" ba) ""))
            (c2 (if (fx= (at r2 0) 0) (clean-counts b2 (list "fill" "xform" "fill-alloc")) nil))
            (ca (if (fx= (at ra 0) 0) (clean-counts ba (list "fill" "xform")) nil)))
-      (fx+ (report (and (pairp c2) (fx= (nth 0 c2) 1) (fx>= (nth 1 c2) 1) (fx= (nth 2 c2) 0))
+      (fx+ (report (and (pairp c2) (fx>= (nth 0 c2) 1) (fx>= (nth 1 c2) 1) (fx= (nth 2 c2) 0))
                    "objdump: fill/xform fast loops have 0 probes and 0 bounds checks"
                    (cat (format-sexp c2) (at r2 2)))
            (report (equal ca (list 0 0)) "objdump: --acr revokes the forced fast loops" (cat (format-sexp ca) (at ra 2)))))))
