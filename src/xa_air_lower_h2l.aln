@@ -316,13 +316,25 @@
             (xa-air-l-r1w-local-p (xa-air-v-op-arg1 op) b j fn preds 4))))
     (t nil)))
 
-;; True when `insts[j]` (an `l.mul`) is followed by an `l.mulh` / `l.umulh` of the same operands, which the x86-64
-;; backend fuses into a one-operand multiply that carries no fixnum proof.
+;; True when instruction `nb` is an `l.mulh` / `l.umulh` sharing the two operands of `a` (in either order), matching
+;; `xa-be-x64-try-mul-mulh` fusion (forward or reverse order, direct or commuted operands).
+(def- xa-air-l-r1w-mulh-pair-p (nb a)
+  (and (xa-air-l-r1w-eq2 (str (xa-air-inst-op nb)) "l.mulh" "l.umulh")
+       (let ((na (xa-air-inst-args nb)))
+         (and (pairp a) (pairp (cdr a)) (pairp na) (pairp (cdr na))
+              (or (and (equal (nth 0 na) (nth 0 a)) (equal (nth 1 na) (nth 1 a)))
+                  (and (equal (nth 0 na) (nth 1 a)) (equal (nth 1 na) (nth 0 a))))))))
+
+;; True when `insts[j]` (an `l.mul`) is immediately preceded or followed by an `l.mulh` / `l.umulh` of the same
+;; operands (in either order), which `xa-be-x64-try-mul-mulh` fuses into a one-operand multiply with no fixnum proof.
 (def xa-air-l-r1w-mulh-next-p (insts j)
-  (and (fx< (fx+ j 1) (vec-len insts))
-       (let ((nx (vec-ref insts (fx+ j 1))))
-         (and (xa-air-l-r1w-eq2 (str (xa-air-inst-op nx)) "l.mulh" "l.umulh")
-              (equal (xa-air-inst-args nx) (xa-air-inst-args (vec-ref insts j)))))))
+  (let ((ins (vec-ref insts j)))
+    (and (equal (str (xa-air-inst-op ins)) "l.mul")
+         (let ((a (xa-air-inst-args ins)))
+           (or (and (fx< (fx+ j 1) (vec-len insts))
+                    (xa-air-l-r1w-mulh-pair-p (vec-ref insts (fx+ j 1)) a))
+               (and (fx> j 0)
+                    (xa-air-l-r1w-mulh-pair-p (vec-ref insts (fx- j 1)) a)))))))
 
 ;; True when string `s` equals `a` or `b`.
 (def xa-air-l-r1w-eq2 (s a b)
