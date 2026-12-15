@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 194 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1365,6 +1365,23 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
 }
 
 /// Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
+/// Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
+[[nodiscard]] int64_t xa_kv_code(auto k, auto tbl) {
+  if ((!al_is_str(k)) ||
+    (al_len(k) == int64_t{0}) ||
+    (al_string_find(k, " ", int64_t{0}) >= int64_t{0}) ||
+    (al_string_find(k, ":", int64_t{0}) >= int64_t{0})) {
+    return int64_t{0};
+  } else {
+    const auto p0 = xa_tbl_find(tbl, k, al_len(k), int64_t{1});
+    if (p0 < int64_t{0}) {
+      return int64_t{0};
+    } else {
+      return al_at(tbl, p0);
+    }
+  }
+}
+
 /// Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 // local
 [[nodiscard]] AlVal xa_bi_tbl(auto name, auto tbl) {
@@ -1374,12 +1391,10 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     (al_string_find(name, ":", int64_t{0}) >= int64_t{0})) {
     return nullptr;
   } else {
-    const auto pat = al_cat(" ", al_cat(name, ":"));
-    const auto pos = al_string_find(tbl, pat, int64_t{0});
-    if (pos < int64_t{0}) {
+    const auto p0 = xa_tbl_find(tbl, name, al_len(name), int64_t{1});
+    if (p0 < int64_t{0}) {
       return nullptr;
     } else {
-      const auto p0 = al_fx_add(pos, al_len(pat));
       const auto sp = al_string_find(tbl, " ", p0);
       const auto c1 = al_string_find(tbl, ":", p0);
       if ((c1 < int64_t{0}) || (c1 > sp)) {

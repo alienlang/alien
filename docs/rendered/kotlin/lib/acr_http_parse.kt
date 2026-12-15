@@ -795,7 +795,7 @@ object AcrHttpParse {
                     return null
                 }
                 eol == pos -> {
-                    return parseHeadersLoop(raw, nextPos, n, acc, dups, rejectDupHost)
+                    return null
                 }
                 else -> {
                     val colon = bytesFindByte(raw, pos, 58L)
@@ -2114,13 +2114,19 @@ object AcrHttpParse {
         }
     }
 
-    // Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+    // Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
     // !caps: !io
     fun readExactLoopDl(s: DlSrc, buf: String, want: Long, dl: Long): DlRes {
-        if (buf.length >= want) {
-            return DlRes("ok", sub(buf, 0L, want), sub(buf, want, buf.length), s)
-        } else {
-            return exactDlLoop(s, listOf(buf), buf.length, want, dl)
+        when {
+            want <= 0L -> {
+                return DlRes("ok", "", buf, s)
+            }
+            buf.length >= want -> {
+                return DlRes("ok", sub(buf, 0L, want), sub(buf, want, buf.length), s)
+            }
+            else -> {
+                return exactDlLoop(s, listOf(buf), buf.length, want, dl)
+            }
         }
     }
 
@@ -2418,9 +2424,14 @@ object AcrHttpParse {
         return headFramingOkP(blk)
     }
 
-    // Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+    // Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
     fun httpParseHeaders(raw: String, pos: Long, n: Long): HttpHeaders? {
-        return parseHeadersLoop(raw, pos, n, emptyMap(), null, null)
+        val rlen = raw.length
+        if (pos < 0L || n < 0L || n > rlen) {
+            return null
+        } else {
+            return parseHeadersLoop(raw, pos, n, emptyMap(), null, null)
+        }
     }
 
     // Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
@@ -3058,11 +3069,11 @@ object AcrHttpParse {
                 return formatSimpleResponse(
                     statusLine,
                     run {
-                        val __xar_t18_tmp535 = canonicalContentTypeLine(ct)
-                        if ((__xar_t18_tmp535 as Any?).let { _x -> _x == null || _x == false }) {
+                        val __xar_t18_tmp536 = canonicalContentTypeLine(ct)
+                        if ((__xar_t18_tmp536 as Any?).let { _x -> _x == null || _x == false }) {
                             "content-type: " + sanitizeHdrStr(ct.toString()) + "\r\n"
                         } else {
-                            val line = (__xar_t18_tmp535!!)
+                            val line = (__xar_t18_tmp536!!)
                             line
                         }
                     },

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 164 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2097,6 +2097,52 @@ pub fn xa_str_in_list_p(s: String, xs: XaCompAnaStrList) -> bool {
 
 /// Maps a builtin (or `__xa_b_` alias) to its required static capability (`io`, `fs-ro`, `fs-rw`, `net`,
 /// `exec`, `actors`, `jit`, `try`).
+/// Decode 1-byte capability code from `xa-kv-code` to its static capability string, or nil.
+// local
+fn xa_cap_decode(c: i64) -> Val {
+    match c {
+        97 => {
+            "actors"
+        }
+        101 => {
+            "exec"
+        }
+        102 => {
+            "ffi"
+        }
+        114 => {
+            "fs-ro"
+        }
+        119 => {
+            "fs-rw"
+        }
+        105 => {
+            "io"
+        }
+        70 => {
+            "io+ffi"
+        }
+        82 => {
+            "io+fs-ro"
+        }
+        87 => {
+            "io+fs-rw"
+        }
+        106 => {
+            "jit"
+        }
+        110 => {
+            "net"
+        }
+        116 => {
+            "try"
+        }
+        _ => {
+            None
+        }
+    }
+}
+
 pub fn xa_op_required_cap(hname0: Val) -> Val {
     let nm = xa_bi_name(hname0);
     let n = nm.len();
@@ -2105,16 +2151,10 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
     } else {
         match al_at(nm, 0) {
             95 => {
-                if ((nm == "__xa_recv_stash_take") ||
-                    (nm == "__xa_recv_stash_put") ||
-                    (nm == "__xa_recv_deadline") ||
-                    (nm == "__xa_recv_mbox_raw")) {
-                    "actors"
-                } else if (nm == "__xa_ffi_cb") {
-                    "ffi"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(
+                    nm,
+                    " __xa_recv_stash_take:a __xa_recv_stash_put:a __xa_recv_deadline:a __xa_recv_mbox_raw:a __xa_ffi_cb:f "
+                ))
             }
             97 => {
                 if (nm == "append-file") {
@@ -2138,223 +2178,59 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                 }
             }
             102 => {
-                if ((nm == "ffi-ptr-add") ||
-                    (nm == "ffi-read-bytes") ||
-                    (nm == "ffi-write-bytes") ||
-                    (nm == "ffi-read-str") ||
-                    (nm == "ffi-read-cstr") ||
-                    (nm == "ffi-read-i64") ||
-                    (nm == "ffi-read-i64-fx") ||
-                    (nm == "ffi-write-i64") ||
-                    (nm == "ffi-read-i32") ||
-                    (nm == "ffi-read-u32") ||
-                    (nm == "ffi-write-i32") ||
-                    (nm == "ffi-read-f64") ||
-                    (nm == "ffi-write-f64") ||
-                    (nm == "ffi-read-f32") ||
-                    (nm == "ffi-write-f32") ||
-                    (nm == "ffi-read-u32-be") ||
-                    (nm == "ffi-write-u32-be") ||
-                    (nm == "ffi-read-u64-be") ||
-                    (nm == "ffi-write-u64-be") ||
-                    (nm == "ffi-alloc-buf") ||
-                    (nm == "ffi-free-buf") ||
-                    (nm == "ffi-read-u8") ||
-                    (nm == "ffi-state-get") ||
-                    (nm == "ffi-state-set") ||
-                    (nm == "ffi-handle-new") ||
-                    (nm == "ffi-handle-get") ||
-                    (nm == "ffi-handle-set") ||
-                    (nm == "ffi-handle-take") ||
-                    (nm == "ffi-handle-put") ||
-                    (nm == "ffi-handle-poison") ||
-                    (nm == "ffi-handle-free") ||
-                    (nm == "ffi-handle-valid-p") ||
-                    (nm == "ffi-ext-bytes-wrap") ||
-                    (nm == "ffi-secret-alloc") ||
-                    (nm == "ffi-zeroize!") ||
-                    (nm == "ffi-write-u8") ||
-                    (nm == "ffi-memcpy") ||
-                    (nm == "ffi-copy-at") ||
-                    (nm == "ffi-memset") ||
-                    (nm == "ffi-find-json-special") ||
-                    (nm == "ffi-skip-json-ws") ||
-                    (nm == "ffi-span-eq") ||
-                    (nm == "ffi-memeq") ||
-                    (nm == "ffi-scan-copy-json-str") ||
-                    (nm == "ffi-parse-i64-to") ||
-                    (nm == "ffi-parse-f64-to") ||
-                    (nm == "ffi-read-leb128-to") ||
-                    (nm == "ffi-read-zigzag-to") ||
-                    (nm == "ffi-read-zigzag-array") ||
-                    (nm == "ffi-write-leb128") ||
-                    (nm == "ffi-write-zigzag") ||
-                    (nm == "ffi-write-zigzag-from") ||
-                    (nm == "ffi-write-zigzag-array") ||
-                    (nm == "ffi-write-i64-dec") ||
-                    (nm == "ffi-read-f64-vec") ||
-                    (nm == "ffi-read-f64-vec-into!") ||
-                    (nm == "ffi-write-f64-vec") ||
-                    (nm == "ffi-read-i64-vec") ||
-                    (nm == "ffi-write-i64-vec") ||
-                    (nm == "ffi-read-i32-vec") ||
-                    (nm == "ffi-read-i32-vec-into!") ||
-                    (nm == "ffi-write-i32-vec") ||
-                    (nm == "ffi-read-bytes-into!") ||
-                    (nm == "ffi-crc32c") ||
-                    (nm == "ffi-xxh64") ||
-                    (nm == "ffi-find-byte") ||
-                    (nm == "ffi-f64-dot-ptr") ||
-                    (nm == "ffi-f64-dot-norm-ptr")) {
-                    "ffi"
-                } else if ((nm == "fd-pread") ||
-                    (nm == "fd-pread-u8") ||
-                    (nm == "fd-size") ||
-                    (nm == "fd-mmap-ro") ||
-                    (nm == "fd-munmap") ||
-                    (nm == "fd-mmap-len") ||
-                    (nm == "fd-mmap-read-u8") ||
-                    (nm == "fd-mmap-read-i64") ||
-                    (nm == "fd-mmap-read-i64-vec") ||
-                    (nm == "fd-mmap-read-f64-vec") ||
-                    (nm == "fd-mmap-read-i32-vec") ||
-                    (nm == "fd-mmap-read-f32-vec")) {
-                    "fs-ro"
-                } else if ((nm == "fd-open") ||
-                    (nm == "fd-close") ||
-                    (nm == "fd-pwrite") ||
-                    (nm == "fd-write-append") ||
-                    (nm == "fd-pwrite-u8") ||
-                    (nm == "fd-pwrite-u8-slice") ||
-                    (nm == "fd-fdatasync") ||
-                    (nm == "fd-ftruncate") ||
-                    (nm == "fd-fallocate") ||
-                    (nm == "fd-fallocate-keep-size") ||
-                    (nm == "fd-fsync-dir") ||
-                    (nm == "fd-flock")) {
-                    "fs-rw"
-                } else {
-                    None
+                match al_at(nm, 1) {
+                    102 => {
+                        xa_cap_decode(xa_kv_code(
+                            nm,
+                            " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f "
+                        ))
+                    }
+                    100 => {
+                        xa_cap_decode(xa_kv_code(
+                            nm,
+                            " fd-pread:r fd-pread-u8:r fd-size:r fd-mmap-ro:r fd-munmap:r fd-mmap-len:r fd-mmap-read-u8:r fd-mmap-read-i64:r fd-mmap-read-i64-vec:r fd-mmap-read-f64-vec:r fd-mmap-read-i32-vec:r fd-mmap-read-f32-vec:r fd-open:w fd-close:w fd-pwrite:w fd-write-append:w fd-pwrite-u8:w fd-pwrite-u8-slice:w fd-fdatasync:w fd-ftruncate:w fd-fallocate:w fd-fallocate-keep-size:w fd-fsync-dir:w fd-flock:w "
+                        ))
+                    }
+                    _ => {
+                        None
+                    }
                 }
             }
             109 => {
-                if (nm == "mmap-file") {
-                    "fs-ro"
-                } else if (nm == "make-pid") {
-                    "net"
-                } else if (nm == "monitor") {
-                    "actors"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(nm, " mmap-file:r make-pid:n monitor:a "))
             }
             110 => {
-                if ((nm == "node-listen") || (nm == "node-connect")) {
-                    "net"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(nm, " node-listen:n node-connect:n "))
             }
             112 => {
-                if ((nm == "print") || (nm == "print-err")) {
-                    "io"
-                } else if (nm == "pmap") {
-                    "actors"
-                } else if ((nm == "proc-spawn") ||
-                    (nm == "proc-write") ||
-                    (nm == "proc-read-line") ||
-                    (nm == "proc-wait")) {
-                    "exec"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(
+                    nm,
+                    " print:i print-err:i pmap:a proc-spawn:e proc-write:e proc-read-line:e proc-wait:e "
+                ))
             }
             114 => {
-                if (nm == "read-line") {
-                    "io"
-                } else if (nm == "read-file") {
-                    "fs-ro"
-                } else if ((nm == "recv") || (nm == "recv-timeout")) {
-                    "actors"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(nm, " read-line:i read-file:r recv:a recv-timeout:a "))
             }
             115 => {
-                if ((nm == "sys-argv") || (nm == "sys-time-ns") || (nm == "sys-wall-seconds")) {
-                    "io"
-                } else if (nm == "sys-fd-read-bytes") {
-                    "io+fs-ro"
-                } else if (nm == "sys-fd-write-bytes") {
-                    "io+fs-rw"
-                } else if ((nm == "sys-fd-read-ptr") || (nm == "sys-fd-read-exact-ptr") || (nm == "sys-fd-write-ptr")) {
-                    "io+ffi"
-                } else if ((nm == "sys-stat") ||
-                    (nm == "sys-readdir") ||
-                    (nm == "sys-lstat") ||
-                    (nm == "sys-readlink") ||
-                    (nm == "sys-getcwd") ||
-                    (nm == "sys-random-bytes") ||
-                    (nm == "secret-slot-random")) {
-                    "fs-ro"
-                } else if (nm == "secret-slot-from-ffi") {
-                    "ffi"
-                } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
-                    "fs-rw"
-                } else if (nm == "sys-exec") {
-                    "exec"
-                } else if ((nm == "spawn") || (nm == "self") || (nm == "send")) {
-                    "actors"
-                } else if ((nm == "shm-ring-attach") || (nm == "shm-ring-call") || (nm == "shm-ring-close")) {
-                    "net"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(
+                    nm,
+                    " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n "
+                ))
             }
             117 => {
-                if ((nm == "unix-listen") ||
-                    (nm == "unix-accept") ||
-                    (nm == "unix-connect") ||
-                    (nm == "unix-read-line") ||
-                    (nm == "unix-read-line-bounded") ||
-                    (nm == "unix-write") ||
-                    (nm == "unix-write-bounded") ||
-                    (nm == "unix-close")) {
-                    "net"
-                } else if ((nm == "uring-probe") ||
-                    (nm == "uring-batch-pread-u8") ||
-                    (nm == "uring-open") ||
-                    (nm == "uring-close") ||
-                    (nm == "uring-ring-pread-u8")) {
-                    "fs-ro"
-                } else if ((nm == "uring-batch-pwrite-sync") || (nm == "uring-ring-pwrite-sync")) {
-                    "fs-rw"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(
+                    nm,
+                    " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w "
+                ))
             }
             119 => {
-                if (nm == "write-file") {
-                    "fs-rw"
-                } else if (nm == "write-stdout") {
-                    "io"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(nm, " write-file:w write-stdout:i "))
             }
             120 => {
-                if (nm == "xa-try") {
-                    "try"
-                } else if (nm == "xa-write-elf-raw") {
-                    "fs-rw"
-                } else if ((nm == "xa-jit-call") ||
-                    (nm == "xa-jit-sandbox") ||
-                    (nm == "xa-jit-sandbox-stats") ||
-                    (nm == "xa-jit-sandbox-isolated")) {
-                    "jit"
-                } else {
-                    None
-                }
+                xa_cap_decode(xa_kv_code(
+                    nm,
+                    " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j "
+                ))
             }
             _ => {
                 None

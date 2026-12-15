@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1045,6 +1045,23 @@ func xaFixnumFits(n any) any {
 }
 
 // Builtin table partition (`a*`): maps name to `(arity direct-rt-label closure-rt-label)`.
+// Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
+func xaKvCode(k any, tbl any) int64 {
+	if ((!stringp(k)) ||
+		(alLen(k) == 0) ||
+		(stringFind(k, " ", 0) >= 0) ||
+		(stringFind(k, ":", 0) >= 0)) {
+		return 0
+	} else {
+		p0 := xaTblFind(tbl, k, alLen(k), 1)
+		if (p0 < 0) {
+			return 0
+		} else {
+			return alAt(tbl, p0)
+		}
+	}
+}
+
 // Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 // local
 func xaBiTbl(name any, tbl any) any {
@@ -1054,12 +1071,10 @@ func xaBiTbl(name any, tbl any) any {
 		(stringFind(name, ":", 0) >= 0)) {
 		return nil
 	} else {
-		pat := alCat(" ", alCat(name, ":"))
-		pos := stringFind(tbl, pat, 0)
-		if (pos < 0) {
+		p0 := xaTblFind(tbl, name, alLen(name), 1)
+		if (p0 < 0) {
 			return nil
 		} else {
-			p0 := alWrap((pos + alLen(pat)))
 			sp := stringFind(tbl, " ", p0)
 			c1 := stringFind(tbl, ":", p0)
 			if ((c1 < 0) || (c1 > sp)) {

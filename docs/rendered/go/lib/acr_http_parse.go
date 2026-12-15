@@ -941,7 +941,7 @@ func parseHeadersLoop(raw string, pos int64, n int64, acc HttpHeaders, dups *map
 		if ((eol < n) && ((alWrap((eol + 1)) >= n) || (!(alAt(raw, alWrap((eol + 1))) == 10)))) {
 			return nil
 		} else if (eol == pos) {
-			return parseHeadersLoop(raw, nextPos, n, acc, dups, rejectDupHost)
+			return nil
 		} else {
 			colon := bytesFindByte(raw, pos, 58)
 			k := func() any { if ((colon > pos) && (colon < eol)) { return parseHeaderName(raw, pos, colon) }; return nil }()
@@ -2289,10 +2289,12 @@ func delimDlLoop(s DlSrc, parts []string, total int64, tail string, delim string
 	}
 }
 
-// Exactly want bytes from buf then s before dl: 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
+// Exactly want bytes from buf then s before dl (returning empty bytes for want <= 0): 'ok bytes rest, or 'timeout / 'err-partial / 'eof-partial.
 // !caps: !io
 func readExactLoopDl(s DlSrc, buf string, want int64, dl int64) DlRes {
-	if (alLen(buf) >= want) {
+	if (want <= 0) {
+		return makeDlres(alSym("ok"), "", buf, s)
+	} else if (alLen(buf) >= want) {
 		return makeDlres(alSym("ok"), alSub(buf, 0, want), alSub(buf, want, alLen(buf)), s)
 	} else {
 		return exactDlLoop(s, []any{buf}, alLen(buf), want, dl)
@@ -2618,9 +2620,14 @@ func httpHeadFramingOkP(blk string) bool {
 	return headFramingOkP(blk)
 }
 
-// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers.
+// Parses the response header fields of raw[pos..n) with strict RFC 9112 5.1 syntax, returning nil on malformed headers or out-of-range bounds.
 func httpParseHeaders(raw string, pos int64, n int64) *HttpHeaders {
-	return parseHeadersLoop(raw, pos, n, map[any]any{}, nil, nil)
+	rlen := alLen(raw)
+	if ((pos < 0) || (n < 0) || (n > rlen)) {
+		return nil
+	} else {
+		return parseHeadersLoop(raw, pos, n, map[any]any{}, nil, nil)
+	}
 }
 
 // Reads exactly want body bytes starting from buf then fd (exported read-exact-body).
@@ -3349,11 +3356,11 @@ func formatHttpResponseParts(status0 int64, hdrs HttpRespHeaders, body0 string, 
 		return formatSimpleResponse(
 			statusLine,
 			func() any {
-				__xar_t18_tmp535 := canonicalContentTypeLine(ct)
-				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp535) {
+				__xar_t18_tmp536 := canonicalContentTypeLine(ct)
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp536) {
 					return alCat("content-type: ", sanitizeHdrStr(alStr(ct)), "\r\n")
 				} else {
-					line := __xar_t18_tmp535
+					line := __xar_t18_tmp536
 					return line
 				}
 			}(),
