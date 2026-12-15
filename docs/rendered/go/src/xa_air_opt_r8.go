@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 25 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 35 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1420,5 +1420,328 @@ func xaAirOptR22Fn(fn any) any {
 		}
 	}()
 	return xaAirR22ZaRounds(f1, 2)
+}
+
+// Tail-recursive worklist walk over `br` condition conjuncts (`l.ne _ 0`, `l.and`, `l.zext`), recording
+// `i64` `(l.gt (l.add y 8*m) y)` (`m >= 1`) and `(l.lt (l.sub z 8*d) z)` (`d >= 1`) overflow guards true at `tid` in `ovf-m`.
+// local
+func xaAirR1OvfWalk(wl any, tid int64, defM any, vt any, ovfM any) any {
+	if (wl == nil) {
+		return ovfM
+	} else {
+		it := alHead(wl)
+		rest := alTail(wl)
+		cn := alHead(it)
+		d := alTail(it)
+		ins := func() any { if (d <= 0) { return nil }; return alGet(defM, cn) }()
+		if (ins == nil) {
+			return xaAirR1OvfWalk(rest, tid, defM, vt, ovfM)
+		} else {
+			op := alStr(xaAirInstOp(ins))
+			as := xaAirInstArgs(ins)
+			d1 := alWrap((d - 1))
+			if (alEqual(op, "l.ne") &&
+				(xaListLen(as) == 2) &&
+				alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+				alEqual(nth(1, as), []any{alSym("imm-i"), 0})) {
+				return xaAirR1OvfWalk(alCons(alCons(xaAirVOpArg1(nth(0, as)), d1), rest), tid, defM, vt, ovfM)
+			} else if (alEqual(op, "l.zext") && (xaListLen(as) == 2) && alEq(xaAirVOpTag(nth(1, as)), alSym("var"))) {
+				return xaAirR1OvfWalk(alCons(alCons(xaAirVOpArg1(nth(1, as)), d1), rest), tid, defM, vt, ovfM)
+			} else if (alEqual(op, "l.and") && (xaListLen(as) == 2)) {
+				w1 := func() any { if alEq(xaAirVOpTag(nth(1, as)), alSym("var")) { return alCons(alCons(xaAirVOpArg1(nth(1, as)), d1), rest) }; return rest }()
+				w2 := func() any { if alEq(xaAirVOpTag(nth(0, as)), alSym("var")) { return alCons(alCons(xaAirVOpArg1(nth(0, as)), d1), w1) }; return w1 }()
+				return xaAirR1OvfWalk(w2, tid, defM, vt, ovfM)
+			} else if (alEqual(op, "l.gt") &&
+				(xaListLen(as) == 2) &&
+				alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+				alEq(xaAirVOpTag(nth(1, as)), alSym("var"))) {
+				ai := alGet(defM, xaAirVOpArg1(nth(0, as)))
+				y := xaAirVOpArg1(nth(1, as))
+				aas := func() any {
+					if ((!(ai == nil)) &&
+						alEqual(alStr(xaAirInstOp(ai)), "l.add") &&
+						alEqual(alStr(xaAirVParamType(alHead(xaAirInstDsts(ai)))), "i64") &&
+						alEqual(alStr(xaAirVValType(y, vt)), "i64")) {
+						return xaAirInstArgs(ai)
+					} else {
+						return nil
+					}
+				}()
+				m1 := func() any {
+					if ((xaListLen(aas) == 2) &&
+						alEq(xaAirVOpTag(nth(0, aas)), alSym("var")) &&
+						alEqual(xaAirVOpArg1(nth(0, aas)), y) &&
+						alEq(xaAirVOpTag(nth(1, aas)), alSym("imm-i")) &&
+						alTruthy(xaAirS3FixnumP(xaAirVOpArg1(nth(1, aas)))) &&
+						(xaAirVOpArg1(nth(1, aas)) > 0) &&
+						((xaAirVOpArg1(nth(1, aas)) & 7) == 0)) {
+						return alPut(ovfM, y, alCons([]any{alSym("gt"), tid, alShr(xaAirVOpArg1(nth(1, aas)), 3)}, alGet(ovfM, y)))
+					} else {
+						return ovfM
+					}
+				}()
+				return xaAirR1OvfWalk(rest, tid, defM, vt, m1)
+			} else if (alEqual(op, "l.lt") &&
+				(xaListLen(as) == 2) &&
+				alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+				alEq(xaAirVOpTag(nth(1, as)), alSym("var"))) {
+				y := xaAirVOpArg1(nth(0, as))
+				z := xaAirVOpArg1(nth(1, as))
+				si := alGet(defM, y)
+				sas := func() any {
+					if ((!(si == nil)) &&
+						alEqual(alStr(xaAirInstOp(si)), "l.sub") &&
+						alEqual(alStr(xaAirVParamType(alHead(xaAirInstDsts(si)))), "i64") &&
+						alEqual(alStr(xaAirVValType(z, vt)), "i64")) {
+						return xaAirInstArgs(si)
+					} else {
+						return nil
+					}
+				}()
+				m1 := func() any {
+					if ((xaListLen(sas) == 2) &&
+						alEq(xaAirVOpTag(nth(0, sas)), alSym("var")) &&
+						alEqual(xaAirVOpArg1(nth(0, sas)), z) &&
+						alEq(xaAirVOpTag(nth(1, sas)), alSym("imm-i")) &&
+						alTruthy(xaAirS3FixnumP(xaAirVOpArg1(nth(1, sas)))) &&
+						(xaAirVOpArg1(nth(1, sas)) > 0) &&
+						((xaAirVOpArg1(nth(1, sas)) & 7) == 0)) {
+						return alPut(ovfM, y, alCons([]any{alSym("sub"), tid, alShr(xaAirVOpArg1(nth(1, sas)), 3), z}, alGet(ovfM, y)))
+					} else {
+						return ovfM
+					}
+				}()
+				return xaAirR1OvfWalk(rest, tid, defM, vt, m1)
+			} else {
+				return xaAirR1OvfWalk(rest, tid, defM, vt, ovfM)
+			}
+		}
+	}
+}
+
+// Collect single-pred signed `l.lt` branch facts (`x -> (list (tid . y) ...)`) and overflow guards into `(lt-m . ovf-m)`.
+func xaAirR1CollectLt(blocks []any, b int64, nb int64, blkidx any, predCnt any, defM any, vt any, m8M any, swM any, ltM any, ovfM any) any {
+	if (b >= nb) {
+		return alCons(ltM, ovfM)
+	} else {
+		blk := alVecRef(blocks, b)
+		tm := xaAirBlkTerm(blk)
+		if ((tm == nil) || (!(alEqual(alStr(xaAirTermOp(tm)), "br")))) {
+			return xaAirR1CollectLt(blocks, alWrap((b + 1)), nb, blkidx, predCnt, defM, vt, m8M, swM, ltM, ovfM)
+		} else {
+			tas := xaAirTermArgs(tm)
+			ok := ((xaListLen(tas) == 3) &&
+				alEq(xaAirVOpTag(nth(0, tas)), alSym("var")) &&
+				alEq(xaAirVOpTag(nth(1, tas)), alSym("blk-ref")))
+			tid := func() any { if alTruthy(ok) { return alGet(blkidx, xaAirVOpArg1(nth(1, tas))) }; return nil }()
+			if ((tid == nil) || (!(alEqual(alGet(predCnt, tid), 1)))) {
+				return xaAirR1CollectLt(blocks, alWrap((b + 1)), nb, blkidx, predCnt, defM, vt, m8M, swM, ltM, ovfM)
+			} else {
+				cn := xaAirVOpArg1(nth(0, tas))
+				ci := alGet(defM, cn)
+				ovf1 := xaAirR1OvfWalk([]any{alCons(cn, 10)}, tid, defM, vt, ovfM)
+				lt1 := func() any {
+					if ((!(ci == nil)) &&
+						alEqual(alStr(xaAirInstOp(ci)), "l.lt") &&
+						(xaListLen(xaAirInstArgs(ci)) == 2) &&
+						alEq(xaAirVOpTag(nth(0, xaAirInstArgs(ci))), alSym("var")) &&
+						alEq(xaAirVOpTag(nth(1, xaAirInstArgs(ci))), alSym("var"))) {
+						vx := xaAirVOpArg1(nth(0, xaAirInstArgs(ci)))
+						vy := xaAirVOpArg1(nth(1, xaAirInstArgs(ci)))
+						if (alEqual(alStr(xaAirVValType(vx, vt)), "i64") &&
+							alEqual(alStr(xaAirVValType(vy, vt)), "i64") &&
+							(alHas(m8M, vy) || (xaAirR1OpSw([]any{alSym("var"), vy}, swM) <= 61))) {
+							return alPut(ltM, vx, alCons(alCons(tid, vy), alGet(ltM, vx)))
+						} else {
+							return ltM
+						}
+					} else {
+						return ltM
+					}
+				}()
+				return xaAirR1CollectLt(blocks, alWrap((b + 1)), nb, blkidx, predCnt, defM, vt, m8M, swM, lt1, ovf1)
+			}
+		}
+	}
+}
+
+// Proven positive signed headroom (in raw fixnum steps `k >= 1`) for `y` at block `b` from `ovf-m` (depth-bounded).
+// On raw path (`raw-p` true), only look up `ovf-m` (8x tagged units) after unwrapping explicit `i64` `(l.sar y0 3)`.
+// local
+func xaAirR1YHeadroom(y any, b int64, rawP any, defM any, ovfM any, idom any, nb int64, d int64) any {
+	if (d <= 0) {
+		return 1
+	} else {
+		yi := func() any { if alTruthy(rawP) { return alGet(defM, y) }; return nil }()
+		yas := func() any {
+			if ((!(yi == nil)) &&
+				alEqual(alStr(xaAirInstOp(yi)), "l.sar") &&
+				alEqual(alStr(xaAirVParamType(alHead(xaAirInstDsts(yi)))), "i64")) {
+				return xaAirInstArgs(yi)
+			} else {
+				return nil
+			}
+		}()
+		y0 := func() any {
+			if (!alTruthy(rawP)) {
+				return y
+			} else if ((xaListLen(yas) == 2) &&
+				alEq(xaAirVOpTag(nth(0, yas)), alSym("var")) &&
+				alEqual(nth(1, yas), []any{alSym("imm-i"), 3})) {
+				return xaAirVOpArg1(nth(0, yas))
+			} else {
+				return nil
+			}
+		}()
+		if (y0 == nil) {
+			return 1
+		} else {
+			return xaAirR1YhScan(alGet(ovfM, y0), b, defM, ovfM, idom, nb, d, 1)
+		}
+	}
+}
+
+// Scan `ovf-m` entries for tagged `y0`, taking the maximum signed headroom proven by dominating guards.
+// local
+func xaAirR1YhScan(es any, b int64, defM any, ovfM any, idom any, nb int64, d int64, best int64) any {
+	if (es == nil) {
+		return best
+	} else {
+		e := alHead(es)
+		tag := nth(0, e)
+		tb := nth(1, e)
+		if (!(alTruthy(xaAirR1DomP(tb, b, idom, nb)))) {
+			return xaAirR1YhScan(alTail(es), b, defM, ovfM, idom, nb, d, best)
+		} else {
+			h := func() any { if alEq(tag, alSym("gt")) { return alWrap((nth(2, e) + 1)) }; return alWrap((nth(2, e) + xaAirR1YHeadroom(nth(3, e), b, nil, defM, ovfM, idom, nb, alWrap((d - 1))))) }()
+			return xaAirR1YhScan(
+				alTail(es),
+				b,
+				defM,
+				ovfM,
+				idom,
+				nb,
+				d,
+				func() any { if (h > best) { return h }; return best }(),
+			)
+		}
+	}
+}
+
+// True when `v` has a dominating `(l.lt v y)` at block `b` with proven signed headroom `>= k`.
+// On raw path (`raw-p` true), require `sw(y) <= 61` (never accept `m8-m`-only tagged bounds).
+func xaAirR1LtOkP(es any, k int64, b int64, rawP any, swM any, defM any, ovfM any, idom any, nb int64) any {
+	if (es == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		vy := alTail(alHead(es))
+		return alAnd(
+			xaAirR1DomP(alHead(alHead(es)), b, idom, nb),
+			func() any {
+				return (((!alTruthy(rawP)) || (xaAirR1OpSw([]any{alSym("var"), vy}, swM) <= 61)) &&
+					((k == 1) ||
+						((!alTruthy(rawP)) && (xaAirR1OpSw([]any{alSym("var"), vy}, swM) <= 61)) ||
+						(xaAirR1YHeadroom(vy, b, rawP, defM, ovfM, idom, nb, 3) >= k)))
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaAirR1LtOkP(alTail(es), k, b, rawP, swM, defM, ovfM, idom, nb)
+	}
+}
+
+// True when `v` is proven `0 <= v < obj_len < 2^56` at block `b` via a dominating single-pred `l.ult` true branch.
+// local
+func xaAirR1UltDomP(v any, b int64, ultM any, idom any, nb int64) any {
+	tb := alGet(ultM, v)
+	return alAnd((!(tb == nil)), func() any { return xaAirR1DomP(tb, b, idom, nb) })
+}
+
+// Look up an existing dominating `(l.sar v 3)` result before `(b, idx)` without extending live ranges across unrelated blocks.
+// local
+func xaAirR1DomS3List(es any, b int64, idx int64, selfDn any, ctx any) any {
+	if (es == nil) {
+		return nil
+	} else {
+		e := alHead(es)
+		dn := nth(0, e)
+		db := nth(1, e)
+		di := nth(2, e)
+		idom := alVecRef(ctx, 4)
+		nb := alVecRef(ctx, 6)
+		buseM := alVecRef(ctx, 8)
+		predCnt := alVecRef(ctx, 9)
+		domOk := alAnd(
+			(!(alEqual(dn, selfDn))),
+			func() any {
+				return func() any { if (db == b) { return (di < idx) }; return xaAirR1DomP(db, b, idom, nb) }()
+			},
+		)
+		nearOk := ((db == b) ||
+			(db == 0) ||
+			alHas(alGet(buseM, b), dn) ||
+			(alEqual(alGet(idom, b), db) && alEqual(alGet(predCnt, b), 1)))
+		if (alTruthy(domOk) && alTruthy(nearOk)) {
+			return dn
+		} else {
+			return xaAirR1DomS3List(alTail(es), b, idx, selfDn, ctx)
+		}
+	}
+}
+
+// Look up any strictly dominating `i64` `(l.sar v 3)` result for `cmp` untagging (replaces already-live `v`).
+func xaAirR1AnyDomS3(es any, b int64, idx int64, defM any, idom any, nb int64) any {
+	if (es == nil) {
+		return nil
+	} else {
+		e := alHead(es)
+		dn := nth(0, e)
+		db := nth(1, e)
+		di := nth(2, e)
+		ins := alGet(defM, dn)
+		if ((!(ins == nil)) &&
+			alEqual(alStr(xaAirVParamType(alHead(xaAirInstDsts(ins)))), "i64") &&
+			alTruthy(func() any { if (db == b) { return (di < idx) }; return xaAirR1DomP(db, b, idom, nb) }())) {
+			return dn
+		} else {
+			return xaAirR1AnyDomS3(alTail(es), b, idx, defM, idom, nb)
+		}
+	}
+}
+
+// Shorthand lookup of a nearby dominating `(l.sar v 3)` in `ctx`.
+// local
+func xaAirR1DomS3(v any, b int64, idx int64, selfDn any, ctx any) any {
+	return xaAirR1DomS3List(alGet(alVecRef(ctx, 3), v), b, idx, selfDn, ctx)
+}
+
+// Look up a dominating `(l.sar (l.add bv 8*k1) 3)` with proven `0 <= s1 < obj_len` to reuse via `(l.add s1 (k - k1))`.
+// local
+func xaAirR1DomS3aList(es any, k int64, b int64, idx int64, selfDn any, ctx any) any {
+	if (es == nil) {
+		return nil
+	} else {
+		e := alHead(es)
+		s1 := nth(0, e)
+		k1 := nth(1, e)
+		db := nth(2, e)
+		di := nth(3, e)
+		dk := alWrap((k - k1))
+		domOk := alAnd(
+			(!(alEqual(s1, selfDn))),
+			func() any {
+				return func() any { if (db == b) { return (di < idx) }; return xaAirR1DomP(db, b, alVecRef(ctx, 4), alVecRef(ctx, 6)) }()
+			},
+		)
+		if (alTruthy(domOk) &&
+			(dk >= 1) &&
+			(dk <= 16) &&
+			alTruthy(xaAirR1UltDomP(s1, b, alVecRef(ctx, 5), alVecRef(ctx, 4), alVecRef(ctx, 6)))) {
+			return []any{alSym("bin"), "l.add", []any{alSym("var"), s1}, []any{alSym("imm"), dk}}
+		} else {
+			return xaAirR1DomS3aList(alTail(es), k, b, idx, selfDn, ctx)
+		}
+	}
 }
 

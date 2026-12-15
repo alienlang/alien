@@ -2883,3 +2883,115 @@
              (bt (cond ((not (null b0)) b0) ((not (null b1)) b1) ((not (null b2)) b2) (t b3))) (str-p (or (not (null b1)) (not (null b3)))) (tgt (if (or (not (null b0)) (not (null b1))) (nth 1 eqa) (nth 0 eqa))))
         (if (and (not (null bt)) (xa-air-opt-loop-inv-i64-p tgt lp fx) (or (equal aty "i64") (and aval (xa-air-opt-loop-fix-param-p anm lp fx))) (equal (xa-air-opt-loop-plain-step inc anm aval fx) (if aval 8 1)))
           (vec (car bt) tgt (cdr bt) (if str-p 14 11) (if str-p 6 3) aidx aval) nil)))))
+
+;; True when `op` is a `var` with destination type `"i64"`.
+(def- xa-air-opt-lv-i64-p (op fx) (and (xa-air-opt-licm-var-p op) (equal (str (xa-air-opt-licm-type-of (nth 1 op) (vec-ref fx 2))) "i64")))
+
+;; Match unit-stride `(l.zext i64 (l.loadx i8 base i 1 11))` (or `i64` tagged `shl 3`), returning `'self` if `base == dstop` or `base`.
+(def- xa-air-opt-lv-u8-sel-base (a tag-p dstop lp iv fx)
+  (let* ((z (cond ((not tag-p) a)
+                  ((and (xa-air-opt-lv-i64-p a fx) (equal (xa-air-opt-loop-def-op a fx) "l.shl")
+                        (equal (xa-air-opt-loop-imm (nth 1 (xa-air-opt-loop-def-args a fx))) 3))
+                   (nth 0 (xa-air-opt-loop-def-args a fx)))
+                  (t nil)))
+         (za (if (and (xa-air-opt-lv-i64-p z fx) (equal (xa-air-opt-loop-def-op z fx) "l.zext")) (xa-air-opt-loop-def-args z fx) nil))
+         (ld (if (and (pairp za) (fx= (xa-list-len za) 2)) (nth 1 za) nil))
+         (la (if (and (not (null ld)) (equal (xa-air-opt-loop-def-op ld fx) "l.loadx")) (xa-air-opt-loop-def-args ld fx) nil)))
+    (if (and (fx= (xa-list-len la) 5) (pairp (nth 0 la)) (eq (car (nth 0 la)) 'imm-type)
+             (equal (str (nth 1 (nth 0 la))) "i8") (equal (xa-air-opt-loop-imm (nth 4 la)) 11)
+             (xa-air-opt-lv-idx-ok-p (nth 2 la) (xa-air-opt-loop-imm (nth 3 la)) 1 iv fx)
+             (xa-air-opt-licm-var-p (nth 1 la))
+             (xa-air-opt-loop-kind-p (xa-air-opt-licm-facts-of (nth 1 (nth 1 la)) (vec-ref fx 2)) "u8-vec"))
+      (cond ((equal (nth 1 la) dstop) 'self) ((xa-air-opt-loop-inv-p (nth 1 la) lp fx) (nth 1 la)) (t nil)) nil)))
+
+;; Extract signed constant offset `d` when `i64` `op` is `(l.add c (i d))`, `(l.add (i d) c)` or `(l.sub c (i -d))`, else nil.
+(def- xa-air-opt-lv-u8-addk (op c tag-p fx)
+  (let ((dop (if (xa-air-opt-lv-i64-p op fx) (xa-air-opt-loop-def-op op fx) "")) (das (xa-air-opt-loop-def-args op fx)))
+    (if (not (fx= (xa-list-len das) 2)) nil
+      (let ((d0 (cond ((and (equal dop "l.add") (equal (nth 0 das) c)) (xa-air-opt-loop-imm (nth 1 das)))
+                      ((and (equal dop "l.add") (equal (nth 1 das) c)) (xa-air-opt-loop-imm (nth 0 das)))
+                      ((and (equal dop "l.sub") (equal (nth 0 das) c) (numberp (xa-air-opt-loop-imm (nth 1 das))))
+                       (- 0 (xa-air-opt-loop-imm (nth 1 das))))
+                      (t nil))))
+        (cond ((or (null d0) (not (numberp d0))) nil) ((not tag-p) d0) ((= (mod d0 8) 0) (/ d0 8)) (t nil))))))
+
+;; Matches `u8-vec` saturating add `min(c + k, 255)` (`('u8-sat src k)`) or shifted-range add `(A <= c <= B) ? c + D : c`
+;; (`('u8-rng src bias lim delta)`), supporting both `src != dst` and in-place `src == dst` (`'self`).
+(def xa-air-opt-lv-match-u8-sel (val dstop lp iv fx)
+  (let* ((v1 (xa-air-opt-lv-follow-1pred val lp fx))
+         (tr-p (equal (xa-air-opt-loop-def-op v1 fx) "l.trunc"))
+         (ta (if tr-p (nth 1 (xa-air-opt-loop-def-args v1 fx)) nil))
+         (tag-p (and tr-p (xa-air-opt-lv-i64-p ta fx) (equal (xa-air-opt-loop-def-op ta fx) "l.sar")
+                     (equal (nth 1 (xa-air-opt-loop-def-args ta fx)) '(imm-i 3))))
+         (v0 (cond ((not tr-p) nil) (tag-p (nth 0 (xa-air-opt-loop-def-args ta fx))) (t ta)))
+         (sa (if (and (xa-air-opt-lv-i64-p v0 fx) (equal (xa-air-opt-loop-def-op v0 fx) "l.select")) (xa-air-opt-loop-def-args v0 fx) nil)))
+    (if (not (fx= (xa-list-len sa) 3)) nil
+      (let* ((cop (xa-air-opt-loop-def-op (nth 0 sa) fx)) (cas (xa-air-opt-loop-def-args (nth 0 sa) fx))
+             (top (nth 1 sa)) (fop (nth 2 sa)) (k255 (if tag-p 2040 255)))
+        (if (not (fx= (xa-list-len cas) 2)) nil
+          (let* ((a0 (nth 0 cas)) (a1 (nth 1 cas)) (i1 (xa-air-opt-loop-imm a1)) (i0 (xa-air-opt-loop-imm a0))
+                 (cx (cond ((numberp i1) a0) ((numberp i0) a1) (t nil)))
+                 (ck0 (cond ((numberp i1) i1) ((numberp i0) i0) (t nil)))
+                 (ncop (if (numberp i1) cop
+                         (cond ((equal cop "l.lt") "l.gt") ((equal cop "l.gt") "l.lt")
+                               ((equal cop "l.le") "l.ge") ((equal cop "l.ge") "l.le") (t ""))))
+                 (ck (if (or (null ck0) (not tag-p)) ck0 (if (= (mod ck0 8) 0) (/ ck0 8) nil))))
+            (cond
+              ((and (not (null cx)) (numberp ck)
+                    (or (and (or (equal ncop "l.lt") (equal ncop "l.le")) (equal (xa-air-opt-loop-imm fop) k255))
+                        (and (or (equal ncop "l.ge") (equal ncop "l.gt")) (equal (xa-air-opt-loop-imm top) k255))))
+               (let* ((dk (xa-air-opt-lv-u8-addk (if (or (equal ncop "l.lt") (equal ncop "l.le")) top fop) cx tag-p fx))
+                      (thr (if (or (equal ncop "l.lt") (equal ncop "l.ge")) ck (+ ck 1)))
+                      (base (if (and (numberp dk) (>= dk 1) (<= dk 254) (= thr (- 256 dk)))
+                              (xa-air-opt-lv-u8-sel-base cx tag-p dstop lp iv fx) nil)))
+                 (if (null base) nil (list 'u8-sat base dk))))
+              ((and (not tag-p) (numberp i1) (or (equal cop "l.ule") (equal cop "l.ult"))
+                    (xa-air-opt-lv-i64-p a0 fx) (equal (xa-air-opt-loop-def-op a0 fx) "l.sub"))
+               (let* ((das (xa-air-opt-loop-def-args a0 fx))
+                      (bx (if (fx= (xa-list-len das) 2) (nth 0 das) nil))
+                      (lo (if (fx= (xa-list-len das) 2) (xa-air-opt-loop-imm (nth 1 das)) nil))
+                      (w (if (equal cop "l.ule") i1 (- i1 1)))
+                      (dk (if (and (not (null bx)) (numberp lo) (equal fop bx)) (xa-air-opt-lv-u8-addk top bx nil fx) nil))
+                      (base (if (and (numberp dk) (>= lo 0) (<= lo 255) (>= w 0) (<= w 127) (<= (+ lo w) 255)
+                                     (>= (+ lo dk) 0) (<= (+ lo dk) 255) (>= (+ (+ lo w) dk) 0) (<= (+ (+ lo w) dk) 255))
+                              (xa-air-opt-lv-u8-sel-base bx nil dstop lp iv fx) nil)))
+                 (if (null base) nil (list 'u8-rng base (fxand (fx- 128 lo) 255) (fxand (fx- w 127) 255) (fxand dk 255)))))
+              (t nil))))))))
+
+;; Materialize and broadcast a list of byte constants `ks` at `(vec i8 16)` in the preheader: `(list vscs conds ms)`.
+(def xa-air-opt-lv-u8-bcast-ks (ks vty conds ms fx acc)
+  (if (null ks) (list (reverse acc) conds ms)
+    (let* ((kv (xa-air-opt-loop-emit ms "lv_uk" "i64" "l.add" (list (list 'imm-i (car ks)) '(imm-i 0)) fx))
+           (vb (xa-air-opt-loop-emit (cdr kv) "lv_uv" vty "v.broadcast" (list (list 'imm-type vty) (car kv)) fx)))
+      (xa-air-opt-lv-u8-bcast-ks (cdr ks) vty conds (cdr vb) fx (cons (car vb) acc)))))
+
+;; Preheader broadcasts for `'u8-sat` and `'u8-rng` map expressions.
+(def xa-air-opt-lv-u8-sel-prep (expr vty conds ms fx)
+  (xa-air-opt-lv-u8-bcast-ks
+    (if (eq (car expr) 'u8-sat)
+      (let ((k (nth 2 expr))) (if (fx= k 1) (list 1 255) (list k 128 (fxand (fx- 126 k) 255))))
+      (list (nth 2 expr) (nth 3 expr) (nth 4 expr)))
+    vty conds ms fx nil))
+
+;; Emit 16-byte SIMD body computation for `'u8-sat` or `'u8-rng`, returning `(list res-var nil nil ms)`.
+(def xa-air-opt-lv-u8-sel-body (expr mdst msrcs vsc off vty ms fx)
+  (let* ((lbase (if (eq (nth 1 expr) 'self) mdst (nth 0 msrcs)))
+         (ld (xa-air-opt-loop-emit ms "lv_la" vty "v.load" (list (list 'imm-type vty) lbase off) fx)))
+    (cond
+      ((and (eq (car expr) 'u8-sat) (fx= (nth 2 expr) 1))
+       (let* ((eq (xa-air-opt-loop-emit (cdr ld) "lv_eq" vty "v.cmpeq" (list (car ld) (nth 1 vsc)) fx))
+              (inc (xa-air-opt-loop-emit (cdr eq) "lv_in" vty "v.add" (list (car ld) (nth 0 vsc)) fx))
+              (res (xa-air-opt-loop-emit (cdr inc) "lv_vr" vty "v.or" (list (car inc) (car eq)) fx)))
+         (list (car res) nil nil (cdr res))))
+      ((eq (car expr) 'u8-sat)
+       (let* ((sh (xa-air-opt-loop-emit (cdr ld) "lv_sh" vty "v.add" (list (car ld) (nth 1 vsc)) fx))
+              (gt (xa-air-opt-loop-emit (cdr sh) "lv_gt" vty "v.cmpgt" (list (car sh) (nth 2 vsc)) fx))
+              (inc (xa-air-opt-loop-emit (cdr gt) "lv_in" vty "v.add" (list (car ld) (nth 0 vsc)) fx))
+              (res (xa-air-opt-loop-emit (cdr inc) "lv_vr" vty "v.or" (list (car inc) (car gt)) fx)))
+         (list (car res) nil nil (cdr res))))
+      (t
+       (let* ((sh (xa-air-opt-loop-emit (cdr ld) "lv_sh" vty "v.add" (list (car ld) (nth 0 vsc)) fx))
+              (gt (xa-air-opt-loop-emit (cdr sh) "lv_gt" vty "v.cmpgt" (list (nth 1 vsc) (car sh)) fx))
+              (an (xa-air-opt-loop-emit (cdr gt) "lv_an" vty "v.and" (list (car gt) (nth 2 vsc)) fx))
+              (res (xa-air-opt-loop-emit (cdr an) "lv_vr" vty "v.add" (list (car ld) (car an)) fx)))
+         (list (car res) nil nil (cdr res)))))))

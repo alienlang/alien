@@ -981,6 +981,7 @@ private fun xaAirR3sdPathOk(cur: Long, src: Long, blocks: Any?, idom: Any?, inst
             val blk = blocks[cur.toInt()]
             val at = xaAirBlkAttrs(blk)
             if ((xaAirVHasAttrP(at, "loop-header")) != null ||
+                (xaAirVHasAttrP(at, "lv-bce-fh")) != null ||
                 (xaAirVHasAttrP(at, "handler")) != null ||
                 instTgts.containsKey(xaAirBlkName(blk).toString())) {
                 return null

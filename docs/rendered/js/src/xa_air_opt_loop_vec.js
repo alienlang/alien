@@ -1881,10 +1881,18 @@ function xaAirOptLvMatchMap(lp, iv, fx) {
           : null
       );
       const oinv = (al_truthy(each) ? xaAirOptLvOtherInvP(hps, 0n, al_vec_ref(iv, 0n), okIdxs, lp, fx) : null);
-      const e3 = (
+      const e3a = (
         (al_truthy(oinv) && (al_truthy(pwfOk) || (al_truthy(invOk) && (xaListLen(bids) === 2n))))
           ? xaAirOptLvMapExpr(nth(5n, sargs), ety, kind, sc, lp, iv, fx)
           : null
+      );
+      const e3 = (
+        ((e3a === null) &&
+          al_equal(ety, "i8") &&
+          al_truthy(oinv) &&
+          (al_truthy(pwfOk) || (al_truthy(invOk) && (xaListLen(bids) === 2n))))
+          ? xaAirOptLvMatchU8Sel(nth(5n, sargs), dstop, lp, iv, fx)
+          : e3a
       );
       const expr = (
         ((e3 === null) &&
@@ -2279,6 +2287,12 @@ function xaAirOptLvExprVecs(expr) {
     return xaAirOptLvFusedBases(nth(2n, expr), null);
   } else if (al_eq(head(expr), sym("mmt"))) {
     return xaAirIpaFwdNames(xaAirOptLvMmtLeaves(nth(1n, expr), sym("vec"), null), null);
+  } else if ((al_eq(head(expr), sym("u8-sat")) || al_eq(head(expr), sym("u8-rng")))) {
+    if (al_eq(nth(1n, expr), sym("self"))) {
+      return null;
+    } else {
+      return [nth(1n, expr)];
+    }
   } else {
     const l0 = nth(2n, expr);
     const l1 = nth(3n, expr);
@@ -2733,11 +2747,7 @@ function xaAirOptLvEmitMapW2(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, m
   const vty = [sym("vec"), ety, lanes];
   const expr = al_vec_ref(spec, 7n);
   const ovfK = xaAirOptLvMapOvfKind(ety, expr);
-  const scp = (
-    al_eq(head(expr), sym("fused"))
-      ? xaAirOptLvFusedBroadcasts(nth(2n, expr), vty, lp, fx, al_vec_ref(dk, 2n), conds, ms, null)
-      : xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, al_vec_ref(dk, 2n), conds, ms)
-  );
+  const scp = (al_eq(head(expr), sym("fused")) ? xaAirOptLvFusedBroadcasts(nth(2n, expr), vty, lp, fx, al_vec_ref(dk, 2n), conds, ms, null) : ((al_eq(head(expr), sym("u8-sat")) || al_eq(head(expr), sym("u8-rng"))) ? xaAirOptLvU8SelPrep(expr, vty, conds, ms, fx) : xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, al_vec_ref(dk, 2n), conds, ms)));
   if ((scp === null)) {
     return null;
   } else {
@@ -2911,7 +2921,7 @@ function xaAirOptLvMapBody(vbNm, vhNm, hvars, evars, xv, mdst, msrcs, vsc, v32k,
   const lanes = al_vec_ref(spec, 3n);
   const off = xaAirOptLvByteOff(xv, iv, sc, 11n, ms0, fx);
   const expr = al_vec_ref(spec, 7n);
-  const comp = (al_eq(head(expr), sym("fused")) ? null : (al_eq(head(expr), sym("axpy")) ? (() => {
+  const comp = (al_eq(head(expr), sym("fused")) ? null : ((al_eq(head(expr), sym("u8-sat")) || al_eq(head(expr), sym("u8-rng"))) ? xaAirOptLvU8SelBody(expr, mdst, msrcs, vsc, head(off), vty, tail(off), fx) : (al_eq(head(expr), sym("axpy")) ? (() => {
     const la = xaAirOptLoopEmit(
       tail(off),
       "lv_la",
@@ -2956,7 +2966,7 @@ function xaAirOptLvMapBody(vbNm, vhNm, hvars, evars, xv, mdst, msrcs, vsc, v32k,
     );
     const vr = xaAirOptLoopEmit(tail(o1), "lv_vr", vty, nth(1n, expr), [head(o0), head(o1)], fx);
     return [head(vr), head(o0), head(o1), tail(vr)];
-  })()));
+  })())));
   const ms1 = (
     (comp === null)
       ? xaAirOptLvFusedMapStore(expr, msrcs, vsc, mdst, off, vty, fx)

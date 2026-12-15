@@ -369,7 +369,8 @@
   (cond ((fx= cur src) t)
         ((or (fx<= cur 0) (fx<= fuel 0)) nil)
         (t (let* ((blk (vec-ref blocks cur)) (at (xa-air-blk-attrs blk)))
-             (if (or (xa-air-v-has-attr-p at "loop-header") (xa-air-v-has-attr-p at "handler")
+             (if (or (xa-air-v-has-attr-p at "loop-header") (xa-air-v-has-attr-p at "lv-bce-fh")
+                     (xa-air-v-has-attr-p at "handler")
                      (has inst-tgts (str (xa-air-blk-name blk))))
                nil
                (let ((p (get idom cur)))

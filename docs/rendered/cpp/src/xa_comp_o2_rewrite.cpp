@@ -5337,9 +5337,9 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`.
+/// Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`.
 // local
-[[nodiscard]] AlVal xa_air_r1_lh_buse_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto bmap, auto is_cold, int64_t sc, int64_t bc) {
+[[nodiscard]] AlVal xa_air_r1_lh_buse_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto bmap, auto is_cold, auto is_lv, int64_t sc, int64_t bc) {
   if (i >= n) {
     return al_cons(sc, bc);
   } else {
@@ -5348,7 +5348,16 @@ inline std::string al_string_downcase(std::string s) {
     const auto as = xa_air_inst_args(ins);
     const auto hit = xa_air_sbb_ops_uses_any_p(as, bmap);
     if (!al_truthy(hit)) {
-      return xa_air_r1_lh_buse_insts(insts, al_fx_add(i, int64_t{1}), n, bmap, is_cold, sc, bc);
+      return xa_air_r1_lh_buse_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        bmap,
+        is_cold,
+        is_lv,
+        sc,
+        bc
+      );
     } else if (al_equal(op, "l.sar") &&
       (xa_list_len(as) == int64_t{2}) &&
       al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
@@ -5359,11 +5368,41 @@ inline std::string al_string_downcase(std::string s) {
         n,
         bmap,
         is_cold,
+        is_lv,
         al_fx_add(sc, int64_t{1}),
         bc
       );
     } else if (al_truthy(xa_air_s3_cmp_op_p(op)) || al_equal(op, "l.and") || al_truthy(is_cold)) {
-      return xa_air_r1_lh_buse_insts(insts, al_fx_add(i, int64_t{1}), n, bmap, is_cold, sc, bc);
+      return xa_air_r1_lh_buse_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        bmap,
+        is_cold,
+        is_lv,
+        sc,
+        bc
+      );
+    } else if (al_truthy(is_lv) &&
+      (al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
+      (xa_list_len(as) == int64_t{2}) &&
+      ((al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
+          al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, as)))) &&
+          ((xa_air_v_op_arg1(al_nth(int64_t{1}, as)) & int64_t{7}) == int64_t{0})) ||
+        (al_equal(op, "l.add") &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("imm-i")) &&
+          al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{0}, as)))) &&
+          ((xa_air_v_op_arg1(al_nth(int64_t{0}, as)) & int64_t{7}) == int64_t{0})))) {
+      return xa_air_r1_lh_buse_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        bmap,
+        is_cold,
+        is_lv,
+        sc,
+        bc
+      );
     } else {
       return xa_air_r1_lh_buse_insts(
         insts,
@@ -5371,6 +5410,7 @@ inline std::string al_string_downcase(std::string s) {
         n,
         bmap,
         is_cold,
+        is_lv,
         sc,
         al_fx_add(bc, int64_t{1})
       );
@@ -5378,18 +5418,27 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators.
 // local
-[[nodiscard]] AlVal xa_air_r1_lh_buse_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto bmap, int64_t sc, int64_t bc) {
+[[nodiscard]] AlVal xa_air_r1_lh_buse_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto bmap, auto is_lv, int64_t sc, int64_t bc) {
   if (b >= nb) {
     return al_cons(sc, bc);
   } else {
     const auto blk = al_vec_ref(blocks, b);
     const auto insts = xa_air_blk_insts(blk);
     const auto is_c = xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold");
-    const auto r = xa_air_r1_lh_buse_insts(insts, int64_t{0}, al_len(insts), bmap, is_c, sc, bc);
+    const auto r = xa_air_r1_lh_buse_insts(insts, int64_t{0}, al_len(insts), bmap, is_c, is_lv, sc, bc);
     const auto tm = xa_air_blk_term(blk);
     const auto bc1 = al_if(((!al_is_null(tm)) && al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), bmap))), [&]() { return al_fx_add(al_tail(r), int64_t{2}); }, [&]() { return al_tail(r); });
-    return xa_air_r1_lh_buse_blks(blocks, al_fx_add(b, int64_t{1}), nb, bmap, al_head(r), bc1);
+    return xa_air_r1_lh_buse_blks(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      bmap,
+      is_lv,
+      al_head(r),
+      bc1
+    );
   }
 }
 
@@ -5791,14 +5840,22 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate).
 // local
-[[nodiscard]] AlVal xa_air_r1_lh_group_prof(std::vector<AlVal> blocks, int64_t nb, auto hnm, auto ks, auto cand_m, auto edges, auto def_m, int64_t tot_gain, bool ok_all) {
+[[nodiscard]] AlVal xa_air_r1_lh_group_prof(std::vector<AlVal> blocks, int64_t nb, auto hnm, auto ks, auto cand_m, auto edges, auto def_m, auto is_lv, int64_t tot_gain, bool ok_all) {
   if (al_is_null(ks) || (!ok_all)) {
     return al_and(ok_all, [&]() -> AlVal { return (tot_gain >= int64_t{1}); });
   } else {
     const auto pi = al_head(ks);
     const auto pnm = al_get(cand_m, pi);
     const auto chk = xa_air_r1_lh_check_p(blocks, int64_t{0}, nb, pnm, hnm, cand_m, AlMap{});
-    const auto bu = xa_air_r1_lh_buse_blks(blocks, int64_t{0}, nb, al_tail(chk), int64_t{0}, int64_t{0});
+    const auto bu = xa_air_r1_lh_buse_blks(
+      blocks,
+      int64_t{0},
+      nb,
+      al_tail(chk),
+      is_lv,
+      int64_t{0},
+      int64_t{0}
+    );
     const auto sc = al_head(bu);
     const auto bc = al_tail(bu);
     const auto es = xa_air_r1_lh_edges_score(edges, pi, pnm, def_m, int64_t{0}, int64_t{0});
@@ -5818,12 +5875,14 @@ inline std::string al_string_downcase(std::string s) {
       cand_m,
       edges,
       def_m,
+      is_lv,
       al_fx_add(tot_gain, gain),
       (ok_all && al_truthy(p_ok))
     );
   }
 }
 
+/// Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`.
 // local
 [[nodiscard]] AlVal xa_air_r1_lh_build_rmaps(auto ks, auto cand_m, auto vt, auto taken, auto rmap, auto pmap) {
   if (al_is_null(ks)) {
@@ -5843,6 +5902,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 // local
 [[nodiscard]] AlVal xa_air_r1_lh_scan(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto in_m, auto def_m, auto vt) {
   if (b >= nb) {
@@ -5851,11 +5911,12 @@ inline std::string al_string_downcase(std::string s) {
     const auto blk = al_vec_ref(blocks, b);
     const auto ps = xa_air_blk_params(blk);
     const auto es = al_get(in_m, b);
+    const auto is_lv = xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh");
     if ((b == int64_t{0}) ||
       al_is_null(ps) ||
       al_is_null(es) ||
       al_eq(es, al_sym("sw")) ||
-      (!(al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header"))))) {
+      (!(al_truthy(is_lv) || al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header"))))) {
       return xa_air_r1_lh_scan(blocks, al_fx_add(b, int64_t{1}), nb, in_m, def_m, vt);
     } else {
       const auto hnm = xa_air_blk_name(blk);
@@ -5870,6 +5931,7 @@ inline std::string al_string_downcase(std::string s) {
           cm,
           es,
           def_m,
+          is_lv,
           int64_t{0},
           true
         ))) {
@@ -6060,12 +6122,19 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
 // local
 [[nodiscard]] AlVal xa_air_r1_lh_set(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto m) {
   if (b >= nb) {
     return m;
   } else {
-    const auto is_lh = xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "loop-header");
+    const auto at = xa_air_blk_attrs(al_vec_ref(blocks, b));
+    const auto is_lh = al_or(
+      xa_air_opt_licm_tag_p(at, "loop-header"),
+      [&]() -> AlVal {
+        return xa_air_opt_licm_tag_p(at, "lv-bce-fh");
+      }
+    );
     return xa_air_r1_lh_set(
       blocks,
       al_fx_add(b, int64_t{1}),

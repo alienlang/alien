@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 204 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 211 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6308,6 +6308,234 @@ function xaAirOptLvMatchBeqSel(lp, iv, fx, tblk, tterm) {
     } else {
       return null;
     }
+  }
+}
+
+/** True when `op` is a `var` with destination type `"i64"`. */
+// local
+function xaAirOptLvI64P(op, fx) {
+  return (
+    al_truthy(xaAirOptLicmVarP(op))
+      ? al_equal(al_str(xaAirOptLicmTypeOf(nth(1n, op), al_vec_ref(fx, 2n))), "i64")
+      : null
+  );
+}
+
+/** Match unit-stride `(l.zext i64 (l.loadx i8 base i 1 11))` (or `i64` tagged `shl 3`), returning `'self` if `base == dstop` or `base`. */
+// local
+function xaAirOptLvU8SelBase(a, tagP, dstop, lp, iv, fx) {
+  const z = ((!al_truthy(tagP)) ? a : ((al_truthy(xaAirOptLvI64P(a, fx)) &&
+    al_equal(xaAirOptLoopDefOp(a, fx), "l.shl") &&
+    al_equal(xaAirOptLoopImm(nth(1n, xaAirOptLoopDefArgs(a, fx))), 3n)) ? nth(0n, xaAirOptLoopDefArgs(a, fx)) : null));
+  const za = (
+    (al_truthy(xaAirOptLvI64P(z, fx)) && al_equal(xaAirOptLoopDefOp(z, fx), "l.zext"))
+      ? xaAirOptLoopDefArgs(z, fx)
+      : null
+  );
+  const ld = ((pairp(za) && (xaListLen(za) === 2n)) ? nth(1n, za) : null);
+  const la = (
+    ((!(ld === null)) && al_equal(xaAirOptLoopDefOp(ld, fx), "l.loadx"))
+      ? xaAirOptLoopDefArgs(ld, fx)
+      : null
+  );
+  if (((xaListLen(la) === 5n) &&
+    pairp(nth(0n, la)) &&
+    al_eq(head(nth(0n, la)), sym("imm-type")) &&
+    al_equal(al_str(nth(1n, nth(0n, la))), "i8") &&
+    al_equal(xaAirOptLoopImm(nth(4n, la)), 11n) &&
+    al_truthy(xaAirOptLvIdxOkP(nth(2n, la), xaAirOptLoopImm(nth(3n, la)), 1n, iv, fx)) &&
+    al_truthy(xaAirOptLicmVarP(nth(1n, la))) &&
+    al_truthy(xaAirOptLoopKindP(xaAirOptLicmFactsOf(nth(1n, nth(1n, la)), al_vec_ref(fx, 2n)), "u8-vec")))) {
+    if (al_equal(nth(1n, la), dstop)) {
+      return sym("self");
+    } else if (al_truthy(xaAirOptLoopInvP(nth(1n, la), lp, fx))) {
+      return nth(1n, la);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Extract signed constant offset `d` when `i64` `op` is `(l.add c (i d))`, `(l.add (i d) c)` or `(l.sub c (i -d))`, else nil. */
+// local
+function xaAirOptLvU8Addk(op, c, tagP, fx) {
+  const dop = (al_truthy(xaAirOptLvI64P(op, fx)) ? xaAirOptLoopDefOp(op, fx) : "");
+  const das = xaAirOptLoopDefArgs(op, fx);
+  if ((!(xaListLen(das) === 2n))) {
+    return null;
+  } else {
+    const d0 = ((al_equal(dop, "l.add") && al_equal(nth(0n, das), c)) ? xaAirOptLoopImm(nth(1n, das)) : ((al_equal(dop, "l.add") && al_equal(nth(1n, das), c)) ? xaAirOptLoopImm(nth(0n, das)) : ((al_equal(dop, "l.sub") && al_equal(nth(0n, das), c) && numberp(xaAirOptLoopImm(nth(1n, das)))) ? (0n - xaAirOptLoopImm(nth(1n, das))) : null)));
+    if (((d0 === null) || (!numberp(d0)))) {
+      return null;
+    } else if ((!al_truthy(tagP))) {
+      return d0;
+    } else if ((al_mod(d0, 8n) === 0n)) {
+      return al_div(d0, 8n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Matches `u8-vec` saturating add `min(c + k, 255)` (`('u8-sat src k)`) or shifted-range add `(A <= c <= B) ? c + D : c`
+ * (`('u8-rng src bias lim delta)`), supporting both `src != dst` and in-place `src == dst` (`'self`).
+ */
+function xaAirOptLvMatchU8Sel(val, dstop, lp, iv, fx) {
+  const v1 = xaAirOptLvFollow1pred(val, lp, fx);
+  const trP = al_equal(xaAirOptLoopDefOp(v1, fx), "l.trunc");
+  const ta = (al_truthy(trP) ? nth(1n, xaAirOptLoopDefArgs(v1, fx)) : null);
+  const tagP = (
+    al_truthy(trP)
+      ? (
+        al_truthy(xaAirOptLvI64P(ta, fx))
+          ? (
+            al_equal(xaAirOptLoopDefOp(ta, fx), "l.sar") &&
+            al_equal(nth(1n, xaAirOptLoopDefArgs(ta, fx)), [sym("imm-i"), 3n])
+          )
+          : null
+      )
+      : null
+  );
+  const v0 = ((!al_truthy(trP)) ? null : (al_truthy(tagP) ? nth(0n, xaAirOptLoopDefArgs(ta, fx)) : ta));
+  const sa = (
+    (al_truthy(xaAirOptLvI64P(v0, fx)) && al_equal(xaAirOptLoopDefOp(v0, fx), "l.select"))
+      ? xaAirOptLoopDefArgs(v0, fx)
+      : null
+  );
+  if ((!(xaListLen(sa) === 3n))) {
+    return null;
+  } else {
+    const cop = xaAirOptLoopDefOp(nth(0n, sa), fx);
+    const cas = xaAirOptLoopDefArgs(nth(0n, sa), fx);
+    const top = nth(1n, sa);
+    const fop = nth(2n, sa);
+    const k255 = (al_truthy(tagP) ? 2040n : 255n);
+    if ((!(xaListLen(cas) === 2n))) {
+      return null;
+    } else {
+      const a0 = nth(0n, cas);
+      const a1 = nth(1n, cas);
+      const i1 = xaAirOptLoopImm(a1);
+      const i0 = xaAirOptLoopImm(a0);
+      const cx = (numberp(i1) ? a0 : (numberp(i0) ? a1 : null));
+      const ck0 = (numberp(i1) ? i1 : (numberp(i0) ? i0 : null));
+      const ncop = (
+        numberp(i1)
+          ? cop
+          : (al_equal(cop, "l.lt") ? "l.gt" : (al_equal(cop, "l.gt") ? "l.lt" : (al_equal(cop, "l.le") ? "l.ge" : (al_equal(cop, "l.ge") ? "l.le" : ""))))
+      );
+      const ck = (
+        ((ck0 === null) || (!al_truthy(tagP)))
+          ? ck0
+          : ((al_mod(ck0, 8n) === 0n) ? al_div(ck0, 8n) : null)
+      );
+      if (((!(cx === null)) &&
+        numberp(ck) &&
+        (((al_equal(ncop, "l.lt") || al_equal(ncop, "l.le")) && al_equal(xaAirOptLoopImm(fop), k255)) ||
+          ((al_equal(ncop, "l.ge") || al_equal(ncop, "l.gt")) && al_equal(xaAirOptLoopImm(top), k255))))) {
+        const dk = xaAirOptLvU8Addk(((al_equal(ncop, "l.lt") || al_equal(ncop, "l.le")) ? top : fop), cx, tagP, fx);
+        const thr = ((al_equal(ncop, "l.lt") || al_equal(ncop, "l.ge")) ? ck : (ck + 1n));
+        const base = (
+          (numberp(dk) && (dk >= 1n) && (dk <= 254n) && (thr === (256n - dk)))
+            ? xaAirOptLvU8SelBase(cx, tagP, dstop, lp, iv, fx)
+            : null
+        );
+        if ((base === null)) {
+          return null;
+        } else {
+          return [sym("u8-sat"), base, dk];
+        }
+      } else if (((!al_truthy(tagP)) &&
+        numberp(i1) &&
+        (al_equal(cop, "l.ule") || al_equal(cop, "l.ult")) &&
+        al_truthy(xaAirOptLvI64P(a0, fx)) &&
+        al_equal(xaAirOptLoopDefOp(a0, fx), "l.sub"))) {
+        const das = xaAirOptLoopDefArgs(a0, fx);
+        const bx = ((xaListLen(das) === 2n) ? nth(0n, das) : null);
+        const lo = ((xaListLen(das) === 2n) ? xaAirOptLoopImm(nth(1n, das)) : null);
+        const w = (al_equal(cop, "l.ule") ? i1 : (i1 - 1n));
+        const dk = (
+          ((!(bx === null)) && numberp(lo) && al_equal(fop, bx))
+            ? xaAirOptLvU8Addk(top, bx, null, fx)
+            : null
+        );
+        const base = (
+          (numberp(dk) &&
+            (lo >= 0n) &&
+            (lo <= 255n) &&
+            (w >= 0n) &&
+            (w <= 127n) &&
+            ((lo + w) <= 255n) &&
+            ((lo + dk) >= 0n) &&
+            ((lo + dk) <= 255n) &&
+            (((lo + w) + dk) >= 0n) &&
+            (((lo + w) + dk) <= 255n))
+            ? xaAirOptLvU8SelBase(bx, null, dstop, lp, iv, fx)
+            : null
+        );
+        if ((base === null)) {
+          return null;
+        } else {
+          return [sym("u8-rng"), base, (al_wrap((128n - lo)) & 255n), (al_wrap((w - 127n)) & 255n), (dk & 255n)];
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Materialize and broadcast a list of byte constants `ks` at `(vec i8 16)` in the preheader: `(list vscs conds ms)`. */
+function xaAirOptLvU8BcastKs(ks, vty, conds, ms, fx, acc) {
+  if ((ks === null)) {
+    return [reverse(acc), conds, ms];
+  } else {
+    const kv = xaAirOptLoopEmit(ms, "lv_uk", "i64", "l.add", [[sym("imm-i"), head(ks)], [sym("imm-i"), 0n]], fx);
+    const vb = xaAirOptLoopEmit(tail(kv), "lv_uv", vty, "v.broadcast", [[sym("imm-type"), vty], head(kv)], fx);
+    return xaAirOptLvU8BcastKs(tail(ks), vty, conds, tail(vb), fx, cons(head(vb), acc));
+  }
+}
+
+/** Preheader broadcasts for `'u8-sat` and `'u8-rng` map expressions. */
+function xaAirOptLvU8SelPrep(expr, vty, conds, ms, fx) {
+  return xaAirOptLvU8BcastKs((
+    al_eq(head(expr), sym("u8-sat"))
+      ? (() => {
+        const k = nth(2n, expr);
+        if ((k === 1n)) {
+          return [1n, 255n];
+        } else {
+          return [k, 128n, (al_wrap((126n - k)) & 255n)];
+        }
+      })()
+      : [nth(2n, expr), nth(3n, expr), nth(4n, expr)]
+  ), vty, conds, ms, fx, null);
+}
+
+/** Emit 16-byte SIMD body computation for `'u8-sat` or `'u8-rng`, returning `(list res-var nil nil ms)`. */
+function xaAirOptLvU8SelBody(expr, mdst, msrcs, vsc, off, vty, ms, fx) {
+  const lbase = (al_eq(nth(1n, expr), sym("self")) ? mdst : nth(0n, msrcs));
+  const ld = xaAirOptLoopEmit(ms, "lv_la", vty, "v.load", [[sym("imm-type"), vty], lbase, off], fx);
+  if ((al_eq(head(expr), sym("u8-sat")) && (nth(2n, expr) === 1n))) {
+    const eq = xaAirOptLoopEmit(tail(ld), "lv_eq", vty, "v.cmpeq", [head(ld), nth(1n, vsc)], fx);
+    const inc = xaAirOptLoopEmit(tail(eq), "lv_in", vty, "v.add", [head(ld), nth(0n, vsc)], fx);
+    const res = xaAirOptLoopEmit(tail(inc), "lv_vr", vty, "v.or", [head(inc), head(eq)], fx);
+    return [head(res), null, null, tail(res)];
+  } else if (al_eq(head(expr), sym("u8-sat"))) {
+    const sh = xaAirOptLoopEmit(tail(ld), "lv_sh", vty, "v.add", [head(ld), nth(1n, vsc)], fx);
+    const gt = xaAirOptLoopEmit(tail(sh), "lv_gt", vty, "v.cmpgt", [head(sh), nth(2n, vsc)], fx);
+    const inc = xaAirOptLoopEmit(tail(gt), "lv_in", vty, "v.add", [head(ld), nth(0n, vsc)], fx);
+    const res = xaAirOptLoopEmit(tail(inc), "lv_vr", vty, "v.or", [head(inc), head(gt)], fx);
+    return [head(res), null, null, tail(res)];
+  } else {
+    const sh = xaAirOptLoopEmit(tail(ld), "lv_sh", vty, "v.add", [head(ld), nth(0n, vsc)], fx);
+    const gt = xaAirOptLoopEmit(tail(sh), "lv_gt", vty, "v.cmpgt", [nth(1n, vsc), head(sh)], fx);
+    const an = xaAirOptLoopEmit(tail(gt), "lv_an", vty, "v.and", [head(gt), nth(2n, vsc)], fx);
+    const res = xaAirOptLoopEmit(tail(an), "lv_vr", vty, "v.add", [head(ld), head(an)], fx);
+    return [head(res), null, null, tail(res)];
   }
 }
 

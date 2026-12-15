@@ -844,6 +844,7 @@ private func xaAirR3sdPathOk(_ cur: Int64, _ src: Int64, _ blocks: Any?, _ idom:
         let blk = blocks[Int(cur)]
         let at = xaAirBlkAttrs(blk)
         if ((xaAirVHasAttrP(at, "loop-header")) != nil ||
+            (xaAirVHasAttrP(at, "lv-bce-fh")) != nil ||
             (xaAirVHasAttrP(at, "handler")) != nil ||
             (instTgts.index(forKey: String(xaAirBlkName(blk))) != nil)) {
             return nil

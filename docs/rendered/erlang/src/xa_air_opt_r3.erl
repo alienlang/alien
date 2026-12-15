@@ -1038,6 +1038,7 @@ xa_air_r3sd_path_ok(Cur, Src, Blocks, Idom, InstTgts, Fuel) ->
             false -> Blk = al_at(Blocks, Cur),
             At = xa_air_blk_attrs(Blk),
             case (al_truthy(xa_air_v_has_attr_p(At, "loop-header")) orelse
+                al_truthy(xa_air_v_has_attr_p(At, "lv-bce-fh")) orelse
                 al_truthy(xa_air_v_has_attr_p(At, "handler")) orelse
                 maps:is_key(al_str(xa_air_blk_name(Blk)), InstTgts)) of
                 true -> nil;

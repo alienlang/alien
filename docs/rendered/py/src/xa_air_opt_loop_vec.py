@@ -1651,11 +1651,19 @@ def xa_air_opt_lv_match_map(lp, iv, fx):
                 else None
             )
             oinv = (xa_air_opt_lv_other_inv_p(hps, 0, iv[0], ok_idxs, lp, fx) if al_truthy(each) else None)
-            e3 = (
+            e3a = (
                 xa_air_opt_lv_map_expr(nth(5, sargs), ety, kind, sc, lp, iv, fx)
                 if (al_truthy(oinv) and
                     (al_truthy(pwf_ok) or (al_truthy(inv_ok) and al_num_eq(xa_list_len(bids), 2))))
                 else None
+            )
+            e3 = (
+                xa_air_opt_lv_match_u8_sel(nth(5, sargs), dstop, lp, iv, fx)
+                if ((e3a is None) and
+                    al_equal(ety, "i8") and
+                    al_truthy(oinv) and
+                    (al_truthy(pwf_ok) or (al_truthy(inv_ok) and al_num_eq(xa_list_len(bids), 2))))
+                else e3a
             )
             expr = (
                 xa_air_opt_lv_mmt_expr(nth(5, sargs), ety, kind, sc, lp, iv, fx)
@@ -2004,6 +2012,11 @@ def xa_air_opt_lv_expr_vecs(expr):
         return xa_air_opt_lv_fused_bases(nth(2, expr), None)
     elif al_eq(head(expr), sym("mmt")):
         return xa_air_ipa_fwd_names(xa_air_opt_lv_mmt_leaves(nth(1, expr), sym("vec"), None), None)
+    elif (al_eq(head(expr), sym("u8-sat")) or al_eq(head(expr), sym("u8-rng"))):
+        if al_eq(nth(1, expr), sym("self")):
+            return None
+        else:
+            return [nth(1, expr)]
     else:
         l0 = nth(2, expr)
         l1 = nth(3, expr)
@@ -2389,11 +2402,7 @@ def xa_air_opt_lv_emit_map_w2(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, 
     vty = [sym("vec"), ety, lanes]
     expr = spec[7]
     ovf_k = xa_air_opt_lv_map_ovf_kind(ety, expr)
-    scp = (
-        xa_air_opt_lv_fused_broadcasts(nth(2, expr), vty, lp, fx, dk[2], conds, ms, None)
-        if al_eq(head(expr), sym("fused"))
-        else xa_air_opt_lv_map_prep_sc(ety, vty, expr, lp, fx, dk[2], conds, ms)
-    )
+    scp = (xa_air_opt_lv_fused_broadcasts(nth(2, expr), vty, lp, fx, dk[2], conds, ms, None) if al_eq(head(expr), sym("fused")) else (xa_air_opt_lv_u8_sel_prep(expr, vty, conds, ms, fx) if (al_eq(head(expr), sym("u8-sat")) or al_eq(head(expr), sym("u8-rng"))) else xa_air_opt_lv_map_prep_sc(ety, vty, expr, lp, fx, dk[2], conds, ms)))
     if (scp is None):
         return None
     else:
@@ -2568,7 +2577,7 @@ def xa_air_opt_lv_map_body(vb_nm, vh_nm, hvars, evars, xv, mdst, msrcs, vsc, v32
     lanes = spec[3]
     off = xa_air_opt_lv_byte_off(xv, iv, sc, 11, ms0, fx)
     expr = spec[7]
-    comp = (None if al_eq(head(expr), sym("fused")) else ((
+    comp = (None if al_eq(head(expr), sym("fused")) else (xa_air_opt_lv_u8_sel_body(expr, mdst, msrcs, vsc, head(off), vty, tail(off), fx) if (al_eq(head(expr), sym("u8-sat")) or al_eq(head(expr), sym("u8-rng"))) else ((
         lambda la:
             (
                 lambda lb:
@@ -2633,7 +2642,7 @@ def xa_air_opt_lv_map_body(vb_nm, vh_nm, hvars, evars, xv, mdst, msrcs, vsc, v32
                             else cons(vsc, tail(off))
                         ))
             )(nth(3, expr))
-    )(nth(2, expr))))
+    )(nth(2, expr)))))
     ms1 = (
         xa_air_opt_lv_fused_map_store(expr, msrcs, vsc, mdst, off, vty, fx)
         if (comp is None)

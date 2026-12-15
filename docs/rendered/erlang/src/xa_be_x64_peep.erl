@@ -5451,7 +5451,9 @@ xa_be_x64_pp_try_r25_26(Ins, Op, R1, LtM, LposM, CurI, NoMvRetP) ->
                         (is_list(R1) andalso R1 =/= []) andalso
                         (al_car(R1) =:= [51]) andalso
                         al_pairp(al_cdr(R1)) andalso
-                        (al_car(al_car(al_cdr(R1))) =:= 0)) of
+                        (al_car(al_car(al_cdr(R1))) =:= 0) andalso
+                        (not ((not (LposM =:= nil orelse LposM =:= [])) andalso
+                            maps:is_key(al_nth(1, al_car(al_cdr(R1))), al_cdr(LposM))))) of
                         true -> al_cons([Ins], al_cdr(R1));
                         false -> case ((Op =:= 22) andalso
                             (al_nth(1, Ins) =:= al_nth(2, Ins)) andalso

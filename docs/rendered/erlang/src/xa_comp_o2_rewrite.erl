@@ -4235,10 +4235,10 @@ xa_air_r1_lh_edges_score(Edges, Pi, Pnm, DefM, Cancel, NonSelf) ->
             end
     end.
 
-%% Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`.
+%% Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`.
 % local
-% -spec xa_air_r1_lh_buse_insts(list(), integer(), integer(), any(), any(), integer(), integer()) -> any().
-xa_air_r1_lh_buse_insts(Insts, I, N, Bmap, IsCold, Sc, Bc) ->
+% -spec xa_air_r1_lh_buse_insts(list(), integer(), integer(), any(), any(), any(), integer(), integer()) -> any().
+xa_air_r1_lh_buse_insts(Insts, I, N, Bmap, IsCold, IsLv, Sc, Bc) ->
     case (I >= N) of
         true -> al_cons(Sc, Bc);
         false ->
@@ -4247,37 +4247,50 @@ xa_air_r1_lh_buse_insts(Insts, I, N, Bmap, IsCold, Sc, Bc) ->
             As = xa_air_inst_args(Ins),
             Hit = xa_air_sbb_ops_uses_any_p(As, Bmap),
             case (not al_truthy(Hit)) of
-                true -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, Sc, Bc);
+                true -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, IsLv, Sc, Bc);
                 false -> case ((Op =:= "l.sar") andalso
                     (xa_list_len(As) =:= 2) andalso
                     (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i') andalso
                     (xa_air_v_op_arg1(al_nth(1, As)) =:= 3)) of
-                    true -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, al_wrap((Sc + 1)), Bc);
+                    true -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, IsLv, al_wrap((Sc + 1)), Bc);
                     false -> case (al_truthy(xa_air_s3_cmp_op_p(Op)) orelse (Op =:= "l.and") orelse al_truthy(IsCold)) of
-                        true -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, Sc, Bc);
-                        false -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, Sc, al_wrap((Bc + 1)))
+                        true -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, IsLv, Sc, Bc);
+                        false -> case (al_truthy(IsLv) andalso
+                            ((Op =:= "l.add") orelse (Op =:= "l.sub")) andalso
+                            (xa_list_len(As) =:= 2) andalso
+                            (((xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i') andalso
+                                    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(1, As)))) andalso
+                                    ((xa_air_v_op_arg1(al_nth(1, As)) band 7) =:= 0)) orelse
+                                ((Op =:= "l.add") andalso
+                                    (xa_air_v_op_tag(al_nth(0, As)) =:= 'imm-i') andalso
+                                    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(0, As)))) andalso
+                                    ((xa_air_v_op_arg1(al_nth(0, As)) band 7) =:= 0)))) of
+                            true -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, IsLv, Sc, Bc);
+                            false -> xa_air_r1_lh_buse_insts(Insts, al_wrap((I + 1)), N, Bmap, IsCold, IsLv, Sc, al_wrap((Bc + 1)))
+                        end
                     end
                 end
             end
     end.
 
+%% Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators.
 % local
-% -spec xa_air_r1_lh_buse_blks(list(), integer(), integer(), any(), integer(), integer()) -> any().
-xa_air_r1_lh_buse_blks(Blocks, B, Nb, Bmap, Sc, Bc) ->
+% -spec xa_air_r1_lh_buse_blks(list(), integer(), integer(), any(), any(), integer(), integer()) -> any().
+xa_air_r1_lh_buse_blks(Blocks, B, Nb, Bmap, IsLv, Sc, Bc) ->
     case (B >= Nb) of
         true -> al_cons(Sc, Bc);
         false ->
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
             IsC = xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "cold"),
-            R = xa_air_r1_lh_buse_insts(Insts, 0, al_len(Insts), Bmap, IsC, Sc, Bc),
+            R = xa_air_r1_lh_buse_insts(Insts, 0, al_len(Insts), Bmap, IsC, IsLv, Sc, Bc),
             Tm = xa_air_blk_term(Blk),
             Bc1 = case ((not (Tm =:= nil orelse Tm =:= [])) andalso
                 al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(Tm), Bmap))) of
                 true -> al_wrap((al_cdr(R) + 2));
                 false -> al_cdr(R)
             end,
-            xa_air_r1_lh_buse_blks(Blocks, al_wrap((B + 1)), Nb, Bmap, al_car(R), Bc1)
+            xa_air_r1_lh_buse_blks(Blocks, al_wrap((B + 1)), Nb, Bmap, IsLv, al_car(R), Bc1)
     end.
 
 %% Emit `(l.sar (l.val.bits arg) 3)` (or `(l.sar w 3)` / `(i K)`) at end of predecessor block for edge arg `a`.
@@ -4628,15 +4641,15 @@ xa_air_r1_lh_close(Blocks, Nb, Hnm, CandM, Fuel) ->
 
 %% Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate).
 % local
-% -spec xa_air_r1_lh_group_prof(list(), integer(), any(), any(), any(), any(), any(), integer(), boolean()) -> any().
-xa_air_r1_lh_group_prof(Blocks, Nb, Hnm, Ks, CandM, Edges, DefM, TotGain, OkAll) ->
+% -spec xa_air_r1_lh_group_prof(list(), integer(), any(), any(), any(), any(), any(), any(), integer(), boolean()) -> any().
+xa_air_r1_lh_group_prof(Blocks, Nb, Hnm, Ks, CandM, Edges, DefM, IsLv, TotGain, OkAll) ->
     case ((Ks =:= nil orelse Ks =:= []) orelse (not al_truthy(OkAll))) of
         true -> case al_truthy(OkAll) of true -> (TotGain >= 1); false -> nil end;
         false ->
             Pi = al_car(Ks),
             Pnm = maps:get(Pi, CandM, nil),
             Chk = xa_air_r1_lh_check_p(Blocks, 0, Nb, Pnm, Hnm, CandM, #{}),
-            Bu = xa_air_r1_lh_buse_blks(Blocks, 0, Nb, al_cdr(Chk), 0, 0),
+            Bu = xa_air_r1_lh_buse_blks(Blocks, 0, Nb, al_cdr(Chk), IsLv, 0, 0),
             Sc = al_car(Bu),
             Bc = al_cdr(Bu),
             Es = xa_air_r1_lh_edges_score(Edges, Pi, Pnm, DefM, 0, 0),
@@ -4654,11 +4667,13 @@ xa_air_r1_lh_group_prof(Blocks, Nb, Hnm, Ks, CandM, Edges, DefM, TotGain, OkAll)
                 CandM,
                 Edges,
                 DefM,
+                IsLv,
                 al_wrap((TotGain + Gain)),
                 case al_truthy(OkAll) of true -> POk; false -> nil end
             )
     end.
 
+%% Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`.
 % local
 xa_air_r1_lh_build_rmaps(Ks, CandM, Vt, Taken, Rmap, Pmap) ->
     case (Ks =:= nil orelse Ks =:= []) of
@@ -4677,6 +4692,7 @@ xa_air_r1_lh_build_rmaps(Ks, CandM, Vt, Taken, Rmap, Pmap) ->
             )
     end.
 
+%% Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 % local
 % -spec xa_air_r1_lh_scan(list(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_r1_lh_scan(Blocks, B, Nb, InM, DefM, Vt) ->
@@ -4686,18 +4702,19 @@ xa_air_r1_lh_scan(Blocks, B, Nb, InM, DefM, Vt) ->
             Blk = al_at(Blocks, B),
             Ps = xa_air_blk_params(Blk),
             Es = maps:get(B, InM, nil),
+            IsLv = xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "lv-bce-fh"),
             case ((B =:= 0) orelse
                 (Ps =:= nil orelse Ps =:= []) orelse
                 (Es =:= nil orelse Es =:= []) orelse
                 (Es =:= sw) orelse
-                (not al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "loop-header")))) of
+                (not (al_truthy(IsLv) orelse al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Blk), "loop-header"))))) of
                 true -> xa_air_r1_lh_scan(Blocks, al_wrap((B + 1)), Nb, InM, DefM, Vt);
                 false ->
                     Hnm = xa_air_blk_name(Blk),
                     C0 = xa_air_r1_lh_fix_slots(Ps, 0, Vt, #{}),
                     Cm = xa_air_r1_lh_close(Blocks, Nb, Hnm, C0, al_wrap((al_len(C0) + 1))),
                     case ((al_len(Cm) > 0) andalso
-                        al_truthy(xa_air_r1_lh_group_prof(Blocks, Nb, Hnm, maps:keys(Cm), Cm, Es, DefM, 0, true))) of
+                        al_truthy(xa_air_r1_lh_group_prof(Blocks, Nb, Hnm, maps:keys(Cm), Cm, Es, DefM, IsLv, 0, true))) of
                         true ->
                             Rm = xa_air_r1_lh_build_rmaps(maps:keys(Cm), Cm, Vt, #{}, #{}, #{}),
                             [B, Hnm, al_car(Rm), al_cdr(Rm)];
@@ -4889,13 +4906,19 @@ xa_air_r1_lca_blks(Blocks, B, Nb, Lm, Idom) ->
             xa_air_r1_lca_blks(Blocks, al_wrap((B + 1)), Nb, Lm2, Idom)
     end.
 
+%% Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
 % local
 % -spec xa_air_r1_lh_set(list(), integer(), integer(), any()) -> any().
 xa_air_r1_lh_set(Blocks, B, Nb, M) ->
     case (B >= Nb) of
         true -> M;
         false ->
-            IsLh = xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(Blocks, B)), "loop-header"),
+            At = xa_air_blk_attrs(al_at(Blocks, B)),
+            IsLh = case xa_air_opt_licm_tag_p(At, "loop-header") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_opt_licm_tag_p(At, "lv-bce-fh")
+            end,
             xa_air_r1_lh_set(
                 Blocks,
                 al_wrap((B + 1)),
