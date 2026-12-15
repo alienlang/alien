@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -143,449 +143,79 @@ def xa_op_id_bad(op: str) -> int:
 def xa_x64_mir_unknown_err(op):
     raise RuntimeError(("Unknown x86-64 MIR opcode: " + str(op)))
 
-# Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
-def xa_op_id_a(op: str) -> int:
-    if al_equal(op, "add-ri"):
-        return 11
-    elif al_equal(op, "add32-ri"):
-        return 266
-    elif al_equal(op, "add-rr"):
-        return 23
-    elif al_equal(op, "and-ri"):
-        return 31
-    elif al_equal(op, "and-rr"):
-        return 26
-    elif al_equal(op, "adc-rr"):
-        return 29
-    elif al_equal(op, "ascii"):
-        return 48
-    elif al_equal(op, "align8"):
-        return 50
-    elif al_equal(op, "align16"):
-        return 51
-    elif al_equal(op, "align32"):
-        return 191
-    elif al_equal(op, "align64"):
-        return 267
-    elif al_equal(op, "addsd-xx"):
-        return 86
-    elif al_equal(op, "addpd-xx"):
-        return 99
-    elif al_equal(op, "addss-xx"):
-        return 118
-    elif al_equal(op, "addps-xx"):
-        return 169
+# Parse unsigned decimal integer in `s[i..end)`.
+# local
+def xa_op_id_uint(s, i, end, acc):
+    if (i >= end):
+        return acc
+    else:
+        return xa_op_id_uint(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+
+# Look up `op` in `|op:id|` flat string table, returning opcode id or -1 if absent.
+# local
+def xa_op_id_str_get(op: str, tbl: str) -> int:
+    if ((string_find(op, "|", 0) >= 0) or (string_find(op, ":", 0) >= 0)):
+        return -1
+    else:
+        pos = string_find(tbl, ("|" + op + ":"), 0)
+        if (pos < 0):
+            return -1
+        else:
+            a0 = al_wrap((pos + al_wrap((al_len(op) + 2))))
+            e0 = string_find(tbl, "|", a0)
+            return xa_op_id_uint(tbl, a0, e0, 0)
+
+# Look up `op` in flat string table `tbl` or trap via `xa-op-id-bad`.
+# local
+def xa_op_id_str(op: str, tbl: str) -> int:
+    id = xa_op_id_str_get(op, tbl)
+    if (id >= 0):
+        return id
     else:
         return xa_op_id_bad(op)
+
+# Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+def xa_op_id_a(op: str) -> int:
+    return xa_op_id_str(op, "|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|")
 
 # Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
 def xa_op_id_c(op: str) -> int:
-    if al_equal(op, "cmp-ri"):
-        return 10
-    elif al_equal(op, "cmp-rr"):
-        return 22
-    elif al_equal(op, "call"):
-        return 9
-    elif al_equal(op, "call-r"):
-        return 59
-    elif al_equal(op, "cpuid"):
-        return 103
-    elif al_equal(op, "cqo"):
-        return 52
-    elif al_equal(op, "cmovcc"):
-        return 76
-    elif al_equal(op, "cvtsi2sd-xr"):
-        return 92
-    elif al_equal(op, "cvttsd2si-rx"):
-        return 93
-    elif al_equal(op, "cvtss2sd-xx"):
-        return 116
-    elif al_equal(op, "cvtsd2ss-xx"):
-        return 117
-    elif al_equal(op, "cmpps-xxi"):
-        return 223
-    else:
-        return xa_op_id_bad(op)
+    return xa_op_id_str(op, "|cmp-ri:10|cmp-rr:22|call:9|call-r:59|cpuid:103|cqo:52|cmovcc:76|cvtsi2sd-xr:92|cvttsd2si-rx:93|cvtss2sd-xx:116|cvtsd2ss-xx:117|cmpps-xxi:223|")
 
 # Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
 def xa_op_id_m(op: str) -> int:
-    if al_equal(op, "mov-rr"):
-        return 1
-    elif al_equal(op, "mov-rm"):
-        return 2
-    elif al_equal(op, "mov-mr"):
-        return 3
-    elif al_equal(op, "mov-ri"):
-        return 4
-    elif al_equal(op, "mov-rrip"):
-        return 16
-    elif al_equal(op, "mov-ripr"):
-        return 17
-    elif al_equal(op, "mov-mr8"):
-        return 39
-    elif al_equal(op, "movzx-rm8"):
-        return 38
-    elif al_equal(op, "movzx-rx8"):
-        return 40
-    elif al_equal(op, "mov-xr8"):
-        return 41
-    elif al_equal(op, "mov-rx32"):
-        return 42
+    id = xa_op_id_str_get(op, "|mov-rr:1|mov-rm:2|mov-mr:3|mov-ri:4|mov-rrip:16|mov-ripr:17|mov-mr8:39|movzx-rm8:38|movzx-rx8:40|mov-xr8:41|mov-rx32:42|")
+    if (id >= 0):
+        return id
     else:
         return xa_op_id_m2(op)
 
 # Map extended 'm'-prefixed IR mnemonics (indexed/32-bit/16-bit/TLS/SSE/mul) to opcode IDs.
 def xa_op_id_m2(op: str) -> int:
-    if al_equal(op, "mov-xr32"):
-        return 43
-    elif al_equal(op, "mov-rx64"):
-        return 44
-    elif al_equal(op, "mov-xr64"):
-        return 45
-    elif al_equal(op, "mov-rr32"):
-        return 56
-    elif al_equal(op, "mov-rgs"):
-        return 70
-    elif al_equal(op, "mov-gsr"):
-        return 71
-    elif al_equal(op, "mul-r"):
-        return 63
-    elif al_equal(op, "movq-xr"):
-        return 79
-    elif al_equal(op, "movq-rx"):
-        return 80
-    elif al_equal(op, "movdqu-xm"):
-        return 81
-    elif al_equal(op, "mulsd-xx"):
-        return 88
-    elif al_equal(op, "minsd-xx"):
-        return 184
-    elif al_equal(op, "maxsd-xx"):
-        return 185
-    elif al_equal(op, "minps-xx"):
-        return 200
-    elif al_equal(op, "minpd-xx"):
-        return 201
-    elif al_equal(op, "maxps-xx"):
-        return 202
-    elif al_equal(op, "maxpd-xx"):
-        return 203
-    elif al_equal(op, "mulpd-xx"):
-        return 100
-    elif al_equal(op, "movsd-xx"):
-        return 94
-    elif al_equal(op, "movsd-xm"):
-        return 95
-    elif al_equal(op, "movsd-mx"):
-        return 96
-    elif al_equal(op, "movupd-xm"):
-        return 97
-    elif al_equal(op, "movupd-mx"):
-        return 98
-    elif al_equal(op, "movss-xm"):
-        return 114
-    elif al_equal(op, "movss-mx"):
-        return 115
-    elif al_equal(op, "mulss-xx"):
-        return 119
-    elif al_equal(op, "mulps-xx"):
-        return 170
-    elif al_equal(op, "movsxd-rx32"):
-        return 120
-    elif al_equal(op, "mov-rm32"):
-        return 135
-    elif al_equal(op, "movsxd-rm32"):
-        return 261
-    elif al_equal(op, "bt-rr"):
-        return 263
-    elif al_equal(op, "mov-mr32"):
-        return 136
-    elif al_equal(op, "movzx-rb"):
-        return 141
-    elif al_equal(op, "mov-mi64"):
-        return 142
-    elif al_equal(op, "movsx-rm16"):
-        return 143
-    elif al_equal(op, "movzx-rm16"):
-        return 245
-    elif al_equal(op, "movzx-rx16"):
-        return 246
-    elif al_equal(op, "mov-rx32-1"):
-        return 247
-    elif al_equal(op, "mov-xr32-1"):
-        return 248
-    elif al_equal(op, "mov-mr16"):
-        return 144
-    elif al_equal(op, "movsx-rr"):
-        return 145
-    elif al_equal(op, "mov-gsi64"):
-        return 150
-    elif al_equal(op, "movdqu-mx"):
-        return 151
-    elif al_equal(op, "movdqa-xx"):
-        return 152
-    elif al_equal(op, "movdqu-xrip"):
-        return 180
-    else:
-        return xa_op_id_bad(op)
+    return xa_op_id_str(op, "|mov-xr32:43|mov-rx64:44|mov-xr64:45|mov-rr32:56|mov-rgs:70|mov-gsr:71|mul-r:63|movq-xr:79|movq-rx:80|movdqu-xm:81|mulsd-xx:88|minsd-xx:184|maxsd-xx:185|minps-xx:200|minpd-xx:201|maxps-xx:202|maxpd-xx:203|mulpd-xx:100|movsd-xx:94|movsd-xm:95|movsd-mx:96|movupd-xm:97|movupd-mx:98|movss-xm:114|movss-mx:115|mulss-xx:119|mulps-xx:170|movsxd-rx32:120|mov-rm32:135|movsxd-rm32:261|bt-rr:263|mov-mr32:136|movzx-rb:141|mov-mi64:142|movsx-rm16:143|movzx-rm16:245|movzx-rx16:246|mov-rx32-1:247|mov-xr32-1:248|mov-mr16:144|movsx-rr:145|mov-gsi64:150|movdqu-mx:151|movdqa-xx:152|movdqu-xrip:180|")
 
 # Map 'p'-prefixed IR mnemonics (push/pop/popcnt/pause/SSE/SSSE3 packed ops) to dense opcode IDs.
 def xa_op_id_p(op: str) -> int:
-    if al_equal(op, "push"):
-        return 18
-    elif al_equal(op, "pop"):
-        return 19
-    elif al_equal(op, "push-i"):
-        return 20
-    elif al_equal(op, "popcnt-rr"):
-        return 69
-    elif al_equal(op, "pause"):
-        return 75
-    elif al_equal(op, "pcmpeqb-xx"):
-        return 82
-    elif al_equal(op, "por-xx"):
-        return 83
-    elif al_equal(op, "pmovmskb-rx"):
-        return 84
-    elif al_equal(op, "punpcklqdq-xx"):
-        return 85
-    elif al_equal(op, "punpckhqdq-xx"):
-        return 153
-    elif al_equal(op, "paddd-xx"):
-        return 154
-    elif al_equal(op, "paddb-xx"):
-        return 179
-    elif al_equal(op, "pcmpgtb-xx"):
-        return 181
-    elif al_equal(op, "paddq-xx"):
-        return 192
-    elif al_equal(op, "psubq-xx"):
-        return 193
-    elif al_equal(op, "pand-xx"):
-        return 195
-    elif al_equal(op, "psubd-xx"):
-        return 199
-    elif al_equal(op, "pcmpgtd-xx"):
-        return 204
-    elif al_equal(op, "pmuludq-xx"):
-        return 205
-    elif al_equal(op, "punpckldq-xx"):
-        return 206
-    elif al_equal(op, "pshufd-xxi"):
-        return 155
-    elif al_equal(op, "pshufb-xx"):
-        return 156
-    elif al_equal(op, "palignr-xxi"):
-        return 157
-    elif al_equal(op, "pxor-xx"):
-        return 168
-    elif al_equal(op, "pmaddwd-xx"):
-        return 217
-    elif al_equal(op, "punpcklbw-xx"):
-        return 218
-    elif al_equal(op, "punpckhbw-xx"):
-        return 219
-    elif al_equal(op, "psraw-xi"):
-        return 220
-    elif al_equal(op, "packssdw-xx"):
-        return 222
-    elif al_equal(op, "pandn-xx"):
-        return 224
-    else:
-        return xa_op_id_bad(op)
+    return xa_op_id_str(op, "|push:18|pop:19|push-i:20|popcnt-rr:69|pause:75|pcmpeqb-xx:82|por-xx:83|pmovmskb-rx:84|punpcklqdq-xx:85|punpckhqdq-xx:153|paddd-xx:154|paddb-xx:179|pcmpgtb-xx:181|paddq-xx:192|psubq-xx:193|pand-xx:195|psubd-xx:199|pcmpgtd-xx:204|pmuludq-xx:205|punpckldq-xx:206|pshufd-xxi:155|pshufb-xx:156|palignr-xxi:157|pxor-xx:168|pmaddwd-xx:217|punpcklbw-xx:218|punpckhbw-xx:219|psraw-xi:220|packssdw-xx:222|pandn-xx:224|")
 
 # Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 def xa_op_id_s(op: str) -> int:
-    if al_equal(op, "sub-ri"):
-        return 12
-    elif al_equal(op, "sub-rr"):
-        return 24
-    elif al_equal(op, "sbb-rr"):
-        return 30
-    elif al_equal(op, "shl-ri"):
-        return 34
-    elif al_equal(op, "shr-ri"):
-        return 35
-    elif al_equal(op, "sar-ri"):
-        return 36
-    elif al_equal(op, "syscall"):
-        return 53
-    elif al_equal(op, "shl-rcl"):
-        return 57
-    elif al_equal(op, "shr-rcl"):
-        return 58
-    elif al_equal(op, "sar-rcl"):
-        return 67
-    elif al_equal(op, "subsd-xx"):
-        return 87
-    elif al_equal(op, "subpd-xx"):
-        return 194
-    elif al_equal(op, "subps-xx"):
-        return 198
-    elif al_equal(op, "sqrtsd-xx"):
-        return 90
-    elif al_equal(op, "sqrtpd-xx"):
-        return 209
-    elif al_equal(op, "setcc"):
-        return 140
-    elif al_equal(op, "sha256rnds2-xx"):
-        return 158
-    elif al_equal(op, "sha256msg1-xx"):
-        return 159
-    elif al_equal(op, "sha256msg2-xx"):
-        return 160
-    elif al_equal(op, "sha1rnds4-xxi"):
-        return 239
-    elif al_equal(op, "sha1nexte-xx"):
-        return 240
-    elif al_equal(op, "sha1msg1-xx"):
-        return 241
-    elif al_equal(op, "sha1msg2-xx"):
-        return 242
-    elif al_equal(op, "shufps-xxi"):
-        return 221
-    else:
-        return xa_op_id_bad(op)
+    return xa_op_id_str(op, "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|")
 
 # Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
 def xa_op_id_v(op: str) -> int:
-    if al_equal(op, "vzeroupper"):
-        return 105
-    elif al_equal(op, "vmovupd-ym"):
-        return 106
-    elif al_equal(op, "vmovupd-my"):
-        return 107
-    elif al_equal(op, "vaddpd-yyy"):
-        return 108
-    elif al_equal(op, "vmulpd-yyy"):
-        return 109
-    elif al_equal(op, "vfmadd231pd-yyy"):
-        return 110
-    elif al_equal(op, "vfmadd231sd-xxx"):
-        return 161
-    elif al_equal(op, "vbroadcastsd-ym"):
-        return 111
-    elif al_equal(op, "vextractf128-xyi"):
-        return 112
-    elif al_equal(op, "vpxor-yyy"):
-        return 113
-    elif al_equal(op, "vsubpd-yyy"):
-        return 212
-    elif al_equal(op, "vdivpd-yyy"):
-        return 213
-    elif al_equal(op, "vsqrtpd-yy"):
-        return 214
-    elif al_equal(op, "vfnmadd231sd-xxx"):
-        return 215
-    elif al_equal(op, "vfnmadd231ss-xxx"):
-        return 216
-    elif al_equal(op, "vcvtph2ps-xx"):
-        return 225
-    elif al_equal(op, "vcvtps2ph-xxi"):
-        return 226
+    id = xa_op_id_str_get(op, "|vzeroupper:105|vmovupd-ym:106|vmovupd-my:107|vaddpd-yyy:108|vmulpd-yyy:109|vfmadd231pd-yyy:110|vfmadd231sd-xxx:161|vbroadcastsd-ym:111|vextractf128-xyi:112|vpxor-yyy:113|vsubpd-yyy:212|vdivpd-yyy:213|vsqrtpd-yy:214|vfnmadd231sd-xxx:215|vfnmadd231ss-xxx:216|vcvtph2ps-xx:225|vcvtps2ph-xxi:226|")
+    if (id >= 0):
+        return id
     else:
         return xa_op_id_v2(op)
 
 # Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
 def xa_op_id_v2(op: str) -> int:
-    if al_equal(op, "vmovups-ym"):
-        return 121
-    elif al_equal(op, "vmovups-my"):
-        return 122
-    elif al_equal(op, "vaddps-yyy"):
-        return 123
-    elif al_equal(op, "vmulps-yyy"):
-        return 124
-    elif al_equal(op, "vfmadd231ps-yyy"):
-        return 125
-    elif al_equal(op, "vfmadd231ss-xxx"):
-        return 162
-    elif al_equal(op, "vbroadcastss-ym"):
-        return 126
-    elif al_equal(op, "vmovdqu-ym"):
-        return 127
-    elif al_equal(op, "vmovdqu-my"):
-        return 128
-    elif al_equal(op, "vpaddd-yyy"):
-        return 129
-    elif al_equal(op, "vpmulld-yyy"):
-        return 130
-    elif al_equal(op, "vpcmpeqb-yyy"):
-        return 131
-    elif al_equal(op, "vpmovmskb-ry"):
-        return 132
-    elif al_equal(op, "vpbroadcastb-yx"):
-        return 133
-    elif al_equal(op, "vcvtps2pd-ym"):
-        return 134
-    elif al_equal(op, "vmovapd-yy"):
-        return 164
-    elif al_equal(op, "vbroadcastsd-yx"):
-        return 165
-    elif al_equal(op, "vbroadcastss-yx"):
-        return 166
-    elif al_equal(op, "vcvtps2pd-yx"):
-        return 167
-    elif al_equal(op, "vpmovsxdq-ym"):
-        return 171
-    elif al_equal(op, "vpaddq-yyy"):
-        return 172
-    elif al_equal(op, "vpmovsxdq-yx"):
-        return 173
-    elif al_equal(op, "vpor-yyy"):
-        return 174
-    elif al_equal(op, "vfmadd213pd-yyy"):
-        return 175
-    elif al_equal(op, "vfmadd213ps-yyy"):
-        return 176
-    elif al_equal(op, "vpsubq-yyy"):
-        return 249
-    elif al_equal(op, "vpand-yyy"):
-        return 250
-    elif al_equal(op, "vpmuludq-yyy"):
-        return 251
-    elif al_equal(op, "vpunpcklqdq-yyy"):
-        return 252
-    elif al_equal(op, "vpsrlq-yyi"):
-        return 253
-    elif al_equal(op, "vpsllq-yyi"):
-        return 254
-    elif al_equal(op, "vpshufd-yyi"):
-        return 255
-    elif al_equal(op, "vpbroadcastq-yx"):
-        return 256
-    elif al_equal(op, "vinserti128-yyxi"):
-        return 257
-    elif al_equal(op, "vextracti128-xyi"):
-        return 258
-    elif al_equal(op, "vmovq-xr"):
-        return 259
-    elif al_equal(op, "vmovq-rx"):
-        return 260
-    elif al_equal(op, "vpmullq-yyy"):
-        return 264
-    elif al_equal(op, "vprolq-yyi"):
-        return 265
-    elif al_equal(op, "vpcmpgtb-yyy"):
-        return 268
-    elif al_equal(op, "vpcmpgtd-yyy"):
-        return 269
-    elif al_equal(op, "vcmppd-yyyi"):
-        return 270
-    elif al_equal(op, "vmovmskps-ry"):
-        return 271
-    elif al_equal(op, "vmovmskpd-ry"):
-        return 272
-    elif al_equal(op, "vpsubd-yyy"):
-        return 273
-    elif al_equal(op, "vpsrld-yyi"):
-        return 274
-    elif al_equal(op, "vpslld-yyi"):
-        return 275
-    elif al_equal(op, "vpblendd-yyyi"):
+    if al_equal(op, "vpblendd-yyyi"):
         return 276
     else:
-        return xa_op_id_bad(op)
+        return xa_op_id_str(op, "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|")
 
 # Dispatch an IR mnemonic string (or passthrough integer ID) by first byte to its numeric opcode.
 def xa_op_id(op) -> int:
@@ -598,29 +228,11 @@ def xa_op_id(op) -> int:
         if al_equal(__xar_case_k, 97):
             return xa_op_id_a(op)
         elif al_equal(__xar_case_k, 98):
-            if al_equal(op, "bsf-rr"):
-                return 78
-            elif al_equal(op, "bsr-rr"):
-                return 139
-            elif al_equal(op, "bswap32"):
-                return 138
-            elif al_equal(op, "bswap64"):
-                return 207
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|bsf-rr:78|bsr-rr:139|bswap32:138|bswap64:207|")
         elif al_equal(__xar_case_k, 99):
             return xa_op_id_c(op)
         elif al_equal(__xar_case_k, 100):
-            if al_equal(op, "div-r"):
-                return 65
-            elif al_equal(op, "div-r32"):
-                return 238
-            elif al_equal(op, "divsd-xx"):
-                return 89
-            elif al_equal(op, "divpd-xx"):
-                return 208
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|div-r:65|div-r32:238|divsd-xx:89|divpd-xx:208|")
         elif al_equal(__xar_case_k, 102):
             if al_equal(op, "fence"):
                 return 186
@@ -632,52 +244,11 @@ def xa_op_id(op) -> int:
             else:
                 return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 105):
-            if al_equal(op, "imul-rr"):
-                return 37
-            elif al_equal(op, "imul-r"):
-                return 64
-            elif al_equal(op, "idiv-r"):
-                return 66
-            elif al_equal(op, "imul-rri"):
-                return 77
-            elif al_equal(op, "in-al-dx"):
-                return 227
-            elif al_equal(op, "in-ax-dx"):
-                return 228
-            elif al_equal(op, "in-eax-dx"):
-                return 229
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|")
         elif al_equal(__xar_case_k, 106):
-            if al_equal(op, "jcc"):
-                return 5
-            elif al_equal(op, "jcc-s"):
-                return 6
-            elif al_equal(op, "jmp"):
-                return 7
-            elif al_equal(op, "jmp-s"):
-                return 8
-            elif al_equal(op, "jmp-r"):
-                return 60
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|")
         elif al_equal(__xar_case_k, 108):
-            if al_equal(op, "label"):
-                return 0
-            elif al_equal(op, "lea-rm"):
-                return 14
-            elif al_equal(op, "lea-rip"):
-                return 15
-            elif al_equal(op, "lea-sib"):
-                return 148
-            elif al_equal(op, "lock-xadd-mr"):
-                return 72
-            elif al_equal(op, "lock-xchg-mr"):
-                return 73
-            elif al_equal(op, "lock-cmpxchg-mr"):
-                return 74
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|label:0|lea-rm:14|lea-rip:15|lea-sib:148|lock-xadd-mr:72|lock-xchg-mr:73|lock-cmpxchg-mr:74|")
         elif al_equal(__xar_case_k, 109):
             return xa_op_id_m(op)
         elif al_equal(__xar_case_k, 110):
@@ -688,18 +259,7 @@ def xa_op_id(op) -> int:
             else:
                 return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 111):
-            if al_equal(op, "or-rr"):
-                return 25
-            elif al_equal(op, "or-ri"):
-                return 32
-            elif al_equal(op, "out-dx-al"):
-                return 230
-            elif al_equal(op, "out-dx-ax"):
-                return 231
-            elif al_equal(op, "out-dx-eax"):
-                return 232
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|or-rr:25|or-ri:32|out-dx-al:230|out-dx-ax:231|out-dx-eax:232|")
         elif al_equal(__xar_case_k, 112):
             return xa_op_id_p(op)
         elif al_equal(__xar_case_k, 113):
@@ -710,34 +270,7 @@ def xa_op_id(op) -> int:
             else:
                 return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 114):
-            if al_equal(op, "ret"):
-                return 21
-            elif al_equal(op, "rep-movsb"):
-                return 54
-            elif al_equal(op, "rep-movsq"):
-                return 55
-            elif al_equal(op, "rep-stosb"):
-                return 243
-            elif al_equal(op, "rep-stosq"):
-                return 244
-            elif al_equal(op, "rdtsc"):
-                return 68
-            elif al_equal(op, "ror-ri32"):
-                return 137
-            elif al_equal(op, "ror-ri64"):
-                return 183
-            elif al_equal(op, "rdgsbase"):
-                return 177
-            elif al_equal(op, "rdmsr"):
-                return 233
-            elif al_equal(op, "rdrand-r"):
-                return 235
-            elif al_equal(op, "rdseed-r"):
-                return 236
-            elif al_equal(op, "roundsd-xxi"):
-                return 262
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|ret:21|rep-movsb:54|rep-movsq:55|rep-stosb:243|rep-stosq:244|rdtsc:68|ror-ri32:137|ror-ri64:183|rdgsbase:177|rdmsr:233|rdrand-r:235|rdseed-r:236|roundsd-xxi:262|")
         elif al_equal(__xar_case_k, 115):
             return xa_op_id_s(op)
         elif al_equal(__xar_case_k, 116):
@@ -766,16 +299,7 @@ def xa_op_id(op) -> int:
             else:
                 return xa_op_id_bad(op)
         elif al_equal(__xar_case_k, 120):
-            if al_equal(op, "xor-rr"):
-                return 27
-            elif al_equal(op, "xor-rr32"):
-                return 163
-            elif al_equal(op, "xor-ri"):
-                return 33
-            elif al_equal(op, "xgetbv"):
-                return 104
-            else:
-                return xa_op_id_bad(op)
+            return xa_op_id_str(op, "|xor-rr:27|xor-rr32:163|xor-ri:33|xgetbv:104|")
         elif al_equal(__xar_case_k, 122):
             if al_equal(op, "zero-bytes"):
                 return 49

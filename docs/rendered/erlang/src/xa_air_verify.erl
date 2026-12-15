@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 119 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 120 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_v_check_facts_list/6, xa_air_v_check_fn_params/4, xa_air_v_check_fn_rets/4, xa_air_v_fact_set_eq_loop/2, xa_air_v_facts_eq_p/2, xa_air_v_check_entry_params_loop/6, xa_air_v_check_valtbl_entries/5, xa_air_v_check_edge_args/11, xa_air_v_all_val_params_p/1, xa_air_v_check_blkref/10, xa_air_v_check_op_list/10, xa_air_v_unique_alloc_op_p/1, xa_air_v_unique_alloc_rt_p/1, xa_air_v_fbip_rt_p/1, xa_air_v_reuse_attr_p/1, xa_air_v_unique_alloc_inst_p/3, xa_air_v_unique_def_ok_p/2, xa_air_v_check_unique_const_valtbl_blks/5, xa_air_v_mem_op_p/1, xa_air_v_mem_operands/1, xa_air_v_offset_window/3, xa_air_v_check_const_offset/8, xa_air_v_tc_slot_name/1, xa_air_v_check_tc_idx/10, xa_air_v_ptr_mem_load_op_p/1, xa_air_v_ptr_mem_store_op_p/1, xa_air_v_last_arg/1, xa_air_v_any_ptr_dst_p/1, xa_air_v_check_ptr_mem/9, xa_air_v_check_tc_op/9, xa_air_v_atomic_ord_bad_p/2, xa_air_v_atomic_off_op/2, xa_air_v_atomic_needs_ord_p/1, xa_air_v_val_tag_num/3, xa_air_v_explicit_ord/3, xa_air_v_io_fence_ord/2, xa_air_v_ord_attr_count/1, xa_air_v_check_atomic/10, xa_air_v_check_all_args_type/8, xa_air_v_check_all_args_raw_int/7, xa_air_v_check_all_args_int_or_ptr/7, xa_air_v_check_call_sig_args/10, xa_air_v_check_call_sig_rets/9, xa_air_v_check_type_lists_match/9, xa_air_v_check_all_args_i64_or_ptr/7, xa_air_v_known_sys_p/1, xa_air_v_op_immutable_p/3, xa_air_v_typing_mem_op_p/1, xa_air_v_check_inst_typing_mem/9, xa_air_v_typing_conv_op_p/1, xa_air_v_check_inst_typing_conv/9, xa_air_v_typing_cmp_op_p/1, xa_air_v_check_inst_typing_cmp/9, xa_air_v_typing_h_op_p/1, xa_air_v_check_inst_typing_h/9, xa_air_v_typing_vec_a_op_p/1, xa_air_v_check_inst_typing_vec_a/9, xa_air_v_typing_vec_b_op_p/1, xa_air_v_check_inst_typing_vec_b/9, xa_air_v_typing_misc_op_p/1, xa_air_v_check_inst_typing_misc/9, xa_air_v_typing_sys_op_p/1, xa_air_v_check_inst_typing_sys/9, xa_air_v_uniform_dsts_p/2, xa_air_v_operands_typed_p/4, xa_air_v_boxed_clo_target_p/2, xa_air_v_struct_field_type/1, xa_air_v_struct_typing_p/5, xa_air_v_extra_typing_p/6, xa_air_v_extra_typing_op_p/1, xa_air_v_check_inst_typing/9, xa_air_v_check_ext_args/9, xa_air_v_check_ext_call/8, xa_air_v_check_inst_types_call_ext_hook/8, xa_air_v_params_feat_mask/3, xa_air_v_reg_check_blk_params/8, xa_air_v_reg_check_dsts/10, xa_air_v_check_unique_const_dsts/6, xa_air_v_check_unique_nonalloc_dsts/7, xa_air_v_check_insts_struct/16, xa_air_v_all_val_types_p/1, xa_air_v_ret_guard_kind_valid_p/1, xa_air_v_rt_returns_val_p/2, xa_air_v_check_tailcall_rg/8, xa_air_v_check_tailcall_rets/8, xa_air_v_check_tailcall_direct/11, xa_air_v_rt_tagged_val_name_p/1, xa_air_v_tailcall_val_ret_msg/2, xa_air_v_check_tailcall_term/10, xa_air_v_check_term_struct/11, xa_air_v_check_blks_struct/14, xa_air_v_caps_to_mask/6, xa_air_v_check_req_cap_list/7, xa_air_v_check_cap_allowed/7, xa_air_v_check_attr_caps/8, xa_air_v_eff_add/5, xa_air_v_eff_insts/5, xa_air_v_eff_blks/5, xa_air_v_check_op_caps_eff/11, xa_air_v_caps_eff_insts/10, xa_air_v_caps_eff_blks/9, xa_air_v_has_back_edge_succs/3, xa_air_v_has_back_edge_p/3, xa_air_v_check_caps_and_effects/8, xa_air_v_verify_fn_opts/5, xa_air_v_verify_fn_opts2/6, xa_air_v_build_data_map_opts/4, xa_air_v_build_fn_map/3, xa_air_v_reserved_entry_lbl_p/1, xa_air_v_check_entry_names_loop/5, xa_air_v_check_fn_entry_aliases/5, xa_air_v_check_all_entry_aliases/4, xa_air_v_verify_funcs_loop/6, xa_air_verify_mod_opts/2, xa_air_verify_mod_ext_opts/3, xa_air_verify_mod/1, xa_air_verify_str/1, xa_air_verify_str_priv/1]).
 
@@ -574,40 +574,27 @@ xa_air_v_check_op_list(Ops, Blocks, Blkidx, Valtbl, DataMap, FnName, BlkName, Sr
             end
     end.
 
+%% Return `t` when `x` (containing no `|`) appears as a `|`-delimited token inside `tbl` (`"|a|b|"`).
+% local
+xa_air_v_tok_in_p(X, Tbl) ->
+    (is_list(X) andalso
+        (string_find(X, "|", 0) < 0) andalso
+        (string_find(Tbl, ("|" ++ X ++ "|"), 0) >= 0)).
+
 %% Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
+%% Includes lowered `l.tag` of a fresh `l.alloc` (imm-data `l.tag` is rejected separately).
 xa_air_v_unique_alloc_op_p(Opstr) ->
-    ((Opstr =:= "h.cons") orelse
-        (Opstr =:= "h.vec.new") orelse
-        (Opstr =:= "h.vec.set") orelse
-        (Opstr =:= "h.vec.set.reuse") orelse
-        (Opstr =:= "h.map.put") orelse
-        (Opstr =:= "h.map.put.reuse") orelse
-        (Opstr =:= "h.rev.reuse") orelse
-        (Opstr =:= "h.str.cat") orelse
-        (Opstr =:= "h.struct.new") orelse
-        (Opstr =:= "h.clo.new") orelse
-        (Opstr =:= "h.f64.box") orelse
-        (Opstr =:= "l.alloc") orelse
-        (Opstr =:= "l.alloc.fill") orelse
-        (Opstr =:= "l.tag")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|h.cons|h.vec.new|h.vec.set|h.vec.set.reuse|h.map.put|h.map.put.reuse|h.rev.reuse|h.str.cat|h.struct.new|h.clo.new|h.f64.box|l.alloc|l.alloc.fill|l.tag|"
+    ).
 
 %% Fresh-allocating runtime calls (results never alias an input)
 xa_air_v_unique_alloc_rt_p(Cname) ->
-    ((Cname =:= "rt_b_map_put") orelse
-        (Cname =:= "rt_b_vec_set") orelse
-        (Cname =:= "rt_b_vec") orelse
-        (Cname =:= "rt_b_vec_make") orelse
-        (Cname =:= "rt_b_vecx_append") orelse
-        (Cname =:= "rt_b_vecx_push") orelse
-        (Cname =:= "rt_b_vecx_sub") orelse
-        (Cname =:= "rt_b_vecx_take") orelse
-        (Cname =:= "rt_b_vecx_drop") orelse
-        (Cname =:= "rt_b_vecx_tail") orelse
-        (Cname =:= "rt_b_list_to_vec") orelse
-        (Cname =:= "rt_b_f64_vec_make") orelse
-        (Cname =:= "rt_str_append2") orelse
-        (Cname =:= "rt_b_string_append") orelse
-        (Cname =:= "rt_f64_box")).
+    xa_air_v_tok_in_p(
+        Cname,
+        "|rt_b_map_put|rt_b_vec_set|rt_b_vec|rt_b_vec_make|rt_b_vecx_append|rt_b_vecx_push|rt_b_vecx_sub|rt_b_vecx_take|rt_b_vecx_drop|rt_b_vecx_tail|rt_b_list_to_vec|rt_b_f64_vec_make|rt_str_append2|rt_b_string_append|rt_f64_box|"
+    ).
 
 %% In-place FBIP runtime calls: may only produce unique when marked consuming (reuse)
 xa_air_v_fbip_rt_p(Cname) ->
@@ -739,21 +726,10 @@ xa_air_v_check_unique_const_valtbl_blks(Vnames, Valtbl, Blocks, FnName, Errs) ->
 
 %% Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking.
 xa_air_v_mem_op_p(Opstr) ->
-    ((Opstr =:= "l.load") orelse
-        (Opstr =:= "l.load.imm") orelse
-        (Opstr =:= "l.load.vol") orelse
-        (Opstr =:= "l.store") orelse
-        (Opstr =:= "l.store.vol") orelse
-        (Opstr =:= "l.store.wb") orelse
-        (Opstr =:= "v.load") orelse
-        (Opstr =:= "v.store") orelse
-        (Opstr =:= "l.load.acq") orelse
-        (Opstr =:= "l.load.sc") orelse
-        (Opstr =:= "l.store.rel") orelse
-        (Opstr =:= "l.store.sc") orelse
-        (Opstr =:= "l.cas") orelse
-        (Opstr =:= "l.xchg") orelse
-        (Opstr =:= "l.xadd")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|"
+    ).
 
 %% Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type.
 xa_air_v_mem_operands(Args) ->
@@ -942,28 +918,17 @@ xa_air_v_check_tc_idx(IdxOp, Opstr, Sname, Qwords, PrivP, Valtbl, FnName, BlkNam
 
 %% Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
 xa_air_v_ptr_mem_load_op_p(Opstr) ->
-    ((Opstr =:= "l.load") orelse
-        (Opstr =:= "l.load.imm") orelse
-        (Opstr =:= "l.load.vol") orelse
-        (Opstr =:= "l.load.acq") orelse
-        (Opstr =:= "l.load.sc") orelse
-        (Opstr =:= "l.loadx") orelse
-        (Opstr =:= "l.tc.load") orelse
-        (Opstr =:= "l.cas") orelse
-        (Opstr =:= "l.xchg") orelse
-        (Opstr =:= "l.xadd")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|"
+    ).
 
 %% Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 xa_air_v_ptr_mem_store_op_p(Opstr) ->
-    ((Opstr =:= "l.store") orelse
-        (Opstr =:= "l.store.vol") orelse
-        (Opstr =:= "l.storex") orelse
-        (Opstr =:= "l.store.rel") orelse
-        (Opstr =:= "l.store.sc") orelse
-        (Opstr =:= "l.tc.store") orelse
-        (Opstr =:= "l.cas") orelse
-        (Opstr =:= "l.xchg") orelse
-        (Opstr =:= "l.xadd")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|"
+    ).
 
 %% Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
 xa_air_v_last_arg(Args) ->
@@ -1182,37 +1147,13 @@ xa_air_v_atomic_ord_bad_p(Opstr, Ostr) ->
     case al_truthy(xa_air_io_ord_p(Ostr)) of
         true -> (not (Opstr =:= "l.fence"));
         false -> case (Opstr =:= "l.load.acq") of
-            true -> ((Ostr =:= "rel") orelse
-                (Ostr =:= "release") orelse
-                (Ostr =:= "acqrel") orelse
-                (Ostr =:= "acq_rel") orelse
-                (Ostr =:= "rlx") orelse
-                (Ostr =:= "relaxed"));
+            true -> xa_air_v_tok_in_p(Ostr, "|rel|release|acqrel|acq_rel|rlx|relaxed|");
             false -> case (Opstr =:= "l.load.sc") of
-                true -> ((Ostr =:= "rel") orelse
-                    (Ostr =:= "release") orelse
-                    (Ostr =:= "acqrel") orelse
-                    (Ostr =:= "acq_rel") orelse
-                    (Ostr =:= "acq") orelse
-                    (Ostr =:= "acquire") orelse
-                    (Ostr =:= "rlx") orelse
-                    (Ostr =:= "relaxed"));
+                true -> xa_air_v_tok_in_p(Ostr, "|rel|release|acqrel|acq_rel|acq|acquire|rlx|relaxed|");
                 false -> case (Opstr =:= "l.store.rel") of
-                    true -> ((Ostr =:= "acq") orelse
-                        (Ostr =:= "acquire") orelse
-                        (Ostr =:= "acqrel") orelse
-                        (Ostr =:= "acq_rel") orelse
-                        (Ostr =:= "rlx") orelse
-                        (Ostr =:= "relaxed"));
+                    true -> xa_air_v_tok_in_p(Ostr, "|acq|acquire|acqrel|acq_rel|rlx|relaxed|");
                     false -> case (Opstr =:= "l.store.sc") of
-                        true -> ((Ostr =:= "acq") orelse
-                            (Ostr =:= "acquire") orelse
-                            (Ostr =:= "acqrel") orelse
-                            (Ostr =:= "acq_rel") orelse
-                            (Ostr =:= "rel") orelse
-                            (Ostr =:= "release") orelse
-                            (Ostr =:= "rlx") orelse
-                            (Ostr =:= "relaxed"));
+                        true -> xa_air_v_tok_in_p(Ostr, "|acq|acquire|acqrel|acq_rel|rel|release|rlx|relaxed|");
                         false -> case (Opstr =:= "l.fence") of
                             true -> ((Ostr =:= "rlx") orelse (Ostr =:= "relaxed"));
                             false -> nil
@@ -1231,10 +1172,7 @@ xa_air_v_atomic_off_op(Opstr, Rem) ->
             true -> al_nth(1, Rem);
             false -> nil
         end;
-        false -> case ((Opstr =:= "l.store.rel") orelse
-            (Opstr =:= "l.store.sc") orelse
-            (Opstr =:= "l.xchg") orelse
-            (Opstr =:= "l.xadd")) of
+        false -> case al_truthy(xa_air_v_tok_in_p(Opstr, "|l.store.rel|l.store.sc|l.xchg|l.xadd|")) of
             true -> case (N >= 3) of
                 true -> al_nth(1, Rem);
                 false -> nil
@@ -1251,10 +1189,7 @@ xa_air_v_atomic_off_op(Opstr, Rem) ->
 
 %% Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.fence) requiring an explicit (ord ...) clause.
 xa_air_v_atomic_needs_ord_p(Opstr) ->
-    ((Opstr =:= "l.cas") orelse
-        (Opstr =:= "l.xchg") orelse
-        (Opstr =:= "l.xadd") orelse
-        (Opstr =:= "l.fence")).
+    xa_air_v_tok_in_p(Opstr, "|l.cas|l.xchg|l.xadd|l.fence|").
 
 %% Resolves the 3-bit runtime pointer tag for a val base from its tag or kind refinement chain.
 xa_air_v_val_tag_num(Bname, Valtbl, Blocks) ->
@@ -1682,97 +1617,10 @@ xa_air_v_check_all_args_i64_or_ptr(Args, Valtbl, FnName, BlkName, Src, Opstr, Er
 
 %% Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 xa_air_v_known_sys_p(Sname) ->
-    ((Sname =:= "read") orelse
-        (Sname =:= "write") orelse
-        (Sname =:= "open") orelse
-        (Sname =:= "close") orelse
-        (Sname =:= "stat") orelse
-        (Sname =:= "fstat") orelse
-        (Sname =:= "lstat") orelse
-        (Sname =:= "poll") orelse
-        (Sname =:= "lseek") orelse
-        (Sname =:= "mmap") orelse
-        (Sname =:= "mprotect") orelse
-        (Sname =:= "munmap") orelse
-        (Sname =:= "madvise") orelse
-        (Sname =:= "mlock") orelse
-        (Sname =:= "brk") orelse
-        (Sname =:= "rt_sigaction") orelse
-        (Sname =:= "ioctl") orelse
-        (Sname =:= "pread64") orelse
-        (Sname =:= "pwrite64") orelse
-        (Sname =:= "pipe") orelse
-        (Sname =:= "sched_yield") orelse
-        (Sname =:= "dup") orelse
-        (Sname =:= "dup2") orelse
-        (Sname =:= "nanosleep") orelse
-        (Sname =:= "getpid") orelse
-        (Sname =:= "socket") orelse
-        (Sname =:= "connect") orelse
-        (Sname =:= "accept") orelse
-        (Sname =:= "sendto") orelse
-        (Sname =:= "recvfrom") orelse
-        (Sname =:= "shutdown") orelse
-        (Sname =:= "bind") orelse
-        (Sname =:= "listen") orelse
-        (Sname =:= "setsockopt") orelse
-        (Sname =:= "getsockopt") orelse
-        (Sname =:= "clone") orelse
-        (Sname =:= "fork") orelse
-        (Sname =:= "execve") orelse
-        (Sname =:= "exit") orelse
-        (Sname =:= "wait4") orelse
-        (Sname =:= "waitid") orelse
-        (Sname =:= "kill") orelse
-        (Sname =:= "setpgid") orelse
-        (Sname =:= "fcntl") orelse
-        (Sname =:= "flock") orelse
-        (Sname =:= "fsync") orelse
-        (Sname =:= "fdatasync") orelse
-        (Sname =:= "ftruncate") orelse
-        (Sname =:= "fallocate") orelse
-        (Sname =:= "getcwd") orelse
-        (Sname =:= "chdir") orelse
-        (Sname =:= "rename") orelse
-        (Sname =:= "mkdir") orelse
-        (Sname =:= "rmdir") orelse
-        (Sname =:= "unlink") orelse
-        (Sname =:= "readlink") orelse
-        (Sname =:= "chmod") orelse
-        (Sname =:= "umask") orelse
-        (Sname =:= "getrlimit") orelse
-        (Sname =:= "getuid") orelse
-        (Sname =:= "getgid") orelse
-        (Sname =:= "geteuid") orelse
-        (Sname =:= "getegid") orelse
-        (Sname =:= "getppid") orelse
-        (Sname =:= "arch_prctl") orelse
-        (Sname =:= "gettid") orelse
-        (Sname =:= "futex") orelse
-        (Sname =:= "getdents64") orelse
-        (Sname =:= "clock_gettime") orelse
-        (Sname =:= "exit_group") orelse
-        (Sname =:= "openat") orelse
-        (Sname =:= "mkdirat") orelse
-        (Sname =:= "newfstatat") orelse
-        (Sname =:= "unlinkat") orelse
-        (Sname =:= "readlinkat") orelse
-        (Sname =:= "renameat") orelse
-        (Sname =:= "fchmodat") orelse
-        (Sname =:= "ppoll") orelse
-        (Sname =:= "dup3") orelse
-        (Sname =:= "pipe2") orelse
-        (Sname =:= "renameat2") orelse
-        (Sname =:= "getrandom") orelse
-        (Sname =:= "statx") orelse
-        (Sname =:= "prctl") orelse
-        (Sname =:= "accept4") orelse
-        (Sname =:= "prlimit64") orelse
-        (Sname =:= "seccomp") orelse
-        (Sname =:= "close_range") orelse
-        (Sname =:= "fchmod") orelse
-        (Sname =:= "io_uring_setup") orelse
-        (Sname =:= "io_uring_enter")).
+    xa_air_v_tok_in_p(
+        Sname,
+        "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|"
+    ).
 
 %% Checks whether an operand refers to static imm-data or an immutable SSA value.
 xa_air_v_op_immutable_p(Op, Valtbl, Blocks) ->
@@ -1789,18 +1637,10 @@ xa_air_v_op_immutable_p(Op, Valtbl, Blocks) ->
 %% Selects the memory typing checker for loads, stores, and barriered stores.
 % -spec xa_air_v_typing_mem_op_p(any()) -> boolean().
 xa_air_v_typing_mem_op_p(Opstr) ->
-    ((Opstr =:= "l.load") orelse
-        (Opstr =:= "l.load.imm") orelse
-        (Opstr =:= "l.load.vol") orelse
-        (Opstr =:= "l.load.acq") orelse
-        (Opstr =:= "l.load.sc") orelse
-        (Opstr =:= "l.loadx") orelse
-        (Opstr =:= "l.store") orelse
-        (Opstr =:= "l.store.vol") orelse
-        (Opstr =:= "l.store.rel") orelse
-        (Opstr =:= "l.store.sc") orelse
-        (Opstr =:= "l.storex") orelse
-        (Opstr =:= "l.store.wb")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.store|l.store.vol|l.store.rel|l.store.sc|l.storex|l.store.wb|"
+    ).
 
 %% Memory loads, stores, and write-barrier stores.
 xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -1813,11 +1653,7 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
         true -> xa_air_v_param_type(al_car(Dsts));
         false -> nil
     end,
-    case ((Opstr =:= "l.load") orelse
-        (Opstr =:= "l.load.imm") orelse
-        (Opstr =:= "l.load.vol") orelse
-        (Opstr =:= "l.load.acq") orelse
-        (Opstr =:= "l.load.sc")) of
+    case al_truthy(xa_air_v_tok_in_p(Opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|")) of
         true -> HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
         Mty = case al_truthy(HasTy) of
             true -> xa_air_v_op_arg1(al_car(Args));
@@ -1914,10 +1750,7 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                     false -> xa_air_v_push_err(E3_1, FnName, BlkName, Src, "l.loadx index must be i64")
                 end
             );
-            false -> case ((Opstr =:= "l.store") orelse
-                (Opstr =:= "l.store.vol") orelse
-                (Opstr =:= "l.store.rel") orelse
-                (Opstr =:= "l.store.sc")) of
+            false -> case al_truthy(xa_air_v_tok_in_p(Opstr, "|l.store|l.store.vol|l.store.rel|l.store.sc|")) of
                 true -> HasTy_2 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
                 Mty_2 = case al_truthy(HasTy_2) of
                     true -> xa_air_v_op_arg1(al_car(Args));
@@ -2087,43 +1920,10 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
 %% True for opcodes handled by xa-air-v-check-inst-typing-conv.
 % -spec xa_air_v_typing_conv_op_p(any()) -> boolean().
 xa_air_v_typing_conv_op_p(Opstr) ->
-    ((Opstr =:= "l.bitcast") orelse
-        (Opstr =:= "l.val.bits") orelse
-        (Opstr =:= "l.fix.word") orelse
-        (Opstr =:= "l.alloc") orelse
-        (Opstr =:= "l.alloc.fill") orelse
-        (Opstr =:= "l.tag") orelse
-        (Opstr =:= "l.addr") orelse
-        (Opstr =:= "l.add") orelse
-        (Opstr =:= "l.sub") orelse
-        (Opstr =:= "l.mul") orelse
-        (Opstr =:= "l.and") orelse
-        (Opstr =:= "l.or") orelse
-        (Opstr =:= "l.xor") orelse
-        (Opstr =:= "l.shl") orelse
-        (Opstr =:= "l.shr") orelse
-        (Opstr =:= "l.sar") orelse
-        (Opstr =:= "l.sdiv") orelse
-        (Opstr =:= "l.udiv") orelse
-        (Opstr =:= "l.srem") orelse
-        (Opstr =:= "l.urem") orelse
-        (Opstr =:= "l.mulh") orelse
-        (Opstr =:= "l.umulh") orelse
-        (Opstr =:= "l.not") orelse
-        (Opstr =:= "l.neg") orelse
-        (Opstr =:= "l.popcnt") orelse
-        (Opstr =:= "l.clz") orelse
-        (Opstr =:= "l.ctz") orelse
-        (Opstr =:= "l.bswap") orelse
-        (Opstr =:= "l.rotr32") orelse
-        (Opstr =:= "l.zext") orelse
-        (Opstr =:= "l.sext") orelse
-        (Opstr =:= "l.trunc") orelse
-        (Opstr =:= "l.add.ovf") orelse
-        (Opstr =:= "l.sub.ovf") orelse
-        (Opstr =:= "l.mul.ovf") orelse
-        (Opstr =:= "l.add.c") orelse
-        (Opstr =:= "l.sub.c")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|l.bitcast|l.val.bits|l.fix.word|l.alloc|l.alloc.fill|l.tag|l.addr|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|l.zext|l.sext|l.trunc|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|"
+    ).
 
 %% Bitcasts, scalar conversions, allocations, tags, and raw-integer ALU ops.
 xa_air_v_check_inst_typing_conv(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -2322,28 +2122,10 @@ xa_air_v_check_inst_typing_conv(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnN
                                 true -> E1_5;
                                 false -> xa_air_v_push_err(E1_5, FnName, BlkName, Src, "l.addr arg0 must have type val")
                             end;
-                            false -> case ((Opstr =:= "l.add") orelse
-                                (Opstr =:= "l.sub") orelse
-                                (Opstr =:= "l.mul") orelse
-                                (Opstr =:= "l.and") orelse
-                                (Opstr =:= "l.or") orelse
-                                (Opstr =:= "l.xor") orelse
-                                (Opstr =:= "l.shl") orelse
-                                (Opstr =:= "l.shr") orelse
-                                (Opstr =:= "l.sar") orelse
-                                (Opstr =:= "l.sdiv") orelse
-                                (Opstr =:= "l.udiv") orelse
-                                (Opstr =:= "l.srem") orelse
-                                (Opstr =:= "l.urem") orelse
-                                (Opstr =:= "l.mulh") orelse
-                                (Opstr =:= "l.umulh") orelse
-                                (Opstr =:= "l.not") orelse
-                                (Opstr =:= "l.neg") orelse
-                                (Opstr =:= "l.popcnt") orelse
-                                (Opstr =:= "l.clz") orelse
-                                (Opstr =:= "l.ctz") orelse
-                                (Opstr =:= "l.bswap") orelse
-                                (Opstr =:= "l.rotr32")) of
+                            false -> case al_truthy(xa_air_v_tok_in_p(
+                                Opstr,
+                                "|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|"
+                            )) of
                                 true -> E1_6 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_raw_int_type_p(D0ty))) of
                                     true -> Errs;
                                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 raw integer dst"))
@@ -2387,11 +2169,7 @@ xa_air_v_check_inst_typing_conv(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnN
                                                 (Opstr ++ " invalid source type " ++ format_sexp(Sty_1))
                                             )
                                     end;
-                                    false -> case ((Opstr =:= "l.add.ovf") orelse
-                                        (Opstr =:= "l.sub.ovf") orelse
-                                        (Opstr =:= "l.mul.ovf") orelse
-                                        (Opstr =:= "l.add.c") orelse
-                                        (Opstr =:= "l.sub.c")) of
+                                    false -> case al_truthy(xa_air_v_tok_in_p(Opstr, "|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|")) of
                                         true -> E1_8 = case ((Ndsts =:= 2) andalso
                                             al_truthy(xa_air_v_type_is_p(xa_air_v_param_type(al_nth(0, Dsts)), "i64")) andalso
                                             al_truthy(xa_air_v_type_is_p(xa_air_v_param_type(al_nth(1, Dsts)), "b1"))) of
@@ -2413,37 +2191,10 @@ xa_air_v_check_inst_typing_conv(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnN
 %% True for opcodes handled by xa-air-v-check-inst-typing-cmp.
 % -spec xa_air_v_typing_cmp_op_p(any()) -> boolean().
 xa_air_v_typing_cmp_op_p(Opstr) ->
-    ((Opstr =:= "l.eq") orelse
-        (Opstr =:= "l.ne") orelse
-        (Opstr =:= "l.lt") orelse
-        (Opstr =:= "l.le") orelse
-        (Opstr =:= "l.gt") orelse
-        (Opstr =:= "l.ge") orelse
-        (Opstr =:= "l.ult") orelse
-        (Opstr =:= "l.ule") orelse
-        (Opstr =:= "l.ugt") orelse
-        (Opstr =:= "l.uge") orelse
-        (Opstr =:= "l.fcmp") orelse
-        (Opstr =:= "l.select") orelse
-        (Opstr =:= "l.fadd") orelse
-        (Opstr =:= "l.fsub") orelse
-        (Opstr =:= "l.fmul") orelse
-        (Opstr =:= "l.fdiv") orelse
-        (Opstr =:= "l.fsqrt") orelse
-        (Opstr =:= "l.ffloor") orelse
-        (Opstr =:= "l.fceil") orelse
-        (Opstr =:= "l.ftrunc") orelse
-        (Opstr =:= "l.fma") orelse
-        (Opstr =:= "l.fmsub") orelse
-        (Opstr =:= "l.fmin") orelse
-        (Opstr =:= "l.fmax") orelse
-        (Opstr =:= "l.cvt.i64.f64") orelse
-        (Opstr =:= "l.cvt.f64.i64") orelse
-        (Opstr =:= "l.cvt.f32.f64") orelse
-        (Opstr =:= "l.cvt.f64.f32") orelse
-        (Opstr =:= "l.cas") orelse
-        (Opstr =:= "l.xchg") orelse
-        (Opstr =:= "l.xadd")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|l.fcmp|l.select|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.ffloor|l.fceil|l.ftrunc|l.fma|l.fmsub|l.fmin|l.fmax|l.cvt.i64.f64|l.cvt.f64.i64|l.cvt.f32.f64|l.cvt.f64.f32|l.cas|l.xchg|l.xadd|"
+    ).
 
 %% Comparisons, float arithmetic, conversions, and atomic compare-exchange ops.
 xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -2456,16 +2207,7 @@ xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
         true -> xa_air_v_param_type(al_car(Dsts));
         false -> nil
     end,
-    case ((Opstr =:= "l.eq") orelse
-        (Opstr =:= "l.ne") orelse
-        (Opstr =:= "l.lt") orelse
-        (Opstr =:= "l.le") orelse
-        (Opstr =:= "l.gt") orelse
-        (Opstr =:= "l.ge") orelse
-        (Opstr =:= "l.ult") orelse
-        (Opstr =:= "l.ule") orelse
-        (Opstr =:= "l.ugt") orelse
-        (Opstr =:= "l.uge")) of
+    case al_truthy(xa_air_v_tok_in_p(Opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|")) of
         true -> E1 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "b1"))) of
             true -> Errs;
             false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 b1 dst"))
@@ -2502,23 +2244,13 @@ xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                     true -> E2;
                     false -> xa_air_v_push_err(E2, FnName, BlkName, Src, "l.select arm types must match dst type")
                 end;
-                false -> case ((Opstr =:= "l.fadd") orelse
-                    (Opstr =:= "l.fsub") orelse
-                    (Opstr =:= "l.fmul") orelse
-                    (Opstr =:= "l.fdiv") orelse
-                    (Opstr =:= "l.fsqrt") orelse
-                    (Opstr =:= "l.fma") orelse
-                    (Opstr =:= "l.fmsub")) of
+                false -> case al_truthy(xa_air_v_tok_in_p(Opstr, "|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.fma|l.fmsub|")) of
                     true -> E1_2 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_float_type_p(D0ty))) of
                         true -> Errs;
                         false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 float dst"))
                     end,
                     xa_air_v_check_all_args_type(Args, D0ty, Valtbl, FnName, BlkName, Src, Opstr, E1_2);
-                    false -> case ((Opstr =:= "l.fmin") orelse
-                        (Opstr =:= "l.fmax") orelse
-                        (Opstr =:= "l.ffloor") orelse
-                        (Opstr =:= "l.fceil") orelse
-                        (Opstr =:= "l.ftrunc")) of
+                    false -> case al_truthy(xa_air_v_tok_in_p(Opstr, "|l.fmin|l.fmax|l.ffloor|l.fceil|l.ftrunc|")) of
                         true -> E1_3 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f64"))) of
                             true -> Errs;
                             false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 f64 dst"))
@@ -2676,57 +2408,10 @@ xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
 %% True for opcodes handled by xa-air-v-check-inst-typing-h.
 % -spec xa_air_v_typing_h_op_p(any()) -> boolean().
 xa_air_v_typing_h_op_p(Opstr) ->
-    ((Opstr =:= "h.refine") orelse
-        (Opstr =:= "h.f64.unbox") orelse
-        (Opstr =:= "h.f64.box") orelse
-        (Opstr =:= "h.is") orelse
-        (Opstr =:= "h.null?") orelse
-        (Opstr =:= "h.fx.eq") orelse
-        (Opstr =:= "h.fx.lt") orelse
-        (Opstr =:= "h.fx.le") orelse
-        (Opstr =:= "h.fx.gt") orelse
-        (Opstr =:= "h.fx.ge") orelse
-        (Opstr =:= "h.num.eq") orelse
-        (Opstr =:= "h.lt") orelse
-        (Opstr =:= "h.le") orelse
-        (Opstr =:= "h.gt") orelse
-        (Opstr =:= "h.ge") orelse
-        (Opstr =:= "h.eq") orelse
-        (Opstr =:= "h.ne") orelse
-        (Opstr =:= "h.equal") orelse
-        (Opstr =:= "h.const") orelse
-        (Opstr =:= "h.check") orelse
-        (Opstr =:= "h.add") orelse
-        (Opstr =:= "h.sub") orelse
-        (Opstr =:= "h.mul") orelse
-        (Opstr =:= "h.div") orelse
-        (Opstr =:= "h.mod") orelse
-        (Opstr =:= "h.fx.add") orelse
-        (Opstr =:= "h.fx.sub") orelse
-        (Opstr =:= "h.fx.mul") orelse
-        (Opstr =:= "h.fx.div") orelse
-        (Opstr =:= "h.fx.mod") orelse
-        (Opstr =:= "h.fx.and") orelse
-        (Opstr =:= "h.fx.or") orelse
-        (Opstr =:= "h.fx.xor") orelse
-        (Opstr =:= "h.fx.shl") orelse
-        (Opstr =:= "h.fx.shr") orelse
-        (Opstr =:= "h.cons") orelse
-        (Opstr =:= "h.car") orelse
-        (Opstr =:= "h.cdr") orelse
-        (Opstr =:= "h.vec.new") orelse
-        (Opstr =:= "h.vec.len") orelse
-        (Opstr =:= "h.str.len") orelse
-        (Opstr =:= "h.str.cat") orelse
-        (Opstr =:= "h.map.get") orelse
-        (Opstr =:= "h.map.put") orelse
-        (Opstr =:= "h.map.put.reuse") orelse
-        (Opstr =:= "h.rev.reuse") orelse
-        (Opstr =:= "h.vec.ref") orelse
-        (Opstr =:= "h.vec.set") orelse
-        (Opstr =:= "h.vec.set.reuse") orelse
-        (Opstr =:= "h.str.byte") orelse
-        (Opstr =:= "h.arena.exit")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|h.refine|h.f64.unbox|h.f64.box|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|h.const|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|h.arena.exit|"
+    ).
 
 %% AIR-H value, unboxing, checked, vector, and arena-exit ops.
 xa_air_v_check_inst_typing_h(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -2779,21 +2464,10 @@ xa_air_v_check_inst_typing_h(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName
                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "h.f64.box must produce val")
                 end,
                 xa_air_v_check_all_args_type(Args, "f64", Valtbl, FnName, BlkName, Src, Opstr, E1_2);
-                false -> case ((Opstr =:= "h.is") orelse
-                    (Opstr =:= "h.null?") orelse
-                    (Opstr =:= "h.fx.eq") orelse
-                    (Opstr =:= "h.fx.lt") orelse
-                    (Opstr =:= "h.fx.le") orelse
-                    (Opstr =:= "h.fx.gt") orelse
-                    (Opstr =:= "h.fx.ge") orelse
-                    (Opstr =:= "h.num.eq") orelse
-                    (Opstr =:= "h.lt") orelse
-                    (Opstr =:= "h.le") orelse
-                    (Opstr =:= "h.gt") orelse
-                    (Opstr =:= "h.ge") orelse
-                    (Opstr =:= "h.eq") orelse
-                    (Opstr =:= "h.ne") orelse
-                    (Opstr =:= "h.equal")) of
+                false -> case al_truthy(xa_air_v_tok_in_p(
+                    Opstr,
+                    "|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|"
+                )) of
                     true -> E1_3 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "b1"))) of
                         true -> Errs;
                         false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce b1"))
@@ -2830,33 +2504,10 @@ xa_air_v_check_inst_typing_h(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName
                                 end;
                             false -> E1_4
                         end;
-                        false -> case ((Opstr =:= "h.check") orelse
-                            (Opstr =:= "h.add") orelse
-                            (Opstr =:= "h.sub") orelse
-                            (Opstr =:= "h.mul") orelse
-                            (Opstr =:= "h.div") orelse
-                            (Opstr =:= "h.mod") orelse
-                            (Opstr =:= "h.fx.add") orelse
-                            (Opstr =:= "h.fx.sub") orelse
-                            (Opstr =:= "h.fx.mul") orelse
-                            (Opstr =:= "h.fx.div") orelse
-                            (Opstr =:= "h.fx.mod") orelse
-                            (Opstr =:= "h.fx.and") orelse
-                            (Opstr =:= "h.fx.or") orelse
-                            (Opstr =:= "h.fx.xor") orelse
-                            (Opstr =:= "h.fx.shl") orelse
-                            (Opstr =:= "h.fx.shr") orelse
-                            (Opstr =:= "h.cons") orelse
-                            (Opstr =:= "h.car") orelse
-                            (Opstr =:= "h.cdr") orelse
-                            (Opstr =:= "h.vec.new") orelse
-                            (Opstr =:= "h.vec.len") orelse
-                            (Opstr =:= "h.str.len") orelse
-                            (Opstr =:= "h.str.cat") orelse
-                            (Opstr =:= "h.map.get") orelse
-                            (Opstr =:= "h.map.put") orelse
-                            (Opstr =:= "h.map.put.reuse") orelse
-                            (Opstr =:= "h.rev.reuse")) of
+                        false -> case al_truthy(xa_air_v_tok_in_p(
+                            Opstr,
+                            "|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|"
+                        )) of
                             true -> E1_5 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "val"))) of
                                 true -> Errs;
                                 false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 val dst"))
@@ -2868,10 +2519,7 @@ xa_air_v_check_inst_typing_h(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName
                                 false -> Args
                             end,
                             xa_air_v_check_all_args_type(Vargs_1, "val", Valtbl, FnName, BlkName, Src, Opstr, E1_5);
-                            false -> case ((Opstr =:= "h.vec.ref") orelse
-                                (Opstr =:= "h.vec.set") orelse
-                                (Opstr =:= "h.vec.set.reuse") orelse
-                                (Opstr =:= "h.str.byte")) of
+                            false -> case al_truthy(xa_air_v_tok_in_p(Opstr, "|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|")) of
                                 true -> E1_6 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "val"))) of
                                     true -> Errs;
                                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 val dst"))
@@ -2925,28 +2573,10 @@ xa_air_v_check_inst_typing_h(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName
 %% True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 % -spec xa_air_v_typing_vec_a_op_p(any()) -> boolean().
 xa_air_v_typing_vec_a_op_p(Opstr) ->
-    ((Opstr =:= "v.load") orelse
-        (Opstr =:= "v.store") orelse
-        (Opstr =:= "v.add") orelse
-        (Opstr =:= "v.sub") orelse
-        (Opstr =:= "v.mul") orelse
-        (Opstr =:= "v.min") orelse
-        (Opstr =:= "v.max") orelse
-        (Opstr =:= "v.fma") orelse
-        (Opstr =:= "v.cmpeq") orelse
-        (Opstr =:= "v.cmpgt") orelse
-        (Opstr =:= "v.or") orelse
-        (Opstr =:= "v.and") orelse
-        (Opstr =:= "v.xor") orelse
-        (Opstr =:= "v.broadcast") orelse
-        (Opstr =:= "v.pack") orelse
-        (Opstr =:= "v.packh") orelse
-        (Opstr =:= "v.widen") orelse
-        (Opstr =:= "v.div") orelse
-        (Opstr =:= "v.sqrt") orelse
-        (Opstr =:= "v.umulhs") orelse
-        (Opstr =:= "v.shr") orelse
-        (Opstr =:= "v.shl")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|"
+    ).
 
 %% SIMD loads, stores, arithmetic, broadcast, and widen ops.
 xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -3048,17 +2678,7 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
                 true -> E3b;
                 false -> xa_air_v_push_err(E3b, FnName, BlkName, Src, "v.store value must be vec matching imm-type")
             end;
-            false -> case ((Opstr =:= "v.add") orelse
-                (Opstr =:= "v.sub") orelse
-                (Opstr =:= "v.mul") orelse
-                (Opstr =:= "v.min") orelse
-                (Opstr =:= "v.max") orelse
-                (Opstr =:= "v.fma") orelse
-                (Opstr =:= "v.cmpeq") orelse
-                (Opstr =:= "v.cmpgt") orelse
-                (Opstr =:= "v.or") orelse
-                (Opstr =:= "v.and") orelse
-                (Opstr =:= "v.xor")) of
+            false -> case al_truthy(xa_air_v_tok_in_p(Opstr, "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|")) of
                 true -> E1_2 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_vec_type_p(D0ty))) of
                     true -> Errs;
                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce vec dst"))
@@ -3262,10 +2882,7 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
 %% True for opcodes handled by xa-air-v-check-inst-typing-vec-b.
 % -spec xa_air_v_typing_vec_b_op_p(any()) -> boolean().
 xa_air_v_typing_vec_b_op_p(Opstr) ->
-    ((Opstr =:= "v.extract") orelse
-        (Opstr =:= "v.zeroupper") orelse
-        (Opstr =:= "v.movemask") orelse
-        (Opstr =:= "v.reduce")).
+    xa_air_v_tok_in_p(Opstr, "|v.extract|v.zeroupper|v.movemask|v.reduce|").
 
 %% SIMD extract, zeroupper, movemask, and reduce ops.
 xa_air_v_check_inst_typing_vec_b(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -3415,7 +3032,7 @@ xa_air_v_check_inst_typing_vec_b(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
                         true -> al_nth(1, Sty_2);
                         false -> nil
                     end,
-                    RopOk = case ((Rop =:= "add") orelse (Rop =:= "mul") orelse (Rop =:= "min") orelse (Rop =:= "max")) of
+                    RopOk = case al_truthy(xa_air_v_tok_in_p(Rop, "|add|mul|min|max|")) of
                         true -> true;
                         false -> case ((Rop =:= "and") orelse (Rop =:= "or") orelse (Rop =:= "xor")) of
                             true -> (not al_truthy(xa_air_v_float_type_p(Ety)));
@@ -3448,20 +3065,10 @@ xa_air_v_check_inst_typing_vec_b(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
 %% True for opcodes handled by xa-air-v-check-inst-typing-misc.
 % -spec xa_air_v_typing_misc_op_p(any()) -> boolean().
 xa_air_v_typing_misc_op_p(Opstr) ->
-    ((Opstr =:= "l.clo.self") orelse
-        (Opstr =:= "l.ptr.to.i64") orelse
-        (Opstr =:= "l.i64.to.ptr") orelse
-        (Opstr =:= "l.ptr.add") orelse
-        (Opstr =:= "l.val.from.i64") orelse
-        (Opstr =:= "l.hp.get") orelse
-        (Opstr =:= "l.hl.get") orelse
-        (Opstr =:= "l.fp.get") orelse
-        (Opstr =:= "l.hp.set") orelse
-        (Opstr =:= "l.hl.set") orelse
-        (Opstr =:= "l.sym.addr") orelse
-        (Opstr =:= "l.alloca") orelse
-        (Opstr =:= "l.icache.flush") orelse
-        (Opstr =:= "l.isa")).
+    xa_air_v_tok_in_p(
+        Opstr,
+        "|l.clo.self|l.ptr.to.i64|l.i64.to.ptr|l.ptr.add|l.val.from.i64|l.hp.get|l.hl.get|l.fp.get|l.hp.set|l.hl.set|l.sym.addr|l.alloca|l.icache.flush|l.isa|"
+    ).
 
 %% Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
 xa_air_v_check_inst_typing_misc(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -3851,51 +3458,10 @@ xa_air_v_acr_clo_target_p(Name) ->
         true ->
             begin
                 S = al_sub(Name, 8, al_len(Name)),
-                ((S =:= "self") orelse
-                    (S =:= "spawn") orelse
-                    (S =:= "send") orelse
-                    (S =:= "recv") orelse
-                    (S =:= "recv_timeout") orelse
-                    (S =:= "recv_mbox_raw") orelse
-                    (S =:= "monitor") orelse
-                    (S =:= "read_file") orelse
-                    (S =:= "write_file") orelse
-                    (S =:= "append_file") orelse
-                    (S =:= "bytes_write_file") orelse
-                    (S =:= "fd_flock") orelse
-                    (S =:= "fd_fdatasync") orelse
-                    (S =:= "fd_fsync_dir") orelse
-                    (S =:= "sys_stat") orelse
-                    (S =:= "sys_mkdir") orelse
-                    (S =:= "sys_rename") orelse
-                    (S =:= "sys_unlink") orelse
-                    (S =:= "read_line") orelse
-                    (S =:= "sys_exec") orelse
-                    (S =:= "proc_spawn") orelse
-                    (S =:= "proc_write") orelse
-                    (S =:= "proc_read_line") orelse
-                    (S =:= "proc_wait") orelse
-                    (S =:= "sys_lstat") orelse
-                    (S =:= "sys_readlink") orelse
-                    (S =:= "sys_getcwd") orelse
-                    (S =:= "sys_readdir") orelse
-                    (S =:= "unix_listen") orelse
-                    (S =:= "unix_connect") orelse
-                    (S =:= "unix_accept") orelse
-                    (S =:= "unix_read_line") orelse
-                    (S =:= "unix_read_line_bounded") orelse
-                    (S =:= "unix_write") orelse
-                    (S =:= "unix_write_bounded") orelse
-                    (S =:= "unix_close") orelse
-                    (S =:= "future") orelse
-                    (S =:= "force") orelse
-                    (S =:= "pmap") orelse
-                    (S =:= "pmap_vec") orelse
-                    (S =:= "pfold") orelse
-                    (S =:= "par_run") orelse
-                    (S =:= "node_listen") orelse
-                    (S =:= "node_connect") orelse
-                    (S =:= "shm_ring_call"))
+                xa_air_v_tok_in_p(
+                    S,
+                    "|self|spawn|send|recv|recv_timeout|recv_mbox_raw|monitor|read_file|write_file|append_file|bytes_write_file|fd_flock|fd_fdatasync|fd_fsync_dir|sys_stat|sys_mkdir|sys_rename|sys_unlink|read_line|sys_exec|proc_spawn|proc_write|proc_read_line|proc_wait|sys_lstat|sys_readlink|sys_getcwd|sys_readdir|unix_listen|unix_connect|unix_accept|unix_read_line|unix_read_line_bounded|unix_write|unix_write_bounded|unix_close|future|force|pmap|pmap_vec|pfold|par_run|node_listen|node_connect|shm_ring_call|"
+                )
             end;
         false -> nil
     end.
@@ -4142,19 +3708,10 @@ xa_air_v_extra_typing_p(Op, Args, Dsts, Valtbl, DataMap, FnMap) ->
 
 %% Identify the boxed control and machine operations checked by the extra typing rules.
 xa_air_v_extra_typing_op_p(Op) ->
-    ((Op =:= "call.clo") orelse
-        (Op =:= "h.mv.call") orelse
-        (Op =:= "h.clo.new") orelse
-        (Op =:= "h.struct.new") orelse
-        (Op =:= "h.struct.get") orelse
-        (Op =:= "h.case") orelse
-        (Op =:= "h.catch.enter") orelse
-        (Op =:= "h.catch.exit") orelse
-        (Op =:= "h.fuel") orelse
-        (Op =:= "h.arena.enter") orelse
-        (Op =:= "l.spin-hint") orelse
-        (Op =:= "l.cycles") orelse
-        (Op =:= "l.cpu.has")).
+    xa_air_v_tok_in_p(
+        Op,
+        "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|"
+    ).
 
 %% Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 xa_air_v_check_inst_typing(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -4672,10 +4229,7 @@ xa_air_v_check_insts_struct(Insts, I, N, B, SeenNonRefine, Blocks, Blkidx, Valtb
                 true -> 1;
                 false -> 0
             end,
-            IsPtrOp = ((Opstr =:= "l.alloc") orelse
-                (Opstr =:= "l.alloc.fill") orelse
-                (Opstr =:= "l.addr") orelse
-                (Opstr =:= "l.tag")),
+            IsPtrOp = xa_air_v_tok_in_p(Opstr, "|l.alloc|l.alloc.fill|l.addr|l.tag|"),
             B2 = case al_truthy(IsPtrOp) of
                 true -> 2;
                 false -> 0
@@ -4789,31 +4343,14 @@ xa_air_v_all_val_types_p(Ts) ->
 
 %% Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
 xa_air_v_ret_guard_kind_valid_p(K) ->
-    (is_list(K) andalso
-        ((K =:= "any") orelse
-            (K =:= "fix") orelse
-            (K =:= "f64") orelse
-            (K =:= "string") orelse
-            (K =:= "symbol") orelse
-            (K =:= "pair") orelse
-            (K =:= "list") orelse
-            (K =:= "vec") orelse
-            (K =:= "map") orelse
-            (K =:= "closure") orelse
-            (K =:= "slice") orelse
-            (K =:= "pid") orelse
-            (K =:= "i64-vec") orelse
-            (K =:= "f64-vec") orelse
-            (K =:= "f32-vec") orelse
-            (K =:= "i32-vec") orelse
-            (K =:= "u8-vec") orelse
-            (K =:= "number") orelse
-            (K =:= "bigint") orelse
-            (K =:= "future") orelse
-            (K =:= "raw-f64-struct") orelse
-            (K =:= "raw-i64-struct") orelse
-            (K =:= "ext-bytes") orelse
-            (K =:= "mut-bytes"))).
+    case is_list(K) of
+        true ->
+            xa_air_v_tok_in_p(
+                K,
+                "|any|fix|f64|string|symbol|pair|list|vec|map|closure|slice|pid|i64-vec|f64-vec|f32-vec|i32-vec|u8-vec|number|bigint|future|raw-f64-struct|raw-i64-struct|ext-bytes|mut-bytes|"
+            );
+        false -> nil
+    end.
 
 %% Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
 xa_air_v_rt_returns_val_p(Cname, FnMap) ->

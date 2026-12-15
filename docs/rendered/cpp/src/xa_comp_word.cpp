@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -248,6 +248,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
 }
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -412,6 +418,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
 }
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -472,6 +493,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
+  if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
+  const auto pos = s.find(pat, static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
@@ -519,282 +545,59 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_word_u64_mat_blk(auto ps, auto uconv, auto st);
 [[nodiscard]] AlVal xa_word_u64_unbox_op(auto x_op, auto orig_op, auto kmap, auto valtbl, auto blocks, auto st);
 
+/// Parse unsigned decimal integer in `s[i..end)`.
+// local
+[[nodiscard]] AlVal xa_word_bi_uint(auto s, auto i, auto end, auto acc) {
+  if (i >= end) {
+    return acc;
+  } else {
+    return xa_word_bi_uint(
+      s,
+      al_fx_add(i, int64_t{1}),
+      end,
+      al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(al_at(s, i), int64_t{48}))
+    );
+  }
+}
+
+/// Parse signed decimal integer in `s[i..end)` (optional leading `-` at `i` only).
+// local
+[[nodiscard]] AlVal xa_word_bi_int(auto s, auto i, auto end) {
+  if ((i < end) && (al_at(s, i) == int64_t{45})) {
+    return al_fx_sub(int64_t{0}, xa_word_bi_uint(s, al_fx_add(i, int64_t{1}), end, int64_t{0}));
+  } else {
+    return xa_word_bi_uint(s, i, end, int64_t{0});
+  }
+}
+
+/// Look up `name` in `|name:arity:stem|` flat string table, returning `(arity "rt_b_<stem>" "rt_clo_<stem>")` or nil.
+// local
+[[nodiscard]] AlVal xa_word_bi_find(auto name, auto tbl) {
+  if ((!al_is_str(name)) ||
+    (al_string_find(name, "|", int64_t{0}) >= int64_t{0}) ||
+    (al_string_find(name, ":", int64_t{0}) >= int64_t{0})) {
+    return nullptr;
+  } else {
+    const auto pos = al_string_find(tbl, al_cat("|", name, ":"), int64_t{0});
+    if (pos < int64_t{0}) {
+      return nullptr;
+    } else {
+      const auto a0 = al_fx_add(pos, al_fx_add(al_len(name), int64_t{2}));
+      const auto c2 = al_string_find(tbl, ":", a0);
+      const auto e0 = al_string_find(tbl, "|", al_fx_add(c2, int64_t{1}));
+      const auto stem = al_sub(tbl, al_fx_add(c2, int64_t{1}), e0);
+      return al_list(xa_word_bi_int(tbl, a0, c2), al_cat("rt_b_", stem), al_cat("rt_clo_", stem));
+    }
+  }
+}
+
 /// Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 /// entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
 [[nodiscard]] AlVal xa_word_builtin_info(auto name) {
-  if (al_equal(name, "bytes-u16-at")) {
-    return al_list(int64_t{2}, "rt_b_bytes_u16_at", "rt_clo_bytes_u16_at");
-  } else if (al_equal(name, "bytes-u56-at")) {
-    return al_list(int64_t{2}, "rt_b_bytes_u56_at", "rt_clo_bytes_u56_at");
-  } else if (al_equal(name, "bytes-u16be-at")) {
-    return al_list(int64_t{2}, "rt_b_bytes_u16be_at", "rt_clo_bytes_u16be_at");
-  } else if (al_equal(name, "bytes-u32be-at")) {
-    return al_list(int64_t{2}, "rt_b_bytes_u32be_at", "rt_clo_bytes_u32be_at");
-  } else if (al_equal(name, "fxmulhi")) {
-    return al_list(int64_t{2}, "rt_b_fxmulhi", "rt_clo_fxmulhi");
-  } else if (al_equal(name, "strbuf-push-u16!")) {
-    return al_list(int64_t{2}, "rt_b_strbuf_push_u16", "rt_clo_strbuf_push_u16");
-  } else if (al_equal(name, "strbuf-push-u32!")) {
-    return al_list(int64_t{2}, "rt_b_strbuf_push_u32", "rt_clo_strbuf_push_u32");
-  } else if (al_equal(name, "strbuf-push-u56!")) {
-    return al_list(int64_t{2}, "rt_b_strbuf_push_u56", "rt_clo_strbuf_push_u56");
-  } else if (al_equal(name, "strbuf-push-u64!")) {
-    return al_list(int64_t{2}, "rt_b_strbuf_push_u64", "rt_clo_strbuf_push_u64");
-  } else if (al_equal(name, "bytes-f64-at")) {
-    return al_list(int64_t{2}, "rt_b_bytes_f64_at", "rt_clo_bytes_f64_at");
-  } else if (al_equal(name, "bytes-f32-at")) {
-    return al_list(int64_t{2}, "rt_b_bytes_f32_at", "rt_clo_bytes_f32_at");
-  } else if (al_equal(name, "bytes-f64be-at")) {
-    return al_list(int64_t{2}, "rt_b_bytes_f64be_at", "rt_clo_bytes_f64be_at");
-  } else if (al_equal(name, "f64-vec-make")) {
-    return al_list(int64_t{2}, "rt_b_f64_vec_make", "rt_clo_f64_vec_make");
-  } else if (al_equal(name, "vec-make")) {
-    return al_list(int64_t{2}, "rt_b_vec_make", "rt_clo_vec_make");
-  } else if (al_equal(name, "bytes-ascii-upcase")) {
-    return al_list(int64_t{1}, "rt_b_bytes_ascii_upcase", "rt_clo_bytes_ascii_upcase");
-  } else if (al_equal(name, "bytes-ascii-downcase")) {
-    return al_list(int64_t{1}, "rt_b_bytes_ascii_downcase", "rt_clo_bytes_ascii_downcase");
-  } else if (al_equal(name, "bytes-xxh32")) {
-    return al_list(int64_t{4}, "rt_b_bytes_xxh32", "rt_clo_bytes_xxh32");
-  } else if (al_equal(name, "bytes-xxh64")) {
-    return al_list(int64_t{4}, "rt_b_bytes_xxh64", "rt_clo_bytes_xxh64");
-  } else if (al_equal(name, "bytes-xxh64-low")) {
-    return al_list(int64_t{4}, "rt_b_bytes_xxh64_low", "rt_clo_bytes_xxh64_low");
-  } else if (al_equal(name, "strbuf-push-f64!")) {
-    return al_list(int64_t{2}, "rt_b_strbuf_push_f64", "rt_clo_strbuf_push_f64");
-  } else if (al_equal(name, "strbuf-push-f32!")) {
-    return al_list(int64_t{2}, "rt_b_strbuf_push_f32", "rt_clo_strbuf_push_f32");
-  } else if (al_equal(name, "bytes-aes128-ecb-block")) {
-    return al_list(int64_t{2}, "rt_b_bytes_aes128_ecb_block", "rt_clo_bytes_aes128_ecb_block");
-  } else if (al_equal(name, "bytes-aes256-ecb-block")) {
-    return al_list(int64_t{2}, "rt_b_bytes_aes256_ecb_block", "rt_clo_bytes_aes256_ecb_block");
-  } else if (al_equal(name, "bytes-aes128-ecb-decrypt-block")) {
-    return al_list(
-      int64_t{2},
-      "rt_b_bytes_aes128_ecb_decrypt_block",
-      "rt_clo_bytes_aes128_ecb_decrypt_block"
-    );
-  } else if (al_equal(name, "bytes-aes256-ecb-decrypt-block")) {
-    return al_list(
-      int64_t{2},
-      "rt_b_bytes_aes256_ecb_decrypt_block",
-      "rt_clo_bytes_aes256_ecb_decrypt_block"
-    );
-  } else if (al_equal(name, "bytes-aes128-cbc-mac")) {
-    return al_list(int64_t{3}, "rt_b_bytes_aes128_cbc_mac", "rt_clo_bytes_aes128_cbc_mac");
-  } else if (al_equal(name, "bytes-aes128-ctr32be")) {
-    return al_list(int64_t{3}, "rt_b_bytes_aes128_ctr32be", "rt_clo_bytes_aes128_ctr32be");
-  } else if (al_equal(name, "bytes-aes128-gcm-seal")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes128_gcm_seal", "rt_clo_bytes_aes128_gcm_seal");
-  } else if (al_equal(name, "bytes-aes128-gcm-open")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes128_gcm_open", "rt_clo_bytes_aes128_gcm_open");
-  } else if (al_equal(name, "bytes-aes256-gcm-seal")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal");
-  } else if (al_equal(name, "bytes-aes256-gcm-open")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open");
-  } else if (al_equal(name, "bytes-aes128-gcm-seal-iv")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv");
-  } else if (al_equal(name, "bytes-aes128-gcm-open-iv")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv");
-  } else if (al_equal(name, "bytes-aes256-gcm-seal-iv")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv");
-  } else if (al_equal(name, "bytes-aes256-gcm-open-iv")) {
-    return al_list(int64_t{4}, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv");
-  } else if (al_equal(name, "bytes-chacha20-poly1305-seal")) {
-    return al_list(
-      int64_t{4},
-      "rt_b_bytes_chacha20_poly1305_seal",
-      "rt_clo_bytes_chacha20_poly1305_seal"
-    );
-  } else if (al_equal(name, "bytes-chacha20-poly1305-open")) {
-    return al_list(
-      int64_t{4},
-      "rt_b_bytes_chacha20_poly1305_open",
-      "rt_clo_bytes_chacha20_poly1305_open"
-    );
-  } else if (al_equal(name, "bytes-aes256-gcm-siv-seal")) {
-    return al_list(
-      int64_t{4},
-      "rt_b_bytes_aes256_gcm_siv_seal",
-      "rt_clo_bytes_aes256_gcm_siv_seal"
-    );
-  } else if (al_equal(name, "bytes-aes256-gcm-siv-open")) {
-    return al_list(
-      int64_t{4},
-      "rt_b_bytes_aes256_gcm_siv_open",
-      "rt_clo_bytes_aes256_gcm_siv_open"
-    );
-  } else if (al_equal(name, "secret-slot-from-bytes")) {
-    return al_list(int64_t{1}, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes");
-  } else if (al_equal(name, "secret-slot-from-ffi")) {
-    return al_list(int64_t{2}, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi");
-  } else if (al_equal(name, "secret-slot-random")) {
-    return al_list(int64_t{1}, "rt_b_secret_slot_random", "rt_clo_secret_slot_random");
-  } else if (al_equal(name, "secret-slot-len")) {
-    return al_list(int64_t{1}, "rt_b_secret_slot_len", "rt_clo_secret_slot_len");
-  } else if (al_equal(name, "secret-slot-live-p")) {
-    return al_list(int64_t{1}, "rt_b_secret_slot_live_p", "rt_clo_secret_slot_live_p");
-  } else if (al_equal(name, "secret-slot-slice")) {
-    return al_list(int64_t{3}, "rt_b_secret_slot_slice", "rt_clo_secret_slot_slice");
-  } else if (al_equal(name, "secret-slot-concat")) {
-    return al_list(int64_t{2}, "rt_b_secret_slot_concat", "rt_clo_secret_slot_concat");
-  } else if (al_equal(name, "secret-slot-wipe!")) {
-    return al_list(int64_t{1}, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe");
-  } else if (al_equal(name, "secret-slot-aead-seal")) {
-    return al_list(int64_t{5}, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal");
-  } else if (al_equal(name, "secret-slot-aead-open")) {
-    return al_list(int64_t{5}, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open");
-  } else if (al_equal(name, "secret-slot-aead-seal-into")) {
-    return al_list(
-      int64_t{7},
-      "rt_b_secret_slot_aead_seal_into",
-      "rt_clo_secret_slot_aead_seal_into"
-    );
-  } else if (al_equal(name, "secret-slot-aead-open-into")) {
-    return al_list(
-      int64_t{7},
-      "rt_b_secret_slot_aead_open_into",
-      "rt_clo_secret_slot_aead_open_into"
-    );
-  } else if (al_equal(name, "secret-slot-tls13-seal")) {
-    return al_list(int64_t{5}, "rt_b_secret_slot_tls13_seal", "rt_clo_secret_slot_tls13_seal");
-  } else if (al_equal(name, "secret-slot-tls13-open")) {
-    return al_list(int64_t{4}, "rt_b_secret_slot_tls13_open", "rt_clo_secret_slot_tls13_open");
-  } else if (al_equal(name, "secret-slot-quic-1rtt-seal-into")) {
-    return al_list(
-      int64_t{8},
-      "rt_b_secret_slot_quic_1rtt_seal_into",
-      "rt_clo_secret_slot_quic_1rtt_seal_into"
-    );
-  } else if (al_equal(name, "secret-slot-quic-1rtt-open-into")) {
-    return al_list(
-      int64_t{7},
-      "rt_b_secret_slot_quic_1rtt_open_into",
-      "rt_clo_secret_slot_quic_1rtt_open_into"
-    );
-  } else if (al_equal(name, "secret-slot-hmac-into")) {
-    return al_list(int64_t{3}, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into");
-  } else if (al_equal(name, "secret-slot-hkdf-expand")) {
-    return al_list(int64_t{4}, "rt_b_secret_slot_hkdf_expand", "rt_clo_secret_slot_hkdf_expand");
-  } else if (al_equal(name, "secret-slot-hkdf-iv12")) {
-    return al_list(int64_t{3}, "rt_b_secret_slot_hkdf_iv12", "rt_clo_secret_slot_hkdf_iv12");
-  } else if (al_equal(name, "secret-slot-aes128-ecb")) {
-    return al_list(int64_t{2}, "rt_b_secret_slot_aes128_ecb", "rt_clo_secret_slot_aes128_ecb");
-  } else if (al_equal(name, "secret-slot-ct-eq")) {
-    return al_list(int64_t{2}, "rt_b_secret_slot_ct_eq", "rt_clo_secret_slot_ct_eq");
-  } else if (al_equal(name, "bytes-keccak-f1600")) {
-    return al_list(int64_t{1}, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600");
-  } else if (al_equal(name, "bytes-sha512")) {
-    return al_list(int64_t{1}, "rt_b_bytes_sha512", "rt_clo_bytes_sha512");
-  } else if (al_equal(name, "bytes-sha384")) {
-    return al_list(int64_t{1}, "rt_b_bytes_sha384", "rt_clo_bytes_sha384");
-  } else if (al_equal(name, "bytes-sha1")) {
-    return al_list(int64_t{1}, "rt_b_bytes_sha1", "rt_clo_bytes_sha1");
-  } else if (al_equal(name, "bytes-hmac-sha1")) {
-    return al_list(int64_t{2}, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1");
-  } else if (al_equal(name, "bytes-hmac-sha256-init")) {
-    return al_list(int64_t{1}, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init");
-  } else if (al_equal(name, "bytes-hmac-sha256-mac")) {
-    return al_list(int64_t{2}, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac");
-  } else if (al_equal(name, "bytes-sha256-midstate")) {
-    return al_list(int64_t{1}, "rt_b_bytes_sha256_midstate", "rt_clo_bytes_sha256_midstate");
-  } else if (al_equal(name, "bytes-sha256-from-midstate")) {
-    return al_list(
-      int64_t{5},
-      "rt_b_bytes_sha256_from_midstate",
-      "rt_clo_bytes_sha256_from_midstate"
-    );
-  } else if (al_equal(name, "bytes-sha256-slice")) {
-    return al_list(int64_t{4}, "rt_b_bytes_sha256_slice", "rt_clo_bytes_sha256_slice");
-  } else if (al_equal(name, "bytes-blake2b")) {
-    return al_list(int64_t{3}, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b");
-  } else if (al_equal(name, "bytes-blake2b-param")) {
-    return al_list(int64_t{5}, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param");
-  } else if (al_equal(name, "bytes-modexp-ct")) {
-    return al_list(int64_t{3}, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct");
-  } else if (al_equal(name, "bytes-keccak-absorb")) {
-    return al_list(int64_t{3}, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb");
-  } else if (al_equal(name, "bytes-keccak-sponge")) {
-    return al_list(int64_t{4}, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge");
-  } else if (al_equal(name, "bytes-keccak-f1600-4x")) {
-    return al_list(int64_t{1}, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x");
-  } else if (al_equal(name, "bytes-keccak-xof4x")) {
-    return al_list(int64_t{4}, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x");
-  } else if (al_equal(name, "f64->bits")) {
-    return al_list(int64_t{1}, "rt_b_f64_to_bits", "rt_clo_f64_to_bits");
-  } else if (al_equal(name, "bits->f64")) {
-    return al_list(int64_t{1}, "rt_b_bits_to_f64", "rt_clo_bits_to_f64");
-  } else if (al_equal(name, "f16-bits->f32")) {
-    return al_list(int64_t{1}, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32");
-  } else if (al_equal(name, "f32->f16-bits")) {
-    return al_list(int64_t{1}, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits");
-  } else if (al_equal(name, "i64-popcnt")) {
-    return al_list(int64_t{1}, "rt_b_i64_popcnt", "rt_clo_i64_popcnt");
-  } else if (al_equal(name, "i64-ctz")) {
-    return al_list(int64_t{1}, "rt_b_i64_ctz", "rt_clo_i64_ctz");
-  } else if (al_equal(name, "i64-clz")) {
-    return al_list(int64_t{1}, "rt_b_i64_clz", "rt_clo_i64_clz");
-  } else if (al_equal(name, "crc32-ieee-str")) {
-    return al_list(int64_t{4}, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str");
-  } else if (al_equal(name, "crc32-ieee-u8-vec")) {
-    return al_list(int64_t{4}, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec");
-  } else if (al_equal(name, "adler32-update")) {
-    return al_list(int64_t{4}, "rt_b_adler32_update", "rt_clo_adler32_update");
-  } else if (al_equal(name, "adler32-combine")) {
-    return al_list(int64_t{3}, "rt_b_adler32_combine", "rt_clo_adler32_combine");
-  } else if (al_equal(name, "u64")) {
-    return al_list(int64_t{1}, "rt_b_u64", "rt_clo_u64");
-  } else if (al_equal(name, "u64->i64")) {
-    return al_list(int64_t{1}, "rt_b_u64_to_i64", "rt_clo_u64_to_i64");
-  } else if (al_equal(name, "u64-not")) {
-    return al_list(int64_t{1}, "rt_b_u64_not", "rt_clo_u64_not");
-  } else if (al_equal(name, "u64-bswap")) {
-    return al_list(int64_t{1}, "rt_b_u64_bswap", "rt_clo_u64_bswap");
-  } else if (al_equal(name, "u64+")) {
-    return al_list(int64_t{2}, "rt_b_u64_add", "rt_clo_u64_add");
-  } else if (al_equal(name, "u64-")) {
-    return al_list(int64_t{2}, "rt_b_u64_sub", "rt_clo_u64_sub");
-  } else if (al_equal(name, "u64*")) {
-    return al_list(int64_t{2}, "rt_b_u64_mul", "rt_clo_u64_mul");
-  } else if (al_equal(name, "u64-mulhi")) {
-    return al_list(int64_t{2}, "rt_b_u64_mulhi", "rt_clo_u64_mulhi");
-  } else if (al_equal(name, "u64-div")) {
-    return al_list(int64_t{2}, "rt_b_u64_div", "rt_clo_u64_div");
-  } else if (al_equal(name, "u64-rem")) {
-    return al_list(int64_t{2}, "rt_b_u64_rem", "rt_clo_u64_rem");
-  } else if (al_equal(name, "u64-add-carry")) {
-    return al_list(int64_t{2}, "rt_b_u64_add_carry", "rt_clo_u64_add_carry");
-  } else if (al_equal(name, "u64-sub-borrow")) {
-    return al_list(int64_t{2}, "rt_b_u64_sub_borrow", "rt_clo_u64_sub_borrow");
-  } else if (al_equal(name, "u64-and")) {
-    return al_list(int64_t{2}, "rt_b_u64_and", "rt_clo_u64_and");
-  } else if (al_equal(name, "u64-or")) {
-    return al_list(int64_t{2}, "rt_b_u64_or", "rt_clo_u64_or");
-  } else if (al_equal(name, "u64-xor")) {
-    return al_list(int64_t{2}, "rt_b_u64_xor", "rt_clo_u64_xor");
-  } else if (al_equal(name, "u64-shl")) {
-    return al_list(int64_t{2}, "rt_b_u64_shl", "rt_clo_u64_shl");
-  } else if (al_equal(name, "u64-shr")) {
-    return al_list(int64_t{2}, "rt_b_u64_shr", "rt_clo_u64_shr");
-  } else if (al_equal(name, "u64-sar")) {
-    return al_list(int64_t{2}, "rt_b_u64_sar", "rt_clo_u64_sar");
-  } else if (al_equal(name, "u64-rotl")) {
-    return al_list(int64_t{2}, "rt_b_u64_rotl", "rt_clo_u64_rotl");
-  } else if (al_equal(name, "u64-rotr")) {
-    return al_list(int64_t{2}, "rt_b_u64_rotr", "rt_clo_u64_rotr");
-  } else if (al_equal(name, "u64=")) {
-    return al_list(int64_t{2}, "rt_b_u64_eq", "rt_clo_u64_eq");
-  } else if (al_equal(name, "u64<")) {
-    return al_list(int64_t{2}, "rt_b_u64_lt", "rt_clo_u64_lt");
-  } else if (al_equal(name, "u64<=")) {
-    return al_list(int64_t{2}, "rt_b_u64_le", "rt_clo_u64_le");
-  } else if (al_equal(name, "u64>")) {
-    return al_list(int64_t{2}, "rt_b_u64_gt", "rt_clo_u64_gt");
-  } else if (al_equal(name, "u64>=")) {
-    return al_list(int64_t{2}, "rt_b_u64_ge", "rt_clo_u64_ge");
-  } else {
-    return nullptr;
-  }
+  return xa_word_bi_find(
+    name,
+    "|bytes-u16-at:2:bytes_u16_at|bytes-u56-at:2:bytes_u56_at|bytes-u16be-at:2:bytes_u16be_at|bytes-u32be-at:2:bytes_u32be_at|fxmulhi:2:fxmulhi|strbuf-push-u16!:2:strbuf_push_u16|strbuf-push-u32!:2:strbuf_push_u32|strbuf-push-u56!:2:strbuf_push_u56|strbuf-push-u64!:2:strbuf_push_u64|bytes-f64-at:2:bytes_f64_at|bytes-f32-at:2:bytes_f32_at|bytes-f64be-at:2:bytes_f64be_at|f64-vec-make:2:f64_vec_make|vec-make:2:vec_make|bytes-ascii-upcase:1:bytes_ascii_upcase|bytes-ascii-downcase:1:bytes_ascii_downcase|bytes-xxh32:4:bytes_xxh32|bytes-xxh64:4:bytes_xxh64|bytes-xxh64-low:4:bytes_xxh64_low|strbuf-push-f64!:2:strbuf_push_f64|strbuf-push-f32!:2:strbuf_push_f32|bytes-aes128-ecb-block:2:bytes_aes128_ecb_block|bytes-aes256-ecb-block:2:bytes_aes256_ecb_block|bytes-aes128-ecb-decrypt-block:2:bytes_aes128_ecb_decrypt_block|bytes-aes256-ecb-decrypt-block:2:bytes_aes256_ecb_decrypt_block|bytes-aes128-cbc-mac:3:bytes_aes128_cbc_mac|bytes-aes128-ctr32be:3:bytes_aes128_ctr32be|bytes-aes128-gcm-seal:4:bytes_aes128_gcm_seal|bytes-aes128-gcm-open:4:bytes_aes128_gcm_open|bytes-aes256-gcm-seal:4:bytes_aes256_gcm_seal|bytes-aes256-gcm-open:4:bytes_aes256_gcm_open|bytes-aes128-gcm-seal-iv:4:bytes_aes128_gcm_seal_iv|bytes-aes128-gcm-open-iv:4:bytes_aes128_gcm_open_iv|bytes-aes256-gcm-seal-iv:4:bytes_aes256_gcm_seal_iv|bytes-aes256-gcm-open-iv:4:bytes_aes256_gcm_open_iv|bytes-chacha20-poly1305-seal:4:bytes_chacha20_poly1305_seal|bytes-chacha20-poly1305-open:4:bytes_chacha20_poly1305_open|bytes-aes256-gcm-siv-seal:4:bytes_aes256_gcm_siv_seal|bytes-aes256-gcm-siv-open:4:bytes_aes256_gcm_siv_open|secret-slot-from-bytes:1:secret_slot_from_bytes|secret-slot-from-ffi:2:secret_slot_from_ffi|secret-slot-random:1:secret_slot_random|secret-slot-len:1:secret_slot_len|secret-slot-live-p:1:secret_slot_live_p|secret-slot-slice:3:secret_slot_slice|secret-slot-concat:2:secret_slot_concat|secret-slot-wipe!:1:secret_slot_wipe|secret-slot-aead-seal:5:secret_slot_aead_seal|secret-slot-aead-open:5:secret_slot_aead_open|secret-slot-aead-seal-into:7:secret_slot_aead_seal_into|secret-slot-aead-open-into:7:secret_slot_aead_open_into|secret-slot-tls13-seal:5:secret_slot_tls13_seal|secret-slot-tls13-open:4:secret_slot_tls13_open|secret-slot-quic-1rtt-seal-into:8:secret_slot_quic_1rtt_seal_into|secret-slot-quic-1rtt-open-into:7:secret_slot_quic_1rtt_open_into|secret-slot-hmac-into:3:secret_slot_hmac_into|secret-slot-hkdf-expand:4:secret_slot_hkdf_expand|secret-slot-hkdf-iv12:3:secret_slot_hkdf_iv12|secret-slot-aes128-ecb:2:secret_slot_aes128_ecb|secret-slot-ct-eq:2:secret_slot_ct_eq|bytes-keccak-f1600:1:bytes_keccak_f1600|bytes-sha512:1:bytes_sha512|bytes-sha384:1:bytes_sha384|bytes-sha1:1:bytes_sha1|bytes-hmac-sha1:2:bytes_hmac_sha1|bytes-hmac-sha256-init:1:bytes_hmac_sha256_init|bytes-hmac-sha256-mac:2:bytes_hmac_sha256_mac|bytes-sha256-midstate:1:bytes_sha256_midstate|bytes-sha256-from-midstate:5:bytes_sha256_from_midstate|bytes-sha256-slice:4:bytes_sha256_slice|bytes-blake2b:3:bytes_blake2b|bytes-blake2b-param:5:bytes_blake2b_param|bytes-modexp-ct:3:bytes_modexp_ct|bytes-keccak-absorb:3:bytes_keccak_absorb|bytes-keccak-sponge:4:bytes_keccak_sponge|bytes-keccak-f1600-4x:1:bytes_keccak_f1600_4x|bytes-keccak-xof4x:4:bytes_keccak_xof4x|f64->bits:1:f64_to_bits|bits->f64:1:bits_to_f64|f16-bits->f32:1:f16_bits_to_f32|f32->f16-bits:1:f32_to_f16_bits|i64-popcnt:1:i64_popcnt|i64-ctz:1:i64_ctz|i64-clz:1:i64_clz|crc32-ieee-str:4:crc32_ieee_str|crc32-ieee-u8-vec:4:crc32_ieee_u8_vec|adler32-update:4:adler32_update|adler32-combine:3:adler32_combine|u64:1:u64|u64->i64:1:u64_to_i64|u64-not:1:u64_not|u64-bswap:1:u64_bswap|u64+:2:u64_add|u64-:2:u64_sub|u64*:2:u64_mul|u64-mulhi:2:u64_mulhi|u64-div:2:u64_div|u64-rem:2:u64_rem|u64-add-carry:2:u64_add_carry|u64-sub-borrow:2:u64_sub_borrow|u64-and:2:u64_and|u64-or:2:u64_or|u64-xor:2:u64_xor|u64-shl:2:u64_shl|u64-shr:2:u64_shr|u64-sar:2:u64_sar|u64-rotl:2:u64_rotl|u64-rotr:2:u64_rotr|u64=:2:u64_eq|u64<:2:u64_lt|u64<=:2:u64_le|u64>:2:u64_gt|u64>=:2:u64_ge|"
+  );
 }
 
 /// The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
