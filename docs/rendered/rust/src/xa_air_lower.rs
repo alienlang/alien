@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3469,6 +3469,18 @@ pub fn xa_bi_parse_int(s: String, i: i64, end: i64, acc: i64, neg: i64) -> i64 {
     }
 }
 
+/// Zero-allocation flat-table key finder: returns byte offset right after ` k:` in space-padded `tbl`, or -1.
+pub fn xa_tbl_find(tbl: String, k: String, kl: i64, from: i64) -> i64 {
+    let pos = string_find(tbl, k, from);
+    if (pos < 0) {
+        -1
+    } else if ((pos > 0) && (al_at(tbl, al_wrap((pos - 1))) == 32) && (al_at(tbl, al_wrap((pos + kl))) == 58)) {
+        al_wrap((pos + al_wrap((kl + 1))))
+    } else {
+        xa_tbl_find(tbl, k, kl, al_wrap((pos + 1)))
+    }
+}
+
 /// Shared table-driven AIR-L runtime builtin lookup returning `(list min-args max-args rt-name cap-or-nil)` or nil.
 // local
 fn xa_air_l_rt_bi_tbl(hn: Val, tbl: Val) -> Val {
@@ -3478,12 +3490,10 @@ fn xa_air_l_rt_bi_tbl(hn: Val, tbl: Val) -> Val {
         (string_find(hn, ":", 0) >= 0)) {
         None
     } else {
-        let pat = concat(" ", concat(hn, ":"));
-        let pos = string_find(tbl, pat, 0);
-        if (pos < 0) {
+        let p0 = xa_tbl_find(tbl, hn, hn.len(), 1);
+        if (p0 < 0) {
             None
         } else {
-            let p0 = al_wrap((pos + pat.len()));
             let sp = string_find(tbl, " ", p0);
             let c1 = string_find(tbl, ":", p0);
             if ((c1 < 0) || (c1 > sp)) {
