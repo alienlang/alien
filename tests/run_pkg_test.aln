@@ -6882,7 +6882,7 @@
 ;; Section quantum: zero-caps strict compiles of quantum_{sv,dm,stab}, exact statevector/QFT/Grover/VQE,
 ;; density-matrix/Kraus/entropy/fidelity, and stabilizer/Steane/512q-GHZ oracles with pinned SHA-256 parity
 ;; across -O1/-O2/GC64K/AArch64/1c/8c, plus 60,000 hostile, wide-int, and forged-struct validation trials.
-(def run-quantum ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def run-quantum ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-catalog-count repo-dir)
     (run-combopt-modules repo-dir alien tmp-dir (list "quantum_sv" "quantum_dm" "quantum_stab"))
@@ -6890,6 +6890,7 @@
       (list "--strict-types" "--caps" "none") (cat (quantum-digest-marker) " ALL_TESTS_PASSED") (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "quantum" "tests/quantum_test.aln"
       (cat (quantum-digest-marker) " ALL_TESTS_PASSED"))
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "quantum" "tests/quantum_test.aln")
     (run-quantum-cores repo-dir alien tmp-dir)
     (run-peak-live-modes repo-dir alien "quantum_edge 60k hostile + wide-int (0 raises)" "tests/quantum_edge_test.aln"
       (list "--strict-types" "--caps" "none") "QUANTUM_EDGE_OK trials=60000 raises=0" 67108864 (list 'o2 'o2gc))
