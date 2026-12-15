@@ -100,11 +100,11 @@ function acr_quic_cc__pathClear(p) {
 
 /**
  * Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
- * and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+ * and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
  */
 /** @param {AcrQuicCc__QPath} p @param {string} ip @param {bigint} port @returns {[AcrQuicCc__QPath, string]} */
 function acr_quic_cc__pathNextToken(p, ip, port) {
-  const n = al_wrap((acr_quic_cc__qpathSeq(p) + 1n));
+  const n = w.fxSatAdd(w.imax(0n, acr_quic_cc__qpathSeq(p)), 1n);
   const cnt = (w.be32((n >> 32n)) + w.be32(n));
   const tok = al_sub((sha256((acr_quic_cc__qpathSecret(p) + cnt + ip + ":" + al_str(port)))), 0n, 8n);
   return cons(acr_quic_cc__qpathWithSeq(p, n), tok);
@@ -513,33 +513,44 @@ function acr_quic_cc__cidsLocalList(cs) {
   return acr_quic_cc__localCidsLoop(acr_quic_cc__qcidsLocal(cs), null);
 }
 
-/** Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq. */
+/** Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem). */
 // local
-/** @param {string} secret @param {bigint} seq @param {bigint} rem @param {readonly AcrQuicCc__QLocalCid[]} loc @param {readonly string[]} reg @param {readonly [bigint, [string, string]][]} out @returns {[readonly AcrQuicCc__QLocalCid[], [readonly string[], readonly [bigint, [string, string]][]]]} */
-function acr_quic_cc__issueLocalLoop(secret, seq, rem, loc, reg, out) {
+/** @param {string} secret @param {bigint} seq @param {bigint} rem @param {readonly AcrQuicCc__QLocalCid[]} newLoc @param {readonly string[]} reg @param {readonly [bigint, [string, string]][]} out @returns {[readonly AcrQuicCc__QLocalCid[], [readonly string[], readonly [bigint, [string, string]][]]]} */
+function acr_quic_cc__issueLocalLoop(secret, seq, rem, newLoc, reg, out) {
   if ((rem <= 0n)) {
-    return cons(loc, cons(reg, reverse(out)));
+    return cons(reverse(newLoc), cons(reg, reverse(out)));
   } else {
     const cid = al_sub((sha256((secret + "cid-id:" + al_str(seq)))), 0n, 8n);
     const tok = al_sub((sha256((secret + "cid-rst:" + al_str(seq)))), 0n, 16n);
-    return acr_quic_cc__issueLocalLoop(secret, al_wrap((seq + 1n)), al_wrap((rem - 1n)), append(loc, [acr_quic_cc__makeQlocalcid(seq, cid)]), cons(cid, reg), cons(cons(seq, cons(cid, tok)), out));
+    const loc1 = cons(acr_quic_cc__makeQlocalcid(seq, cid), newLoc);
+    const reg1 = cons(cid, reg);
+    const out1 = cons(cons(seq, cons(cid, tok)), out);
+    if ((rem <= 1n)) {
+      return cons(reverse(loc1), cons(reg1, reverse(out1)));
+    } else {
+      return acr_quic_cc__issueLocalLoop(secret, al_wrap((seq + 1n)), al_wrap((rem - 1n)), loc1, reg1, out1);
+    }
   }
 }
 
-/** Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)). */
+/** Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)). */
 /** @param {AcrQuicCc__QCids} cs @param {string} secret @param {bigint} count @returns {[AcrQuicCc__QCids, readonly [bigint, [string, string]][]]} */
 function acr_quic_cc__cidsIssueLocal(cs, secret, count) {
-  if ((count <= 0n)) {
+  const lmax = w.imax(0n, acr_quic_cc__qcidsLocalMax(cs));
+  const headroom = al_wrap((1152921504606846975n - lmax));
+  const slotRoom = al_wrap((64n - al_len(acr_quic_cc__qcidsLocal(cs))));
+  const n = w.imin(w.imin(count, slotRoom), headroom);
+  if ((n <= 0n)) {
     return cons(cs, null);
   } else {
-    const start = al_wrap((acr_quic_cc__qcidsLocalMax(cs) + 1n));
-    const r = acr_quic_cc__issueLocalLoop(secret, start, count, acr_quic_cc__qcidsLocal(cs), acr_quic_cc__qcidsEpReg(cs), null);
+    const start = al_wrap((lmax + 1n));
+    const r = acr_quic_cc__issueLocalLoop(secret, start, n, null, acr_quic_cc__qcidsEpReg(cs), null);
     const cs1 = acr_quic_cc__makeQcids(
       acr_quic_cc__qcidsActiveSeq(cs),
       acr_quic_cc__qcidsRetireHi(cs),
       acr_quic_cc__qcidsPeer(cs),
-      head(r),
-      al_wrap((acr_quic_cc__qcidsLocalMax(cs) + count)),
+      append(acr_quic_cc__qcidsLocal(cs), head(r)),
+      al_wrap((lmax + n)),
       head(tail(r)),
       acr_quic_cc__qcidsEpUnreg(cs)
     );

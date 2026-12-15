@@ -145,9 +145,9 @@ pub mod acr_quic_cc {
     }
 
     /// Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-    /// and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+    /// and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
     pub fn path_next_token(p: QPath, ip: String, port: i64) -> (QPath, String) {
-        let n = al_wrap((qpath_seq(p) + 1));
+        let n = w::fx_sat_add(w::imax(0, qpath_seq(p)), 1);
         let cnt = concat(w::be32((n >> 32)), w::be32(n));
         let tok = (&(sha256(concat(qpath_secret(p), cnt, ip, ":", port.to_string())))[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         cons(qpath_with_seq(p, n), tok)
@@ -511,31 +511,42 @@ pub mod acr_quic_cc {
         local_cids_loop(qcids_local(cs), None)
     }
 
-    /// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq.
+    /// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem).
     // local
-    fn issue_local_loop(secret: String, seq: i64, rem: i64, loc: Vec<QLocalCid>, reg: Vec<String>, out: Vec<(i64, (String, String))>) -> (Vec<QLocalCid>, (Vec<String>, Vec<(i64, (String, String))>)) {
+    fn issue_local_loop(secret: String, seq: i64, rem: i64, new_loc: Vec<QLocalCid>, reg: Vec<String>, out: Vec<(i64, (String, String))>) -> (Vec<QLocalCid>, (Vec<String>, Vec<(i64, (String, String))>)) {
         if (rem <= 0) {
-            cons(loc, cons(reg, reverse(out)))
+            cons(reverse(new_loc), cons(reg, reverse(out)))
         } else {
             let cid = (&(sha256(concat(secret, "cid-id:", seq.to_string())))[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let tok = (&(sha256(concat(secret, "cid-rst:", seq.to_string())))[0..16] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            issue_local_loop(secret, al_wrap((seq + 1)), al_wrap((rem - 1)), append(loc, vec![make_qlocalcid(seq, cid)]), cons(cid, reg), cons(cons(seq, cons(cid, tok)), out))
+            let loc1 = cons(make_qlocalcid(seq, cid), new_loc);
+            let reg1 = cons(cid, reg);
+            let out1 = cons(cons(seq, cons(cid, tok)), out);
+            if (rem <= 1) {
+                cons(reverse(loc1), cons(reg1, reverse(out1)))
+            } else {
+                issue_local_loop(secret, al_wrap((seq + 1)), al_wrap((rem - 1)), loc1, reg1, out1)
+            }
         }
     }
 
-    /// Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
+    /// Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)).
     pub fn cids_issue_local(cs: QCids, secret: String, count: i64) -> (QCids, Vec<(i64, (String, String))>) {
-        if (count <= 0) {
+        let lmax = w::imax(0, qcids_local_max(cs));
+        let headroom = al_wrap((1152921504606846975 - lmax));
+        let slot_room = al_wrap((64 - qcids_local(cs).len()));
+        let n = w::imin(w::imin(count, slot_room), headroom);
+        if (n <= 0) {
             cons(cs, None)
         } else {
-            let start = al_wrap((qcids_local_max(cs) + 1));
-            let r = issue_local_loop(secret, start, count, qcids_local(cs), qcids_ep_reg(cs), None);
+            let start = al_wrap((lmax + 1));
+            let r = issue_local_loop(secret, start, n, None, qcids_ep_reg(cs), None);
             let cs1 = make_qcids(
                 qcids_active_seq(cs),
                 qcids_retire_hi(cs),
                 qcids_peer(cs),
-                head(r),
-                al_wrap((qcids_local_max(cs) + count)),
+                append(qcids_local(cs), head(r)),
+                al_wrap((lmax + n)),
                 head(tail(r)),
                 qcids_ep_unreg(cs)
             );

@@ -165,9 +165,9 @@ func pathClear(p QPath) QPath {
 }
 
 // Derive an unpredictable 8-byte PATH_CHALLENGE token via sha256(secret || counter || ip || port)
-// and increment the monotonic per-connection counter (RFC 9000 Section 8.2.1).
+// and increment the monotonic per-connection counter, saturating at 2^60 - 1 (RFC 9000 Section 8.2.1).
 func pathNextToken(p QPath, ip string, port int64) struct{ Head QPath; Tail string } {
-	n := alWrap((qpathSeq(p) + 1))
+	n := w.fxSatAdd(w.imax(0, qpathSeq(p)), 1)
 	cnt := alCat(w.be32(alShr(n, 32)), w.be32(n))
 	tok := alSub(sha256(alCat(qpathSecret(p), cnt, ip, ":", alStr(port))), 0, 8)
 	return struct{ Head QPath; Tail string }{Head: qpathWithSeq(p, n), Tail: tok}
@@ -519,38 +519,42 @@ func cidsLocalList(cs QCids) []string {
 	return localCidsLoop(qcidsLocal(cs), nil)
 }
 
-// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq.
+// Mint rem fresh 8-byte CSPRNG-derived local CIDs and 16-byte stateless reset tokens starting at seq in O(rem).
 // local
-func issueLocalLoop(secret string, seq int64, rem int64, loc []QLocalCid, reg []string, out []struct{ Head int64; Tail struct{ Head string; Tail string } }) struct{ Head []QLocalCid; Tail struct{ Head []string; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } } {
+func issueLocalLoop(secret string, seq int64, rem int64, newLoc []QLocalCid, reg []string, out []struct{ Head int64; Tail struct{ Head string; Tail string } }) struct{ Head []QLocalCid; Tail struct{ Head []string; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } } {
 	if (rem <= 0) {
-		return struct{ Head []QLocalCid; Tail struct{ Head []string; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } }{Head: loc, Tail: alCons(reg, reverse(out))}
+		return struct{ Head []QLocalCid; Tail struct{ Head []string; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } }{Head: reverse(newLoc), Tail: alCons(reg, reverse(out))}
 	} else {
 		cid := alSub(sha256(alCat(secret, "cid-id:", alStr(seq))), 0, 8)
 		tok := alSub(sha256(alCat(secret, "cid-rst:", alStr(seq))), 0, 16)
-		return issueLocalLoop(
-			secret,
-			alWrap((seq + 1)),
-			alWrap((rem - 1)),
-			append(loc, []any{makeQlocalcid(seq, cid)}),
-			alCons(cid, reg),
-			alCons(alCons(seq, alCons(cid, tok)), out),
-		)
+		loc1 := alCons(makeQlocalcid(seq, cid), newLoc)
+		reg1 := alCons(cid, reg)
+		out1 := alCons(alCons(seq, alCons(cid, tok)), out)
+		if (rem <= 1) {
+			return struct{ Head []QLocalCid; Tail struct{ Head []string; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } }{Head: reverse(loc1), Tail: alCons(reg1, reverse(out1))}
+		} else {
+			return issueLocalLoop(secret, alWrap((seq + 1)), alWrap((rem - 1)), loc1, reg1, out1)
+		}
 	}
 }
 
-// Issue count spare local CIDs, recording them in local and ep-reg and returning (cs . ((seq . (cid . tok)) ...)).
+// Issue up to 64 active local CIDs without 61-bit sequence wrap, returning (cs . ((seq . (cid . tok)) ...)).
 func cidsIssueLocal(cs QCids, secret string, count int64) struct{ Head QCids; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } } {
-	if (count <= 0) {
+	lmax := w.imax(0, qcidsLocalMax(cs))
+	headroom := alWrap((1152921504606846975 - lmax))
+	slotRoom := alWrap((64 - alLen(qcidsLocal(cs))))
+	n := w.imin(w.imin(count, slotRoom), headroom)
+	if (n <= 0) {
 		return struct{ Head QCids; Tail []struct{ Head int64; Tail struct{ Head string; Tail string } } }{Head: cs, Tail: nil}
 	} else {
-		start := alWrap((qcidsLocalMax(cs) + 1))
-		r := issueLocalLoop(secret, start, count, qcidsLocal(cs), qcidsEpReg(cs), nil)
+		start := alWrap((lmax + 1))
+		r := issueLocalLoop(secret, start, n, nil, qcidsEpReg(cs), nil)
 		cs1 := makeQcids(
 			qcidsActiveSeq(cs),
 			qcidsRetireHi(cs),
 			qcidsPeer(cs),
-			alHead(r),
-			alWrap((qcidsLocalMax(cs) + count)),
+			append(qcidsLocal(cs), alHead(r)),
+			alWrap((lmax + n)),
 			alHead(alTail(r)),
 			qcidsEpUnreg(cs),
 		)

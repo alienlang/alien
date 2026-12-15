@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 152 fns, 13 structs | 2 effectful]
+// [Alien pure view (js) | 155 fns, 13 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -100,25 +100,44 @@ function acr_quic_wire__be64(v) {
   return (acr_quic_wire__be32((v >> 32n)) + acr_quic_wire__be32(v));
 }
 
-/** Read a big-endian 24-bit integer at offset i. */
+/** Read a big-endian 24-bit integer at offset i (returns 0 if out of range). */
 /** @param {string} s @param {bigint} i @returns {bigint} */
 function acr_quic_wire__rd24(s, i) {
-  return (al_wrap((al_at(s, i) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 8n)) | al_at(s, al_wrap((i + 2n)))));
+  if (((i < 0n) || (i > al_wrap((al_len(s) - 3n))))) {
+    return 0n;
+  } else {
+    return (al_wrap((al_at(s, i) << 16n)) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 8n)) | al_at(s, al_wrap((i + 2n)))));
+  }
 }
 
-/** Read a big-endian 32-bit integer at offset i. */
+/** Read a big-endian 32-bit integer at offset i (returns 0 if out of range). */
 /** @param {string} s @param {bigint} i @returns {bigint} */
 function acr_quic_wire__rd32(s, i) {
-  return (al_wrap((acr_quic_wire__rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
+  if (((i < 0n) || (i > al_wrap((al_len(s) - 4n))))) {
+    return 0n;
+  } else {
+    return (al_wrap((acr_quic_wire__rd24(s, i) << 8n)) | al_at(s, al_wrap((i + 3n))));
+  }
 }
 
-/** Fold a bounded big-endian byte span into an integer for packet numbers and varints. */
+/** Inner loop folding validated big-endian byte span s[i..end) into acc. */
+// local
 /** @param {string} s @param {bigint} i @param {bigint} end @param {bigint} acc @returns {bigint} */
-function acr_quic_wire__beInt(s, i, end, acc) {
+function acr_quic_wire__beIntLoop(s, i, end, acc) {
   if ((i >= end)) {
     return acc;
   } else {
-    return acr_quic_wire__beInt(s, al_wrap((i + 1n)), end, (al_wrap((acc << 8n)) | al_at(s, i)));
+    return acr_quic_wire__beIntLoop(s, al_wrap((i + 1n)), end, (al_wrap((acc << 8n)) | al_at(s, i)));
+  }
+}
+
+/** Fold a bounded big-endian byte span s[i..min(end, len s)) into an integer (returns acc if i < 0). */
+/** @param {string} s @param {bigint} i @param {bigint} end @param {bigint} acc @returns {bigint} */
+function acr_quic_wire__beInt(s, i, end, acc) {
+  if ((i < 0n)) {
+    return acc;
+  } else {
+    return acr_quic_wire__beIntLoop(s, i, acr_quic_wire__imin(end, al_len(s)), acc);
   }
 }
 
@@ -161,11 +180,13 @@ function acr_quic_wire__xorSbLoop(a, b, i, n, sb) {
   }
 }
 
-/** XOR equal-length byte strings with zero-loop fast paths for 1..4 byte packet number masks. */
+/** XOR byte strings up to min(len a, len b) with zero-loop fast paths for 1..4 byte packet number masks. */
 /** @param {string} a @param {string} b @returns {string} */
 function acr_quic_wire__xorBytes(a, b) {
-  const n = al_len(a);
-  if ((n === 1n)) {
+  const n = acr_quic_wire__imin(al_len(a), al_len(b));
+  if ((n <= 0n)) {
+    return "";
+  } else if ((n === 1n)) {
     return bytesByte((al_at(a, 0n) ^ al_at(b, 0n)));
   } else if ((n === 2n)) {
     return (bytesByte((al_at(a, 0n) ^ al_at(b, 0n))) + bytesByte((al_at(a, 1n) ^ al_at(b, 1n))));
@@ -256,17 +277,24 @@ function acr_quic_wire__hexNib(v) {
   return bytesByte(((v < 10n) ? al_wrap((48n + v)) : al_wrap((87n + v))));
 }
 
-/** Hex-encode s from the end so the chunk list comes out in order. */
+/** Inner loop hex-encoding s[0..i] from the end for validated i < len(s). */
+// local
 /** @param {string} s @param {bigint} i @param {readonly string[]} acc @returns {string} */
-function acr_quic_wire__hexLoop(s, i, acc) {
+function acr_quic_wire__hexLoopGo(s, i, acc) {
   if ((i < 0n)) {
     return bytesConcat(acc);
   } else {
-    return acr_quic_wire__hexLoop(s, al_wrap((i - 1n)), cons(
+    return acr_quic_wire__hexLoopGo(s, al_wrap((i - 1n)), cons(
       acr_quic_wire__hexNib((al_at(s, i) >> 4n)),
       cons(acr_quic_wire__hexNib((al_at(s, i) & 15n)), acc)
     ));
   }
+}
+
+/** Hex-encode s[0..min(i, len s - 1)] from the end so the chunk list comes out in order. */
+/** @param {string} s @param {bigint} i @param {readonly string[]} acc @returns {string} */
+function acr_quic_wire__hexLoop(s, i, acc) {
+  return acr_quic_wire__hexLoopGo(s, acr_quic_wire__imin(i, al_wrap((al_len(s) - 1n))), acc);
 }
 
 /** Decode one hex digit to 0..15, or -1 when invalid. */
@@ -355,31 +383,40 @@ function acr_quic_wire__vlq(v) {
   }
 }
 
-/** Encoded size announced by the two high bits of the first byte. */
+/** Encoded size announced by the two high bits of the first byte (returns 0 if off is out of bounds). */
 /** @param {string} s @param {bigint} off @returns {bigint} */
 function acr_quic_wire__vlqSizeAt(s, off) {
-  return al_wrap((1n << ((al_at(s, off) >> 6n) & 63n)));
+  if (((off < 0n) || (off >= al_len(s)))) {
+    return 0n;
+  } else {
+    return al_wrap((1n << ((al_at(s, off) >> 6n) & 63n)));
+  }
 }
 
-/** True when a complete varint fits before end and its value stays within the fixnum ceiling. */
+/** True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling. */
 /** @param {string} s @param {bigint} off @param {bigint} end @returns {boolean} */
 function acr_quic_wire__vlqOk(s, off, end) {
+  const lim = acr_quic_wire__imin(end, al_len(s));
   return (
     al_bool((off >= 0n)) &&
     (
-      al_bool((off < end)) &&
+      al_bool((off < lim)) &&
       (
-        al_bool((al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))) <= end)) &&
+        al_bool((al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))) <= lim)) &&
         (al_bool((al_at(s, off) < 192n)) || al_bool(((al_at(s, off) & 63n) < 16n)))
       )
     )
   );
 }
 
-/** Value of the varint at off (caller has checked vlq-ok). */
+/** Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing). */
 /** @param {string} s @param {bigint} off @returns {bigint} */
 function acr_quic_wire__vlqAt(s, off) {
-  return acr_quic_wire__beInt(s, al_wrap((off + 1n)), al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+  if ((!(al_truthy(acr_quic_wire__vlqOk(s, off, al_len(s)))))) {
+    return 0n;
+  } else {
+    return acr_quic_wire__beInt(s, al_wrap((off + 1n)), al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))), (al_at(s, off) & 63n));
+  }
 }
 
 /** Decode a varint at off as (value . next-offset), or nil when truncated or overflowing. */
@@ -404,14 +441,16 @@ function acr_quic_wire__vlqs(s, off, end, n, acc) {
   }
 }
 
-/** Low n bytes of pn, big-endian (fast paths for common 1- and 2-byte packet numbers). */
+/** Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers). */
 /** @param {bigint} pn @param {bigint} n @returns {string} */
 function acr_quic_wire__pnBytes(pn, n) {
-  if ((n === 1n)) {
+  if ((n <= 0n)) {
+    return "";
+  } else if ((n === 1n)) {
     return bytesByte((pn & 255n));
   } else if ((n === 2n)) {
     return (bytesByte(((pn >> 8n) & 255n)) + bytesByte((pn & 255n)));
-  } else if ((n === 4n)) {
+  } else if ((n >= 4n)) {
     return acr_quic_wire__be32(pn);
   } else {
     return al_sub(acr_quic_wire__be32(pn), al_wrap((4n - n)), 4n);
@@ -434,12 +473,16 @@ function acr_quic_wire__encAckRanges(prevLo, rs, acc) {
   }
 }
 
-/** Encode an ACK frame (type 0x02) from descending ranges. */
+/** Encode an ACK frame (type 0x02) from descending ranges (returns "" when rs is empty). */
 /** @param {bigint} delay @param {readonly [bigint, bigint][]} rs @returns {string} */
 function acr_quic_wire__encAck(delay, rs) {
-  const hi = head(head(rs));
-  const lo = tail(head(rs));
-  return (acr_quic_wire__b1(2n) + acr_quic_wire__vlq(hi) + acr_quic_wire__vlq(delay) + acr_quic_wire__vlq(al_wrap((al_len(rs) - 1n))) + acr_quic_wire__vlq(al_wrap((hi - lo))) + acr_quic_wire__encAckRanges(lo, tail(rs), null));
+  if ((rs === null)) {
+    return "";
+  } else {
+    const hi = head(head(rs));
+    const lo = tail(head(rs));
+    return (acr_quic_wire__b1(2n) + acr_quic_wire__vlq(hi) + acr_quic_wire__vlq(delay) + acr_quic_wire__vlq(al_wrap((al_len(rs) - 1n))) + acr_quic_wire__vlq(al_wrap((hi - lo))) + acr_quic_wire__encAckRanges(lo, tail(rs), null));
+  }
 }
 
 /**
@@ -451,13 +494,24 @@ function acr_quic_wire__maxStreamCount() {
   return 288230376151711744n;
 }
 
-/** Count a run of zero bytes (consecutive PADDING frames). */
-/** @param {string} s @param {bigint} i @param {bigint} end @returns {bigint} */
-function acr_quic_wire__zeroRun(s, i, end) {
-  if (((i < end) && (al_at(s, i) === 0n))) {
-    return acr_quic_wire__zeroRun(s, al_wrap((i + 1n)), end);
+/** Inner loop counting zero bytes over validated bounds 0 <= i <= lim <= len(s). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} lim @returns {bigint} */
+function acr_quic_wire__zeroRunLoop(s, i, lim) {
+  if (((i < lim) && (al_at(s, i) === 0n))) {
+    return acr_quic_wire__zeroRunLoop(s, al_wrap((i + 1n)), lim);
   } else {
     return i;
+  }
+}
+
+/** Count a run of zero bytes (consecutive PADDING frames) within s[i..min(end, len s)). */
+/** @param {string} s @param {bigint} i @param {bigint} end @returns {bigint} */
+function acr_quic_wire__zeroRun(s, i, end) {
+  if ((i < 0n)) {
+    return i;
+  } else {
+    return acr_quic_wire__zeroRunLoop(s, i, acr_quic_wire__imin(end, al_len(s)));
   }
 }
 
@@ -467,10 +521,12 @@ function acr_quic_wire__zeroRun(s, i, end) {
  */
 /** @param {string} s @param {bigint} off @param {bigint} end @returns {([bigint, bigint] | null)} */
 function acr_quic_wire__streamCountAt(s, off, end) {
-  if (al_truthy(acr_quic_wire__vlqOk(s, off, end))) {
+  const lim = acr_quic_wire__imin(end, al_len(s));
+  if (al_truthy(acr_quic_wire__vlqOk(s, off, lim))) {
     return cons(acr_quic_wire__vlqAt(s, off), al_wrap((off + acr_quic_wire__vlqSizeAt(s, off))));
   } else if (((off >= 0n) &&
-    (al_wrap((off + 8n)) <= end) &&
+    (off < lim) &&
+    (8n <= al_wrap((lim - off))) &&
     (al_at(s, off) === 208n) &&
     (acr_quic_wire__zeroRun(s, al_wrap((off + 1n)), al_wrap((off + 8n))) === al_wrap((off + 8n))))) {
     return cons(acr_quic_wire__vlqCeiling(), al_wrap((off + 8n)));
@@ -505,15 +561,16 @@ function acr_quic_wire__decAckRanges(s, p, end, n, prevLo, acc) {
   }
 }
 
-/** Decode a varint length followed by that many bytes as (bytes . next), or nil. */
+/** Decode a varint length followed by that many bytes before min(end, len s) as (bytes . next), or nil. */
 /** @param {string} s @param {bigint} p @param {bigint} end @returns {([string, bigint] | null)} */
 function acr_quic_wire__decLenbytes(s, p, end) {
-  if ((!(al_truthy(acr_quic_wire__vlqOk(s, p, end))))) {
+  const lim = acr_quic_wire__imin(end, al_len(s));
+  if ((!(al_truthy(acr_quic_wire__vlqOk(s, p, lim))))) {
     return null;
   } else {
     const n = acr_quic_wire__vlqAt(s, p);
     const q = al_wrap((p + acr_quic_wire__vlqSizeAt(s, p)));
-    if (((n < 0n) || (n > al_wrap((end - q))))) {
+    if (((n < 0n) || (n > al_wrap((lim - q))))) {
       return null;
     } else {
       return cons(al_sub(s, q, al_wrap((q + n))), al_wrap((q + n)));
@@ -521,18 +578,26 @@ function acr_quic_wire__decLenbytes(s, p, end) {
   }
 }
 
-/** Per-packet AEAD nonce: the 12-byte IV XORed with the left-padded 64-bit big-endian packet number. */
+/** Per-packet AEAD nonce: 12-byte IV XORed with left-padded 64-bit big-endian pn ("" if len(iv) != 12 or pn < 0). */
 /** @param {string} iv @param {bigint} pn @returns {string} */
 function acr_quic_wire__pnNonce(iv, pn) {
-  const w1 = (bytesU32At(iv, 4n) ^ acr_quic_wire__swap32((pn >> 32n)));
-  const w2 = (bytesU32At(iv, 8n) ^ acr_quic_wire__swap32(pn));
-  return (al_sub(iv, 0n, 4n) + bytesU32(w1) + bytesU32(w2));
+  if (((!(al_len(iv) === 12n)) || (pn < 0n))) {
+    return "";
+  } else {
+    const w1 = (bytesU32At(iv, 4n) ^ acr_quic_wire__swap32((pn >> 32n)));
+    const w2 = (bytesU32At(iv, 8n) ^ acr_quic_wire__swap32(pn));
+    return (al_sub(iv, 0n, 4n) + bytesU32(w1) + bytesU32(w2));
+  }
 }
 
-/** ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample. */
+/** ChaCha20 header protection mask (RFC 9001 Section 5.4.4): "" if hp != 32 B or sample != 16 B. */
 /** @param {string} hp @param {string} sample @returns {string} */
 function acr_quic_wire__hpMask(hp, sample) {
-  return al_sub((tls.chacha20Block(hp, bytesU32At(sample, 0n), al_sub(sample, 4n, 16n))), 0n, 5n);
+  if (((!(al_len(hp) === 32n)) || (!(al_len(sample) === 16n)))) {
+    return "";
+  } else {
+    return al_sub((tls.chacha20Block(hp, bytesU32At(sample, 0n), al_sub(sample, 4n, 16n))), 0n, 5n);
+  }
 }
 
 /** Append zero bytes (PADDING frames) until payload has at least n bytes. */
@@ -2175,7 +2240,11 @@ function acr_quic_wire__pnWindowAdd(rs, floor, pn) {
   const gone = acr_quic_wire__dropRanges(all, 32n);
   return cons(
     acr_quic_wire__takeRanges(all, 32n, null),
-    ((gone === null) ? floor : acr_quic_wire__imax(floor, al_wrap((head(head(gone)) + 1n))))
+    (
+      (gone === null)
+        ? floor
+        : acr_quic_wire__imax(floor, acr_quic_wire__fxSatAdd(head(head(gone)), 1n))
+    )
   );
 }
 
@@ -2260,12 +2329,12 @@ function acr_quic_wire__parseHdrRaw(s, shortDcidLen) {
   }
 }
 
-/** Keys of map m whose value equals target. */
+/** Keys of map m whose value equals target (skips keys absent from m). */
 /** @template V @param {ReadonlyMap<string, V>} m @param {readonly string[]} ks @param {V} target @param {readonly string[]} acc @returns {readonly string[]} */
 function acr_quic_wire__mapKeysFor(m, ks, target, acc) {
   if ((ks === null)) {
     return acc;
-  } else if (al_equal((m.get(head(ks)) ?? null), target)) {
+  } else if ((m.has(head(ks)) && al_equal((m.get(head(ks)) ?? null), target))) {
     return acr_quic_wire__mapKeysFor(m, tail(ks), target, cons(head(ks), acc));
   } else {
     return acr_quic_wire__mapKeysFor(m, tail(ks), target, acc);
@@ -2337,24 +2406,25 @@ function acr_quic_wire__decAckRaw(s, p, end, ecn) {
 /** Decode a STREAM frame body into (((sid . off) . (data . fin)) . next-offset), or nil. */
 /** @param {string} s @param {bigint} p @param {bigint} end @param {bigint} ft @returns {([[[bigint, bigint], [string, boolean]], bigint] | null)} */
 function acr_quic_wire__decStreamRaw(s, p, end, ft) {
-  if ((!(al_truthy(acr_quic_wire__vlqOk(s, p, end))))) {
+  const lim = acr_quic_wire__imin(end, al_len(s));
+  if ((!(al_truthy(acr_quic_wire__vlqOk(s, p, lim))))) {
     return null;
   } else {
     const sid = acr_quic_wire__vlqAt(s, p);
     const p1 = al_wrap((p + acr_quic_wire__vlqSizeAt(s, p)));
     const hasOff = al_bool(((ft & 4n) === 4n));
     const hasLen = al_bool(((ft & 2n) === 2n));
-    if ((al_truthy(hasOff) && (!(al_truthy(acr_quic_wire__vlqOk(s, p1, end)))))) {
+    if ((al_truthy(hasOff) && (!(al_truthy(acr_quic_wire__vlqOk(s, p1, lim)))))) {
       return null;
     } else {
       const off = (al_truthy(hasOff) ? acr_quic_wire__vlqAt(s, p1) : 0n);
       const p2 = (al_truthy(hasOff) ? al_wrap((p1 + acr_quic_wire__vlqSizeAt(s, p1))) : p1);
-      if ((al_truthy(hasLen) && (!(al_truthy(acr_quic_wire__vlqOk(s, p2, end)))))) {
+      if ((al_truthy(hasLen) && (!(al_truthy(acr_quic_wire__vlqOk(s, p2, lim)))))) {
         return null;
       } else {
-        const n = (al_truthy(hasLen) ? acr_quic_wire__vlqAt(s, p2) : al_wrap((end - p2)));
+        const n = (al_truthy(hasLen) ? acr_quic_wire__vlqAt(s, p2) : al_wrap((lim - p2)));
         const p3 = (al_truthy(hasLen) ? al_wrap((p2 + acr_quic_wire__vlqSizeAt(s, p2))) : p2);
-        if (((n < 0n) || (n > al_wrap((end - p3))) || (off > al_wrap((acr_quic_wire__vlqCeiling() - n))))) {
+        if (((n < 0n) || (n > al_wrap((lim - p3))) || (off > al_wrap((acr_quic_wire__vlqCeiling() - n))))) {
           return null;
         } else {
           return cons(
@@ -2370,11 +2440,12 @@ function acr_quic_wire__decStreamRaw(s, p, end, ft) {
 /** Decode a CONNECTION_CLOSE body into (((code . ftype) . reason) . next-offset), or nil. */
 /** @param {string} s @param {bigint} p @param {bigint} end @param {boolean} app @returns {([[[bigint, bigint], string], bigint] | null)} */
 function acr_quic_wire__decCloseRaw(s, p, end, app) {
-  const r = acr_quic_wire__vlqs(s, p, end, (al_truthy(app) ? 1n : 2n), null);
+  const lim = acr_quic_wire__imin(end, al_len(s));
+  const r = acr_quic_wire__vlqs(s, p, lim, (al_truthy(app) ? 1n : 2n), null);
   if ((r === null)) {
     return null;
   } else {
-    const rs = acr_quic_wire__decLenbytes(s, tail(r), end);
+    const rs = acr_quic_wire__decLenbytes(s, tail(r), lim);
     if ((rs === null)) {
       return null;
     } else {
@@ -2389,8 +2460,9 @@ function acr_quic_wire__decCloseRaw(s, p, end, app) {
  */
 /** @param {string} s @param {bigint} p @param {bigint} end @returns {([[bigint, bigint], [[string, string], bigint]] | null)} */
 function acr_quic_wire__decNewCidRaw(s, p, end) {
-  const r = acr_quic_wire__vlqs(s, p, end, 2n, null);
-  if (((r === null) || (tail(r) >= end))) {
+  const lim = acr_quic_wire__imin(end, al_len(s));
+  const r = acr_quic_wire__vlqs(s, p, lim, 2n, null);
+  if (((r === null) || (tail(r) >= lim))) {
     return null;
   } else {
     const seq = nth(0n, head(r));
@@ -2400,7 +2472,7 @@ function acr_quic_wire__decNewCidRaw(s, p, end) {
     const c0 = al_wrap((q + 1n));
     const c1 = al_wrap((c0 + cl));
     const nxt = al_wrap((c1 + 16n));
-    if (((seq < 1n) || (ret < 0n) || (ret > seq) || (cl < 1n) || (cl > 20n) || (nxt > end))) {
+    if (((seq < 1n) || (ret < 0n) || (ret > seq) || (cl < 1n) || (cl > 20n) || (nxt > lim))) {
       return null;
     } else {
       return cons(cons(seq, ret), cons(cons(al_sub(s, c0, c1), al_sub(s, c1, nxt)), nxt));
@@ -2408,15 +2480,17 @@ function acr_quic_wire__decNewCidRaw(s, p, end) {
   }
 }
 
-/** Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m. */
+/** Sum (buffered-bytes chunk-count contiguous-offset) over streams in map m (skips absent keys, saturates). */
 /** @param {ReadonlyMap<bigint, AcrQuicWire__QStream>} m @param {readonly bigint[]} ks @param {bigint} b @param {bigint} n @param {bigint} off @returns {readonly bigint[]} */
 function acr_quic_wire__streamTotalsMap(m, ks, b, n, off) {
   if ((ks === null)) {
     return [b, n, off];
+  } else if ((!m.has(head(ks)))) {
+    return acr_quic_wire__streamTotalsMap(m, tail(ks), b, n, off);
   } else {
     const st = (m.get(head(ks)) ?? null);
     const ch = acr_quic_wire__qstreamRxChunks(st);
-    return acr_quic_wire__streamTotalsMap(m, tail(ks), al_wrap((b + acr_quic_wire__ckBytes(ch))), al_wrap((n + acr_quic_wire__ckCount(ch))), al_wrap((off + acr_quic_wire__qstreamRxOff(st))));
+    return acr_quic_wire__streamTotalsMap(m, tail(ks), acr_quic_wire__fxSatAdd(b, acr_quic_wire__ckBytes(ch)), acr_quic_wire__fxSatAdd(n, acr_quic_wire__ckCount(ch)), acr_quic_wire__fxSatAdd(off, acr_quic_wire__qstreamRxOff(st)));
   }
 }
 
