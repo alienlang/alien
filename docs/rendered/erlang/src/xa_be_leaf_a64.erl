@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 93 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_leaf_gmask/1, xa_be_a64_leaf_fmask/0, xa_be_a64_leaf_cc4/1, xa_be_a64_leaf_gread_p/3, xa_be_a64_leaf_greads_p/4, xa_be_a64_leaf_freads_ok_p/3, xa_be_a64_leaf_xfer/10, xa_be_a64_leaf_gw_ok_p/2, xa_be_a64_leaf_base_ok_p/3, xa_be_a64_leaf_u_mins/4, xa_be_a64_leaf_fp_xfer/4, xa_be_a64_leaf_ldst_size/1, xa_be_a64_leaf_u_mem/3, xa_be_a64_leaf_scaled_ok_p/2, xa_be_a64_leaf_simm9_p/1, xa_be_a64_leaf_imm7_p/1, xa_be_a64_leaf_st_eq_p/2, xa_be_a64_leaf_meet/2, xa_be_a64_leaf_u_walk/8, xa_be_a64_leaf_u_emit/7, xa_be_a64_leaf_gw/1, xa_be_a64_leaf_gw_mask/2, xa_be_a64_leaf_or_regs/2, xa_be_a64_leaf_ra_unframe/1, xa_be_a64_leaf_unframe_exits/2, xa_be_a64_leaf_min_neg_fp/2, xa_be_a64_leaf_remap_spills/3, xa_be_a64_leaf_uses_fp_off_p/2, xa_be_a64_leaf_clone_u_ex/11, xa_be_a64_leaf_bail_refs/3, xa_be_a64_leaf_writes_p/2, xa_be_a64_leaf_imm_word/4, xa_be_a64_leaf_hw_ok_p/1, xa_be_a64_leaf_movk_apply/2, xa_be_a64_leaf_bm_word/3, xa_be_a64_leaf_hibit/2, xa_be_a64_leaf_bm_rep/4, xa_be_a64_leaf_gpr_p/1, xa_be_a64_leaf_inv_cc/1, xa_be_a64_leaf_same_val_p/4, xa_be_a64_leaf_no_write_in/4, xa_be_a64_leaf_reach_nzcv_any/2, xa_be_a64_leaf_rna_loop/2, xa_be_a64_leaf_nzcv_sat_p/2, xa_be_a64_leaf_cmp_reg/1, xa_be_a64_leaf_nz_at_p/6, xa_be_a64_leaf_nz_bcond_p/4, xa_be_a64_leaf_slot_written_p/2, xa_be_a64_leaf_wwalk/9, xa_be_a64_leaf_wpreds/10, xa_be_a64_leaf_zwalk/7, xa_be_a64_leaf_zpreds/8, xa_be_a64_leaf_zdef/10, xa_be_a64_leaf_bind_p/5, xa_be_a64_leaf_bwalk/8, xa_be_a64_leaf_bpreds/9, xa_be_a64_leaf_div_ok_p/3, xa_be_a64_leaf_div_scan/6, xa_be_a64_leaf_arg_regs/4, xa_be_a64_leaf_cs_pairs/4, xa_be_a64_leaf_slot_moves/3, xa_be_a64_leaf_prologue/1, xa_be_a64_leaf_epilogue/2, xa_be_a64_leaf_bail_stub/2, xa_be_a64_leaf_frame_rets/3, xa_be_a64_leaf_fast_body/5, xa_be_a64_leaf_final_ok_p/4, xa_be_a64_leaf_final_scan/6, xa_be_a64_leaf_cabi_split/8, xa_be_a64_leaf_cabi_load_stk/3, xa_be_a64_emit_entry_params_leaf_c_abi/9, xa_be_a64_leaf_param_homes/5, xa_be_a64_leaf_param_homes_loop/8, xa_be_a64_leaf_arg_regs_cls/2, xa_be_a64_leaf_fix_regs_cls/3, xa_be_a64_leaf_check_cls/4, xa_be_a64_leaf_tag_cls/3, xa_be_a64_leaf_ra_tgt_cs/0, xa_be_a64_leaf_u_compile_plan/5, xa_be_a64_leaf_u_clone_checked_ex/11, xa_be_a64_leaf_u_sig_p/2, xa_be_a64_leaf_u_try_td/4, xa_be_a64_leaf_u_try_fin/5, xa_be_a64_leaf_u_try_td_opt/5, xa_be_a64_leaf_u_try_td_opt_u/6, xa_be_a64_leaf_u_assemble/5, xa_be_a64_leaf_emit_tramp3/4, xa_be_a64_leaf_tramp3_try_td/5]).
+-export([xa_be_a64_leaf_gmask/1, xa_be_a64_leaf_fmask/0, xa_be_a64_leaf_cc4/1, xa_be_a64_leaf_gread_p/3, xa_be_a64_leaf_greads_p/4, xa_be_a64_leaf_freads_ok_p/3, xa_be_a64_leaf_xfer/10, xa_be_a64_leaf_gw_ok_p/2, xa_be_a64_leaf_base_ok_p/3, xa_be_a64_leaf_u_mins/4, xa_be_a64_leaf_fp_xfer/4, xa_be_a64_leaf_ldst_size/1, xa_be_a64_leaf_u_mem/3, xa_be_a64_leaf_scaled_ok_p/2, xa_be_a64_leaf_simm9_p/1, xa_be_a64_leaf_imm7_p/1, xa_be_a64_leaf_st_eq_p/2, xa_be_a64_leaf_meet/2, xa_be_a64_leaf_u_walk/8, xa_be_a64_leaf_u_emit/7, xa_be_a64_leaf_gw/1, xa_be_a64_leaf_gw_mask/2, xa_be_a64_leaf_or_regs/2, xa_be_a64_leaf_ra_unframe/1, xa_be_a64_leaf_unframe_exits/2, xa_be_a64_leaf_min_neg_fp_s/3, xa_be_a64_leaf_min_neg_fp/2, xa_be_a64_leaf_sp_op/1, xa_be_a64_leaf_fp_op/1, xa_be_a64_leaf_remap_spills/5, xa_be_a64_leaf_uses_fp_off_p/2, xa_be_a64_leaf_clone_u_ex/11, xa_be_a64_leaf_bail_refs/3, xa_be_a64_leaf_writes_p/2, xa_be_a64_leaf_imm_word/4, xa_be_a64_leaf_hw_ok_p/1, xa_be_a64_leaf_movk_apply/2, xa_be_a64_leaf_bm_word/3, xa_be_a64_leaf_hibit/2, xa_be_a64_leaf_bm_rep/4, xa_be_a64_leaf_gpr_p/1, xa_be_a64_leaf_inv_cc/1, xa_be_a64_leaf_same_val_p/4, xa_be_a64_leaf_no_write_in/4, xa_be_a64_leaf_reach_nzcv_any/2, xa_be_a64_leaf_rna_loop/2, xa_be_a64_leaf_nzcv_sat_p/2, xa_be_a64_leaf_cmp_reg/1, xa_be_a64_leaf_nz_at_p/6, xa_be_a64_leaf_nz_bcond_p/4, xa_be_a64_leaf_slot_written_s_p/3, xa_be_a64_leaf_slot_written_p/2, xa_be_a64_leaf_wwalk/10, xa_be_a64_leaf_wpreds/11, xa_be_a64_leaf_zwalk/7, xa_be_a64_leaf_zpreds/8, xa_be_a64_leaf_zdef/10, xa_be_a64_leaf_bind_p/5, xa_be_a64_leaf_bwalk/8, xa_be_a64_leaf_bpreds/9, xa_be_a64_leaf_div_ok_s_p/4, xa_be_a64_leaf_div_ok_p/3, xa_be_a64_leaf_div_scan/7, xa_be_a64_leaf_arg_regs/4, xa_be_a64_leaf_cs_pairs/4, xa_be_a64_leaf_slot_moves/3, xa_be_a64_leaf_prologue/1, xa_be_a64_leaf_epilogue/2, xa_be_a64_leaf_bail_stub/2, xa_be_a64_leaf_frame_rets/3, xa_be_a64_leaf_fast_body/5, xa_be_a64_leaf_final_ok_p/4, xa_be_a64_leaf_final_scan/6, xa_be_a64_leaf_cabi_split/8, xa_be_a64_leaf_cabi_load_stk/3, xa_be_a64_emit_entry_params_leaf_c_abi/9, xa_be_a64_leaf_param_homes/5, xa_be_a64_leaf_param_homes_loop/8, xa_be_a64_leaf_arg_regs_cls/2, xa_be_a64_leaf_fix_regs_cls/3, xa_be_a64_leaf_check_cls/4, xa_be_a64_leaf_tag_cls/3, xa_be_a64_leaf_ra_tgt_cs/0, xa_be_a64_leaf_u_compile_plan/5, xa_be_a64_leaf_u_clone_checked_ex/11, xa_be_a64_leaf_u_sig_p/2, xa_be_a64_leaf_u_try_td/4, xa_be_a64_leaf_u_try_fin/5, xa_be_a64_leaf_u_try_td_opt/5, xa_be_a64_leaf_u_try_td_opt_u/6, xa_be_a64_leaf_u_assemble/5, xa_be_a64_leaf_emit_tramp3/4, xa_be_a64_leaf_tramp3_try_td/5]).
 
 %% Allowed GPR mask: x0..x17 always, x19..x27 when cs-p; never x18 (platform), x28 (TC), x29/x30, sp.
 xa_be_a64_leaf_gmask(CsP) ->
@@ -201,6 +201,11 @@ xa_be_a64_leaf_u_mins(Ins, S, Amask, Mo) ->
         AlCase_23 when AlCase_23 =:= 'fmadd-d'; AlCase_23 =:= 'fmsub-d' -> xa_be_a64_leaf_xfer(Ins, S, 5, nil, [2, 3, 4], nil, f, nil, 0, Amask);
         AlCase_24 when AlCase_24 =:= 'fmov-dx'; AlCase_24 =:= 'scvtf-dx' -> xa_be_a64_leaf_xfer(Ins, S, 3, [2], nil, true, f, nil, 0, Amask);
         'fmov-xd' -> xa_be_a64_leaf_xfer(Ins, S, 3, nil, [2], nil, g, nil, 0, Amask);
+        'v-movi0' -> xa_be_a64_leaf_xfer(Ins, S, 2, nil, nil, nil, f, nil, 0, Amask);
+        'fmov-di' -> case (is_number(al_nth(2, Ins)) andalso (al_nth(2, Ins) >= 0) andalso (al_nth(2, Ins) =< 255)) of
+            true -> xa_be_a64_leaf_xfer(Ins, S, 3, nil, nil, nil, f, nil, 0, Amask);
+            false -> fail
+        end;
         'fcmp-d' -> xa_be_a64_leaf_xfer(Ins, S, 3, nil, [1, 2], nil, nil, nil, 15, Amask);
         'fcsel-d' -> xa_be_a64_leaf_xfer(Ins, S, 5, nil, [2, 3], nil, f, 4, 0, Amask);
         _ -> Fpx = xa_be_a64_leaf_fp_xfer(Ins, S, Amask, Mo),
@@ -213,69 +218,99 @@ xa_be_a64_leaf_u_mins(Ins, S, Amask, Mo) ->
         end
     end.
 
-%% Handle `[x29, #off]` private RA spill slots (negative, inside `[lo, hi)`) and Wave 4A-3 read-only caller-stack loads
-%% `[x29, #16 + slot]` (positive, declared in `stk-desc`); returns `'none` when ins does not use base x29.
+%% Handle `[x29, #off]` private RA spill slots (`[-256, 0)` inside `[lo, hi)`), deep SP-relative private RA spill
+%% slots `[sp, #uoff]` (`off = uoff - ra-s < -256` inside `[lo, hi)` when `256 < ra-s <= 4080`), and Wave 4A-3
+%% read-only caller-stack loads `[x29, #16 + slot]` (positive, declared in `stk-desc`); returns `'none` otherwise.
 xa_be_a64_leaf_fp_xfer(Ins, S, Amask, Mo) ->
     Op = al_car(Ins),
     case (not ((is_tuple(Mo) andalso element(1, Mo) =:= al_vec) andalso
         (xa_list_len(Ins) =:= 4) andalso
-        (al_nth(2, Ins) =:= 29) andalso
-        is_number(al_nth(3, Ins)))) of
+        is_number(al_nth(3, Ins)) andalso
+        ((al_nth(2, Ins) =:= 29) orelse (al_nth(2, Ins) =:= 31)))) of
         true -> none;
         false ->
-            Off = al_nth(3, Ins),
-            case (Off < 0) of
-                true -> case (((Off band 7) =:= 0) andalso
-                    (Off >= al_at(Mo, 1)) andalso
-                    (al_wrap((Off + 8)) =< al_at(Mo, 2))) of
-                    true ->
-                        case Op of
-                            'ldur-x' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
-                            'stur-x' -> xa_be_a64_leaf_xfer(Ins, S, 4, [1], nil, true, nil, nil, 0, Amask);
-                            'ldur-d' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, f, nil, 0, Amask);
-                            'stur-d' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, [1], nil, nil, nil, 0, Amask);
-                            _ -> fail
-                        end;
-                    false -> fail
-                end;
-                false -> case ((Off >= 16) andalso (al_len(Mo) > 3) andalso al_pairp(al_at(Mo, 3))) of
-                    true -> E = xa_be_leaf_stk_entry(al_at(Mo, 3), Off),
-                    case ((E =:= nil orelse E =:= []) orelse
-                        (al_nth(3, E) =:= dead) orelse
-                        (not al_truthy(xa_be_a64_leaf_scaled_ok_p(Off, al_nth(2, E))))) of
-                        true -> fail;
-                        false ->
-                            Tg = al_nth(1, E),
-                            H = al_nth(3, E),
-                            case (Tg =:= "raw-f64") of
-                                true -> case ((is_list(H) andalso H =/= []) andalso (al_car(H) =:= mem)) of
-                                    true -> case ((Op =:= 'ldr-x') andalso (al_nth(1, Ins) =:= 16)) of
-                                        true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
-                                        false -> fail
-                                    end;
-                                    false -> case (Op =:= 'ldr-d') of
-                                        true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, f, nil, 0, Amask);
-                                        false -> fail
-                                    end
+            case (al_nth(2, Ins) =:= 31) of
+                true ->
+                    RaS = case (al_len(Mo) > 4) of
+                        true -> al_at(Mo, 4);
+                        false -> 0
+                    end,
+                    Uoff = al_nth(3, Ins),
+                    Off = al_wrap((Uoff - RaS)),
+                    case ((RaS > 256) andalso
+                        (RaS =< 4080) andalso
+                        (Uoff >= 0) andalso
+                        (Uoff =< 4080) andalso
+                        ((Uoff band 7) =:= 0) andalso
+                        (Off < -256) andalso
+                        (Off >= al_at(Mo, 1)) andalso
+                        (al_wrap((Off + 8)) =< al_at(Mo, 2))) of
+                        true ->
+                            case Op of
+                                'ldr-x' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
+                                'str-x' -> xa_be_a64_leaf_xfer(Ins, S, 4, [1], nil, true, nil, nil, 0, Amask);
+                                'ldr-d' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, f, nil, 0, Amask);
+                                'str-d' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, [1], nil, nil, nil, 0, Amask);
+                                _ -> fail
+                            end;
+                        false -> fail
+                    end;
+                false ->
+                    Off_1 = al_nth(3, Ins),
+                    case (Off_1 < 0) of
+                        true -> case (((Off_1 band 7) =:= 0) andalso
+                            (Off_1 >= -256) andalso
+                            (Off_1 >= al_at(Mo, 1)) andalso
+                            (al_wrap((Off_1 + 8)) =< al_at(Mo, 2))) of
+                            true ->
+                                case Op of
+                                    'ldur-x' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
+                                    'stur-x' -> xa_be_a64_leaf_xfer(Ins, S, 4, [1], nil, true, nil, nil, 0, Amask);
+                                    'ldur-d' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, f, nil, 0, Amask);
+                                    'stur-d' -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, [1], nil, nil, nil, 0, Amask);
+                                    _ -> fail
                                 end;
-                                false -> case ((Tg =:= "raw-i32") andalso (Op =:= 'ldrsw-x')) of
-                                    true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
-                                    false -> case ((Tg =:= "raw-u32") andalso (Op =:= 'ldr-w')) of
-                                        true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
-                                        false -> case ((Tg =:= "raw-bool") andalso (Op =:= 'ldr-b')) of
-                                            true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
-                                            false -> case (al_truthy(member(Tg, ["raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56"])) andalso
-                                                (Op =:= 'ldr-x')) of
+                            false -> fail
+                        end;
+                        false -> case ((Off_1 >= 16) andalso (al_len(Mo) > 3) andalso al_pairp(al_at(Mo, 3))) of
+                            true -> E = xa_be_leaf_stk_entry(al_at(Mo, 3), Off_1),
+                            case ((E =:= nil orelse E =:= []) orelse
+                                (al_nth(3, E) =:= dead) orelse
+                                (not al_truthy(xa_be_a64_leaf_scaled_ok_p(Off_1, al_nth(2, E))))) of
+                                true -> fail;
+                                false ->
+                                    Tg = al_nth(1, E),
+                                    H = al_nth(3, E),
+                                    case (Tg =:= "raw-f64") of
+                                        true -> case ((is_list(H) andalso H =/= []) andalso (al_car(H) =:= mem)) of
+                                            true -> case ((Op =:= 'ldr-x') andalso (al_nth(1, Ins) =:= 16)) of
                                                 true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
                                                 false -> fail
+                                            end;
+                                            false -> case (Op =:= 'ldr-d') of
+                                                true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, f, nil, 0, Amask);
+                                                false -> fail
+                                            end
+                                        end;
+                                        false -> case ((Tg =:= "raw-i32") andalso (Op =:= 'ldrsw-x')) of
+                                            true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
+                                            false -> case ((Tg =:= "raw-u32") andalso (Op =:= 'ldr-w')) of
+                                                true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
+                                                false -> case ((Tg =:= "raw-bool") andalso (Op =:= 'ldr-b')) of
+                                                    true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
+                                                    false -> case (al_truthy(member(Tg, ["raw-u64-mod", "tagged-61-signed", "tagged-60-unsigned", "tagged-56-ptr", "raw-ptr56"])) andalso
+                                                        (Op =:= 'ldr-x')) of
+                                                        true -> xa_be_a64_leaf_xfer(Ins, S, 4, nil, nil, nil, g, nil, 0, Amask);
+                                                        false -> fail
+                                                    end
+                                                end
                                             end
                                         end
                                     end
-                                end
-                            end
-                    end;
-                    false -> fail
-                end
+                            end;
+                            false -> fail
+                        end
+                    end
             end
     end.
 
@@ -680,11 +715,11 @@ xa_be_a64_leaf_or_regs(Rs, Acc) ->
 
 %% Strip the RA-emitted frame of a framed AArch64 clone body: `stp-pre 29 30 31 -2; mov-rr 29 31; [sub-i 31 31 S];
 %% [stur-x 31 29 -8]` at entry and `mov-rr 31 29; ldp-post 29 30 31 2; ret` -> `ret` at every exit. Scans actual
-%% negative `[x29, #off]` spill accesses to compute `#(body h spill-bytes)` (`h = 8`, `spill-bytes = -8 - min-neg`
-%% when negative slots exist, else `h = 0, spill-bytes = 0`), or `'fail`.
+%% negative `[x29, #off]` and deep SP-relative `[sp, #uoff]` spill accesses to compute `#(body h spill-bytes S)`
+%% (`h = 8`, `spill-bytes = -8 - min-neg` when negative slots exist, else `h = 0, spill-bytes = 0`), or `'fail`.
 xa_be_a64_leaf_ra_unframe(Xs) ->
     case (not ((is_list(Xs) andalso Xs =/= []) andalso (al_car(Xs) =:= ['stp-pre', 29, 30, 31, -2]))) of
-        true -> al_vec([Xs, 0, 0]);
+        true -> al_vec([Xs, 0, 0, 0]);
         false -> case (not (al_pairp(al_cdr(Xs)) andalso (al_nth(1, Xs) =:= ['mov-rr', 29, 31]))) of
             true -> fail;
             false -> R1 = al_cdr(al_cdr(Xs)),
@@ -706,12 +741,12 @@ xa_be_a64_leaf_ra_unframe(Xs) ->
                 false -> R2
             end,
             Body = xa_be_a64_leaf_unframe_exits(R3, nil),
-            Mneg = xa_be_a64_leaf_min_neg_fp(Body, 0),
-            case ((not ((S band 15) =:= 0)) orelse (S > 2048) orelse (Mneg =:= bad)) of
+            Mneg = xa_be_a64_leaf_min_neg_fp_s(Body, S, 0),
+            case ((not ((S band 15) =:= 0)) orelse (S > 4080) orelse (Mneg =:= bad)) of
                 true -> fail;
                 false -> case (Mneg < 0) of
-                    true -> al_vec([Body, 8, al_wrap((-8 - Mneg))]);
-                    false -> al_vec([Body, 0, 0])
+                    true -> al_vec([Body, 8, al_wrap((-8 - Mneg)), S]);
+                    false -> al_vec([Body, 0, 0, S])
                 end
             end
         end
@@ -731,8 +766,9 @@ xa_be_a64_leaf_unframe_exits(Xs, Acc) ->
         end
     end.
 
-%% Minimum negative `[x29, #off]` offset used in xs (0 if none, `'bad` on misaligned or header slot `-8`).
-xa_be_a64_leaf_min_neg_fp(Xs, Mn) ->
+%% Minimum negative `[x29, #off]` (or deep SP-relative `[sp, #uoff]` mapped via `uoff - ra-s`) spill offset used in xs
+%% (0 if none, `'bad` on misaligned, header slot `-8`, or out-of-range offsets).
+xa_be_a64_leaf_min_neg_fp_s(Xs, RaS, Mn) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Mn;
         false ->
@@ -745,25 +781,77 @@ xa_be_a64_leaf_min_neg_fp(Xs, Mn) ->
                 (al_nth(2, Ins) =:= 29) andalso
                 is_number(al_nth(3, Ins)) andalso
                 (al_nth(3, Ins) < 0)) of
-                true ->
-                    Off = al_nth(3, Ins),
-                    case ((not ((Off band 7) =:= 0)) orelse (Off > -16) orelse (Off < -256)) of
+                true -> Off = al_nth(3, Ins),
+                case ((not ((Off band 7) =:= 0)) orelse
+                    (Off > -16) orelse
+                    (Off < -256) orelse
+                    ((RaS > 0) andalso (Off < al_wrap((0 - RaS))))) of
+                    true -> bad;
+                    false ->
+                        xa_be_a64_leaf_min_neg_fp_s(
+                            al_cdr(Xs),
+                            RaS,
+                            case (Off < Mn) of
+                                true -> Off;
+                                false -> Mn
+                            end
+                        )
+                end;
+                false -> case (al_truthy(xa_be_x64_leaf_in_p(Op, ['ldr-x', 'str-x', 'ldr-d', 'str-d'])) andalso
+                    (al_nth(2, Ins) =:= 31)) of
+                    true -> Uoff = al_nth(3, Ins),
+                    case (not ((RaS > 256) andalso
+                        (RaS =< 4080) andalso
+                        is_number(Uoff) andalso
+                        (Uoff >= 0) andalso
+                        (Uoff < RaS) andalso
+                        ((Uoff band 7) =:= 0))) of
                         true -> bad;
                         false ->
-                            xa_be_a64_leaf_min_neg_fp(
-                                al_cdr(Xs),
-                                case (Off < Mn) of
-                                    true -> Off;
-                                    false -> Mn
-                                end
-                            )
+                            Off_1 = al_wrap((Uoff - RaS)),
+                            case ((Off_1 >= -256) orelse (Off_1 < -4080)) of
+                                true -> bad;
+                                false ->
+                                    xa_be_a64_leaf_min_neg_fp_s(
+                                        al_cdr(Xs),
+                                        RaS,
+                                        case (Off_1 < Mn) of
+                                            true -> Off_1;
+                                            false -> Mn
+                                        end
+                                    )
+                            end
                     end;
-                false -> xa_be_a64_leaf_min_neg_fp(al_cdr(Xs), Mn)
+                    false -> xa_be_a64_leaf_min_neg_fp_s(al_cdr(Xs), RaS, Mn)
+                end
             end
     end.
 
-%% Remap ONLY negative private `[x29, #off]` RA spill slots by `delta`; positive `[x29, #16+slot]` loads stay intact.
-xa_be_a64_leaf_remap_spills(Xs, Delta, Acc) ->
+%% Wrapper preserving the 2-argument signature when no SP-relative frame size is supplied.
+xa_be_a64_leaf_min_neg_fp(Xs, Mn) ->
+    xa_be_a64_leaf_min_neg_fp_s(Xs, 0, Mn).
+
+%% Map between unscaled `[x29, #off]` and scaled `[sp, #uoff]` 8-byte spill opcodes.
+xa_be_a64_leaf_sp_op(Op) ->
+    case Op of
+        'ldur-x' -> 'ldr-x';
+        'stur-x' -> 'str-x';
+        'ldur-d' -> 'ldr-d';
+        _ -> 'str-d'
+    end.
+
+xa_be_a64_leaf_fp_op(Op) ->
+    case Op of
+        'ldr-x' -> 'ldur-x';
+        'str-x' -> 'stur-x';
+        'ldr-d' -> 'ldur-d';
+        _ -> 'stur-d'
+    end.
+
+%% Remap ONLY private RA spill slots (negative `[x29, #off]` and deep `[sp, #uoff]` under RA frame `ra-s`) by `delta`
+%% into the final frame of size `new-n`: offsets in `[-256, 0)` stay `ldur`/`stur` via `x29`, offsets `< -256` use
+%% scaled `ldr`/`str` via `sp` (`uoff = new-n + new-off`). Positive `[x29, #16+slot]` loads stay intact.
+xa_be_a64_leaf_remap_spills(Xs, Delta, RaS, NewN, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -775,17 +863,34 @@ xa_be_a64_leaf_remap_spills(Xs, Delta, Acc) ->
             xa_be_a64_leaf_remap_spills(
                 al_cdr(Xs),
                 Delta,
+                RaS,
+                NewN,
                 al_cons(case (al_truthy(xa_be_x64_leaf_in_p(Op, ['ldur-x', 'stur-x', 'ldur-d', 'stur-d'])) andalso
                     (al_nth(2, Ins) =:= 29) andalso
                     is_number(al_nth(3, Ins)) andalso
                     (al_nth(3, Ins) < 0)) of
-                    true -> [Op, al_nth(1, Ins), 29, al_wrap((al_nth(3, Ins) + Delta))];
-                    false -> Ins
+                    true -> Noff = al_wrap((al_nth(3, Ins) + Delta)),
+                    case (Noff >= -256) of
+                        true -> [Op, al_nth(1, Ins), 29, Noff];
+                        false -> [xa_be_a64_leaf_sp_op(Op), al_nth(1, Ins), 31, al_wrap((NewN + Noff))]
+                    end;
+                    false -> case ((RaS > 256) andalso
+                        al_truthy(xa_be_x64_leaf_in_p(Op, ['ldr-x', 'str-x', 'ldr-d', 'str-d'])) andalso
+                        (al_nth(2, Ins) =:= 31) andalso
+                        is_number(al_nth(3, Ins))) of
+                        true -> Noff_1 = al_wrap((al_wrap((al_nth(3, Ins) - RaS)) + Delta)),
+                        case (Noff_1 >= -256) of
+                            true -> [xa_be_a64_leaf_fp_op(Op), al_nth(1, Ins), 29, Noff_1];
+                            false -> [Op, al_nth(1, Ins), 31, al_wrap((NewN + Noff_1))]
+                        end;
+                        false -> Ins
+                    end
                 end, Acc)
             )
     end.
 
-%% True when AArch64 MIR list xs references private slot `[x29, #off]`.
+%% True when AArch64 MIR list xs references private slot `off` (negative `[x29, #off]`, or conservatively any deep
+%% SP-relative spill when `off < -256`).
 xa_be_a64_leaf_uses_fp_off_p(Xs, Off) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -795,10 +900,22 @@ xa_be_a64_leaf_uses_fp_off_p(Xs, Off) ->
                 true -> al_car(Ins);
                 false -> nil
             end,
-            case al_truthy(xa_be_x64_leaf_in_p(Op, ['ldur-x', 'stur-x', 'ldur-d', 'stur-d'])) of
+            case case al_truthy(xa_be_x64_leaf_in_p(Op, ['ldur-x', 'stur-x', 'ldur-d', 'stur-d'])) of
                 true ->
                     ((al_nth(2, Ins) =:= 29) andalso (al_nth(3, Ins) =:= Off));
                 false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Off < -256) of
+                        true ->
+                            case al_truthy(xa_be_x64_leaf_in_p(Op, ['ldr-x', 'str-x', 'ldr-d', 'str-d'])) of
+                                true ->
+                                    (al_nth(2, Ins) =:= 31);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
             end
         end) of
             true -> true;
@@ -807,7 +924,7 @@ xa_be_a64_leaf_uses_fp_off_p(Xs, Off) ->
     end.
 
 %% AArch64 MIR clone of a unified leaf body with optional RA spill unframing and Wave 4A-3 `stk-desc`:
-%% returns `#(body tier used-cs spill h)` or nil.
+%% returns `#(body tier used-cs spill h ra-s)` or nil.
 xa_be_a64_leaf_clone_u_ex(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, SpillP, StkDesc) ->
     Bail = xa_be_leaf_bail_lbl(CSym),
     StkP = (is_list(StkDesc) andalso StkDesc =/= []),
@@ -823,7 +940,7 @@ xa_be_a64_leaf_clone_u_ex(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, Sp
         true -> fail;
         false -> case (al_truthy(SpillP) orelse al_truthy(StkP)) of
             true -> xa_be_a64_leaf_ra_unframe(BodyRaw);
-            false -> al_vec([BodyRaw, 0, 0])
+            false -> al_vec([BodyRaw, 0, 0, 0])
         end
     end,
     Rest = case (Uf =:= fail) of
@@ -833,6 +950,7 @@ xa_be_a64_leaf_clone_u_ex(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, Sp
     case (Rest =:= fail) of
         true -> nil;
         false ->
+            RaS = al_at(Uf, 3),
             Body = xa_be_a64_leaf_strip_head(Rest, Fixr, nil),
             Labels = xa_be_a64_leaf_labels(Body, 0, #{}, al_put(al_put(#{}, al_str(Flbl), true), Bail, true)),
             Code = xa_air_list_to_vec(Body),
@@ -843,7 +961,8 @@ xa_be_a64_leaf_clone_u_ex(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, Sp
                         MemP,
                         al_wrap((0 - al_wrap((al_at(Uf, 1) + al_at(Uf, 2))))),
                         al_wrap((0 - al_at(Uf, 1))),
-                        StkDesc
+                        StkDesc,
+                        RaS
                     ]);
                 false -> MemP
             end,
@@ -869,7 +988,7 @@ xa_be_a64_leaf_clone_u_ex(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, Sp
                         [[lbl, (".Lleaf_a64_" ++ CSym)]]
                     ),
                     Mneg = case al_truthy(StkP) of
-                        true -> xa_be_a64_leaf_min_neg_fp(Out, 0);
+                        true -> xa_be_a64_leaf_min_neg_fp_s(Out, RaS, 0);
                         false -> 0
                     end,
                     Spill1 = case (not al_truthy(StkP)) of
@@ -897,7 +1016,8 @@ xa_be_a64_leaf_clone_u_ex(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, Sp
                                 end,
                                 xa_be_leaf_used_cs([19, 20, 21, 22, 23, 24, 25, 26, 27], xa_be_a64_leaf_gw_mask(Out, 0), nil),
                                 Spill1,
-                                H1
+                                H1,
+                                RaS
                             ])
                     end
             end
@@ -980,6 +1100,8 @@ xa_be_a64_leaf_writes_p(Ins, R) ->
             'fmov-dx',
             'scvtf-dx',
             'fcsel-d',
+            'v-movi0',
+            'fmov-di',
             'ldr-d',
             'ldr-s',
             'ldur-d',
@@ -1402,8 +1524,9 @@ xa_be_a64_leaf_nz_bcond_p(TestIns, Cc, TakenP, Cur) ->
 %% `movz`/`movn` + `movk` chain or an `orr` bitmask with xzr; copy links only), never a zero test. W2: every path must
 %% reach a zero or ordered nonzero test whose nonzero edge leads to the division (`cbz`/`cbnz`, `tbz`/`tbnz` bit 63,
 %% or reaching `cmp-i`/`cmn-i`/`cmp-r xzr`/`ccmp-i` chain + `bcond`, with straight-line copy alias), never a constant.
-%% True when AArch64 instruction ins writes private frame slot `[x29 + off]` (or an unknown x29/sp store).
-xa_be_a64_leaf_slot_written_p(Ins, Off) ->
+%% True when AArch64 instruction ins writes private frame slot `[x29 + off]` (under optional SP-relative frame size
+%% `ra-s`) or an unknown x29/sp store.
+xa_be_a64_leaf_slot_written_s_p(Ins, Off, RaS) ->
     Op = al_car(Ins),
     case al_truthy(xa_be_x64_leaf_in_p(
         Op,
@@ -1424,15 +1547,33 @@ xa_be_a64_leaf_slot_written_p(Ins, Off) ->
         ]
     )) of
         true ->
-            (((al_nth(2, Ins) =:= 29) andalso
+            case al_truthy(xa_be_x64_leaf_in_p(Op, ['stur-x', 'stur-d'])) of
+                true -> ((al_nth(2, Ins) =:= 29) andalso
                     is_number(al_nth(3, Ins)) andalso
                     (al_nth(3, Ins) < al_wrap((Off + 8))) andalso
-                    (Off < al_wrap((al_nth(3, Ins) + 8)))) orelse
-                (not al_truthy(xa_be_x64_leaf_in_p(Op, ['stur-x', 'stur-d']))));
+                    (Off < al_wrap((al_nth(3, Ins) + 8))));
+                false -> case (al_truthy(xa_be_x64_leaf_in_p(Op, ['str-x', 'str-d'])) andalso
+                    (al_nth(2, Ins) =:= 31) andalso
+                    (RaS > 256)) of
+                    true -> case (not is_number(al_nth(3, Ins))) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            begin
+                                So = al_wrap((al_nth(3, Ins) - RaS)),
+                                ((So < al_wrap((Off + 8))) andalso (Off < al_wrap((So + 8))))
+                            end
+                    end;
+                    false -> true
+                end
+            end;
         false -> nil
     end.
 
-xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, Seen, Fuel) ->
+%% Backward-compatible 2-argument wrapper for `xa-be-a64-leaf-slot-written-s-p`.
+xa_be_a64_leaf_slot_written_p(Ins, Off) ->
+    xa_be_a64_leaf_slot_written_s_p(Ins, Off, 0).
+
+xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, RaS, Seen, Fuel) ->
     case ((P < 0) orelse (Fuel =< 0)) of
         true -> nil;
         false -> Ins = al_at(Code, P),
@@ -1461,16 +1602,20 @@ xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, Seen, Fuel) ->
                         SarP,
                         W,
                         Zin,
+                        RaS,
                         al_put(Seen, L, al_cons(St, Prev)),
                         al_wrap((Fuel - 1))
                     )
                 end
             end;
             false -> case (Cur < 0) of
-                true -> case ((Op =:= 'stur-x') andalso
-                    (al_nth(2, Ins) =:= 29) andalso
-                    (al_nth(3, Ins) =:= Cur) andalso
-                    al_truthy(xa_be_a64_leaf_gpr_p(al_nth(1, Ins)))) of
+                true -> case (al_truthy(xa_be_a64_leaf_gpr_p(al_nth(1, Ins))) andalso
+                    (((Op =:= 'stur-x') andalso (al_nth(2, Ins) =:= 29) andalso (al_nth(3, Ins) =:= Cur)) orelse
+                        ((Op =:= 'str-x') andalso
+                            (al_nth(2, Ins) =:= 31) andalso
+                            (RaS > 256) andalso
+                            is_number(al_nth(3, Ins)) andalso
+                            (al_wrap((al_nth(3, Ins) - RaS)) =:= Cur)))) of
                     true -> xa_be_a64_leaf_wwalk(
                         Code,
                         Preds,
@@ -1479,12 +1624,24 @@ xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, Seen, Fuel) ->
                         SarP,
                         W,
                         Zin,
+                        RaS,
                         Seen,
                         al_wrap((Fuel - 1))
                     );
-                    false -> case al_truthy(xa_be_a64_leaf_slot_written_p(Ins, Cur)) of
+                    false -> case al_truthy(xa_be_a64_leaf_slot_written_s_p(Ins, Cur, RaS)) of
                         true -> nil;
-                        false -> xa_be_a64_leaf_wwalk(Code, Preds, al_wrap((P - 1)), Cur, SarP, W, Zin, Seen, al_wrap((Fuel - 1)))
+                        false -> xa_be_a64_leaf_wwalk(
+                            Code,
+                            Preds,
+                            al_wrap((P - 1)),
+                            Cur,
+                            SarP,
+                            W,
+                            Zin,
+                            RaS,
+                            Seen,
+                            al_wrap((Fuel - 1))
+                        )
                     end
                 end;
                 false -> case (al_truthy(xa_be_leaf_w2_p(W)) andalso
@@ -1503,7 +1660,18 @@ xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, Seen, Fuel) ->
                             false -> case ((Op =:= cbnz) andalso (al_nth(1, Ins) =:= Cur)) of
                                 true -> nil;
                                 false -> case (not al_truthy(xa_be_a64_leaf_writes_p(Ins, Cur))) of
-                                    true -> xa_be_a64_leaf_wwalk(Code, Preds, al_wrap((P - 1)), Cur, SarP, W, Zin, Seen, al_wrap((Fuel - 1)));
+                                    true -> xa_be_a64_leaf_wwalk(
+                                        Code,
+                                        Preds,
+                                        al_wrap((P - 1)),
+                                        Cur,
+                                        SarP,
+                                        W,
+                                        Zin,
+                                        RaS,
+                                        Seen,
+                                        al_wrap((Fuel - 1))
+                                    );
                                     false -> case ((Op =:= 'mov-rr') andalso al_truthy(xa_be_a64_leaf_gpr_p(al_nth(2, Ins)))) of
                                         true -> xa_be_a64_leaf_wwalk(
                                             Code,
@@ -1513,6 +1681,7 @@ xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, Seen, Fuel) ->
                                             SarP,
                                             W,
                                             Zin,
+                                            RaS,
                                             Seen,
                                             al_wrap((Fuel - 1))
                                         );
@@ -1528,32 +1697,52 @@ xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, Seen, Fuel) ->
                                                 SarP,
                                                 W,
                                                 Zin,
+                                                RaS,
                                                 Seen,
                                                 al_wrap((Fuel - 1))
                                             );
-                                            false -> case ((Op =:= sbfm) andalso
-                                                (al_nth(3, Ins) =:= 3) andalso
-                                                (al_nth(4, Ins) =:= 63) andalso
-                                                (not al_truthy(SarP)) andalso
-                                                al_truthy(xa_be_leaf_sar_ok_p(W)) andalso
-                                                al_truthy(xa_be_a64_leaf_gpr_p(al_nth(2, Ins))) andalso
-                                                al_truthy(xa_be_a64_leaf_zwalk(Code, Preds, al_wrap((P - 1)), al_nth(2, Ins), Zin, #{}, 256))) of
+                                            false -> case ((Op =:= 'ldr-x') andalso
+                                                (al_nth(2, Ins) =:= 31) andalso
+                                                (RaS > 256) andalso
+                                                is_number(al_nth(3, Ins)) andalso
+                                                (al_wrap((al_nth(3, Ins) - RaS)) < 0)) of
                                                 true -> xa_be_a64_leaf_wwalk(
                                                     Code,
                                                     Preds,
                                                     al_wrap((P - 1)),
-                                                    al_nth(2, Ins),
-                                                    true,
+                                                    al_wrap((al_nth(3, Ins) - RaS)),
+                                                    SarP,
                                                     W,
                                                     Zin,
+                                                    RaS,
                                                     Seen,
                                                     al_wrap((Fuel - 1))
                                                 );
-                                                false -> case al_truthy(SarP) of
-                                                    true -> nil;
-                                                    false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [movz, movn, movk, 'orr-bm', 'orr-bm0'])) of
-                                                        true -> xa_be_leaf_w1_word_ok_p(xa_be_a64_leaf_imm_word(Code, P, Cur, nil), W);
-                                                        false -> nil
+                                                false -> case ((Op =:= sbfm) andalso
+                                                    (al_nth(3, Ins) =:= 3) andalso
+                                                    (al_nth(4, Ins) =:= 63) andalso
+                                                    (not al_truthy(SarP)) andalso
+                                                    al_truthy(xa_be_leaf_sar_ok_p(W)) andalso
+                                                    al_truthy(xa_be_a64_leaf_gpr_p(al_nth(2, Ins))) andalso
+                                                    al_truthy(xa_be_a64_leaf_zwalk(Code, Preds, al_wrap((P - 1)), al_nth(2, Ins), Zin, #{}, 256))) of
+                                                    true -> xa_be_a64_leaf_wwalk(
+                                                        Code,
+                                                        Preds,
+                                                        al_wrap((P - 1)),
+                                                        al_nth(2, Ins),
+                                                        true,
+                                                        W,
+                                                        Zin,
+                                                        RaS,
+                                                        Seen,
+                                                        al_wrap((Fuel - 1))
+                                                    );
+                                                    false -> case al_truthy(SarP) of
+                                                        true -> nil;
+                                                        false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [movz, movn, movk, 'orr-bm', 'orr-bm0'])) of
+                                                            true -> xa_be_leaf_w1_word_ok_p(xa_be_a64_leaf_imm_word(Code, P, Cur, nil), W);
+                                                            false -> nil
+                                                        end
                                                     end
                                                 end
                                             end
@@ -1571,10 +1760,10 @@ xa_be_a64_leaf_wwalk(Code, Preds, P, Cur, SarP, W, Zin, Seen, Fuel) ->
 %% Every predecessor of a label must reach a witness: under W2 a `cbnz cur`, `tbnz cur #63`, or reaching nonzero
 %% `bcond` / `ccmp-i` chain edge is one; a `cbz cur` or zero-test `b.eq` edge into the label is rejected; other
 %% branches (and, under W1, every zero-test edge) and the fallthrough continue the walk.
-xa_be_a64_leaf_wpreds(Code, Preds, Js, Fp, Cur, SarP, W, Zin, Seen, Fuel) ->
+xa_be_a64_leaf_wpreds(Code, Preds, Js, Fp, Cur, SarP, W, Zin, RaS, Seen, Fuel) ->
     case (Js =:= nil orelse Js =:= []) of
         true -> case (Fp >= 0) of
-            true -> xa_be_a64_leaf_wwalk(Code, Preds, Fp, Cur, SarP, W, Zin, Seen, Fuel);
+            true -> xa_be_a64_leaf_wwalk(Code, Preds, Fp, Cur, SarP, W, Zin, RaS, Seen, Fuel);
             false -> true
         end;
         false -> J = al_car(Js),
@@ -1614,14 +1803,14 @@ xa_be_a64_leaf_wpreds(Code, Preds, Js, Fp, Cur, SarP, W, Zin, Seen, Fuel) ->
                                 (Ti =:= ['cmp-r', Cur, 31]) orelse
                                 (Ti =:= ['cmp-r', 31, Cur]))) of
                             true -> nil;
-                            false -> xa_be_a64_leaf_wwalk(Code, Preds, al_wrap((J - 1)), Cur, SarP, W, Zin, Seen, Fuel)
+                            false -> xa_be_a64_leaf_wwalk(Code, Preds, al_wrap((J - 1)), Cur, SarP, W, Zin, RaS, Seen, Fuel)
                         end
                     end
                 end
             end
         end) of
             true ->
-                xa_be_a64_leaf_wpreds(Code, Preds, al_cdr(Js), Fp, Cur, SarP, W, Zin, Seen, Fuel);
+                xa_be_a64_leaf_wpreds(Code, Preds, al_cdr(Js), Fp, Cur, SarP, W, Zin, RaS, Seen, Fuel);
             false -> nil
         end
     end.
@@ -1914,11 +2103,14 @@ xa_be_a64_leaf_bpreds(Code, Preds, Js, Fp, Cur, Loc, Dirty, Seen, Fuel) ->
 %% `(xa-div name aloc bloc)` and name a distinct AIR division whose own record is W1 or W2 (never `'none`); its dividend
 %% and divisor registers must be bound to that division's AIR operand locations; and the divisor must satisfy exactly
 %% that witness. `udiv32` and `bl rt_div_zero` never pass the allowlist.
-xa_be_a64_leaf_div_ok_p(Body, Wits, Zin) ->
+xa_be_a64_leaf_div_ok_s_p(Body, Wits, Zin, RaS) ->
     Code = xa_air_list_to_vec(Body),
-    xa_be_a64_leaf_div_scan(Code, xa_be_leaf_mir_preds(Code, 0, "aarch64", #{}), 0, Wits, Zin, #{}).
+    xa_be_a64_leaf_div_scan(Code, xa_be_leaf_mir_preds(Code, 0, "aarch64", #{}), 0, Wits, Zin, RaS, #{}).
 
-xa_be_a64_leaf_div_scan(Code, Preds, I, Wits, Zin, Done) ->
+xa_be_a64_leaf_div_ok_p(Body, Wits, Zin) ->
+    xa_be_a64_leaf_div_ok_s_p(Body, Wits, Zin, 0).
+
+xa_be_a64_leaf_div_scan(Code, Preds, I, Wits, Zin, RaS, Done) ->
     case (I >= al_len(Code)) of
         true -> true;
         false ->
@@ -1948,9 +2140,9 @@ xa_be_a64_leaf_div_scan(Code, Preds, I, Wits, Zin, Done) ->
                                                 true ->
                                                     case al_truthy(xa_be_a64_leaf_bind_p(Code, Preds, al_wrap((I - 1)), al_nth(3, Ins), al_nth(3, Tag))) of
                                                         true ->
-                                                            case al_truthy(xa_be_a64_leaf_wwalk(Code, Preds, al_wrap((I - 1)), al_nth(3, Ins), nil, W, Zin, #{}, 512)) of
+                                                            case al_truthy(xa_be_a64_leaf_wwalk(Code, Preds, al_wrap((I - 1)), al_nth(3, Ins), nil, W, Zin, RaS, #{}, 512)) of
                                                                 true ->
-                                                                    xa_be_a64_leaf_div_scan(Code, Preds, al_wrap((I + 1)), Wits, Zin, al_put(Done, Nm, true));
+                                                                    xa_be_a64_leaf_div_scan(Code, Preds, al_wrap((I + 1)), Wits, Zin, RaS, al_put(Done, Nm, true));
                                                                 false -> nil
                                                             end;
                                                         false -> nil
@@ -1963,7 +2155,7 @@ xa_be_a64_leaf_div_scan(Code, Preds, I, Wits, Zin, Done) ->
                             end;
                         false -> nil
                     end;
-                    false -> xa_be_a64_leaf_div_scan(Code, Preds, al_wrap((I + 1)), Wits, Zin, Done)
+                    false -> xa_be_a64_leaf_div_scan(Code, Preds, al_wrap((I + 1)), Wits, Zin, RaS, Done)
                 end
             end
     end.
@@ -2376,11 +2568,14 @@ xa_be_a64_leaf_param_homes_loop(Params, ClsList, Tags, LocMap, Vmap, LiveM, Fr, 
                         true -> dead;
                         false -> case (al_car(Xloc) =:= mem) of
                             true -> al_cons(mem, al_cdr(Xloc));
-                            false -> case (al_car(Xloc) =:= gpr) of
-                                true -> al_cons(gpr, al_cdr(Xloc));
-                                false -> case (al_car(Xloc) =:= fpr) of
-                                    true -> al_cons(fpr, al_cdr(Xloc));
-                                    false -> bad
+                            false -> case (al_car(Xloc) =:= 'mem-sp') of
+                                true -> al_cons(mem, al_car(al_cdr(Xloc)));
+                                false -> case (al_car(Xloc) =:= gpr) of
+                                    true -> al_cons(gpr, al_cdr(Xloc));
+                                    false -> case (al_car(Xloc) =:= fpr) of
+                                        true -> al_cons(fpr, al_cdr(Xloc));
+                                        false -> bad
+                                    end
                                 end
                             end
                         end
@@ -2627,7 +2822,7 @@ xa_be_a64_leaf_u_compile_plan(Lfn, Flbl, CSym, RaTgt, Plan) ->
 
 %% Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
 %% classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
-%% Returns `#(body tier used-cs spill h stk-desc div-ok)` with every division identity tag stripped, or nil.
+%% Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
 xa_be_a64_leaf_u_clone_checked_ex(IrH, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, SpillP, Wits) ->
     Ir = case (is_list(IrH) andalso IrH =/= []) of
         true -> al_car(IrH);
@@ -2641,10 +2836,22 @@ xa_be_a64_leaf_u_clone_checked_ex(IrH, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP,
         true -> nil;
         false -> xa_be_a64_leaf_clone_u_ex(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP, MemP, SpillP, Homes)
     end,
+    RaS = case ((not (R =:= nil orelse R =:= [])) andalso (al_len(R) > 5)) of
+        true -> al_at(R, 5);
+        false -> 0
+    end,
     DivOk = case (not (R =:= nil orelse R =:= [])) of
         true ->
-            xa_be_a64_leaf_div_ok_p(al_at(R, 0), Wits, Fixr);
+            xa_be_a64_leaf_div_ok_s_p(al_at(R, 0), Wits, Fixr, RaS);
         false -> nil
+    end,
+    Pflo = case (RaS > 0) of
+        true -> al_wrap((0 - RaS));
+        false -> -256
+    end,
+    Pfhi = case (RaS > 0) of
+        true -> al_wrap((0 - al_at(R, 4)));
+        false -> 0
     end,
     case (al_truthy(DivOk) andalso
         ((is_list(Homes) andalso Homes =/= []) orelse
@@ -2654,8 +2861,8 @@ xa_be_a64_leaf_u_clone_checked_ex(IrH, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP,
                 "aarch64",
                 xa_be_leaf_bail_lbl(CSym),
                 nil,
-                -256,
-                0,
+                Pflo,
+                Pfhi,
                 nil,
                 true
             )))) of
@@ -2667,7 +2874,8 @@ xa_be_a64_leaf_u_clone_checked_ex(IrH, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy, CsP,
                 al_at(R, 3),
                 al_at(R, 4),
                 Homes,
-                true
+                true,
+                RaS
             ]);
         false -> nil
     end.
@@ -2867,13 +3075,18 @@ xa_be_a64_leaf_u_assemble(CSym, Ps, R, Tags, StkCls) ->
     Cs = al_at(R, 2),
     Spill = al_at(R, 3),
     H = al_at(R, 4),
+    RaS = case (al_len(R) > 7) of
+        true -> al_at(R, 7);
+        false -> 0
+    end,
     Desc = xa_be_a64_leaf_mk_desc_ex(Cs, RawP, Args, Spill, HasStkP),
+    N = xa_be_leaf_desc_n(Desc),
     CsBytes = al_wrap((16 * (al_wrap((xa_list_len(Cs) + 1)) bsr 1))),
     Ns = xa_list_len(xa_be_leaf_desc_saves(Desc)),
     Delta = al_wrap((H - al_wrap((CsBytes + al_wrap((8 * Ns)))))),
     Body0 = al_at(R, 0),
-    Body1 = case (Spill > 0) of
-        true -> xa_be_a64_leaf_remap_spills(Body0, Delta, nil);
+    Body1 = case ((Spill > 0) andalso (N =< 4080)) of
+        true -> xa_be_a64_leaf_remap_spills(Body0, Delta, RaS, N, nil);
         false -> Body0
     end,
     StkDesc = case al_truthy(HasStkP) of
@@ -2891,12 +3104,11 @@ xa_be_a64_leaf_u_assemble(CSym, Ps, R, Tags, StkCls) ->
             );
         false -> nil
     end,
-    Flo = al_wrap((0 - xa_be_leaf_desc_n(Desc))),
+    Flo = al_wrap((0 - N)),
     Fhi = al_wrap((0 - al_wrap((CsBytes + al_wrap((8 * Ns)))))),
     DivOk = case (al_len(R) > 6) of true -> al_at(R, 6); false -> nil end,
-    StkOk = case (not al_truthy(HasStkP)) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
+    StkOk = case al_truthy(HasStkP) of
+        true ->
             case al_truthy(xa_be_leaf_desc_framed_p(Desc)) of
                 true ->
                     case al_truthy(xa_be_leaf_stk_desc_matches_cls_p(StkDesc, StkCls, Tags)) of
@@ -2917,6 +3129,21 @@ xa_be_a64_leaf_u_assemble(CSym, Ps, R, Tags, StkCls) ->
                         false -> nil
                     end;
                 false -> nil
+            end;
+        false ->
+            case (not (al_truthy(RawP) andalso (N > 256))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_be_leaf_prefix_ok_ex2_p(
+                        xa_air_list_to_vec(Body1),
+                        "aarch64",
+                        xa_be_leaf_bail_lbl(CSym),
+                        nil,
+                        Flo,
+                        Fhi,
+                        nil,
+                        DivOk
+                    )
             end
     end,
     Pack = case (not al_truthy(RawP)) of
@@ -2926,11 +3153,14 @@ xa_be_a64_leaf_u_assemble(CSym, Ps, R, Tags, StkCls) ->
             false -> lists:reverse(xa_be_a64_leaf_tag_args(Eps, 0, nil))
         end
     end,
-    Fast = xa_be_a64_leaf_fast_body(CSym, Body1, Desc, Tier, Pack),
-    case (al_truthy(StkOk) andalso
+    Fast = case (N =< 4080) of
+        true -> xa_be_a64_leaf_fast_body(CSym, Body1, Desc, Tier, Pack);
+        false -> nil
+    end,
+    case ((N =< 4080) andalso
+        al_truthy(StkOk) andalso
         al_truthy(xa_be_leaf_desc_ok_p(Desc, Tier)) andalso
-        al_truthy(xa_be_a64_leaf_final_ok_p(Fast, Desc, Tier, CSym)) andalso
-        (al_wrap((0 - xa_be_leaf_desc_n(Desc))) >= -256)) of
+        al_truthy(xa_be_a64_leaf_final_ok_p(Fast, Desc, Tier, CSym))) of
         true -> al_vec(['leaf-clone', Fast, Desc, Tier, Tags, StkCls]);
         false -> nil
     end.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1085,6 +1085,16 @@ pub fn xa_be_a64_fr_csp_call_sites(fr: Val) -> Val {
     }
 }
 
+/// Frame accessor: true when deep private spill slots (`off < -256`) use single-instruction SP-relative scaled
+/// `ldr`/`str` (`sp == x29 - total-below` constant throughout the body; frame trimming disabled).
+pub fn xa_be_a64_fr_sp_rel_p(fr: Val) -> Val {
+    if (fr.len() > 28) {
+        al_at(fr, 28)
+    } else {
+        None
+    }
+}
+
 /// Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 pub fn xa_be_a64_attr_flag_p(attrs: Val, key: Val) -> Val {
     let h = xa_air_v_get_attr(attrs, key);
@@ -1654,6 +1664,29 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
     let alloca_end_pos = xa_be_a64_align_up(al_wrap((alloca_start_pos + total_alloca_bytes)), 16);
     let alloca_base_fp_off = (if al_truthy(&(has_alloca)) { al_wrap((0 - alloca_end_pos)) } else { 0 });
     let total_below = (if al_truthy(&(frameless_p)) { 0 } else { (if al_truthy(&(has_alloca)) { al_wrap((alloca_end_pos + t2_out)) } else { al_wrap((xa_be_a64_align_up(al_wrap((tmp_base + 64)), 16) + t2_out)) }) });
+    let sp_rel_p = if al_truthy(&(force_frame_p)) {
+        (
+            (!al_truthy(&(frameless_p))) &&
+            (
+                (!al_truthy(&(eff_counted))) &&
+                (
+                    (!al_truthy(&(isr_p))) &&
+                    (
+                        (!al_truthy(&(has_call))) &&
+                        (
+                            (!al_truthy(&(has_simd))) &&
+                            (
+                                (!al_truthy(&(has_alloca))) &&
+                                (prof_fid.is_none() && ((t2_out == 0) && ((total_below > 256) && (total_below <= 4080))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    };
     let fr = vec![
         sym("a64-frame"),
         eff_counted,
@@ -1679,12 +1712,28 @@ pub fn xa_be_a64_build_frame_with_scan(air_fn: Val, mfn: Val, ra_res: Val, vrep_
         prof_off,
         alloca_base_fp_off,
         alloca_offs_map,
-        pos_after_prof,
+        (if al_truthy(&(sp_rel_p)) { None } else { pos_after_prof }),
         None,
         t2_out,
-        xa_be_a64_csp_call_sites(air_fn, ra_res)
+        xa_be_a64_csp_call_sites(air_fn, ra_res),
+        sp_rel_p
     ];
     map_put(fr, 25, xa_be_a64_build_xlocs(vregs, 0, nv, loc_map, fr, None))
+}
+
+/// Resolve an 8-byte aligned private frame offset `off < 0`: use `(cons 'mem-sp (cons off uoff))` when `sp-rel-p`
+/// holds and `off < -256` with `uoff = S + off` in `[0, 4080]`, else `(cons 'mem off)`.
+pub fn xa_be_a64_mem_xloc(off: Val, fr: Val) -> Val {
+    if (al_truthy(&(xa_be_a64_fr_sp_rel_p(fr))) && (off < -256)) {
+        let uoff = al_wrap((xa_be_a64_fr_tot_below(fr) + off));
+        if ((uoff >= 0) && (uoff <= 4080) && ((uoff & 7) == 0)) {
+            cons(sym("mem-sp"), cons(off, uoff))
+        } else {
+            cons(sym("mem"), off)
+        }
+    } else {
+        cons(sym("mem"), off)
+    }
 }
 
 /// Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand.
@@ -1704,13 +1753,15 @@ pub fn xa_be_a64_resolve_loc_typed(loc: Val, simd_p: Val, fr: Val) -> Val {
     } else if pairp(loc) {
         let tag = head(loc);
         if al_eq(tag, sym("gc-slot")) {
-            cons(sym("mem"), al_wrap((-16 - al_wrap((8 * nth(1, loc))))))
+            xa_be_a64_mem_xloc(al_wrap((-16 - al_wrap((8 * nth(1, loc))))), fr)
         } else if al_eq(tag, sym("raw-slot")) {
             let off = xa_be_a64_fr_raw_map(fr).get(nth(1, loc));
             if off.is_none() {
                 panic!("{}", concat("Missing raw-slot offset: ", (nth(1, loc)).to_string()));
+            } else if al_truthy(&(simd_p)) {
+                cons(sym("mem-simd"), off)
             } else {
-                cons((if al_truthy(&(simd_p)) { sym("mem-simd") } else { sym("mem") }), off)
+                xa_be_a64_mem_xloc(off, fr)
             }
         } else if al_eq(tag, sym("simd-slot")) {
             let off = xa_be_a64_fr_raw_map(fr).get(nth(1, loc));
@@ -1720,7 +1771,7 @@ pub fn xa_be_a64_resolve_loc_typed(loc: Val, simd_p: Val, fr: Val) -> Val {
                 cons(sym("mem-simd"), off)
             }
         } else if al_eq(tag, sym("scratch-slot")) {
-            cons(sym("mem"), xa_be_a64_fr_tmp0(fr))
+            xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr)
         } else if al_eq(tag, sym("fp-tmp")) {
             cons(sym("mem-16tmp"), xa_be_a64_fr_tmp0(fr))
         } else if al_eq(tag, sym("fp-tmp2")) {
@@ -1850,6 +1901,8 @@ pub fn xa_be_a64_load_gpr(xloc: Val, reg: Val, st: Val) -> Val {
         } else {
             xa_be_a64_emit(vec![sym("mov-rr"), reg, val], st)
         }
+    } else if al_eq(tag, sym("mem-sp")) {
+        xa_be_a64_emit(vec![sym("ldr-x"), reg, 31, tail(val)], st)
     } else if (al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp"))) {
         xa_be_a64_emit_load_off(sym("x"), reg, 29, val, (if (reg == 17) { 16 } else { 17 }), st)
     } else if al_eq(tag, sym("fpr")) {
@@ -1872,6 +1925,8 @@ pub fn xa_be_a64_store_gpr(xloc: Val, reg: Val, st: Val) -> Val {
         } else {
             xa_be_a64_emit(vec![sym("mov-rr"), val, reg], st)
         }
+    } else if al_eq(tag, sym("mem-sp")) {
+        xa_be_a64_emit(vec![sym("str-x"), reg, 31, tail(val)], st)
     } else if (al_eq(tag, sym("mem")) || al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp"))) {
         if ((reg == 17) && (!(al_truthy(&(xa_be_a64_off_direct_p(val, 8)))))) {
             let __th_1 = st;
@@ -1906,6 +1961,8 @@ pub fn xa_be_a64_load_fpr(xloc: Val, freg: Val, fr: Val, st: Val) -> Val {
         } else {
             xa_be_a64_emit(vec![sym("fmov-dd"), freg, val], st)
         }
+    } else if al_eq(tag, sym("mem-sp")) {
+        xa_be_a64_emit(vec![sym("ldr-d"), freg, 31, tail(val)], st)
     } else if al_eq(tag, sym("mem")) {
         xa_be_a64_emit_load_off(sym("d"), freg, 29, val, 17, st)
     } else if (al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp"))) {
@@ -1942,6 +1999,8 @@ pub fn xa_be_a64_store_fpr(xloc: Val, freg: Val, fr: Val, st: Val) -> Val {
         } else {
             xa_be_a64_emit(vec![sym("fmov-dd"), val, freg], st)
         }
+    } else if al_eq(tag, sym("mem-sp")) {
+        xa_be_a64_emit(vec![sym("str-d"), freg, 31, tail(val)], st)
     } else if al_eq(tag, sym("mem")) {
         xa_be_a64_emit_store_off(sym("d"), freg, 29, val, 17, st)
     } else if (al_eq(tag, sym("mem-simd")) || al_eq(tag, sym("mem-16tmp"))) {
@@ -1990,8 +2049,14 @@ pub fn xa_be_a64_mov_xloc(dst_xloc: Val, src_xloc: Val, fr: Val, st: Val) -> Val
                 xa_be_a64_emit(vec![sym("add-i"), 31, 31, 16], __th_6)
             }
         } else {
-            let st1 = xa_be_a64_emit_load_off(sym("x"), 17, 29, sv, 17, st);
-            if al_truthy(&(xa_be_a64_off_direct_p(dv, 8))) {
+            let st1 = if al_eq(s_t, sym("mem-sp")) {
+                xa_be_a64_emit(vec![sym("ldr-x"), 17, 31, tail(sv)], st)
+            } else {
+                xa_be_a64_emit_load_off(sym("x"), 17, 29, sv, 17, st)
+            };
+            if al_eq(dt, sym("mem-sp")) {
+                xa_be_a64_emit(vec![sym("str-x"), 17, 31, tail(dv)], st1)
+            } else if al_truthy(&(xa_be_a64_off_direct_p(dv, 8))) {
                 xa_be_a64_emit_store_off(sym("x"), 17, 29, dv, 17, st1)
             } else {
                 let __th_1 = st1;
