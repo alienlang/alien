@@ -889,104 +889,10 @@ xa_be_a64_compile_full_rt_packed(Rforms, Sigs, FnLblMap, DataMap, Cmod) ->
 
 %% Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 xa_be_a64_ast_sv_builtin_p(Bn) ->
-    (is_list(Bn) andalso
-        (al_len(Bn) >= 1) andalso
-        ((Bn =:= "+") orelse
-            (Bn =:= "-") orelse
-            (Bn =:= "*") orelse
-            (Bn =:= "/") orelse
-            (Bn =:= "mod") orelse
-            (Bn =:= "fx+") orelse
-            (Bn =:= "fx-") orelse
-            (Bn =:= "fx*") orelse
-            (Bn =:= "fx/") orelse
-            (Bn =:= "fxmod") orelse
-            (Bn =:= "fxand") orelse
-            (Bn =:= "fxor") orelse
-            (Bn =:= "fxxor") orelse
-            (Bn =:= "fxshl") orelse
-            (Bn =:= "fxshr") orelse
-            (Bn =:= "fx=") orelse
-            (Bn =:= "fx<") orelse
-            (Bn =:= "fx<=") orelse
-            (Bn =:= "fx>") orelse
-            (Bn =:= "fx>=") orelse
-            (Bn =:= "=") orelse
-            (Bn =:= "<") orelse
-            (Bn =:= "<=") orelse
-            (Bn =:= ">") orelse
-            (Bn =:= ">=") orelse
-            (Bn =:= "eq") orelse
-            (Bn =:= "equal") orelse
-            (Bn =:= "null") orelse
-            (Bn =:= "not") orelse
-            (Bn =:= "pairp") orelse
-            (Bn =:= "symbolp") orelse
-            (Bn =:= "stringp") orelse
-            (Bn =:= "numberp") orelse
-            (Bn =:= "f64p") orelse
-            (Bn =:= "vecp") orelse
-            (Bn =:= "mapp") orelse
-            (Bn =:= "car") orelse
-            (Bn =:= "cdr") orelse
-            (Bn =:= "cadr") orelse
-            (Bn =:= "cddr") orelse
-            (Bn =:= "caar") orelse
-            (Bn =:= "cdar") orelse
-            (Bn =:= "cons") orelse
-            (Bn =:= "list") orelse
-            (Bn =:= "vec") orelse
-            (Bn =:= "len") orelse
-            (Bn =:= "length") orelse
-            (Bn =:= "at") orelse
-            (Bn =:= "put") orelse
-            (Bn =:= "get") orelse
-            (Bn =:= "get-or") orelse
-            (Bn =:= "has") orelse
-            (Bn =:= "del") orelse
-            (Bn =:= "cat") orelse
-            (Bn =:= "sub") orelse
-            (Bn =:= "byte") orelse
-            (Bn =:= "char-code") orelse
-            (Bn =:= "char-code-at") orelse
-            (Bn =:= "substring") orelse
-            (Bn =:= "reverse") orelse
-            (Bn =:= "string-append") orelse
-            (Bn =:= "string-downcase") orelse
-            (Bn =:= "bytes-concat") orelse
-            (Bn =:= "bytes-skip-ws") orelse
-            (Bn =:= "bytes-scan-atom") orelse
-            (Bn =:= "bytes-find-byte") orelse
-            (Bn =:= "bytes-find-html-special") orelse
-            (Bn =:= "str-range-to-sym") orelse
-            (Bn =:= "str-range-to-str") orelse
-            (Bn =:= "slice") orelse
-            (Bn =:= "vec-ref") orelse
-            (Bn =:= "vec-len") orelse
-            (Bn =:= "map") orelse
-            (Bn =:= "make-map") orelse
-            (Bn =:= "map-get") orelse
-            (Bn =:= "map-put") orelse
-            (Bn =:= "map-get-or") orelse
-            (Bn =:= "map-has") orelse
-            (Bn =:= "map-del") orelse
-            (Bn =:= "map-keys") orelse
-            (Bn =:= "map-len") orelse
-            (Bn =:= "int") orelse
-            (Bn =:= "str") orelse
-            (Bn =:= "sym") orelse
-            (Bn =:= "format-sexp") orelse
-            (Bn =:= "string-to-symbol") orelse
-            (Bn =:= "symbol-to-string") orelse
-            (Bn =:= "string-to-number") orelse
-            (Bn =:= "number-to-string") orelse
-            (Bn =:= "error") orelse
-            (Bn =:= "string-ref") orelse
-            (Bn =:= "append") orelse
-            (Bn =:= "assoc") orelse
-            (Bn =:= "nth") orelse
-            (Bn =:= "elt") orelse
-            (Bn =:= "member"))).
+    (xa_kv_code(
+    Bn,
+    " +:1 -:1 *:1 /:1 mod:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fxand:1 fxor:1 fxxor:1 fxshl:1 fxshr:1 fx=:1 fx<:1 fx<=:1 fx>:1 fx>=:1 =:1 <:1 <=:1 >:1 >=:1 eq:1 equal:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 mapp:1 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 cons:1 list:1 vec:1 len:1 length:1 at:1 put:1 get:1 get-or:1 has:1 del:1 cat:1 sub:1 byte:1 char-code:1 char-code-at:1 substring:1 reverse:1 string-append:1 string-downcase:1 bytes-concat:1 bytes-skip-ws:1 bytes-scan-atom:1 bytes-find-byte:1 bytes-find-html-special:1 str-range-to-sym:1 str-range-to-str:1 slice:1 vec-ref:1 vec-len:1 map:1 make-map:1 map-get:1 map-put:1 map-get-or:1 map-has:1 map-del:1 map-keys:1 map-len:1 int:1 str:1 sym:1 format-sexp:1 string-to-symbol:1 symbol-to-string:1 string-to-number:1 number-to-string:1 error:1 string-ref:1 append:1 assoc:1 nth:1 elt:1 member:1 "
+) > 0).
 
 %% Push tail expression of every `cond` clause onto the AST single-value scan stack.
 xa_be_a64_ast_sv_push_cond(Cls, Env, Stk) ->

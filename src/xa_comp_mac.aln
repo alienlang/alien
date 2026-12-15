@@ -563,6 +563,18 @@
   (let ((p0 (xa-kv-pos k tbl)))
     (if (fx< p0 0) 0 (char-code-at tbl p0))))
 
+;; Parses unsigned decimal digits starting at `i` in `tbl` until space; zero-alloc helper for `xa-kv-uint`.
+(def- xa-kv-uint-loop (tbl (i i64) (acc i64)) -> i64
+  (let ((c (char-code-at tbl i)))
+    (if (and (fx>= c 48) (fx<= c 57))
+      (xa-kv-uint-loop tbl (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))
+      acc)))
+
+;; Zero-allocation flat-table unsigned-integer lookup (`" k:N "` entries); returns `-1` if absent.
+(def xa-kv-uint (k tbl) -> i64
+  (let ((p0 (xa-kv-pos k tbl)))
+    (if (fx< p0 0) -1 (xa-kv-uint-loop tbl p0 0))))
+
 ;; Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 (def- xa-bi-tbl (name tbl)
   (if (or (not (stringp name)) (fx= (len name) 0) (fx>= (string-find name " " 0) 0) (fx>= (string-find name ":" 0) 0))

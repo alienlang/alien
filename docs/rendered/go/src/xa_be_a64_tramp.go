@@ -1025,104 +1025,10 @@ func xaBeA64CompileFullRtPacked(rforms any, sigs any, fnLblMap any, dataMap any,
 
 // Return true for known single-value Alien builtins guaranteed to return 1 value with `[x28+224] == 0`.
 func xaBeA64AstSvBuiltinP(bn any) any {
-	return (stringp(bn) &&
-		(alLen(bn) >= 1) &&
-		(alEqual(bn, "+") ||
-			alEqual(bn, "-") ||
-			alEqual(bn, "*") ||
-			alEqual(bn, "/") ||
-			alEqual(bn, "mod") ||
-			alEqual(bn, "fx+") ||
-			alEqual(bn, "fx-") ||
-			alEqual(bn, "fx*") ||
-			alEqual(bn, "fx/") ||
-			alEqual(bn, "fxmod") ||
-			alEqual(bn, "fxand") ||
-			alEqual(bn, "fxor") ||
-			alEqual(bn, "fxxor") ||
-			alEqual(bn, "fxshl") ||
-			alEqual(bn, "fxshr") ||
-			alEqual(bn, "fx=") ||
-			alEqual(bn, "fx<") ||
-			alEqual(bn, "fx<=") ||
-			alEqual(bn, "fx>") ||
-			alEqual(bn, "fx>=") ||
-			alEqual(bn, "=") ||
-			alEqual(bn, "<") ||
-			alEqual(bn, "<=") ||
-			alEqual(bn, ">") ||
-			alEqual(bn, ">=") ||
-			alEqual(bn, "eq") ||
-			alEqual(bn, "equal") ||
-			alEqual(bn, "null") ||
-			alEqual(bn, "not") ||
-			alEqual(bn, "pairp") ||
-			alEqual(bn, "symbolp") ||
-			alEqual(bn, "stringp") ||
-			alEqual(bn, "numberp") ||
-			alEqual(bn, "f64p") ||
-			alEqual(bn, "vecp") ||
-			alEqual(bn, "mapp") ||
-			alEqual(bn, "car") ||
-			alEqual(bn, "cdr") ||
-			alEqual(bn, "cadr") ||
-			alEqual(bn, "cddr") ||
-			alEqual(bn, "caar") ||
-			alEqual(bn, "cdar") ||
-			alEqual(bn, "cons") ||
-			alEqual(bn, "list") ||
-			alEqual(bn, "vec") ||
-			alEqual(bn, "len") ||
-			alEqual(bn, "length") ||
-			alEqual(bn, "at") ||
-			alEqual(bn, "put") ||
-			alEqual(bn, "get") ||
-			alEqual(bn, "get-or") ||
-			alEqual(bn, "has") ||
-			alEqual(bn, "del") ||
-			alEqual(bn, "cat") ||
-			alEqual(bn, "sub") ||
-			alEqual(bn, "byte") ||
-			alEqual(bn, "char-code") ||
-			alEqual(bn, "char-code-at") ||
-			alEqual(bn, "substring") ||
-			alEqual(bn, "reverse") ||
-			alEqual(bn, "string-append") ||
-			alEqual(bn, "string-downcase") ||
-			alEqual(bn, "bytes-concat") ||
-			alEqual(bn, "bytes-skip-ws") ||
-			alEqual(bn, "bytes-scan-atom") ||
-			alEqual(bn, "bytes-find-byte") ||
-			alEqual(bn, "bytes-find-html-special") ||
-			alEqual(bn, "str-range-to-sym") ||
-			alEqual(bn, "str-range-to-str") ||
-			alEqual(bn, "slice") ||
-			alEqual(bn, "vec-ref") ||
-			alEqual(bn, "vec-len") ||
-			alEqual(bn, "map") ||
-			alEqual(bn, "make-map") ||
-			alEqual(bn, "map-get") ||
-			alEqual(bn, "map-put") ||
-			alEqual(bn, "map-get-or") ||
-			alEqual(bn, "map-has") ||
-			alEqual(bn, "map-del") ||
-			alEqual(bn, "map-keys") ||
-			alEqual(bn, "map-len") ||
-			alEqual(bn, "int") ||
-			alEqual(bn, "str") ||
-			alEqual(bn, "sym") ||
-			alEqual(bn, "format-sexp") ||
-			alEqual(bn, "string-to-symbol") ||
-			alEqual(bn, "symbol-to-string") ||
-			alEqual(bn, "string-to-number") ||
-			alEqual(bn, "number-to-string") ||
-			alEqual(bn, "error") ||
-			alEqual(bn, "string-ref") ||
-			alEqual(bn, "append") ||
-			alEqual(bn, "assoc") ||
-			alEqual(bn, "nth") ||
-			alEqual(bn, "elt") ||
-			alEqual(bn, "member")))
+	return (xaKvCode(
+		bn,
+		" +:1 -:1 *:1 /:1 mod:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fxand:1 fxor:1 fxxor:1 fxshl:1 fxshr:1 fx=:1 fx<:1 fx<=:1 fx>:1 fx>=:1 =:1 <:1 <=:1 >:1 >=:1 eq:1 equal:1 null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 f64p:1 vecp:1 mapp:1 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 cons:1 list:1 vec:1 len:1 length:1 at:1 put:1 get:1 get-or:1 has:1 del:1 cat:1 sub:1 byte:1 char-code:1 char-code-at:1 substring:1 reverse:1 string-append:1 string-downcase:1 bytes-concat:1 bytes-skip-ws:1 bytes-scan-atom:1 bytes-find-byte:1 bytes-find-html-special:1 str-range-to-sym:1 str-range-to-str:1 slice:1 vec-ref:1 vec-len:1 map:1 make-map:1 map-get:1 map-put:1 map-get-or:1 map-has:1 map-del:1 map-keys:1 map-len:1 int:1 str:1 sym:1 format-sexp:1 string-to-symbol:1 symbol-to-string:1 string-to-number:1 number-to-string:1 error:1 string-ref:1 append:1 assoc:1 nth:1 elt:1 member:1 ",
+	) > 0)
 }
 
 // Push tail expression of every `cond` clause onto the AST single-value scan stack.

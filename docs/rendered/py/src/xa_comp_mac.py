@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 199 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 201 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -775,6 +775,23 @@ def xa_kv_code(k, tbl) -> int:
         return 0
     else:
         return al_at(tbl, p0)
+
+# Parses unsigned decimal digits starting at `i` in `tbl` until space; zero-alloc helper for `xa-kv-uint`.
+# local
+def xa_kv_uint_loop(tbl, i: int, acc: int) -> int:
+    c = al_at(tbl, i)
+    if ((c >= 48) and (c <= 57)):
+        return xa_kv_uint_loop(tbl, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+    else:
+        return acc
+
+# Zero-allocation flat-table unsigned-integer lookup (`" k:N "` entries); returns `-1` if absent.
+def xa_kv_uint(k, tbl) -> int:
+    p0 = xa_kv_pos(k, tbl)
+    if (p0 < 0):
+        return -1
+    else:
+        return xa_kv_uint_loop(tbl, p0, 0)
 
 # Shared flat-table lookup for `xa-builtin-info-*`: entries are `name:arity`, `name:arity:stem`, or `name:arity:rt:clo`.
 # local
