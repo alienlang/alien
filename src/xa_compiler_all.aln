@@ -190769,8 +190769,9 @@ aI U2 ^ !aI0 xA8w
                (xa-air-opt-l-fn-core f1) f1))
          (f3 (if (xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
                (xa-air-opt-l-o2-pre f2)
-               (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2)))))))
-    (xa-air-opt-l-o2-post-pre (if wasm-p f3 (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f3))))))
+               (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))
+         (f4 (xa-air-opt-l-o2-post-pre f3)))
+    (if wasm-p f4 (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f4)))))
 
 (def xa-air-opt-l-fn (fn0)
   (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
@@ -243729,7 +243730,7 @@ aI U2 ^ !aI0 xA8w
          (coff0 (get lp "coff"))
          (coff (if (numberp coff0) coff0 0))
          (zs (xa-be-leaf-iv-steps-z8-p steps))
-         (zx (and (xa-be-leaf-iv-z eh) zs))
+         (zx (and (not shl3) (xa-be-leaf-iv-z eh) zs))
          (zb (xa-be-leaf-iv-z bv))
          (ilo (xa-be-leaf-iv-lo eh))
          (ihi (xa-be-leaf-iv-hi eh))
@@ -243833,8 +243834,41 @@ aI U2 ^ !aI0 xA8w
     (list (xa-be-leaf-iv-plist st b frs ents ps ps 0 lp fr gs nil)
           (if fr
             (cons (get lp "slot")
-                  (if (nth 2 fr) 'bot (xa-be-leaf-iv-gfacts cfg gs (put (map) (get lp "xk") (nth 1 fr)))))
+                  (if (nth 2 fr) 'bot
+                    (xa-be-leaf-iv-gfacts cfg gs
+                      (xa-be-leaf-iv-shl3-facts cfg b lp (nth 1 fr) (put (map) (get lp "xk") (nth 1 fr))))))
             nil))))
+
+;; Propagate exact 8x continuation-edge bounds onto any header-defined `i64` `(l.shl xk (i 3))` when rule (f)
+;; proved `shl3` overflow-free (`smin <= 8 * cont-lo <= 8 * cont-hi <= smax`).
+(def- xa-be-leaf-iv-shl3-facts (cfg b lp cont m)
+  (if (not (and (get lp "shl3") (vecp cont)))
+    m
+    (let ((lo8 (* 8 (xa-be-leaf-iv-lo cont)))
+          (hi8 (* 8 (xa-be-leaf-iv-hi cont))))
+      (if (or (< lo8 (xa-be-leaf-iv-smin)) (> hi8 (xa-be-leaf-iv-smax)))
+        m
+        (let ((insts (xa-air-blk-insts (xa-air-v-blk-at (get cfg "blks") b)))
+              (av8 (xa-be-leaf-iv-sv t lo8 hi8 t)))
+          (xa-be-leaf-iv-shl3-insts cfg insts 0 (xa-air-v-ninsts insts) (get lp "xk") av8 m))))))
+
+;; Scan header instructions `insts[i..n)` for `(l.shl xk (i 3))` definitions to refine on the continuation edge.
+(def- xa-be-leaf-iv-shl3-insts (cfg insts i n xk av8 m)
+  (if (fx>= i n)
+    m
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (ds (xa-air-inst-dsts ins))
+           (as (xa-air-inst-args ins))
+           (m1 (if (and (equal (str (xa-air-inst-op ins)) "l.shl")
+                        (pairp ds) (null (cdr ds))
+                        (equal (str (xa-air-v-param-type (car ds))) "i64")
+                        (pairp as) (pairp (cdr as))
+                        (pairp (car as)) (eq (car (car as)) 'var)
+                        (equal (xa-be-leaf-iv-ckey cfg (nth 1 (car as))) xk)
+                        (equal (xa-be-leaf-iv-shcnt (nth 1 as)) 3))
+                 (put m (xa-be-leaf-iv-ckey cfg (xa-air-v-dst-name (car ds))) av8)
+                 m)))
+      (xa-be-leaf-iv-shl3-insts cfg insts (fx+ i 1) n xk av8 m1))))
 
 ;; Contributions at parameter j of block b from refs rs, plus the synthetic entry edge when b is the entry block.
 (def xa-be-leaf-iv-pcontribs (st b rs j ps)
@@ -267031,8 +267065,9 @@ aI U2 ^ !aI0 xA8w
      t)
     (t (xa-be-a64-peep-has-mv-store-p (cdr xs)))))
 
-;; Collect a multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
-;; Returns `(cons count fwd-seq)` covering optional preceding `(movz 16 k 0) (str-x 16 28 216) (ldr-x 16 29 0)`.
+;; Collect a self-contained multi-value return publish prefix from reversed `rem` starting at `(str-x r 28 224)` (`r != 31`).
+;; Returns `(cons count fwd-seq)` or nil if `r` is veneer scratch `x16`/`x17` without a defining `(ldr-x 16 29 0)` inside the
+;; prefix; includes `(str-x 16 28 216)` only together with its defining `(movz 16 k 0)` so `x16`/`x17` is never live across `.Ltm_*`.
 (def- xa-be-a64-peep-epi-mv-pref (rem)
   (let* ((s0 (car rem))
          (r (nth 1 s0))
@@ -267040,17 +267075,20 @@ aI U2 ^ !aI0 xA8w
          (has-ldr (and (equal r 16) (pairp r1)
                        (or (equal (car r1) '(ldr-x 16 29 0)) (equal (car r1) '(ldur-x 16 29 0)))))
          (r2 (if has-ldr (cdr r1) r1))
-         (has-cnt (and (pairp r2)
-                       (or (equal (car r2) '(str-x 16 28 216)) (equal (car r2) '(stur-x 16 28 216)))))
-         (r3 (if has-cnt (cdr r2) r2))
-         (has-mov (and has-cnt (pairp r3) (eq (car (car r3)) 'movz)
+         (has-cnt0 (and (pairp r2)
+                        (or (equal (car r2) '(str-x 16 28 216)) (equal (car r2) '(stur-x 16 28 216)))))
+         (r3 (if has-cnt0 (cdr r2) r2))
+         (has-mov (and has-cnt0 (pairp r3) (eq (car (car r3)) 'movz)
                        (equal (nth 1 (car r3)) 16) (equal (nth 3 (car r3)) 0)))
-         (p0 (list s0))
-         (p1 (if has-ldr (cons (car r1) p0) p0))
-         (p2 (if has-cnt (cons (car r2) p1) p1))
-         (p3 (if has-mov (cons (car r3) p2) p2))
-         (n (fx+ 1 (fx+ (if has-ldr 1 0) (fx+ (if has-cnt 1 0) (if has-mov 1 0))))))
-    (cons n p3)))
+         (has-cnt has-mov))
+    (if (and (or (equal r 16) (equal r 17)) (not has-ldr))
+      nil
+      (let* ((p0 (list s0))
+             (p1 (if has-ldr (cons (car r1) p0) p0))
+             (p2 (if has-cnt (cons (car r2) p1) p1))
+             (p3 (if has-mov (cons (car r3) p2) p2))
+             (n (fx+ 1 (fx+ (if has-ldr 1 0) (fx+ (if has-cnt 1 0) (if has-mov 1 0))))))
+        (cons n p3)))))
 
 ;; Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 ;; returns `(list n has-clr key)` where `key` is `(cons term core-seq)`. Multi-value publish epilogues include
@@ -267070,7 +267108,9 @@ aI U2 ^ !aI0 xA8w
          ((fx< n 2) nil)
          (is-mv-pub
           (let ((mv (xa-be-a64-peep-epi-mv-pref rem)))
-            (list (fx+ n (car mv)) nil (cons term (xa-append-fast (cdr mv) core)))))
+            (if (null mv)
+              (list n nil (cons term core))
+              (list (fx+ n (car mv)) nil (cons term (xa-append-fast (cdr mv) core))))))
          (t (list n has-clr (cons term core))))))
     ((and (eq (car term) 'ret) (pairp rev-pref) (equal (car rev-pref) '(str-x 31 28 224))
           (pairp (cdr rev-pref)) (eq (car (cadr rev-pref)) 'adr-ldr-x) (equal (nth 1 (cadr rev-pref)) 0)
@@ -291601,7 +291641,14 @@ aI U2 ^ !aI0 xA8w
                 ((fx= (vec-len dv) 0) nil)
                 ;; inserted code (a run far longer than what it replaced): only an instruction of the same opcode
                 ((and long-p (fx< (xa-be-a64-own-nth-op (car ins) iv dv 0 0) 0)) nil)
-                (t (at ov (xa-be-a64-own-source ins iv dv (xa-be-a64-own-op-count xv j0 j (car ins) 0)))))
+                (t (let* ((nth (xa-be-a64-own-op-count xv j0 j (car ins) 0))
+                          (o1 (at ov (xa-be-a64-own-source ins iv dv nth
+                                       (xa-be-a64-own-tail-count xv j0 j ins 0)
+                                       (xa-be-a64-own-imm-count xv j0 j ins 0)))))
+                     (if (and (vecp o1) (vecp po) (not (at po 2)) (not (at o1 2))
+                              (fx= (at o1 0) (at po 0)) (fx< (at o1 1) (at po 1)))
+                       (at ov (xa-be-a64-own-source ins iv dv nth -1 -1))
+                       o1))))
               acc)
         long-p))))
 
@@ -291649,6 +291696,23 @@ aI U2 ^ !aI0 xA8w
 (def xa-be-a64-own-op-count (xv j e op k)
   (cond ((fx>= j e) k) ((eq (car (at xv j)) op) (xa-be-a64-own-op-count xv (fx+ j 1) e op (fx+ k 1))) (t (xa-be-a64-own-op-count xv (fx+ j 1) e op k))))
 
+;; Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+(def xa-be-a64-own-tail-count (xv j e ins k)
+  (cond
+    ((fx>= j e) k)
+    ((and (eq (car (at xv j)) (car ins)) (pairp (cdr (cdr (at xv j)))) (equal (cdr (cdr (at xv j))) (cdr (cdr ins))))
+     (xa-be-a64-own-tail-count xv (fx+ j 1) e ins (fx+ k 1)))
+    (t (xa-be-a64-own-tail-count xv (fx+ j 1) e ins k))))
+
+;; Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+(def xa-be-a64-own-imm-count (xv j e ins k)
+  (cond
+    ((fx>= j e) k)
+    ((and (eq (car (at xv j)) (car ins)) (pairp (cdr (cdr (cdr (at xv j)))))
+          (equal (cdr (cdr (cdr (at xv j)))) (cdr (cdr (cdr ins)))))
+     (xa-be-a64-own-imm-count xv (fx+ j 1) e ins (fx+ k 1)))
+    (t (xa-be-a64-own-imm-count xv (fx+ j 1) e ins k))))
+
 ;; Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
 (def xa-be-a64-own-unused (i lo used acc)
   (cond
@@ -291657,19 +291721,16 @@ aI U2 ^ !aI0 xA8w
     (t (xa-be-a64-own-unused (fx- i 1) lo used (cons i acc)))))
 
 ;; Input index among the non-empty `dv` of the instruction a new instruction `ins` was rewritten from: for a register
-;; move, the last writing its destination (a move a pass adds restores a register whose value the replaced code
-;; computed, such as a shrink-wrap restore of a renamed prefix temporary); else the last of the same opcode writing the
-;; same register (a forwarded reload); else the `nth`
-;; instruction of the same opcode (`nth`: the earlier new instructions of that opcode in the run; several fused
-;; computations keep their order), else the last of the same opcode (a fused computation keeps the opcode of the
-;; instruction computing its value; the moves around it are glue), else the last writing `ins`'s first destination
-;; register (a pair load of two loads, a fused move), else the first.
-(def xa-be-a64-own-source (ins iv dv nth)
+;; move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
+;; tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
+;; tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+(def xa-be-a64-own-source (ins iv dv nth nt ni)
   (let* ((ds (xa-be-a64-ev-dst-regs ins))
          (kw (if (null ds) -1 (xa-be-a64-own-last-writes (car ds) iv dv (vec-len dv))))
          (kwn (if (or (null ds) (member (car ins) '(mov-rr fmov-dd))) -1
                 (xa-be-a64-own-last-nonmov-writes (car ds) iv dv (vec-len dv))))
-         (km0 (if (pairp (cdr (cdr ins))) (xa-be-a64-own-same-tail ins iv dv (vec-len dv)) -1))
+         (km0a (if (pairp (cdr (cdr ins))) (xa-be-a64-own-nth-same-tail ins iv dv 0 nt) -1))
+         (km0 (cond ((fx>= km0a 0) km0a) ((pairp (cdr (cdr ins))) (xa-be-a64-own-same-tail ins iv dv (vec-len dv))) (t -1)))
          (km
            (cond
              ((fx>= km0 0) km0)
@@ -291677,7 +291738,8 @@ aI U2 ^ !aI0 xA8w
                    (member (car ins) '(add-i sub-i adds-i subs-i add-i12 sub-i12
                                        ldur-x ldr-x ldur-w ldr-w ldur-d ldr-d
                                        ubfm sbfm and-bm orr-bm eor-bm tst-bm)))
-              (xa-be-a64-own-same-imm ins iv dv (vec-len dv)))
+              (let ((kia (xa-be-a64-own-nth-same-imm ins iv dv 0 ni)))
+                (if (fx>= kia 0) kia (xa-be-a64-own-same-imm ins iv dv (vec-len dv)))))
              (t -1)))
          (k0 (xa-be-a64-own-nth-op (car ins) iv dv 0 nth))
          (k (if (fx>= k0 0) k0 (xa-be-a64-own-last-op (car ins) iv dv (vec-len dv)))))
@@ -291696,6 +291758,17 @@ aI U2 ^ !aI0 xA8w
       ((fx>= kw 0) kw)
       (t (at dv 0)))))
 
+;; Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+(def xa-be-a64-own-nth-same-tail (ins iv dv i k)
+  (if (or (fx< k 0) (fx>= i (vec-len dv)))
+    -1
+    (let ((prev (at iv (at dv i))))
+      (cond
+        ((not (and (eq (car prev) (car ins)) (equal (cdr (cdr prev)) (cdr (cdr ins)))))
+         (xa-be-a64-own-nth-same-tail ins iv dv (fx+ i 1) k))
+        ((fx= k 0) (at dv i))
+        (t (xa-be-a64-own-nth-same-tail ins iv dv (fx+ i 1) (fx- k 1)))))))
+
 ;; Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
 (def xa-be-a64-own-same-tail (ins iv dv e)
   (if (fx<= e 0)
@@ -291704,6 +291777,18 @@ aI U2 ^ !aI0 xA8w
       (if (and (eq (car prev) (car ins)) (equal (cdr (cdr prev)) (cdr (cdr ins))))
         (at dv (fx- e 1))
         (xa-be-a64-own-same-tail ins iv dv (fx- e 1))))))
+
+;; Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+(def xa-be-a64-own-nth-same-imm (ins iv dv i k)
+  (if (or (fx< k 0) (fx>= i (vec-len dv)))
+    -1
+    (let ((prev (at iv (at dv i))))
+      (cond
+        ((not (and (eq (car prev) (car ins)) (pairp (cdr (cdr (cdr prev))))
+                   (equal (cdr (cdr (cdr prev))) (cdr (cdr (cdr ins))))))
+         (xa-be-a64-own-nth-same-imm ins iv dv (fx+ i 1) k))
+        ((fx= k 0) (at dv i))
+        (t (xa-be-a64-own-nth-same-imm ins iv dv (fx+ i 1) (fx- k 1)))))))
 
 ;; Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
 (def xa-be-a64-own-same-imm (ins iv dv e)
@@ -432213,7 +432298,10 @@ aI U2 ^ !aI0 xA8w
                      (xa-air-v-op-arg1 (nth 1 das)))
                     (t nil))
                   nil))
-           (cv (if (and (null bv) (null bv2)) (xa-air-r2-s3f-cmp-var op as def-m sw-m m8-m) nil))
+           (cv0 (if (and (null bv) (null bv2)) (xa-air-r2-s3f-cmp-var op as def-m sw-m m8-m) nil))
+           (cv (if (and (not (null cv0))
+                        (or (not is-lh) (let ((cdp (get defb-m cv0))) (and (pairp cdp) (not (fx= (car cdp) b))))))
+                 cv0 nil))
            (tv (cond ((not (null bv)) bv) ((not (null bv2)) bv2) (t cv)))
            (dp (if (null tv) nil (get defb-m tv)))
            (no-s3 (if post-p (and (pairp dp) (not (xa-air-r2-s3f-in-blk-p (get s3e-m tv) (car dp)))) (null (get s3e-m tv))))
@@ -456738,14 +456826,15 @@ aI U2 ^ !aI0 xA8w
                    (xa-air-opt-l-fn-core f1) f1)))
         (cond
           ((xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
-           (xa-air-opt-l-o2-post-pre (xa-air-opt-l-cse-imm64-fn (if cyc (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-l-o2-pre f2)) (xa-air-opt-l-o2-pre f2)))))
+           (let ((f4 (xa-air-opt-l-o2-post-pre (xa-air-opt-l-o2-pre f2))))
+             (xa-air-opt-l-cse-imm64-fn (if cyc (xa-air-opt-l-hoist-imm64-fn f4) f4))))
           (cyc
-           (xa-air-opt-l-o2-post-pre (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn
-             (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))))
+           (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn
+             (xa-air-opt-l-o2-post-pre (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2))))))))
           (t
            (let* ((f2p (if (and (eq f2 f00) (fx= (fxand pm 40) 0)) f2 (xa-air-opt-l-o2-pre f2)))
                   (f2b (if (and (eq f2p f00) (fx= (fxand pm 8) 0)) f2p (xa-air-opt-bw-fn f2p))))
-             (xa-air-opt-l-o2-post-pre (xa-air-opt-l-cse-imm64-fn f2b)))))))))
+             (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-o2-post-pre f2b)))))))))
 
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
 ;; (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
