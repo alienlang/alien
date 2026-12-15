@@ -1822,39 +1822,52 @@ fun xaAirRaLxFitsAllP(occ: Any?, rs: Any?): Any? {
 // First register of index list `cands` other than `q` that occupant `v` (ranges `vrs`, clobber mask `vcm`) fits for its
 // whole life, restricted to the registers set in `used` when `used-only` (taking no new callee-saved register); -1 if
 // none.
-fun xaAirRaLxRelocPick(cands: Any?, q: Any?, v: Any?, vrs: Any?, vcm: Any?, active: Any?, pm: Any?, used: Any?, usedOnly: Any?): Any? {
+// Single-pass typed relocation target picker: returns first matching `used` reg immediately, else first matching unused reg (or -1).
+// When `used-only` is non-nil, only considers `used` regs (exact match for caller `xa_air_ra_live.aln`).
+fun xaAirRaLxRelocPick(cands: Any?, q: Long, vs: Long, vrs: Any?, vcm: Long, active: Any?, pm: Any?, used: Long, usedOnly: Any?, bestU: Long): Long {
     if (cands == null) {
-        return -1L
+        return bestU
     } else {
         val r = cands.first
-        if (!(r == q) &&
-            (vcm and (1L shl r)) == 0L &&
-            (!(usedOnly != null) || !((used and (1L shl r)) == 0L)) &&
-            pm[r.toInt()] < v[2] &&
-            (xaAirRaLxFitsAllP(active[r.toInt()], vrs)) != null) {
-            return r
+        val bit = 1L shl r
+        if (r == q || !((vcm and bit) == 0L)) {
+            return xaAirRaLxRelocPick(cands.second, q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
         } else {
-            return xaAirRaLxRelocPick(cands.second, q, v, vrs, vcm, active, pm, used, usedOnly)
+            val isU = !((used and bit) == 0L)
+            when {
+                isU != null -> {
+                    if (pm[r.toInt()] < vs && (xaAirRaLxFitsAllP(active[r.toInt()], vrs)) != null) {
+                        return r
+                    } else {
+                        return xaAirRaLxRelocPick(cands.second, q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
+                    }
+                }
+                (usedOnly != null || bestU >= 0L) -> {
+                    return xaAirRaLxRelocPick(cands.second, q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
+                }
+                (pm[r.toInt()] < vs && (xaAirRaLxFitsAllP(active[r.toInt()], vrs)) != null) -> {
+                    return xaAirRaLxRelocPick(cands.second, q, vs, vrs, vcm, active, pm, used, usedOnly, r)
+                }
+                else -> {
+                    return xaAirRaLxRelocPick(cands.second, q, vs, vrs, vcm, active, pm, used, usedOnly, bestU)
+                }
+            }
         }
     }
 }
 
 // Read-only relocation target search taking `active` and `pm` directly.
-private fun xaAirRaLxRelocTargetU(ent: Any?, q: Any?, cx: Any?, active: Any?, pm: Any?, used: Long): Long {
+private fun xaAirRaLxRelocTargetU(ent: Any?, q: Long, cx: Any?, active: Any?, pm: Any?, used: Long): Long {
     val v = ent.second.second
+    val vs = v[2]
     val code = xaAirRaLxCandCode(v, cx[3])
-    if (code == null || v[2] < 0L) {
+    if (code == null || vs < 0L) {
         return -1L
     } else {
         val vc = cx[6][code.toInt()]
         val vrs = ent.second.first
         val vcm = if (code == 1L && cx[13].containsKey(xaAirRaIvClass(v))) xaAirRaLxClobMask(v, cx) or cx[7][0] else xaAirRaLxClobMask(v, cx)
-        val r = xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, true)
-        if (r >= 0L) {
-            return r
-        } else {
-            return xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, null)
-        }
+        return xaAirRaLxRelocPick(vc, q, vs, vrs, vcm, active, pm, used, null, -1L)
     }
 }
 

@@ -6140,7 +6140,18 @@ xa_air_ra_lx_reloc_fixed(Fi, Rs, S, Cx, Active, Pm, Used) ->
                                 true -> (xa_air_ra_lx_clob_mask(V, Cx) bor al_at(al_at(Cx, 7), 0));
                                 false -> xa_air_ra_lx_clob_mask(V, Cx)
                             end,
-                            R = xa_air_ra_lx_reloc_pick(Vc, Fi, V, Vrs, Vcm, Active, Pm, (Used bor al_at(Cx, 10)), true),
+                            R = xa_air_ra_lx_reloc_pick(
+                                Vc,
+                                Fi,
+                                al_at(V, 2),
+                                Vrs,
+                                Vcm,
+                                Active,
+                                Pm,
+                                (Used bor al_at(Cx, 10)),
+                                true,
+                                -1
+                            ),
                             case (R >= 0) of
                                 true -> [Fi, Ent, R];
                                 false -> nil

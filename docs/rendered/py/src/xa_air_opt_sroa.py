@@ -3944,7 +3944,9 @@ def xa_air_opt_dp_keep_ptr_inv2(ptr_m):
 
 # Track immutable string/packed-vec length (`lv:`/`ls3:`/`lb:`/`lb8:`/`lbv:`), derived bounds (`ubv:`/`ub8v:`), and `ak:`.
 def xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m):
-    if (al_equal(dty, "val") and
+    pm_nonempty = al_bool((al_len(ptr_m) > 0))
+    if (al_truthy(pm_nonempty) and
+        al_equal(dty, "val") and
         al_equal(op, "l.fix.word") and
         pairp(args) and
         al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
@@ -3962,10 +3964,11 @@ def xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m):
         al_eq(xa_air_v_op_tag(head(tail(args))), sym("var")) and
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))):
         v = xa_air_v_op_arg1(head(tail(args)))
-        rv = xa_air_opt_dp_ref_get(v, ptr_m)
+        rv = (xa_air_opt_dp_ref_get(v, ptr_m) if al_truthy(pm_nonempty) else v)
         off = xa_air_v_op_arg1(nth(2, args))
         if (al_truthy(xa_air_opt_licm_vec_len_args_p(args, valtbl)) or
-            (al_equal(off, 3) and
+            (al_truthy(pm_nonempty) and
+                al_equal(off, 3) and
                 ((("s104:" + v) in ptr_m) or
                     (("s104:" + rv) in ptr_m) or
                     (("pv:" + v) in ptr_m) or
@@ -3975,13 +3978,17 @@ def xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m):
             return map_put(map_put(ptr_m, ("lv:" + d0), rv), ("lb:" + d0), cons(rv, 0))
         else:
             return ptr_m
-    elif (al_equal(op, "l.val.bits") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
+    elif (al_truthy(pm_nonempty) and
+        al_equal(op, "l.val.bits") and
+        pairp(args) and
+        al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
         h = ptr_m.get(("lbv:" + xa_air_v_op_arg1(head(args))))
         if (h is None):
             return ptr_m
         else:
             return map_put(ptr_m, ("lb8:" + d0), h)
-    elif (al_equal(op, "l.shl") and
+    elif (al_truthy(pm_nonempty) and
+        al_equal(op, "l.shl") and
         pairp(args) and
         pairp(tail(args)) and
         al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
@@ -3991,7 +3998,8 @@ def xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m):
             return ptr_m
         else:
             return map_put(map_put(ptr_m, ("ls3:" + d0), rv), ("lb8:" + d0), cons(rv, 0))
-    elif (al_equal(op, "l.sar") and
+    elif (al_truthy(pm_nonempty) and
+        al_equal(op, "l.sar") and
         pairp(args) and
         pairp(tail(args)) and
         al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
@@ -4016,9 +4024,9 @@ def xa_air_opt_dp_track_rel(d0, dty, op, args, valtbl, ptr_m):
             bn = head(v0)
             d = ((0 - tail(v0)) if al_truthy(sub_p) else tail(v0))
             p1 = (map_put(ptr_m, ("ak:" + d0), cons(bn, d)) if ((d >= 1) and (d <= 64)) else ptr_m)
-            lv = ptr_m.get(("lv:" + bn))
-            ls3 = ptr_m.get(("ls3:" + bn))
-            ub = ptr_m.get(("ubv:" + bn))
+            lv = (ptr_m.get(("lv:" + bn)) if al_truthy(pm_nonempty) else None)
+            ls3 = (ptr_m.get(("ls3:" + bn)) if al_truthy(pm_nonempty) else None)
+            ub = (ptr_m.get(("ubv:" + bn)) if al_truthy(pm_nonempty) else None)
             p2 = (
                 map_put(p1, ("lb:" + d0), cons(lv, (0 - d)))
                 if ((not (lv is None)) and (d >= -64) and (d <= 0))
