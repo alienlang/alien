@@ -418,13 +418,15 @@
   ;; Truncates s to at most max-len bytes, appending suffix when truncation occurs and suffix fits; the cut backs
   ;; off to a UTF-8 code point boundary so the result never ends in a partial character.
   (def trunc ((s str) max-len (suffix str)) -> str
-    (let ((ns (len s))
-          (nsuf (len suffix)))
-      (cond
-        ((<= max-len 0) "")
-        ((<= ns max-len) s)
-        ((<= nsuf max-len) (cat (sub s 0 (utf8-cut s (fx- max-len nsuf))) suffix))
-        (t (sub s 0 (utf8-cut s max-len))))))
+    (if (not (exact-int-p max-len))
+      (error "str/trunc: max-len must be an integer")
+      (let ((ns (len s))
+            (nsuf (len suffix)))
+        (cond
+          ((<= max-len 0) "")
+          ((<= ns max-len) s)
+          ((<= nsuf max-len) (cat (sub s 0 (utf8-cut s (fx- max-len nsuf))) suffix))
+          (t (sub s 0 (utf8-cut s max-len)))))))
 
   ;; Groups an unsigned digit string into 3-digit comma chunks from right to left.
   (def- comma-groups ((d str) (end i64) (acc StrList)) -> StrList

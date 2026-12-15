@@ -559,8 +559,21 @@
           (cons "dec-pow(1.00001 with 15000 trailing zeros, 1.5) succeeds with Python parity"
                 (ok-sci (d/dec-pow ctx x-pow-tz y-half) "1.000015000037499937500234374")))))
 
+;; M11: dec-to-plain enforces the 64 MiB runtime string ceiling even when DecLimits.max-chars > 67108864.
+(def- m11-checks () -> (list (pair str bool))
+  (let* ((lim (d/dec-limits 100 100 1073741824))
+         (big-pos (match (d/dec-parse-exact lim "1e70000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (big-neg (match (d/dec-parse-exact lim "1e-70000000") ((r/Ok v) v) ((r/Err _e) (d/dec-zero))))
+         (small (match (d/dec-parse-exact lim "123.45") ((r/Ok v) v) ((r/Err _e) (d/dec-zero)))))
+    (list (cons "dec-to-plain rejects 70M positive exponent past 64 MiB ceiling"
+                (match (d/dec-to-plain lim big-pos) ((r/Ok _) nil) ((r/Err m) (fx>= (string-find m "too long" 0) 0))))
+          (cons "dec-to-plain rejects 70M negative exponent past 64 MiB ceiling"
+                (match (d/dec-to-plain lim big-neg) ((r/Ok _) nil) ((r/Err m) (fx>= (string-find m "too long" 0) 0))))
+          (cons "dec-to-plain formats valid decimal normally"
+                (match (d/dec-to-plain lim small) ((r/Ok s) (equal s "123.45")) ((r/Err _) nil))))))
+
 ;; The finding identifiers in order.
-(def- ids () -> (list str) (list "C1" "C2" "C3" "H1" "H2" "H3" "H4" "H5" "H6" "H7" "M1" "M2" "M3" "M4" "M5" "M6" "M7" "M8" "M9" "M10"))
+(def- ids () -> (list str) (list "C1" "C2" "C3" "H1" "H2" "H3" "H4" "H5" "H6" "H7" "M1" "M2" "M3" "M4" "M5" "M6" "M7" "M8" "M9" "M10" "M11"))
 
 ;; The checks of one finding.
 (def- group ((id str)) -> (list (pair str bool))
@@ -568,7 +581,8 @@
         ((equal id "H2") (h2-checks)) ((equal id "H3") (h3-checks)) ((equal id "H4") (h4-checks)) ((equal id "H5") (h5-checks))
         ((equal id "H6") (h6-checks)) ((equal id "H7") (h7-checks)) ((equal id "M1") (m1-checks)) ((equal id "M2") (m2-checks))
         ((equal id "M3") (m3-checks)) ((equal id "M4") (m4-checks)) ((equal id "M5") (m5-checks)) ((equal id "M6") (m6-checks))
-        ((equal id "M7") (m7-checks)) ((equal id "M8") (m8-checks)) ((equal id "M9") (m9-checks)) ((equal id "M10") (m10-checks)) (t nil)))
+        ((equal id "M7") (m7-checks)) ((equal id "M8") (m8-checks)) ((equal id "M9") (m9-checks)) ((equal id "M10") (m10-checks))
+        ((equal id "M11") (m11-checks)) (t nil)))
 
 ;; Runs one finding's group under xa-try with a time bound; returns the number of failures.
 (def- run-group ((id str) (bound-ms i64)) -> i64 (!io !try)
