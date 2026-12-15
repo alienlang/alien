@@ -252,3 +252,21 @@
         (t (progn (ffi-write-i32 out 0 (fx+ b3 b7)) b7))))
     -1))
 (export-c "w4e_r16_stretch" w4e-r16-stretch ((p c-ptr) (out c-ptr) (n i32)) -> i64)
+
+;; 19-20. Nonlocal forwarding (review reproducers): a nested loop whose inner accumulator is seeded by the outer one,
+;; and a scan whose loop recurses from the join of a side-effect diamond. Both need the interval analysis to re-queue a
+;; block fed by a value defined outside the forwarding edge's source. Tier 1.
+(def- w4e-in7 ((p int) (j i64) (m i64) (s i64)) -> i64 (!ffi)
+  (if (fx>= j m) s (w4e-in7 p (fx+ j 1) m (fx+ s (ffi-read-u8 p j)))))
+(def- w4e-out7 ((p int) (k i64) (m i64) (acc i64)) -> i64 (!ffi)
+  (if (fx>= k m) acc (w4e-out7 p (fx+ k 1) m (w4e-in7 p 0 m acc))))
+(def w4e-nest-sum ((p int) (m i64)) -> i64 (!ffi) (if (and (> p 0) (fx>= m 0) (fx<= m 64)) (w4e-out7 p 0 m 0) -1))
+(export-c "w4e_nest_sum" w4e-nest-sum ((p c-ptr) (m i32)) -> i64)
+(def- w4e-g1 ((p int) (i i64) (acc i64)) -> i64 (!ffi)
+  (let ((b (ffi-read-u8 p i)))
+    (if (fx= b 0) acc
+      (let ((x (fx+ acc b)))
+        (if (fx> b 200) (ffi-write-u8 p 0 7) 0)
+        (w4e-g1 p i x)))))
+(def w4e-scan ((p int)) -> i64 (!ffi) (if (> p 0) (w4e-g1 p 0 0) -1))
+(export-c "w4e_scan" w4e-scan ((p c-ptr)) -> i64)

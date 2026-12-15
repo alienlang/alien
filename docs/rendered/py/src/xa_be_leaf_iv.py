@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 258 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3611,9 +3611,10 @@ def xa_be_leaf_iv_ef_drop(ef, ks):
 
 # Blocks to revisit after block b changed: CFG successors, dominator children (inheriting env/imp from b), readers
 # of only the keys `ck` whose stored `vals`/`bc` entry actually changed (preventing O(V^2) wakeups from unchanged
-# `l.val.bits`/`h.refine` aliases), and the targets of every edge passing such a key as an argument: a reader whose own
-# state is unchanged (a latch forwarding a rotated loop parameter `(jump h b a)`) would otherwise never re-queue the
-# parameter it feeds, leaving the stored state short of a fixpoint.
+# `l.val.bits`/`h.refine` aliases), and the blocks into which some edge forwards such a key defined outside the edge's
+# source (`ktgts`): that source (a latch forwarding rotated header parameters, `(jump h b a)`, a preheader forwarding an
+# outer parameter) has no state of its own that changes, so it would otherwise never re-queue the target, leaving the
+# stored state short of a fixpoint.
 def xa_be_leaf_iv_dependents_ck(st, b, ck):
     cfg = st.get("cfg")
     s1 = xa_be_leaf_iv_ref_tgts(xa_be_leaf_iv_succs(cfg, b), None)
@@ -3621,37 +3622,72 @@ def xa_be_leaf_iv_dependents_ck(st, b, ck):
     kids = st.get("kids")
     return xa_append_fast((kids.get(b) if (b in kids) else None), s2)
 
-# acc plus the target of every edge passing a name congruent to a key of ck (the precomputed `ktgts` index).
+# acc plus every block indexed (`ktgts`) under a key of ck (changed keys are canonical: parameters by name, facts by
+# their destination, and alias instructions record no facts).
 def xa_be_leaf_iv_arg_tgts(st, ck, acc):
+    kt = st.get("ktgts")
+    if al_num_eq(al_len(kt), 0):
+        return acc
+    else:
+        return xa_be_leaf_iv_arg_tgts_k(kt, ck, acc)
+
+def xa_be_leaf_iv_arg_tgts_k(kt, ck, acc):
     if (ck is None):
         return acc
     else:
-        k = xa_be_leaf_iv_ckey(st.get("cfg"), head(ck))
-        kt = st.get("ktgts")
-        return xa_be_leaf_iv_arg_tgts(st, tail(ck), (xa_append_fast(kt.get(k), acc) if (k in kt) else acc))
+        return xa_be_leaf_iv_arg_tgts_k(kt, tail(ck), (xa_append_fast(kt.get(head(ck)), acc) if (head(ck) in kt) else acc))
 
-# Map every key passed as a `var` edge argument to the targets of the edges passing it (blocks 0..nb-1).
-def xa_be_leaf_iv_ktgts(cfg, b, nb, acc):
-    if (b >= nb):
+# Nonlocal edge-forwarding index: for every reachable block t with parameters (in RPO rpo, positions pos) and every
+# reachable incoming edge (src slot args), each `var` argument whose congruence key k (`xa-be-leaf-iv-ckey`, so
+# `h.refine` / `l.val.bits` aliases share their source's key) is defined outside src maps k to t. A value defined in
+# src changes only with src's own facts, whose change re-queues src's successors; a nonlocal value (a dominator's,
+# an outer loop header's parameter, a body value forwarded by a separate latch, a rotated header parameter) can grow
+# while src's own state stays unchanged, so t must be re-queued directly. A back edge passing a parameter straight
+# back into its own slot adds nothing and is skipped.
+def xa_be_leaf_iv_ktgts(cfg, pos, rpo, acc):
+    if (rpo is None):
         return acc
     else:
-        return xa_be_leaf_iv_ktgts(cfg, al_wrap((b + 1)), nb, xa_be_leaf_iv_ktgts_rs(cfg, xa_be_leaf_iv_succs(cfg, b), acc))
+        tb = head(rpo)
+        ps = xa_air_blk_params(xa_air_v_blk_at(cfg.get("blks"), tb))
+        return xa_be_leaf_iv_ktgts(cfg, pos, tail(rpo), (
+            acc
+            if (ps is None)
+            else xa_be_leaf_iv_ktgts_rs(cfg, pos, tb, ps, xa_be_leaf_iv_preds(cfg, tb), acc)
+        ))
 
-def xa_be_leaf_iv_ktgts_rs(cfg, rs, acc):
+def xa_be_leaf_iv_ktgts_rs(cfg, pos, tb, ps, rs, acc):
     if (rs is None):
         return acc
+    elif (nth(0, head(rs)) in pos):
+        return xa_be_leaf_iv_ktgts_rs(cfg, pos, tb, ps, tail(rs), xa_be_leaf_iv_ktgts_as(cfg, nth(0, head(rs)), tb, nth(2, head(rs)), ps, acc))
     else:
-        return xa_be_leaf_iv_ktgts_rs(cfg, tail(rs), xa_be_leaf_iv_ktgts_as(cfg, nth(2, head(rs)), nth(1, head(rs)), acc))
+        return xa_be_leaf_iv_ktgts_rs(cfg, pos, tb, ps, tail(rs), acc)
 
-def xa_be_leaf_iv_ktgts_as(cfg, as_, tgt, acc):
-    if (as_ is None):
+def xa_be_leaf_iv_ktgts_as(cfg, src, tb, as_, ps, acc):
+    if ((as_ is None) or (ps is None)):
         return acc
-    elif (pairp(head(as_)) and al_eq(head(head(as_)), sym("var")) and stringp(nth(1, head(as_)))):
-        k = xa_be_leaf_iv_ckey(cfg, nth(1, head(as_)))
-        cur = (acc.get(k) if (k in acc) else None)
-        return xa_be_leaf_iv_ktgts_as(cfg, tail(as_), tgt, (acc if al_truthy(member(tgt, cur)) else map_put(acc, k, cons(tgt, cur))))
     else:
-        return xa_be_leaf_iv_ktgts_as(cfg, tail(as_), tgt, acc)
+        o = head(as_)
+        k = (
+            xa_be_leaf_iv_ckey(cfg, nth(1, o))
+            if (pairp(o) and al_eq(head(o), sym("var")) and stringp(nth(1, o)))
+            else None
+        )
+        d = (xa_be_leaf_iv_def_blk(cfg, k) if al_truthy(k) else src)
+        cur = (acc.get(k) if (al_truthy(k) and (k in acc)) else None)
+        add = (
+            (
+                al_bool((not al_num_eq(d, src))) and
+                (
+                    al_bool((not (al_num_eq(d, tb) and al_equal(k, xa_air_v_param_name(head(ps)))))) and
+                    al_bool((not (pairp(cur) and al_num_eq(head(cur), tb))))
+                )
+            )
+            if al_truthy(k)
+            else None
+        )
+        return xa_be_leaf_iv_ktgts_as(cfg, src, tb, tail(as_), tail(ps), (map_put(acc, k, cons(tb, cur)) if al_truthy(add) else acc))
 
 # Targets of successor refs rs.
 def xa_be_leaf_iv_ref_tgts(rs, acc):
@@ -3941,6 +3977,7 @@ def xa_be_leaf_iv_analyze(fn, seeds):
             cap = al_wrap((nb * al_wrap((al_wrap((7 * xa_be_leaf_iv_nparams(cfg.get("blks"), 0, nb, 0))) + 1))))
             ips = xa_be_leaf_iv_imp_seed_ps(cfg, seeds)
             ins = xa_be_leaf_iv_imp_seed_ns(cfg, ips)
+            lps = xa_be_leaf_iv_loops(cfg, rpo, idom, {})
             st0 = xa_be_leaf_iv_puts({}, [
                 "cfg",
                 cfg,
@@ -3953,13 +3990,13 @@ def xa_be_leaf_iv_analyze(fn, seeds):
                 "seeds",
                 seeds,
                 "loops",
-                xa_be_leaf_iv_loops(cfg, rpo, idom, {}),
+                lps,
                 "um",
                 {},
                 "kuses",
                 xa_be_leaf_iv_kuses(cfg, map_keys(cfg.get("uses")), cfg.get("uses"), {}),
                 "ktgts",
-                xa_be_leaf_iv_ktgts(cfg, 0, nb, {}),
+                xa_be_leaf_iv_ktgts(cfg, pos, rpo, {}),
                 "kids",
                 xa_be_leaf_iv_kids(rpo, idom, {}),
                 "imp-ps",
