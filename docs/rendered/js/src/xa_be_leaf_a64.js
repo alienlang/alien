@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 93 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -420,6 +420,18 @@ function xaBeA64LeafUMins(ins, s, amask, mo) {
     {
       return xaBeA64LeafXfer(ins, s, 3n, null, [2n], null, sym("g"), null, 0n, amask);
     }
+    case sym("v-movi0"):
+    {
+      return xaBeA64LeafXfer(ins, s, 2n, null, null, null, sym("f"), null, 0n, amask);
+    }
+    case sym("fmov-di"):
+    {
+      if ((numberp(nth(2n, ins)) && (nth(2n, ins) >= 0n) && (nth(2n, ins) <= 255n))) {
+        return xaBeA64LeafXfer(ins, s, 3n, null, null, null, sym("f"), null, 0n, amask);
+      } else {
+        return sym("fail");
+      }
+    }
     case sym("fcmp-d"):
     {
       return xaBeA64LeafXfer(ins, s, 3n, null, [1n, 2n], null, null, null, 15n, amask);
@@ -443,17 +455,59 @@ function xaBeA64LeafUMins(ins, s, amask, mo) {
 }
 
 /**
- * Handle `[x29, #off]` private RA spill slots (negative, inside `[lo, hi)`) and Wave 4A-3 read-only caller-stack loads
- * `[x29, #16 + slot]` (positive, declared in `stk-desc`); returns `'none` when ins does not use base x29.
+ * Handle `[x29, #off]` private RA spill slots (`[-256, 0)` inside `[lo, hi)`), deep SP-relative private RA spill
+ * slots `[sp, #uoff]` (`off = uoff - ra-s < -256` inside `[lo, hi)` when `256 < ra-s <= 4080`), and Wave 4A-3
+ * read-only caller-stack loads `[x29, #16 + slot]` (positive, declared in `stk-desc`); returns `'none` otherwise.
  */
 function xaBeA64LeafFpXfer(ins, s, amask, mo) {
   const op = head(ins);
-  if ((!(vecp(mo) && (xaListLen(ins) === 4n) && al_equal(nth(2n, ins), 29n) && numberp(nth(3n, ins))))) {
+  if ((!(vecp(mo) &&
+    (xaListLen(ins) === 4n) &&
+    numberp(nth(3n, ins)) &&
+    (al_equal(nth(2n, ins), 29n) || al_equal(nth(2n, ins), 31n))))) {
     return sym("none");
+  } else if (al_equal(nth(2n, ins), 31n)) {
+    const raS = ((al_len(mo) > 4n) ? al_vec_ref(mo, 4n) : 0n);
+    const uoff = nth(3n, ins);
+    const off = al_wrap((uoff - raS));
+    if (((raS > 256n) &&
+      (raS <= 4080n) &&
+      (uoff >= 0n) &&
+      (uoff <= 4080n) &&
+      ((uoff & 7n) === 0n) &&
+      (off < -256n) &&
+      (off >= al_vec_ref(mo, 1n)) &&
+      (al_wrap((off + 8n)) <= al_vec_ref(mo, 2n)))) {
+      switch (op) {
+        case sym("ldr-x"):
+        {
+          return xaBeA64LeafXfer(ins, s, 4n, null, null, null, sym("g"), null, 0n, amask);
+        }
+        case sym("str-x"):
+        {
+          return xaBeA64LeafXfer(ins, s, 4n, [1n], null, true, null, null, 0n, amask);
+        }
+        case sym("ldr-d"):
+        {
+          return xaBeA64LeafXfer(ins, s, 4n, null, null, null, sym("f"), null, 0n, amask);
+        }
+        case sym("str-d"):
+        {
+          return xaBeA64LeafXfer(ins, s, 4n, null, [1n], null, null, null, 0n, amask);
+        }
+        default:
+        {
+          return sym("fail");
+        }
+      }
+    } else {
+      return sym("fail");
+    }
   } else {
     const off = nth(3n, ins);
     if ((off < 0n)) {
       if ((((off & 7n) === 0n) &&
+        (off >= -256n) &&
         (off >= al_vec_ref(mo, 1n)) &&
         (al_wrap((off + 8n)) <= al_vec_ref(mo, 2n)))) {
         switch (op) {
@@ -1007,12 +1061,12 @@ function xaBeA64LeafOrRegs(rs, acc) {
 /**
  * Strip the RA-emitted frame of a framed AArch64 clone body: `stp-pre 29 30 31 -2; mov-rr 29 31; [sub-i 31 31 S];
  * [stur-x 31 29 -8]` at entry and `mov-rr 31 29; ldp-post 29 30 31 2; ret` -> `ret` at every exit. Scans actual
- * negative `[x29, #off]` spill accesses to compute `#(body h spill-bytes)` (`h = 8`, `spill-bytes = -8 - min-neg`
- * when negative slots exist, else `h = 0, spill-bytes = 0`), or `'fail`.
+ * negative `[x29, #off]` and deep SP-relative `[sp, #uoff]` spill accesses to compute `#(body h spill-bytes S)`
+ * (`h = 8`, `spill-bytes = -8 - min-neg` when negative slots exist, else `h = 0, spill-bytes = 0`), or `'fail`.
  */
 function xaBeA64LeafRaUnframe(xs) {
   if ((!(pairp(xs) && al_equal(head(xs), [sym("stp-pre"), 29n, 30n, 31n, -2n])))) {
-    return [xs, 0n, 0n];
+    return [xs, 0n, 0n, 0n];
   } else if ((!(pairp(tail(xs)) && al_equal(nth(1n, xs), [sym("mov-rr"), 29n, 31n])))) {
     return sym("fail");
   } else {
@@ -1030,13 +1084,13 @@ function xaBeA64LeafRaUnframe(xs) {
     const r2 = ((s > 0n) ? tail(r1) : r1);
     const r3 = ((pairp(r2) && al_equal(head(r2), [sym("stur-x"), 31n, 29n, -8n])) ? tail(r2) : r2);
     const body = xaBeA64LeafUnframeExits(r3, null);
-    const mneg = xaBeA64LeafMinNegFp(body, 0n);
-    if (((!((s & 15n) === 0n)) || (s > 2048n) || al_eq(mneg, sym("bad")))) {
+    const mneg = xaBeA64LeafMinNegFpS(body, s, 0n);
+    if (((!((s & 15n) === 0n)) || (s > 4080n) || al_eq(mneg, sym("bad")))) {
       return sym("fail");
     } else if ((mneg < 0n)) {
-      return [body, 8n, al_wrap((-8n - mneg))];
+      return [body, 8n, al_wrap((-8n - mneg)), s];
     } else {
-      return [body, 0n, 0n];
+      return [body, 0n, 0n, s];
     }
   }
 }
@@ -1056,8 +1110,11 @@ function xaBeA64LeafUnframeExits(xs, acc) {
   }
 }
 
-/** Minimum negative `[x29, #off]` offset used in xs (0 if none, `'bad` on misaligned or header slot `-8`). */
-function xaBeA64LeafMinNegFp(xs, mn) {
+/**
+ * Minimum negative `[x29, #off]` (or deep SP-relative `[sp, #uoff]` mapped via `uoff - ra-s`) spill offset used in xs
+ * (0 if none, `'bad` on misaligned, header slot `-8`, or out-of-range offsets).
+ */
+function xaBeA64LeafMinNegFpS(xs, raS, mn) {
   if ((xs === null)) {
     return mn;
   } else {
@@ -1068,49 +1125,149 @@ function xaBeA64LeafMinNegFp(xs, mn) {
       numberp(nth(3n, ins)) &&
       (nth(3n, ins) < 0n))) {
       const off = nth(3n, ins);
-      if (((!((off & 7n) === 0n)) || (off > -16n) || (off < -256n))) {
+      if (((!((off & 7n) === 0n)) ||
+        (off > -16n) ||
+        (off < -256n) ||
+        ((raS > 0n) && (off < al_wrap((0n - raS)))))) {
         return sym("bad");
       } else {
-        return xaBeA64LeafMinNegFp(tail(xs), ((off < mn) ? off : mn));
+        return xaBeA64LeafMinNegFpS(tail(xs), raS, ((off < mn) ? off : mn));
+      }
+    } else if ((al_truthy(xaBeX64LeafInP(op, [sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")])) &&
+      al_equal(nth(2n, ins), 31n))) {
+      const uoff = nth(3n, ins);
+      if ((!((raS > 256n) &&
+        (raS <= 4080n) &&
+        numberp(uoff) &&
+        (uoff >= 0n) &&
+        (uoff < raS) &&
+        ((uoff & 7n) === 0n)))) {
+        return sym("bad");
+      } else {
+        const off = al_wrap((uoff - raS));
+        if (((off >= -256n) || (off < -4080n))) {
+          return sym("bad");
+        } else {
+          return xaBeA64LeafMinNegFpS(tail(xs), raS, ((off < mn) ? off : mn));
+        }
       }
     } else {
-      return xaBeA64LeafMinNegFp(tail(xs), mn);
+      return xaBeA64LeafMinNegFpS(tail(xs), raS, mn);
     }
   }
 }
 
-/** Remap ONLY negative private `[x29, #off]` RA spill slots by `delta`; positive `[x29, #16+slot]` loads stay intact. */
-function xaBeA64LeafRemapSpills(xs, delta, acc) {
+/** Wrapper preserving the 2-argument signature when no SP-relative frame size is supplied. */
+function xaBeA64LeafMinNegFp(xs, mn) {
+  return xaBeA64LeafMinNegFpS(xs, 0n, mn);
+}
+
+/** Map between unscaled `[x29, #off]` and scaled `[sp, #uoff]` 8-byte spill opcodes. */
+function xaBeA64LeafSpOp(op) {
+  switch (op) {
+    case sym("ldur-x"):
+    {
+      return sym("ldr-x");
+    }
+    case sym("stur-x"):
+    {
+      return sym("str-x");
+    }
+    case sym("ldur-d"):
+    {
+      return sym("ldr-d");
+    }
+    default:
+    {
+      return sym("str-d");
+    }
+  }
+}
+
+function xaBeA64LeafFpOp(op) {
+  switch (op) {
+    case sym("ldr-x"):
+    {
+      return sym("ldur-x");
+    }
+    case sym("str-x"):
+    {
+      return sym("stur-x");
+    }
+    case sym("ldr-d"):
+    {
+      return sym("ldur-d");
+    }
+    default:
+    {
+      return sym("stur-d");
+    }
+  }
+}
+
+/**
+ * Remap ONLY private RA spill slots (negative `[x29, #off]` and deep `[sp, #uoff]` under RA frame `ra-s`) by `delta`
+ * into the final frame of size `new-n`: offsets in `[-256, 0)` stay `ldur`/`stur` via `x29`, offsets `< -256` use
+ * scaled `ldr`/`str` via `sp` (`uoff = new-n + new-off`). Positive `[x29, #16+slot]` loads stay intact.
+ */
+function xaBeA64LeafRemapSpills(xs, delta, raS, newN, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
     const ins = head(xs);
     const op = (pairp(ins) ? head(ins) : null);
-    return xaBeA64LeafRemapSpills(tail(xs), delta, cons(
-      (
-        (al_truthy(xaBeX64LeafInP(op, [sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")])) &&
-          al_equal(nth(2n, ins), 29n) &&
-          numberp(nth(3n, ins)) &&
-          (nth(3n, ins) < 0n))
-          ? [op, nth(1n, ins), 29n, al_wrap((nth(3n, ins) + delta))]
-          : ins
-      ),
+    return xaBeA64LeafRemapSpills(tail(xs), delta, raS, newN, cons(
+      ((al_truthy(xaBeX64LeafInP(op, [sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")])) &&
+        al_equal(nth(2n, ins), 29n) &&
+        numberp(nth(3n, ins)) &&
+        (nth(3n, ins) < 0n)) ? (() => {
+        const noff = al_wrap((nth(3n, ins) + delta));
+        if ((noff >= -256n)) {
+          return [op, nth(1n, ins), 29n, noff];
+        } else {
+          return [xaBeA64LeafSpOp(op), nth(1n, ins), 31n, al_wrap((newN + noff))];
+        }
+      })() : (((raS > 256n) &&
+        al_truthy(xaBeX64LeafInP(op, [sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")])) &&
+        al_equal(nth(2n, ins), 31n) &&
+        numberp(nth(3n, ins))) ? (() => {
+        const noff = al_wrap((al_wrap((nth(3n, ins) - raS)) + delta));
+        if ((noff >= -256n)) {
+          return [xaBeA64LeafFpOp(op), nth(1n, ins), 29n, noff];
+        } else {
+          return [op, nth(1n, ins), 31n, al_wrap((newN + noff))];
+        }
+      })() : ins)),
       acc
     ));
   }
 }
 
-/** True when AArch64 MIR list xs references private slot `[x29, #off]`. */
+/**
+ * True when AArch64 MIR list xs references private slot `off` (negative `[x29, #off]`, or conservatively any deep
+ * SP-relative spill when `off < -256`).
+ */
 function xaBeA64LeafUsesFpOffP(xs, off) {
   if ((xs === null)) {
     return null;
   } else if (al_truthy((() => {
     const ins = head(xs);
     const op = (pairp(ins) ? head(ins) : null);
-    return (
-      al_truthy(xaBeX64LeafInP(op, [sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")]))
-        ? (al_equal(nth(2n, ins), 29n) && al_equal(nth(3n, ins), off))
-        : null
+    return al_or(
+      (
+        al_truthy(xaBeX64LeafInP(op, [sym("ldur-x"), sym("stur-x"), sym("ldur-d"), sym("stur-d")]))
+          ? (al_equal(nth(2n, ins), 29n) && al_equal(nth(3n, ins), off))
+          : null
+      ),
+      () => (
+        (off < -256n)
+          ? (
+            al_truthy(xaBeX64LeafInP(op, [sym("ldr-x"), sym("str-x"), sym("ldr-d"), sym("str-d")]))
+              ? al_equal(nth(2n, ins), 31n)
+              : null
+          )
+          : null
+      )
     );
   })())) {
     return true;
@@ -1121,7 +1278,7 @@ function xaBeA64LeafUsesFpOffP(xs, off) {
 
 /**
  * AArch64 MIR clone of a unified leaf body with optional RA spill unframing and Wave 4A-3 `stk-desc`:
- * returns `#(body tier used-cs spill h)` or nil.
+ * returns `#(body tier used-cs spill h ra-s)` or nil.
  */
 function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, stkDesc) {
   const bail = xaBeLeafBailLbl(cSym);
@@ -1136,11 +1293,12 @@ function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP,
       ? sym("fail")
       : xaBeA64LeafStripMv(xaBeA64LeafStackTail(rest0), null)
   );
-  const uf = (al_eq(bodyRaw, sym("fail")) ? sym("fail") : ((al_truthy(spillP) || al_truthy(stkP)) ? xaBeA64LeafRaUnframe(bodyRaw) : [bodyRaw, 0n, 0n]));
+  const uf = (al_eq(bodyRaw, sym("fail")) ? sym("fail") : ((al_truthy(spillP) || al_truthy(stkP)) ? xaBeA64LeafRaUnframe(bodyRaw) : [bodyRaw, 0n, 0n, 0n]));
   const rest = (al_eq(uf, sym("fail")) ? sym("fail") : al_vec_ref(uf, 0n));
   if (al_eq(rest, sym("fail"))) {
     return null;
   } else {
+    const raS = al_vec_ref(uf, 3n);
     const body = xaBeA64LeafStripHead(rest, fixr, null);
     const labels = xaBeA64LeafLabels(body, 0n, new Map(), mapPut(mapPut(new Map(), al_str(flbl), true), bail, true));
     const code = xaAirListToVec(body);
@@ -1151,7 +1309,8 @@ function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP,
           memP,
           al_wrap((0n - al_wrap((al_vec_ref(uf, 1n) + al_vec_ref(uf, 2n))))),
           al_wrap((0n - al_vec_ref(uf, 1n))),
-          stkDesc
+          stkDesc,
+          raS
         ]
         : memP
     );
@@ -1165,7 +1324,7 @@ function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP,
       return null;
     } else {
       const out = xaBeA64LeafUEmit(code, 0n, labels, seen, (".Llf_a64_" + al_str(al_len(cSym)) + "_" + cSym + "_"), bail, [[sym("lbl"), (".Lleaf_a64_" + cSym)]]);
-      const mneg = (al_truthy(stkP) ? xaBeA64LeafMinNegFp(out, 0n) : 0n);
+      const mneg = (al_truthy(stkP) ? xaBeA64LeafMinNegFpS(out, raS, 0n) : 0n);
       const spill1 = ((!al_truthy(stkP)) ? al_vec_ref(uf, 2n) : ((numberp(mneg) && (mneg < 0n)) ? al_wrap((-8n - mneg)) : 0n));
       const h1 = ((!al_truthy(stkP)) ? al_vec_ref(uf, 1n) : ((numberp(mneg) && (mneg < 0n)) ? 8n : 0n));
       if ((al_eq(mneg, sym("bad")) || ((!al_truthy(spillP)) && (spill1 > 0n)))) {
@@ -1176,7 +1335,8 @@ function xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP,
           ((xaBeA64LeafBailRefs(out, bail, 0n) > 0n) ? 2n : 1n),
           xaBeLeafUsedCs([19n, 20n, 21n, 22n, 23n, 24n, 25n, 26n, 27n], xaBeA64LeafGwMask(out, 0n), null),
           spill1,
-          h1
+          h1,
+          raS
         ];
       }
     }
@@ -1261,6 +1421,8 @@ function xaBeA64LeafWritesP(ins, r) {
       sym("fmov-dx"),
       sym("scvtf-dx"),
       sym("fcsel-d"),
+      sym("v-movi0"),
+      sym("fmov-di"),
       sym("ldr-d"),
       sym("ldr-s"),
       sym("ldur-d"),
@@ -1655,9 +1817,10 @@ function xaBeA64LeafNzBcondP(testIns, cc, takenP, cur) {
  * `movz`/`movn` + `movk` chain or an `orr` bitmask with xzr; copy links only), never a zero test. W2: every path must
  * reach a zero or ordered nonzero test whose nonzero edge leads to the division (`cbz`/`cbnz`, `tbz`/`tbnz` bit 63,
  * or reaching `cmp-i`/`cmn-i`/`cmp-r xzr`/`ccmp-i` chain + `bcond`, with straight-line copy alias), never a constant.
- * True when AArch64 instruction ins writes private frame slot `[x29 + off]` (or an unknown x29/sp store).
+ * True when AArch64 instruction ins writes private frame slot `[x29 + off]` (under optional SP-relative frame size
+ * `ra-s`) or an unknown x29/sp store.
  */
-function xaBeA64LeafSlotWrittenP(ins, off) {
+function xaBeA64LeafSlotWrittenSP(ins, off, raS) {
   const op = head(ins);
   return (
     al_truthy(xaBeX64LeafInP(
@@ -1678,21 +1841,32 @@ function xaBeA64LeafSlotWrittenP(ins, off) {
         sym("stp-off")
       ]
     ))
-      ? (
+      ? (al_truthy(xaBeX64LeafInP(op, [sym("stur-x"), sym("stur-d")])) ? (
+        al_equal(nth(2n, ins), 29n) &&
         (
-          al_equal(nth(2n, ins), 29n) &&
-          (
-            numberp(nth(3n, ins)) &&
-            (al_bool((nth(3n, ins) < al_wrap((off + 8n)))) && al_bool((off < al_wrap((nth(3n, ins) + 8n)))))
-          )
-        ) ||
-        al_bool((!(al_truthy(xaBeX64LeafInP(op, [sym("stur-x"), sym("stur-d")])))))
-      )
+          numberp(nth(3n, ins)) &&
+          (al_bool((nth(3n, ins) < al_wrap((off + 8n)))) && al_bool((off < al_wrap((nth(3n, ins) + 8n)))))
+        )
+      ) : ((al_truthy(xaBeX64LeafInP(op, [sym("str-x"), sym("str-d")])) &&
+        al_equal(nth(2n, ins), 31n) &&
+        (raS > 256n)) ? (
+        (!(numberp(nth(3n, ins))))
+          ? true
+          : (() => {
+            const so = al_wrap((nth(3n, ins) - raS));
+            return (al_bool((so < al_wrap((off + 8n)))) && al_bool((off < al_wrap((so + 8n)))));
+          })()
+      ) : true))
       : null
   );
 }
 
-function xaBeA64LeafWwalk(code, preds, p, cur, sarP, w, zin, seen, fuel) {
+/** Backward-compatible 2-argument wrapper for `xa-be-a64-leaf-slot-written-s-p`. */
+function xaBeA64LeafSlotWrittenP(ins, off) {
+  return xaBeA64LeafSlotWrittenSP(ins, off, 0n);
+}
+
+function xaBeA64LeafWwalk(code, preds, p, cur, sarP, w, zin, raS, seen, fuel) {
   if (((p < 0n) || (fuel <= 0n))) {
     return null;
   } else {
@@ -1707,18 +1881,21 @@ function xaBeA64LeafWwalk(code, preds, p, cur, sarP, w, zin, seen, fuel) {
       } else if (((p === 0n) || ((!preds.has(l)) && (xaBeLeafMirFallPred(code, p, "aarch64") < 0n)))) {
         return null;
       } else {
-        return xaBeA64LeafWpreds(code, preds, (preds.has(l) ? (preds.get(l) ?? null) : null), xaBeLeafMirFallPred(code, p, "aarch64"), cur, sarP, w, zin, mapPut(seen, l, cons(st, prev)), al_wrap((fuel - 1n)));
+        return xaBeA64LeafWpreds(code, preds, (preds.has(l) ? (preds.get(l) ?? null) : null), xaBeLeafMirFallPred(code, p, "aarch64"), cur, sarP, w, zin, raS, mapPut(seen, l, cons(st, prev)), al_wrap((fuel - 1n)));
       }
     } else if ((cur < 0n)) {
-      if ((al_eq(op, sym("stur-x")) &&
-        al_equal(nth(2n, ins), 29n) &&
-        al_equal(nth(3n, ins), cur) &&
-        al_truthy(xaBeA64LeafGprP(nth(1n, ins))))) {
-        return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(1n, ins), sarP, w, zin, seen, al_wrap((fuel - 1n)));
-      } else if (al_truthy(xaBeA64LeafSlotWrittenP(ins, cur))) {
+      if ((al_truthy(xaBeA64LeafGprP(nth(1n, ins))) &&
+        ((al_eq(op, sym("stur-x")) && al_equal(nth(2n, ins), 29n) && al_equal(nth(3n, ins), cur)) ||
+          (al_eq(op, sym("str-x")) &&
+            al_equal(nth(2n, ins), 31n) &&
+            (raS > 256n) &&
+            numberp(nth(3n, ins)) &&
+            al_equal(al_wrap((nth(3n, ins) - raS)), cur))))) {
+        return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(1n, ins), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
+      } else if (al_truthy(xaBeA64LeafSlotWrittenSP(ins, cur, raS))) {
         return null;
       } else {
-        return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), cur, sarP, w, zin, seen, al_wrap((fuel - 1n)));
+        return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), cur, sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
       }
     } else if ((al_truthy(xaBeLeafW2P(w)) &&
       al_eq(op, sym("cbz")) &&
@@ -1736,14 +1913,20 @@ function xaBeA64LeafWwalk(code, preds, p, cur, sarP, w, zin, seen, fuel) {
     } else if ((al_eq(op, sym("cbnz")) && al_equal(nth(1n, ins), cur))) {
       return null;
     } else if ((!(al_truthy(xaBeA64LeafWritesP(ins, cur))))) {
-      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), cur, sarP, w, zin, seen, al_wrap((fuel - 1n)));
+      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), cur, sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
     } else if ((al_eq(op, sym("mov-rr")) && al_truthy(xaBeA64LeafGprP(nth(2n, ins))))) {
-      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(2n, ins), sarP, w, zin, seen, al_wrap((fuel - 1n)));
+      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(2n, ins), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
     } else if ((al_eq(op, sym("ldur-x")) &&
       al_equal(nth(2n, ins), 29n) &&
       numberp(nth(3n, ins)) &&
       (nth(3n, ins) < 0n))) {
-      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(3n, ins), sarP, w, zin, seen, al_wrap((fuel - 1n)));
+      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(3n, ins), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
+    } else if ((al_eq(op, sym("ldr-x")) &&
+      al_equal(nth(2n, ins), 31n) &&
+      (raS > 256n) &&
+      numberp(nth(3n, ins)) &&
+      (al_wrap((nth(3n, ins) - raS)) < 0n))) {
+      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), al_wrap((nth(3n, ins) - raS)), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
     } else if ((al_eq(op, sym("sbfm")) &&
       al_equal(nth(3n, ins), 3n) &&
       al_equal(nth(4n, ins), 63n) &&
@@ -1751,7 +1934,7 @@ function xaBeA64LeafWwalk(code, preds, p, cur, sarP, w, zin, seen, fuel) {
       al_truthy(xaBeLeafSarOkP(w)) &&
       al_truthy(xaBeA64LeafGprP(nth(2n, ins))) &&
       al_truthy(xaBeA64LeafZwalk(code, preds, al_wrap((p - 1n)), nth(2n, ins), zin, new Map(), 256n)))) {
-      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(2n, ins), true, w, zin, seen, al_wrap((fuel - 1n)));
+      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(2n, ins), true, w, zin, raS, seen, al_wrap((fuel - 1n)));
     } else if (al_truthy(sarP)) {
       return null;
     } else if (al_truthy(xaBeX64LeafInP(op, [sym("movz"), sym("movn"), sym("movk"), sym("orr-bm"), sym("orr-bm0")]))) {
@@ -1767,10 +1950,10 @@ function xaBeA64LeafWwalk(code, preds, p, cur, sarP, w, zin, seen, fuel) {
  * `bcond` / `ccmp-i` chain edge is one; a `cbz cur` or zero-test `b.eq` edge into the label is rejected; other
  * branches (and, under W1, every zero-test edge) and the fallthrough continue the walk.
  */
-function xaBeA64LeafWpreds(code, preds, js, fp, cur, sarP, w, zin, seen, fuel) {
+function xaBeA64LeafWpreds(code, preds, js, fp, cur, sarP, w, zin, raS, seen, fuel) {
   if ((js === null)) {
     if ((fp >= 0n)) {
-      return xaBeA64LeafWwalk(code, preds, fp, cur, sarP, w, zin, seen, fuel);
+      return xaBeA64LeafWwalk(code, preds, fp, cur, sarP, w, zin, raS, seen, fuel);
     } else {
       return true;
     }
@@ -1797,8 +1980,8 @@ function xaBeA64LeafWpreds(code, preds, js, fp, cur, sarP, w, zin, seen, fuel) {
           al_eq(head(ti), sym("ccmp-i")) ||
           al_equal(ti, [sym("cmp-i"), cur, 0n]) ||
           al_equal(ti, [sym("cmp-r"), cur, 31n]) ||
-          al_equal(ti, [sym("cmp-r"), 31n, cur]))) ? null : xaBeA64LeafWwalk(code, preds, al_wrap((j - 1n)), cur, sarP, w, zin, seen, fuel)))))))
-        ? xaBeA64LeafWpreds(code, preds, tail(js), fp, cur, sarP, w, zin, seen, fuel)
+          al_equal(ti, [sym("cmp-r"), 31n, cur]))) ? null : xaBeA64LeafWwalk(code, preds, al_wrap((j - 1n)), cur, sarP, w, zin, raS, seen, fuel)))))))
+        ? xaBeA64LeafWpreds(code, preds, tail(js), fp, cur, sarP, w, zin, raS, seen, fuel)
         : null
     );
   }
@@ -2017,12 +2200,16 @@ function xaBeA64LeafBpreds(code, preds, js, fp, cur, loc, dirty, seen, fuel) {
  * and divisor registers must be bound to that division's AIR operand locations; and the divisor must satisfy exactly
  * that witness. `udiv32` and `bl rt_div_zero` never pass the allowlist.
  */
-function xaBeA64LeafDivOkP(body, wits, zin) {
+function xaBeA64LeafDivOkSP(body, wits, zin, raS) {
   const code = xaAirListToVec(body);
-  return xaBeA64LeafDivScan(code, xaBeLeafMirPreds(code, 0n, "aarch64", new Map()), 0n, wits, zin, new Map());
+  return xaBeA64LeafDivScan(code, xaBeLeafMirPreds(code, 0n, "aarch64", new Map()), 0n, wits, zin, raS, new Map());
 }
 
-function xaBeA64LeafDivScan(code, preds, i, wits, zin, done) {
+function xaBeA64LeafDivOkP(body, wits, zin) {
+  return xaBeA64LeafDivOkSP(body, wits, zin, 0n);
+}
+
+function xaBeA64LeafDivScan(code, preds, i, wits, zin, raS, done) {
   if ((i >= al_len(code))) {
     return true;
   } else {
@@ -2044,8 +2231,8 @@ function xaBeA64LeafDivScan(code, preds, i, wits, zin, done) {
                       ? (
                         al_truthy(xaBeA64LeafBindP(code, preds, al_wrap((i - 1n)), nth(3n, ins), nth(3n, tag)))
                           ? (
-                            al_truthy(xaBeA64LeafWwalk(code, preds, al_wrap((i - 1n)), nth(3n, ins), null, w, zin, new Map(), 512n))
-                              ? xaBeA64LeafDivScan(code, preds, al_wrap((i + 1n)), wits, zin, mapPut(done, nm, true))
+                            al_truthy(xaBeA64LeafWwalk(code, preds, al_wrap((i - 1n)), nth(3n, ins), null, w, zin, raS, new Map(), 512n))
+                              ? xaBeA64LeafDivScan(code, preds, al_wrap((i + 1n)), wits, zin, raS, mapPut(done, nm, true))
                               : null
                           )
                           : null
@@ -2059,7 +2246,7 @@ function xaBeA64LeafDivScan(code, preds, i, wits, zin, done) {
           : null
       );
     } else {
-      return xaBeA64LeafDivScan(code, preds, al_wrap((i + 1n)), wits, zin, done);
+      return xaBeA64LeafDivScan(code, preds, al_wrap((i + 1n)), wits, zin, raS, done);
     }
   }
 }
@@ -2389,7 +2576,7 @@ function xaBeA64LeafParamHomesLoop(params, clsList, tags, locMap, vmap, liveM, f
       const vid = ((vh === null) ? -1n : vh);
       const loc = (((vid >= 0n) && liveM.has(vid)) ? xaBeA64RaLoc(locMap, vid) : null);
       const xloc = ((loc === null) ? null : xaBeA64ResolveLoc(loc, fr));
-      const home = ((xloc === null) ? sym("dead") : (al_eq(head(xloc), sym("mem")) ? cons(sym("mem"), tail(xloc)) : (al_eq(head(xloc), sym("gpr")) ? cons(sym("gpr"), tail(xloc)) : (al_eq(head(xloc), sym("fpr")) ? cons(sym("fpr"), tail(xloc)) : sym("bad")))));
+      const home = ((xloc === null) ? sym("dead") : (al_eq(head(xloc), sym("mem")) ? cons(sym("mem"), tail(xloc)) : (al_eq(head(xloc), sym("mem-sp")) ? cons(sym("mem"), head(tail(xloc))) : (al_eq(head(xloc), sym("gpr")) ? cons(sym("gpr"), tail(xloc)) : (al_eq(head(xloc), sym("fpr")) ? cons(sym("fpr"), tail(xloc)) : sym("bad"))))));
       return xaBeA64LeafParamHomesLoop(tail(params), tail(clsList), tail(tags), locMap, vmap, liveM, fr, cons([al_wrap((16n + nth(2n, e))), tg, nth(3n, e), home], acc));
     }
   }
@@ -2593,7 +2780,7 @@ function xaBeA64LeafUCompilePlan(lfn, flbl, cSym, raTgt, plan) {
 /**
  * Clone + independent MIR checks: division witness proof FIRST (proving zero divide-by-zero), then prefix
  * classification for Tier 2 (verified non-trapping sdiv/udiv stay replayable in PRE).
- * Returns `#(body tier used-cs spill h stk-desc div-ok)` with every division identity tag stripped, or nil.
+ * Returns `#(body tier used-cs spill h stk-desc div-ok ra-s)` with every division identity tag stripped, or nil.
  */
 function xaBeA64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, wits) {
   const ir = (pairp(irH) ? head(irH) : null);
@@ -2603,7 +2790,10 @@ function xaBeA64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, ngpr, nfpr, retTy, cs
       ? null
       : xaBeA64LeafCloneUEx(ir, flbl, cSym, fixr, ngpr, nfpr, retTy, csP, memP, spillP, homes)
   );
-  const divOk = ((!(r === null)) ? xaBeA64LeafDivOkP(al_vec_ref(r, 0n), wits, fixr) : null);
+  const raS = (((!(r === null)) && (al_len(r) > 5n)) ? al_vec_ref(r, 5n) : 0n);
+  const divOk = ((!(r === null)) ? xaBeA64LeafDivOkSP(al_vec_ref(r, 0n), wits, fixr, raS) : null);
+  const pflo = ((raS > 0n) ? al_wrap((0n - raS)) : -256n);
+  const pfhi = ((raS > 0n) ? al_wrap((0n - al_vec_ref(r, 4n))) : 0n);
   if ((al_truthy(divOk) &&
     (pairp(homes) ||
       (al_vec_ref(r, 1n) === 1n) ||
@@ -2612,8 +2802,8 @@ function xaBeA64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, ngpr, nfpr, retTy, cs
         "aarch64",
         xaBeLeafBailLbl(cSym),
         null,
-        -256n,
-        0n,
+        pflo,
+        pfhi,
         null,
         true
       ))))) {
@@ -2624,7 +2814,8 @@ function xaBeA64LeafUCloneCheckedEx(irH, flbl, cSym, fixr, ngpr, nfpr, retTy, cs
       al_vec_ref(r, 3n),
       al_vec_ref(r, 4n),
       homes,
-      true
+      true,
+      raS
     ];
   } else {
     return null;
@@ -2759,12 +2950,14 @@ function xaBeA64LeafUAssemble(cSym, ps, r, tags, stkCls) {
   const cs = al_vec_ref(r, 2n);
   const spill = al_vec_ref(r, 3n);
   const h = al_vec_ref(r, 4n);
+  const raS = ((al_len(r) > 7n) ? al_vec_ref(r, 7n) : 0n);
   const desc = xaBeA64LeafMkDescEx(cs, rawP, args, spill, hasStkP);
+  const n = xaBeLeafDescN(desc);
   const csBytes = al_wrap((16n * (al_wrap((xaListLen(cs) + 1n)) >> 1n)));
   const ns = xaListLen(xaBeLeafDescSaves(desc));
   const delta = al_wrap((h - al_wrap((csBytes + al_wrap((8n * ns))))));
   const body0 = al_vec_ref(r, 0n);
-  const body1 = ((spill > 0n) ? xaBeA64LeafRemapSpills(body0, delta, null) : body0);
+  const body1 = (((spill > 0n) && (n <= 4080n)) ? xaBeA64LeafRemapSpills(body0, delta, raS, n, null) : body0);
   const stkDesc = (
     al_truthy(hasStkP)
       ? xaBeLeafRemapStkDescBodyEx(
@@ -2777,13 +2970,12 @@ function xaBeA64LeafUAssemble(cSym, ps, r, tags, stkCls) {
       )
       : null
   );
-  const flo = al_wrap((0n - xaBeLeafDescN(desc)));
+  const flo = al_wrap((0n - n));
   const fhi = al_wrap((0n - al_wrap((csBytes + al_wrap((8n * ns))))));
   const divOk = ((al_len(r) > 6n) ? al_vec_ref(r, 6n) : null);
   const stkOk = (
-    (!al_truthy(hasStkP))
-      ? true
-      : (
+    al_truthy(hasStkP)
+      ? (
         al_truthy(xaBeLeafDescFramedP(desc))
           ? (
             al_truthy(xaBeLeafStkDescMatchesClsP(stkDesc, stkCls, tags))
@@ -2801,13 +2993,27 @@ function xaBeA64LeafUAssemble(cSym, ps, r, tags, stkCls) {
           )
           : null
       )
+      : (
+        (!(al_truthy(rawP) && (n > 256n)))
+          ? true
+          : xaBeLeafPrefixOkEx2P(
+            xaAirListToVec(body1),
+            "aarch64",
+            xaBeLeafBailLbl(cSym),
+            null,
+            flo,
+            fhi,
+            null,
+            divOk
+          )
+      )
   );
   const pack = ((!al_truthy(rawP)) ? null : (al_truthy(hasStkP) ? reverse(xaBeA64LeafTagCls(stkCls, tags, null)) : reverse(xaBeA64LeafTagArgs(eps, 0n, null))));
-  const fast = xaBeA64LeafFastBody(cSym, body1, desc, tier, pack);
-  if ((al_truthy(stkOk) &&
+  const fast = ((n <= 4080n) ? xaBeA64LeafFastBody(cSym, body1, desc, tier, pack) : null);
+  if (((n <= 4080n) &&
+    al_truthy(stkOk) &&
     al_truthy(xaBeLeafDescOkP(desc, tier)) &&
-    al_truthy(xaBeA64LeafFinalOkP(fast, desc, tier, cSym)) &&
-    (al_wrap((0n - xaBeLeafDescN(desc))) >= -256n))) {
+    al_truthy(xaBeA64LeafFinalOkP(fast, desc, tier, cSym)))) {
     return [sym("leaf-clone"), fast, desc, tier, tags, stkCls];
   } else {
     return null;
