@@ -727,9 +727,9 @@ def acr_h3__conn_specific(n: str, v: str) -> bool:
     )
 
 # True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
-# and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
+# and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
 # local
-def acr_h3__fields_allowed(fs: list[tuple[str, str]], allowed: list[str], seen: list[str]) -> bool:
+def acr_h3__fields_allowed(fs: list[tuple[str, str]], allowed: list[str], seen: list[str], allow_te: bool) -> bool:
     if (fs is None):
         return True
     else:
@@ -737,17 +737,17 @@ def acr_h3__fields_allowed(fs: list[tuple[str, str]], allowed: list[str], seen: 
         if al_truthy(acr_h3__conn_specific(n, tail(head(fs)))):
             return None
         elif al_equal(n, "te"):
-            if (not (member("te", seen) is None)):
+            if ((not al_truthy(allow_te)) or (not (member("te", seen) is None))):
                 return None
             else:
-                return acr_h3__fields_allowed(tail(fs), allowed, cons("te", seen))
+                return acr_h3__fields_allowed(tail(fs), allowed, cons("te", seen), allow_te)
         elif al_truthy(acr_h3__pseudo_p(n)):
             if ((member(n, allowed) is None) or (not (member(n, seen) is None))):
                 return None
             else:
-                return acr_h3__fields_allowed(tail(fs), allowed, cons(n, seen))
+                return acr_h3__fields_allowed(tail(fs), allowed, cons(n, seen), allow_te)
         else:
-            return acr_h3__fields_allowed(tail(fs), allowed, seen)
+            return acr_h3__fields_allowed(tail(fs), allowed, seen, allow_te)
 
 # Number of fields named name.
 # local
@@ -834,20 +834,20 @@ def acr_h3__request_fields_ok(fs: list[tuple[str, str]]) -> bool:
                 if al_truthy(acr_h3__token_ok(m, 0))
                 else None
             )
-            if al_truthy(acr_h3__fields_allowed(fs, [":method", ":scheme", ":authority", ":path"], None))
+            if al_truthy(acr_h3__fields_allowed(fs, [":method", ":scheme", ":authority", ":path"], None, True))
             else None
         )
         if al_truthy(acr_h3__fields_valid(fs, None))
         else None
     )
 
-# True for a well-formed response header section: valid names and exactly one :status pseudo-header.
+# True for a well-formed response header section: valid names, no te field, and exactly one :status pseudo-header.
 # local
 def acr_h3__response_fields_ok(fs: list[tuple[str, str]]) -> bool:
     return (
         (
             al_bool(al_num_eq(acr_h3__count_field(fs, ":status", 0), 1))
-            if al_truthy(acr_h3__fields_allowed(fs, [":status"], None))
+            if al_truthy(acr_h3__fields_allowed(fs, [":status"], None, None))
             else None
         )
         if al_truthy(acr_h3__fields_valid(fs, None))
@@ -868,7 +868,7 @@ def acr_h3__trailers_fields_ok(fs: list[tuple[str, str]] | None) -> bool:
                         al_bool(al_num_eq(acr_h3__count_field(fs, "te", 0), 0))
                     )
                 )
-                if al_truthy(acr_h3__fields_allowed(fs, None, None))
+                if al_truthy(acr_h3__fields_allowed(fs, None, None, None))
                 else None
             )
             if al_truthy(acr_h3__fields_valid(fs, None))
@@ -945,6 +945,7 @@ class AcrH3__H3Parsed:
     fields: list[tuple[str, str]]
     status: int
     body: str
+    has_trailers: bool
 
 # Bound work on frames that make no progress on headers or body bytes.
 # local
@@ -1019,7 +1020,8 @@ def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response:
             (-1 if al_num_eq(st, -2) else 0),
             fs,
             st,
-            ("" if (st < 0) else strbuf_to_str(body))
+            ("" if (st < 0) else strbuf_to_str(body)),
+            trailers
         )
     else:
         size = al_len(wire)
@@ -1033,9 +1035,9 @@ def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response:
         err = acr_h3__message_frame_error(ft, (al_bool((n <= al_wrap((size - p)))) if al_truthy(len_ok) else None), response)
         end = (al_wrap((p + n)) if al_num_eq(err, 0) else p)
         if (err > 0):
-            return acr_h3__make_h3parsed(err, None, -1, "")
+            return acr_h3__make_h3parsed(err, None, -1, "", None)
         elif (rem < 0):
-            return acr_h3__make_h3parsed(0, None, -1, "")
+            return acr_h3__make_h3parsed(0, None, -1, "", None)
         elif (st < 0):
             return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, st, body, None)
         elif al_num_eq(ft, 0):
@@ -1051,7 +1053,7 @@ def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response:
                 fields = head(dec)
                 status = (-2 if al_truthy(tail(dec)) else acr_h3__message_status(fields, response))
                 if (al_num_eq(status, 1) and (interim >= acr_h3__interim_limit())):
-                    return acr_h3__make_h3parsed(0, None, -1, "")
+                    return acr_h3__make_h3parsed(0, None, -1, "", None)
                 else:
                     return acr_h3__message_loop(wire, end, rem, (al_wrap((interim + 1)) if al_num_eq(status, 1) else interim), response, decode, (None if ((status < 0) or al_num_eq(status, 1)) else fields), status, body, None)
             elif (not al_truthy(trailers)):
@@ -1083,7 +1085,7 @@ def acr_h3__parsed_request(p: AcrH3__H3Parsed) -> AcrH3__H3Request | None:
             body
         )
 
-# Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+# Build a final response; HEAD, 204 and 304 forbid content and trailers independently of content-length.
 # local
 def acr_h3__parsed_response(p: AcrH3__H3Parsed, head_2: bool) -> AcrH3__H3Response | None:
     fs = acr_h3__h3parsed_fields(p)
@@ -1091,7 +1093,7 @@ def acr_h3__parsed_response(p: AcrH3__H3Parsed, head_2: bool) -> AcrH3__H3Respon
     st = acr_h3__h3parsed_status(p)
     no_content = (head_2 if al_truthy(head_2) else (al_bool(al_num_eq(st, 204)) or al_bool(al_num_eq(st, 304))))
     if ((fs is None) or
-        (al_truthy(no_content) and (al_len(body) > 0)) or
+        (al_truthy(no_content) and ((al_len(body) > 0) or al_truthy(acr_h3__h3parsed_has_trailers(p)))) or
         (not al_truthy(acr_h3__length_ok(fs, al_len(body), al_bool((not al_truthy(no_content))))))):
         return None
     else:
@@ -2201,7 +2203,7 @@ def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], han
     )(al_wrap((ilen - acr_h3__body_quantum()))) if (ilen > 0) else acr_h3__read_request(c, sid, owner, None, 0, 0, deadline)))
     wire = acr_h3__h3body_wire(rd)
     parsed = (
-        acr_h3__make_h3parsed(0, None, -1, "")
+        acr_h3__make_h3parsed(0, None, -1, "", None)
         if (wire is None)
         else acr_h3__parse_message_opt(wire, sid, owner, None, qpack_on, deadline)
     )
@@ -3158,7 +3160,7 @@ def acr_h3__finish_response(cl: AcrH3__H3Client, sid: int, rr: tuple[str, str], 
     parsed = (
         acr_h3__parse_message_opt(rr[1], sid, acr_h3__h3client_ctl(cl), True, qon, deadline)
         if al_eq(tag, sym("ok"))
-        else acr_h3__make_h3parsed(0, None, -1, "")
+        else acr_h3__make_h3parsed(0, None, -1, "", None)
     )
     code = acr_h3__h3parsed_code(parsed)
     pr = acr_h3__parsed_response(parsed, head_2)

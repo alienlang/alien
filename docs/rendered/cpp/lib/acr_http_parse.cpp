@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 149 fns, 4 structs | 39 effectful]
+// [Alien pure view (cpp) | 150 fns, 4 structs | 39 effectful]
 
 #include <any>
 #include <cstddef>
@@ -684,14 +684,13 @@ struct DlRes;
   return bytes_ascii_downcase(s);
 }
 
-/// Advances index i past leading HTTP optional whitespace (SP, HTAB, CR, LF; any byte above SP stops at once).
+/// Advances index i past leading HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3; any byte above SP stops at once).
 // local
 [[nodiscard]] int64_t trim_left_idx(std::string s, int64_t i, int64_t n) {
   if ((i >= n) ||
     al_truthy([&]() -> AlVal {
       const auto b = al_at(s, i);
-      return ((b > int64_t{32}) ||
-        (!((b == int64_t{32}) || (b == int64_t{9}) || (b == int64_t{13}) || (b == int64_t{10}))));
+      return ((b > int64_t{32}) || (!((b == int64_t{32}) || (b == int64_t{9}))));
     }())) {
     return i;
   } else {
@@ -699,14 +698,13 @@ struct DlRes;
   }
 }
 
-/// Retreats index hi past trailing HTTP optional whitespace, the bytes trim-left-idx skips.
+/// Retreats index hi past trailing HTTP optional whitespace (SP or HTAB per RFC 9110 5.6.3).
 // local
 [[nodiscard]] int64_t trim_right_idx(std::string s, int64_t lo, int64_t hi) {
   if ((hi <= lo) ||
     al_truthy([&]() -> AlVal {
       const auto b = al_at(s, al_fx_sub(hi, int64_t{1}));
-      return ((b > int64_t{32}) ||
-        (!((b == int64_t{32}) || (b == int64_t{9}) || (b == int64_t{13}) || (b == int64_t{10}))));
+      return ((b > int64_t{32}) || (!((b == int64_t{32}) || (b == int64_t{9}))));
     }())) {
     return hi;
   } else {
@@ -1745,23 +1743,49 @@ struct DlRes;
   return header_has_token_ci_loop(val, int64_t{0}, al_len(val), target_lower);
 }
 
+/// Returns t if any string element of xs carries exact comma-separated token target-lower (case-insensitive).
+// local
+[[nodiscard]] bool header_list_has_token_ci_p(std::vector<std::string> xs, std::string target_lower) {
+  if (al_list_empty(xs)) {
+    return false;
+  } else if (al_is_str(al_head(xs)) && header_has_token_ci_p(al_head(xs), target_lower)) {
+    return true;
+  } else {
+    return header_list_has_token_ci_p(al_tail(xs), target_lower);
+  }
+}
+
 /// Determines whether an HTTP connection should be kept alive given version and lowercased headers.
+/// Handles both single-string and list-valued Connection entries so repeated Connection lines never fail open.
 // local
 [[nodiscard]] bool should_keep_alive_p(std::string version, HttpHeaders headers) {
   const auto conn0 = al_get(headers, "connection");
-  const auto conn = al_if(al_is_str(conn0), [&]() { return conn0; }, [&]() { return ""; });
-  if (al_is_null(conn) || (al_len(conn) == int64_t{0})) {
+  if (al_is_null(conn0)) {
     return (!(al_equal(version, "HTTP/1.0")));
-  } else if (al_equal(conn, "keep-alive") || al_equal(conn, "Keep-Alive")) {
-    return true;
-  } else if (al_equal(conn, "close") || al_equal(conn, "Close")) {
-    return false;
-  } else if (header_has_token_ci_p(conn, "close")) {
-    return false;
-  } else if (al_equal(version, "HTTP/1.0")) {
-    return header_has_token_ci_p(conn, "keep-alive");
+  } else if (al_is_str(conn0)) {
+    if (al_len(conn0) == int64_t{0}) {
+      return (!(al_equal(version, "HTTP/1.0")));
+    } else if (al_equal(conn0, "keep-alive") || al_equal(conn0, "Keep-Alive")) {
+      return true;
+    } else if (al_equal(conn0, "close") || al_equal(conn0, "Close")) {
+      return false;
+    } else if (header_has_token_ci_p(conn0, "close")) {
+      return false;
+    } else if (al_equal(version, "HTTP/1.0")) {
+      return header_has_token_ci_p(conn0, "keep-alive");
+    } else {
+      return true;
+    }
+  } else if (al_is_pair(conn0)) {
+    if (header_list_has_token_ci_p(conn0, "close")) {
+      return false;
+    } else if (al_equal(version, "HTTP/1.0")) {
+      return header_list_has_token_ci_p(conn0, "keep-alive");
+    } else {
+      return true;
+    }
   } else {
-    return true;
+    return (!(al_equal(version, "HTTP/1.0")));
   }
 }
 
@@ -3948,11 +3972,11 @@ template <typename U = AlVal>
     return format_simple_response(
       status_line,
       [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_xar_t18_tmp536 = canonical_content_type_line(ct);
-        if (al_is_null(_x_xar_t18_tmp536)) {
+        [[maybe_unused]] const auto _x_xar_t18_tmp538 = canonical_content_type_line(ct);
+        if (al_is_null(_x_xar_t18_tmp538)) {
           return al_cat("content-type: ", sanitize_hdr_str(al_str(ct)), "\r\n");
         } else {
-          const auto line = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp536);
+          const auto line = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp538);
           return line;
         }
       }(),
