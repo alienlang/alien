@@ -1201,6 +1201,7 @@ func xaAirR3sdPathOk(cur int64, src int64, blocks any, idom any, instTgts any, f
 		blk := alVecRef(blocks, cur)
 		at := xaAirBlkAttrs(blk)
 		if (alTruthy(xaAirVHasAttrP(at, "loop-header")) ||
+			alTruthy(xaAirVHasAttrP(at, "lv-bce-fh")) ||
 			alTruthy(xaAirVHasAttrP(at, "handler")) ||
 			alHas(instTgts, alStr(xaAirBlkName(blk)))) {
 			return nil

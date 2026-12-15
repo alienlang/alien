@@ -3407,9 +3407,9 @@ fn xa_air_r1_lh_edges_score(edges: Val, pi: i64, pnm: Val, def_m: Val, cancel: i
     }
 }
 
-/// Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`.
+/// Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`.
 // local
-fn xa_air_r1_lh_buse_insts(insts: Vec<Val>, i: i64, n: i64, bmap: Val, is_cold: Val, sc: i64, bc: i64) -> Val {
+fn xa_air_r1_lh_buse_insts(insts: Vec<Val>, i: i64, n: i64, bmap: Val, is_cold: Val, is_lv: Val, sc: i64, bc: i64) -> Val {
     if (i >= n) {
         cons(sc, bc)
     } else {
@@ -3418,36 +3418,48 @@ fn xa_air_r1_lh_buse_insts(insts: Vec<Val>, i: i64, n: i64, bmap: Val, is_cold: 
         let as_ = xa_air_inst_args(ins);
         let hit = xa_air_sbb_ops_uses_any_p(as_, bmap);
         if (!al_truthy(&(hit))) {
-            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, is_lv, sc, bc)
         } else if ((op == "l.sar") &&
             (xa_list_len(as_) == 2) &&
             al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
             (xa_air_v_op_arg1(nth(1, as_)) == 3)) {
-            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, al_wrap((sc + 1)), bc)
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, is_lv, al_wrap((sc + 1)), bc)
         } else if (al_truthy(&(xa_air_s3_cmp_op_p(op))) || (op == "l.and") || al_truthy(&(is_cold))) {
-            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, bc)
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, is_lv, sc, bc)
+        } else if (al_truthy(&(is_lv)) &&
+            ((op == "l.add") || (op == "l.sub")) &&
+            (xa_list_len(as_) == 2) &&
+            ((al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
+                    al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))) &&
+                    ((xa_air_v_op_arg1(nth(1, as_)) & 7) == 0)) ||
+                ((op == "l.add") &&
+                    al_eq(xa_air_v_op_tag(nth(0, as_)), sym("imm-i")) &&
+                    al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(0, as_))))) &&
+                    ((xa_air_v_op_arg1(nth(0, as_)) & 7) == 0)))) {
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, is_lv, sc, bc)
         } else {
-            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, sc, al_wrap((bc + 1)))
+            xa_air_r1_lh_buse_insts(insts, al_wrap((i + 1)), n, bmap, is_cold, is_lv, sc, al_wrap((bc + 1)))
         }
     }
 }
 
+/// Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators.
 // local
-fn xa_air_r1_lh_buse_blks(blocks: Vec<Val>, b: i64, nb: i64, bmap: Val, sc: i64, bc: i64) -> Val {
+fn xa_air_r1_lh_buse_blks(blocks: Vec<Val>, b: i64, nb: i64, bmap: Val, is_lv: Val, sc: i64, bc: i64) -> Val {
     if (b >= nb) {
         cons(sc, bc)
     } else {
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
         let is_c = xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "cold");
-        let r = xa_air_r1_lh_buse_insts(insts, 0, insts.len(), bmap, is_c, sc, bc);
+        let r = xa_air_r1_lh_buse_insts(insts, 0, insts.len(), bmap, is_c, is_lv, sc, bc);
         let tm = xa_air_blk_term(blk);
         let bc1 = if ((!tm.is_none()) && al_truthy(&(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), bmap)))) {
             al_wrap((tail(r) + 2))
         } else {
             tail(r)
         };
-        xa_air_r1_lh_buse_blks(blocks, al_wrap((b + 1)), nb, bmap, head(r), bc1)
+        xa_air_r1_lh_buse_blks(blocks, al_wrap((b + 1)), nb, bmap, is_lv, head(r), bc1)
     }
 }
 
@@ -3686,14 +3698,14 @@ fn xa_air_r1_lh_close(blocks: Vec<Val>, nb: i64, hnm: Val, cand_m: Val, fuel: i6
 
 /// Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate).
 // local
-fn xa_air_r1_lh_group_prof(blocks: Vec<Val>, nb: i64, hnm: Val, ks: Val, cand_m: Val, edges: Val, def_m: Val, tot_gain: i64, ok_all: bool) -> Val {
+fn xa_air_r1_lh_group_prof(blocks: Vec<Val>, nb: i64, hnm: Val, ks: Val, cand_m: Val, edges: Val, def_m: Val, is_lv: Val, tot_gain: i64, ok_all: bool) -> Val {
     if (ks.is_none() || (!al_truthy(&(ok_all)))) {
         (if al_truthy(&(ok_all)) { (tot_gain >= 1) } else { None })
     } else {
         let pi = head(ks);
         let pnm = cand_m.get(pi);
         let chk = xa_air_r1_lh_check_p(blocks, 0, nb, pnm, hnm, cand_m, HashMap::new());
-        let bu = xa_air_r1_lh_buse_blks(blocks, 0, nb, tail(chk), 0, 0);
+        let bu = xa_air_r1_lh_buse_blks(blocks, 0, nb, tail(chk), is_lv, 0, 0);
         let sc = head(bu);
         let bc = tail(bu);
         let es = xa_air_r1_lh_edges_score(edges, pi, pnm, def_m, 0, 0);
@@ -3703,10 +3715,11 @@ fn xa_air_r1_lh_group_prof(blocks: Vec<Val>, nb: i64, hnm: Val, ks: Val, cand_m:
         } else {
             None
         };
-        xa_air_r1_lh_group_prof(blocks, nb, hnm, tail(ks), cand_m, edges, def_m, al_wrap((tot_gain + gain)), (if al_truthy(&(ok_all)) { p_ok } else { None }))
+        xa_air_r1_lh_group_prof(blocks, nb, hnm, tail(ks), cand_m, edges, def_m, is_lv, al_wrap((tot_gain + gain)), (if al_truthy(&(ok_all)) { p_ok } else { None }))
     }
 }
 
+/// Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`.
 // local
 fn xa_air_r1_lh_build_rmaps(ks: Val, cand_m: Val, vt: Val, taken: Val, rmap: Val, pmap: Val) -> Val {
     if ks.is_none() {
@@ -3719,6 +3732,7 @@ fn xa_air_r1_lh_build_rmaps(ks: Val, cand_m: Val, vt: Val, taken: Val, rmap: Val
     }
 }
 
+/// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 // local
 fn xa_air_r1_lh_scan(blocks: Vec<Val>, b: i64, nb: i64, in_m: Val, def_m: Val, vt: Val) -> Val {
     if (b >= nb) {
@@ -3727,18 +3741,20 @@ fn xa_air_r1_lh_scan(blocks: Vec<Val>, b: i64, nb: i64, in_m: Val, def_m: Val, v
         let blk = al_vec_ref(blocks, b);
         let ps = xa_air_blk_params(blk);
         let es = in_m.get(b);
+        let is_lv = xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-bce-fh");
         if ((b == 0) ||
             ps.is_none() ||
             es.is_none() ||
             al_eq(es, sym("sw")) ||
-            (!(al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header")))))) {
+            (!(al_truthy(&(is_lv)) ||
+                al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "loop-header")))))) {
             xa_air_r1_lh_scan(blocks, al_wrap((b + 1)), nb, in_m, def_m, vt)
         } else {
             let hnm = xa_air_blk_name(blk);
             let c0 = xa_air_r1_lh_fix_slots(ps, 0, vt, HashMap::new());
             let cm = xa_air_r1_lh_close(blocks, nb, hnm, c0, al_wrap((c0.len() + 1)));
             if ((cm.len() > 0) &&
-                al_truthy(&(xa_air_r1_lh_group_prof(blocks, nb, hnm, map_keys(cm), cm, es, def_m, 0, true)))) {
+                al_truthy(&(xa_air_r1_lh_group_prof(blocks, nb, hnm, map_keys(cm), cm, es, def_m, is_lv, 0, true)))) {
                 let rm = xa_air_r1_lh_build_rmaps(map_keys(cm), cm, vt, HashMap::new(), HashMap::new(), HashMap::new());
                 vec![b, hnm, head(rm), tail(rm)]
             } else {
@@ -3886,12 +3902,14 @@ fn xa_air_r1_lca_blks(blocks: Vec<Val>, b: i64, nb: i64, lm: Val, idom: Val) -> 
     }
 }
 
+/// Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
 // local
 fn xa_air_r1_lh_set(blocks: Vec<Val>, b: i64, nb: i64, m: Val) -> Val {
     if (b >= nb) {
         m
     } else {
-        let is_lh = xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "loop-header");
+        let at = xa_air_blk_attrs(al_vec_ref(blocks, b));
+        let is_lh = al_or(xa_air_opt_licm_tag_p(at, "loop-header"), || xa_air_opt_licm_tag_p(at, "lv-bce-fh"));
         xa_air_r1_lh_set(blocks, al_wrap((b + 1)), nb, (if al_truthy(&(is_lh)) { map_put(m, b, true) } else { m }))
     }
 }

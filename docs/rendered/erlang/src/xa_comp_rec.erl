@@ -5080,7 +5080,15 @@ xa_air_opt_l_fn_post_ro(Fn, RoFns) ->
                 true -> F5;
                 false -> xa_air_opt_r1_sink_br_fn(F5)
             end,
-            xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(F6))
+            F7 = begin
+                Fa = xa_air_fn_attrs(F6),
+                case (al_truthy(xa_air_v_has_attr_p(Fa, "tgt-wasm")) orelse
+                    al_truthy(xa_air_v_has_attr_p(Fa, "opt-size"))) of
+                    true -> F6;
+                    false -> xa_air_opt_l_hoist_imm64_fn(F6)
+                end
+            end,
+            xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(F7))
     end.
 
 xa_air_opt_l_fn_post(Fn) ->

@@ -3215,7 +3215,8 @@ def xa_be_x64_pp_try_r25_26(ins, op: int, r1, lt_m, lpos_m, cur_i: int, no_mv_re
         pairp(r1) and
         al_equal(head(r1), [51]) and
         pairp(tail(r1)) and
-        al_num_eq(head(head(tail(r1))), 0)):
+        al_num_eq(head(head(tail(r1))), 0) and
+        (not ((not (lpos_m is None)) and (nth(1, head(tail(r1))) in tail(lpos_m))))):
         return cons([ins], tail(r1))
     elif (al_num_eq(op, 22) and
         al_num_eq(nth(1, ins), nth(2, ins)) and

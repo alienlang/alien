@@ -3565,7 +3565,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_truthy(xa_be_x64_tight_b1_p(
         al_tail(xs),
         al_tail(al_get(seen, al_nth(int64_t{1}, ins))),
-        int64_t{64}
+        int64_t{128}
       ))) {
       const auto k = al_head(al_get(seen, al_nth(int64_t{1}, ins)));
       return xa_be_x64_dup_back_edges(

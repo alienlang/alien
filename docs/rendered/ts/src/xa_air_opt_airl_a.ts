@@ -1861,22 +1861,23 @@ function xaAirOptLSrBinop(insts: readonly unknown[], i: bigint, n: bigint, valtb
     const ntag0 = mapPut(tag0M, d0, true);
     const nfit = mapPut(fit61M, d0, true);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, ntag0, nci64, cb1M, notB1M, defM, nsubst, [nfit, allocM, fstore1], tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
-  } else if ((((al_equal(opstr, "l.add") ||
-        al_equal(opstr, "l.sub") ||
-        al_equal(opstr, "l.or") ||
-        al_equal(opstr, "l.xor")) &&
-      (!(cb === null)) &&
-      (tail(cb) === 0n)) ||
-    ((al_equal(opstr, "l.shl") || al_equal(opstr, "l.sar") || al_equal(opstr, "l.shr")) &&
-      (!(cb === null)) &&
-      al_truthy(xaAirLFixnumFits(tail(cb))) &&
-      ((tail(cb) & 63n) === 0n)) ||
-    (al_equal(opstr, "l.mul") && (!(cb === null)) && (tail(cb) === 1n)) ||
-    (al_equal(opstr, "l.and") && (!(cb === null)) && (tail(cb) === -1n)) ||
-    ((al_equal(opstr, "l.and") || al_equal(opstr, "l.or")) &&
-      al_eq(xaAirVOpTag(a0), sym("var")) &&
-      al_eq(xaAirVOpTag(a1), sym("var")) &&
-      al_equal(xaAirVOpArg1(a0), xaAirVOpArg1(a1))))) {
+  } else if (((!al_truthy(xaAirOptR2HoistedVarP(d0))) &&
+    (((al_equal(opstr, "l.add") ||
+          al_equal(opstr, "l.sub") ||
+          al_equal(opstr, "l.or") ||
+          al_equal(opstr, "l.xor")) &&
+        (!(cb === null)) &&
+        (tail(cb) === 0n)) ||
+      ((al_equal(opstr, "l.shl") || al_equal(opstr, "l.sar") || al_equal(opstr, "l.shr")) &&
+        (!(cb === null)) &&
+        al_truthy(xaAirLFixnumFits(tail(cb))) &&
+        ((tail(cb) & 63n) === 0n)) ||
+      (al_equal(opstr, "l.mul") && (!(cb === null)) && (tail(cb) === 1n)) ||
+      (al_equal(opstr, "l.and") && (!(cb === null)) && (tail(cb) === -1n)) ||
+      ((al_equal(opstr, "l.and") || al_equal(opstr, "l.or")) &&
+        al_eq(xaAirVOpTag(a0), sym("var")) &&
+        al_eq(xaAirVOpTag(a1), sym("var")) &&
+        al_equal(xaAirVOpArg1(a0), xaAirVOpArg1(a1)))))) {
     const cr = xaAirOptLCopyToOp(d0, a0, "i64", valtbl, tag0M, ci64M, defM, fit61M, subst);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, nth(1n, cr), nth(2n, cr), cb1M, notB1M, nth(3n, cr), nth(0n, cr), [nth(4n, cr), allocM, fstore1], tmpId, xaAirOptLSrAcc(insts, i, ins, acc, chg, true), true);
   } else if ((((al_equal(opstr, "l.add") || al_equal(opstr, "l.or") || al_equal(opstr, "l.xor")) &&

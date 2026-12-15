@@ -4848,7 +4848,17 @@ func xaAirM4bOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
             let q15 = xaAirOptR1SinkBrFn(q14)
             let q16 = ((q15 == q6 && (qm & 16) == 0) ? q15 : xaAirOptR1Load2WinFn(q15))
             let q17 = ((q15 == q14 && q16 == q15) ? q16 : xaAirOptR1SinkBrFn(q16))
-            let q18 = xaAirOptR1SinkColdFn(q17)
+            let q17b = ({
+                let fa = xaAirFnAttrs(q17)
+                if (!(cyc != nil) ||
+                    (xaAirVHasAttrP(fa, "tgt-wasm")) != nil ||
+                    (xaAirVHasAttrP(fa, "opt-size")) != nil) {
+                    return q17
+                } else {
+                    return xaAirOptLHoistImm64Fn(q17)
+                }
+            }())
+            let q18 = xaAirOptR1SinkColdFn(q17b)
             if xaAirWproofCallsOf(q18) == nil {
                 return q18
             } else {

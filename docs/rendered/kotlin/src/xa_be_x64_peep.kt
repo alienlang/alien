@@ -4671,7 +4671,8 @@ private fun xaBeX64PpTryR2526(ins: Any?, op: Long, r1: Any?, ltM: Any?, lposM: A
             pairp(r1) &&
             r1.first == listOf(51L) &&
             pairp(r1.second) &&
-            cadr(r1).first == 0L) -> {
+            cadr(r1).first == 0L &&
+            !(lposM != null && lposM.second.containsKey(nth(1L, cadr(r1))))) -> {
             return Pair(listOf(ins), r1.second)
         }
         (op == 22L &&

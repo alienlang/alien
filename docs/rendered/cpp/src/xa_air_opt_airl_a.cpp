@@ -3954,22 +3954,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
       true
     );
-  } else if (((al_equal(opstr, "l.add") ||
-        al_equal(opstr, "l.sub") ||
-        al_equal(opstr, "l.or") ||
-        al_equal(opstr, "l.xor")) &&
-      (!al_is_null(cb)) &&
-      (al_tail(cb) == int64_t{0})) ||
-    ((al_equal(opstr, "l.shl") || al_equal(opstr, "l.sar") || al_equal(opstr, "l.shr")) &&
-      (!al_is_null(cb)) &&
-      al_truthy(xa_air_l_fixnum_fits(al_tail(cb))) &&
-      ((al_tail(cb) & int64_t{63}) == int64_t{0})) ||
-    (al_equal(opstr, "l.mul") && (!al_is_null(cb)) && (al_tail(cb) == int64_t{1})) ||
-    (al_equal(opstr, "l.and") && (!al_is_null(cb)) && (al_tail(cb) == int64_t{-1})) ||
-    ((al_equal(opstr, "l.and") || al_equal(opstr, "l.or")) &&
-      al_eq(xa_air_v_op_tag(a0), al_sym("var")) &&
-      al_eq(xa_air_v_op_tag(a1), al_sym("var")) &&
-      al_equal(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1)))) {
+  } else if ((!al_truthy(xa_air_opt_r2_hoisted_var_p(d0))) &&
+    (((al_equal(opstr, "l.add") ||
+          al_equal(opstr, "l.sub") ||
+          al_equal(opstr, "l.or") ||
+          al_equal(opstr, "l.xor")) &&
+        (!al_is_null(cb)) &&
+        (al_tail(cb) == int64_t{0})) ||
+      ((al_equal(opstr, "l.shl") || al_equal(opstr, "l.sar") || al_equal(opstr, "l.shr")) &&
+        (!al_is_null(cb)) &&
+        al_truthy(xa_air_l_fixnum_fits(al_tail(cb))) &&
+        ((al_tail(cb) & int64_t{63}) == int64_t{0})) ||
+      (al_equal(opstr, "l.mul") && (!al_is_null(cb)) && (al_tail(cb) == int64_t{1})) ||
+      (al_equal(opstr, "l.and") && (!al_is_null(cb)) && (al_tail(cb) == int64_t{-1})) ||
+      ((al_equal(opstr, "l.and") || al_equal(opstr, "l.or")) &&
+        al_eq(xa_air_v_op_tag(a0), al_sym("var")) &&
+        al_eq(xa_air_v_op_tag(a1), al_sym("var")) &&
+        al_equal(xa_air_v_op_arg1(a0), xa_air_v_op_arg1(a1))))) {
     const auto cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
     return xa_air_opt_l_sr_insts(
       insts,

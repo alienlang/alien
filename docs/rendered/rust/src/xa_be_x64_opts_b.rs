@@ -4846,11 +4846,11 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, 
             pairp(acc) &&
             al_truthy(&({
                 let pop = head(head(acc));
-                ((pop == 7) || ((pop == 8) || ((pop == 21) || (pop == 75))))
+                ((pop == 5) || ((pop == 7) || ((pop == 8) || ((pop == 21) || (pop == 75)))))
             })) &&
             pairp(r1) &&
             (head(head(r1)) == 0) &&
-            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 42)))) {
+            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 48)))) {
             xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(vec![191], acc))
         } else if ((op == 3) &&
             (nth(1, ins) == 5) &&

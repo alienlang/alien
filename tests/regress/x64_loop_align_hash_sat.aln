@@ -1,0 +1,203 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression coverage for loop alignment, raw IV unboxing, condition-refined
+;; l.select range proofs, imm64 loop hoisting, and u8-vec SIMD saturating-add /
+;; ASCII range-add vectorization across all 256 byte values and odd/unaligned lengths.
+
+;; Fill u8-vec[0..n) with (i + off) & 255.
+(def- fill-ramp ((buf !u8-vec) (n i64) (off i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (fill-ramp (u8-vec-set buf i (fxand (fx+ i off) 255)) n off (fx+ i 1))
+    buf))
+
+;; Fill u8-vec[0..n) with printable ASCII 32..126.
+(def- fill-ascii ((buf !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (fill-ascii (u8-vec-set buf i (fx+ 32 (fxmod (fx* (fx+ i 7) 37) 95))) n (fx+ i 1))
+    buf))
+
+;; ASCII validation loop over u8-vec.
+(def- ascii-valid-u8 ((buf u8-vec) (n i64) (i i64)) -> i64
+  (if (fx< i n)
+    (if (fx>= (u8-vec-ref buf i) 128) 0 (ascii-valid-u8 buf n (fx+ i 1)))
+    1))
+
+;; ASCII validation loop over str.
+(def- ascii-valid-str ((s str) (n i64) (i i64)) -> i64
+  (if (fx< i n)
+    (if (fx>= (byte s i) 128) 0 (ascii-valid-str s n (fx+ i 1)))
+    1))
+
+;; ASCII lowercase map src -> dst (exercises range-select fold + u8-rng SIMD vectorization).
+(def- ascii-lower-u8 ((src u8-vec) (dst !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (let ((c (u8-vec-ref src i)))
+      (ascii-lower-u8 src (u8-vec-set dst i (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)) n (fx+ i 1)))
+    dst))
+
+;; ASCII uppercase in-place map buf -> buf (exercises negative delta D=-32 + in-place self base).
+(def- ascii-upper-inplace ((buf !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (let ((c (u8-vec-ref buf i)))
+      (ascii-upper-inplace (u8-vec-set buf i (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)) n (fx+ i 1)))
+    buf))
+
+;; Combined ASCII validate + lowercase + uppercase count (exercises boxed nil-select range fold).
+(def- ascii-val-lower ((src u8-vec) (dst !u8-vec) (n i64) (i i64) (cnt i64)) -> !u8-vec
+  (if (fx< i n)
+    (let ((c (u8-vec-ref src i)))
+      (if (fx>= c 128)
+        (u8-vec-set dst 0 255)
+        (let ((up (and (fx>= c 65) (fx<= c 90))))
+          (ascii-val-lower src (u8-vec-set dst i (if up (fx+ c 32) c)) n (fx+ i 1) (if up (fx+ cnt 1) cnt)))))
+    (u8-vec-set dst 0 (fxand cnt 255))))
+
+;; Dense saturating +1 increment in-place over u8-vec (exercises u8-sat k=1 SIMD vectorization).
+(def- sat-inc1-u8 ((buf !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (let ((c (u8-vec-ref buf i)))
+      (sat-inc1-u8 (u8-vec-set buf i (if (fx< c 255) (fx+ c 1) 255)) n (fx+ i 1)))
+    buf))
+
+;; Dense saturating +k (k=10) increment in-place over u8-vec (exercises u8-sat k>1 SIMD vectorization).
+(def- sat-inc10-u8 ((buf !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (let ((c (u8-vec-ref buf i)))
+      (sat-inc10-u8 (u8-vec-set buf i (if (fx< c 246) (fx+ c 10) 255)) n (fx+ i 1)))
+    buf))
+
+;; Dense saturating +254 increment (extreme k=254 boundary check).
+(def- sat-inc254-u8 ((buf !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (let ((c (u8-vec-ref buf i)))
+      (sat-inc254-u8 (u8-vec-set buf i (if (fx< c 2) (fx+ c 254) 255)) n (fx+ i 1)))
+    buf))
+
+;; Weighted checksum over u8-vec[0..n) to verify every single byte lane.
+(def- cksum-u8 ((buf u8-vec) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx< i n)
+    (cksum-u8 buf n (fx+ i 1) (fxand (fx+ (fx* acc 31) (u8-vec-ref buf i)) 4294967295))
+    acc))
+
+;; SuperFastHash-style unaligned u16 loop over u8-vec.
+(def- sfh-u8 ((buf u8-vec) (end i64) (i i64) (h i64)) -> i64
+  (if (fx< i end)
+    (let* ((h1 (fxand (fx+ h (u8-vec-u16-at buf i)) 4294967295))
+           (tmp (fxxor (fxand (fxshl (u8-vec-u16-at buf (fx+ i 2)) 11) 4294967295) h1))
+           (h2 (fxxor (fxand (fxshl h1 16) 4294967295) tmp))
+           (h3 (fxand (fx+ h2 (fxshr h2 11)) 4294967295)))
+      (sfh-u8 buf end (fx+ i 4) h3))
+    h))
+
+;; MurmurHash2-style unaligned u32 loop over str.
+(def- murmur2-str ((s str) (end i64) (i i64) (h i64)) -> i64
+  (if (fx< i end)
+    (let* ((k0 (bytes-u32-at s i))
+           (k1 (fxand (fx* k0 1540483477) 4294967295))
+           (k2 (fxxor k1 (fxshr k1 24)))
+           (k3 (fxand (fx* k2 1540483477) 4294967295))
+           (h1 (fxand (fx* h 1540483477) 4294967295))
+           (h2 (fxxor h1 k3)))
+      (murmur2-str s end (fx+ i 4) h2))
+    h))
+
+;; 4-row Count-Min Sketch saturating u8 counter updates.
+(def- sketch-u8 ((tbl !u8-vec) (n i64) (k i64) (x i64)) -> !u8-vec
+  (if (fx< k n)
+    (let* ((h1 (fxand (fx* (fx+ x 1) 2654435761) 4294967295))
+           (h2 (fxand (fx* (fxxor h1 (fxshr h1 16)) 2246822519) 4294967295))
+           (i0 (fxand h1 1023))
+           (i1 (fx+ 1024 (fxand (fxshr h1 10) 1023)))
+           (i2 (fx+ 2048 (fxand h2 1023)))
+           (i3 (fx+ 3072 (fxand (fxshr h2 10) 1023)))
+           (c0 (u8-vec-ref tbl i0))
+           ((t1 !u8-vec) (u8-vec-set tbl i0 (if (fx< c0 255) (fx+ c0 1) 255)))
+           (c1 (u8-vec-ref t1 i1))
+           ((t2 !u8-vec) (u8-vec-set t1 i1 (if (fx< c1 255) (fx+ c1 1) 255)))
+           (c2 (u8-vec-ref t2 i2))
+           ((t3 !u8-vec) (u8-vec-set t2 i2 (if (fx< c2 255) (fx+ c2 1) 255)))
+           (c3 (u8-vec-ref t3 i3))
+           ((t4 !u8-vec) (u8-vec-set t3 i3 (if (fx< c3 255) (fx+ c3 1) 255))))
+      (sketch-u8 t4 n (fx+ k 1) h2))
+    tbl))
+
+;; Check every byte value 0..255 against scalar reference expectations.
+(def- check-all-256-loop ((lo u8-vec) (up u8-vec) (s1 u8-vec) (s10 u8-vec) (s254 u8-vec) (i i64)) -> i64
+  (if (fx< i 256)
+    (let ((exp-lo (if (and (fx>= i 65) (fx<= i 90)) (fx+ i 32) i))
+          (exp-up (if (and (fx>= i 97) (fx<= i 122)) (fx- i 32) i))
+          (exp-s1 (if (fx< i 255) (fx+ i 1) 255))
+          (exp-s10 (if (fx< i 246) (fx+ i 10) 255))
+          (exp-s254 (if (fx< i 2) (fx+ i 254) 255)))
+      (if (and (fx= (u8-vec-ref lo i) exp-lo)
+               (fx= (u8-vec-ref up i) exp-up)
+               (fx= (u8-vec-ref s1 i) exp-s1)
+               (fx= (u8-vec-ref s10 i) exp-s10)
+               (fx= (u8-vec-ref s254 i) exp-s254))
+        (check-all-256-loop lo up s1 s10 s254 (fx+ i 1))
+        (fx+ 1000 i)))
+    0))
+
+;; Verify exact bytewise equality of all 256 values under lowercase, uppercase, and sat-inc {1,10,254}.
+(def- check-all-256 () -> i64
+  (let* ((ramp (fill-ramp (u8-vec-make 256 0) 256 0 0))
+         (lo (ascii-lower-u8 ramp (u8-vec-make 256 0) 256 0))
+         (up (ascii-upper-inplace (fill-ramp (u8-vec-make 256 0) 256 0 0) 256 0))
+         (s1 (sat-inc1-u8 (fill-ramp (u8-vec-make 256 0) 256 0 0) 256 0))
+         (s10 (sat-inc10-u8 (fill-ramp (u8-vec-make 256 0) 256 0 0) 256 0))
+         (s254 (sat-inc254-u8 (fill-ramp (u8-vec-make 256 0) 256 0 0) 256 0)))
+    (check-all-256-loop lo up s1 s10 s254 0)))
+
+;; Convert u8-vec[0..n) into a byte string (eval-compatible).
+(def- u8-to-str-loop ((buf u8-vec) (n i64) (i i64) (sb strbuf)) -> str
+  (if (fx< i n)
+    (u8-to-str-loop buf n (fx+ i 1) (strbuf-push-byte! sb (u8-vec-ref buf i)))
+    (strbuf-to-str sb)))
+
+;; Signed boundary select against -1 and shifted-range checks (regression for kb wrap & range-select guards).
+(def- check-boundary-select ((x i64)) -> i64
+  (let* ((a (if (fx< x -1) 11 22))
+         (b (if (and (fx>= x 40) (fx<= x 49)) x 0))
+         (c (if (and (fx>= x 0) (fx<= x 0)) 11 22))
+         (d (if (and (fx>= x -10) (fx<= x -2)) (fx+ x 20) x)))
+    (fx+ (fx+ a b) (fx+ c (fxand d 255)))))
+
+;; Fixnum-ceiling loop step checks (2^60 - 2, 2^60 - 1) exercising raw/tagged sar3 headroom guards.
+(def- check-fx-ceiling ((x i64) (y i64) (step i64)) -> i64
+  (if (fx< x y)
+    (if (fx= step 1) (fx+ x 1) (fx+ x 2))
+    0))
+
+;; Edge u8-vec loop subtracting min-fixnum (-2^60) to verify zero compiler fixnum traps in u8-sel matcher.
+(def- check-minfx-u8 ((buf !u8-vec) (n i64) (i i64)) -> !u8-vec
+  (if (fx< i n)
+    (let* ((c (u8-vec-ref buf i))
+           (v (if (fx< c 254) (fxand (fx- c -1152921504606846976) 255) 255)))
+      (check-minfx-u8 (u8-vec-set buf i v) n (fx+ i 1)))
+    buf))
+
+;; Entry point running all 256-value bytewise checks, ASCII loops, hash loops, sketch updates, and boundary checks.
+(def main () !io
+  (let* ((a64 (fill-ascii (u8-vec-make 64 0) 64 0))
+         (a64-bad (u8-vec-set (fill-ascii (u8-vec-make 64 0) 64 0) 63 128))
+         (s64 (u8-to-str-loop a64 64 0 (strbuf-new 64)))
+         (s64-bad (u8-to-str-loop a64-bad 64 0 (strbuf-new 64)))
+         (r33 (fill-ramp (u8-vec-make 33 0) 33 60 0))
+         (lo33 (ascii-lower-u8 r33 (u8-vec-make 33 0) 33 0))
+         (vl64 (ascii-val-lower a64 (u8-vec-make 64 0) 64 0 0))
+         (vl64-bad (ascii-val-lower a64-bad (u8-vec-make 64 0) 64 0 0))
+         (sk (sketch-u8 (u8-vec-make 4096 0) 2000 0 123456789))
+         (mf (check-minfx-u8 (fill-ramp (u8-vec-make 32 0) 32 240 0) 32 0))
+         (hi-fx 1152921504606846975)
+         (lo-fx -1152921504606846976))
+    (print (check-all-256))
+    (print (list (ascii-valid-u8 a64 64 0) (ascii-valid-u8 a64-bad 64 0)
+                 (ascii-valid-str s64 64 0) (ascii-valid-str s64-bad 64 0)))
+    (print (list (cksum-u8 lo33 33 0 0) (u8-vec-ref vl64 0) (u8-vec-ref vl64-bad 0)))
+    (print (list (sfh-u8 a64 61 0 64) (murmur2-str s64 61 0 123) (cksum-u8 sk 4096 0 0)))
+    (print (list (check-boundary-select 0) (check-boundary-select -2)
+                 (check-boundary-select 45) (check-boundary-select 300)
+                 (check-boundary-select hi-fx) (check-boundary-select lo-fx)
+                 (check-fx-ceiling (fx- hi-fx 1) hi-fx 1)
+                 (check-fx-ceiling (fx- hi-fx 2) hi-fx 2)
+                 (cksum-u8 mf 32 0 0)))
+    0))

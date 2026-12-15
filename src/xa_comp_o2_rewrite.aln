@@ -2099,8 +2099,8 @@
         (t (xa-air-r1-lh-edges-score (cdr edges) pi pnm def-m
              (if (xa-air-r1-lh-arg-cancellable-p a def-m) (fx+ cancel 1) cancel) (fx+ non-self 1)))))))
 
-;; Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`.
-(def- xa-air-r1-lh-buse-insts ((insts vec) (i i64) (n i64) bmap is-cold (sc i64) (bc i64))
+;; Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`.
+(def- xa-air-r1-lh-buse-insts ((insts vec) (i i64) (n i64) bmap is-cold is-lv (sc i64) (bc i64))
   (if (fx>= i n)
     (cons sc bc)
     (let* ((ins (vec-ref insts i))
@@ -2109,22 +2109,30 @@
            (hit (xa-air-sbb-ops-uses-any-p as bmap)))
       (cond
         ((not hit)
-         (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold sc bc))
+         (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold is-lv sc bc))
         ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
               (equal (xa-air-v-op-arg1 (nth 1 as)) 3))
-         (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold (fx+ sc 1) bc))
+         (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold is-lv (fx+ sc 1) bc))
         ((or (xa-air-s3-cmp-op-p op) (equal op "l.and") is-cold)
-         (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold sc bc))
-        (t (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold sc (fx+ bc 1)))))))
+         (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold is-lv sc bc))
+        ((and is-lv (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2)
+              (or (and (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
+                       (fx= (fxand (xa-air-v-op-arg1 (nth 1 as)) 7) 0))
+                  (and (equal op "l.add") (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i)
+                       (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 0 as)))
+                       (fx= (fxand (xa-air-v-op-arg1 (nth 0 as)) 7) 0))))
+         (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold is-lv sc bc))
+        (t (xa-air-r1-lh-buse-insts insts (fx+ i 1) n bmap is-cold is-lv sc (fx+ bc 1)))))))
 
-(def- xa-air-r1-lh-buse-blks ((blocks vec) (b i64) (nb i64) bmap (sc i64) (bc i64))
+;; Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators.
+(def- xa-air-r1-lh-buse-blks ((blocks vec) (b i64) (nb i64) bmap is-lv (sc i64) (bc i64))
   (if (fx>= b nb) (cons sc bc)
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
            (is-c (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold"))
-           (r (xa-air-r1-lh-buse-insts insts 0 (vec-len insts) bmap is-c sc bc))
+           (r (xa-air-r1-lh-buse-insts insts 0 (vec-len insts) bmap is-c is-lv sc bc))
            (tm (xa-air-blk-term blk))
            (bc1 (if (and (not (null tm)) (xa-air-sbb-ops-uses-any-p (xa-air-term-args tm) bmap)) (fx+ (cdr r) 2) (cdr r))))
-      (xa-air-r1-lh-buse-blks blocks (fx+ b 1) nb bmap (car r) bc1))))
+      (xa-air-r1-lh-buse-blks blocks (fx+ b 1) nb bmap is-lv (car r) bc1))))
 
 ;; Emit `(l.sar (l.val.bits arg) 3)` (or `(l.sar w 3)` / `(i K)`) at end of predecessor block for edge arg `a`.
 (def- xa-air-r1-lh-unbox-arg (a pnm rnm def-m pfx vt taken ex-acc)
@@ -2237,33 +2245,36 @@
          (if (not (cdr r)) (car r) (xa-air-r1-lh-close blocks nb hnm (car r) (fx- fuel 1)))))))
 
 ;; Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate).
-(def- xa-air-r1-lh-group-prof ((blocks vec) (nb i64) hnm ks cand-m edges def-m (tot-gain i64) (ok-all bool))
+(def- xa-air-r1-lh-group-prof ((blocks vec) (nb i64) hnm ks cand-m edges def-m is-lv (tot-gain i64) (ok-all bool))
   (if (or (null ks) (not ok-all)) (and ok-all (fx>= tot-gain 1))
     (let* ((pi (car ks)) (pnm (get cand-m pi))
            (chk (xa-air-r1-lh-check-p blocks 0 nb pnm hnm cand-m (map)))
-           (bu (xa-air-r1-lh-buse-blks blocks 0 nb (cdr chk) 0 0))
+           (bu (xa-air-r1-lh-buse-blks blocks 0 nb (cdr chk) is-lv 0 0))
            (sc (car bu)) (bc (cdr bu))
            (es (xa-air-r1-lh-edges-score edges pi pnm def-m 0 0))
            (gain (fx+ sc (car es)))
            (p-ok (and (car chk) (fx>= sc 1) (or (fx<= bc 1) (and (fx<= bc 3) (fx>= (car es) 2))))))
-      (xa-air-r1-lh-group-prof blocks nb hnm (cdr ks) cand-m edges def-m (fx+ tot-gain gain) (and ok-all p-ok)))))
+      (xa-air-r1-lh-group-prof blocks nb hnm (cdr ks) cand-m edges def-m is-lv (fx+ tot-gain gain) (and ok-all p-ok)))))
 
+;; Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`.
 (def- xa-air-r1-lh-build-rmaps (ks cand-m vt taken rmap pmap)
   (if (null ks) (cons rmap pmap)
     (let* ((pi (car ks)) (pnm (get cand-m pi))
            (rnm (xa-air-opt-loop-fresh-blk (cat pnm "_raw") "" pi vt taken)))
       (xa-air-r1-lh-build-rmaps (cdr ks) cand-m vt (put taken rnm t) (put rmap pi rnm) (put pmap pnm rnm)))))
 
+;; Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 (def- xa-air-r1-lh-scan ((blocks vec) (b i64) (nb i64) in-m def-m vt)
   (if (fx>= b nb) nil
-    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (es (get in-m b)))
+    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (es (get in-m b))
+           (is-lv (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "lv-bce-fh")))
       (if (or (fx= b 0) (null ps) (null es) (eq es 'sw)
-              (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "loop-header")))
+              (not (or is-lv (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "loop-header"))))
         (xa-air-r1-lh-scan blocks (fx+ b 1) nb in-m def-m vt)
         (let* ((hnm (xa-air-blk-name blk))
                (c0 (xa-air-r1-lh-fix-slots ps 0 vt (map)))
                (cm (xa-air-r1-lh-close blocks nb hnm c0 (fx+ (map-len c0) 1))))
-          (if (and (fx> (map-len cm) 0) (xa-air-r1-lh-group-prof blocks nb hnm (map-keys cm) cm es def-m 0 t))
+          (if (and (fx> (map-len cm) 0) (xa-air-r1-lh-group-prof blocks nb hnm (map-keys cm) cm es def-m is-lv 0 t))
             (let ((rm (xa-air-r1-lh-build-rmaps (map-keys cm) cm vt (map) (map) (map))))
               (list b hnm (car rm) (cdr rm)))
             (xa-air-r1-lh-scan blocks (fx+ b 1) nb in-m def-m vt)))))))
@@ -2334,9 +2345,11 @@
            (lm2 (if (null tm) lm1 (xa-air-r1-lca-ops (xa-air-term-args tm) b lm1 idom nb))))
       (xa-air-r1-lca-blks blocks (fx+ b 1) nb lm2 idom))))
 
+;; Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
 (def- xa-air-r1-lh-set ((blocks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
-    (let ((is-lh (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "loop-header")))
+    (let* ((at (xa-air-blk-attrs (vec-ref blocks b)))
+           (is-lh (or (xa-air-opt-licm-tag-p at "loop-header") (xa-air-opt-licm-tag-p at "lv-bce-fh"))))
       (xa-air-r1-lh-set blocks (fx+ b 1) nb (if is-lh (put m b t) m)))))
 
 ;; True when an inst in `tb` (`insts[i..n)`) reads `dset` and is itself a sink candidate with use LCA outside `tb`.

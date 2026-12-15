@@ -1980,10 +1980,17 @@ xa_air_opt_lv_match_map(Lp, Iv, Fx) ->
                             xa_air_opt_lv_other_inv_p(Hps, 0, al_at(Iv, 0), OkIdxs, Lp, Fx);
                         false -> nil
                     end,
-                    E3 = case (al_truthy(Oinv) andalso
+                    E3a = case (al_truthy(Oinv) andalso
                         (al_truthy(PwfOk) orelse (al_truthy(InvOk) andalso (xa_list_len(Bids) =:= 2)))) of
                         true -> xa_air_opt_lv_map_expr(al_nth(5, Sargs), Ety, Kind, Sc, Lp, Iv, Fx);
                         false -> nil
+                    end,
+                    E3 = case ((E3a =:= nil orelse E3a =:= []) andalso
+                        (Ety =:= "i8") andalso
+                        al_truthy(Oinv) andalso
+                        (al_truthy(PwfOk) orelse (al_truthy(InvOk) andalso (xa_list_len(Bids) =:= 2)))) of
+                        true -> xa_air_opt_lv_match_u8_sel(al_nth(5, Sargs), Dstop, Lp, Iv, Fx);
+                        false -> E3a
                     end,
                     Expr = case ((E3 =:= nil orelse E3 =:= []) andalso
                         al_truthy(Oinv) andalso
@@ -2359,15 +2366,21 @@ xa_air_opt_lv_expr_vecs(Expr) ->
             true -> xa_air_opt_lv_fused_bases(al_nth(2, Expr), nil);
             false -> case (al_car(Expr) =:= mmt) of
                 true -> xa_air_ipa_fwd_names(xa_air_opt_lv_mmt_leaves(al_nth(1, Expr), vec, nil), nil);
-                false -> L0 = al_nth(2, Expr),
-                L1 = al_nth(3, Expr),
-                (case (al_car(L0) =:= vec) of
+                false -> case ((al_car(Expr) =:= 'u8-sat') orelse (al_car(Expr) =:= 'u8-rng')) of
+                    true -> case (al_nth(1, Expr) =:= self) of
+                        true -> nil;
+                        false -> [al_nth(1, Expr)]
+                    end;
+                    false -> L0 = al_nth(2, Expr),
+                    L1 = al_nth(3, Expr),
+                    (case (al_car(L0) =:= vec) of
     true -> [al_nth(1, L0)];
     false -> nil
 end ++ case (al_car(L1) =:= vec) of
     true -> [al_nth(1, L1)];
     false -> nil
 end)
+                end
             end
         end
     end.
@@ -2914,7 +2927,10 @@ xa_air_opt_lv_emit_map_w2(Fn, Fx, Lp, Iv, Spec, Dk, Pr, Mdst, Msrcs, Conds, Ms) 
     OvfK = xa_air_opt_lv_map_ovf_kind(Ety, Expr),
     Scp = case (al_car(Expr) =:= fused) of
         true -> xa_air_opt_lv_fused_broadcasts(al_nth(2, Expr), Vty, Lp, Fx, al_at(Dk, 2), Conds, Ms, nil);
-        false -> xa_air_opt_lv_map_prep_sc(Ety, Vty, Expr, Lp, Fx, al_at(Dk, 2), Conds, Ms)
+        false -> case ((al_car(Expr) =:= 'u8-sat') orelse (al_car(Expr) =:= 'u8-rng')) of
+            true -> xa_air_opt_lv_u8_sel_prep(Expr, Vty, Conds, Ms, Fx);
+            false -> xa_air_opt_lv_map_prep_sc(Ety, Vty, Expr, Lp, Fx, al_at(Dk, 2), Conds, Ms)
+        end
     end,
     case (Scp =:= nil orelse Scp =:= []) of
         true -> nil;
@@ -3163,58 +3179,61 @@ xa_air_opt_lv_map_body(VbNm, VhNm, Hvars, Evars, Xv, Mdst, Msrcs, Vsc, V32k, Ovf
     Expr = al_at(Spec, 7),
     Comp = case (al_car(Expr) =:= fused) of
         true -> nil;
-        false -> case (al_car(Expr) =:= axpy) of
-            true -> La = xa_air_opt_loop_emit(
-                al_cdr(Off),
-                "lv_la",
-                Vty,
-                "v.load",
-                [['imm-type', Vty], al_nth(0, Msrcs), al_car(Off)],
-                Fx
-            ),
-            Lb = xa_air_opt_loop_emit(
-                al_cdr(La),
-                "lv_lb",
-                Vty,
-                "v.load",
-                [['imm-type', Vty], al_nth(1, Msrcs), al_car(Off)],
-                Fx
-            ),
-            Margs = case al_truthy(al_nth(4, Expr)) of
-                true -> [Vsc, al_car(La)];
-                false -> [al_car(La), Vsc]
-            end,
-            Mp = xa_air_opt_loop_emit(al_cdr(Lb), "lv_mp", Vty, "v.mul", Margs, Fx),
-            Aargs = case al_truthy(al_nth(5, Expr)) of
-                true -> [al_car(Lb), al_car(Mp)];
-                false -> [al_car(Mp), al_car(Lb)]
-            end,
-            Ad = xa_air_opt_loop_emit(al_cdr(Mp), "lv_ad", Vty, "v.add", Aargs, Fx),
-            [al_car(Ad), al_car(La), al_car(Lb), al_cdr(Ad)];
-            false -> L0 = al_nth(2, Expr),
-            L1 = al_nth(3, Expr),
-            O0 = case (al_car(L0) =:= vec) of
-                true ->
-                    xa_air_opt_loop_emit(
-                        al_cdr(Off),
-                        "lv_la",
-                        Vty,
-                        "v.load",
-                        [['imm-type', Vty], al_nth(0, Msrcs), al_car(Off)],
-                        Fx
-                    );
-                false -> al_cons(Vsc, al_cdr(Off))
-            end,
-            S1 = case (al_car(L0) =:= vec) of
-                true -> al_nth(1, Msrcs);
-                false -> al_nth(0, Msrcs)
-            end,
-            O1 = case (al_car(L1) =:= vec) of
-                true -> xa_air_opt_loop_emit(al_cdr(O0), "lv_lb", Vty, "v.load", [['imm-type', Vty], S1, al_car(Off)], Fx);
-                false -> al_cons(Vsc, al_cdr(O0))
-            end,
-            Vr = xa_air_opt_loop_emit(al_cdr(O1), "lv_vr", Vty, al_nth(1, Expr), [al_car(O0), al_car(O1)], Fx),
-            [al_car(Vr), al_car(O0), al_car(O1), al_cdr(Vr)]
+        false -> case ((al_car(Expr) =:= 'u8-sat') orelse (al_car(Expr) =:= 'u8-rng')) of
+            true -> xa_air_opt_lv_u8_sel_body(Expr, Mdst, Msrcs, Vsc, al_car(Off), Vty, al_cdr(Off), Fx);
+            false -> case (al_car(Expr) =:= axpy) of
+                true -> La = xa_air_opt_loop_emit(
+                    al_cdr(Off),
+                    "lv_la",
+                    Vty,
+                    "v.load",
+                    [['imm-type', Vty], al_nth(0, Msrcs), al_car(Off)],
+                    Fx
+                ),
+                Lb = xa_air_opt_loop_emit(
+                    al_cdr(La),
+                    "lv_lb",
+                    Vty,
+                    "v.load",
+                    [['imm-type', Vty], al_nth(1, Msrcs), al_car(Off)],
+                    Fx
+                ),
+                Margs = case al_truthy(al_nth(4, Expr)) of
+                    true -> [Vsc, al_car(La)];
+                    false -> [al_car(La), Vsc]
+                end,
+                Mp = xa_air_opt_loop_emit(al_cdr(Lb), "lv_mp", Vty, "v.mul", Margs, Fx),
+                Aargs = case al_truthy(al_nth(5, Expr)) of
+                    true -> [al_car(Lb), al_car(Mp)];
+                    false -> [al_car(Mp), al_car(Lb)]
+                end,
+                Ad = xa_air_opt_loop_emit(al_cdr(Mp), "lv_ad", Vty, "v.add", Aargs, Fx),
+                [al_car(Ad), al_car(La), al_car(Lb), al_cdr(Ad)];
+                false -> L0 = al_nth(2, Expr),
+                L1 = al_nth(3, Expr),
+                O0 = case (al_car(L0) =:= vec) of
+                    true ->
+                        xa_air_opt_loop_emit(
+                            al_cdr(Off),
+                            "lv_la",
+                            Vty,
+                            "v.load",
+                            [['imm-type', Vty], al_nth(0, Msrcs), al_car(Off)],
+                            Fx
+                        );
+                    false -> al_cons(Vsc, al_cdr(Off))
+                end,
+                S1 = case (al_car(L0) =:= vec) of
+                    true -> al_nth(1, Msrcs);
+                    false -> al_nth(0, Msrcs)
+                end,
+                O1 = case (al_car(L1) =:= vec) of
+                    true -> xa_air_opt_loop_emit(al_cdr(O0), "lv_lb", Vty, "v.load", [['imm-type', Vty], S1, al_car(Off)], Fx);
+                    false -> al_cons(Vsc, al_cdr(O0))
+                end,
+                Vr = xa_air_opt_loop_emit(al_cdr(O1), "lv_vr", Vty, al_nth(1, Expr), [al_car(O0), al_car(O1)], Fx),
+                [al_car(Vr), al_car(O0), al_car(O1), al_cdr(Vr)]
+            end
         end
     end,
     Ms1 = case (Comp =:= nil orelse Comp =:= []) of

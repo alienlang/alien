@@ -1873,11 +1873,19 @@ pub fn xa_air_opt_lv_match_map(lp: Val, iv: Val, fx: Val) -> Val {
             } else {
                 None
             };
-            let e3 = if (al_truthy(&(oinv)) &&
+            let e3a = if (al_truthy(&(oinv)) &&
                     (al_truthy(&(pwf_ok)) || (al_truthy(&(inv_ok)) && (xa_list_len(bids) == 2)))) {
                 xa_air_opt_lv_map_expr(nth(5, sargs), ety, kind, sc, lp, iv, fx)
             } else {
                 None
+            };
+            let e3 = if (e3a.is_none() &&
+                    (ety == "i8") &&
+                    al_truthy(&(oinv)) &&
+                    (al_truthy(&(pwf_ok)) || (al_truthy(&(inv_ok)) && (xa_list_len(bids) == 2)))) {
+                xa_air_opt_lv_match_u8_sel(nth(5, sargs), dstop, lp, iv, fx)
+            } else {
+                e3a
             };
             let expr = if (e3.is_none() &&
                     al_truthy(&(oinv)) &&
@@ -2246,6 +2254,12 @@ pub fn xa_air_opt_lv_expr_vecs(expr: Val) -> Val {
         xa_air_opt_lv_fused_bases(nth(2, expr), None)
     } else if al_eq(head(expr), sym("mmt")) {
         xa_air_ipa_fwd_names(xa_air_opt_lv_mmt_leaves(nth(1, expr), sym("vec"), None), None)
+    } else if (al_eq(head(expr), sym("u8-sat")) || al_eq(head(expr), sym("u8-rng"))) {
+        if al_eq(nth(1, expr), sym("self")) {
+            None
+        } else {
+            vec![nth(1, expr)]
+        }
     } else {
         let l0 = nth(2, expr);
         let l1 = nth(3, expr);
@@ -2689,11 +2703,7 @@ pub fn xa_air_opt_lv_emit_map_w2(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val,
     let vty = vec![sym("vec"), ety, lanes];
     let expr = spec[7];
     let ovf_k = xa_air_opt_lv_map_ovf_kind(ety, expr);
-    let scp = if al_eq(head(expr), sym("fused")) {
-        xa_air_opt_lv_fused_broadcasts(nth(2, expr), vty, lp, fx, dk[2], conds, ms, None)
-    } else {
-        xa_air_opt_lv_map_prep_sc(ety, vty, expr, lp, fx, dk[2], conds, ms)
-    };
+    let scp = (if al_eq(head(expr), sym("fused")) { xa_air_opt_lv_fused_broadcasts(nth(2, expr), vty, lp, fx, dk[2], conds, ms, None) } else { (if (al_eq(head(expr), sym("u8-sat")) || al_eq(head(expr), sym("u8-rng"))) { xa_air_opt_lv_u8_sel_prep(expr, vty, conds, ms, fx) } else { xa_air_opt_lv_map_prep_sc(ety, vty, expr, lp, fx, dk[2], conds, ms) }) });
     if scp.is_none() {
         None
     } else {
@@ -2900,7 +2910,7 @@ pub fn xa_air_opt_lv_map_body(vb_nm: Val, vh_nm: Val, hvars: Val, evars: Val, xv
     let lanes = spec[3];
     let off = xa_air_opt_lv_byte_off(xv, iv, sc, 11, ms0, fx);
     let expr = spec[7];
-    let comp = (if al_eq(head(expr), sym("fused")) { None } else { (if al_eq(head(expr), sym("axpy")) { {
+    let comp = (if al_eq(head(expr), sym("fused")) { None } else { (if (al_eq(head(expr), sym("u8-sat")) || al_eq(head(expr), sym("u8-rng"))) { xa_air_opt_lv_u8_sel_body(expr, mdst, msrcs, vsc, head(off), vty, tail(off), fx) } else { (if al_eq(head(expr), sym("axpy")) { {
         let la = xa_air_opt_loop_emit(
             tail(off),
             "lv_la",
@@ -2952,7 +2962,7 @@ pub fn xa_air_opt_lv_map_body(vb_nm: Val, vh_nm: Val, hvars: Val, evars: Val, xv
         };
         let vr = xa_air_opt_loop_emit(tail(o1), "lv_vr", vty, nth(1, expr), vec![head(o0), head(o1)], fx);
         vec![head(vr), head(o0), head(o1), tail(vr)]
-    } }) });
+    } }) }) });
     let ms1 = if comp.is_none() {
         xa_air_opt_lv_fused_map_store(expr, msrcs, vsc, mdst, off, vty, fx)
     } else {

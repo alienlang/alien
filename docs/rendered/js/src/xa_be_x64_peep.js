@@ -3967,7 +3967,8 @@ function xaBeX64PpTryR2526(ins, op, r1, ltM, lposM, curI, noMvRetP) {
     pairp(r1) &&
     al_equal(head(r1), [51n]) &&
     pairp(tail(r1)) &&
-    (head(head(tail(r1))) === 0n))) {
+    (head(head(tail(r1))) === 0n) &&
+    (!((!(lposM === null)) && tail(lposM).has(nth(1n, head(tail(r1)))))))) {
     return cons([ins], tail(r1));
   } else if (((op === 22n) &&
     (nth(1n, ins) === nth(2n, ins)) &&

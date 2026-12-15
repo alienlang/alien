@@ -5171,7 +5171,17 @@ fun xaAirM4bOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
             val q15 = xaAirOptR1SinkBrFn(q14)
             val q16 = if (q15 == q6 && (qm and 16L) == 0L) q15 else xaAirOptR1Load2WinFn(q15)
             val q17 = if (q15 == q14 && q16 == q15) q16 else xaAirOptR1SinkBrFn(q16)
-            val q18 = xaAirOptR1SinkColdFn(q17)
+            val q17b = run {
+                val fa = xaAirFnAttrs(q17)
+                if (!(cyc != null) ||
+                    (xaAirVHasAttrP(fa, "tgt-wasm")) != null ||
+                    (xaAirVHasAttrP(fa, "opt-size")) != null) {
+                    q17
+                } else {
+                    xaAirOptLHoistImm64Fn(q17)
+                }
+            }
+            val q18 = xaAirOptR1SinkColdFn(q17b)
             if (xaAirWproofCallsOf(q18) == null) {
                 return q18
             } else {

@@ -2192,7 +2192,17 @@ func xaAirOptLvMatchMap(lp any, iv any, fx any) any {
 				},
 			)
 			oinv := alAnd(each, func() any { return xaAirOptLvOtherInvP(hps, 0, alVecRef(iv, 0), okIdxs, lp, fx) })
-			e3 := func() any { if (alTruthy(oinv) && (alTruthy(pwfOk) || (alTruthy(invOk) && (xaListLen(bids) == 2)))) { return xaAirOptLvMapExpr(nth(5, sargs), ety, kind, sc, lp, iv, fx) }; return nil }()
+			e3a := func() any { if (alTruthy(oinv) && (alTruthy(pwfOk) || (alTruthy(invOk) && (xaListLen(bids) == 2)))) { return xaAirOptLvMapExpr(nth(5, sargs), ety, kind, sc, lp, iv, fx) }; return nil }()
+			e3 := func() any {
+				if ((e3a == nil) &&
+					alEqual(ety, "i8") &&
+					alTruthy(oinv) &&
+					(alTruthy(pwfOk) || (alTruthy(invOk) && (xaListLen(bids) == 2)))) {
+					return xaAirOptLvMatchU8Sel(nth(5, sargs), dstop, lp, iv, fx)
+				} else {
+					return e3a
+				}
+			}()
 			expr := func() any {
 				if ((e3 == nil) &&
 					alTruthy(oinv) &&
@@ -2565,6 +2575,12 @@ func xaAirOptLvExprVecs(expr any) any {
 		return xaAirOptLvFusedBases(nth(2, expr), nil)
 	} else if alEq(alHead(expr), alSym("mmt")) {
 		return xaAirIpaFwdNames(xaAirOptLvMmtLeaves(nth(1, expr), alSym("vec"), nil), nil)
+	} else if (alEq(alHead(expr), alSym("u8-sat")) || alEq(alHead(expr), alSym("u8-rng"))) {
+		if alEq(nth(1, expr), alSym("self")) {
+			return nil
+		} else {
+			return []any{nth(1, expr)}
+		}
 	} else {
 		l0 := nth(2, expr)
 		l1 := nth(3, expr)
@@ -3221,7 +3237,15 @@ func xaAirOptLvEmitMapW2(fn any, fx any, lp any, iv any, spec any, dk any, pr an
 	vty := []any{alSym("vec"), ety, lanes}
 	expr := alVecRef(spec, 7)
 	ovfK := xaAirOptLvMapOvfKind(ety, expr)
-	scp := func() any { if alEq(alHead(expr), alSym("fused")) { return xaAirOptLvFusedBroadcasts(nth(2, expr), vty, lp, fx, alVecRef(dk, 2), conds, ms, nil) }; return xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, alVecRef(dk, 2), conds, ms) }()
+	scp := func() any {
+		if alEq(alHead(expr), alSym("fused")) {
+			return xaAirOptLvFusedBroadcasts(nth(2, expr), vty, lp, fx, alVecRef(dk, 2), conds, ms, nil)
+		} else if (alEq(alHead(expr), alSym("u8-sat")) || alEq(alHead(expr), alSym("u8-rng"))) {
+			return xaAirOptLvU8SelPrep(expr, vty, conds, ms, fx)
+		} else {
+			return xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, alVecRef(dk, 2), conds, ms)
+		}
+	}()
 	if (scp == nil) {
 		return nil
 	} else {
@@ -3471,6 +3495,8 @@ func xaAirOptLvMapBody(vbNm any, vhNm any, hvars any, evars any, xv any, mdst an
 	comp := func() any {
 		if alEq(alHead(expr), alSym("fused")) {
 			return nil
+		} else if (alEq(alHead(expr), alSym("u8-sat")) || alEq(alHead(expr), alSym("u8-rng"))) {
+			return xaAirOptLvU8SelBody(expr, mdst, msrcs, vsc, alHead(off), vty, alTail(off), fx)
 		} else if alEq(alHead(expr), alSym("axpy")) {
 			la := xaAirOptLoopEmit(
 				alTail(off),

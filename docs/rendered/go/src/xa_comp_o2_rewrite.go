@@ -4302,9 +4302,9 @@ func xaAirR1LhEdgesScore(edges any, pi int64, pnm any, defM any, cancel int64, n
 	}
 }
 
-// Scan all uses of `bmap`: returns `(cons sc bc)` where `(l.add b (i 8*K))` counts as `sc` when small offset, not `bc`.
+// Scan all uses of `bmap`: returns `(cons sc bc)`; on `lv-bce-fh` fast inner loops, `(l.add|l.sub b 8*K)` is not `bc`.
 // local
-func xaAirR1LhBuseInsts(insts []any, i int64, n int64, bmap any, isCold any, sc int64, bc int64) any {
+func xaAirR1LhBuseInsts(insts []any, i int64, n int64, bmap any, isCold any, isLv any, sc int64, bc int64) any {
 	if (i >= n) {
 		return alCons(sc, bc)
 	} else {
@@ -4313,32 +4313,44 @@ func xaAirR1LhBuseInsts(insts []any, i int64, n int64, bmap any, isCold any, sc 
 		as := xaAirInstArgs(ins)
 		hit := xaAirSbbOpsUsesAnyP(as, bmap)
 		if (!alTruthy(hit)) {
-			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, sc, bc)
+			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, isLv, sc, bc)
 		} else if (alEqual(op, "l.sar") &&
 			(xaListLen(as) == 2) &&
 			alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
 			alEqual(xaAirVOpArg1(nth(1, as)), 3)) {
-			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, alWrap((sc + 1)), bc)
+			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, isLv, alWrap((sc + 1)), bc)
 		} else if (alTruthy(xaAirS3CmpOpP(op)) || alEqual(op, "l.and") || alTruthy(isCold)) {
-			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, sc, bc)
+			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, isLv, sc, bc)
+		} else if (alTruthy(isLv) &&
+			(alEqual(op, "l.add") || alEqual(op, "l.sub")) &&
+			(xaListLen(as) == 2) &&
+			((alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
+					alTruthy(xaAirS3FixnumP(xaAirVOpArg1(nth(1, as)))) &&
+					((xaAirVOpArg1(nth(1, as)) & 7) == 0)) ||
+				(alEqual(op, "l.add") &&
+					alEq(xaAirVOpTag(nth(0, as)), alSym("imm-i")) &&
+					alTruthy(xaAirS3FixnumP(xaAirVOpArg1(nth(0, as)))) &&
+					((xaAirVOpArg1(nth(0, as)) & 7) == 0)))) {
+			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, isLv, sc, bc)
 		} else {
-			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, sc, alWrap((bc + 1)))
+			return xaAirR1LhBuseInsts(insts, alWrap((i + 1)), n, bmap, isCold, isLv, sc, alWrap((bc + 1)))
 		}
 	}
 }
 
+// Sum `(sc . bc)` untag-saving vs boxing-cost uses of `bmap` across all blocks and terminators.
 // local
-func xaAirR1LhBuseBlks(blocks []any, b int64, nb int64, bmap any, sc int64, bc int64) any {
+func xaAirR1LhBuseBlks(blocks []any, b int64, nb int64, bmap any, isLv any, sc int64, bc int64) any {
 	if (b >= nb) {
 		return alCons(sc, bc)
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
 		isC := xaAirOptLicmTagP(xaAirBlkAttrs(blk), "cold")
-		r := xaAirR1LhBuseInsts(insts, 0, alLen(insts), bmap, isC, sc, bc)
+		r := xaAirR1LhBuseInsts(insts, 0, alLen(insts), bmap, isC, isLv, sc, bc)
 		tm := xaAirBlkTerm(blk)
 		bc1 := func() any { if ((!(tm == nil)) && alTruthy(xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), bmap))) { return alWrap((alTail(r) + 2)) }; return alTail(r) }()
-		return xaAirR1LhBuseBlks(blocks, alWrap((b + 1)), nb, bmap, alHead(r), bc1)
+		return xaAirR1LhBuseBlks(blocks, alWrap((b + 1)), nb, bmap, isLv, alHead(r), bc1)
 	}
 }
 
@@ -4702,14 +4714,14 @@ func xaAirR1LhClose(blocks []any, nb int64, hnm any, candM any, fuel int64) any 
 
 // Check whether candidate group `cand-m` is closed and profitable (requires `(car chk)` for every candidate).
 // local
-func xaAirR1LhGroupProf(blocks []any, nb int64, hnm any, ks any, candM any, edges any, defM any, totGain int64, okAll bool) any {
+func xaAirR1LhGroupProf(blocks []any, nb int64, hnm any, ks any, candM any, edges any, defM any, isLv any, totGain int64, okAll bool) any {
 	if ((ks == nil) || (!alTruthy(okAll))) {
 		return alAnd(okAll, func() any { return (totGain >= 1) })
 	} else {
 		pi := alHead(ks)
 		pnm := alGet(candM, pi)
 		chk := xaAirR1LhCheckP(blocks, 0, nb, pnm, hnm, candM, map[any]any{})
-		bu := xaAirR1LhBuseBlks(blocks, 0, nb, alTail(chk), 0, 0)
+		bu := xaAirR1LhBuseBlks(blocks, 0, nb, alTail(chk), isLv, 0, 0)
 		sc := alHead(bu)
 		bc := alTail(bu)
 		es := xaAirR1LhEdgesScore(edges, pi, pnm, defM, 0, 0)
@@ -4728,12 +4740,14 @@ func xaAirR1LhGroupProf(blocks []any, nb int64, hnm any, ks any, candM any, edge
 			candM,
 			edges,
 			defM,
+			isLv,
 			alWrap((totGain + gain)),
 			alAnd(okAll, func() any { return pOk }),
 		)
 	}
 }
 
+// Allocate fresh `*_raw` names for a profitable loop-header parameter group, returning `(rmap . pmap)`.
 // local
 func xaAirR1LhBuildRmaps(ks any, candM any, vt any, taken any, rmap any, pmap any) any {
 	if (ks == nil) {
@@ -4753,6 +4767,7 @@ func xaAirR1LhBuildRmaps(ks any, candM any, vt any, taken any, rmap any, pmap an
 	}
 }
 
+// Find the first profitable `loop-header` or `lv-bce-fh` block with unboxable fixnum parameters.
 // local
 func xaAirR1LhScan(blocks []any, b int64, nb int64, inM any, defM any, vt any) any {
 	if (b >= nb) {
@@ -4761,18 +4776,19 @@ func xaAirR1LhScan(blocks []any, b int64, nb int64, inM any, defM any, vt any) a
 		blk := alVecRef(blocks, b)
 		ps := xaAirBlkParams(blk)
 		es := alGet(inM, b)
+		isLv := xaAirOptLicmTagP(xaAirBlkAttrs(blk), "lv-bce-fh")
 		if ((b == 0) ||
 			(ps == nil) ||
 			(es == nil) ||
 			alEq(es, alSym("sw")) ||
-			(!(alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header"))))) {
+			(!(alTruthy(isLv) || alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(blk), "loop-header"))))) {
 			return xaAirR1LhScan(blocks, alWrap((b + 1)), nb, inM, defM, vt)
 		} else {
 			hnm := xaAirBlkName(blk)
 			c0 := xaAirR1LhFixSlots(ps, 0, vt, map[any]any{})
 			cm := xaAirR1LhClose(blocks, nb, hnm, c0, alWrap((alLen(c0) + 1)))
 			if ((alLen(cm) > 0) &&
-				alTruthy(xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, 0, true))) {
+				alTruthy(xaAirR1LhGroupProf(blocks, nb, hnm, mapKeys(cm), cm, es, defM, isLv, 0, true))) {
 				rm := xaAirR1LhBuildRmaps(mapKeys(cm), cm, vt, map[any]any{}, map[any]any{}, map[any]any{})
 				return []any{b, hnm, alHead(rm), alTail(rm)}
 			} else {
@@ -4948,12 +4964,19 @@ func xaAirR1LcaBlks(blocks []any, b int64, nb int64, lm any, idom any) any {
 	}
 }
 
+// Collect the set of block ids carrying `loop-header` or `lv-bce-fh` so sinking never enters a loop.
 // local
 func xaAirR1LhSet(blocks []any, b int64, nb int64, m any) any {
 	if (b >= nb) {
 		return m
 	} else {
-		isLh := xaAirOptLicmTagP(xaAirBlkAttrs(alVecRef(blocks, b)), "loop-header")
+		at := xaAirBlkAttrs(alVecRef(blocks, b))
+		isLh := alOr(
+			xaAirOptLicmTagP(at, "loop-header"),
+			func() any {
+				return xaAirOptLicmTagP(at, "lv-bce-fh")
+			},
+		)
 		return xaAirR1LhSet(
 			blocks,
 			alWrap((b + 1)),

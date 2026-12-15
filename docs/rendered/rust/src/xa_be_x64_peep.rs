@@ -3461,7 +3461,8 @@ fn xa_be_x64_pp_try_r25_26(ins: Val, op: i64, r1: Val, lt_m: Val, lpos_m: Val, c
         pairp(r1) &&
         (head(r1) == vec![51]) &&
         pairp(tail(r1)) &&
-        (head(head(tail(r1))) == 0)) {
+        (head(head(tail(r1))) == 0) &&
+        (!((!lpos_m.is_none()) && tail(lpos_m).contains_key(nth(1, head(tail(r1))))))) {
         cons(vec![ins], tail(r1))
     } else if ((op == 22) &&
         (nth(1, ins) == nth(2, ins)) &&
