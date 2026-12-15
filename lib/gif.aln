@@ -2,8 +2,8 @@
 
 (module gif
   (export GifFrame gifframe-image gifframe-delay gifframe-disposal gifframe-left gifframe-top gifframe-width gifframe-height
-          GifAnimation gifanimation-frames gifanimation-loop-count gif-decode gif-decode-opts gif-decode-frames
-          gif-decode-frames-opts gif-decode-fold gif-encode gif-encode-opts gif-encode-anim gif-encode-anim-opts)
+          GifAnimation gifanimation-frames gifanimation-loop-count GifDecodeOpts gifdecodeopts-limits gifdecodeopts-transparent-bg gif-decode-opts-make
+          gif-decode gif-decode-opts gif-decode-ex gif-decode-frames gif-decode-frames-opts gif-decode-frames-ex gif-decode-fold gif-decode-fold-ex gif-encode gif-encode-opts gif-encode-anim gif-encode-anim-opts)
 
   (import result :as res)
   (import image :as img)
@@ -79,4 +79,29 @@
 
   ;; Encodes an animation with default limits and no dithering.
   (def gif-encode-anim ((images (list img/Image)) (delays (list i64)) (loops i64)) -> (res/Result str str)
-    (gif-encode-anim-opts images delays loops nil (c/codec-default-limits))))
+    (gif-encode-anim-opts images delays loops nil (c/codec-default-limits)))
+
+  ;; GIF decode options (re-exported from gif_decode).
+  (type GifDecodeOpts gd/GifDecodeOpts)
+
+  ;; Returns the CodecLimits carried by GifDecodeOpts.
+  (def gifdecodeopts-limits ((o GifDecodeOpts)) -> c/CodecLimits (gd/gifdecodeopts-limits o))
+
+  ;; Returns whether web/mobile transparent-canvas mode is enabled.
+  (def gifdecodeopts-transparent-bg ((o GifDecodeOpts)) -> bool (gd/gifdecodeopts-transparent-bg o))
+
+  ;; Constructs GifDecodeOpts with caller limits and transparent-bg mode (nil = spec GIF89a, t = RGBA 0).
+  (def gif-decode-opts-make ((lim c/CodecLimits) (transparent-bg bool)) -> GifDecodeOpts
+    (gd/gif-decode-opts-make lim transparent-bg))
+
+  ;; Folds composited frames with GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
+  (def (gif-decode-fold-ex a) ((data str) (opts GifDecodeOpts) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+    (gd/gif-decode-fold-ex data opts init fold))
+
+  ;; Retains frames under GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
+  (def gif-decode-frames-ex ((data str) (opts GifDecodeOpts)) -> (res/Result GifAnimation str)
+    (gd/gif-decode-frames-ex data opts))
+
+  ;; Decodes only the first composited image under GifDecodeOpts (limits + optional transparent-bg mode).
+  (def gif-decode-ex ((data str) (opts GifDecodeOpts)) -> (res/Result img/Image str)
+    (gd/gif-decode-ex data opts)))
