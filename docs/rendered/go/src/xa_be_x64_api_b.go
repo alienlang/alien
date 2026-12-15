@@ -1201,7 +1201,7 @@ func xaAirIpaSvnmInstsMvP(insts any, i int64, n int64) bool {
 	}
 }
 
-// True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call.
+// True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 // local
 func xaAirIpaSvnmBlksMvP(blks any, b int64, nb int64) bool {
 	if (b >= nb) {
@@ -1210,7 +1210,7 @@ func xaAirIpaSvnmBlksMvP(blks any, b int64, nb int64) bool {
 		blk := alVecRef(blks, b)
 		tm := xaAirBlkTerm(blk)
 		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
-		if (alEqual(top, "ret") && (xaListLen(xaAirTermArgs(tm)) > 1)) {
+		if ((alEqual(top, "ret") || alEqual(top, "h.catch-ret")) && (xaListLen(xaAirTermArgs(tm)) > 1)) {
 			return true
 		} else {
 			ins := xaAirBlkInsts(blk)

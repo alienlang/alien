@@ -994,7 +994,7 @@ fn xa_air_ipa_svnm_insts_mv_p(insts: Val, i: i64, n: i64) -> bool {
     }
 }
 
-/// True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call.
+/// True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 // local
 fn xa_air_ipa_svnm_blks_mv_p(blks: Val, b: i64, nb: i64) -> bool {
     if (b >= nb) {
@@ -1003,7 +1003,7 @@ fn xa_air_ipa_svnm_blks_mv_p(blks: Val, b: i64, nb: i64) -> bool {
         let blk = al_vec_ref(blks, b);
         let tm = xa_air_blk_term(blk);
         let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
-        if ((top == "ret") && (xa_list_len(xa_air_term_args(tm)) > 1)) {
+        if (((top == "ret") || (top == "h.catch-ret")) && (xa_list_len(xa_air_term_args(tm)) > 1)) {
             true
         } else {
             let ins = xa_air_blk_insts(blk);

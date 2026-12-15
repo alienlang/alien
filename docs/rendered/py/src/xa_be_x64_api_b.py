@@ -912,7 +912,7 @@ def xa_air_ipa_svnm_insts_mv_p(insts, i: int, n: int) -> bool:
             else:
                 return xa_air_ipa_svnm_insts_mv_p(insts, al_wrap((i + 1)), n)
 
-# True when any block of `blks[b..nb)` returns >1 values or executes a multi-value call.
+# True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 # local
 def xa_air_ipa_svnm_blks_mv_p(blks, b: int, nb: int) -> bool:
     if (b >= nb):
@@ -921,7 +921,8 @@ def xa_air_ipa_svnm_blks_mv_p(blks, b: int, nb: int) -> bool:
         blk = al_vec_ref(blks, b)
         tm = xa_air_blk_term(blk)
         top = ("" if (tm is None) else str(xa_air_term_op(tm)))
-        if (al_equal(top, "ret") and (xa_list_len(xa_air_term_args(tm)) > 1)):
+        if ((al_equal(top, "ret") or al_equal(top, "h.catch-ret")) and
+            (xa_list_len(xa_air_term_args(tm)) > 1)):
             return True
         else:
             ins = xa_air_blk_insts(blk)
