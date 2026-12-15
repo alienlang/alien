@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 200 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 202 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2056,6 +2056,103 @@ func xaObjLifeNamesOpt(libPfx any, ebP any) any {
 	}
 }
 
+// Splice linked crypto HW probe calls into x86-64 `rt_lib_run_init_on_tc` BEFORE switching `%gs`/`r15` (bounded to fn).
+// local
+func xaObjX64PrewarmInitIr(entryIr any, aeadP any, shaP any, r15P any, inInit any, acc any) any {
+	if ((entryIr == nil) || ((!alTruthy(aeadP)) && (!alTruthy(shaP)))) {
+		if (acc == nil) {
+			return entryIr
+		} else {
+			return xaRevPrepend(acc, entryIr)
+		}
+	} else {
+		ins := alHead(entryIr)
+		rest := alTail(entryIr)
+		l0 := alAnd(
+			pairp(ins),
+			func() any {
+				return alAnd(
+					alEqual(alHead(ins), 0),
+					func() any {
+						return alAnd(
+							pairp(alTail(ins)),
+							func() any {
+								return alAnd(stringp(alHead(alTail(ins))), func() any { return alHead(alTail(ins)) })
+							},
+						)
+					},
+				)
+			},
+		)
+		in1 := func() any { if alEqual(ins, []any{0, "rt_lib_run_init_on_tc"}) { return true }; return inInit }()
+		calls := xaAppendFast(
+			func() any { if alTruthy(aeadP) { return []any{[]any{9, "rt_w1d_aead_hw_flags"}} }; return nil }(),
+			func() any { if alTruthy(shaP) { return []any{[]any{9, "rt_w1d_sha256_hw_flag"}} }; return nil }(),
+		)
+		if (alTruthy(inInit) &&
+			(alEqual(ins, []any{21}) || (alTruthy(l0) && (!((alLen(l0) > 0) && (alAt(l0, 0) == 46)))))) {
+			return xaRevPrepend(acc, entryIr)
+		} else if (alTruthy(in1) && (!alTruthy(r15P)) && alEqual(ins, []any{3, 4, 8, 7})) {
+			return xaRevPrepend(alCons(ins, acc), xaAppendFast(calls, alCons([]any{2, 7, 4, 8}, rest)))
+		} else if (alTruthy(in1) && alTruthy(r15P) && alEqual(ins, []any{1, 5, 4})) {
+			return xaRevPrepend(
+				alCons(ins, acc),
+				alCons([]any{1, 3, 7}, xaAppendFast(calls, alCons([]any{1, 7, 3}, rest))),
+			)
+		} else {
+			return xaObjX64PrewarmInitIr(rest, aeadP, shaP, r15P, in1, alCons(ins, acc))
+		}
+	}
+}
+
+// Splice linked crypto HW probe calls into AArch64 `rt_lib_run_init_on_tc` BEFORE switching `x28` (bounded to fn).
+// local
+func xaObjA64PrewarmInitIr(entryIr any, aeadP any, shaP any, inInit any, acc any) any {
+	if ((entryIr == nil) || ((!alTruthy(aeadP)) && (!alTruthy(shaP)))) {
+		if (acc == nil) {
+			return entryIr
+		} else {
+			return xaRevPrepend(acc, entryIr)
+		}
+	} else {
+		ins := alHead(entryIr)
+		rest := alTail(entryIr)
+		l0 := alAnd(
+			pairp(ins),
+			func() any {
+				return alAnd(
+					alEq(alHead(ins), alSym("lbl")),
+					func() any {
+						return alAnd(
+							pairp(alTail(ins)),
+							func() any {
+								return alAnd(stringp(alHead(alTail(ins))), func() any { return alHead(alTail(ins)) })
+							},
+						)
+					},
+				)
+			},
+		)
+		in1 := func() any { if alEqual(ins, []any{alSym("lbl"), "rt_lib_run_init_on_tc"}) { return true }; return inInit }()
+		calls := xaAppendFast(
+			func() any { if alTruthy(aeadP) { return []any{[]any{alSym("bl"), "rt_w1d_aead_hw_flags"}} }; return nil }(),
+			func() any { if alTruthy(shaP) { return []any{[]any{alSym("bl"), "rt_w1d_sha256_hw_flag"}} }; return nil }(),
+		)
+		if (alTruthy(inInit) &&
+			(alEqual(ins, []any{alSym("ret")}) ||
+				(alTruthy(l0) && (!((alLen(l0) > 0) && (alAt(l0, 0) == 46)))))) {
+			return xaRevPrepend(acc, entryIr)
+		} else if (alTruthy(in1) && alEqual(ins, []any{alSym("mov-rr"), 28, 0})) {
+			return xaRevPrepend(
+				acc,
+				alCons([]any{alSym("mov-rr"), 19, 0}, xaAppendFast(calls, alCons([]any{alSym("mov-rr"), 28, 19}, rest))),
+			)
+		} else {
+			return xaObjA64PrewarmInitIr(rest, aeadP, shaP, in1, alCons(ins, acc))
+		}
+	}
+}
+
 // Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // !caps: (!fs-ro !try)
@@ -2076,6 +2173,20 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 	rtIrs := nth(1, hyb)
 	bcloRefs1 := nth(2, hyb)
 	keptM := nth(3, hyb)
+	entryIr_2 := func() any {
+		if alTruthy(libP) {
+			return xaObjX64PrewarmInitIr(
+				entryIr,
+				xaSbHasP("rt_w1d_aead_hw_flags", keptM),
+				xaSbHasP("rt_w1d_sha256_hw_flag", keptM),
+				nil,
+				nil,
+				nil,
+			)
+		} else {
+			return entryIr
+		}
+	}()
 	rtPos := nth(4, hyb)
 	rtSdefs := nth(5, hyb)
 	rtCacc := nth(6, hyb)
@@ -2086,7 +2197,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 	tmplRefs := xaObjX64CaccRefLbls(rtCacc, map[any]any{})
 	codeRefs := func() any {
 		__th_1 := xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), tmplRefs)
-		__th_2 := xaObjX64CollectRefLbls(entryIr, __th_1)
+		__th_2 := xaObjX64CollectRefLbls(entryIr_2, __th_1)
 		__th_3 := xaObjX64CollectRefLbls(cbEnterIr, __th_2)
 		__th_4 := xaObjX64CollectRefLbls(expIr, __th_3)
 		__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
@@ -2114,7 +2225,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 	cstubs := xaObjX64CompactStubsLiveM(objAlts, keptM, stubRefs, map[any]any{}, nil)
 	codeAll := xaObjFlattenIrsRev(
 		[]any{
-			entryIr,
+			entryIr_2,
 			cbEnterIr,
 			expIr,
 			cbIr,
@@ -2388,11 +2499,26 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			modf := nth(0, ipr)
 			initIr := nth(1, ipr)
 			qsData := nth(2, ipr)
+			rtFns := xaAirModFuncs(rtMod)
+			entryIr_2 := func() any {
+				if alTruthy(libP) {
+					return xaObjX64PrewarmInitIr(
+						entryIr,
+						xaObjA64HasFnP(rtFns, "rt_w1d_aead_hw_flags"),
+						xaObjA64HasFnP(rtFns, "rt_w1d_sha256_hw_flag"),
+						alOr(tcR15P, func() any { return win64P }),
+						nil,
+						nil,
+					)
+				} else {
+					return entryIr
+				}
+			}()
 			bcloRefs := xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
 			codeRefsNt := func() any {
 				if ((qsData == nil) && (!(keptFns == nil))) {
 					__th_1 := xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), map[any]any{})
-					__th_2 := xaObjX64CollectRefLbls(entryIr, __th_1)
+					__th_2 := xaObjX64CollectRefLbls(entryIr_2, __th_1)
 					__th_3 := xaObjX64CollectRefLbls(cbEnterIr, __th_2)
 					__th_4 := xaObjX64CollectRefLbls(expIr, __th_3)
 					__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
@@ -2420,7 +2546,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 			preRefs := func() any {
 				__th_1 := xaObjX64CollectRefLbls(udata, map[any]any{})
-				__th_2 := xaObjX64CollectRefLbls(entryIr, __th_1)
+				__th_2 := xaObjX64CollectRefLbls(entryIr_2, __th_1)
 				__th_3 := xaObjX64CollectRefLbls(cbEnterIr, __th_2)
 				__th_4 := xaObjX64CollectRefLbls(expIr, __th_3)
 				__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
@@ -2429,7 +2555,6 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				__th_8 := xaObjX64IrsCollectRefLbls(uIrs, __th_7)
 				return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8)
 			}()
-			rtFns := xaAirModFuncs(rtMod)
 			trampBase := xaObjX64TrampsShaken(
 				tcR15P,
 				androidP,
@@ -2446,7 +2571,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			cstubs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64CompactStubsLive(objAlts, rtFns, stubRefs, map[any]any{}, nil) }()
 			codeAll := xaObjFlattenIrsRev(
 				[]any{
-					entryIr,
+					entryIr_2,
 					cbEnterIr,
 					expIr,
 					cbIr,
@@ -2829,6 +2954,19 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		rtSigs := nth(2, raw)
 		rtLblMap := nth(3, raw)
 		rtNamesM := xaAirRtRformNamesMap(rtRforms0, map[any]any{})
+		entryIr_2 := func() any {
+			if alTruthy(libP) {
+				return xaObjA64PrewarmInitIr(
+					entryIr,
+					xaSbHasP("rt_w1d_aead_hw_flags", rtNamesM),
+					xaSbHasP("rt_w1d_sha256_hw_flag", rtNamesM),
+					nil,
+					nil,
+				)
+			} else {
+				return entryIr
+			}
+		}()
 		rtDm := xaBeX64BuildDataMapLoop(rtModData, map[any]any{})
 		cmod2p := xaAirPreinternDataLoop(rtModData, cmod2_2)
 		pswap := xaObjA64ApplePthreadSwapRforms(
@@ -2870,7 +3008,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 				return nil
 			} else {
 				__th_1 := xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), tRefs)
-				__th_2 := xaObjA64CollectRefLbls(entryIr, __th_1)
+				__th_2 := xaObjA64CollectRefLbls(entryIr_2, __th_1)
 				__th_3 := xaObjA64CollectRefLbls(expIr, __th_2)
 				__th_4 := xaObjA64CollectRefLbls(cbIr, __th_3)
 				__th_5 := xaObjA64CollectRefLbls(initIr, __th_4)
@@ -2928,7 +3066,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		trampIr := xaAppendFast(trampBase, cstubs)
 		codeAll := xaObjFlattenIrsRev(
 			[]any{
-				entryIr,
+				entryIr_2,
 				expIr,
 				cbIr,
 				trampIr,

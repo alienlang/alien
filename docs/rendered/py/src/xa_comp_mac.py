@@ -904,12 +904,19 @@ def xa_builtin_info_ffi(name):
         tbl = " null-ptr:0 ptr-null?:1 ptr-add:2 read-bytes:2 read-bytes-into!:3 write-bytes:3 crc32c:2 xxh64:3 find-byte:4 read-str:2 read-cstr:2 read-i64:2 read-i64-fx:2 write-i64:3 read-i32:2 read-u32:2 write-i32:3 read-f64:2 write-f64:3 read-f32:2 write-f32:3 read-u32-be:2 write-u32-be:3 read-u64-be:2 write-u64-be:3 alloc-buf:1 free-buf:2 state-get:0 state-set:1 handle-new:1 handle-get:1 handle-set:2 handle-take:1 handle-put:2 handle-poison:1 handle-free:1 handle-valid-p:1 ext-bytes-wrap:1 secret-alloc:1 zeroize!:2 read-u8:2 write-u8:3 memcpy:3 find-json-special:3 skip-json-ws:3 memset:3 span-eq:3 copy-at:5 scan-copy-json-str:6 parse-i64-to:5 parse-f64-to:5 memeq:5 read-leb128-to:5 read-zigzag-to:5 read-zigzag-array:5 write-leb128:4 write-zigzag:4 write-i64-dec:4 write-zigzag-from:5 write-zigzag-array:5 read-f64-vec:2 read-f64-vec-into!:3 write-f64-vec:3 read-i64-vec:2 write-i64-vec:3 read-i32-vec:2 read-i32-vec-into!:3 write-i32-vec:3 f64-dot-ptr:3 f64-dot-norm-ptr:3 "
         pat = (" " + (al_sub(name, 4, al_len(name)) + ":"))
         pos = string_find(tbl, pat, 0)
-        if (pos < 0):
-            return None
-        else:
+        if (pos >= 0):
             ar = al_wrap((al_at(tbl, al_wrap((pos + al_len(pat)))) - 48))
             st = xa_bi_stem_u(name, 4, al_len(name), None)
             return [ar, ("rt_ffi_" + st), ("rt_clo_ffi_" + st)]
+        else:
+            ztbl = " aes128-gcm-seal:< aes128-gcm-open:< aes256-gcm-seal:< aes256-gcm-open:< chacha20-poly1305-seal:< chacha20-poly1305-open:< sha256:4 hmac-sha256:6 "
+            zpos = string_find(ztbl, pat, 0)
+            if (zpos < 0):
+                return None
+            else:
+                ar = al_wrap((al_at(ztbl, al_wrap((zpos + al_len(pat)))) - 48))
+                st = xa_bi_stem_u(name, 4, al_len(name), None)
+                return [ar, ("rt_ffi_zc_" + st), ("rt_clo_ffi_" + st)]
 
 # Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
 def xa_builtin_info_f(name):
@@ -2731,7 +2738,10 @@ def xa_typ_arity_ok_p(c: int, argc):
 def xa_typ_builtin_ret_fix(hname, argc):
     if (al_equal(argc, 2) and al_truthy(xa_word_pure2_p(hname))):
         return 1
-    elif al_truthy(xa_typ_arity_ok_p(xa_kv_code(hname, " ffi-null-ptr:0 sys-wall-seconds:0 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 ffi-write-bytes:3 adler32-combine:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 i32-vec-cms3-sum:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 "), argc)):
+    elif al_truthy(xa_typ_arity_ok_p(xa_kv_code(hname, " ffi-null-ptr:0 sys-wall-seconds:0 fx-:a string-length:1 char-code:1 length:1 vec-len:1 len:1 map-len:1 pvec-len:1 slice-len:1 f64-vec-len:1 i64-vec-len:1 f32-vec-len:1 i32-vec-len:1 u8-vec-len:1 u8-vec-sum:1 strbuf-len:1 ffi-alloc-buf:1 ffi-secret-alloc:1 ffi-handle-new:1 ffi-handle-poison:1 ffi-handle-free:1 ffi-handle-valid-p:1 ext-bytes-len:1 mut-bytes-len:1 i64-popcnt:1 i64-ctz:1 i64-clz:1 fx+:2 fx*:2 fx/:2 fxmod:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 char-code-at:2 byte:2 bytes-skip-ws:2 bytes-scan-atom:2 bytes-find-html-special:2 slice-ref:2 i32-vec-ref:2 u8-vec-ref:2 i64-vec-count-distinct-sel:2 ffi-ptr-add:2 ffi-read-i64:2 ffi-read-i64-fx:2 ffi-read-i32:2 ffi-read-u32:2 ffi-read-u32-be:2 ffi-read-u8:2 ffi-crc32c:2 ffi-zeroize!:2 ffi-handle-set:2 ffi-handle-put:2 ext-bytes-u8-at:2 ext-bytes-u16-at:2 ext-bytes-u32-at:2 mut-bytes-u8-at:2 mut-bytes-u16-at:2 mut-bytes-u32-at:2 string-find:3 bytes-find-byte:3 bytes-crc32c:3 u8-vec-find:3 ffi-write-bytes:3 adler32-combine:3 bytes-find-json-special:3 bytes-skip-json-ws:3 ffi-find-json-special:3 ffi-skip-json-ws:3 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 ffi-memcpy:3 ffi-memset:3 ffi-write-f64-vec:3 ffi-write-i64-vec:3 ffi-write-i32-vec:3 bytes-find-byte-in:4 sys-fd-write-bytes:4 crc32c-u8-vec:4 crc32c-str:4 crc32-ieee-u8-vec:4 crc32-ieee-str:4 adler32-update:4 ffi-write-leb128:4 ffi-write-zigzag:4 ffi-write-i64-dec:4 ffi-find-byte:4 ext-bytes-crc32c:4 ext-bytes-cmp-str-range:4 i32-vec-cms3-sum:4 ffi-sha256:4 ffi-copy-at:5 ffi-parse-i64-to:5 ffi-parse-f64-to:5 ffi-read-leb128-to:5 ffi-read-zigzag-to:5 ffi-read-zigzag-array:5 ffi-write-zigzag-from:5 ffi-write-zigzag-array:5 ffi-scan-copy-json-str:6 ffi-hmac-sha256:6 "), argc)):
+        return 1
+    elif (al_equal(argc, 12) and
+        al_truthy(xa_str_in(hname, "ffi-aes128-gcm-seal", "ffi-aes128-gcm-open", "ffi-aes256-gcm-seal", "ffi-aes256-gcm-open", "ffi-chacha20-poly1305-seal", "ffi-chacha20-poly1305-open"))):
         return 1
     else:
         return 0

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 21 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 22 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -33,6 +33,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Unsigned bit field w[lo, lo + n).
@@ -98,7 +101,7 @@ def xcl_a64_br(w: int, addr: int):
             return xcl_jcc(
                 4,
                 tgt,
-                (1 if al_num_eq(cc, 3) else (2 if al_num_eq(cc, 2) else (3 if al_num_eq(cc, 9) else (4 if al_num_eq(cc, 8) else 0)))),
+                (1 if al_num_eq(cc, 3) else (2 if al_num_eq(cc, 2) else (3 if al_num_eq(cc, 9) else (4 if al_num_eq(cc, 8) else (5 if al_num_eq(cc, 0) else (6 if al_num_eq(cc, 1) else 0)))))),
                 "b.cond"
             )
     elif (al_num_eq((w & 2113929216), 872415232) and (not al_num_eq((w & 31), 31))):
@@ -116,17 +119,29 @@ def xcl_a64_br(w: int, addr: int):
             al_wrap((al_wrap((10 + xcl_ab(w, 24, 1))) + (0 if al_num_eq(xcl_ab(w, 31, 1), 1) else 2)))
         )
     elif (al_num_eq((w & 2113929216), 905969664) and (not al_num_eq((w & 31), 31))):
-        return xcl_ins(
-            4,
-            4,
-            None,
-            [(w & 31)],
-            None,
-            al_wrap((addr + al_wrap((4 * xcl_asx(xcl_ab(w, 5, 14), 14))))),
-            "tbz/tbnz"
+        return vec_set(
+            xcl_ins(
+                4,
+                4,
+                None,
+                [(w & 31)],
+                None,
+                al_wrap((addr + al_wrap((4 * xcl_asx(xcl_ab(w, 5, 14), 14))))),
+                "tbz/tbnz"
+            ),
+            9,
+            al_wrap((14 + xcl_ab(w, 24, 1)))
         )
     elif al_num_eq((w & 4227858432), 2483027968):
-        return xcl_bad(4, "bl (leaves must not call out)")
+        return xcl_ins(
+            4,
+            18,
+            None,
+            None,
+            None,
+            al_wrap((addr + al_wrap((4 * xcl_asx(xcl_ab(w, 0, 26), 26))))),
+            "bl"
+        )
     else:
         return xcl_bad(4, ("unmodeled branch/system word 0x" + xcl_hex(w)))
 
@@ -137,7 +152,15 @@ def xcl_a64_dpi(w: int):
     k = xcl_ab(w, 23, 3)
     s = al_bool(al_num_eq(xcl_ab(w, 29, 1), 1))
     if (k < 2):
-        return xcl_ins(4, 12, xcl_az(rd), None, [-2, -1, 0, 0, 0, 1], -1, "adr")
+        return xcl_ins(
+            4,
+            12,
+            xcl_az(rd),
+            None,
+            [-2, -1, 0, 0, 0, 1],
+            -1,
+            ("adrp" if al_num_eq(xcl_ab(w, 31, 1), 1) else "adr")
+        )
     elif al_num_eq(k, 2):
         imm = al_wrap((xcl_ab(w, 10, 12) << ((12 if al_num_eq(xcl_ab(w, 22, 1), 1) else 0) & 63)))
         sub = al_bool(al_num_eq(xcl_ab(w, 30, 1), 1))
@@ -321,6 +344,8 @@ def xcl_als(ld: bool, keys, mem, txt: str, sx: bool):
         return xcl_ins(4, 0, keys, None, mem, -1, txt)
     elif al_truthy(ld):
         return xcl_ins(4, 1, keys, None, mem, -1, txt)
+    elif (keys is None):
+        return vec_set(xcl_ins(4, 2, None, None, mem, -1, txt), 9, 0)
     elif al_num_eq(xav_list_len(keys), 1):
         return xcl_ins(4, 1, None, keys, mem, -1, txt)
     else:
@@ -347,8 +372,9 @@ def xcl_als_wl(size: int, v: int, opc: int):
     else:
         return None
 
-# Loads and stores: unsigned offset, unscaled immediate and register offset single registers, and signed-offset
-# pairs; literal loads, writeback forms, exclusives and structure loads fail closed.
+# Loads and stores: unsigned offset, unscaled immediate, and register offset single registers, signed-offset
+# pairs, plus shim-restricted `ldar`/`ldarb` (op 24), `ldaxr`/`stlxr` (op 23), and 64-bit `stp-pre`/`ldp-post`
+# (op 22, enforced by `xcl-shim-step-op`); literal loads, unprivileged/other writebacks, and structure loads fail closed.
 def xcl_a64_ls(w: int):
     rt = (w & 31)
     rn = xcl_ab(w, 5, 5)
@@ -357,7 +383,13 @@ def xcl_a64_ls(w: int):
     opc = xcl_ab(w, 22, 2)
     key = (xcl_avk(rt) if al_num_eq(v, 1) else rt)
     keys = (None if (al_num_eq(v, 0) and al_num_eq(rt, 31)) else [key])
-    if al_num_eq((w & 989855744), 402653184):
+    if (al_num_eq((w & 1073740800), 148896768) and (al_num_eq(size, 0) or al_num_eq(size, 3))):
+        return xcl_ins(4, 24, keys, None, [rn, -1, 0, al_wrap((1 << (size & 63))), 1, 1], -1, "ldar")
+    elif al_num_eq((w & 4294966272), 3361733632):
+        return xcl_ins(4, 23, keys, [rn], None, -1, "ldaxr")
+    elif al_num_eq((w & 4292934656), 3355507712):
+        return xcl_ins(4, 23, xcl_az(xcl_ab(w, 16, 5)), cons(rn, keys), None, -1, "stlxr")
+    elif al_num_eq((w & 989855744), 402653184):
         return xcl_bad(4, "pc-relative literal load (inline data in .text)")
     elif al_num_eq((w & 989855744), 956301312):
         wl = xcl_als_wl(size, v, opc)
@@ -402,13 +434,34 @@ def xcl_a64_ls(w: int):
         rt2 = xcl_ab(w, 10, 5)
         k2 = (xcl_avk(rt2) if al_num_eq(v, 1) else rt2)
         ks = xav_append_fast(keys, (None if (al_num_eq(v, 0) and al_num_eq(rt2, 31)) else [k2]))
-        if (al_num_eq(m, 1) or
+        if (al_num_eq(v, 0) and
+            al_num_eq(o2, 2) and
+            ((al_num_eq(m, 3) and (not al_truthy(ld))) or (al_num_eq(m, 1) and al_truthy(ld))) and
+            al_num_eq(rn, 31)):
+            return vec_set(
+                vec_set(
+                    xcl_ins(
+                        4,
+                        22,
+                        (ks if al_truthy(ld) else None),
+                        (None if al_truthy(ld) else ks),
+                        [rn, -1, 0, 16, (1 if al_truthy(ld) else 2), 1],
+                        -1,
+                        "ldp/stp-wb"
+                    ),
+                    9,
+                    al_wrap((xcl_asx(xcl_ab(w, 15, 7), 7) * wd))
+                ),
+                10,
+                [rt, rt2]
+            )
+        elif (al_num_eq(m, 1) or
             al_num_eq(m, 3) or
             al_num_eq(o2, 3) or
             (al_num_eq(v, 0) and al_num_eq(o2, 1))):
             return xcl_bad(4, "unmodeled load/store pair (writeback)")
         else:
-            return xcl_ins(
+            ins = xcl_ins(
                 4,
                 0,
                 (ks if al_truthy(ld) else None),
@@ -424,6 +477,17 @@ def xcl_a64_ls(w: int):
                 -1,
                 "ldp/stp"
             )
+            if al_num_eq(wd, 8):
+                return vec_set(
+                    ins,
+                    10,
+                    [
+                        (-1 if (al_num_eq(v, 0) and al_num_eq(rt, 31)) else key),
+                        (-1 if (al_num_eq(v, 0) and al_num_eq(rt2, 31)) else k2)
+                    ]
+                )
+            else:
+                return ins
     else:
         return xcl_bad(4, ("unmodeled load/store word 0x" + xcl_hex(w)))
 
@@ -905,6 +969,45 @@ def xcl_selftest_loop(cases, n: int):
         else:
             return cons(None, (nth(0, c) + " " + nth(1, c)))
 
+# Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
+# local
+def xcl_shim_r3_selftest_ok_p() -> bool:
+    st0 = xcl_cput(
+        xcl_init_st(31, [cons(28, 11), cons(9, xcl_spv(-256, -256)), cons(31, xcl_spv(-512, -512))]),
+        -3,
+        xcl_spv(-256, -256)
+    )
+    st_no = xcl_cput(st0, -3, xcl_spv(-448, -448))
+    cx = map_put(map_put(map_put({}, "arch", "aarch64"), "pol", [6, 0, None]), "av", xcl_av("aarch64", 6))
+    ins_tc = vec_set(xcl_ins(4, 18, None, None, None, 0, "bl"), 10, sym("tc-save"))
+    r_ov = xcl_shim_step_call(st0, ins_tc, cx)
+    r_no = xcl_shim_step_call(st_no, ins_tc, cx)
+    return (
+        al_bool((tail(r_ov) is None)) and
+        (
+            al_bool((not (-3 in al_at(head(r_ov), 1)))) and
+            (
+                al_bool((tail(r_no) is None)) and
+                (
+                    al_bool(al_num_eq(al_map_get_or(al_at(head(r_no), 1), -3, -1), xcl_spv(-448, -448))) and
+                    (
+                        al_bool(al_num_eq(xcl_addi_v_ex(xcl_tcb_hi_with_off(8192), 512, 8), 19)) and
+                        (
+                            al_bool(al_num_eq(xcl_addi_v_ex(xcl_tcb_hi_with_off(65536), 1088, 8), 19)) and
+                            (
+                                al_bool((not al_num_eq(xcl_addi_v_ex(xcl_tcb_hi_with_off(4096), 512, 8), 19))) and
+                                (
+                                    al_bool((not al_num_eq(xcl_addi_v_ex(xcl_tcb_hi_with_off(8192), 1088, 8), 19))) and
+                                    al_bool((not al_num_eq(xcl_addi_v_ex(51, 512, 8), 19)))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 def xcl_selftest():
     jtbl_ok = (
@@ -921,6 +1024,8 @@ def xcl_selftest():
         return cons(None, "xcb-digits 61-bit overflow wraparound regression")
     elif (not al_truthy(xcb_coord_selftest_ok_p())):
         return cons(None, "xcb 61-bit checked stack-coordinate regression")
+    elif (not al_truthy(xcl_shim_r3_selftest_ok_p())):
+        return cons(None, "xcl shim R3 tc-save token / CATCH_REC offset regression")
     else:
         return xcl_selftest_loop(xcl_unit_cases(), 0)
 

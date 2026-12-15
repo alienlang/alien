@@ -233,7 +233,7 @@ private fun xaAirRtW1dSha1HashRoutines(): Any? {
             listOf(listOf("st", "ptr"), listOf("blk", "i64"), listOf("nblks", "i64")),
             "->",
             null,
-            listOf("attrs", "noguard", "noinline", "hw-sha1"),
+            listOf("attrs", "noguard", "no-tc", "noinline", "hw-sha1"),
             listOf("ret")
         ),
         listOf(
@@ -263,11 +263,7 @@ private fun xaAirRtW1dSha1HashRoutines(): Any? {
                 "let*",
                 listOf(
                     listOf("iv", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha1_iv")))),
-                    listOf(
-                        "shani",
-                        "i64",
-                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L)
-                    ),
+                    listOf("shani", "i64", listOf("call", "rt_w1d_sha256_hw_flag")),
                     listOf("scr", "ptr", listOf("alloca", 224L)),
                     listOf("st", "ptr", "scr"),
                     listOf("wp", "ptr", listOf("ptr+", "scr", 24L)),
@@ -419,11 +415,7 @@ private fun xaAirRtW1dHmacSha1Routines(): Any? {
                 listOf(
                     listOf("iv", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_sha1_iv")))),
                     listOf("hcp", "ptr", listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_hmac_consts")))),
-                    listOf(
-                        "shani",
-                        "i64",
-                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sha_ni")), 0L)
-                    ),
+                    listOf("shani", "i64", listOf("call", "rt_w1d_sha256_hw_flag")),
                     listOf("ip_c", "i64", listOf("load", "i64", "hcp", 0L)),
                     listOf("op_c", "i64", listOf("load", "i64", "hcp", 16L)),
                     listOf("scr", "ptr", listOf("alloca", 408L)),
@@ -1628,7 +1620,7 @@ fun xaAirRtW1dAesBlkStubs(a64P: Any?): Any? {
                 listOf(listOf("ctx", "i64")),
                 "->",
                 listOf("i64"),
-                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("attrs", "noguard", "no-tc", "noinline", "a64-aead-hw"),
                 listOf("ret", 0L)
             ),
             listOf(
@@ -1637,7 +1629,7 @@ fun xaAirRtW1dAesBlkStubs(a64P: Any?): Any? {
                 listOf(listOf("ctx", "i64")),
                 "->",
                 listOf("i64"),
-                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("attrs", "noguard", "no-tc", "noinline", "a64-aead-hw"),
                 listOf("ret", 0L)
             ),
             listOf(
@@ -1646,7 +1638,7 @@ fun xaAirRtW1dAesBlkStubs(a64P: Any?): Any? {
                 listOf(listOf("ctx", "i64")),
                 "->",
                 listOf("i64"),
-                listOf("attrs", "noguard", "noinline", "a64-aead-hw"),
+                listOf("attrs", "noguard", "no-tc", "noinline", "a64-aead-hw"),
                 listOf("ret", 0L)
             )
         )
@@ -1658,7 +1650,7 @@ fun xaAirRtW1dAesBlkStubs(a64P: Any?): Any? {
                 listOf(listOf("ctx", "i64")),
                 "->",
                 listOf("i64"),
-                listOf("attrs", "noguard"),
+                listOf("attrs", "noguard", "no-tc"),
                 listOf("ret", 0L)
             ),
             listOf(
@@ -1667,7 +1659,7 @@ fun xaAirRtW1dAesBlkStubs(a64P: Any?): Any? {
                 listOf(listOf("ctx", "i64")),
                 "->",
                 listOf("i64"),
-                listOf("attrs", "noguard"),
+                listOf("attrs", "noguard", "no-tc"),
                 listOf("ret", 0L)
             ),
             listOf(
@@ -1676,7 +1668,7 @@ fun xaAirRtW1dAesBlkStubs(a64P: Any?): Any? {
                 listOf(listOf("ctx", "i64")),
                 "->",
                 listOf("i64"),
-                listOf("attrs", "noguard"),
+                listOf("attrs", "noguard", "no-tc"),
                 listOf("ret", 0L)
             )
         )

@@ -4426,19 +4426,10 @@ func xaAirRtW1dCryptoPart01() any {
 			[]any{[]any{alSym("st"), alSym("ptr")}, []any{alSym("blk"), alSym("i64")}},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("if"),
-				[]any{
-					alSym("!="),
-					[]any{
-						alSym("load"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-						0,
-					},
-					0,
-				},
+				[]any{alSym("!="), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}, 0},
 				[]any{alSym("tailcall"), "rt_sha256_blocks_shani", alSym("st"), alSym("blk"), 1},
 				[]any{alSym("tailcall"), "rt_w1d_sha256_blocks_scalar", alSym("st"), alSym("blk"), 1},
 			},
@@ -4449,7 +4440,7 @@ func xaAirRtW1dCryptoPart01() any {
 			[]any{[]any{alSym("st"), alSym("ptr")}},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("memcpy"),
 				alSym("st"),
@@ -4468,7 +4459,7 @@ func xaAirRtW1dCryptoPart01() any {
 			},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -4531,16 +4522,7 @@ func xaAirRtW1dCryptoPart01() any {
 								},
 								[]any{
 									alSym("if"),
-									[]any{
-										alSym("!="),
-										[]any{
-											alSym("load"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-											0,
-										},
-										0,
-									},
+									[]any{alSym("!="), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}, 0},
 									[]any{
 										alSym("call-void"),
 										"rt_sha256_blocks_shani",
@@ -4583,7 +4565,7 @@ func xaAirRtW1dCryptoPart01() any {
 			[]any{[]any{alSym("st"), alSym("ptr")}, []any{alSym("out32"), alSym("i64")}},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -4717,7 +4699,8 @@ func xaAirRtW1dCryptoPart02() any {
 			},
 			alSym("->"),
 			nil,
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{alSym("if"), []any{alSym("<"), alSym("mlen"), 0}, []any{alSym("ret")}},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -4729,16 +4712,7 @@ func xaAirRtW1dCryptoPart02() any {
 						alSym("ptr"),
 						[]any{alSym("i64->ptr"), []any{alSym("val->i64"), []any{alSym("data"), "rt_d_sha_h0"}}},
 					},
-					[]any{
-						alSym("shani"),
-						alSym("i64"),
-						[]any{
-							alSym("load"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-							0,
-						},
-					},
+					[]any{alSym("shani"), alSym("i64"), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}},
 					[]any{alSym("pos"), alSym("i64"), 0},
 				},
 				[]any{
@@ -4785,7 +4759,8 @@ func xaAirRtW1dCryptoPart02() any {
 				[]any{
 					alSym("let"),
 					[]any{
-						[]any{alSym("rem"), alSym("i64"), []any{alSym("-"), alSym("mlen"), alSym("pos")}},
+						[]any{alSym("rem"), alSym("i64"), []any{alSym("and"), alSym("mlen"), 63}},
+						[]any{alSym("r8"), alSym("i64"), []any{alSym("and"), alSym("mlen"), 56}},
 						[]any{
 							alSym("mptr"),
 							alSym("ptr"),
@@ -4795,7 +4770,7 @@ func xaAirRtW1dCryptoPart02() any {
 					},
 					[]any{
 						alSym("while"),
-						[]any{alSym("<="), []any{alSym("+"), alSym("i"), 8}, alSym("rem")},
+						[]any{alSym("<"), alSym("i"), alSym("r8")},
 						[]any{
 							alSym("store"),
 							alSym("i64"),
@@ -5117,16 +5092,7 @@ func xaAirRtW1dHmacSha256RawPiece1() any {
 		alSym("let*"),
 		[]any{
 			[]any{alSym("scratch"), alSym("ptr"), []any{alSym("alloca"), 288}},
-			[]any{
-				alSym("shani"),
-				alSym("i64"),
-				[]any{
-					alSym("load"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_sha_ni"}},
-					0,
-				},
-			},
+			[]any{alSym("shani"), alSym("i64"), []any{alSym("call"), "rt_w1d_sha256_hw_flag"}},
 		},
 		[]any{
 			alSym("if"),
@@ -5242,7 +5208,7 @@ func xaAirRtW1dHmacSha256RawPiece1() any {
 			},
 			[]any{
 				alSym("if"),
-				[]any{alSym(">"), alSym("klen"), 64},
+				[]any{alSym("u>"), alSym("klen"), 64},
 				[]any{
 					alSym("progn"),
 					[]any{
@@ -5372,11 +5338,12 @@ func xaAirRtW1dHmacSha256RawPiece1() any {
 						[]any{alSym("kptr"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("kp")}},
 						[]any{alSym("ipad"), alSym("ptr"), []any{alSym("ptr+"), alSym("scratch"), 32}},
 						[]any{alSym("opad"), alSym("ptr"), []any{alSym("ptr+"), alSym("scratch"), 160}},
+						[]any{alSym("k8"), alSym("i64"), []any{alSym("and"), alSym("klen"), -8}},
 						[]any{alSym("i"), alSym("i64"), 0},
 					},
 					[]any{
 						alSym("while"),
-						[]any{alSym("<="), []any{alSym("+"), alSym("i"), 8}, alSym("klen")},
+						[]any{alSym("<"), alSym("i"), alSym("k8")},
 						[]any{
 							alSym("store"),
 							alSym("i64"),
@@ -5482,17 +5449,18 @@ func xaAirRtW1dHmacSha256RawPiece2() any {
 	return []any{
 		[]any{
 			alSym("if"),
-			[]any{alSym("<"), alSym("mlen"), 56},
+			[]any{alSym("u<"), alSym("mlen"), 56},
 			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("mptr"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("mp")}},
 					[]any{alSym("mblk"), alSym("ptr"), []any{alSym("ptr+"), alSym("scratch"), 96}},
+					[]any{alSym("m8"), alSym("i64"), []any{alSym("and"), alSym("mlen"), -8}},
 					[]any{alSym("i"), alSym("i64"), 0},
 				},
 				[]any{
 					alSym("while"),
-					[]any{alSym("<="), []any{alSym("+"), alSym("i"), 8}, alSym("mlen")},
+					[]any{alSym("<"), alSym("i"), alSym("m8")},
 					[]any{
 						alSym("store"),
 						alSym("i64"),
@@ -5610,7 +5578,8 @@ func xaAirRtW1dHmacSha256RawPiece2() any {
 					[]any{
 						alSym("let"),
 						[]any{
-							[]any{alSym("rem"), alSym("i64"), []any{alSym("-"), alSym("mlen"), alSym("pos")}},
+							[]any{alSym("rem"), alSym("i64"), []any{alSym("and"), alSym("mlen"), 63}},
+							[]any{alSym("r8"), alSym("i64"), []any{alSym("and"), alSym("mlen"), 56}},
 							[]any{
 								alSym("mptr"),
 								alSym("ptr"),
@@ -5621,7 +5590,7 @@ func xaAirRtW1dHmacSha256RawPiece2() any {
 						},
 						[]any{
 							alSym("while"),
-							[]any{alSym("<="), []any{alSym("+"), alSym("i"), 8}, alSym("rem")},
+							[]any{alSym("<"), alSym("i"), alSym("r8")},
 							[]any{
 								alSym("store"),
 								alSym("i64"),
@@ -5962,7 +5931,12 @@ func xaAirRtW1dHmacSha256RawForm() any {
 				},
 				alSym("->"),
 				nil,
-				[]any{alSym("attrs"), alSym("noguard")},
+				[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("<"), alSym("klen"), 0}, []any{alSym("<"), alSym("mlen"), 0}},
+					[]any{alSym("ret")},
+				},
 			},
 			[]any{xaAirRtW1dConcat([]any{xaAirRtW1dHmacSha256RawPiece1(), xaAirRtW1dHmacSha256RawPiece2()})},
 		},

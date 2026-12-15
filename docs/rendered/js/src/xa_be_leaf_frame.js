@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4116,6 +4116,425 @@ function xaBeX64LeafEpiPopsP(code, p, pushes, alloc) {
     return xaBeX64LeafEpiPopsP(code, al_wrap((p - 1n)), tail(pushes), alloc);
   } else {
     return null;
+  }
+}
+
+/** Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil. */
+function xaBeLeafZcRtTarget(rtn, n) {
+  const hit = assoc(
+    rtn,
+    [
+      cons("rt_ffi_zc_sha256", cons(4n, "rt_zc_sha256_raw")),
+      cons("rt_ffi_zc_hmac_sha256", cons(6n, "rt_zc_hmac_sha256_raw")),
+      cons("rt_ffi_zc_aes128_gcm_seal", cons(12n, "rt_zc_aes128_gcm_seal_ctx")),
+      cons("rt_ffi_zc_aes128_gcm_open", cons(12n, "rt_zc_aes128_gcm_open_ctx")),
+      cons("rt_ffi_zc_aes256_gcm_seal", cons(12n, "rt_zc_aes256_gcm_seal_ctx")),
+      cons("rt_ffi_zc_aes256_gcm_open", cons(12n, "rt_zc_aes256_gcm_open_ctx")),
+      cons("rt_ffi_zc_chacha20_poly1305_seal", cons(12n, "rt_zc_chacha20_poly1305_seal_ctx")),
+      cons("rt_ffi_zc_chacha20_poly1305_open", cons(12n, "rt_zc_chacha20_poly1305_open_ctx"))
+    ]
+  );
+  if ((pairp(hit) && (head(tail(hit)) === n))) {
+    return tail(tail(hit));
+  } else {
+    return null;
+  }
+}
+
+/** True when `params` is a list of alternating `(c-ptr, i64)` pairs. */
+// local
+function xaBeLeafZcParamsOkP(params) {
+  if ((params === null)) {
+    return true;
+  } else if ((pairp(tail(params)) &&
+    al_equal(xaBeX64ParamFty(head(params)), "c-ptr") &&
+    al_equal(xaBeX64ParamFty(head(tail(params))), "i64"))) {
+    return xaBeLeafZcParamsOkP(tail(tail(params)));
+  } else {
+    return null;
+  }
+}
+
+/** Build name -> block map for AIR-L function blocks `blks` from index `i` to `nb`. */
+// local
+function xaBeLeafZcBlkMap(blks, i, nb, acc) {
+  if ((i >= nb)) {
+    return acc;
+  } else {
+    const b = xaAirVBlkAt(blks, i);
+    return xaBeLeafZcBlkMap(blks, al_wrap((i + 1n)), nb, mapPut(acc, al_str(xaAirBlkName(b)), b));
+  }
+}
+
+/** Extract SSA variable name from AIR operand `o` (resolved through `alias`), or nil. */
+// local
+function xaBeLeafZcVar(o, alias) {
+  if ((pairp(o) && al_eq(xaAirVOpTag(o), sym("var")))) {
+    const nm = al_str(xaAirVOpArg1(o));
+    const hit = (alias.get(nm) ?? null);
+    if ((hit === null)) {
+      return nm;
+    } else {
+      return hit;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Extract integer immediate, symbol string, zero-arg block-ref name, or single destination name from AIR nodes. */
+// local
+function xaBeLeafZcImmi(o) {
+  if ((pairp(o) && al_eq(xaAirVOpTag(o), sym("imm-i")) && numberp(xaAirVOpArg1(o)))) {
+    return xaAirVOpArg1(o);
+  } else {
+    return null;
+  }
+}
+
+// local
+function xaBeLeafZcBref(r) {
+  if ((pairp(r) && al_eq(head(r), sym("blk-ref")) && (nth(2n, r) === null))) {
+    return al_str(nth(1n, r));
+  } else {
+    return null;
+  }
+}
+
+// local
+function xaBeLeafZcDst1(ins) {
+  const ds = xaAirInstDsts(ins);
+  if ((pairp(ds) && (tail(ds) === null))) {
+    return al_str(xaAirVParamName(head(ds)));
+  } else {
+    return null;
+  }
+}
+
+/** True when `cargs` match entry parameter names `pnames` in exact order through `alias`. */
+// local
+function xaBeLeafZcArgsOkP(cargs, pnames, alias) {
+  if (((cargs === null) && (pnames === null))) {
+    return true;
+  } else if ((pairp(cargs) && pairp(pnames) && al_equal(xaBeLeafZcVar(head(cargs), alias), head(pnames)))) {
+    return xaBeLeafZcArgsOkP(tail(cargs), tail(pnames), alias);
+  } else {
+    return null;
+  }
+}
+
+/** Consume leading pure alias instructions (`h.refine`/`l.copy`) in `insts` from `i` to `n`; returns `(next-i . alias)`. */
+// local
+function xaBeLeafZcSkipAlias(insts, i, n, alias) {
+  if ((i >= n)) {
+    return cons(i, alias);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const d = xaBeLeafZcDst1(ins);
+    const sv = (
+      (pairp(args) && (al_equal(op, "h.refine") || al_equal(op, "l.copy")))
+        ? xaBeLeafZcVar(head(args), alias)
+        : null
+    );
+    if (((!(d === null)) && (!(sv === null)))) {
+      return xaBeLeafZcSkipAlias(insts, al_wrap((i + 1n)), n, mapPut(alias, d, sv));
+    } else {
+      return cons(i, alias);
+    }
+  }
+}
+
+/** True when `big-nm` is the exact BigInt (`tag == 6`) companion block of an `int` guard diamond targeting `ok-nm`. */
+// local
+function xaBeLeafZcIntBigOkP(bmap, bigNm, okNm, tgNm) {
+  const bb = (bmap.get(bigNm) ?? null);
+  if (((bb === null) || (!(xaAirBlkParams(bb) === null)))) {
+    return null;
+  } else {
+    const is = xaAirBlkInsts(bb);
+    const tm = xaAirBlkTerm(bb);
+    const targs = xaAirTermArgs(tm);
+    if ((!((xaAirVNinsts(is) === 1n) &&
+      al_equal(al_str(xaAirTermOp(tm)), "br") &&
+      (xaListLen(targs) === 3n)))) {
+      return null;
+    } else {
+      const i0 = xaAirVInstAt(is, 0n);
+      const d0 = xaBeLeafZcDst1(i0);
+      const a0 = xaAirInstArgs(i0);
+      const fb = xaBeLeafZcBref(nth(2n, targs));
+      const trp = ((fb === null) ? null : (bmap.get(fb) ?? null));
+      return (
+        al_bool((!(d0 === null))) &&
+        (
+          al_equal(al_str(xaAirInstOp(i0)), "l.eq") &&
+          (
+            al_bool((xaListLen(a0) === 2n)) &&
+            (
+              al_equal(xaBeLeafZcVar(nth(0n, a0), new Map()), tgNm) &&
+              (
+                al_equal(xaBeLeafZcImmi(nth(1n, a0)), 6n) &&
+                (
+                  al_equal(xaBeLeafZcVar(nth(0n, targs), new Map()), d0) &&
+                  (
+                    al_equal(xaBeLeafZcBref(nth(1n, targs)), okNm) &&
+                    (
+                      al_bool((!(trp === null))) &&
+                      (
+                        al_bool((xaAirBlkParams(trp) === null)) &&
+                        (
+                          al_bool((xaAirVNinsts(xaAirBlkInsts(trp)) === 0n)) &&
+                          al_equal(al_str(xaAirTermOp(xaAirBlkTerm(trp))), "trap")
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+  }
+}
+
+/** Check whether block `blk` at `i` is a sound `int` (`tag == 0 || tag == 6`) parameter guard on `pset`; returns `ok-nm` or nil. */
+// local
+function xaBeLeafZcIntGuardNext(bmap, blk, i, n, pset, alias) {
+  const is = xaAirBlkInsts(blk);
+  const tm = xaAirBlkTerm(blk);
+  const targs = xaAirTermArgs(tm);
+  if ((!((al_wrap((n - i)) === 3n) &&
+    al_equal(al_str(xaAirTermOp(tm)), "br") &&
+    (xaListLen(targs) === 3n)))) {
+    return null;
+  } else {
+    const i0 = xaAirVInstAt(is, i);
+    const i1 = xaAirVInstAt(is, al_wrap((i + 1n)));
+    const i2 = xaAirVInstAt(is, al_wrap((i + 2n)));
+    const d0 = xaBeLeafZcDst1(i0);
+    const d1 = xaBeLeafZcDst1(i1);
+    const d2 = xaBeLeafZcDst1(i2);
+    const a0 = xaAirInstArgs(i0);
+    const a1 = xaAirInstArgs(i1);
+    const a2 = xaAirInstArgs(i2);
+    const pv = (
+      (al_equal(al_str(xaAirInstOp(i0)), "l.val.bits") && (xaListLen(a0) === 1n))
+        ? xaBeLeafZcVar(nth(0n, a0), alias)
+        : null
+    );
+    const okNm = xaBeLeafZcBref(nth(1n, targs));
+    const bigNm = xaBeLeafZcBref(nth(2n, targs));
+    if (((!(pv === null)) &&
+      (!((pset.get(pv) ?? null) === null)) &&
+      (!(d0 === null)) &&
+      (!(d1 === null)) &&
+      (!(d2 === null)) &&
+      al_equal(al_str(xaAirInstOp(i1)), "l.and") &&
+      (xaListLen(a1) === 2n) &&
+      al_equal(xaBeLeafZcVar(nth(0n, a1), new Map()), d0) &&
+      al_equal(xaBeLeafZcImmi(nth(1n, a1)), 7n) &&
+      al_equal(al_str(xaAirInstOp(i2)), "l.eq") &&
+      (xaListLen(a2) === 2n) &&
+      al_equal(xaBeLeafZcVar(nth(0n, a2), new Map()), d1) &&
+      al_equal(xaBeLeafZcImmi(nth(1n, a2)), 0n) &&
+      al_equal(xaBeLeafZcVar(nth(0n, targs), new Map()), d2) &&
+      (!(okNm === null)) &&
+      (!(bigNm === null)) &&
+      al_truthy(xaBeLeafZcIntBigOkP(bmap, bigNm, okNm, d1)))) {
+      return okNm;
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Walk `lfn` blocks from `blk` verifying only sound `int` param guards + exact forwarding `call.rt`/`tailcall.rt`. */
+// local
+function xaBeLeafZcWalk(bmap, blk, pnames, pset, nparams, alias, fuel) {
+  if (((blk === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const is = xaAirBlkInsts(blk);
+    const n = xaAirVNinsts(is);
+    const sk = xaBeLeafZcSkipAlias(is, 0n, n, alias);
+    const i = head(sk);
+    const al1 = tail(sk);
+    const tm = xaAirBlkTerm(blk);
+    const top = al_str(xaAirTermOp(tm));
+    const targs = xaAirTermArgs(tm);
+    if (((i === n) && al_equal(top, "jmp") && (xaListLen(targs) === 1n))) {
+      const nx = xaBeLeafZcBref(nth(0n, targs));
+      const nb = ((nx === null) ? null : (bmap.get(nx) ?? null));
+      if (((!(nb === null)) && (xaAirBlkParams(nb) === null))) {
+        return xaBeLeafZcWalk(bmap, nb, pnames, pset, nparams, al1, al_wrap((fuel - 1n)));
+      } else {
+        return null;
+      }
+    } else if (((i === n) &&
+      al_equal(top, "tailcall.rt") &&
+      pairp(targs) &&
+      pairp(head(targs)) &&
+      al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))) {
+      const tgt = xaBeLeafZcRtTarget(al_str(xaAirVOpArg1(head(targs))), nparams);
+      if (((!(tgt === null)) && al_truthy(xaBeLeafZcArgsOkP(tail(targs), pnames, al1)))) {
+        return cons(tgt, nparams);
+      } else {
+        return null;
+      }
+    } else if ((i < n)) {
+      const ins = xaAirVInstAt(is, i);
+      if (al_equal(al_str(xaAirInstOp(ins)), "call.rt")) {
+        const ia = xaAirInstArgs(ins);
+        const rd = xaBeLeafZcDst1(ins);
+        const tgt = (
+          (pairp(ia) && pairp(head(ia)) && al_eq(xaAirVOpTag(head(ia)), sym("imm-sym")))
+            ? xaBeLeafZcRtTarget(al_str(xaAirVOpArg1(head(ia))), nparams)
+            : null
+        );
+        const sk2 = xaBeLeafZcSkipAlias(is, al_wrap((i + 1n)), n, al1);
+        if (((!(rd === null)) &&
+          (!(tgt === null)) &&
+          (head(sk2) === n) &&
+          al_equal(top, "ret") &&
+          (xaListLen(targs) === 1n) &&
+          al_equal(xaBeLeafZcVar(nth(0n, targs), tail(sk2)), rd) &&
+          al_truthy(xaBeLeafZcArgsOkP(tail(ia), pnames, al1)))) {
+          return cons(tgt, nparams);
+        } else {
+          return null;
+        }
+      } else {
+        const nx = xaBeLeafZcIntGuardNext(bmap, blk, i, n, pset, al1);
+        const nb = ((nx === null) ? null : (bmap.get(nx) ?? null));
+        if (((!(nb === null)) && (xaAirBlkParams(nb) === null))) {
+          return xaBeLeafZcWalk(bmap, nb, pnames, pset, nparams, al1, al_wrap((fuel - 1n)));
+        } else {
+          return null;
+        }
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Collect string names of AIR parameter list `ps` into `(pnames . pset)`. */
+// local
+function xaBeLeafZcPnames(ps, nacc, macc) {
+  if ((ps === null)) {
+    return cons(reverse(nacc), macc);
+  } else {
+    const nm = al_str(xaAirVParamName(head(ps)));
+    return xaBeLeafZcPnames(tail(ps), cons(nm, nacc), mapPut(macc, nm, true));
+  }
+}
+
+/** Match an `export-c` descriptor `d` whose AIR-L target `flbl` in `idx` is an exact zero-copy crypto forwarder. */
+function xaBeLeafZcCryptoMatch(d, flbl, idx) {
+  const hit = ((idx === null) ? null : (idx.get(flbl) ?? null));
+  const params = xaFfiExpParams(d);
+  const nparams = xaListLen(params);
+  const retTy = al_str(xaFfiExpRet(d));
+  if ((!(pairp(hit) &&
+    ((nparams === 4n) || (nparams === 6n) || (nparams === 12n)) &&
+    (al_equal(retTy, "i64") || al_equal(retTy, "int")) &&
+    al_truthy(xaBeLeafZcParamsOkP(params)) &&
+    al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d))))))) {
+    return null;
+  } else {
+    const lfn = head(hit);
+    const blks = xaAirFnBlocks(lfn);
+    const nb = xaAirVNblks(blks);
+    const eblk = ((nb > 0n) ? xaAirVBlkAt(blks, 0n) : null);
+    const pm = xaBeLeafZcPnames(((eblk === null) ? null : xaAirBlkParams(eblk)), null, new Map());
+    if ((!(xaListLen(head(pm)) === nparams))) {
+      return null;
+    } else {
+      return xaBeLeafZcWalk(xaBeLeafZcBlkMap(blks, 0n, nb, new Map()), eblk, head(pm), tail(pm), nparams, new Map(), 64n);
+    }
+  }
+}
+
+/** Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR body: 1-insn tail jump (4/6-arg hash) or 96B framed stack packer (12-arg AEAD). */
+// local
+function xaBeX64LeafZcFastBody(cSym, rtZcSym, nparams) {
+  if ((nparams <= 6n)) {
+    return [[0n, xaBeLeafFastLbl(cSym)], [7n, rtZcSym]];
+  } else {
+    const d = xaBeLeafMkDesc("x86-64", "sysv", true, null, null, 96n, null);
+    return cons(
+      [0n, xaBeLeafFastLbl(cSym)],
+      xaAppendFast(
+        xaBeX64LeafPrologue(d),
+        xaAppendFast(
+          [
+            [3n, 5n, -96n, 7n],
+            [3n, 5n, -88n, 6n],
+            [3n, 5n, -80n, 2n],
+            [3n, 5n, -72n, 1n],
+            [3n, 5n, -64n, 8n],
+            [3n, 5n, -56n, 9n],
+            [2n, 0n, 5n, 16n],
+            [2n, 10n, 5n, 24n],
+            [3n, 5n, -48n, 0n],
+            [3n, 5n, -40n, 10n],
+            [2n, 0n, 5n, 32n],
+            [2n, 10n, 5n, 40n],
+            [3n, 5n, -32n, 0n],
+            [3n, 5n, -24n, 10n],
+            [2n, 0n, 5n, 48n],
+            [2n, 10n, 5n, 56n],
+            [3n, 5n, -16n, 0n],
+            [3n, 5n, -8n, 10n],
+            [1n, 7n, 4n],
+            [9n, rtZcSym]
+          ],
+          xaBeX64LeafEpilogue(d, [21n])
+        )
+      )
+    );
+  }
+}
+
+/** Emit 3-symbol TC-free x86-64 SysV leaf trampoline (`--lib-tc=gs`/`r15`) for zero-copy crypto export `d`, or nil on Win64/mismatch. */
+function xaBeX64LeafZcTrampTry(d, flbl, idx, td) {
+  const td0 = ((td === null) ? xaTgtLookup("x86-64-linux") : td);
+  const m = (al_truthy(xaTgtWin64AbiP(td0)) ? null : xaBeLeafZcCryptoMatch(d, flbl, idx));
+  if ((m === null)) {
+    return null;
+  } else {
+    const cSym = xaFfiExpCSym(d);
+    const lSlow = xaBeLeafSlowLbl(cSym);
+    const slow0 = xaBeX64EmitExportCTrampSysvV2Err(
+      cSym,
+      flbl,
+      xaFfiExpParams(d),
+      al_str(xaFfiExpRet(d)),
+      xaTgtTcR15P(td0),
+      xaFfiExpOnError(d)
+    );
+    const g1 = [
+      [5n, "ne", lSlow],
+      [25n, 11n, 10n],
+      [31n, 10n, 255n],
+      [16n, 10n, "rt_lib_init_errbuf"],
+      [25n, 11n, 0n],
+      [16n, 0n, "rt_lib_err_active"],
+      [33n, 11n, 1n],
+      [16n, 11n, "rt_lib_init_state"],
+      [51n],
+      [0n, cSym]
+    ];
+    const fast = xaBeX64LeafZcFastBody(cSym, head(m), tail(m));
+    if (al_equal(head(slow0), [0n, cSym])) {
+      return xaRevPrepend(g1, cons([51n], xaAppendFast(fast, cons([51n], cons([0n, lSlow], tail(slow0))))));
+    } else {
+      throw new Error(("xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " + cSym));
+    }
   }
 }
 

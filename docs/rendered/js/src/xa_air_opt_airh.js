@@ -388,7 +388,7 @@ function xaAirOptHRtProvenFact(rtn) {
       return ["kind", "f64"];
     } else if (al_equal(xaWordRtKind(rtn), "string")) {
       return ["kind", "string"];
-    } else if (al_truthy(xaWordRtFixresP(rtn))) {
+    } else if ((al_truthy(xaWordRtFixresP(rtn)) || al_truthy(xaWordRtZcFfiP(rtn)))) {
       return "fix";
     } else if (al_truthy(xaWordNttRtP(rtn))) {
       return ["kind", "i64-vec"];
