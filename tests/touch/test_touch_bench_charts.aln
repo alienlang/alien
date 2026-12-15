@@ -71,7 +71,11 @@
           (let ((q1 (find-from src "\")" (+ q0 1))))
             (if (< q1 0) "" (sub src (+ q0 1) q1))))))))
 
-;; Verify all 4 canonical methodology strings in merge_clean_aot_compile.aln appear verbatim in the runner.
+;; Return true if the runner emits the exact complete JSON methodology field value s.
+(def- runner-emits-exact-methodology? ((runner str) (s str)) -> bool
+  (>= (find-from runner (cat "\\\"methodology\\\": \\\"" s "\\\",\\n") 0) 0))
+
+;; Verify all 4 canonical methodology strings in merge_clean_aot_compile.aln match the runner's exact emitted values.
 (def- canonical-strings-in-sync? () -> bool !fs-ro
   (let* ((runner (read-file "bench/touch/bench_clean_aot_compile.aln"))
          (merger (read-file "bench/touch/merge_clean_aot_compile.aln"))
@@ -80,10 +84,10 @@
          (s3 (extract-canonical-str merger "(def- canonical-linux-gradle-methodology"))
          (s4 (extract-canonical-str merger "(def- canonical-macos-ios-methodology")))
     (and (> (len s1) 40) (> (len s2) 40) (> (len s3) 40) (> (len s4) 40)
-         (>= (find-from runner s1 0) 0)
-         (>= (find-from runner s2 0) 0)
-         (>= (find-from runner s3 0) 0)
-         (>= (find-from runner s4 0) 0))))
+         (runner-emits-exact-methodology? runner s1)
+         (runner-emits-exact-methodology? runner s2)
+         (runner-emits-exact-methodology? runner s3)
+         (runner-emits-exact-methodology? runner s4))))
 
 ;; Run all Touch benchmark chart, schema, and clean-AOT parser regression checks.
 (def main () -> i64 (!fs-ro !io !exec)
