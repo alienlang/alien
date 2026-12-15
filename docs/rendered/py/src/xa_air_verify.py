@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -380,85 +380,22 @@ def xa_air_v_check_op_list(ops, blocks, blkidx, valtbl, data_map, fn_name, blk_n
         else:
             return xa_air_v_check_op_list(tail(ops), blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, allow_handler_omit_p, errs)
 
-# Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
-def xa_air_v_unique_alloc_op_p(opstr):
+# Return `t` when `x` (containing no `|`) appears as a `|`-delimited token inside `tbl` (`"|a|b|"`).
+# local
+def xa_air_v_tok_in_p(x, tbl):
     return (
-        al_equal(opstr, "h.cons") or
-        (
-            al_equal(opstr, "h.vec.new") or
-            (
-                al_equal(opstr, "h.vec.set") or
-                (
-                    al_equal(opstr, "h.vec.set.reuse") or
-                    (
-                        al_equal(opstr, "h.map.put") or
-                        (
-                            al_equal(opstr, "h.map.put.reuse") or
-                            (
-                                al_equal(opstr, "h.rev.reuse") or
-                                (
-                                    al_equal(opstr, "h.str.cat") or
-                                    (
-                                        al_equal(opstr, "h.struct.new") or
-                                        (
-                                            al_equal(opstr, "h.clo.new") or
-                                            (
-                                                al_equal(opstr, "h.f64.box") or
-                                                (al_equal(opstr, "l.alloc") or (al_equal(opstr, "l.alloc.fill") or al_equal(opstr, "l.tag")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+        stringp(x) and
+        (al_bool((string_find(x, "|", 0) < 0)) and al_bool((string_find(tbl, ("|" + x + "|"), 0) >= 0)))
     )
+
+# Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
+# Includes lowered `l.tag` of a fresh `l.alloc` (imm-data `l.tag` is rejected separately).
+def xa_air_v_unique_alloc_op_p(opstr):
+    return xa_air_v_tok_in_p(opstr, "|h.cons|h.vec.new|h.vec.set|h.vec.set.reuse|h.map.put|h.map.put.reuse|h.rev.reuse|h.str.cat|h.struct.new|h.clo.new|h.f64.box|l.alloc|l.alloc.fill|l.tag|")
 
 # Fresh-allocating runtime calls (results never alias an input)
 def xa_air_v_unique_alloc_rt_p(cname):
-    return (
-        al_equal(cname, "rt_b_map_put") or
-        (
-            al_equal(cname, "rt_b_vec_set") or
-            (
-                al_equal(cname, "rt_b_vec") or
-                (
-                    al_equal(cname, "rt_b_vec_make") or
-                    (
-                        al_equal(cname, "rt_b_vecx_append") or
-                        (
-                            al_equal(cname, "rt_b_vecx_push") or
-                            (
-                                al_equal(cname, "rt_b_vecx_sub") or
-                                (
-                                    al_equal(cname, "rt_b_vecx_take") or
-                                    (
-                                        al_equal(cname, "rt_b_vecx_drop") or
-                                        (
-                                            al_equal(cname, "rt_b_vecx_tail") or
-                                            (
-                                                al_equal(cname, "rt_b_list_to_vec") or
-                                                (
-                                                    al_equal(cname, "rt_b_f64_vec_make") or
-                                                    (
-                                                        al_equal(cname, "rt_str_append2") or
-                                                        (al_equal(cname, "rt_b_string_append") or al_equal(cname, "rt_f64_box"))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(cname, "|rt_b_map_put|rt_b_vec_set|rt_b_vec|rt_b_vec_make|rt_b_vecx_append|rt_b_vecx_push|rt_b_vecx_sub|rt_b_vecx_take|rt_b_vecx_drop|rt_b_vecx_tail|rt_b_list_to_vec|rt_b_f64_vec_make|rt_str_append2|rt_b_string_append|rt_f64_box|")
 
 # In-place FBIP runtime calls: may only produce unique when marked consuming (reuse)
 def xa_air_v_fbip_rt_p(cname):
@@ -558,43 +495,7 @@ def xa_air_v_check_unique_const_valtbl_blks(vnames, valtbl, blocks, fn_name, err
 
 # Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking.
 def xa_air_v_mem_op_p(opstr):
-    return (
-        al_equal(opstr, "l.load") or
-        (
-            al_equal(opstr, "l.load.imm") or
-            (
-                al_equal(opstr, "l.load.vol") or
-                (
-                    al_equal(opstr, "l.store") or
-                    (
-                        al_equal(opstr, "l.store.vol") or
-                        (
-                            al_equal(opstr, "l.store.wb") or
-                            (
-                                al_equal(opstr, "v.load") or
-                                (
-                                    al_equal(opstr, "v.store") or
-                                    (
-                                        al_equal(opstr, "l.load.acq") or
-                                        (
-                                            al_equal(opstr, "l.load.sc") or
-                                            (
-                                                al_equal(opstr, "l.store.rel") or
-                                                (
-                                                    al_equal(opstr, "l.store.sc") or
-                                                    (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|")
 
 # Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type.
 def xa_air_v_mem_operands(args):
@@ -736,50 +637,11 @@ def xa_air_v_check_tc_idx(idx_op, opstr, sname, qwords, priv_p, valtbl, fn_name,
 
 # Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
 def xa_air_v_ptr_mem_load_op_p(opstr):
-    return (
-        al_equal(opstr, "l.load") or
-        (
-            al_equal(opstr, "l.load.imm") or
-            (
-                al_equal(opstr, "l.load.vol") or
-                (
-                    al_equal(opstr, "l.load.acq") or
-                    (
-                        al_equal(opstr, "l.load.sc") or
-                        (
-                            al_equal(opstr, "l.loadx") or
-                            (
-                                al_equal(opstr, "l.tc.load") or
-                                (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|")
 
 # Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 def xa_air_v_ptr_mem_store_op_p(opstr):
-    return (
-        al_equal(opstr, "l.store") or
-        (
-            al_equal(opstr, "l.store.vol") or
-            (
-                al_equal(opstr, "l.storex") or
-                (
-                    al_equal(opstr, "l.store.rel") or
-                    (
-                        al_equal(opstr, "l.store.sc") or
-                        (
-                            al_equal(opstr, "l.tc.store") or
-                            (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|")
 
 # Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
 def xa_air_v_last_arg(args):
@@ -970,61 +832,13 @@ def xa_air_v_atomic_ord_bad_p(opstr, ostr):
     if al_truthy(xa_air_io_ord_p(ostr)):
         return al_bool((not al_equal(opstr, "l.fence")))
     elif al_equal(opstr, "l.load.acq"):
-        return (
-            al_equal(ostr, "rel") or
-            (
-                al_equal(ostr, "release") or
-                (
-                    al_equal(ostr, "acqrel") or
-                    (al_equal(ostr, "acq_rel") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed")))
-                )
-            )
-        )
+        return xa_air_v_tok_in_p(ostr, "|rel|release|acqrel|acq_rel|rlx|relaxed|")
     elif al_equal(opstr, "l.load.sc"):
-        return (
-            al_equal(ostr, "rel") or
-            (
-                al_equal(ostr, "release") or
-                (
-                    al_equal(ostr, "acqrel") or
-                    (
-                        al_equal(ostr, "acq_rel") or
-                        (
-                            al_equal(ostr, "acq") or
-                            (al_equal(ostr, "acquire") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed")))
-                        )
-                    )
-                )
-            )
-        )
+        return xa_air_v_tok_in_p(ostr, "|rel|release|acqrel|acq_rel|acq|acquire|rlx|relaxed|")
     elif al_equal(opstr, "l.store.rel"):
-        return (
-            al_equal(ostr, "acq") or
-            (
-                al_equal(ostr, "acquire") or
-                (
-                    al_equal(ostr, "acqrel") or
-                    (al_equal(ostr, "acq_rel") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed")))
-                )
-            )
-        )
+        return xa_air_v_tok_in_p(ostr, "|acq|acquire|acqrel|acq_rel|rlx|relaxed|")
     elif al_equal(opstr, "l.store.sc"):
-        return (
-            al_equal(ostr, "acq") or
-            (
-                al_equal(ostr, "acquire") or
-                (
-                    al_equal(ostr, "acqrel") or
-                    (
-                        al_equal(ostr, "acq_rel") or
-                        (
-                            al_equal(ostr, "rel") or
-                            (al_equal(ostr, "release") or (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed")))
-                        )
-                    )
-                )
-            )
-        )
+        return xa_air_v_tok_in_p(ostr, "|acq|acquire|acqrel|acq_rel|rel|release|rlx|relaxed|")
     elif al_equal(opstr, "l.fence"):
         return (al_equal(ostr, "rlx") or al_equal(ostr, "relaxed"))
     else:
@@ -1038,10 +852,7 @@ def xa_air_v_atomic_off_op(opstr, rem):
             return nth(1, rem)
         else:
             return None
-    elif (al_equal(opstr, "l.store.rel") or
-        al_equal(opstr, "l.store.sc") or
-        al_equal(opstr, "l.xchg") or
-        al_equal(opstr, "l.xadd")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|l.store.rel|l.store.sc|l.xchg|l.xadd|")):
         if (n >= 3):
             return nth(1, rem)
         else:
@@ -1056,10 +867,7 @@ def xa_air_v_atomic_off_op(opstr, rem):
 
 # Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.fence) requiring an explicit (ord ...) clause.
 def xa_air_v_atomic_needs_ord_p(opstr):
-    return (
-        al_equal(opstr, "l.cas") or
-        (al_equal(opstr, "l.xchg") or (al_equal(opstr, "l.xadd") or al_equal(opstr, "l.fence")))
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.cas|l.xchg|l.xadd|l.fence|")
 
 # Resolves the 3-bit runtime pointer tag for a val base from its tag or kind refinement chain.
 def xa_air_v_val_tag_num(bname, valtbl, blocks):
@@ -1359,274 +1167,7 @@ def xa_air_v_check_all_args_i64_or_ptr(args, valtbl, fn_name, blk_name, src, ops
 
 # Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 def xa_air_v_known_sys_p(sname):
-    return (
-        al_equal(sname, "read") or
-        (
-            al_equal(sname, "write") or
-            (
-                al_equal(sname, "open") or
-                (
-                    al_equal(sname, "close") or
-                    (
-                        al_equal(sname, "stat") or
-                        (
-                            al_equal(sname, "fstat") or
-                            (
-                                al_equal(sname, "lstat") or
-                                (
-                                    al_equal(sname, "poll") or
-                                    (
-                                        al_equal(sname, "lseek") or
-                                        (
-                                            al_equal(sname, "mmap") or
-                                            (
-                                                al_equal(sname, "mprotect") or
-                                                (
-                                                    al_equal(sname, "munmap") or
-                                                    (
-                                                        al_equal(sname, "madvise") or
-                                                        (
-                                                            al_equal(sname, "mlock") or
-                                                            (
-                                                                al_equal(sname, "brk") or
-                                                                (
-                                                                    al_equal(sname, "rt_sigaction") or
-                                                                    (
-                                                                        al_equal(sname, "ioctl") or
-                                                                        (
-                                                                            al_equal(sname, "pread64") or
-                                                                            (
-                                                                                al_equal(sname, "pwrite64") or
-                                                                                (
-                                                                                    al_equal(sname, "pipe") or
-                                                                                    (
-                                                                                        al_equal(sname, "sched_yield") or
-                                                                                        (
-                                                                                            al_equal(sname, "dup") or
-                                                                                            (
-                                                                                                al_equal(sname, "dup2") or
-                                                                                                (
-                                                                                                    al_equal(sname, "nanosleep") or
-                                                                                                    (
-                                                                                                        al_equal(sname, "getpid") or
-                                                                                                        (
-                                                                                                            al_equal(sname, "socket") or
-                                                                                                            (
-                                                                                                                al_equal(sname, "connect") or
-                                                                                                                (
-                                                                                                                    al_equal(sname, "accept") or
-                                                                                                                    (
-                                                                                                                        al_equal(sname, "sendto") or
-                                                                                                                        (
-                                                                                                                            al_equal(sname, "recvfrom") or
-                                                                                                                            (
-                                                                                                                                al_equal(sname, "shutdown") or
-                                                                                                                                (
-                                                                                                                                    al_equal(sname, "bind") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(sname, "listen") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(sname, "setsockopt") or
-                                                                                                                                            (
-                                                                                                                                                al_equal(sname, "getsockopt") or
-                                                                                                                                                (
-                                                                                                                                                    al_equal(sname, "clone") or
-                                                                                                                                                    (
-                                                                                                                                                        al_equal(sname, "fork") or
-                                                                                                                                                        (
-                                                                                                                                                            al_equal(sname, "execve") or
-                                                                                                                                                            (
-                                                                                                                                                                al_equal(sname, "exit") or
-                                                                                                                                                                (
-                                                                                                                                                                    al_equal(sname, "wait4") or
-                                                                                                                                                                    (
-                                                                                                                                                                        al_equal(sname, "waitid") or
-                                                                                                                                                                        (
-                                                                                                                                                                            al_equal(sname, "kill") or
-                                                                                                                                                                            (
-                                                                                                                                                                                al_equal(sname, "setpgid") or
-                                                                                                                                                                                (
-                                                                                                                                                                                    al_equal(sname, "fcntl") or
-                                                                                                                                                                                    (
-                                                                                                                                                                                        al_equal(sname, "flock") or
-                                                                                                                                                                                        (
-                                                                                                                                                                                            al_equal(sname, "fsync") or
-                                                                                                                                                                                            (
-                                                                                                                                                                                                al_equal(sname, "fdatasync") or
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    al_equal(sname, "ftruncate") or
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        al_equal(sname, "fallocate") or
-                                                                                                                                                                                                        (
-                                                                                                                                                                                                            al_equal(sname, "getcwd") or
-                                                                                                                                                                                                            (
-                                                                                                                                                                                                                al_equal(sname, "chdir") or
-                                                                                                                                                                                                                (
-                                                                                                                                                                                                                    al_equal(sname, "rename") or
-                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                        al_equal(sname, "mkdir") or
-                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                            al_equal(sname, "rmdir") or
-                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                al_equal(sname, "unlink") or
-                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                    al_equal(sname, "readlink") or
-                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                        al_equal(sname, "chmod") or
-                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                            al_equal(sname, "umask") or
-                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                al_equal(sname, "getrlimit") or
-                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                    al_equal(sname, "getuid") or
-                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                        al_equal(sname, "getgid") or
-                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                            al_equal(sname, "geteuid") or
-                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                al_equal(sname, "getegid") or
-                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                    al_equal(sname, "getppid") or
-                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                        al_equal(sname, "arch_prctl") or
-                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                            al_equal(sname, "gettid") or
-                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                al_equal(sname, "futex") or
-                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                    al_equal(sname, "getdents64") or
-                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                        al_equal(sname, "clock_gettime") or
-                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                            al_equal(sname, "exit_group") or
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                al_equal(sname, "openat") or
-                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                    al_equal(sname, "mkdirat") or
-                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                        al_equal(sname, "newfstatat") or
-                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                            al_equal(sname, "unlinkat") or
-                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                al_equal(sname, "readlinkat") or
-                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                    al_equal(sname, "renameat") or
-                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                        al_equal(sname, "fchmodat") or
-                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                            al_equal(sname, "ppoll") or
-                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                al_equal(sname, "dup3") or
-                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                    al_equal(sname, "pipe2") or
-                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                        al_equal(sname, "renameat2") or
-                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                            al_equal(sname, "getrandom") or
-                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                al_equal(sname, "statx") or
-                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                    al_equal(sname, "prctl") or
-                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                        al_equal(sname, "accept4") or
-                                                                                                                                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                                                                                                                                            al_equal(sname, "prlimit64") or
-                                                                                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                                                                                al_equal(sname, "seccomp") or
-                                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                                    al_equal(sname, "close_range") or
-                                                                                                                                                                                                                                                                                                                                                                    (
-                                                                                                                                                                                                                                                                                                                                                                        al_equal(sname, "fchmod") or
-                                                                                                                                                                                                                                                                                                                                                                        (al_equal(sname, "io_uring_setup") or al_equal(sname, "io_uring_enter"))
-                                                                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                            )
-                                                                                                                                                                                                                        )
-                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                )
-                                                                                                                                                                                                            )
-                                                                                                                                                                                                        )
-                                                                                                                                                                                                    )
-                                                                                                                                                                                                )
-                                                                                                                                                                                            )
-                                                                                                                                                                                        )
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(sname, "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|")
 
 # Checks whether an operand refers to static imm-data or an immutable SSA value.
 def xa_air_v_op_immutable_p(op, valtbl, blocks):
@@ -1642,37 +1183,7 @@ def xa_air_v_op_immutable_p(op, valtbl, blocks):
 
 # Selects the memory typing checker for loads, stores, and barriered stores.
 def xa_air_v_typing_mem_op_p(opstr) -> bool:
-    return (
-        al_equal(opstr, "l.load") or
-        (
-            al_equal(opstr, "l.load.imm") or
-            (
-                al_equal(opstr, "l.load.vol") or
-                (
-                    al_equal(opstr, "l.load.acq") or
-                    (
-                        al_equal(opstr, "l.load.sc") or
-                        (
-                            al_equal(opstr, "l.loadx") or
-                            (
-                                al_equal(opstr, "l.store") or
-                                (
-                                    al_equal(opstr, "l.store.vol") or
-                                    (
-                                        al_equal(opstr, "l.store.rel") or
-                                        (
-                                            al_equal(opstr, "l.store.sc") or
-                                            (al_equal(opstr, "l.storex") or al_equal(opstr, "l.store.wb"))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.store|l.store.vol|l.store.rel|l.store.sc|l.storex|l.store.wb|")
 
 # Memory loads, stores, and write-barrier stores.
 def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -1682,11 +1193,7 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
     src = xa_air_inst_src(inst)
     ndsts = xa_list_len(dsts)
     d0ty = (xa_air_v_param_type(head(dsts)) if pairp(dsts) else None)
-    if (al_equal(opstr, "l.load") or
-        al_equal(opstr, "l.load.imm") or
-        al_equal(opstr, "l.load.vol") or
-        al_equal(opstr, "l.load.acq") or
-        al_equal(opstr, "l.load.sc")):
+    if al_truthy(xa_air_v_tok_in_p(opstr, "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
@@ -1761,10 +1268,7 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
                 else xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
             )
         )
-    elif (al_equal(opstr, "l.store") or
-        al_equal(opstr, "l.store.vol") or
-        al_equal(opstr, "l.store.rel") or
-        al_equal(opstr, "l.store.sc")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|l.store|l.store.vol|l.store.rel|l.store.sc|")):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)
         rem = (tail(args) if al_truthy(has_ty) else args)
@@ -1904,109 +1408,7 @@ def xa_air_v_check_inst_typing_mem(inst, valtbl, blocks, data_map, fn_map, priv_
 
 # True for opcodes handled by xa-air-v-check-inst-typing-conv.
 def xa_air_v_typing_conv_op_p(opstr) -> bool:
-    return (
-        al_equal(opstr, "l.bitcast") or
-        (
-            al_equal(opstr, "l.val.bits") or
-            (
-                al_equal(opstr, "l.fix.word") or
-                (
-                    al_equal(opstr, "l.alloc") or
-                    (
-                        al_equal(opstr, "l.alloc.fill") or
-                        (
-                            al_equal(opstr, "l.tag") or
-                            (
-                                al_equal(opstr, "l.addr") or
-                                (
-                                    al_equal(opstr, "l.add") or
-                                    (
-                                        al_equal(opstr, "l.sub") or
-                                        (
-                                            al_equal(opstr, "l.mul") or
-                                            (
-                                                al_equal(opstr, "l.and") or
-                                                (
-                                                    al_equal(opstr, "l.or") or
-                                                    (
-                                                        al_equal(opstr, "l.xor") or
-                                                        (
-                                                            al_equal(opstr, "l.shl") or
-                                                            (
-                                                                al_equal(opstr, "l.shr") or
-                                                                (
-                                                                    al_equal(opstr, "l.sar") or
-                                                                    (
-                                                                        al_equal(opstr, "l.sdiv") or
-                                                                        (
-                                                                            al_equal(opstr, "l.udiv") or
-                                                                            (
-                                                                                al_equal(opstr, "l.srem") or
-                                                                                (
-                                                                                    al_equal(opstr, "l.urem") or
-                                                                                    (
-                                                                                        al_equal(opstr, "l.mulh") or
-                                                                                        (
-                                                                                            al_equal(opstr, "l.umulh") or
-                                                                                            (
-                                                                                                al_equal(opstr, "l.not") or
-                                                                                                (
-                                                                                                    al_equal(opstr, "l.neg") or
-                                                                                                    (
-                                                                                                        al_equal(opstr, "l.popcnt") or
-                                                                                                        (
-                                                                                                            al_equal(opstr, "l.clz") or
-                                                                                                            (
-                                                                                                                al_equal(opstr, "l.ctz") or
-                                                                                                                (
-                                                                                                                    al_equal(opstr, "l.bswap") or
-                                                                                                                    (
-                                                                                                                        al_equal(opstr, "l.rotr32") or
-                                                                                                                        (
-                                                                                                                            al_equal(opstr, "l.zext") or
-                                                                                                                            (
-                                                                                                                                al_equal(opstr, "l.sext") or
-                                                                                                                                (
-                                                                                                                                    al_equal(opstr, "l.trunc") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(opstr, "l.add.ovf") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(opstr, "l.sub.ovf") or
-                                                                                                                                            (al_equal(opstr, "l.mul.ovf") or (al_equal(opstr, "l.add.c") or al_equal(opstr, "l.sub.c")))
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.bitcast|l.val.bits|l.fix.word|l.alloc|l.alloc.fill|l.tag|l.addr|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|l.zext|l.sext|l.trunc|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|")
 
 # Bitcasts, scalar conversions, allocations, tags, and raw-integer ALU ops.
 def xa_air_v_check_inst_typing_conv(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -2159,28 +1561,7 @@ def xa_air_v_check_inst_typing_conv(inst, valtbl, blocks, data_map, fn_map, priv
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "l.addr arg0 must have type val")
-    elif (al_equal(opstr, "l.add") or
-        al_equal(opstr, "l.sub") or
-        al_equal(opstr, "l.mul") or
-        al_equal(opstr, "l.and") or
-        al_equal(opstr, "l.or") or
-        al_equal(opstr, "l.xor") or
-        al_equal(opstr, "l.shl") or
-        al_equal(opstr, "l.shr") or
-        al_equal(opstr, "l.sar") or
-        al_equal(opstr, "l.sdiv") or
-        al_equal(opstr, "l.udiv") or
-        al_equal(opstr, "l.srem") or
-        al_equal(opstr, "l.urem") or
-        al_equal(opstr, "l.mulh") or
-        al_equal(opstr, "l.umulh") or
-        al_equal(opstr, "l.not") or
-        al_equal(opstr, "l.neg") or
-        al_equal(opstr, "l.popcnt") or
-        al_equal(opstr, "l.clz") or
-        al_equal(opstr, "l.ctz") or
-        al_equal(opstr, "l.bswap") or
-        al_equal(opstr, "l.rotr32")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|l.add|l.sub|l.mul|l.and|l.or|l.xor|l.shl|l.shr|l.sar|l.sdiv|l.udiv|l.srem|l.urem|l.mulh|l.umulh|l.not|l.neg|l.popcnt|l.clz|l.ctz|l.bswap|l.rotr32|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_raw_int_type_p(d0ty)))
@@ -2208,11 +1589,7 @@ def xa_air_v_check_inst_typing_conv(inst, valtbl, blocks, data_map, fn_map, priv
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, (opstr + " invalid source type " + format_sexp(sty)))
-    elif (al_equal(opstr, "l.add.ovf") or
-        al_equal(opstr, "l.sub.ovf") or
-        al_equal(opstr, "l.mul.ovf") or
-        al_equal(opstr, "l.add.c") or
-        al_equal(opstr, "l.sub.c")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|l.add.ovf|l.sub.ovf|l.mul.ovf|l.add.c|l.sub.c|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 2) and
@@ -2226,91 +1603,7 @@ def xa_air_v_check_inst_typing_conv(inst, valtbl, blocks, data_map, fn_map, priv
 
 # True for opcodes handled by xa-air-v-check-inst-typing-cmp.
 def xa_air_v_typing_cmp_op_p(opstr) -> bool:
-    return (
-        al_equal(opstr, "l.eq") or
-        (
-            al_equal(opstr, "l.ne") or
-            (
-                al_equal(opstr, "l.lt") or
-                (
-                    al_equal(opstr, "l.le") or
-                    (
-                        al_equal(opstr, "l.gt") or
-                        (
-                            al_equal(opstr, "l.ge") or
-                            (
-                                al_equal(opstr, "l.ult") or
-                                (
-                                    al_equal(opstr, "l.ule") or
-                                    (
-                                        al_equal(opstr, "l.ugt") or
-                                        (
-                                            al_equal(opstr, "l.uge") or
-                                            (
-                                                al_equal(opstr, "l.fcmp") or
-                                                (
-                                                    al_equal(opstr, "l.select") or
-                                                    (
-                                                        al_equal(opstr, "l.fadd") or
-                                                        (
-                                                            al_equal(opstr, "l.fsub") or
-                                                            (
-                                                                al_equal(opstr, "l.fmul") or
-                                                                (
-                                                                    al_equal(opstr, "l.fdiv") or
-                                                                    (
-                                                                        al_equal(opstr, "l.fsqrt") or
-                                                                        (
-                                                                            al_equal(opstr, "l.ffloor") or
-                                                                            (
-                                                                                al_equal(opstr, "l.fceil") or
-                                                                                (
-                                                                                    al_equal(opstr, "l.ftrunc") or
-                                                                                    (
-                                                                                        al_equal(opstr, "l.fma") or
-                                                                                        (
-                                                                                            al_equal(opstr, "l.fmsub") or
-                                                                                            (
-                                                                                                al_equal(opstr, "l.fmin") or
-                                                                                                (
-                                                                                                    al_equal(opstr, "l.fmax") or
-                                                                                                    (
-                                                                                                        al_equal(opstr, "l.cvt.i64.f64") or
-                                                                                                        (
-                                                                                                            al_equal(opstr, "l.cvt.f64.i64") or
-                                                                                                            (
-                                                                                                                al_equal(opstr, "l.cvt.f32.f64") or
-                                                                                                                (
-                                                                                                                    al_equal(opstr, "l.cvt.f64.f32") or
-                                                                                                                    (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|l.fcmp|l.select|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.ffloor|l.fceil|l.ftrunc|l.fma|l.fmsub|l.fmin|l.fmax|l.cvt.i64.f64|l.cvt.f64.i64|l.cvt.f32.f64|l.cvt.f64.f32|l.cas|l.xchg|l.xadd|")
 
 # Comparisons, float arithmetic, conversions, and atomic compare-exchange ops.
 def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -2320,16 +1613,7 @@ def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_
     src = xa_air_inst_src(inst)
     ndsts = xa_list_len(dsts)
     d0ty = (xa_air_v_param_type(head(dsts)) if pairp(dsts) else None)
-    if (al_equal(opstr, "l.eq") or
-        al_equal(opstr, "l.ne") or
-        al_equal(opstr, "l.lt") or
-        al_equal(opstr, "l.le") or
-        al_equal(opstr, "l.gt") or
-        al_equal(opstr, "l.ge") or
-        al_equal(opstr, "l.ult") or
-        al_equal(opstr, "l.ule") or
-        al_equal(opstr, "l.ugt") or
-        al_equal(opstr, "l.uge")):
+    if al_truthy(xa_air_v_tok_in_p(opstr, "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1")))
@@ -2360,24 +1644,14 @@ def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_
             return e2
         else:
             return xa_air_v_push_err(e2, fn_name, blk_name, src, "l.select arm types must match dst type")
-    elif (al_equal(opstr, "l.fadd") or
-        al_equal(opstr, "l.fsub") or
-        al_equal(opstr, "l.fmul") or
-        al_equal(opstr, "l.fdiv") or
-        al_equal(opstr, "l.fsqrt") or
-        al_equal(opstr, "l.fma") or
-        al_equal(opstr, "l.fmsub")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.fma|l.fmsub|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_float_type_p(d0ty)))
             else xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " must produce 1 float dst"))
         )
         return xa_air_v_check_all_args_type(args, d0ty, valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (al_equal(opstr, "l.fmin") or
-        al_equal(opstr, "l.fmax") or
-        al_equal(opstr, "l.ffloor") or
-        al_equal(opstr, "l.fceil") or
-        al_equal(opstr, "l.ftrunc")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|l.fmin|l.fmax|l.ffloor|l.fceil|l.ftrunc|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "f64")))
@@ -2498,154 +1772,7 @@ def xa_air_v_check_inst_typing_cmp(inst, valtbl, blocks, data_map, fn_map, priv_
 
 # True for opcodes handled by xa-air-v-check-inst-typing-h.
 def xa_air_v_typing_h_op_p(opstr) -> bool:
-    return (
-        al_equal(opstr, "h.refine") or
-        (
-            al_equal(opstr, "h.f64.unbox") or
-            (
-                al_equal(opstr, "h.f64.box") or
-                (
-                    al_equal(opstr, "h.is") or
-                    (
-                        al_equal(opstr, "h.null?") or
-                        (
-                            al_equal(opstr, "h.fx.eq") or
-                            (
-                                al_equal(opstr, "h.fx.lt") or
-                                (
-                                    al_equal(opstr, "h.fx.le") or
-                                    (
-                                        al_equal(opstr, "h.fx.gt") or
-                                        (
-                                            al_equal(opstr, "h.fx.ge") or
-                                            (
-                                                al_equal(opstr, "h.num.eq") or
-                                                (
-                                                    al_equal(opstr, "h.lt") or
-                                                    (
-                                                        al_equal(opstr, "h.le") or
-                                                        (
-                                                            al_equal(opstr, "h.gt") or
-                                                            (
-                                                                al_equal(opstr, "h.ge") or
-                                                                (
-                                                                    al_equal(opstr, "h.eq") or
-                                                                    (
-                                                                        al_equal(opstr, "h.ne") or
-                                                                        (
-                                                                            al_equal(opstr, "h.equal") or
-                                                                            (
-                                                                                al_equal(opstr, "h.const") or
-                                                                                (
-                                                                                    al_equal(opstr, "h.check") or
-                                                                                    (
-                                                                                        al_equal(opstr, "h.add") or
-                                                                                        (
-                                                                                            al_equal(opstr, "h.sub") or
-                                                                                            (
-                                                                                                al_equal(opstr, "h.mul") or
-                                                                                                (
-                                                                                                    al_equal(opstr, "h.div") or
-                                                                                                    (
-                                                                                                        al_equal(opstr, "h.mod") or
-                                                                                                        (
-                                                                                                            al_equal(opstr, "h.fx.add") or
-                                                                                                            (
-                                                                                                                al_equal(opstr, "h.fx.sub") or
-                                                                                                                (
-                                                                                                                    al_equal(opstr, "h.fx.mul") or
-                                                                                                                    (
-                                                                                                                        al_equal(opstr, "h.fx.div") or
-                                                                                                                        (
-                                                                                                                            al_equal(opstr, "h.fx.mod") or
-                                                                                                                            (
-                                                                                                                                al_equal(opstr, "h.fx.and") or
-                                                                                                                                (
-                                                                                                                                    al_equal(opstr, "h.fx.or") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(opstr, "h.fx.xor") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(opstr, "h.fx.shl") or
-                                                                                                                                            (
-                                                                                                                                                al_equal(opstr, "h.fx.shr") or
-                                                                                                                                                (
-                                                                                                                                                    al_equal(opstr, "h.cons") or
-                                                                                                                                                    (
-                                                                                                                                                        al_equal(opstr, "h.car") or
-                                                                                                                                                        (
-                                                                                                                                                            al_equal(opstr, "h.cdr") or
-                                                                                                                                                            (
-                                                                                                                                                                al_equal(opstr, "h.vec.new") or
-                                                                                                                                                                (
-                                                                                                                                                                    al_equal(opstr, "h.vec.len") or
-                                                                                                                                                                    (
-                                                                                                                                                                        al_equal(opstr, "h.str.len") or
-                                                                                                                                                                        (
-                                                                                                                                                                            al_equal(opstr, "h.str.cat") or
-                                                                                                                                                                            (
-                                                                                                                                                                                al_equal(opstr, "h.map.get") or
-                                                                                                                                                                                (
-                                                                                                                                                                                    al_equal(opstr, "h.map.put") or
-                                                                                                                                                                                    (
-                                                                                                                                                                                        al_equal(opstr, "h.map.put.reuse") or
-                                                                                                                                                                                        (
-                                                                                                                                                                                            al_equal(opstr, "h.rev.reuse") or
-                                                                                                                                                                                            (
-                                                                                                                                                                                                al_equal(opstr, "h.vec.ref") or
-                                                                                                                                                                                                (
-                                                                                                                                                                                                    al_equal(opstr, "h.vec.set") or
-                                                                                                                                                                                                    (
-                                                                                                                                                                                                        al_equal(opstr, "h.vec.set.reuse") or
-                                                                                                                                                                                                        (al_equal(opstr, "h.str.byte") or al_equal(opstr, "h.arena.exit"))
-                                                                                                                                                                                                    )
-                                                                                                                                                                                                )
-                                                                                                                                                                                            )
-                                                                                                                                                                                        )
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|h.refine|h.f64.unbox|h.f64.box|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|h.const|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|h.arena.exit|")
 
 # AIR-H value, unboxing, checked, vector, and arena-exit ops.
 def xa_air_v_check_inst_typing_h(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -2689,21 +1816,7 @@ def xa_air_v_check_inst_typing_h(inst, valtbl, blocks, data_map, fn_map, priv_p,
             else xa_air_v_push_err(errs, fn_name, blk_name, src, "h.f64.box must produce val")
         )
         return xa_air_v_check_all_args_type(args, "f64", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (al_equal(opstr, "h.is") or
-        al_equal(opstr, "h.null?") or
-        al_equal(opstr, "h.fx.eq") or
-        al_equal(opstr, "h.fx.lt") or
-        al_equal(opstr, "h.fx.le") or
-        al_equal(opstr, "h.fx.gt") or
-        al_equal(opstr, "h.fx.ge") or
-        al_equal(opstr, "h.num.eq") or
-        al_equal(opstr, "h.lt") or
-        al_equal(opstr, "h.le") or
-        al_equal(opstr, "h.gt") or
-        al_equal(opstr, "h.ge") or
-        al_equal(opstr, "h.eq") or
-        al_equal(opstr, "h.ne") or
-        al_equal(opstr, "h.equal")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|h.is|h.null?|h.fx.eq|h.fx.lt|h.fx.le|h.fx.gt|h.fx.ge|h.num.eq|h.lt|h.le|h.gt|h.ge|h.eq|h.ne|h.equal|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "b1")))
@@ -2732,33 +1845,7 @@ def xa_air_v_check_inst_typing_h(inst, valtbl, blocks, data_map, fn_map, priv_p,
                 return xa_air_v_push_err(e1, fn_name, blk_name, src, ("h.const cannot load non-val data kind " + str(dk)))
         else:
             return e1
-    elif (al_equal(opstr, "h.check") or
-        al_equal(opstr, "h.add") or
-        al_equal(opstr, "h.sub") or
-        al_equal(opstr, "h.mul") or
-        al_equal(opstr, "h.div") or
-        al_equal(opstr, "h.mod") or
-        al_equal(opstr, "h.fx.add") or
-        al_equal(opstr, "h.fx.sub") or
-        al_equal(opstr, "h.fx.mul") or
-        al_equal(opstr, "h.fx.div") or
-        al_equal(opstr, "h.fx.mod") or
-        al_equal(opstr, "h.fx.and") or
-        al_equal(opstr, "h.fx.or") or
-        al_equal(opstr, "h.fx.xor") or
-        al_equal(opstr, "h.fx.shl") or
-        al_equal(opstr, "h.fx.shr") or
-        al_equal(opstr, "h.cons") or
-        al_equal(opstr, "h.car") or
-        al_equal(opstr, "h.cdr") or
-        al_equal(opstr, "h.vec.new") or
-        al_equal(opstr, "h.vec.len") or
-        al_equal(opstr, "h.str.len") or
-        al_equal(opstr, "h.str.cat") or
-        al_equal(opstr, "h.map.get") or
-        al_equal(opstr, "h.map.put") or
-        al_equal(opstr, "h.map.put.reuse") or
-        al_equal(opstr, "h.rev.reuse")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|h.check|h.add|h.sub|h.mul|h.div|h.mod|h.fx.add|h.fx.sub|h.fx.mul|h.fx.div|h.fx.mod|h.fx.and|h.fx.or|h.fx.xor|h.fx.shl|h.fx.shr|h.cons|h.car|h.cdr|h.vec.new|h.vec.len|h.str.len|h.str.cat|h.map.get|h.map.put|h.map.put.reuse|h.rev.reuse|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val")))
@@ -2772,10 +1859,7 @@ def xa_air_v_check_inst_typing_h(inst, valtbl, blocks, data_map, fn_map, priv_p,
             else args
         )
         return xa_air_v_check_all_args_type(vargs, "val", valtbl, fn_name, blk_name, src, opstr, e1)
-    elif (al_equal(opstr, "h.vec.ref") or
-        al_equal(opstr, "h.vec.set") or
-        al_equal(opstr, "h.vec.set.reuse") or
-        al_equal(opstr, "h.str.byte")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|h.vec.ref|h.vec.set|h.vec.set.reuse|h.str.byte|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_type_is_p(d0ty, "val")))
@@ -2814,64 +1898,7 @@ def xa_air_v_check_inst_typing_h(inst, valtbl, blocks, data_map, fn_map, priv_p,
 
 # True for opcodes handled by xa-air-v-check-inst-typing-vec-a.
 def xa_air_v_typing_vec_a_op_p(opstr) -> bool:
-    return (
-        al_equal(opstr, "v.load") or
-        (
-            al_equal(opstr, "v.store") or
-            (
-                al_equal(opstr, "v.add") or
-                (
-                    al_equal(opstr, "v.sub") or
-                    (
-                        al_equal(opstr, "v.mul") or
-                        (
-                            al_equal(opstr, "v.min") or
-                            (
-                                al_equal(opstr, "v.max") or
-                                (
-                                    al_equal(opstr, "v.fma") or
-                                    (
-                                        al_equal(opstr, "v.cmpeq") or
-                                        (
-                                            al_equal(opstr, "v.cmpgt") or
-                                            (
-                                                al_equal(opstr, "v.or") or
-                                                (
-                                                    al_equal(opstr, "v.and") or
-                                                    (
-                                                        al_equal(opstr, "v.xor") or
-                                                        (
-                                                            al_equal(opstr, "v.broadcast") or
-                                                            (
-                                                                al_equal(opstr, "v.pack") or
-                                                                (
-                                                                    al_equal(opstr, "v.packh") or
-                                                                    (
-                                                                        al_equal(opstr, "v.widen") or
-                                                                        (
-                                                                            al_equal(opstr, "v.div") or
-                                                                            (
-                                                                                al_equal(opstr, "v.sqrt") or
-                                                                                (al_equal(opstr, "v.umulhs") or (al_equal(opstr, "v.shr") or al_equal(opstr, "v.shl")))
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|v.load|v.store|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|v.broadcast|v.pack|v.packh|v.widen|v.div|v.sqrt|v.umulhs|v.shr|v.shl|")
 
 # SIMD loads, stores, arithmetic, broadcast, and widen ops.
 def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -2944,17 +1971,7 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
             return e3b
         else:
             return xa_air_v_push_err(e3b, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
-    elif (al_equal(opstr, "v.add") or
-        al_equal(opstr, "v.sub") or
-        al_equal(opstr, "v.mul") or
-        al_equal(opstr, "v.min") or
-        al_equal(opstr, "v.max") or
-        al_equal(opstr, "v.fma") or
-        al_equal(opstr, "v.cmpeq") or
-        al_equal(opstr, "v.cmpgt") or
-        al_equal(opstr, "v.or") or
-        al_equal(opstr, "v.and") or
-        al_equal(opstr, "v.xor")):
+    elif al_truthy(xa_air_v_tok_in_p(opstr, "|v.add|v.sub|v.mul|v.min|v.max|v.fma|v.cmpeq|v.cmpgt|v.or|v.and|v.xor|")):
         e1 = (
             errs
             if (al_num_eq(ndsts, 1) and al_truthy(xa_air_v_vec_type_p(d0ty)))
@@ -3123,13 +2140,7 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
 
 # True for opcodes handled by xa-air-v-check-inst-typing-vec-b.
 def xa_air_v_typing_vec_b_op_p(opstr) -> bool:
-    return (
-        al_equal(opstr, "v.extract") or
-        (
-            al_equal(opstr, "v.zeroupper") or
-            (al_equal(opstr, "v.movemask") or al_equal(opstr, "v.reduce"))
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|v.extract|v.zeroupper|v.movemask|v.reduce|")
 
 # SIMD extract, zeroupper, movemask, and reduce ops.
 def xa_air_v_check_inst_typing_vec_b(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -3233,7 +2244,7 @@ def xa_air_v_check_inst_typing_vec_b(inst, valtbl, blocks, data_map, fn_map, pri
             else xa_air_v_push_err(e0, fn_name, blk_name, src, "v.reduce arg mismatches imm-type")
         )
         ety = (nth(1, sty) if al_truthy(xa_air_v_vec_type_p(sty)) else None)
-        rop_ok = (True if (al_equal(rop, "add") or al_equal(rop, "mul") or al_equal(rop, "min") or al_equal(rop, "max")) else (al_bool((not al_truthy(xa_air_v_float_type_p(ety)))) if (al_equal(rop, "and") or al_equal(rop, "or") or al_equal(rop, "xor")) else None))
+        rop_ok = (True if al_truthy(xa_air_v_tok_in_p(rop, "|add|mul|min|max|")) else (al_bool((not al_truthy(xa_air_v_float_type_p(ety)))) if (al_equal(rop, "and") or al_equal(rop, "or") or al_equal(rop, "xor")) else None))
         e2 = (
             e1
             if ((ety is None) or al_truthy(rop_ok))
@@ -3256,40 +2267,7 @@ def xa_air_v_check_inst_typing_vec_b(inst, valtbl, blocks, data_map, fn_map, pri
 
 # True for opcodes handled by xa-air-v-check-inst-typing-misc.
 def xa_air_v_typing_misc_op_p(opstr) -> bool:
-    return (
-        al_equal(opstr, "l.clo.self") or
-        (
-            al_equal(opstr, "l.ptr.to.i64") or
-            (
-                al_equal(opstr, "l.i64.to.ptr") or
-                (
-                    al_equal(opstr, "l.ptr.add") or
-                    (
-                        al_equal(opstr, "l.val.from.i64") or
-                        (
-                            al_equal(opstr, "l.hp.get") or
-                            (
-                                al_equal(opstr, "l.hl.get") or
-                                (
-                                    al_equal(opstr, "l.fp.get") or
-                                    (
-                                        al_equal(opstr, "l.hp.set") or
-                                        (
-                                            al_equal(opstr, "l.hl.set") or
-                                            (
-                                                al_equal(opstr, "l.sym.addr") or
-                                                (al_equal(opstr, "l.alloca") or (al_equal(opstr, "l.icache.flush") or al_equal(opstr, "l.isa")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(opstr, "|l.clo.self|l.ptr.to.i64|l.i64.to.ptr|l.ptr.add|l.val.from.i64|l.hp.get|l.hl.get|l.fp.get|l.hp.set|l.hl.set|l.sym.addr|l.alloca|l.icache.flush|l.isa|")
 
 # Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
 def xa_air_v_check_inst_typing_misc(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -3570,133 +2548,7 @@ def xa_air_v_acr_clo_target_p(name):
     return (
         (
             lambda s:
-                (
-                    al_equal(s, "self") or
-                    (
-                        al_equal(s, "spawn") or
-                        (
-                            al_equal(s, "send") or
-                            (
-                                al_equal(s, "recv") or
-                                (
-                                    al_equal(s, "recv_timeout") or
-                                    (
-                                        al_equal(s, "recv_mbox_raw") or
-                                        (
-                                            al_equal(s, "monitor") or
-                                            (
-                                                al_equal(s, "read_file") or
-                                                (
-                                                    al_equal(s, "write_file") or
-                                                    (
-                                                        al_equal(s, "append_file") or
-                                                        (
-                                                            al_equal(s, "bytes_write_file") or
-                                                            (
-                                                                al_equal(s, "fd_flock") or
-                                                                (
-                                                                    al_equal(s, "fd_fdatasync") or
-                                                                    (
-                                                                        al_equal(s, "fd_fsync_dir") or
-                                                                        (
-                                                                            al_equal(s, "sys_stat") or
-                                                                            (
-                                                                                al_equal(s, "sys_mkdir") or
-                                                                                (
-                                                                                    al_equal(s, "sys_rename") or
-                                                                                    (
-                                                                                        al_equal(s, "sys_unlink") or
-                                                                                        (
-                                                                                            al_equal(s, "read_line") or
-                                                                                            (
-                                                                                                al_equal(s, "sys_exec") or
-                                                                                                (
-                                                                                                    al_equal(s, "proc_spawn") or
-                                                                                                    (
-                                                                                                        al_equal(s, "proc_write") or
-                                                                                                        (
-                                                                                                            al_equal(s, "proc_read_line") or
-                                                                                                            (
-                                                                                                                al_equal(s, "proc_wait") or
-                                                                                                                (
-                                                                                                                    al_equal(s, "sys_lstat") or
-                                                                                                                    (
-                                                                                                                        al_equal(s, "sys_readlink") or
-                                                                                                                        (
-                                                                                                                            al_equal(s, "sys_getcwd") or
-                                                                                                                            (
-                                                                                                                                al_equal(s, "sys_readdir") or
-                                                                                                                                (
-                                                                                                                                    al_equal(s, "unix_listen") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(s, "unix_connect") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(s, "unix_accept") or
-                                                                                                                                            (
-                                                                                                                                                al_equal(s, "unix_read_line") or
-                                                                                                                                                (
-                                                                                                                                                    al_equal(s, "unix_read_line_bounded") or
-                                                                                                                                                    (
-                                                                                                                                                        al_equal(s, "unix_write") or
-                                                                                                                                                        (
-                                                                                                                                                            al_equal(s, "unix_write_bounded") or
-                                                                                                                                                            (
-                                                                                                                                                                al_equal(s, "unix_close") or
-                                                                                                                                                                (
-                                                                                                                                                                    al_equal(s, "future") or
-                                                                                                                                                                    (
-                                                                                                                                                                        al_equal(s, "force") or
-                                                                                                                                                                        (
-                                                                                                                                                                            al_equal(s, "pmap") or
-                                                                                                                                                                            (
-                                                                                                                                                                                al_equal(s, "pmap_vec") or
-                                                                                                                                                                                (
-                                                                                                                                                                                    al_equal(s, "pfold") or
-                                                                                                                                                                                    (
-                                                                                                                                                                                        al_equal(s, "par_run") or
-                                                                                                                                                                                        (al_equal(s, "node_listen") or (al_equal(s, "node_connect") or al_equal(s, "shm_ring_call")))
-                                                                                                                                                                                    )
-                                                                                                                                                                                )
-                                                                                                                                                                            )
-                                                                                                                                                                        )
-                                                                                                                                                                    )
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+                xa_air_v_tok_in_p(s, "|self|spawn|send|recv|recv_timeout|recv_mbox_raw|monitor|read_file|write_file|append_file|bytes_write_file|fd_flock|fd_fdatasync|fd_fsync_dir|sys_stat|sys_mkdir|sys_rename|sys_unlink|read_line|sys_exec|proc_spawn|proc_write|proc_read_line|proc_wait|sys_lstat|sys_readlink|sys_getcwd|sys_readdir|unix_listen|unix_connect|unix_accept|unix_read_line|unix_read_line_bounded|unix_write|unix_write_bounded|unix_close|future|force|pmap|pmap_vec|pfold|par_run|node_listen|node_connect|shm_ring_call|")
         )(al_sub(name, 8, al_len(name)))
         if al_truthy(string_eq_at(name, 0, "__acr_b_"))
         else None
@@ -3900,37 +2752,7 @@ def xa_air_v_extra_typing_p(op, args, dsts, valtbl, data_map, fn_map):
 
 # Identify the boxed control and machine operations checked by the extra typing rules.
 def xa_air_v_extra_typing_op_p(op):
-    return (
-        al_equal(op, "call.clo") or
-        (
-            al_equal(op, "h.mv.call") or
-            (
-                al_equal(op, "h.clo.new") or
-                (
-                    al_equal(op, "h.struct.new") or
-                    (
-                        al_equal(op, "h.struct.get") or
-                        (
-                            al_equal(op, "h.case") or
-                            (
-                                al_equal(op, "h.catch.enter") or
-                                (
-                                    al_equal(op, "h.catch.exit") or
-                                    (
-                                        al_equal(op, "h.fuel") or
-                                        (
-                                            al_equal(op, "h.arena.enter") or
-                                            (al_equal(op, "l.spin-hint") or (al_equal(op, "l.cycles") or al_equal(op, "l.cpu.has")))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xa_air_v_tok_in_p(op, "|call.clo|h.mv.call|h.clo.new|h.struct.new|h.struct.get|h.case|h.catch.enter|h.catch.exit|h.fuel|h.arena.enter|l.spin-hint|l.cycles|l.cpu.has|")
 
 # Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs):
@@ -4355,10 +3177,7 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
                 al_equal(opstr, "h.arena.exit"))
             else 0
         )
-        is_ptr_op = (
-            al_equal(opstr, "l.alloc") or
-            (al_equal(opstr, "l.alloc.fill") or (al_equal(opstr, "l.addr") or al_equal(opstr, "l.tag")))
-        )
+        is_ptr_op = xa_air_v_tok_in_p(opstr, "|l.alloc|l.alloc.fill|l.addr|l.tag|")
         b2 = (2 if al_truthy(is_ptr_op) else 0)
         b4 = (
             4
@@ -4440,71 +3259,9 @@ def xa_air_v_all_val_types_p(ts):
 # Validates a tailcall `(attr ret-guard <kind>)` descriptor against the supported runtime guard codes.
 def xa_air_v_ret_guard_kind_valid_p(k):
     return (
-        stringp(k) and
-        (
-            al_equal(k, "any") or
-            (
-                al_equal(k, "fix") or
-                (
-                    al_equal(k, "f64") or
-                    (
-                        al_equal(k, "string") or
-                        (
-                            al_equal(k, "symbol") or
-                            (
-                                al_equal(k, "pair") or
-                                (
-                                    al_equal(k, "list") or
-                                    (
-                                        al_equal(k, "vec") or
-                                        (
-                                            al_equal(k, "map") or
-                                            (
-                                                al_equal(k, "closure") or
-                                                (
-                                                    al_equal(k, "slice") or
-                                                    (
-                                                        al_equal(k, "pid") or
-                                                        (
-                                                            al_equal(k, "i64-vec") or
-                                                            (
-                                                                al_equal(k, "f64-vec") or
-                                                                (
-                                                                    al_equal(k, "f32-vec") or
-                                                                    (
-                                                                        al_equal(k, "i32-vec") or
-                                                                        (
-                                                                            al_equal(k, "u8-vec") or
-                                                                            (
-                                                                                al_equal(k, "number") or
-                                                                                (
-                                                                                    al_equal(k, "bigint") or
-                                                                                    (
-                                                                                        al_equal(k, "future") or
-                                                                                        (
-                                                                                            al_equal(k, "raw-f64-struct") or
-                                                                                            (al_equal(k, "raw-i64-struct") or (al_equal(k, "ext-bytes") or al_equal(k, "mut-bytes")))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+        xa_air_v_tok_in_p(k, "|any|fix|f64|string|symbol|pair|list|vec|map|closure|slice|pid|i64-vec|f64-vec|f32-vec|i32-vec|u8-vec|number|bigint|future|raw-f64-struct|raw-i64-struct|ext-bytes|mut-bytes|")
+        if stringp(k)
+        else None
     )
 
 # Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
