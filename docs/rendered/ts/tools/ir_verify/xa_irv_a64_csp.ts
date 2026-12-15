@@ -1477,6 +1477,7 @@ function xavA64CspRtNogcNames(): readonly unknown[] {
     "rt_r5_jenc_hw",
     "rt_r5_vp8_lpf_hw",
     "rt_r5_vp8l_xform_hw",
+    "rt_simd_batch_hw",
     "rt_ffi_memcpy_raw"
   ];
 }

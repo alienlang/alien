@@ -1115,7 +1115,8 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
                 false -> case ((Argc =:= 9) andalso (Hn =:= "u8-vec-png-unfilter-row")) of
                     true -> 2;
                     false -> case (((Argc =:= 8) andalso (Hn =:= "u8-vec-byte-op")) orelse
-                        ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")))) of
+                        ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf"))) orelse
+                        ((Argc =:= 5) andalso (Hn =:= "i32-vec-simd-batch"))) of
                         true -> 1;
                         false -> case (((Argc =:= 8) andalso
                                 al_truthy(xa_str_in(
@@ -1138,7 +1139,8 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
                                     "i64-vec-jpeg-fdct8x8"
                                 ))) orelse
                             ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-lut256", "u8-vec-swizzle4"))) orelse
-                            ((Argc =:= 5) andalso al_truthy(xa_str_in(Hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")))) of
+                            ((Argc =:= 5) andalso
+                                al_truthy(xa_str_in(Hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")))) of
                             true -> 0;
                             false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
                                 true -> 6;
@@ -1201,6 +1203,8 @@ xa_uq_ro_upd_borrows(Hn, Ro, Targ, Env) ->
             "u8-vec-macc-u8",
             "u8-vec-png-unfilter-row",
             "i32-vec-vp8l-xform",
+            "i32-vec-simd-batch",
+            "i32-vec-cms3-add",
             "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
@@ -2057,7 +2061,8 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                                             "crc32-ieee-u8-vec",
                                                                             "adler32-update",
                                                                             "ext-bytes-f32-dot-at",
-                                                                            "ext-bytes-f32-l2-at"
+                                                                            "ext-bytes-f32-l2-at",
+                                                                            "i32-vec-cms3-sum"
                                                                         ))) orelse
                                                                     ((Argc =:= 5) andalso
                                                                         al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))) of

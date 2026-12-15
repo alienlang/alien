@@ -860,7 +860,10 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
             listOf("vecx_sub", 3L),
             listOf("vecx_take", 2L),
             listOf("vecx_drop", 2L),
-            listOf("vecx_tail", 1L)
+            listOf("vecx_tail", 1L),
+            listOf("i32_vec_simd_batch", 5L),
+            listOf("i32_vec_cms3_add", 5L),
+            listOf("i32_vec_cms3_sum", 4L)
         ),
         __th_3
     )

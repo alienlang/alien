@@ -767,7 +767,8 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
     } else if (argc == 9 && bn == "u8-vec-png-unfilter-row") {
         return 2
     } else if ((argc == 8 && bn == "u8-vec-byte-op") ||
-        (argc == 6 && (bn == "i32-vec-vp8l-xform" || bn == "u8-vec-vp8-lpf"))) {
+        (argc == 6 && (bn == "i32-vec-vp8l-xform" || bn == "u8-vec-vp8-lpf")) ||
+        (argc == 5 && bn == "i32-vec-simd-batch")) {
         return 1
     } else if ((argc == 8 &&
             (bn == "u8-vec-blit-2d" ||
@@ -784,7 +785,7 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
                 bn == "i32-vec-argon2-fill-block" ||
                 bn == "i64-vec-jpeg-fdct8x8")) ||
         (argc == 6 && (bn == "u8-vec-lut256" || bn == "u8-vec-swizzle4")) ||
-        (argc == 5 && (bn == "u8-vec-copy" || bn == "i32-vec-jpeg-idct8x8"))) {
+        (argc == 5 && (bn == "u8-vec-copy" || bn == "i32-vec-jpeg-idct8x8" || bn == "i32-vec-cms3-add"))) {
         return 0
     } else if (argc == 7 && bn == "f32-vec-dot-rows") {
         return 6
@@ -811,7 +812,9 @@ func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
         bn == "u8-vec-resample-h" ||
         bn == "i32-vec-argon2-fill-block" ||
         bn == "i32-vec-vp8l-xform" ||
-        bn == "i32-vec-jpeg-idct8x8") {
+        bn == "i32-vec-jpeg-idct8x8" ||
+        bn == "i32-vec-simd-batch" ||
+        bn == "i32-vec-cms3-add") {
         return "i32-vec"
     } else if (bn == "u8-vec-blit-2d" ||
         bn == "u8-vec-copy" ||

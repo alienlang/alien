@@ -662,6 +662,18 @@ function xaeDispatchPure2(bname, argVals, genv) {
     {
       return xaeBI32VecSum(argVals, genv);
     }
+    case sym("i32-vec-simd-batch"):
+    {
+      return xaeBI32VecSimdBatch(argVals, genv);
+    }
+    case sym("i32-vec-cms3-add"):
+    {
+      return xaeBI32VecCms3Add(argVals, genv);
+    }
+    case sym("i32-vec-cms3-sum"):
+    {
+      return xaeBI32VecCms3Sum(argVals, genv);
+    }
     case sym("u8-vec-make"):
     {
       return xaeBU8VecMake(argVals, genv);
@@ -1386,6 +1398,9 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     case sym("i32-vec-make"):
     case sym("i32-vec-from-list"):
     case sym("i32-vec-sum"):
+    case sym("i32-vec-simd-batch"):
+    case sym("i32-vec-cms3-add"):
+    case sym("i32-vec-cms3-sum"):
     case sym("u8-vec-make"):
     case sym("u8-vec-from-list"):
     case sym("u8-vec-sum"):
@@ -1754,6 +1769,9 @@ function xaeMakeEnvEx(isChild) {
     sym("i32-vec-add"),
     sym("i32-vec-dot"),
     sym("i32-vec-sum"),
+    sym("i32-vec-simd-batch"),
+    sym("i32-vec-cms3-add"),
+    sym("i32-vec-cms3-sum"),
     sym("u8-vec-make"),
     sym("u8-vec-from-list"),
     sym("u8-vecp"),

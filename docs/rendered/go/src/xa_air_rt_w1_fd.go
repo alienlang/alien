@@ -2427,11 +2427,11 @@ func xaAirRtW1fMediaHwRoutines() any {
 									[]any{
 										alSym("if"),
 										[]any{alSym("and"), []any{alSym("=="), alSym("c0"), 50}, []any{alSym("=="), alSym("c1"), 0}},
-										[]any{alSym("set!"), alSym("v"), []any{alSym("and"), alSym("hw"), -21}},
+										[]any{alSym("set!"), alSym("v"), []any{alSym("and"), alSym("hw"), -117}},
 										[]any{
 											alSym("if"),
 											[]any{alSym("and"), []any{alSym("=="), alSym("c0"), 51}, []any{alSym("=="), alSym("c1"), 0}},
-											[]any{alSym("set!"), alSym("v"), []any{alSym("and"), alSym("hw"), -17}},
+											[]any{alSym("set!"), alSym("v"), []any{alSym("and"), alSym("hw"), -113}},
 											[]any{alSym("set!"), alSym("v"), alSym("hw")},
 										},
 									},

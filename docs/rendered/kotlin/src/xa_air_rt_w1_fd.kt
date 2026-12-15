@@ -1701,11 +1701,11 @@ private fun xaAirRtW1fMediaHwRoutines(): Any? {
                                     listOf(
                                         "if",
                                         listOf("and", listOf("==", "c0", 50L), listOf("==", "c1", 0L)),
-                                        listOf("set!", "v", listOf("and", "hw", -21L)),
+                                        listOf("set!", "v", listOf("and", "hw", -117L)),
                                         listOf(
                                             "if",
                                             listOf("and", listOf("==", "c0", 51L), listOf("==", "c1", 0L)),
-                                            listOf("set!", "v", listOf("and", "hw", -17L)),
+                                            listOf("set!", "v", listOf("and", "hw", -113L)),
                                             listOf("set!", "v", "hw")
                                         )
                                     )

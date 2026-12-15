@@ -1025,6 +1025,9 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"vecx_take", 2},
 			[]any{"vecx_drop", 2},
 			[]any{"vecx_tail", 1},
+			[]any{"i32_vec_simd_batch", 5},
+			[]any{"i32_vec_cms3_add", 5},
+			[]any{"i32_vec_cms3_sum", 4},
 		},
 		__th_3,
 	)

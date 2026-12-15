@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2936,8 +2936,8 @@ def xa_md_vex(acc, mmmmm, w, l, vvvv, opc, reg, rm, imm):
     return xa_md_emit_bytes(acc, ([196, b1, b2, opc, m] if (imm < 0) else [196, b1, b2, opc, m, imm]))
 
 # Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
-# bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
-# `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
+# bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ), bit 5 = AVX-512F (+ OSXSAVE ZMM), bit 6 = AVX-512DQ (+ bit 5).
+# `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2/VPCLMULQDQ/AVX-512F/DQ; `=3` clears VPCLMULQDQ/AVX-512F/DQ.
 # local
 def xa_rt_media_probe_x64_ir():
     return reverse(
@@ -2992,10 +2992,10 @@ def xa_rt_media_probe_x64_ir():
             jcc("e", 10),
             cmp_ri(0, 51),
             jcc("ne", 1),
-            mov_ri(6, -17),
+            mov_ri(6, -113),
             jmp(4),
             label(10),
-            mov_ri(6, -21),
+            mov_ri(6, -117),
             jmp(4),
             label(9),
             add_ri(4, 24),
@@ -3031,6 +3031,7 @@ def xa_rt_media_probe_x64_ir():
             jcc("ne", 8),
             xor_rr(1, 1),
             xgetbv(),
+            mov_rr(10, 0),
             and_ri(0, 6),
             cmp_ri(0, 6),
             jcc("ne", 8),
@@ -3040,6 +3041,16 @@ def xa_rt_media_probe_x64_ir():
             test_ri(3, 32),
             jcc("e", 8),
             or_ri(8, 4),
+            and_ri(10, 230),
+            cmp_ri(10, 230),
+            jcc("ne", 11),
+            test_ri(3, 65536),
+            jcc("e", 11),
+            or_ri(8, 32),
+            test_ri(3, 131072),
+            jcc("e", 11),
+            or_ri(8, 64),
+            label(11),
             test_ri(1, 1024),
             jcc("e", 8),
             test_ri(8, 2),
@@ -3186,6 +3197,810 @@ def xa_rt_adler32_x64_ir():
     a1 = xa_md_adler_ssse3_onto(xa_md_adler_avx_onto(a0))
     return reverse(xa_asm(a1, label(9), shl_ri(9, 16), or_rr(9, 8), mov_rr(0, 9), add_ri(4, 40), ret()))
 
+# --- Hand-assembled x86-64 AVX-512F+DQ / AVX2 SIMD Batch Leaf (`rt_simd_batch_hw`) ---
+# Parse unsigned decimal integer in `s[i..e)`.
+# local
+def xa_sbx_du(s, i, e, acc):
+    if (i >= e):
+        return acc
+    else:
+        return xa_sbx_du(s, al_wrap((i + 1)), e, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+
+# Parse optional-sign decimal integer in `s[i..e)`.
+# local
+def xa_sbx_di(s, i, e):
+    if ((i < e) and al_num_eq(al_at(s, i), 45)):
+        return al_wrap((0 - xa_sbx_du(s, al_wrap((i + 1)), e, 0)))
+    else:
+        return xa_sbx_du(s, i, e, 0)
+
+# Split space-separated signed decimal integers in `s[i..e)` into a list.
+# local
+def xa_sbx_ints(s, i, e, acc):
+    if (i >= e):
+        return reverse(acc)
+    else:
+        sp = string_find(s, " ", i)
+        nx = (e if ((sp < 0) or (sp > e)) else sp)
+        return xa_sbx_ints(s, al_wrap((nx + 1)), e, cons(xa_sbx_di(s, i, nx), acc))
+
+# Emit raw machine-code byte list `bs` onto `acc`.
+# local
+def xa_sbx_raw(bs, acc):
+    return xa_asm(acc, ascii(xa_md_bytes_loop(bs, None)))
+
+# Emit space-separated raw machine-code bytes string `s` onto `acc`.
+# local
+def xa_sbx_raws(s, acc):
+    return xa_sbx_raw(xa_sbx_ints(s, 0, al_len(s), None), acc)
+
+# Emit one 512-bit EVEX (`zmm-p`) with opmask `k` or 256-bit VEX register-register instruction.
+# local
+def xa_sbx_rrk(zmm_p, mm, w, v, opc, reg, rm, imm, k, acc):
+    if al_truthy(zmm_p):
+        p0 = ((128 if al_num_eq((reg & 8), 0) else 0) + (64 if al_num_eq((rm & 16), 0) else 0) + (32 if al_num_eq((rm & 8), 0) else 0) + (16 if al_num_eq((reg & 16), 0) else 0) + mm)
+        p1 = ((w * 128) + ((15 - (v & 15)) * 8) + 5)
+        p2 = (64 + (8 if al_num_eq((v & 16), 0) else 0) + k)
+        m = xa_md_modrm(reg, rm)
+        return xa_sbx_raw(([98, p0, p1, p2, opc, m] if (imm < 0) else [98, p0, p1, p2, opc, m, imm]), acc)
+    else:
+        return xa_md_vex(acc, mm, w, 1, v, opc, reg, rm, imm)
+
+# Emit one unmasked EVEX/VEX register-register instruction.
+# local
+def xa_sbx_rr(zmm_p, mm, w, v, opc, reg, rm, imm, acc):
+    return xa_sbx_rrk(zmm_p, mm, w, v, opc, reg, rm, imm, 0, acc)
+
+# Emit a list of EVEX/VEX or raw-byte instruction descriptors onto `acc`.
+# local
+def xa_sbx_rrs(zmm_p, ops, acc):
+    if (ops is None):
+        return acc
+    else:
+        o = head(ops)
+        return xa_sbx_rrs(zmm_p, tail(ops), (
+            xa_sbx_rrk(zmm_p, head(o), head(tail(o)), nth(2, o), nth(3, o), nth(4, o), nth(5, o), nth(6, o), (nth(7, o) if (al_len(o) > 7) else 0), acc)
+            if numberp(head(o))
+            else xa_sbx_raw(tail(o), acc)
+        ))
+
+# Decode semicolon-delimited EVEX/VEX (`mm w v opc reg rm [imm [k]]`) and `r ...` raw-byte strings (missing `imm` defaults to -1).
+# local
+def xa_sbx_rr_str(zmm_p, s, i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        sc = string_find(s, ";", i)
+        e = (n if (sc < 0) else sc)
+        acc2 = (
+            xa_sbx_raw(xa_sbx_ints(s, al_wrap((i + 2)), e, None), acc)
+            if al_num_eq(al_at(s, i), 114)
+            else (
+                lambda o:
+                    (
+                        lambda ol:
+                            xa_sbx_rrk(zmm_p, head(o), head(tail(o)), nth(2, o), nth(3, o), nth(4, o), nth(5, o), (nth(6, o) if (ol > 6) else -1), (nth(7, o) if (ol > 7) else 0), acc)
+                    )(al_len(o))
+            )(xa_sbx_ints(s, i, e, None))
+        )
+        return xa_sbx_rr_str(zmm_p, s, al_wrap((e + 1)), n, acc2)
+
+# Emit semicolon-delimited EVEX/VEX instruction string `s` onto `acc`.
+# local
+def xa_sbx_rs(zmm_p, s, acc):
+    return xa_sbx_rr_str(zmm_p, s, 0, al_len(s), acc)
+
+# Emit unaligned 512-bit (`zmm-p`) or 256-bit `vmovdqu32`/`vmovdqu` load or store at `[base + disp64*64]`.
+# local
+def xa_sbx_mem(zmm_p, store_p, reg, base, disp64, acc):
+    opc = (127 if al_truthy(store_p) else 111)
+    m = ((64 if (disp64 > 0) else 0) + ((reg % 8) * 8) + (base % 8))
+    t0 = ([opc, m, 36] if al_num_eq((base % 8), 4) else [opc, m])
+    tail_2 = (append(t0, [disp64]) if (disp64 > 0) else t0)
+    if al_truthy(zmm_p):
+        return xa_sbx_raw(append(
+            [
+                98,
+                ((128 if al_num_eq((reg & 8), 0) else 0) + 64 + (32 if al_num_eq((base & 8), 0) else 0) + (16 if al_num_eq((reg & 16), 0) else 0) + 1),
+                126,
+                72
+            ],
+            tail_2
+        ), acc)
+    else:
+        return xa_sbx_raw(append([196, ((0 if (reg >= 8) else 128) + 64 + (0 if (base >= 8) else 32) + 1), 126], tail_2), acc)
+
+# Broadcast 32-bit immediate `val` into ZMM/YMM register `dst`.
+# local
+def xa_sbx_bcast(zmm_p, dst, val, acc):
+    a0 = xa_asm(acc, mov_ri(0, val))
+    if al_truthy(zmm_p):
+        return xa_sbx_rr(True, 2, 0, 0, 124, dst, 0, -1, a0)
+    else:
+        return xa_md_vex(xa_md_vex(a0, 1, 0, 0, 0, 110, dst, 0, -1), 2, 0, 1, 0, 88, dst, dst, -1)
+
+# Broadcast `(reg val ...)` pairs from list `xs`.
+# local
+def xa_sbx_bc_lp(zmm_p, xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xa_sbx_bc_lp(zmm_p, tail(tail(xs)), xa_sbx_bcast(zmm_p, head(xs), head(tail(xs)), acc))
+
+# Broadcast space-separated `reg val` pairs from string `s`.
+# local
+def xa_sbx_bcasts(zmm_p, s, acc):
+    if al_equal(s, ""):
+        return acc
+    else:
+        return xa_sbx_bc_lp(zmm_p, xa_sbx_ints(s, 0, al_len(s), None), acc)
+
+# Spill 16 `i32` lookup-table entries onto `[rsp + idx]` for `vpermd` table loads.
+# local
+def xa_sbx_tbl_st(vals, idx, acc):
+    if (vals is None):
+        return acc
+    else:
+        return xa_sbx_tbl_st(tail(vals), (idx + 4), xa_asm(acc, mov_ri(0, head(vals)), mov_mr32(4, idx, 0)))
+
+# Load 16-lane `i32` `vpermd` table from string `s` into ZMM register `dst`.
+# local
+def xa_sbx_load_tbl(dst, s, acc):
+    return xa_sbx_mem(True, None, dst, 4, 0, xa_sbx_tbl_st(xa_sbx_ints(s, 0, al_len(s), None), 0, acc))
+
+# Unsigned 32x32->64 high-multiply `(src * mulr) >> sh` across all 16 ZMM (`k5=0xAAAA`) or 8 YMM lanes.
+# local
+def xa_sbx_mulhi(zmm_p, dst, src, mulr, sh, t0, t1, acc):
+    if al_truthy(zmm_p):
+        a0 = xa_sbx_rrs(True, [
+            [1, 0, 0, 112, t1, src, 245],
+            [1, 1, src, 244, t0, mulr, -1],
+            [1, 1, t1, 244, t1, mulr, -1],
+            [1, 1, t0, 115, 2, t0, 32],
+            [1, 0, 0, 111, t0, t1, -1, 5]
+        ], acc)
+        if al_num_eq(sh, 32):
+            return xa_sbx_rr(True, 1, 0, 0, 111, dst, t0, -1, a0)
+        else:
+            return xa_sbx_rr(True, 1, 0, dst, 114, 2, t0, (sh - 32), a0)
+    else:
+        return xa_sbx_rrs(None, [
+            [1, 0, 0, 112, t1, src, 245],
+            [1, 1, src, 244, t0, mulr, -1],
+            [1, 1, t1, 244, t1, mulr, -1],
+            [1, 1, t0, 115, 2, t0, sh],
+            [1, 1, t1, 115, 2, t1, sh],
+            [1, 1, t1, 115, 6, t1, 32],
+            [1, 0, t0, 235, dst, t1, -1]
+        ], acc)
+
+# Horizontal unsigned 32-bit lane max of `vreg` into `rax` via `[rsp]`.
+# local
+def xa_sbx_hmax(zmm_p, vreg, l_lp, acc):
+    return xa_asm(
+        xa_sbx_mem(zmm_p, True, vreg, 4, 0, acc),
+        xor_rr(0, 0),
+        mov_ri(10, 0),
+        label(l_lp),
+        add_rr(10, 4),
+        mov_rm32(11, 10, 0),
+        sub_rr(10, 4),
+        cmp_rr(11, 0),
+        cmovcc("a", 0, 11),
+        add_ri(10, 4),
+        cmp_ri(10, (64 if al_truthy(zmm_p) else 32)),
+        jcc("b", l_lp)
+    )
+
+# Emit one Neri-Schneider `days -> packed` vector step (`zmm-p` validates `(u32)(days+1887938)<=74217275` before shifting).
+# local
+def xa_sbx_d2p_fast(zmm_p, b0, b1, b2, b3, b4, acc):
+    a0 = (
+        xa_sbx_raws("197 196 69 249", xa_sbx_rrs(True, [[1, 0, b0, 254, b4, 29, -1], [3, 0, b4, 30, 1, 30, 6]], acc))
+        if al_truthy(zmm_p)
+        else acc
+    )
+    a0_2 = xa_sbx_rrs(zmm_p, [[1, 0, b0, 114, 6, b0, 2], [1, 0, b0, 254, b0, 8, -1]], a0)
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_sbx_rrs(zmm_p, [[2, 0, b2, 64, b3, 12, -1], [1, 0, b0, 250, b0, b3, -1], [1, 0, b0, 114, 2, b0, 2]], __th_4)
+                            )(xa_sbx_mulhi(zmm_p, b2, b0, 11, 32, b3, b4, __th_3))
+                    )(xa_sbx_rrs(zmm_p, [[2, 0, b1, 64, b2, 10, -1], [1, 0, b0, 250, b0, b2, -1], [1, 0, b0, 235, b0, 7, -1]], __th_2))
+            )(xa_sbx_mulhi(zmm_p, b1, b0, 9, 42, b2, b3, __th_1))
+    )(a0_2)
+    if al_truthy(zmm_p):
+        return xa_sbx_rrs(True, [
+            [3, 0, b0, 30, 2, 15, 6],
+            [2, 0, b0, 64, b3, 13, -1],
+            [1, 0, b3, 254, b3, 14, -1],
+            [1, 0, b3, 114, 2, b3, 16],
+            [2, 0, b3, 54, b4, 25, -1],
+            [1, 0, b0, 250, b0, b4, -1],
+            [2, 0, b1, 64, b1, 6, -1],
+            [1, 0, b1, 254, b1, b2, -1],
+            [1, 0, b1, 254, b1, 28, -1, 2],
+            [1, 0, b1, 250, b1, 27, -1],
+            [1, 0, b3, 250, b3, 26, -1, 2],
+            [1, 0, b1, 114, 6, b1, 9],
+            [1, 0, b3, 114, 6, b3, 5],
+            [3, 0, b3, 37, b0, b1, 254]
+        ], a1)
+    else:
+        return xa_sbx_rrs(None, [
+            [2, 0, b0, 64, b0, 13, -1],
+            [1, 0, b0, 254, b0, 14, -1],
+            [1, 0, b3, 114, 2, b0, 16],
+            [1, 0, b0, 114, 6, b0, 16],
+            [1, 0, b0, 114, 2, b0, 16],
+            [2, 0, b0, 64, b0, 15, -1],
+            [1, 0, b0, 114, 2, b0, 26],
+            [1, 0, b4, 114, 2, 7, 1],
+            [1, 0, b0, 254, b0, b4, -1],
+            [1, 0, b3, 254, b4, 7, -1],
+            [1, 0, b4, 114, 2, b4, 4],
+            [2, 0, b1, 64, b1, 6, -1],
+            [1, 0, b1, 254, b1, b2, -1],
+            [1, 0, b1, 254, b1, b4, -1],
+            [1, 0, b2, 114, 6, 6, 5],
+            [1, 0, b1, 250, b1, b2, -1],
+            [1, 0, b2, 114, 6, b4, 3],
+            [1, 0, b4, 114, 6, b4, 2],
+            [1, 0, b2, 254, b2, b4, -1],
+            [1, 0, b3, 250, b3, b2, -1],
+            [1, 0, b1, 114, 6, b1, 9],
+            [1, 0, b3, 114, 6, b3, 5],
+            [1, 0, b1, 235, b1, b3, -1],
+            [1, 0, b1, 235, b0, b0, -1]
+        ], a1)
+
+# Emit one 16-lane AVX-512 `packed -> days` step using `vpermd` `MMAX`/`MP_OFF` tables and Feb-29 flag `k6`.
+# local
+def xa_sbx_p2d_zmm_step(b0, b1, b2, b3, b4, b5, acc):
+    return xa_sbx_rrs(True, [
+        [1, 0, b0, 219, b5, 10, -1],
+        [3, 0, b5, 30, 1, 11, 0],
+        [sym("r"), 197, 204, 69, 241],
+        [1, 0, b1, 114, 4, b0, 9],
+        [1, 0, b2, 114, 2, b0, 5],
+        [1, 0, b2, 219, b2, 6, -1],
+        [1, 0, b0, 219, b0, 7, -1],
+        [1, 0, b1, 254, b5, 16, -1],
+        [3, 0, b5, 30, 1, 15, 6],
+        [2, 0, b2, 54, b4, 17, -1],
+        [1, 0, b0, 250, b5, 18, -1],
+        [3, 0, b5, 30, 2, b4, 5],
+        [sym("r"), 197, 196, 69, 249, 197, 196, 69, 250],
+        [2, 0, b2, 54, b3, 29, -1],
+        [3, 0, b2, 30, 2, 14, 1],
+        [1, 0, b1, 250, b1, 18, -1, 2],
+        [1, 0, b1, 254, b1, 8, -1],
+        [1, 0, b4, 114, 2, b1, 2],
+        [2, 0, b4, 64, b5, 9, -1],
+        [1, 0, b5, 114, 2, b5, 21],
+        [1, 0, b4, 250, b4, b5, -1],
+        [1, 0, b5, 114, 2, b5, 2],
+        [1, 0, b4, 254, b4, b5, -1],
+        [2, 0, b1, 64, b1, 12, -1],
+        [1, 0, b1, 254, b1, b4, -1],
+        [1, 0, b3, 254, b3, b0, -1],
+        [1, 0, b1, 254, b0, b3, -1],
+        [1, 0, b0, 250, b0, 13, -1]
+    ], acc)
+
+# Emit `op=1` (`packed -> days`) arm with full proleptic Gregorian validation (AVX-512 cold Feb-29 validator or AVX2 two-pass).
+# local
+def xa_sbx_p2d_arm(zmm_p, lb, acc):
+    if al_truthy(zmm_p):
+        a0 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        xa_sbx_bcasts(True, "6 15 7 31 8 3200 9 83887 10 511 11 93 12 365 13 1888245 14 3 15 203199 16 3199 18 1", __th_4)
+                                )(xa_sbx_load_tbl(29, "0 306 337 0 31 61 92 122 153 184 214 245 275 0 0 0", __th_3))
+                        )(xa_sbx_load_tbl(17, "0 31 29 31 30 31 30 31 31 30 31 30 31 0 0 0", __th_2))
+                )(xa_sbx_raws("197 196 71 255", __th_1))
+        )(xa_asm(
+                acc,
+                label((lb + 5)),
+                cmp_ri(7, 1),
+                jcc("ne", (lb + 10)),
+                mov_rr(10, 2),
+                mov_rr(11, 6),
+                mov_rr(9, 8)
+            ))
+        a1 = xa_asm(
+            (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            xa_sbx_mem(True, True, 23, 11, 1, __th_2)
+                    )(xa_sbx_mem(True, True, 0, 11, 0, __th_1))
+            )(xa_asm(
+                    (
+                        lambda __th_1:
+                            (
+                                lambda __th_2:
+                                    (
+                                        lambda __th_3:
+                                            (
+                                                lambda __th_4:
+                                                    (
+                                                        lambda __th_5:
+                                                            (
+                                                                lambda __th_6:
+                                                                    xa_sbx_raws("197 248 152 246", __th_6)
+                                                            )(xa_sbx_p2d_zmm_step(23, 24, 25, 26, 27, 28, __th_5))
+                                                    )(xa_sbx_p2d_zmm_step(0, 1, 2, 3, 4, 5, __th_4))
+                                            )(xa_sbx_mem(True, None, 23, 10, 1, __th_3))
+                                    )(xa_sbx_mem(True, None, 0, 10, 0, __th_2))
+                            )(xa_sbx_raws("197 204 71 246", __th_1))
+                    )(xa_asm(a0, label((lb + 6)), cmp_ri(9, 32), jcc("b", (lb + 7)))),
+                    jcc("ne", 91),
+                    label(92)
+                )),
+            add_ri(10, 128),
+            add_ri(11, 128),
+            sub_ri(9, 32),
+            jcc("ne", (lb + 6)),
+            label((lb + 7)),
+            cmp_ri(9, 0),
+            jcc("e", (lb + 8))
+        )
+        a2 = xa_asm(
+            xa_sbx_raws("197 248 152 255", xa_asm(
+                xa_sbx_mem(True, True, 0, 11, 0, xa_asm(
+                    (
+                        lambda __th_1:
+                            (
+                                lambda __th_2:
+                                    (
+                                        lambda __th_3:
+                                            (
+                                                lambda __th_4:
+                                                    xa_sbx_raws("197 248 152 246", __th_4)
+                                            )(xa_sbx_p2d_zmm_step(0, 1, 2, 3, 4, 5, __th_3))
+                                    )(xa_sbx_mem(True, None, 0, 10, 0, __th_2))
+                            )(xa_sbx_raws("197 204 71 246", __th_1))
+                    )(a1),
+                    jcc("ne", 91),
+                    label(93)
+                )),
+                label((lb + 8))
+            )),
+            jcc("ne", 98),
+            jmp(99)
+        )
+        return xa_asm(
+            a2,
+            label(91),
+            mov_ri(1, 32),
+            cmp_rr(9, 1),
+            cmovcc("b", 1, 9),
+            shl_ri(1, 2),
+            mov_rr(0, 10),
+            add_rr(1, 10),
+            label(94),
+            movsxd_rm32(7, 0, 0),
+            and_ri(7, 511),
+            cmp_ri(7, 93),
+            jcc("b", 95),
+            cmp_ri(7, 95),
+            jcc("a", 95),
+            cmp_ri(7, 93),
+            jcc("ne", 98),
+            movsxd_rm32(7, 0, 0),
+            sar_ri(7, 9),
+            add_ri(7, 3200),
+            test_ri(7, 3),
+            jcc("ne", 98),
+            mov_rr(2, 7),
+            shr_ri(2, 2),
+            imul_rri(2, 2, 83887),
+            shr_ri(2, 21),
+            mov_rr(6, 2),
+            imul_rri(6, 6, 100),
+            cmp_rr(6, 7),
+            jcc("ne", 95),
+            test_ri(2, 3),
+            jcc("ne", 98),
+            label(95),
+            add_ri(0, 4),
+            cmp_rr(0, 1),
+            jcc("b", 94),
+            mov_ri(7, 1),
+            cmp_ri(9, 32),
+            jcc("ae", 92),
+            jmp(93)
+        )
+    else:
+        a0 = xa_sbx_bcasts(None, "6 0 7 0 8 3199 9 83887 10 100 11 3 12 1 13 0 14 2 15 14", xa_asm(acc, label((lb + 5)), cmp_ri(7, 1), jcc("ne", (lb + 10)), mov_rr(10, 2), mov_rr(9, 8)))
+        a1 = xa_asm(
+            xa_sbx_rs(None, "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 1 254 3 8;2 0 6 63 6 3;1 0 2 250 4 12;1 0 4 114 6 4 2;2 0 7 63 7 4;1 0 0 250 4 12;2 0 7 63 7 4;1 0 3 254 3 12;1 0 4 114 2 3 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 3 219 1 11;1 0 13 250 4 1;1 0 1 235 1 4;1 0 1 114 2 1 31;1 0 1 239 1 12;2 0 5 64 4 10;1 0 3 250 3 4;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 5 219 5 11;1 0 13 250 4 5;1 0 5 235 5 4;1 0 5 114 2 5 31;1 0 5 239 5 12;1 0 3 235 3 5;1 0 1 219 1 3;1 0 2 250 3 14;1 0 13 250 4 3;1 0 3 235 3 4;1 0 3 114 2 3 31;1 0 3 239 3 12;1 0 4 114 2 2 3;1 0 2 254 4 4;1 0 4 219 4 12;1 0 0 254 0 15;1 0 0 250 0 4;1 0 5 114 6 3 1;1 0 3 219 3 1;1 0 5 250 5 3;1 0 0 254 0 5;2 0 7 63 7 0", xa_sbx_mem(None, None, 0, 10, 0, xa_asm(a0, label((lb + 6))))),
+            add_ri(10, 32),
+            sub_ri(9, 8),
+            jcc("ne", (lb + 6))
+        )
+        a2 = xa_sbx_bcasts(None, "8 3200 10 153 11 13108 12 365 13 1888245 14 3 15 2", xa_asm(
+            xa_sbx_hmax(None, 7, (lb + 8), xa_asm(xa_sbx_hmax(None, 6, (lb + 7), a1), mov_ri(11, 203199), cmp_rr(0, 11), jcc("a", 98))),
+            cmp_ri(0, 44),
+            jcc("a", 98),
+            mov_rr(10, 2),
+            mov_rr(11, 6),
+            mov_rr(9, 8)
+        ))
+        return xa_asm(
+            xa_sbx_mem(None, True, 0, 11, 0, xa_sbx_rs(None, "1 0 1 114 4 0 9;1 0 2 114 6 0 23;1 0 2 114 2 2 28;1 0 0 114 6 0 27;1 0 0 114 2 0 27;1 0 2 250 3 14;1 0 3 114 2 3 31;1 0 1 250 1 3;1 0 1 254 1 8;1 0 4 114 2 1 2;2 0 4 64 5 9;1 0 5 114 2 5 21;1 0 4 250 4 5;1 0 5 114 2 5 2;1 0 4 254 4 5;1 0 2 250 2 14;1 0 5 114 6 3 3;1 0 3 114 6 3 2;1 0 5 254 5 3;1 0 2 254 2 5;2 0 2 64 2 10;1 0 2 254 2 15;2 0 2 64 2 11;1 0 2 114 2 2 16;2 0 1 64 1 12;1 0 1 254 1 4;1 0 2 254 2 0;1 0 1 254 0 2;1 0 0 250 0 13", xa_sbx_mem(None, None, 0, 10, 0, xa_asm(a2, label((lb + 9)))))),
+            add_ri(10, 32),
+            add_ri(11, 32),
+            sub_ri(9, 8),
+            jcc("ne", (lb + 9)),
+            jmp(99)
+        )
+
+# Emit one unary or binary lane-wise vector loop arm for `op` in `2..6`.
+# local
+def xa_sbx_op_arm(zmm_p, l_e, l_l, l_nx, op, two_p, pre, ops, acc):
+    step = (64 if al_truthy(zmm_p) else 32)
+    lanes = (16 if al_truthy(zmm_p) else 8)
+    a0 = xa_asm(
+        xa_sbx_bcasts(zmm_p, pre, xa_asm(acc, label(l_e), cmp_ri(7, op), jcc("ne", l_nx), mov_rr(10, 2), mov_rr(11, 6), mov_rr(9, 8))),
+        label(l_l)
+    )
+    a1 = xa_sbx_mem(zmm_p, None, 0, 10, 0, a0)
+    a1_2 = (xa_sbx_mem(zmm_p, None, 1, 1, 0, a1) if al_truthy(two_p) else a1)
+    a2 = xa_asm(xa_sbx_mem(zmm_p, True, 0, 11, 0, xa_sbx_rs(zmm_p, ops, a1_2)), add_ri(10, step))
+    return xa_asm(
+        (xa_asm(a2, add_ri(1, step)) if al_truthy(two_p) else a2),
+        add_ri(11, step),
+        sub_ri(9, lanes),
+        jcc("ne", l_l),
+        jmp(99)
+    )
+
+# Emit all lane-wise vector arms (`op = 0..6`) for either AVX-512 (`zmm-p = t`) or AVX2 (`zmm-p = nil`).
+# local
+def xa_sbx_vec_arms(zmm_p, lb, acc):
+    a0 = (
+        (
+            lambda z0:
+                (
+                    lambda z1:
+                        xa_asm(
+                            xa_sbx_raws("197 248 152 255", xa_asm(
+                                (
+                                    lambda __th_1:
+                                        (
+                                            lambda __th_2:
+                                                (
+                                                    lambda __th_3:
+                                                        xa_sbx_mem(True, True, 0, 11, 0, __th_3)
+                                                )(xa_sbx_d2p_fast(True, 0, 1, 2, 3, 4, __th_2))
+                                        )(xa_sbx_mem(True, None, 0, 10, 0, __th_1))
+                                )(z1),
+                                label((lb + 4))
+                            )),
+                            jcc("ne", 98),
+                            jmp(99)
+                        )
+                )(xa_asm(
+                        (
+                            lambda __th_1:
+                                (
+                                    lambda __th_2:
+                                        (
+                                            lambda __th_3:
+                                                (
+                                                    lambda __th_4:
+                                                        (
+                                                            lambda __th_5:
+                                                                (
+                                                                    lambda __th_6:
+                                                                        xa_sbx_mem(True, True, 16, 11, 1, __th_6)
+                                                                )(xa_sbx_mem(True, True, 0, 11, 0, __th_5))
+                                                        )(xa_sbx_d2p_fast(True, 16, 17, 18, 19, 20, __th_4))
+                                                )(xa_sbx_d2p_fast(True, 0, 1, 2, 3, 4, __th_3))
+                                        )(xa_sbx_mem(True, None, 16, 10, 1, __th_2))
+                                )(xa_sbx_mem(True, None, 0, 10, 0, __th_1))
+                        )(xa_asm(z0, label((lb + 1)), cmp_ri(9, 32), jcc("b", (lb + 3)))),
+                        add_ri(10, 128),
+                        add_ri(11, 128),
+                        sub_ri(9, 32),
+                        jcc("ne", (lb + 1)),
+                        label((lb + 3)),
+                        cmp_ri(9, 0),
+                        jcc("e", (lb + 4))
+                    ))
+        )((
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    xa_sbx_bcasts(True, "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 305 26 12 27 3200 28 1 29 1887938 30 74217275", __th_3)
+                            )(xa_sbx_load_tbl(25, "0 0 0 -1 30 60 91 121 152 183 213 244 274 305 336 0", __th_2))
+                    )(xa_sbx_raws("197 248 146 232 197 196 71 255", __th_1))
+            )(xa_asm(
+                    acc,
+                    label(lb),
+                    cmp_ri(7, 0),
+                    jcc("ne", (lb + 5)),
+                    mov_rr(10, 2),
+                    mov_rr(11, 6),
+                    mov_rr(9, 8),
+                    mov_ri(0, 43690)
+                )))
+        if al_truthy(zmm_p)
+        else (
+            lambda y1:
+                (
+                    lambda y2:
+                        xa_asm(
+                            (
+                                lambda __th_1:
+                                    (
+                                        lambda __th_2:
+                                            (
+                                                lambda __th_3:
+                                                    xa_sbx_mem(None, True, 0, 11, 0, __th_3)
+                                            )(xa_sbx_d2p_fast(None, 0, 1, 2, 3, 4, __th_2))
+                                    )(xa_sbx_mem(None, None, 0, 10, 0, __th_1))
+                            )(xa_asm(y2, label((lb + 4)))),
+                            add_ri(10, 32),
+                            add_ri(11, 32),
+                            sub_ri(9, 8),
+                            jcc("ne", (lb + 4)),
+                            jmp(99)
+                        )
+                )(xa_sbx_bcasts(None, "6 100 7 3 8 7552979 9 30103606 10 146097 11 2939745 12 1461 13 2141 14 197913 15 31345", xa_asm(
+                        xa_sbx_hmax(None, 2, (lb + 2), y1),
+                        mov_ri(11, 74217275),
+                        cmp_rr(0, 11),
+                        jcc("a", 98),
+                        mov_rr(10, 2),
+                        mov_rr(11, 6),
+                        mov_rr(9, 8)
+                    )))
+        )(xa_asm(
+                xa_sbx_rs(None, "1 0 0 254 0 1;2 0 2 63 2 0", xa_sbx_mem(None, None, 0, 10, 0, xa_asm(
+                    xa_sbx_bcasts(None, "1 1887938 2 0", xa_asm(acc, label(lb), cmp_ri(7, 0), jcc("ne", (lb + 5)), mov_rr(10, 2), mov_rr(9, 8))),
+                    label((lb + 1))
+                ))),
+                add_ri(10, 32),
+                sub_ri(9, 8),
+                jcc("ne", (lb + 1))
+            ))
+    )
+    __th_1 = xa_sbx_p2d_arm(zmm_p, lb, a0)
+    __th_2 = xa_sbx_op_arm(zmm_p, (lb + 10), (lb + 11), (lb + 12), 2, True, "4 -2147483648 5 -1", "1 0 0 239 0 4;1 0 1 239 1 4;1 0 1 239 2 5;2 0 0 59 0 2;1 0 0 254 0 1;1 0 0 239 0 4", __th_1)
+    __th_3 = xa_sbx_op_arm(zmm_p, (lb + 12), (lb + 13), (lb + 14), 3, True, "", "2 0 0 57 0 1", __th_2)
+    __th_4 = xa_sbx_op_arm(zmm_p, (lb + 14), (lb + 15), (lb + 16), 4, None, "", "1 0 0 114 4 0 9", __th_3)
+    __th_5 = xa_sbx_op_arm(zmm_p, (lb + 16), (lb + 17), (lb + 18), 5, None, "", "1 0 0 114 6 0 23;1 0 0 114 2 0 28", __th_4)
+    return xa_sbx_op_arm(zmm_p, (lb + 18), (lb + 19), 99, 6, None, "", "1 0 0 114 6 0 27;1 0 0 114 2 0 27", __th_5)
+
+# Emit AVX-512DQ 8-wide 64-bit `fmix64` + `vpmovqd` split into `ymm0` (lo32) and `ymm1` (hi32 | 1).
+# local
+def xa_sbx_fmix8_zmm(acc):
+    return xa_sbx_rr(None, 1, 0, 1, 235, 1, 14, -1, xa_sbx_rs(True, "1 1 0 239 0 18;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 16;1 1 4 115 2 0 33;1 1 0 239 0 4;2 1 0 64 0 17;1 1 4 115 2 0 33;1 1 0 239 0 4;1 1 1 115 2 0 32;r 98 242 126 72 53 192 98 242 126 72 53 201", xa_asm(xa_sbx_mem(True, None, 0, 2, 0, acc), add_ri(2, 64))))
+
+# Emit 3-row lockstep AVX2 Murmur3 finalizer + Lemire fast-range column indices (`ymm0, ymm2, ymm3`).
+# local
+def xa_sbx_cms_col8x3(acc):
+    __th_1 = xa_sbx_rs(None, "1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 10;2 0 2 64 2 10;2 0 3 64 3 10;1 0 4 114 2 0 13;1 0 5 114 2 2 13;1 0 6 114 2 3 13;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6;2 0 0 64 0 11;2 0 2 64 2 11;2 0 3 64 3 11;1 0 4 114 2 0 16;1 0 5 114 2 2 16;1 0 6 114 2 3 16;1 0 0 239 0 4;1 0 2 239 2 5;1 0 3 239 3 6", acc)
+    __th_2 = xa_sbx_mulhi(None, 0, 0, 12, 32, 4, 5, __th_1)
+    __th_3 = xa_sbx_mulhi(None, 2, 2, 12, 32, 4, 5, __th_2)
+    return xa_sbx_mulhi(None, 3, 3, 12, 32, 4, 5, __th_3)
+
+# Emit x86-64 SysV `rt_simd_batch_hw(rdi=opm, rsi=p0, rdx=p1, rcx=p2, r8=p3, r9=p4) -> rax`.
+# local
+def xa_x64_simd_batch_ir():
+    a2 = xa_sbx_vec_arms(True, 45, xa_sbx_vec_arms(None, 20, xa_asm(
+        None,
+        label("rt_simd_batch_hw"),
+        mov_rr(10, 7),
+        shr_ri(10, 8),
+        and_ri(7, 255),
+        cmp_ri(7, 7),
+        jcc("ae", 70),
+        sub_ri(4, 72),
+        cmp_ri(10, 3),
+        jcc("ae", 45)
+    )))
+    c0 = xa_md_vex(xa_md_vex(xa_sbx_bcasts(None, "10 -2048144789 11 -1028477387 13 -2147483648 14 1", xa_asm(
+        a2,
+        label(70),
+        push(3),
+        push(12),
+        push(13),
+        push(14),
+        sub_ri(4, 136),
+        mov_mr(4, 112, 8),
+        mov_mr(4, 120, 10),
+        mov_mr(4, 128, 7),
+        mov_rr(10, 1),
+        shl_ri(10, 2),
+        add_rr(10, 6),
+        mov_mr(4, 96, 10),
+        mov_rr(10, 1),
+        shl_ri(10, 3),
+        add_rr(10, 6),
+        mov_mr(4, 104, 10),
+        mov_ri(12, 4283543511),
+        shl_ri(12, 32),
+        mov_ri(0, 3981806797),
+        or_rr(12, 0),
+        mov_ri(13, 3301882366),
+        shl_ri(13, 32),
+        mov_ri(0, 444984403),
+        or_rr(13, 0)
+    )), 1, 0, 0, 0, 110, 12, 1, -1), 2, 0, 1, 0, 88, 12, 12, -1)
+    c1 = xa_sbx_rs(True, "2 1 0 124 16 12;2 1 0 124 17 13;2 1 0 124 18 14", xa_asm(
+        xa_sbx_rr(None, 1, 0, 15, 239, 15, 15, -1, xa_asm(
+            c0,
+            cmp_ri(7, 7),
+            jcc("ne", 71),
+            mov_rm(14, 9, 0),
+            mov_rm(3, 9, 8),
+            mov_ri(7, 2147483647),
+            jmp(72),
+            label(71),
+            mov_rr(14, 9)
+        )),
+        label(72),
+        mov_rm(0, 4, 120),
+        cmp_ri(0, 4),
+        jcc("ne", 73)
+    ))
+    c2 = xa_asm(
+        xa_sbx_fmix8_zmm(xa_asm(
+            c1,
+            label(73),
+            mov_rm(0, 4, 120),
+            cmp_ri(0, 4),
+            jcc("e", 75),
+            mov_ri(1, 0),
+            label(74),
+            mov_rm(0, 2, 0),
+            mov_rm(9, 2, 8),
+            add_ri(2, 16),
+            xor_rr(0, 14),
+            xor_rr(9, 14),
+            mov_rr(10, 0),
+            mov_rr(11, 9),
+            shr_ri(10, 33),
+            shr_ri(11, 33),
+            xor_rr(0, 10),
+            xor_rr(9, 11),
+            imul_rr(0, 12),
+            imul_rr(9, 12),
+            mov_rr(10, 0),
+            mov_rr(11, 9),
+            shr_ri(10, 33),
+            shr_ri(11, 33),
+            xor_rr(0, 10),
+            xor_rr(9, 11),
+            imul_rr(0, 13),
+            imul_rr(9, 13),
+            mov_rr(10, 0),
+            mov_rr(11, 9),
+            shr_ri(10, 33),
+            shr_ri(11, 33),
+            xor_rr(0, 10),
+            xor_rr(9, 11),
+            add_rr(1, 4),
+            mov_mr32(1, 0, 0),
+            mov_mr32(1, 4, 9),
+            shr_ri(0, 32),
+            shr_ri(9, 32),
+            or_ri(0, 1),
+            or_ri(9, 1),
+            mov_mr32(1, 32, 0),
+            mov_mr32(1, 36, 9),
+            sub_rr(1, 4),
+            add_ri(1, 8),
+            cmp_ri(1, 32),
+            jcc("b", 74),
+            vmovdqu_ym(0, 4, 0),
+            vmovdqu_ym(1, 4, 32),
+            jmp(76),
+            label(75)
+        )),
+        label(76)
+    )
+    c3 = xa_asm(
+        xa_sbx_cms_col8x3(xa_sbx_rs(None, "1 0 0 254 2 1;1 0 2 254 3 1", c2)),
+        mov_rm(10, 4, 96),
+        mov_rm(11, 4, 104),
+        mov_rm(0, 4, 128),
+        cmp_ri(0, 7),
+        jcc("ne", 78),
+        vmovdqu_my(4, 0, 0),
+        vmovdqu_my(4, 32, 2),
+        vmovdqu_my(4, 64, 3),
+        mov_ri(1, 0),
+        label(77),
+        add_rr(1, 4),
+        mov_rm32(0, 1, 0),
+        shl_ri(0, 2),
+        add_rr(0, 6),
+        movsxd_rm32(9, 0, 0),
+        add_rr(9, 3),
+        cmp_rr(9, 7),
+        cmovcc("g", 9, 7),
+        mov_mr32(0, 0, 9),
+        mov_rm32(0, 1, 32),
+        shl_ri(0, 2),
+        add_rr(0, 10),
+        movsxd_rm32(9, 0, 0),
+        add_rr(9, 3),
+        cmp_rr(9, 7),
+        cmovcc("g", 9, 7),
+        mov_mr32(0, 0, 9),
+        mov_rm32(0, 1, 64),
+        shl_ri(0, 2),
+        add_rr(0, 11),
+        movsxd_rm32(9, 0, 0),
+        add_rr(9, 3),
+        cmp_rr(9, 7),
+        cmovcc("g", 9, 7),
+        mov_mr32(0, 0, 9),
+        sub_rr(1, 4),
+        add_ri(1, 4),
+        cmp_ri(1, 32),
+        jcc("b", 77),
+        jmp(79),
+        label(78)
+    )
+    return reverse(
+        xa_asm(
+            xa_sbx_rs(None, "1 0 7 118 7 7;r 196 226 69 144 36 134;1 0 7 118 7 7;r 196 194 69 144 44 146;1 0 7 118 7 7;r 196 194 69 144 52 155;2 0 4 57 4 5;2 0 4 57 4 6;1 0 4 239 4 13;2 0 0 53 5 4;3 0 0 57 4 6 1;2 0 0 53 6 6;1 0 15 212 15 5;1 0 15 212 15 6", c3),
+            label(79),
+            sub_ri(8, 8),
+            jcc("ne", 73),
+            mov_rm(0, 4, 128),
+            cmp_ri(0, 7),
+            jcc("ne", 88),
+            mov_rm(0, 4, 112),
+            jmp(89),
+            label(88),
+            vmovdqu_my(4, 0, 15),
+            mov_rm(0, 4, 0),
+            mov_rm(9, 4, 8),
+            add_rr(0, 9),
+            mov_rm(9, 4, 16),
+            add_rr(0, 9),
+            mov_rm(9, 4, 24),
+            add_rr(0, 9),
+            label(89),
+            vzeroupper(),
+            add_ri(4, 136),
+            pop(14),
+            pop(13),
+            pop(12),
+            pop(3),
+            ret(),
+            label(98),
+            vzeroupper(),
+            mov_ri(0, -1),
+            add_ri(4, 72),
+            ret(),
+            label(99),
+            vzeroupper(),
+            mov_rr(0, 8),
+            add_ri(4, 72),
+            ret()
+        )
+    )
+
 # Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 def xa_x64_media_leaf_ir(fname):
     r4 = xa_x64_r4_media_leaf_ir(fname)
@@ -3197,6 +4012,8 @@ def xa_x64_media_leaf_ir(fname):
         return xa_x64_crc32_ieee_ir()
     elif al_equal(fname, "rt_adler32_hw"):
         return xa_rt_adler32_x64_ir()
+    elif al_equal(fname, "rt_simd_batch_hw"):
+        return xa_x64_simd_batch_ir()
     else:
         raise RuntimeError(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " + fname))
 

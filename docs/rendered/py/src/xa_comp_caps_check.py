@@ -826,7 +826,8 @@ def xa_uq_ro_upd_idx(hn, argc):
     elif (al_equal(argc, 9) and al_equal(hn, "u8-vec-png-unfilter-row")):
         return 2
     elif ((al_equal(argc, 8) and al_equal(hn, "u8-vec-byte-op")) or
-        (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")))):
+        (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf"))) or
+        (al_equal(argc, 5) and al_equal(hn, "i32-vec-simd-batch"))):
         return 1
     elif ((al_equal(argc, 8) and
             al_truthy(xa_str_in(
@@ -849,7 +850,8 @@ def xa_uq_ro_upd_idx(hn, argc):
                 "i64-vec-jpeg-fdct8x8"
             ))) or
         (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) or
-        (al_equal(argc, 5) and al_truthy(xa_str_in(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")))):
+        (al_equal(argc, 5) and
+            al_truthy(xa_str_in(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")))):
         return 0
     elif (al_equal(argc, 7) and al_equal(hn, "f32-vec-dot-rows")):
         return 6
@@ -902,6 +904,8 @@ def xa_uq_ro_upd_borrows(hn, ro, targ, env):
             "u8-vec-macc-u8",
             "u8-vec-png-unfilter-row",
             "i32-vec-vp8l-xform",
+            "i32-vec-simd-batch",
+            "i32-vec-cms3-add",
             "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
@@ -1479,7 +1483,8 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                                 "crc32-ieee-u8-vec",
                                 "adler32-update",
                                 "ext-bytes-f32-dot-at",
-                                "ext-bytes-f32-l2-at"
+                                "ext-bytes-f32-l2-at",
+                                "i32-vec-cms3-sum"
                             ))) or
                         (al_equal(argc, 5) and
                             al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))):
