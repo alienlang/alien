@@ -606,9 +606,9 @@
                 (map) cands)))
     (if (fx= (map-len next) (map-len cands)) cands (xav-a64-csp-nhr-fix next))))
 
-;; Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc)` with `fns` the parsed
-;; AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry label from the entries'
-;; `(imap (fn NAME))` claims. A nil `lmod` prepares an AIR-free dump.
+;; Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc rpfix apfix)` with `fns`
+;; the parsed AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry label from
+;; the entries' `(imap (fn NAME))` claims, and MIR-verified `(rpfix, apfix)` maps (empty by default, fail-closed).
 (def xav-a64-csp-prep (lmod mir-fns (rt-tbls list)) -> vec
   (let* ((nogc (xav-list-fold (lambda ((m map) s) -> map (put m s t)) (map) (xav-a64-csp-rt-nogc-names)))
          (items (if (and (pairp lmod) (pairp (cdr lmod))) (cdr (cdr lmod)) nil))
@@ -623,12 +623,16 @@
                             (let ((d (xav-a64-csp-nhr-fn-deps af nogc))) (if (null d) m (put m k d))))
                   (map) fns)))
     (vec 'csp-prep lmod fns (xav-a64-csp-nhr-fix cands) (xav-a64-csp-legacy-p rt-tbls) (xav-a64-csp-labels mir-fns (map))
-         nogc (xav-a64-gc-air-gfp-fixret lmod))))
+         nogc (map) (map))))
 
 ;; Like xav-a64-csp-prep, recording whether `form` uses a historical `-v1` root under `--legacy-dump`.
 (def xav-a64-csp-prep-form (form lmod mir-fns (rt-tbls list)) -> vec
   (let ((p (xav-a64-csp-prep lmod mir-fns rt-tbls)))
     (put p 4 (and (at p 4) (equal (nth 1 (xav-mir-dump-root-of form "a64")) 1)))))
+
+;; Like xav-a64-csp-prep-form, attaching MIR-verified inter-procedural `(rpfix, apfix)` maps to slots 7 and 8.
+(def xav-a64-csp-prep-form-fix (form lmod mir-fns (rt-tbls list) (rpfix xai-str-int-map) (apfix map)) -> vec
+  (put (put (xav-a64-csp-prep-form form lmod mir-fns rt-tbls) 7 rpfix) 8 apfix))
 
 ;; `rt-tbls` for `--strict-binding`, kept for command-line compatibility: every binding inconsistency is fatal by default.
 (def xav-a64-csp-strict-tbls ((rt-tbls list)) -> list
@@ -667,7 +671,7 @@
     (if (and (pairp b0) (pairp (car b0)) (equal (xav-a64-csp-head (car b0)) "attrs")) (cdr (car b0)) nil)))
 
 ;; Parsed model of a `(func NAME PARAMS -> RETS [attrs] blocks...)` form, or a diagnostic string:
-;; `(vec name blocks b2i val-ty fparams fattrs nblk succs fn-ok handler-p bvec fix-names)` with each block
+;; `(vec name blocks b2i val-ty fparams fattrs nblk succs fn-ok handler-p bvec fix-params)` with each block
 ;; `(vec bid bname bparams insts term battrs insts-vec cold-p)` (instructions parsed `(dsts op args clauses)`).
 (def xav-a64-csp-air-fn (form) -> any
   (let* ((name (xav-a64-csp-atom (nth 1 form)))
@@ -679,27 +683,10 @@
                                             (values nil nil nil nil nil err-p))
         (if (not ok-b)
           (cat "unparsable AIR-L function " name ": " (str err-b))
-          (xav-a64-csp-air-fn-mk name blks bforms b2i fparams (if has-a (cdr (car body0)) nil) (xav-a64-csp-fix-names form (map))))))))
-
-;; Set of the value names form `x` (a raw AIR-L function) declares fixnums: a parameter `(NAME val (... fix ...))` and the
-;; single destination of an instruction carrying `(facts ... fix ...)` (the facts the register allocator keeps a value
-;; out of the roots by: a fixnum is no heap pointer).
-(def- xav-a64-csp-fix-names (x (m map)) -> map
-  (cond
-    ((not (pairp x)) m)
-    ((and (fx= (xav-list-len x) 3) (or (symbolp (nth 0 x)) (stringp (nth 0 x))) (equal (xav-a64-csp-atom (nth 1 x)) "val")
-          (pairp (nth 2 x)) (xav-list-fold (lambda ((a bool) f) -> bool (or a (equal (xav-a64-csp-atom f) "fix"))) nil (nth 2 x)))
-     (put m (xav-a64-csp-atom (nth 0 x)) t))
-    ((and (equal (xav-a64-csp-head x) "=") (pairp (cdr x)) (pairp (nth 1 x)) (fx= (xav-list-len (nth 1 x)) 2)
-          (xav-list-fold (lambda ((acc bool) c) -> bool
-                           (or acc (and (pairp c) (equal (xav-a64-csp-head c) "facts")
-                                        (xav-list-fold (lambda ((a bool) f) -> bool (or a (equal (xav-a64-csp-atom f) "fix"))) nil (cdr c)))))
-            nil (xav-a64-csp-drop x 3)))
-     (put m (xav-a64-csp-atom (nth 0 (nth 1 x))) t))
-    (t (xav-list-fold (lambda ((acc map) y) -> map (xav-a64-csp-fix-names y acc)) m x))))
+          (xav-a64-csp-air-fn-mk name blks bforms b2i fparams (if has-a (cdr (car body0)) nil) (map)))))))
 
 ;; Assemble the model of xav-a64-csp-air-fn from its parsed blocks.
-(def- xav-a64-csp-air-fn-mk ((name str) (blks list) (bforms list) (b2i map) (fparams list) (fattrs any) (fixm map)) -> vec
+(def- xav-a64-csp-air-fn-mk ((name str) (blks list) (bforms list) (b2i map) (fparams list) (fattrs list) (fixp map)) -> vec
   (let* ((bl (xav-a64-csp-blk-models blks bforms nil))
          (vt (xav-list-fold (lambda ((m map) b) -> map (xav-a64-csp-blk-types b m))
                (xav-list-fold (lambda ((m map) p) -> map (put m (car p) (cdr p))) (map) fparams) bl))
@@ -710,7 +697,7 @@
                                          nil (at b 3))))
                nil bl))
          (ok (and (not hp) (not bad) (not (xav-air-list-has-id-p fattrs "isr")) (not (xav-air-list-has-id-p fattrs "acr-preempt")))))
-    (vec name bl b2i vt fparams fattrs (xav-list-len bl) (xav-a64-csp-succs bl b2i) ok hp (apply vec bl) fixm)))
+    (vec name bl b2i vt fparams fattrs (xav-list-len bl) (xav-a64-csp-succs bl b2i) ok hp (apply vec bl) fixp)))
 
 ;; Block models of the parsed blocks `blks` with their raw forms `bfs`, on `acc`.
 (def- xav-a64-csp-blk-models ((blks list) (bfs list) (acc list)) -> list
@@ -921,9 +908,10 @@
          (fx= (xav-a64-csp-air-sp prep pi) 1))))
 
 ;;; ---- Value-token abstract interpretation over the machine CFG ----
-;;; A state is a 67-slot vector: GPR tokens 0..30, the sp token 31, FP tokens 32..63, the frame word map 64 (x29 offset
-;;; -> token), the token of frame words absent from the map 65, and exact machine-computed GPR constant map 66 (GPR
-;;; 0..30 -> 64-bit constant, preserved across AIR def-anchors and intersected on joins). Tokens: `(v . NAME)` the AIR value whose checked def
+;;; A state is a 68-slot vector: GPR tokens 0..30, the sp token 31, FP tokens 32..63, the frame word map 64 (x29 offset
+;;; -> token), the token of frame words absent from the map 65, exact machine-computed GPR constant map 66 (GPR 0..30 ->
+;;; 64-bit constant, preserved across AIR def-anchors and intersected on joins), and machine-verified tag-3 map 67 (GPR
+;;; 0..30 -> sorted SSA names `ns` where the GPR equals `X & 7` from `(and-bm r src 0 2)`, invalidated on writes/redefs). Tokens: `(v . NAME)` the AIR value whose checked def
 ;;; wrote it, `(f . OFF)` the address x29 + OFF, `(k . C)` a constant, `(e . R)` the entry value of register R, `(i . J)`
 ;;; a fresh value of instruction J, `fpu` an x29-derived address of unknown offset, `clob` a register a call clobbered,
 ;;; `stale` a `val` held outside the roots across a safepoint, `gcok` a GC-safe word of unknown value, `fxk` a nil or
@@ -1038,21 +1026,39 @@
 
 ;; Entry state of a function: registers hold their entry values, x28 the TC base, x29 the frame base, frame unwritten.
 (def- xav-a64-csp-st-entry () -> vec
-  (xav-a64-csp-st-fill 0 (list (map) 'undef (map)) (lambda ((r i64)) -> any (cond ((fx= r 29) (cons 'f 0)) ((fx= r 28) (cons 'tc 0)) ((fx= r 31) 'unk) (t (cons 'e r))))))
+  (xav-a64-csp-st-fill 0 (list (map) 'undef (map) (map)) (lambda ((r i64)) (cond ((fx= r 29) (cons 'f 0)) ((fx= r 28) (cons 'tc 0)) ((fx= r 31) 'unk) (t (cons 'e r))))))
 
 ;; State of a block reached only by the unwinder or an address (no CFG predecessor): every token unknown.
 (def- xav-a64-csp-st-unknown () -> vec
-  (xav-a64-csp-st-fill 0 (list (map) 'unk (map)) (lambda ((r i64)) -> any (cond ((fx= r 29) (cons 'f 0)) ((fx= r 28) (cons 'tc 0)) (t 'unk)))))
+  (xav-a64-csp-st-fill 0 (list (map) 'unk (map) (map)) (lambda ((r i64)) (cond ((fx= r 29) (cons 'f 0)) ((fx= r 28) (cons 'tc 0)) (t 'unk)))))
 
-;; 67-slot state with register `r < 64` set by `f` and the three trailing slots `tail`, built from index `r`.
-(def- xav-a64-csp-st-fill ((r i64) (tail list) (f (fn (i64) any))) -> vec
+;; 68-slot state with register `r < 64` set by `f` and the four trailing slots `tail`, built from index `r`.
+(def- xav-a64-csp-st-fill ((r i64) (tail list) f) -> vec
   (apply vec (append (xav-a64-csp-st-regs 63 f nil) tail)))
 
 ;; Register tokens `f(0) .. f(r)` as a list.
-(def- xav-a64-csp-st-regs ((r i64) (f (fn (i64) any)) (acc list)) -> list
-  (if (fx< r 0) acc (xav-a64-csp-st-regs (fx- r 1) f (cons (f r) acc))))
+(def- xav-a64-csp-st-regs ((r i64) f (acc list)) -> list
+  (if (fx< r 0) acc (xav-a64-csp-st-regs (fx- r 1) f (cons (funcall f r) acc))))
 
-;; Join of two states (slot by slot; frame words absent on one side read as its absent-word token; `kmap` intersected).
+;; Pointwise intersection of two machine-verified `tmap` maps (keys `0..30` -> sorted SSA names; `100..130`/`200` -> GPR tag0 masks).
+(def- xav-a64-csp-tmap-join ((ta map) (tb map)) -> map
+  (cond
+    ((eq ta tb) ta)
+    ((or (fx= (map-len ta) 0) (fx= (map-len tb) 0)) (map))
+    (t (map-fold (lambda ((m map) (r i64) v1) -> map
+                   (if (has tb r)
+                     (let ((v2 (get tb r)))
+                       (cond
+                         ((and (fx>= r 100) (fixnump v1) (fixnump v2))
+                          (let ((nv (fxand v1 v2))) (if (fx= nv 0) m (put m r nv))))
+                         ((and (fx< r 100) (pairp v1) (pairp v2))
+                          (let ((inter (xav-a64-csp-tinter v1 v2)))
+                            (if (pairp inter) (put m r inter) m)))
+                         (t m)))
+                     m))
+         (map) ta))))
+
+;; Join of two states (slot by slot; frame words absent on one side read as its absent-word token; `kmap`/`tmap` intersected).
 (def- xav-a64-csp-st-join ((a vec) (b vec) (gcs map)) -> vec
   (let* ((da (at a 65))
          (db (at b 65))
@@ -1060,6 +1066,7 @@
          (fb (at b 64))
          (ka (at a 66))
          (kb (at b 66))
+         (tm (xav-a64-csp-tmap-join (at a 67) (at b 67)))
          (tda (get-or fa 1000000 'unk))
          (tdb (get-or fb 1000000 'unk))
          (fm (cond
@@ -1080,7 +1087,7 @@
                (t (map-fold (lambda ((m map) (r i64) c1) -> map
                               (if (and (has kb r) (fx= c1 (get kb r))) (put m r c1) m))
                     (map) ka)))))
-    (put (put (put (xav-a64-csp-reg-join a b 0 a gcs) 64 fm) 65 (xav-a64-csp-tjoin da db gcs)) 66 km)))
+    (put (put (put (put (xav-a64-csp-reg-join a b 0 a gcs) 64 fm) 65 (xav-a64-csp-tjoin da db gcs)) 66 km) 67 tm)))
 
 ;; `acc` with registers [r, 64) joined from `a` and `b`.
 (def- xav-a64-csp-reg-join ((a vec) (b vec) (r i64) (acc vec) (gcs map)) -> vec
@@ -1094,8 +1101,10 @@
   (and (xav-a64-csp-reg-eq-p a b 0) (equal (at a 65) (at b 65))
        (fx= (map-len (at a 64)) (map-len (at b 64)))
        (fx= (map-len (at a 66)) (map-len (at b 66)))
+       (fx= (map-len (at a 67)) (map-len (at b 67)))
        (map-fold (lambda ((ok bool) (k i64) t1) -> bool (and ok (equal t1 (get-or (at b 64) k 'none)))) t (at a 64))
-       (map-fold (lambda ((ok bool) (r i64) c1) -> bool (and ok (has (at b 66) r) (fx= c1 (get (at b 66) r)))) t (at a 66))))
+       (map-fold (lambda ((ok bool) (r i64) c1) -> bool (and ok (has (at b 66) r) (fx= c1 (get (at b 66) r)))) t (at a 66))
+       (map-fold (lambda ((ok bool) (r i64) v1) -> bool (and ok (equal v1 (get-or (at b 67) r nil)))) t (at a 67))))
 
 ;; True when the register slots [r, 64) of `a` and `b` are equal.
 (def- xav-a64-csp-reg-eq-p ((a vec) (b vec) (r i64)) -> bool
@@ -1147,8 +1156,11 @@
                                      (t (vec (put (at acc 0) (car fn) (xav-a64-csp-sins (get-or (at acc 0) (car fn) nil) (cdr to)))
                                              (at acc 1) (put (at acc 2) (cdr to) t))))))
                   (vec (map) (map) (map)) pairs))
-           (rn (lambda (x) -> any (xav-a64-csp-ren-tok x (at ent 0) (at ent 1) (at ent 2) gcs)))
-           (s1 (put (xav-a64-csp-st-map-regs st 0 rn) 64 (map-fold (lambda ((m map) (k i64) t1) -> map (put m k (funcall rn t1))) (map) (at st 64)))))
+           (rn (lambda (x) (xav-a64-csp-ren-tok x (at ent 0) (at ent 1) (at ent 2) gcs)))
+           (tm1 (xav-a64-csp-tmap-drop-set (at st 67) (at ent 2)))
+           (s1 (put (put (xav-a64-csp-st-map-regs st 0 rn) 64
+                      (map-fold (lambda ((m map) (k i64) t1) -> map (put m k (funcall rn t1))) (map) (at st 64)))
+                    67 tm1)))
       (map-fold (lambda ((s2 vec) (k i64) nm) -> vec
                   (let* ((cur (if (fx>= k 0) (at s2 k) (get-or (at s2 64) k 'unk)))
                          (t1 (xav-a64-csp-tok-add cur nm))
@@ -1402,6 +1414,20 @@
     ((xav-a64-csp-ptr-src-p c (at cx 2) (at cx 6)) (cons 'dp (cdr fr)))
     (t fr)))
 
+;; Step `(csel rd r1 r2 cc)` in A-CSP: returns `'tag0` when both arms are `tag0` (or guarded by active NZCV `tmap[200]`),
+;; else records both operand tokens (depth 1) for branchless if-conversion and GC-safety.
+(def- xav-a64-csp-step-csel ((st vec) (ins list) (d i64) (cx vec)) -> vec
+  (let* ((r1 (xav-i2 ins)) (r2 (xav-i3 ins)) (cc (xav-i4 ins))
+         (a (xav-a64-csp-gtok st r1 nil)) (b (xav-a64-csp-gtok st r2 nil))
+         (fxm (get-or (at st 67) 200 0))
+         (a-t0 (or (xav-a64-csp-tag0-p a (at cx 6))
+                   (and (or (equal cc "eq") (equal cc "e")) (fixnump r1) (fx>= r1 0) (fx< r1 31)
+                        (not (fx= (fxand fxm (xav-bit r1)) 0)))))
+         (b-t0 (or (xav-a64-csp-tag0-p b (at cx 6))
+                   (and (equal cc "ne") (fixnump r2) (fx>= r2 0) (fx< r2 31)
+                        (not (fx= (fxand fxm (xav-bit r2)) 0))))))
+    (xav-a64-csp-gset st d (if (and a-t0 b-t0) 'tag0 (xav-a64-csp-csel-tok a b (at cx 6))))))
+
 ;; State after instruction `ins` at `j` (`cx` = `(vec defs calls vt nn names raw)`: def anchors `j -> ((name . slot)
 ;; ...)`, call facts `j -> (g f sp-p)`, fresh-word names of xav-a64-csp-move-names, the raw roots of each safepoint call,
 ;; xav-a64-csp-raw-roots), before its def anchors are applied (xav-a64-csp-step).
@@ -1454,18 +1480,19 @@
            (xav-a64-csp-gset st d 'gcok)
            (xav-a64-csp-step-mem st ins j cx))))
       ((movz movn) (xav-a64-csp-gset st d (xav-a64-csp-movw-tok op (xav-i2 ins) (xav-i3 ins) fr)))
-      ;; `ubfiz`/`lsl` left-inserting by >= 3 bits (`ubfm rd rn imr ims` with `1 <= imr <= 61`, `0 <= ims < imr`) clears low 3 bits
+      ;; `ubfiz`/`lsl` left-inserting by >= 3 bits, or left-inserting a proven `tag0` word by >= 1 bit, clears low 3 bits
       (ubfm
        (let ((c (xav-a64-csp-gtok st (xav-i2 ins) nil)))
-         (if (and (not (xav-a64-csp-frame-tok-p c)) (not (xav-a64-csp-tc-tok-p c)) (not (xav-a64-csp-ptr-src-p c (at cx 2) (at cx 6)))
+         (if (and (not (xav-a64-csp-frame-tok-p c)) (not (xav-a64-csp-tc-tok-p c))
                   (fixnump (xav-i3 ins)) (fixnump (xav-i4 ins))
-                  (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 61)
-                  (fx>= (xav-i4 ins) 0) (fx< (xav-i4 ins) (xav-i3 ins)))
+                  (fx>= (xav-i4 ins) 0) (fx< (xav-i4 ins) (xav-i3 ins))
+                  (or (and (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 61))
+                      (and (fx>= (xav-i3 ins) 1) (fx<= (xav-i3 ins) 63)
+                           (not (xav-a64-csp-ptr-src-p c (at cx 2) (at cx 6)))
+                           (xav-a64-csp-tag0-p c (at cx 6)))))
            (xav-a64-csp-gset st d 'tag0)
            (xav-a64-csp-step-mem st ins j cx))))
-      ;; conditional select records both operand tokens (depth 1) for branchless if-conversion and GC-safety
-      (csel
-       (xav-a64-csp-gset st d (xav-a64-csp-csel-tok (xav-a64-csp-gtok st (xav-i2 ins) nil) (xav-a64-csp-gtok st (xav-i3 ins) nil) (at cx 6))))
+      (csel (xav-a64-csp-step-csel st ins d cx))
       (csneg
        (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)))
          (if (and (not (xav-a64-csp-frame-tok-p b)) (not (xav-a64-csp-tc-tok-p b))
@@ -1528,9 +1555,13 @@
                            (t fr)))))
       ((bl blr)
        (let* ((ci (get-or (at cx 1) j (list 8 8 t)))
-              (s3 (xav-a64-csp-step-call st j (nth 0 ci) (nth 1 ci) (nth 2 ci) (at cx 2) (at cx 3) (get-or (at cx 5) j (map)))))
+              (s3 (xav-a64-csp-step-call st j (nth 0 ci) (nth 1 ci) (nth 2 ci) (at cx 2) (at cx 3) (get-or (at cx 5) j (map))))
+              (rfm (if (and (eq op 'bl) (stringp (xav-i1 ins)))
+                     (fxor (if (xav-a64-gc-rt-fix-ret-p (xav-i1 ins)) 1 0)
+                           (if (fx> (vec-len cx) 8) (fxand (get-or (at cx 8) (xav-i1 ins) 0) 255) 0))
+                     0)))
          (cond
-           ((and (eq op 'bl) (stringp (xav-i1 ins)) (xav-a64-gc-rt-fix-ret-p (xav-i1 ins))) (put s3 0 'tag0))
+           ((fx> rfm 0) (xav-a64-csp-mark-tag0-lanes s3 0 rfm))
            ((and (eq op 'bl) (xav-a64-csp-rt-val-ret-p (xav-i1 ins))) (put s3 0 'gcok))
            (t s3))))
       (stp-pre (xav-a64-csp-step-stp-pre st ins))
@@ -1596,8 +1627,117 @@
           (t km1)))
       km1)))
 
+;; Strip every SSA name in `drop` from name-list entries (`0..30`) of `tm`, preserving GPR bitmask entries (`>= 100`).
+(def- xav-a64-csp-tmap-drop-set ((tm map) (drop map)) -> map
+  (if (or (fx= (map-len tm) 0) (fx= (map-len drop) 0))
+    tm
+    (map-fold (lambda ((m map) (r i64) v) -> map
+                (if (or (fx>= r 100) (not (pairp v)))
+                  (put m r v)
+                  (let ((ns1 (xav-list-fold (lambda ((a list) nm) -> list (if (has drop nm) a (cons nm a))) nil v)))
+                    (if (pairp ns1) (put m r (reverse ns1)) m))))
+      (map) tm)))
+
+;; Strip single SSA name `nm` from name-list entries (`0..30`) of `tm`, preserving GPR bitmask entries (`>= 100`).
+(def- xav-a64-csp-tmap-drop-one ((tm map) nm) -> map
+  (if (fx= (map-len tm) 0)
+    tm
+    (map-fold (lambda ((m map) (r i64) v) -> map
+                (if (or (fx>= r 100) (not (pairp v)) (null (member nm v)))
+                  (put m r v)
+                  (let ((ns1 (xav-list-fold (lambda ((a list) n) -> list (if (equal n nm) a (cons n a))) nil v)))
+                    (if (pairp ns1) (put m r (reverse ns1)) m))))
+      (map) tm)))
+
+;; True when AArch64 opcode `op` overwrites NZCV flags (invalidating `tmap[200]`).
+(def- xav-a64-csp-clob-flags-p (op) -> bool
+  (case op
+    ((bl blr lbl cmp-i cmp-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr
+      cmn-i cmn-i12 ccmp-i tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
+      adds-i adds-i12 adds-r subs-i subs-i12 subs-r fcmp-d fcmp-s fcmp-dd) t)
+    (else nil)))
+
+;; Propagate `tmap[100..130]` tag-0 GPR masks across `(csel rd r1 r2 cc)` when both `r1` and `r2` are `tag0` or in `tm0[k]`.
+(def- xav-a64-csp-tmap-csel ((st vec) (tm0 map) (tm1 map) (rd i64) (r1 i64) (r2 i64) (gcs map)) -> map
+  (let ((t1 (xav-a64-csp-tag0-p (xav-a64-csp-gtok st r1 nil) gcs))
+        (t2 (xav-a64-csp-tag0-p (xav-a64-csp-gtok st r2 nil) gcs)))
+    (map-fold (lambda ((m map) (k i64) v) -> map
+                (if (and (fx>= k 100) (fx< k 131) (fixnump v) (not (fx= (fx- k 100) rd)))
+                  (let ((ok1 (or t1 (and (fx>= r1 0) (fx< r1 31) (not (fx= (fxand v (xav-bit r1)) 0)))))
+                        (ok2 (or t2 (and (fx>= r2 0) (fx< r2 31) (not (fx= (fxand v (xav-bit r2)) 0))))))
+                    (if (and ok1 ok2)
+                      (let ((cur (get-or m k 0)))
+                        (put m k (fxor (if (fixnump cur) cur 0) (xav-bit rd))))
+                      m))
+                  m))
+      tm1 tm0)))
+
+;; Machine-verified tag-3 map `tmap` after `ins`: keys `0..30` hold SSA names where `r == X & 7`; keys `100..130` hold
+;; GPR bitmasks proven tag-000 when `r == 0`; key `200` holds the active NZCV `eq` tag-000 GPR bitmask.
+(def- xav-a64-csp-step-tmap ((st vec) (ins list) (gcs map)) -> map
+  (let* ((tm0 (at st 67))
+         (op (car ins))
+         (wm (cond ((member op '(bl blr)) 1074266111) ((eq op 'lbl) 196608) (t (xav-a64-gpr-write-mask ins))))
+         (fclob (xav-a64-csp-clob-flags-p op))
+         (tm1 (if (or (fx= (map-len tm0) 0) (and (fx= wm 0) (not fclob)))
+                tm0
+                (map-fold (lambda ((m map) (r i64) v) -> map
+                            (cond
+                              ((and (fx= r 200) (fixnump v))
+                               (if fclob m (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) m (put m r nv)))))
+                              ((and (fx>= r 100) (fixnump v))
+                               (if (not (fx= (fxand wm (xav-bit (fx- r 100))) 0))
+                                 m
+                                 (let ((nv (fxand v (fxxor wm -1)))) (if (fx= nv 0) m (put m r nv)))))
+                              ((not (fx= (fxand wm (xav-bit r)) 0)) m)
+                              (t (put m r v))))
+                  (map) tm0)))
+         (d (xav-i1 ins)))
+    (cond
+      ((and (eq op 'tst-bm) (fixnump d) (fx>= d 0) (fx< d 31) (equal (xav-i2 ins) 0) (equal (xav-i3 ins) 2))
+       (let ((tk (at st d)))
+         (if (or (xav-a64-csp-frame-tok-p tk) (xav-a64-csp-tc-tok-p tk) (xav-a64-csp-dp-tok-p tk)) tm1 (put tm1 200 (xav-bit d)))))
+      ((and (eq op 'cmp-i) (fixnump d) (fx>= d 0) (fx< d 31) (equal (xav-i2 ins) 0) (has tm0 (fx+ 100 d)))
+       (put tm1 200 (get tm0 (fx+ 100 d))))
+      ((not (and (fixnump d) (fx>= d 0) (fx< d 31) (not (member op '(bl blr lbl))))) tm1)
+      ((and (eq op 'and-bm) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 31)
+            (equal (xav-i3 ins) 0) (equal (xav-i4 ins) 2))
+       (let* ((rn (xav-i2 ins))
+              (tok (at st rn))
+              (ns (xav-a64-csp-tnames tok))
+              (tm2 (if (and (pairp ns) (not (eq (car tok) 'f0))) (put tm1 d ns) tm1)))
+         (if (and (not (fx= rn d)) (not (xav-a64-csp-frame-tok-p tok)) (not (xav-a64-csp-tc-tok-p tok)) (not (xav-a64-csp-dp-tok-p tok)))
+           (put tm2 (fx+ 100 d) (xav-bit rn))
+           tm2)))
+      ((and (eq op 'mov-rr) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 31))
+       (let* ((rs (xav-i2 ins))
+              (tm2 (if (has tm0 rs) (put tm1 d (get tm0 rs)) tm1)))
+         (if (has tm0 (fx+ 100 rs)) (put tm2 (fx+ 100 d) (get tm0 (fx+ 100 rs))) tm2)))
+      ((and (eq op 'csel) (fixnump (xav-i2 ins)) (fixnump (xav-i3 ins)))
+       (xav-a64-csp-tmap-csel st tm0 tm1 d (xav-i2 ins) (xav-i3 ins) gcs))
+      (t tm1))))
+
+;; On a proven `r == 0` edge, upgrade every register and frame word whose value token shares an SSA name with `tmap[r]`
+;; (machine-proven `r == X & 7`) to `(f0 . names)`.
+(def- xav-a64-csp-refine-tmap-zero ((st vec) (r i64)) -> vec
+  (let ((tns (if (and (fx>= r 0) (fx< r 31)) (get-or (at st 67) r nil) nil)))
+    (if (null tns)
+      st
+      (let* ((up (lambda (x)
+                   (if (and (pairp (xav-a64-csp-tnames x)) (not (eq (car x) 'f0))
+                            (pairp (xav-a64-csp-tinter (xav-a64-csp-tnames x) tns)))
+                     (cons 'f0 (cdr x))
+                     x)))
+             (s1 (xav-a64-csp-st-map-regs st 0 up))
+             (m0 (at s1 64))
+             (m1 (map-fold (lambda ((m map) (k i64) t1) -> map
+                             (let ((t2 (funcall up t1))) (if (eq t2 t1) m (put m k t2)))) m0 m0)))
+        (if (eq m1 m0) s1 (put s1 64 m1))))))
+
 (def- xav-a64-csp-step ((st vec) (ins list) (j i64) (cx vec)) -> vec
-  (let* ((s0 (xav-a64-csp-step-raw st ins j cx))
+  (let* ((s0a (xav-a64-csp-step-raw st ins j cx))
+         (tm (xav-a64-csp-step-tmap st ins (at cx 6)))
+         (s0 (if (eq tm (at s0a 67)) s0a (put s0a 67 tm)))
          (nm (get-or (at cx 4) j nil))
          (s1 (if (null nm) s0 (xav-list-fold (lambda ((s vec) pr) -> vec (xav-a64-csp-subst-tok (xav-a64-csp-kill s (cdr (cdr pr)) (at cx 6)) (car pr) (cdr pr))) s0 nm)))
          (s2 (xav-list-fold (lambda ((s vec) d) -> vec
@@ -1618,10 +1758,10 @@
          (km (xav-a64-csp-step-kmap st s0 ins)))
     (if (eq km (at s2 66)) s2 (put s2 66 km))))
 
-;; `st` with the value name `nm` dropped from every word (a def anchor of `nm` redefines it: older copies hold an older
-;; instance's bits, preserving `fxk`/`gcok` GC-safety when the last name of a GC-safe token is dropped).
+;; `st` with the value name `nm` dropped from every word and `tmap` (a def anchor of `nm` redefines it: older copies hold
+;; an older instance's bits, preserving `fxk`/`gcok` GC-safety when the last name of a GC-safe token is dropped).
 (def- xav-a64-csp-kill ((st vec) nm (gcs map)) -> vec
-  (let* ((rn (lambda (x) -> any
+  (let* ((rn (lambda (x)
                (if (xav-a64-csp-tok-has-p x nm)
                  (let ((r (xav-a64-csp-tmk (car x) (xav-list-fold (lambda ((a list) n) -> list (if (equal n nm) a (cons n a))) nil (xav-a64-csp-tnames x)))))
                    (cond ((and (not (eq r 'unk)) (or (not (xav-a64-csp-dp-join-p x gcs)) (xav-a64-csp-dp-join-p r gcs))) r)
@@ -1633,8 +1773,11 @@
          (s1 (xav-a64-csp-st-map-regs st 0 rn))
          (m0 (at s1 64))
          (m1 (map-fold (lambda ((m map) (k i64) t1) -> map
-                         (let ((t2 (funcall rn t1))) (if (eq t2 t1) m (put m k t2)))) m0 m0)))
-    (if (eq m1 m0) s1 (put s1 64 m1))))
+                         (let ((t2 (funcall rn t1))) (if (eq t2 t1) m (put m k t2)))) m0 m0))
+         (s2 (if (eq m1 m0) s1 (put s1 64 m1)))
+         (tm0 (at s2 67))
+         (tm1 (xav-a64-csp-tmap-drop-one tm0 nm)))
+    (if (eq tm1 tm0) s2 (put s2 67 tm1))))
 
 ;; `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
 ;; anchor names the same bits).
@@ -1946,11 +2089,25 @@
            (and (fx= off 3) (fx> idx 5)
                 (xav-a64-sa-vec-len-guard-p imap (fx- idx 1) (if (fx> (fx- idx 24) 0) (fx- idx 24) 0) rb nil)))))
 
-;; Compute tag-7 fixnum-proven mask for `(and-bm rd rn 0 2)`: for in-place `rd == rn`, expand live copies of `rn`
-;; before `rd` is overwritten and clear `rd`'s own bit.
+;; Compute tag-7 fixnum-proven mask for `(and-bm rd rn 0 2)`: expand live copies of `rn` before `rd` is overwritten and
+;; clear `rd`'s own bit.
 (def xav-a64-gc-andbm-t7-mask ((rd i64) (rn i64) (om xai-int-int-map) (exp-m i64)) -> i64
-  (let ((b (fxor (if (fx= rd rn) exp-m (xav-bit rn)) (get-or om rn 0))))
+  (let ((b (fxor exp-m (get-or om rn 0))))
     (if (and (fx>= rd 0) (fx< rd 31)) (fxand b (fxxor (xav-bit rd) -1)) b)))
+
+;; Fixnum-proven register bitmask for `cmp-i`/`cmn-i` against a tag-0 immediate or `cmp-r` against a proven fixnum GPR, or 0.
+(def xav-a64-gc-cmp-fxm ((op sym) (ins list) (pf i64)) -> i64
+  (let ((a (xav-i1 ins)) (b (xav-i2 ins)))
+    (cond
+      ((not (and (fixnump a) (fixnump b))) 0)
+      ((and (or (eq op 'cmp-i) (eq op 'cmn-i)) (fx>= a 0) (fx< a 26) (fx= (fxand b 7) 0)) (xav-bit a))
+      ((eq op 'cmp-r)
+       (let ((pa (xav-a64-gc-reg-pfix-p a pf)) (pb (xav-a64-gc-reg-pfix-p b pf)))
+         (cond
+           ((and pa (not pb) (fx>= b 0) (fx< b 26)) (xav-bit b))
+           ((and pb (not pa) (fx>= a 0) (fx< a 26)) (xav-bit a))
+           (t 0))))
+      (t 0))))
 
 ;; Drop or narrow `orr-m` entries affected by GPR write mask `wm` (narrowing `700..780` tag-test bitmasks when only
 ;; a subset of tested registers is overwritten, and deleting when the tag/boolean register itself is written).
@@ -1983,7 +2140,14 @@
                       (t nil))))
            (xav-a64-gc-orrm-kill (cdr ks) (if hit (del om k) om) wm)))))))
 
-;; Intersect two `orr-m` maps at a CFG join: bitmask-intersect `700..780` tag-proof sets, exact-match all other keys.
+;; Mark result GPR lanes `r..7` whose bit is set in `mask` as `'tag0` after a MIR-verified fixnum-returning call.
+(def- xav-a64-csp-mark-tag0-lanes ((st vec) (r i64) (mask i64)) -> vec
+  (cond
+    ((fx>= r 8) st)
+    ((not (fx= (fxand mask (xav-bit r)) 0)) (xav-a64-csp-mark-tag0-lanes (put st r 'tag0) (fx+ r 1) mask))
+    (t (xav-a64-csp-mark-tag0-lanes st (fx+ r 1) mask))))
+
+;; Intersect two `orr-m` maps at a CFG join: bitmask-intersect `128`/`133`/`700..780` proof sets, exact-match all other keys.
 (def xav-a64-gc-om-inter ((ks list) (a xai-int-int-map) (b xai-int-int-map) (acc xai-int-int-map)) -> xai-int-int-map
   (if (null ks) acc
     (let ((k (car ks)))
@@ -1991,7 +2155,7 @@
         (xav-a64-gc-om-inter (cdr ks) a b acc)
         (let ((va (get a k)) (vb (get b k)))
           (cond
-            ((or (and (fx>= k 700) (fx< k 731)) (and (fx>= k 750) (fx< k 781)))
+            ((or (fx= k 128) (fx= k 133) (and (fx>= k 700) (fx< k 731)) (and (fx>= k 750) (fx< k 781)))
              (let ((nv (fxand va vb)))
                (xav-a64-gc-om-inter (cdr ks) a b (if (fx= nv 0) acc (put acc k nv)))))
             ((fx= va vb) (xav-a64-gc-om-inter (cdr ks) a b (put acc k va)))
@@ -2006,6 +2170,23 @@
         (let ((nv (fxand (get om k) 66584576)))
           (xav-a64-gc-om-call-keep (cdr ks) om (if (fx= nv 0) acc (put acc k nv))))
         (xav-a64-gc-om-call-keep (cdr ks) om acc)))))
+
+;; Propagate conditional tag-proof entries (`om[700..780]`) across `(csel rd r1 r2 cc)`: when both `r1` and `r2` are
+;; unconditionally `pfix` or proven `pfix` under `om0[k]`, `rd` inherits that conditional proof (unless `rd` is the tag reg).
+(def xav-a64-gc-csel-om ((ks list) (om0 xai-int-int-map) (om1 xai-int-int-map) (rd i64) (r1 i64) (r2 i64) (pfix i64)) -> xai-int-int-map
+  (if (or (null ks) (fx< rd 0) (fx>= rd 31))
+    om1
+    (let ((k (car ks)))
+      (if (or (and (fx>= k 700) (fx< k 731)) (and (fx>= k 750) (fx< k 781)))
+        (let* ((rtag (if (fx>= k 750) (fx- k 750) (fx- k 700)))
+               (m (get om0 k))
+               (ok1 (or (fx= r1 31) (and (fx>= r1 0) (fx< r1 31) (not (fx= (fxand (fxor pfix m) (xav-bit r1)) 0)))))
+               (ok2 (or (fx= r2 31) (and (fx>= r2 0) (fx< r2 31) (not (fx= (fxand (fxor pfix m) (xav-bit r2)) 0)))))
+               (om2 (if (and (not (fx= rtag rd)) ok1 ok2)
+                      (put om1 k (fxor (get-or om1 k 0) (xav-bit rd)))
+                      om1)))
+          (xav-a64-gc-csel-om (cdr ks) om0 om2 rd r1 r2 pfix))
+        (xav-a64-gc-csel-om (cdr ks) om0 om1 rd r1 r2 pfix)))))
 
 ;; Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]` (`eq`) or `om[700+rd]` (`ne`) when `st0` holds
 ;; an active NZCV fixnum test (`cinv == -1`, `cfxm != 0`), clearing `rd`'s own bit from the proven register mask.

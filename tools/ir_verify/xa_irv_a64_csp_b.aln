@@ -208,24 +208,24 @@
       ax
       uniq)))
 
-;; Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7`, `f64`/`f32` ones in
-;; `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order (others stay unbound or on the caller stack).
-(def- xav-a64-csp-param-ren ((ps list) (g i64) (f i64) (acc list) (eqv map)) -> list
+;; Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7` (marked `f0` only when
+;; MIR-verified in `epfix`), `f64`/`f32` ones in `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order.
+(def- xav-a64-csp-param-ren ((ps list) (g i64) (f i64) (acc list) (eqv map) (epfix i64)) -> list
   (if (null ps)
     acc
     (let* ((ty (cdr (car ps)))
            (fp-p (member ty '("f64" "f32")))
            (vec-p (equal ty "vec"))
            (slot (cond (vec-p -1) (fp-p (cond ((fx< f 8) (fx+ 32 f)) ((fx< f 16) (fx+ 40 f)) (t -1)))
-                       (t (if (fx< g 8) g -1)))))
+                       (t (if (fx< g 8) g -1))))
+           (kind (if (and (fx>= slot 0) (fx< slot 8) (not (fx= (fxand epfix (xav-bit slot)) 0))) 'f0 'v)))
       (xav-a64-csp-param-ren (cdr ps) (if (or fp-p vec-p) g (fx+ g 1)) (if (or fp-p vec-p) (fx+ f 1) f)
-        (if (fx>= slot 0) (cons (cons (cons 'e slot) (cons 'v (xav-a64-csp-root eqv (car (car ps)) 16))) acc) acc)
-        eqv))))
+        (if (fx>= slot 0) (cons (cons (cons 'e slot) (cons kind (xav-a64-csp-root eqv (car (car ps)) 16))) acc) acc)
+        eqv epfix))))
 
 ;; Thread-context and Tier-2 stack words `(key . token)` of the overflow parameters `ps`: GPR parameters past the eighth
-;; travel in `[x28 + 512 + 8 eidx]` (xav-a64-csp-tc-key); `f64`/`f32` parameters past the sixteenth travel on the caller
-;; stack at `[x29 + 16 + 8*(f - 16)]`.
-(def- xav-a64-csp-param-tc ((ps list) (g i64) (f i64) (e i64) (acc list) (eqv map)) -> list
+;; travel in `[x28 + 512 + 8 eidx]` (marked `f0` only when MIR-verified in `expfix`); `f64`/`f32` past 16 on caller stack.
+(def- xav-a64-csp-param-tc ((ps list) (g i64) (f i64) (e i64) (acc list) (eqv map) (expfix i64)) -> list
   (if (null ps)
     acc
     (let* ((ty (cdr (car ps)))
@@ -233,13 +233,14 @@
            (vec-p (equal ty "vec"))
            (fpv (or fp-p vec-p))
            (over-tc (cond (fp-p nil) (vec-p (fx>= f 8)) (t (fx>= g 8))))
-           (tk (cons 'v (xav-a64-csp-root eqv (car (car ps)) 16)))
+           (kind (if (and over-tc (not vec-p) (fx< e 52) (not (fx= (fxand expfix (xav-bit e)) 0))) 'f0 'v))
+           (tk (cons kind (xav-a64-csp-root eqv (car (car ps)) 16)))
            (acc1 (cond
                    ((and fp-p (fx>= f 16)) (cons (cons (fx+ 16 (fx* 8 (fx- f 16))) tk) acc))
                    ((and over-tc (not vec-p)) (cons (cons (xav-a64-csp-tc-key (fx+ 512 (fx* 8 e))) tk) acc))
                    (t acc))))
       (xav-a64-csp-param-tc (cdr ps) (if fpv g (fx+ g 1)) (if fpv (fx+ f 1) f)
-        (if over-tc (fx+ e (if vec-p 2 1)) e) acc1 eqv))))
+        (if over-tc (fx+ e (if vec-p 2 1)) e) acc1 eqv expfix))))
 
 ;; The thread-context and caller incoming stack-argument words of frame map `fm` (a frame push or pop starts a new frame,
 ;; while the thread context and caller Tier-2 stack-argument window `[x29 + 16 ..)` stay).
@@ -455,11 +456,21 @@
   (or (xav-list-fold (lambda ((acc bool) r) -> bool (or acc (xav-a64-csp-tok-has-p (at st r) name))) nil regs)
       (map-fold (lambda ((acc bool) (k i64) t1) -> bool (or acc (and (xav-a64-csp-tok-has-p t1 name) (ok-w k)))) nil (at st 64))))
 
+;; True when a register of `regs` or a frame word of `st` holds a non-`f0` token naming `name` (potentially heap-bearing).
+(def- xav-a64-csp-held-nonf0-p ((st vec) (name str) (regs list)) -> bool
+  (or (xav-list-fold (lambda ((acc bool) r) -> bool
+                       (let ((t1 (at st r)))
+                         (or acc (and (not (and (pairp t1) (eq (car t1) 'f0))) (xav-a64-csp-tok-has-p t1 name)))))
+        nil regs)
+      (map-fold (lambda ((acc bool) (k i64) t1) -> bool
+                  (or acc (and (not (and (pairp t1) (eq (car t1) 'f0))) (xav-a64-csp-tok-has-p t1 name))))
+        nil (at st 64))))
+
 ;; Register slot lists of xav-a64-csp-held-p: every slot, the root registers, the raw callee-saved ones.
 (def- xav-a64-csp-all-slots ((r i64) (acc list)) -> list (if (fx< r 0) acc (xav-a64-csp-all-slots (fx- r 1) (if (fx= r 31) acc (cons r acc)))))
 
 ;; A-CSP-2/3: diagnostic for the values `L(c)` (`(name . type)`) at a safepoint call `j` (pre-state `st`), or nil: no
-;; `ptr` or vector is live across it (P1); every `val` of `L(c)` that some location holds by name is held in a root
+;; `ptr` or vector is live across it (P1); every `val` of `L(c)` held in any non-`f0` location must be held in a root
 ;; register `x19..x22` or a counted GC slot (never only in a raw callee-saved register, a raw slot or a caller-saved
 ;; register). The call's token semantics then make every other copy, and every GC-relevant word of unknown name outside
 ;; the roots (`gcok`), stale, so no later instruction may read them (xav-a64-csp-stale).
@@ -471,7 +482,7 @@
               ((not (null acc)) acc)
               ((member (cdr nt) '("ptr" "vec")) (cat "@" (str j) ": " (cdr nt) " value " (car nt) " is live across a cold safepoint"))
               ((and (equal (cdr nt) "val")
-                    (or (xav-a64-csp-held-p st (car nt) (xav-a64-csp-all-slots 63 nil) (lambda ((k i64)) -> bool t))
+                    (or (xav-a64-csp-held-nonf0-p st (car nt) (xav-a64-csp-all-slots 63 nil))
                         (and (has fp (car nt)) (fx>= sl 19) (fx<= sl 22) (not (xav-a64-csp-gc-safe-p (at st sl) gcs))))
                     (not (xav-a64-csp-held-p st (car nt) '(19 20 21 22) (lambda ((k i64)) -> bool (xav-a64-csp-in-fp-p k nn)))))
                (cat "@" (str j) ": val " (car nt) " live across a cold safepoint is in no root register or GC slot"))
@@ -1411,16 +1422,21 @@
          (nb (vec-len (at cfg 0)))
          (facts (map-fold (lambda ((m map) (j i64) r) -> map (put m j (xav-a64-csp-call-fact af r))) (map) cm))
          (eqv (xav-a64-csp-eqv af al))
-         (gcs (xav-a64-csp-gc-names eqv af (at prep 7)))
+         (gcs (xav-a64-csp-gc-names eqv af))
          (consts (if (vecp af) (xav-a64-csp-consts af) (map)))
          (cdm0 (xav-a64-csp-canon-defs (if (has dm -2) (del dm -2) dm) eqv))
          (cdm (if (vecp af) (xav-a64-csp-dup-val-defs af v ov eqv cdm0 0 n) cdm0))
          (smap (if (vecp af) (xav-a64-csp-lsel-map af eqv gcs consts) (map)))
+         (rpfix (if (fx> (vec-len prep) 7) (at prep 7) (map)))
+         (apfix (if (fx> (vec-len prep) 8) (at prep 8) (map)))
+         (ape (if (stringp (nth 0 fent)) (get-or apfix (nth 0 fent) nil) nil))
+         (epg (if (pairp ape) (car ape) 0))
+         (epe (if (pairp ape) (cdr ape) 0))
          (cx0 (vec cdm facts (if (vecp af) (at af 3) nil) nn (map)
-                   (if (vecp af) (xav-a64-csp-raw-roots af cm ov eqv gcs) (map)) gcs smap))
+                   (if (vecp af) (xav-a64-csp-raw-roots af cm ov eqv gcs) (map)) gcs smap rpfix))
          (li (if (vecp af) (xav-a64-csp-live-in af) nil))
-         (ax (vec af (if (vecp af) (xav-a64-csp-param-ren (at af 4) 0 0 nil eqv) nil) ov eqv (if (vecp b) (at b 1) (map)) v
-                  (get-or dm -2 (map)) (if (vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv) nil)
+         (ax (vec af (if (vecp af) (xav-a64-csp-param-ren (at af 4) 0 0 nil eqv epg) nil) ov eqv (if (vecp b) (at b 1) (map)) v
+                  (get-or dm -2 (map)) (if (vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv epe) nil)
                   gcs consts li))
          (bstart (if (vecp b) (xav-a64-csp-dup-starts ov 1 n (xav-a64-csp-bstarts af (at b 1))) (map)))
          (fx0 (xav-a64-csp-fix v cfg cx0 ax bstart (list 0) (map) (map) (xav-a64-csp-fix-sweeps)))
@@ -1465,44 +1481,14 @@
          (s0 (if (null b) nil (at ins b))))
     (if (null s0) nil (xav-a64-csp-run-blk v (at (at cfg 0) b) j s0 cx ax bstart (at (at cfg 0) b)))))
 
-;; Mark `call`/`call.u`/`call.rt` destination lanes `dsts[i]` whose lane `i < 8` is proven fixnum in `air-fix` / `rt-fix` as `tag0`.
-(def- xav-a64-csp-call-tag0 ((eqv map) (dsts list) (i i64) (cm i64) (m map)) -> map
-  (if (or (not (pairp dsts)) (fx>= i 8) (fx= cm 0))
-    m
-    (let* ((d (car dsts))
-           (hit (and (pairp d) (stringp (car d)) (equal (cdr d) "val") (not (fx= (fxand cm (xav-bit i)) 0)))))
-      (xav-a64-csp-call-tag0 eqv (cdr dsts) (fx+ i 1) cm
-        (if hit (put m (xav-a64-csp-root eqv (car d) 16) 'tag0) m)))))
-
-;; GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
-;; value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`) and the root of every class holding an
-;; `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), or a declared fixnum (xav-a64-csp-fix-names).
-(def- xav-a64-csp-gc-names ((eqv map) af (air-fix map)) -> map
+;; GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots) and every `b1`
+;; value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`). Tag-000 provenance is never granted
+;; from unverified AIR syntax: only MIR-verified instructions, branch guards, and MIR-GFP interprocedural fixnum facts
+;; produce `'tag0` / `(f0 . names)` tokens.
+(def- xav-a64-csp-gc-names ((eqv map) af) -> map
   (if (vecp af)
-    (xav-a64-csp-tag0-prop af eqv
-      (xav-a64-csp-entry-fix-names af eqv 0 16
-        (xav-list-fold
-          (lambda ((m map) b) -> map
-            (xav-list-fold
-              (lambda ((m2 map) (pi list)) -> map
-                (let ((op (nth 1 pi)) (dsts (nth 0 pi)))
-                  (cond
-                    ((and (pairp dsts) (pairp (car dsts))
-                          (or (and (equal op "l.fix.word") (xav-air-clauses-has-attr-p (nth 3 pi) "tag0"))
-                              (xav-a64-csp-air-tag0-p pi)))
-                     (put m2 (xav-a64-csp-root eqv (car (car dsts)) 16) 'tag0))
-                    ((and (pairp dsts) (member op '("call" "call.u")))
-                     (let ((cm (get-or air-fix (xav-a64-csp-callee (nth 2 pi)) 0)))
-                       (if (fx> cm 0) (xav-a64-csp-call-tag0 eqv dsts 0 cm m2) m2)))
-                    ((and (pairp dsts) (equal op "call.rt") (xav-a64-gc-rt-fix-ret-p (xav-a64-csp-callee (nth 2 pi))))
-                     (xav-a64-csp-call-tag0 eqv dsts 0 1 m2))
-                    (t m2))))
-              m (at b 3)))
-          (map-fold (lambda ((m map) (nm str) x) -> map (put m (xav-a64-csp-root eqv nm 16) 'tag0))
-            (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m)) (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))
-            (at af 11))
-          (at af 1)))
-      3)
+    (map-fold (lambda ((m map) (nm str) ty) -> map (if (equal ty "b1") (put m nm 'b1) m))
+      (xav-a64-csp-val-roots eqv (at af 3)) (at af 3))
     (map)))
 
 ;; Token names a GC slot may hold: the identity-class root (xav-a64-csp-eqv) of every `val`-typed value (an
@@ -1827,98 +1813,3 @@
           (if (fx< (map-len nv) (map-len old))
             (xav-t2-air-pc-succs (cdr succs) out-pc seeds (put in-m s nv) (cons s wl))
             (xav-t2-air-pc-succs (cdr succs) out-pc seeds in-m wl)))))))
-
-;; True when block `b`'s non-terminator instructions contain no GC-capable or catch-enter ops, collecting used roots.
-(def- xav-a64-csp-ptw-blk-scan ((insts list) (eqv map) (nogc list) (used map)) -> (values bool map)
-  (if (null insts)
-    (values t used)
-    (let* ((pi (car insts))
-           (op (nth 1 pi))
-           (ok (cond
-                 ((xav-air-clauses-has-attr-p (nth 3 pi) "safepoint") nil)
-                 ((member op '("call" "call.u" "call.clo" "h.mv.call" "call.ext" "l.alloc" "l.alloc.fill"
-                               "h.alloc" "h.catch.enter" "l.catch.enter" "h.catch.exit" "h.arena.exit")) nil)
-                 ((equal op "call.rt") (not (null (member (xav-a64-csp-callee (nth 2 pi)) nogc))))
-                 ((xav-air-op-always-sp-p op) nil)
-                 (t t))))
-      (if (not ok)
-        (values nil used)
-        (let ((u1 (xav-list-fold (lambda ((acc map) nm) -> map (put acc (xav-a64-csp-root eqv nm 16) t))
-                    used (xav-a64-csp-uses pi nil))))
-          (xav-a64-csp-ptw-blk-scan (cdr insts) eqv nogc u1))))))
-
-;; True when every AIR predecessor of `target` in `af[7]` lies in `allowed` (and at least one predecessor exists).
-(def- xav-a64-csp-preds-in-set-p ((af vec) (target i64) (allowed map)) -> bool
-  (let ((ps (xav-a64-csp-air-preds (at af 7) target 0 (at af 6) nil)))
-    (and (pairp ps) (xav-list-fold (lambda ((ok bool) (p i64)) -> bool (and ok (has allowed p))) t ps))))
-
-;; Walk a non-GC PWF/sandbox tailcall wrapper chain from `bid` to its shared fallback entry block, returning `(values fb used vis)`.
-(def- xav-a64-csp-ptw-walk ((af vec) (eqv map) (nogc list) (bid i64) (fb i64) (vis map) (used map) (fuel i64)) -> (values i64 map map)
-  (if (or (fx<= fuel 0) (fx< bid 0) (fx>= bid (at af 6)) (has vis bid))
-    (values -1 used vis)
-    (let* ((b (at (at af 10) bid))
-           (term (at b 4))
-           (top (if (pairp term) (nth 1 term) ""))
-           (es (at (at af 7) bid))
-           (vis1 (put vis bid t)))
-      (bind (ok u1) (xav-a64-csp-ptw-blk-scan (at b 3) eqv nogc used)
-        (cond
-          ((not ok) (values -1 u1 vis1))
-          ((and (member top '("tailcall" "tailcall.u")) (null (at b 3)) (fx>= fb 0))
-           (if (xav-a64-csp-preds-in-set-p af fb vis1) (values fb u1 vis1) (values -1 u1 vis1)))
-          ((and (equal top "br") (fx= (xav-list-len es) 2))
-           (let ((t0 (car (nth 0 es)))
-                 (t1 (car (nth 1 es))))
-             (cond
-               ((fx= t0 t1) (values -1 u1 vis1))
-               ((fx>= fb 0)
-                (cond
-                  ((and (fx= t1 fb) (xav-a64-csp-preds-in-set-p af t0 (put (map) bid t)))
-                   (xav-a64-csp-ptw-walk af eqv nogc t0 fb vis1 u1 (fx- fuel 1)))
-                  ((and (fx= t0 fb) (xav-a64-csp-preds-in-set-p af t1 (put (map) bid t)))
-                   (xav-a64-csp-ptw-walk af eqv nogc t1 fb vis1 u1 (fx- fuel 1)))
-                  (t (values -1 u1 vis1))))
-               (t
-                (bind (r0 u0 v0)
-                  (if (xav-a64-csp-preds-in-set-p af t0 (put (map) bid t))
-                    (xav-a64-csp-ptw-walk af eqv nogc t0 t1 vis1 u1 (fx- fuel 1))
-                    (values -1 u1 vis1))
-                  (cond
-                    ((fx>= r0 0) (values r0 u0 v0))
-                    ((xav-a64-csp-preds-in-set-p af t1 (put (map) bid t))
-                     (xav-a64-csp-ptw-walk af eqv nogc t1 t0 vis1 u1 (fx- fuel 1)))
-                    (t (values -1 u1 vis1))))))))
-          (t (values -1 u1 vis1)))))))
-
-;; Walk straight-line entry fixnum trap guards from `bid`, skipping any variable whose root appears in `skip`.
-(def xav-a64-csp-entry-fix-ptw ((af vec) (eqv map) (m map)) -> map
-  (if (or (at af 9) (fx<= (at af 6) 1))
-    m
-    (bind (fb used _vis) (xav-a64-csp-ptw-walk af eqv (xav-a64-csp-rt-nogc-names) 0 -1 (map) (map) 12)
-      (if (fx< fb 0) m (xav-a64-csp-entry-fix-filt af eqv fb 16 used m)))))
-
-;; Filtered straight-line dominator guard walk from `bid`, marking `(X & 7) == 0` trap-guarded vars not in `skip` as `tag0`.
-(def- xav-a64-csp-entry-fix-filt ((af vec) (eqv map) (bid i64) (fuel i64) (skip map) (m map)) -> map
-  (if (or (fx<= fuel 0) (fx< bid 0) (fx>= bid (at af 6)))
-    m
-    (let* ((b (at (at af 10) bid))
-           (term (at b 4))
-           (es (at (at af 7) bid)))
-      (if (and (pairp term) (equal (nth 1 term) "br") (fx= (xav-list-len es) 2) (pairp (nth 2 term)) (symbolp (nth 0 (nth 2 term)))
-               (bind (ok _u) (xav-a64-csp-ptw-blk-scan (at b 3) eqv (xav-a64-csp-rt-nogc-names) (map)) ok))
-        (let* ((t0 (car (nth 0 es))) (t1 (car (nth 1 es))) (cn (str (nth 0 (nth 2 term)))))
-          (cond
-            ((and (xav-a64-csp-trap-blk-p af t1) (not (xav-a64-csp-trap-blk-p af t0))
-                  (xav-a64-csp-preds-in-set-p af t0 (put (map) bid t)))
-             (let* ((v (xav-a64-csp-fix-guard-var b cn "l.eq"))
-                    (rt (if (stringp v) (xav-a64-csp-root eqv v 16) "")))
-               (xav-a64-csp-entry-fix-filt af eqv t0 (fx- fuel 1) skip
-                 (if (and (stringp v) (not (has skip rt))) (put m rt 'tag0) m))))
-            ((and (xav-a64-csp-trap-blk-p af t0) (not (xav-a64-csp-trap-blk-p af t1))
-                  (xav-a64-csp-preds-in-set-p af t1 (put (map) bid t)))
-             (let* ((v (xav-a64-csp-fix-guard-var b cn "l.ne"))
-                    (rt (if (stringp v) (xav-a64-csp-root eqv v 16) "")))
-               (xav-a64-csp-entry-fix-filt af eqv t1 (fx- fuel 1) skip
-                 (if (and (stringp v) (not (has skip rt))) (put m rt 'tag0) m))))
-            (t m)))
-        m))))

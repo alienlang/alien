@@ -857,8 +857,9 @@
       ((or (null li) (and taken fall)) st)
       ((and (or (and (eq op 'cbz) taken) (and (eq op 'cbnz) fall)) (fixnump (xav-i1 li)))
        (let* ((r (xav-i1 li))
-              (s1 (xav-a64-csp-refine-const st r 0 ax bid2 (xav-a64-csp-edge-blk-p v cfg b))))
-         (xav-a64-csp-refine-and-bm-zero s1 v ps (fx- pe 2) r 0 gcs)))
+              (s1 (xav-a64-csp-refine-const st r 0 ax bid2 (xav-a64-csp-edge-blk-p v cfg b)))
+              (s2 (xav-a64-csp-refine-tag0 s1 r gcs)))
+         (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-and-bm-zero s2 v ps (fx- pe 2) r 0 gcs) r)))
       ((and (eq op 'bcond) (fx> (fx- pe 1) ps))
        (let ((prev (at v (fx- pe 2))) (cc (xav-i1 li)))
          (cond
@@ -867,60 +868,15 @@
             (let* ((r (xav-i1 prev))
                    (k (xav-i2 prev))
                    (s1 (xav-a64-csp-refine-const st r k ax bid2 (xav-a64-csp-edge-blk-p v cfg b))))
-              (if (fx= k 0) (xav-a64-csp-refine-and-bm-zero s1 v ps (fx- pe 3) r 0 gcs) s1)))
+              (if (fx= k 0)
+                (xav-a64-csp-refine-tmap-zero
+                  (xav-a64-csp-refine-and-bm-zero (xav-a64-csp-refine-tag0 s1 r gcs) v ps (fx- pe 3) r 0 gcs) r)
+                s1)))
            ((and (eq (car prev) 'tst-bm) (fixnump (xav-i1 prev)) (equal (xav-i2 prev) 0) (equal (xav-i3 prev) 2)
                  (or (and taken (equal cc "eq")) (and fall (equal cc "ne"))))
-            (xav-a64-csp-refine-tag0-pair st v ps (fx- pe 2) (xav-i1 prev) gcs))
+            (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-tag0-pair st v ps (fx- pe 2) (xav-i1 prev) gcs) (xav-i1 prev)))
            (t st))))
       (t st))))
-
-;; True when AIR block `bid` is a pure trap block (terminator is `trap`).
-(def- xav-a64-csp-trap-blk-p ((af vec) (bid i64)) -> bool
-  (let* ((b (at (at af 10) bid))
-         (term (at b 4)))
-    (and (pairp term) (equal (nth 1 term) "trap"))))
-
-;; Find the single source variable of `(l.eq (l.and (l.val.bits X) (i 7)) (i 0))` defining `cond-nm` in block `b`, or nil.
-(def- xav-a64-csp-fix-guard-var ((b vec) (cond-nm str) (want-op str)) -> any
-  (let* ((defs (xav-list-fold (lambda ((m map) (pi list)) -> map
-                                (if (and (pairp (nth 0 pi)) (pairp (car (nth 0 pi)))) (put m (car (car (nth 0 pi))) pi) m))
-                 (map) (at b 3)))
-         (p1 (get-or defs cond-nm nil)))
-    (if (and (pairp p1) (equal (nth 1 p1) want-op) (fx= (xav-list-len (nth 2 p1)) 2)
-             (symbolp (nth 0 (nth 2 p1))) (equal (nth 1 (nth 2 p1)) '(i 0)))
-      (let ((p2 (get-or defs (str (nth 0 (nth 2 p1))) nil)))
-        (if (and (pairp p2) (equal (nth 1 p2) "l.and") (fx= (xav-list-len (nth 2 p2)) 2)
-                 (symbolp (nth 0 (nth 2 p2))) (equal (nth 1 (nth 2 p2)) '(i 7)))
-          (let ((p3 (get-or defs (str (nth 0 (nth 2 p2))) nil)))
-            (if (and (pairp p3) (equal (nth 1 p3) "l.val.bits") (fx= (xav-list-len (nth 2 p3)) 1) (symbolp (nth 0 (nth 2 p3))))
-              (str (nth 0 (nth 2 p3)))
-              (str (nth 0 (nth 2 p2)))))
-          nil))
-      nil)))
-
-;; Walk the straight-line dominator guard chain from block `bid` (at most `fuel` steps) and mark every value proven
-;; `(X & 7) == 0` by a trap guard as `b1` (pointer-free fixnum) in `m`.
-(def- xav-a64-csp-entry-fix-names ((af vec) (eqv map) (bid i64) (fuel i64) (m map)) -> map
-  (if (or (fx<= fuel 0) (fx< bid 0) (fx>= bid (at af 6)))
-    m
-    (let* ((b (at (at af 10) bid))
-           (term (at b 4))
-           (es (at (at af 7) bid)))
-      (if (and (pairp term) (equal (nth 1 term) "br") (fx= (xav-list-len es) 2) (pairp (nth 2 term)) (symbolp (nth 0 (nth 2 term))))
-        (let* ((t0 (car (nth 0 es)))
-               (t1 (car (nth 1 es)))
-               (cn (str (nth 0 (nth 2 term)))))
-          (cond
-            ((and (xav-a64-csp-trap-blk-p af t1) (not (xav-a64-csp-trap-blk-p af t0)))
-             (let ((v (xav-a64-csp-fix-guard-var b cn "l.eq")))
-               (xav-a64-csp-entry-fix-names af eqv t0 (fx- fuel 1)
-                 (if (stringp v) (put m (xav-a64-csp-root eqv v 16) 'tag0) m))))
-            ((and (xav-a64-csp-trap-blk-p af t0) (not (xav-a64-csp-trap-blk-p af t1)))
-             (let ((v (xav-a64-csp-fix-guard-var b cn "l.ne")))
-               (xav-a64-csp-entry-fix-names af eqv t1 (fx- fuel 1)
-                 (if (stringp v) (put m (xav-a64-csp-root eqv v 16) 'tag0) m))))
-            (t (if (fx= bid 0) (xav-a64-csp-entry-fix-ptw af eqv m) m))))
-        m))))
 
 ;; Token of `(csel rd rn rm cc)` from operand tokens `a` and `b` (depth-1 `csel` token only when at least one operand
 ;; carries a value name, else `tjoin` so loop fixpoints cannot oscillate).
@@ -1377,99 +1333,6 @@
         ((eq arg t) 15)
         (t t)))
     t))
-
-;; True when AIR instruction `pi` produces a tag-000 word (`(l.shl _ (i k))` with `k >= 3`, or `(l.and _ (i -8))`).
-(def- xav-a64-csp-air-tag0-p ((pi list)) -> bool
-  (let ((op (nth 1 pi)) (args (nth 2 pi)))
-    (and (pairp args) (fx= (xav-list-len args) 2) (pairp (nth 1 args)) (equal (xav-a64-csp-head (nth 1 args)) "i")
-         (fixnump (nth 1 (nth 1 args)))
-         (or (and (equal op "l.shl") (fx>= (nth 1 (nth 1 args)) 3))
-             (and (equal op "l.and") (fx= (fxand (nth 1 (nth 1 args)) 7) 0))))))
-
-;; Propagate tag-000 (`b1`) through pure integer arithmetic and block parameters (phis whose non-self incoming args are
-;; all tag-000) in `af`, `rounds` sweeps.
-(def- xav-a64-csp-tag0-prop ((af vec) (eqv map) (m map) (rounds i64)) -> map
-  (let ((pm (xav-a64-csp-in-edges-map (at af 7) 0 (at af 6) (map))))
-    (xav-a64-csp-tag0-prop-loop af eqv pm m rounds)))
-
-;; Build map `target-bid -> list of incoming edge-arg lists` in O(nb + E).
-(def- xav-a64-csp-in-edges-map ((succs vec) (u i64) (nb i64) (pm map)) -> map
-  (if (fx>= u nb)
-    pm
-    (xav-a64-csp-in-edges-map succs (fx+ u 1) nb
-      (xav-list-fold (lambda ((m map) e) -> map (put m (car e) (cons (cdr e) (get-or m (car e) nil)))) pm (at succs u)))))
-
-;; Sweep loop of xav-a64-csp-tag0-prop with prebuilt incoming-edge map `pm`.
-(def- xav-a64-csp-tag0-prop-loop ((af vec) (eqv map) (pm map) (m map) (rounds i64)) -> map
-  (if (fx<= rounds 0)
-    m
-    (let* ((m1 (xav-list-fold
-                 (lambda ((acc map) b) -> map
-                   (xav-list-fold
-                     (lambda ((m2 map) (pi list)) -> map
-                       (if (and (pairp (nth 0 pi)) (pairp (car (nth 0 pi))) (xav-a64-csp-air-tag0-op-p pi eqv m2))
-                         (put m2 (xav-a64-csp-root eqv (car (car (nth 0 pi))) 16) 'tag0)
-                         m2))
-                     acc (at b 3)))
-                 m (at af 1)))
-           (m2 (xav-a64-csp-tag0-phis af eqv pm m1 1 (at af 6))))
-      (xav-a64-csp-tag0-prop-loop af eqv pm m2 (fx- rounds 1)))))
-
-;; Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
-;; caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
-;; `m` as `tag0`.
-(def- xav-a64-csp-tag0-phis ((af vec) (eqv map) (pm map) (m map) (bi i64) (nb i64)) -> map
-  (if (fx>= bi nb)
-    m
-    (let ((ps (at (at (at af 10) bi) 2))
-          (ies (get-or pm bi nil)))
-      (xav-a64-csp-tag0-phis af eqv pm
-        (if (or (null ps) (null ies)) m (xav-a64-csp-tag0-blk-phis eqv ies m ps 0))
-        (fx+ bi 1) nb))))
-
-;; Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
-;; when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
-(def- xav-a64-csp-tag0-blk-phis ((eqv map) (ies list) (m map) (ps list) (pi i64)) -> map
-  (if (null ps)
-    m
-    (let* ((pnm (xav-a64-csp-root eqv (car (car ps)) 16))
-           (m1 (if (eq (get-or m pnm nil) 'tag0)
-                 m
-                 (let ((st (xav-list-fold
-                             (lambda (acc as) -> any
-                               (if (not (car acc))
-                                 acc
-                                 (let* ((a (if (and (pairp as) (fx< pi (xav-list-len as))) (nth pi as) nil))
-                                        (ar (if (symbolp a) (xav-a64-csp-root eqv (str a) 16) "")))
-                                   (cond
-                                     ((and (symbolp a) (equal ar pnm)) acc)
-                                     ((xav-a64-csp-arg-tag0-p a eqv m) (cons t t))
-                                     (t (cons nil nil))))))
-                             (cons t nil) ies)))
-                   (if (and (car st) (cdr st)) (put m pnm 'tag0) m)))))
-      (xav-a64-csp-tag0-blk-phis eqv ies m1 (cdr ps) (fx+ pi 1)))))
-
-;; True when AIR operand `a` is proven tag-000 under `eqv` and `m` (an `(i k)` multiple of 8, or a `tag0`-marked var).
-(def- xav-a64-csp-arg-tag0-p (a (eqv map) (m map)) -> bool
-  (cond
-    ((and (pairp a) (equal (xav-a64-csp-head a) "i") (fixnump (nth 1 a))) (fx= (fxand (nth 1 a) 7) 0))
-    ((symbolp a) (eq (get-or m (xav-a64-csp-root eqv (str a) 16) nil) 'tag0))
-    (t nil)))
-
-;; True when AIR instruction `pi` produces a tag-000 word given known tag-000 map `m`.
-(def- xav-a64-csp-air-tag0-op-p ((pi list) (eqv map) (m map)) -> bool
-  (let ((op (nth 1 pi)) (args (nth 2 pi)))
-    (cond
-      ((xav-a64-csp-air-tag0-p pi) t)
-      ((and (equal op "l.select") (pairp args) (fx= (xav-list-len args) 3))
-       (and (xav-a64-csp-arg-tag0-p (nth 1 args) eqv m) (xav-a64-csp-arg-tag0-p (nth 2 args) eqv m)))
-      ((not (and (pairp args) (fx= (xav-list-len args) 2))) nil)
-      ((member op '("l.add" "l.sub" "l.add.ovf" "l.sub.ovf" "l.or" "l.xor"))
-       (and (xav-a64-csp-arg-tag0-p (nth 0 args) eqv m) (xav-a64-csp-arg-tag0-p (nth 1 args) eqv m)))
-      ((member op '("l.mul" "l.and"))
-       (or (xav-a64-csp-arg-tag0-p (nth 0 args) eqv m) (xav-a64-csp-arg-tag0-p (nth 1 args) eqv m)))
-      ((equal op "l.shl") (xav-a64-csp-arg-tag0-p (nth 0 args) eqv m))
-      (t nil))))
 
 ;; If block `b` has a single AIR predecessor `p` (from `af[7]`) that has a direct edge to `bid`, return `p -> bid`'s
 ;; rename chain, else nil (handles a peephole hoisting an instruction from `b` ahead of `p`'s branch to `bid`).

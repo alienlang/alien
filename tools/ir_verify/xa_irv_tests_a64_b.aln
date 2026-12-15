@@ -2008,7 +2008,9 @@
                     '(mov-rr 0 19) '(mov-rr 1 23) '(ldur-x 19 29 -16) '(ldur-x 23 29 -40) '(mov-rr 31 29) '(ldp-post 29 30 31 2) (list 'b wnm)
                     '(lbl ".Lent"))
                   (if sp-pre '((mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")) nil)
-                  (list '(ldur-x 2 29 -32) '(and-bm 2 2 0 2) (if (eq mode 'neg-pol) '(cbz 2 ".Ltr") '(cbnz 2 ".Ltr"))
+                  (list '(ldur-x 2 29 -32)
+                    (cond ((eq mode 'neg-m3) '(and-bm 2 2 0 1)) ((eq mode 'neg-k2) '(cmp-i 2 2)) (t '(and-bm 2 2 0 2)))
+                    (cond ((eq mode 'neg-pol) '(cbz 2 ".Ltr")) ((eq mode 'neg-k2) '(bcond "ne" ".Ltr")) (t '(cbnz 2 ".Ltr")))
                     '(mov-rr 0 19) '(mov-rr 1 19) '(bl "rt_b_cons") '(add-i 0 23 8)
                     '(ldur-x 19 29 -16) '(ldur-x 23 29 -40) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
                     '(lbl ".Ltr") '(bl "rt_err_type") '(brk 0))))
@@ -2134,6 +2136,162 @@
               '(use) '(calls (18 (air 1 0 main) 1)))
             (list 'air-fn fname)
             '(tier2-v1 (sig (params val val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Check list of `(tag air-mod fn-name want-mask)` entries against `xav-a64-gc-air-gfp-fixret`, returning nil or first error.
+(def- xav-a64-med1-check-list ((cs list)) -> (? str)
+  (if (null cs)
+    nil
+    (let* ((c (car cs))
+           (tag (nth 0 c))
+           (got (get-or (xav-a64-gc-air-gfp-fixret (nth 1 c)) (nth 2 c) 0))
+           (want (nth 3 c)))
+      (if (fx= got want)
+        (xav-a64-med1-check-list (cdr cs))
+        (cat "MED-1 AIR-GFP unit " tag ": expected " (str want) ", got " (str got))))))
+
+;; Build single-function AIR-L module `(air-module m (func f params -> (val) (attrs) blks...))` for MED-1 unit checks.
+(def- xav-a64-med1-mod ((ps list) (blks list)) -> list
+  (list 'air-module 'm (append (list 'func 'f ps '-> '(val) '(attrs)) blks)))
+
+;; Build a binary integer op MED-1 AIR-L module `(= (r i64) (op a b)) (= (v val) (l.fix.word r) (attr tag0 t)) (ret v)`.
+(def- xav-a64-med1-bin-mod ((op sym) a b) -> list
+  (xav-a64-med1-mod '((x i64))
+    (list (list 'block 'entry '((x i64))
+            (list '= '(r i64) (list op a b))
+            '(= (v val) (l.fix.word r) (attr tag0 t)) '(ret v)))))
+
+;; MED-1 AIR-GFP mutant-killer unit checks covering all 7 surviving mutants from R1488: diamond guard meet (`g1e` block
+;; order), `i64` immediate `& 7 != 0`, binary `l.add`/`l.sub`/`l.or`/`l.xor` both-args, `l.shl` `>= 3`, nested `l.select`
+;; arms, `l.sar`/`l.shr` rejection, and `l.eq`/`l.ne` guarded branch-phi polarities.
+(def- xav-a64-med1-gfp-unit-err () -> (? str)
+  (let* ((diam-neg (xav-a64-med1-mod '((a val) (c b1))
+                     '((block entry ((a val) (c b1)) (br c b1 b2))
+                       (block b1 () (= (b0 i64) (l.val.bits a)) (= (t0 i64) (l.and b0 (i 7)))
+                         (= (c0 b1) (l.eq t0 (i 0))) (br c0 join tr))
+                       (block join () (ret a))
+                       (block b2 () (jump join))
+                       (block tr () (trap (sym type))))))
+         (diam-pos (xav-a64-med1-mod '((a val) (c b1))
+                     '((block entry ((a val) (c b1)) (br c b1 b2))
+                       (block b1 () (= (b0 i64) (l.val.bits a)) (= (t0 i64) (l.and b0 (i 7)))
+                         (= (c0 b1) (l.eq t0 (i 0))) (br c0 join tr))
+                       (block join () (ret a))
+                       (block b2 () (= (b1 i64) (l.val.bits a)) (= (t1 i64) (l.and b1 (i 7)))
+                         (= (c1 b1) (l.eq t1 (i 0))) (br c1 join tr))
+                       (block tr () (trap (sym type))))))
+         (i64-imm (lambda ((k i64)) -> list
+                    (xav-a64-med1-mod '((c b1))
+                      (list (list 'block 'entry '((c b1)) (list 'jump 'j (list 'i k)))
+                            '(block j ((p i64)) (= (v val) (l.fix.word p) (attr tag0 t)) (ret v))))))
+         (nest-sel (lambda (arm1 arm2) -> list
+                     (xav-a64-med1-mod '((a val) (y val) (c2 b1))
+                       (list (list 'block 'entry '((a val) (y val) (c2 b1))
+                               '(= (k0 val) (h.const (i 0)))
+                               '(= (b0 i64) (l.val.bits a)) '(= (t0 i64) (l.and b0 (i 7))) '(= (c1 b1) (l.eq t0 (i 0)))
+                               (list '= '(in0 val) (list 'l.select 'c2 arm1 arm2))
+                               '(= (r val) (l.select c1 in0 k0)) '(ret r))))))
+         (br-pol (lambda ((op sym) e0 e1) -> list
+                   (xav-a64-med1-mod '((a val))
+                     (list (list 'block 'entry '((a val))
+                             '(= (k0 val) (h.const (i 0)))
+                             '(= (b0 i64) (l.val.bits a)) '(= (t0 i64) (l.and b0 (i 7)))
+                             (list '= '(c0 b1) (list op 't0 '(i 0)))
+                             (list 'br 'c0 (list 'join e0) (list 'join e1)))
+                           '(block join ((r val)) (ret r)))))))
+    (xav-a64-med1-check-list
+      (list
+        (list "m1-diam-g1e-neg" diam-neg "f" 0)
+        (list "m1-diam-g1e-pos" diam-pos "f" 1)
+        (list "m2-i64-imm9-neg" (funcall i64-imm 9) "f" 0)
+        (list "m2-i64-imm8-pos" (funcall i64-imm 8) "f" 1)
+        (list "m3-ladd-left-neg" (xav-a64-med1-bin-mod 'l.add '(i 8) 'x) "f" 0)
+        (list "m3-ladd-right-neg" (xav-a64-med1-bin-mod 'l.add 'x '(i 8)) "f" 0)
+        (list "m3-lsub-left-neg" (xav-a64-med1-bin-mod 'l.sub '(i 8) 'x) "f" 0)
+        (list "m3-lsub-right-neg" (xav-a64-med1-bin-mod 'l.sub 'x '(i 8)) "f" 0)
+        (list "m3-lor-left-neg" (xav-a64-med1-bin-mod 'l.or '(i 8) 'x) "f" 0)
+        (list "m3-lor-right-neg" (xav-a64-med1-bin-mod 'l.or 'x '(i 8)) "f" 0)
+        (list "m3-lxor-left-neg" (xav-a64-med1-bin-mod 'l.xor '(i 8) 'x) "f" 0)
+        (list "m3-lxor-right-neg" (xav-a64-med1-bin-mod 'l.xor 'x '(i 8)) "f" 0)
+        (list "m3-ladd-both-pos" (xav-a64-med1-bin-mod 'l.add '(i 8) '(i 16)) "f" 1)
+        (list "m4-lshl-k1-neg" (xav-a64-med1-bin-mod 'l.shl 'x '(i 1)) "f" 0)
+        (list "m4-lshl-k2-neg" (xav-a64-med1-bin-mod 'l.shl 'x '(i 2)) "f" 0)
+        (list "m4-lshl-k3-pos" (xav-a64-med1-bin-mod 'l.shl 'x '(i 3)) "f" 1)
+        (list "m5-nest-lsel-bad1-neg" (funcall nest-sel 'y 'a) "f" 0)
+        (list "m5-nest-lsel-bad2-neg" (funcall nest-sel 'a 'y) "f" 0)
+        (list "m5-nest-lsel-both-pos" (funcall nest-sel 'a 'k0) "f" 1)
+        (list "m6-lsar-neg" (xav-a64-med1-bin-mod 'l.sar '(i 8) '(i 3)) "f" 0)
+        (list "m6-lshr-neg" (xav-a64-med1-bin-mod 'l.shr '(i 8) '(i 3)) "f" 0)
+        (list "m7-br-eq-pos" (funcall br-pol 'l.eq 'a 'k0) "f" 1)
+        (list "m7-br-eq-inv-neg" (funcall br-pol 'l.eq 'k0 'a) "f" 0)
+        (list "m7-br-ne-pos" (funcall br-pol 'l.ne 'k0 'a) "f" 1)
+        (list "m7-br-ne-inv-neg" (funcall br-pol 'l.ne 'a 'k0) "f" 0)))))
+
+;; Build a 2-fn MIR+AIR dump pinning MED-1 end-to-end (`mode`: `'eq-pos`, `'ne-pos`, `'eq-inv`, `'ne-inv`, `'i64-9`,
+;; `'i64-8`, `'shl1`, `'sar3`): tests branch-guard polarity, `i64` imm `& 7`, `l.shl 1`, and `l.sar 3` through full MIR.
+(def- xav-a64-med1-mir-dump ((fname str) (mode sym)) -> list
+  (let* ((cnm (cat fname "_cal"))
+         (cins (cond
+                 ((eq mode 'eq-pos) (list (list 'lbl cnm) '(tst-bm 0 0 2) '(bcond "eq" ".Lj") '(movz 0 0 0) '(lbl ".Lj") '(ret)))
+                 ((eq mode 'ne-pos) (list (list 'lbl cnm) '(tst-bm 0 0 2) '(bcond "ne" ".Lf") '(b ".Lj") '(lbl ".Lf") '(movz 0 0 0) '(lbl ".Lj") '(ret)))
+                 ((eq mode 'eq-inv) (list (list 'lbl cnm) '(tst-bm 0 0 2) '(bcond "ne" ".Lj") '(movz 0 0 0) '(lbl ".Lj") '(ret)))
+                 ((eq mode 'ne-inv) (list (list 'lbl cnm) '(tst-bm 0 0 2) '(bcond "eq" ".Lf") '(b ".Lj") '(lbl ".Lf") '(movz 0 0 0) '(lbl ".Lj") '(ret)))
+                 ((eq mode 'i64-8) (list (list 'lbl cnm) '(movz 0 8 0) '(ret)))
+                 ((eq mode 'i64-9) (list (list 'lbl cnm) '(movz 0 9 0) '(ret)))
+                 ((eq mode 'shl1) (list (list 'lbl cnm) '(ubfm 0 0 63 62) '(ret)))
+                 (t (list (list 'lbl cnm) '(sbfm 0 0 3 63) '(ret)))))
+         (cair (cond
+                 ((or (eq mode 'eq-pos) (eq mode 'ne-pos) (eq mode 'eq-inv) (eq mode 'ne-inv))
+                  (let* ((op (if (or (eq mode 'ne-pos) (eq mode 'ne-inv)) 'l.ne 'l.eq))
+                         (e0 (if (or (eq mode 'eq-pos) (eq mode 'ne-inv)) 'a 'k0))
+                         (e1 (if (or (eq mode 'eq-pos) (eq mode 'ne-inv)) 'k0 'a)))
+                    (list 'func (string-to-symbol cnm) '((a val)) '-> '(val) '(attrs)
+                      (list 'block 'entry '((a val))
+                        '(= (k0 val) (h.const (i 0))) '(= (b0 i64) (l.val.bits a)) '(= (t0 i64) (l.and b0 (i 7)))
+                        (list '= '(c0 b1) (list op 't0 '(i 0))) (list 'br 'c0 (list 'join e0) (list 'join e1)))
+                      '(block join ((r val)) (ret r)))))
+                 ((or (eq mode 'i64-8) (eq mode 'i64-9))
+                  (list 'func (string-to-symbol cnm) '((a val)) '-> '(val) '(attrs)
+                    (list 'block 'entry '((a val)) (list 'jump 'j (list 'i (if (eq mode 'i64-8) 8 9))))
+                    '(block j ((p i64)) (= (v val) (l.fix.word p) (attr tag0 t)) (ret v))))
+                 (t
+                  (list 'func (string-to-symbol cnm) '((a val)) '-> '(val) '(attrs)
+                    (list 'block 'entry '((a val))
+                      '(= (b0 i64) (l.val.bits a))
+                      (list '= '(s i64) (if (eq mode 'shl1) '(l.shl b0 (i 1)) '(l.sar b0 (i 3))))
+                      '(= (v val) (l.fix.word s) (attr tag0 t)) '(ret v))))))
+         (minss (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 3 0) '(stp-off 19 16 29 -2) '(stp-off 21 20 29 -4)
+                  '(mov-rr 19 0) (list 'bl cnm) '(mov-rr 21 0) '(add-i 21 21 8)
+                  '(mov-rr 0 19) '(mov-rr 1 21) '(bl "rt_b_cons")
+                  '(ldp-off 20 19 29 -3) '(ldur-x 21 29 -32) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+    (list 'xa-air-a64-mir-dump "a64-med1" nil
+      (list 'air-module 'm cair
+        (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((a val))
+            (list '= '(r0 val) (list 'call (list 'sym (string-to-symbol cnm)) 'a))
+            '(= (k val) (call.rt (sym rt_b_cons) a r0)) '(ret k))))
+      (list (list cnm 0 16 t cins) (list fname 3 48 t minss)))))
+
+;; Positive MED-1 end-to-end MIR fixtures (`l.eq`/`l.ne` branch-guarded phi and `i64` immediate 8).
+(def xav-a64-pos-med1-cases () -> list
+  (list
+    (list "a64-med1-pos-br-eq-phi" nil (xav-a64-med1-mir-dump "xfn_m1_p1" 'eq-pos))
+    (list "a64-med1-pos-br-ne-phi" nil (xav-a64-med1-mir-dump "xfn_m1_p2" 'ne-pos))
+    (list "a64-med1-pos-i64-imm8" nil (xav-a64-med1-mir-dump "xfn_m1_p3" 'i64-8))))
+
+;; Negative MED-1 end-to-end MIR fixtures (`l.eq`/`l.ne` inverted polarity, `i64` imm 9, `l.shl 1`, `l.sar 3`).
+(def xav-a64-neg-med1-cases () -> list
+  (list
+    (list "a64-med1-neg-br-eq-inv" nil (xav-a64-med1-mir-dump "xfn_m1_n1" 'eq-inv)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-med1-neg-br-ne-inv" nil (xav-a64-med1-mir-dump "xfn_m1_n2" 'ne-inv)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-med1-neg-i64-imm9" nil (xav-a64-med1-mir-dump "xfn_m1_n3" 'i64-9)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-med1-neg-lshl-k1" nil (xav-a64-med1-mir-dump "xfn_m1_n4" 'shl1)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")
+    (list "a64-med1-neg-lsar-k3" nil (xav-a64-med1-mir-dump "xfn_m1_n5" 'sar3)
+      "R1 violation: raw unboxed value in callee-saved GC root reg x21")))
 
 ;; Positive AArch64 fixtures for `l.select` + entry-guard GFP fixnum returns, PWF wrapper & in-place `and-bm` A-CSP.
 (def xav-a64-pos-gfp-guard-cases () -> list
@@ -2330,7 +2488,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-neg-med1-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2341,14 +2499,14 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (xav-a64-csp-pos-cases))))))))))))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-pos-med1-cases) (xav-a64-csp-pos-cases)))))))))))))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
         (bind (okn nn errn) (xav-a64-run-neg-loop negs (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
           (if (null okn)
             (vec nil nn np nil errn)
-            (let ((fse (xav-run-fs-irv-tests rt-a rt-b)))
+            (let ((fse (or (xav-a64-med1-gfp-unit-err) (xav-run-fs-irv-tests rt-a rt-b))))
               (if (not (null fse))
                 (vec nil nn np nil fse)
                 (let ((rc (xav-a64-csp-run-real comp td rt-a)))
