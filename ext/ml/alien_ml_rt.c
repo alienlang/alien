@@ -962,7 +962,8 @@ static void rt_safetensors_teardown(RtState *st);
 static void rt_llama3_close(RtState *st);
 static void rt_llama3_close_all(RtState *st); /* W7: current + parked engines */
 
-/* PathGuard's session file registry is process-wide, not safe for a reusable FFI host. */
+/* Native daemon-only serving engines (LLAMA3_*) remain gated to daemon mode;
+ * PathGuard session file tracking is scoped per RtState owner so SAFETENSORS_* works in FFI. */
 static bool rt_serving_daemon_paths(void) {
 #ifdef ALIEN_ML_RT_LIBRARY
     return false;
@@ -976,7 +977,7 @@ static void rt_serving_teardown(void *opaque) {
     RtState *st = opaque;
     st->cu.sampling_teardown = st->cu.serve_prior_teardown;
     st->cu.serve_prior_teardown = NULL;
-    if (rt_serving_daemon_paths()) rt_safetensors_teardown(st);
+    rt_safetensors_teardown(st);
     if (st->cu.sv_mod) st->cu.cuModuleUnload(st->cu.sv_mod);
     if (st->cu.l3_mod) st->cu.cuModuleUnload(st->cu.l3_mod);
     st->cu.sv_mod = st->cu.l3_mod = NULL;
@@ -1033,7 +1034,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
         rt_cgraph_shutdown_all(st);
     }
     rt_llama3_close_all(st);
-    if (!st->cu.loaded && rt_serving_daemon_paths()) rt_safetensors_teardown(st);
+    if (!st->cu.loaded) rt_safetensors_teardown(st);
     ht_shutdown(st);
     rt_plans_free_all(st);
     rt_wpack_release_state(st);
@@ -1077,7 +1078,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
         st->cu.vit_prior_teardown = st->cu.sampling_teardown;
         st->cu.sampling_teardown = rt_cuda_vit_chain_teardown;
     }
-    if (st->cu.loaded && (rt_serving_daemon_paths() || st->cu.l3_mod || st->cu.sv_mod)) {
+    if (st->cu.loaded) {
         st->cu.serve_prior_teardown = st->cu.sampling_teardown;
         st->cu.sampling_teardown = rt_serving_teardown;
     }
@@ -1108,6 +1109,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_cuda_mxfp4_shutdown(st);
     rt_jba_shutdown(st);
     rt_cuda_shutdown(st);
+    rt_pg_cleanup_session(st); /* sweep any session files registered during async_ckpt teardown */
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
     rt_host_pool_drain(st);
@@ -4209,10 +4211,10 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
                                char *payload, size_t psz, char *big_payload, size_t bpsz,
                                char *errcode, char *errbuf, size_t errsz) {
     if (rt_is_big_ext_verb(verb)) {
-        bool path_verb = strncmp(verb, "SAFETENSORS_", 12) == 0 || strncmp(verb, "LLAMA3_", 7) == 0;
-        if (path_verb && !rt_serving_daemon_paths()) {
+        bool daemon_only = strncmp(verb, "LLAMA3_", 7) == 0;
+        if (daemon_only && !rt_serving_daemon_paths()) {
             strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "safetensors and native Llama-3 engine require the daemon");
+            snprintf(errbuf, errsz, "native Llama-3 engine requires the daemon");
             return -1;
         }
         int dr = rt_safetensors_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);

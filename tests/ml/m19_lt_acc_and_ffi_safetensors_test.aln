@@ -1,0 +1,503 @@
+;;; tests/ml/m19_lt_acc_and_ffi_safetensors_test.aln -- Verifies LT_GEMM_ACC / LT_GEMM_ACC_PREPARE
+;;; (beta=1.0 accumulating cuBLASLt GEMM via both in-process FFI and lib/ml/cuda_cublaslt.aln daemon
+;;; RPC wrappers, out-of-place & in-place, epilogues, and >4 simultaneous live multi-shape CUDA Graphs)
+;;; and in-process FFI SAFETENSORS_OPEN / SAFETENSORS_LOAD / SAFETENSORS_CLOSE with per-owner cleanup.
+;;;
+;;; Build and run (works on both CPU-only hosts and live CUDA GPUs):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m19_lt_acc_and_ffi_safetensors_test.aln \
+;;;     --link-exe /tmp/m19_test --link-lib alien_ml_rt --link-dir ext/ml/build
+;;;   LD_LIBRARY_PATH=ext/ml/build /tmp/m19_test
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.rt_ffi_gpu :as fg)
+(import ml.runtime :as rt)
+(import ml.cuda_cublaslt :as lt)
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+
+;; Reads an environment variable directly via libc getenv (fork-free and --link-exe safe).
+(def- env-str ((name str)) -> str !ffi
+  (let ((p (c-getenv name)))
+    (if (fx= p 0)
+      ""
+      (let ((s (ffi-read-cstr p 4096)))
+        (if (null s) "" s)))))
+
+;; Unwraps an ('ok . val) pair or aborts with context.
+(def- ok! ((ctx str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "m19_test: " ctx ": " (str (cdr r))))))
+
+;; Asserts that an RPC result is ('err . msg) and optionally matches substr.
+(def- expect-err! ((ctx str) (r (pair sym any)) (substr str)) -> bool
+  (cond
+    ((not (eq (car r) 'err))
+     (error (cat "m19_test: expected error for " ctx ", got ok: " (str (cdr r)))))
+    ((and (fx> (len substr) 0) (not (s/contains (str (cdr r)) substr)))
+     (error (cat "m19_test: error for " ctx " missing '" substr "': " (str (cdr r)))))
+    (t t)))
+
+;; Returns absolute value of f64.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Asserts |got - want| < tol.
+(def- assert-close ((lbl str) (got f64) (want f64) (tol f64)) -> bool
+  (if (f64< (fabs (f64- got want)) tol)
+    t
+    (error (cat "m19_test FAIL [" lbl "]: got=" (str got) " want=" (str want) " tol=" (str tol)))))
+
+;; Reference tanh-approximated GELU matching cuBLASLt GELU epilogue.
+(def- gelu-tanh-ref ((x f64)) -> f64 (mp/gelu-tanh x))
+
+;; Executes an FFI command and parses its leading integer token.
+(def- cmd-int! ((ctx fg/FfiGpuCtx) (cmd str)) -> i64 (!ffi !io)
+  (let* ((rep (s/trim (ok! cmd (fg/ffi-gpu-cmd ctx cmd))))
+         (tok (car (s/split-char rep " ")))
+         (v (s/parse-int-strict tok)))
+    (if (null v) (error (cat "m19_test: expected int from " cmd ", got '" rep "'")) v)))
+
+;; Uploads a list of f64 values as an f32 tensor handle via FFI.
+(def- upload-f32! ((ctx fg/FfiGpuCtx) (xs (list f64))) -> i64 !ffi
+  (let* ((n (length xs))
+         (fv (f32-vec-from-list xs)))
+    (ok! "upload f32" (fg/ffi-gpu-upload-new! ctx "f32" n (bytes-from-tvec fv 0 n)))))
+
+;; Uploads n copies of val as an f32 tensor handle via FFI.
+(def- upload-fill-f32! ((ctx fg/FfiGpuCtx) (n i64) (val f64)) -> i64 !ffi
+  (let ((fv (f32-vec-make n val)))
+    (ok! "upload fill f32" (fg/ffi-gpu-upload-new! ctx "f32" n (bytes-from-tvec fv 0 n)))))
+
+;; Downloads n f32 values from an FFI handle.
+(def- download-f32! ((ctx fg/FfiGpuCtx) (h i64) (n i64)) -> f32-vec !ffi
+  (bytes-to-f32-vec (ok! "download f32" (fg/ffi-gpu-download-raw! ctx h)) 0 n))
+
+;; Checks each element of f32-vec against a reference list within tol.
+(def- check-vec-close! ((lbl str) (got f32-vec) (want (list f64)) (i i64) (tol f64)) -> bool
+  (if (null want)
+    t
+    (progn
+      (assert-close (cat lbl "[" (str i) "]") (f32-vec-ref got i) (car want) tol)
+      (check-vec-close! lbl got (cdr want) (fx+ i 1) tol))))
+
+;; Frees a list of FFI handles.
+(def- ffi-free-all! ((ctx fg/FfiGpuCtx) (hs (list i64))) -> bool !ffi
+  (if (null hs)
+    t
+    (progn
+      (ok! "ffi free" (fg/ffi-gpu-free! ctx (car hs)))
+      (ffi-free-all! ctx (cdr hs)))))
+
+;; Frees a list of daemon handles.
+(def- rt-free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (ok! "rt free" (rt/rt-free sess (car hs)))
+      (rt-free-all! sess (cdr hs)))))
+
+;; Returns t when a physical NVIDIA device node is present on this host.
+(def- cuda-device-present-p () -> bool !fs-ro
+  (sh/exists-p "/dev/nvidiactl"))
+
+;; Returns t when ALIEN_ML_REQUIRE_CUDA=1 is set in the environment.
+(def- require-cuda-p () -> bool !ffi
+  (equal (env-str "ALIEN_ML_REQUIRE_CUDA") "1"))
+
+;; Resolves the alien-ml-rt daemon binary path, building into tmp if needed.
+(def- resolve-rt-bin! ((tmp str)) -> str (!ffi !fs !fs-ro !exec)
+  (let* ((e1 (env-str "ALIEN_ML_RT_BIN"))
+         (e2 (env-str "ALIEN_ML_RT")))
+    (cond
+      ((and (fx> (len e1) 0) (sh/exec-p e1)) e1)
+      ((and (fx> (len e2) 0) (sh/exec-p e2)) e2)
+      ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
+      (t (ok! "build daemon" (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil))))))
+
+;; Encodes a single F32 [2,3] tensor into a valid safetensors binary blob.
+(def- make-min-safetensors ((raw-w str)) -> str
+  (let* ((hdr "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]}}")
+         ((sb !strbuf) (strbuf-new (fx+ 8 (fx+ (len hdr) (len raw-w)))))
+         ((s1 !strbuf) (strbuf-push-u32! sb (len hdr)))
+         ((s2 !strbuf) (strbuf-push-u32! s1 0))
+         ((s3 !strbuf) (strbuf-push-str! s2 hdr))
+         ((s4 !strbuf) (strbuf-push-str! s3 raw-w)))
+    (strbuf-to-str s4)))
+
+;; Tests in-process FFI SAFETENSORS_OPEN/LOAD/CLOSE and per-owner RtState cleanup on CPU or GPU.
+(def- test-ffi-safetensors! () -> bool (!ffi !io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir
+    "m19_ffi_st"
+    (lambda (tmp)
+      (let* ((path (sh/path-join tmp "weights.safetensors"))
+             (vals (list 1.25 -2.5 3.75 4.0 5.5 -6.25))
+             (fv (f32-vec-from-list vals))
+             (raw-w (bytes-from-tvec fv 0 6))
+             (st-bytes (make-min-safetensors raw-w))
+             (_wf (write-file path st-bytes))
+             (st-backend (if (cuda-device-present-p) "cuda" "cpu"))
+             (c1 (ok! "open c1" (fg/ffi-gpu-open st-backend 0 2)))
+             (c2 (ok! "open c2" (fg/ffi-gpu-open st-backend 0 2))))
+        ;; Create a real file at a relative/traversal path and verify PathGuard rejects it in FFI mode.
+        (let* ((rel-path "m19_ffi_rel_probe.safetensors")
+               (_wrel (write-file rel-path st-bytes))
+               (_erel (expect-err! "ffi existing relative path" (fg/ffi-gpu-cmd c1 (cat "SAFETENSORS_OPEN " rel-path)) "ERR_"))
+               (_etrav (expect-err! "ffi traversal path" (fg/ffi-gpu-cmd c1 (cat "SAFETENSORS_OPEN ../" rel-path)) "ERR_"))
+               (_rmrel (sys-unlink rel-path)))
+          _rmrel)
+        (let* ((fid1 (cmd-int! c1 (cat "SAFETENSORS_OPEN " path)))
+               (fid2 (cmd-int! c2 (cat "SAFETENSORS_OPEN " path)))
+               (h1 (cmd-int! c1 (cat "SAFETENSORS_LOAD " (str fid1) " w f32")))
+               (h2 (cmd-int! c2 (cat "SAFETENSORS_LOAD " (str fid2) " w f32")))
+               (g1 (download-f32! c1 h1 6))
+               (g2 (download-f32! c2 h2 6)))
+          (check-vec-close! "ffi-st-c1" g1 vals 0 1.0e-5)
+          (check-vec-close! "ffi-st-c2" g2 vals 0 1.0e-5)
+          (ok! "free h1" (fg/ffi-gpu-free! c1 h1))
+          (if (not (fx= (fg/ffi-gpu-active-handles c1) 0))
+            (error "m19_test: leaked handle in c1")
+            t)
+          ;; Close c1 while c2's file stays open (proves per-RtState owner isolation).
+          (ok! "close c1" (fg/ffi-gpu-close c1))
+          (let* ((h2b (cmd-int! c2 (cat "SAFETENSORS_LOAD " (str fid2) " w f32")))
+                 (g2b (download-f32! c2 h2b 6)))
+            (check-vec-close! "ffi-st-c2-after-c1-close" g2b vals 0 1.0e-5)
+            (ffi-free-all! c2 (list h2 h2b))
+            (if (not (fx= (fg/ffi-gpu-active-handles c2) 0))
+              (error "m19_test: leaked handle in c2")
+              t)
+            (ok! "st-close c2" (fg/ffi-gpu-cmd c2 (cat "SAFETENSORS_CLOSE " (str fid2))))
+            (ok! "close c2" (fg/ffi-gpu-close c2))
+            (print "  [PASS] FFI SAFETENSORS_OPEN/LOAD/CLOSE + per-owner RtState cleanup")
+            t))))))
+
+;; Wraps rt-bin in a temporary launcher inside tmp so --link-exe spawns forward env vars cleanly.
+(def- make-rt-launcher! ((tmp str) (rt-bin str)) -> str (!ffi !fs !exec)
+  (let* ((ld (env-str "LD_LIBRARY_PATH"))
+         (cvd (env-str "CUDA_VISIBLE_DEVICES"))
+         (ltl (env-str "ALIEN_ML_CUBLASLT_LIB"))
+         (scr (env-str "ALIEN_ML_LT_TUNE_SCRATCH_MB")))
+    (if (and (fx= (len ld) 0) (fx= (len cvd) 0) (fx= (len ltl) 0) (fx= (len scr) 0))
+      rt-bin
+      (let* ((wrap (sh/path-join tmp "rt_wrap.sh"))
+             (lines (list "#!/bin/sh"
+                          (if (fx> (len ld) 0) (cat "export LD_LIBRARY_PATH='" (s/replace-all ld "'" "'\"'\"'") "'") "")
+                          (if (fx> (len cvd) 0) (cat "export CUDA_VISIBLE_DEVICES='" (s/replace-all cvd "'" "'\"'\"'") "'") "")
+                          (if (fx> (len ltl) 0) (cat "export ALIEN_ML_CUBLASLT_LIB='" (s/replace-all ltl "'" "'\"'\"'") "'") "")
+                          (if (fx> (len scr) 0) (cat "export ALIEN_ML_LT_TUNE_SCRATCH_MB='" (s/replace-all scr "'" "'\"'\"'") "'") "")
+                          (cat "exec '" (s/replace-all rt-bin "'" "'\"'\"'") "' \"$@\""))))
+        (write-file wrap (cat (string-join lines "\n") "\n"))
+        (sys-exec (list "chmod" "+x" wrap) "")
+        wrap))))
+
+;; Tests relative same-leaf SAVE/OPEN per-owner PathGuard isolation (2 -> 1 -> 0 cleanup on stop).
+(def- test-daemon-pathguard-same-leaf! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((s1 (ok! "pg start s1" (rt/rt-start rt-bin "cpu")))
+         (s2 (ok! "pg start s2" (rt/rt-start rt-bin "cpu")))
+         (d1 (rt/rtsession-dir s1))
+         (d2 (rt/rtsession-dir s2))
+         (f1 (sh/path-join d1 "same.safetensors"))
+         (f2 (sh/path-join d2 "same.safetensors"))
+         (h1 (ok! "pg up s1" (rt/rt-upload-f32 s1 (f32-vec-from-list (list 1.5 -2.5 3.5 4.5)))))
+         (h2 (ok! "pg up s2" (rt/rt-upload-f32 s2 (f32-vec-from-list (list 10.0 20.0 30.0 40.0)))))
+         (w1 (ok! "pg save begin s1" (rt/rt-rpc s1 "SAFETENSORS_SAVE_BEGIN same.safetensors")))
+         (w2 (ok! "pg save begin s2" (rt/rt-rpc s2 "SAFETENSORS_SAVE_BEGIN same.safetensors"))))
+    (ok! "pg save add s1" (rt/rt-rpc s1 (cat "SAFETENSORS_SAVE_ADD " w1 " w:2x2 " (str h1))))
+    (ok! "pg save add s2" (rt/rt-rpc s2 (cat "SAFETENSORS_SAVE_ADD " w2 " w:2x2 " (str h2))))
+    (ok! "pg save commit s1" (rt/rt-rpc s1 (cat "SAFETENSORS_SAVE_COMMIT " w1)))
+    (ok! "pg save commit s2" (rt/rt-rpc s2 (cat "SAFETENSORS_SAVE_COMMIT " w2)))
+    (if (not (and (sh/file-p f1) (sh/file-p f2)))
+      (error "m19_test: PathGuard same-leaf files missing after SAVE_COMMIT (expected 2)")
+      t)
+    ;; Stop s1: 2 -> 1 (f1 removed, f2 stays intact and readable via relative OPEN on s2).
+    (rt-free-all! s1 (list h1))
+    (ok! "pg stop s1" (rt/rt-stop s1))
+    (if (or (sh/file-p f1) (not (sh/file-p f2)))
+      (error "m19_test: PathGuard per-owner cleanup failed on s1 stop (expected 2 -> 1)")
+      t)
+    (let* ((open2 (ok! "pg open s2" (rt/rt-rpc s2 "SAFETENSORS_OPEN same.safetensors")))
+           (fid2 (car (s/split-ws open2)))
+           (lh2 (ok! "pg load s2" (rt/rt-rpc-i64 s2 (cat "SAFETENSORS_LOAD " fid2 " w f32") "pg-load")))
+           (got2 (ok! "pg dl s2" (rt/rt-download-f32 s2 lh2))))
+      (check-vec-close! "pg-s2-same-leaf" got2 (list 10.0 20.0 30.0 40.0) 0 1.0e-5)
+      (ok! "pg close s2" (rt/rt-rpc s2 (cat "SAFETENSORS_CLOSE " fid2)))
+      (rt-free-all! s2 (list h2 lh2)))
+    ;; Stop s2: 1 -> 0 (f2 removed cleanly).
+    (ok! "pg stop s2" (rt/rt-stop s2))
+    (if (sh/file-p f2)
+      (error "m19_test: PathGuard per-owner cleanup failed on s2 stop (expected 1 -> 0)")
+      t)
+    (print "  [PASS] relative same-leaf SAVE/OPEN per-owner PathGuard isolation (2 -> 1 -> 0)")
+    t))
+
+;; Tests lib/ml/cuda_cublaslt.aln lt-gemm-acc* daemon RPC wrappers on CPU (fail-closed) and GPU (parity).
+(def- test-daemon-lt-acc! () -> bool (!ffi !io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir
+    "m19_daemon_lt_acc"
+    (lambda (tmp)
+      (let* ((rt-bin (make-rt-launcher! tmp (resolve-rt-bin! tmp)))
+             (_pg (test-daemon-pathguard-same-leaf! rt-bin))
+             ;; 1. CPU daemon: wrapper epilogue validation and clean ERR_UNSUPPORTED on CPU.
+             (cpu (ok! "start cpu daemon" (rt/rt-start rt-bin "cpu")))
+             (ca (ok! "cpu up a" (rt/rt-upload-f32 cpu (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))))
+             (cb (ok! "cpu up b" (rt/rt-upload-f32 cpu (f32-vec-from-list (list 5.0 6.0 7.0 8.0)))))
+             (cc (ok! "cpu up c" (rt/rt-upload-f32 cpu (f32-vec-from-list (list 1.0 1.0 1.0 1.0)))))
+             (cd (ok! "cpu up d" (rt/rt-upload-f32 cpu (f32-vec-make 4 0.0)))))
+        (expect-err! "lt-gemm-acc-prepare! bad ep"
+                     (lt/lt-gemm-acc-prepare! cpu "bgradb" ca cb cc cd 2 2 2 nil t 0) "invalid forward epilogue")
+        (expect-err! "lt-gemm-acc! cpu unsupported"
+                     (lt/lt-gemm-acc! cpu ca cb cc cd 2 2 2 nil t) "ERR_UNSUPPORTED")
+        (rt-free-all! cpu (list ca cb cc cd))
+        (ok! "stop cpu daemon" (rt/rt-stop cpu))
+        (print "  [PASS] lib/ml/cuda_cublaslt.aln lt-gemm-acc* CPU fail-closed checks")
+        ;; 2. Live CUDA daemon when GPU present (or ALIEN_ML_REQUIRE_CUDA=1).
+        (if (and (not (cuda-device-present-p)) (not (require-cuda-p)))
+          (progn
+            (print "  [SKIP] daemon lt-gemm-acc* CUDA parity (no /dev/nvidiactl)")
+            t)
+          (let* ((gpu (ok! "start cuda daemon" (rt/rt-start rt-bin "cuda")))
+                 (ha (ok! "up a" (rt/rt-upload-f32 gpu (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))))
+                 (hb (ok! "up b" (rt/rt-upload-f32 gpu (f32-vec-from-list (list 5.0 6.0 7.0 8.0)))))
+                 ;; A @ B^T = [17, 23, 39, 53]; C = [-20, 20, -45, 40]; bias = [1, 2]
+                 (hc (ok! "up c" (rt/rt-upload-f32 gpu (f32-vec-from-list (list -20.0 20.0 -45.0 40.0)))))
+                 (hd (ok! "up d" (rt/rt-upload-f32 gpu (f32-vec-make 4 0.0))))
+                 (hbias (ok! "up bias" (rt/rt-upload-f32 gpu (f32-vec-from-list (list 1.0 2.0))))))
+            (expect-err! "gpu lt-gemm-acc-prepare! bad ep"
+                         (lt/lt-gemm-acc-prepare! gpu "bgradb" ha hb hc hd 2 2 2 nil t 0) "invalid forward epilogue")
+            (ok! "prep none" (lt/lt-gemm-acc-prepare! gpu "none" ha hb hc hd 2 2 2 nil t 0))
+            (ok! "run none" (lt/lt-gemm-acc! gpu ha hb hc hd 2 2 2 nil t))
+            (check-vec-close! "daemon-acc-none" (ok! "dl none" (rt/rt-download-f32 gpu hd))
+                              (list -3.0 43.0 -6.0 93.0) 0 1.0e-3)
+            (ok! "prep bias" (lt/lt-gemm-acc-prepare! gpu "bias" ha hb hc hd 2 2 2 nil t hbias))
+            (ok! "run bias" (lt/lt-gemm-acc-bias! gpu ha hb hc hd 2 2 2 nil t hbias))
+            (check-vec-close! "daemon-acc-bias" (ok! "dl bias" (rt/rt-download-f32 gpu hd))
+                              (list -2.0 45.0 -5.0 95.0) 0 1.0e-3)
+            (ok! "prep relu_bias" (lt/lt-gemm-acc-prepare! gpu "relu_bias" ha hb hc hd 2 2 2 nil t hbias))
+            (ok! "run relu_bias" (lt/lt-gemm-acc-bias-relu! gpu ha hb hc hd 2 2 2 nil t hbias))
+            (check-vec-close! "daemon-acc-relu-bias" (ok! "dl relu" (rt/rt-download-f32 gpu hd))
+                              (list 0.0 45.0 0.0 95.0) 0 1.0e-3)
+            (ok! "prep gelu_bias" (lt/lt-gemm-acc-prepare! gpu "gelu_bias" ha hb hc hd 2 2 2 nil t hbias))
+            (ok! "run gelu_bias" (lt/lt-gemm-acc-bias-gelu! gpu ha hb hc hd 2 2 2 nil t hbias))
+            (check-vec-close! "daemon-acc-gelu-bias" (ok! "dl gelu" (rt/rt-download-f32 gpu hd))
+                              (list (gelu-tanh-ref -2.0) (gelu-tanh-ref 45.0)
+                                    (gelu-tanh-ref -5.0) (gelu-tanh-ref 95.0)) 0 1.0e-2)
+            (rt-free-all! gpu (list ha hb hc hd hbias))
+            (ok! "stop cuda daemon" (rt/rt-stop gpu))
+            (print "  [PASS] lib/ml/cuda_cublaslt.aln lt-gemm-acc* live CUDA daemon parity")
+            t))))))
+
+;; Captures one CUDA Graph for an [sz, sz] @ [sz, sz] + C LT_GEMM_ACC shape, returning (gid sz ha hb hc hd).
+(def- capture-one-shape-graph! ((ctx fg/FfiGpuCtx) (sz i64)) -> (list i64) (!ffi !io)
+  (let* ((n (fx* sz sz))
+         (ha (upload-fill-f32! ctx n 1.0))
+         (hb (upload-fill-f32! ctx n 1.0))
+         (hc (upload-fill-f32! ctx n 2.0))
+         (hd (cmd-int! ctx (cat "ALLOC f32 " (str n) " UNINIT")))
+         (s (str sz))
+         (_p (ok! (cat "prep shape " s)
+                  (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC_PREPARE" "none"
+                                                         (str ha) (str hb) (str hc) (str hd)
+                                                         s s s "0" "1" "0") " "))))
+         (_b (ok! (cat "cg begin " s) (fg/ffi-gpu-cgraph-begin! ctx)))
+         (_r (ok! (cat "cg acc " s)
+                  (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC" "none"
+                                                         (str ha) (str hb) (str hc) (str hd)
+                                                         s s s "0" "1" "0") " "))))
+         (gid (ok! (cat "cg end " s) (fg/ffi-gpu-cgraph-end! ctx))))
+    (list gid sz ha hb hc hd)))
+
+;; Captures graphs for all shapes while keeping every earlier graph live simultaneously.
+(def- capture-multi-shapes! ((ctx fg/FfiGpuCtx) (sizes (list i64)) (acc (list (list i64))))
+  -> (list (list i64)) (!ffi !io)
+  (if (null sizes)
+    (reverse acc)
+    (capture-multi-shapes! ctx (cdr sizes) (cons (capture-one-shape-graph! ctx (car sizes)) acc))))
+
+;; Launches and verifies all simultaneously live multi-shape CUDA Graphs while every handle remains live.
+(def- verify-multi-graphs! ((ctx fg/FfiGpuCtx) (graphs (list (list i64)))) -> bool (!ffi !io)
+  (if (null graphs)
+    t
+    (let* ((g (car graphs))
+           (gid (at g 0))
+           (sz (at g 1))
+           (hd (at g 5))
+           (n (fx* sz sz))
+           (want (f64+ (f64 sz) 2.0)))
+      (ok! (cat "launch shape " (str sz)) (fg/ffi-gpu-cgraph-launch! ctx gid))
+      (ok! "sync shape" (fg/ffi-gpu-sync! ctx))
+      (let ((got (download-f32! ctx hd n)))
+        (assert-close (cat "mg[" (str sz) "][0]") (f32-vec-ref got 0) want 1.0e-2)
+        (assert-close (cat "mg[" (str sz) "][last]") (f32-vec-ref got (fx- n 1)) want 1.0e-2))
+      (verify-multi-graphs! ctx (cdr graphs)))))
+
+;; Frees all captured multi-shape CUDA Graphs first, then their tensor handles.
+(def- free-multi-graphs! ((ctx fg/FfiGpuCtx) (graphs (list (list i64)))) -> bool (!ffi !io)
+  (if (null graphs)
+    t
+    (let* ((g (car graphs))
+           (gid (at g 0))
+           (sz (at g 1)))
+      (ok! (cat "free graph " (str sz)) (fg/ffi-gpu-cgraph-free! ctx gid))
+      (free-multi-graphs! ctx (cdr graphs)))))
+
+(def- free-multi-handles! ((ctx fg/FfiGpuCtx) (graphs (list (list i64)))) -> bool !ffi
+  (if (null graphs)
+    t
+    (let* ((g (car graphs))
+           (ha (at g 2))
+           (hb (at g 3))
+           (hc (at g 4))
+           (hd (at g 5)))
+      (ffi-free-all! ctx (list ha hb hc hd))
+      (free-multi-handles! ctx (cdr graphs)))))
+
+;; Extracts an i64 key=val field from a space-separated INFO payload (fails closed if missing/malformed).
+(def- info-kv-i64 ((toks (list str)) (prefix str)) -> i64
+  (cond
+    ((null toks) (error (cat "m19_test: missing INFO field " prefix)))
+    ((s/starts-with (car toks) prefix)
+     (let* ((raw (sub (car toks) (len prefix) (len (car toks))))
+            (v (s/parse-int-strict raw)))
+       (if (null v) (error (cat "m19_test: malformed INFO int for " prefix raw)) v)))
+    (t (info-kv-i64 (cdr toks) prefix))))
+
+(def- ffi-info-i64! ((ctx fg/FfiGpuCtx) (key str)) -> i64 (!ffi !io)
+  (let ((line (ok! "INFO" (fg/ffi-gpu-cmd ctx "INFO"))))
+    (info-kv-i64 (s/split-ws line) (cat key "="))))
+
+;; Captures n classic GEMM_INTO (ta=1) CUDA Graphs simultaneously (each leases a 32 MiB workspace).
+(def- capture-classic-gemm-graphs! ((ctx fg/FfiGpuCtx) (ha i64) (hb i64) (hc i64)
+                                    (i i64) (n i64) (acc (list i64))) -> (list i64) (!ffi !io)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((_b (ok! "cg classic begin" (fg/ffi-gpu-cgraph-begin! ctx)))
+           (_r (ok! "cg classic gemm"
+                    (fg/ffi-gpu-cmd ctx (string-join (list "GEMM_INTO" (str ha) (str hb) (str hc)
+                                                           "64" "64" "64" "1" "0") " "))))
+           (gid (ok! "cg classic end" (fg/ffi-gpu-cgraph-end! ctx))))
+      (capture-classic-gemm-graphs! ctx ha hb hc (fx+ i 1) n (cons gid acc)))))
+
+(def- launch-gid-list! ((ctx fg/FfiGpuCtx) (gids (list i64))) -> bool (!ffi !io)
+  (if (null gids)
+    t
+    (progn
+      (ok! "cg classic launch" (fg/ffi-gpu-cgraph-launch! ctx (car gids)))
+      (launch-gid-list! ctx (cdr gids)))))
+
+(def- free-gid-list! ((ctx fg/FfiGpuCtx) (gids (list i64))) -> bool (!ffi !io)
+  (if (null gids)
+    t
+    (progn
+      (ok! "cg classic free" (fg/ffi-gpu-cgraph-free! ctx (car gids)))
+      (free-gid-list! ctx (cdr gids)))))
+
+;; Verifies 20 simultaneously live classic GEMM_INTO (ta=1) CUDA Graphs lease >=16 lazy 32 MiB workspaces
+;; (>= +500 MiB VRAM) and CGRAPH_FREE reclaims >= 500 MiB back down to the 4-reserve bank.
+;; Note: 64x64x64 ta=1 is intentionally not pre-cached in cuBLASLt plain_entries so capture routes
+;; through classic cuBLAS (cublasSetWorkspace_v2 -> rt_cublaslt_classic_graph_workspace).
+(def- test-20-classic-graph-lease-reclaim! ((ctx fg/FfiGpuCtx)) -> bool (!ffi !io)
+  (let* ((ha (upload-fill-f32! ctx 4096 1.0))
+         (hb (upload-fill-f32! ctx 4096 1.0))
+         (hc (cmd-int! ctx "ALLOC f32 4096 UNINIT"))
+         (allocs0 (ffi-info-i64! ctx "cuda_allocs"))
+         (vram0 (ffi-info-i64! ctx "vram_free"))
+         (gids (capture-classic-gemm-graphs! ctx ha hb hc 0 20 nil))
+         (allocs1 (ffi-info-i64! ctx "cuda_allocs"))
+         (vram1 (ffi-info-i64! ctx "vram_free"))
+         (_l (launch-gid-list! ctx gids))
+         (_sl (ok! "sync 20 classic" (fg/ffi-gpu-sync! ctx)))
+         (got (download-f32! ctx hc 4096))
+         (_chk0 (assert-close "classic20[0]" (f32-vec-ref got 0) 64.0 1.0e-2))
+         (_chk1 (assert-close "classic20[last]" (f32-vec-ref got 4095) 64.0 1.0e-2))
+         (_f (free-gid-list! ctx gids))
+         (vram2 (ffi-info-i64! ctx "vram_free"))
+         (_fr (ffi-free-all! ctx (list ha hb hc))))
+    (if (fx< (fx- allocs1 allocs0) 16)
+      (error (cat "m19_test: expected >=16 lazy workspace allocs for 20 live classic GEMM graphs, got "
+                  (str (fx- allocs1 allocs0))))
+      t)
+    (if (fx< (fx- vram0 vram1) 524288000)
+      (error (cat "m19_test: expected >=500 MiB VRAM leased for 20 live classic GEMM graphs, got "
+                  (str (fx/ (fx- vram0 vram1) 1048576)) " MiB"))
+      t)
+    (if (fx< (fx- vram2 vram1) 524288000)
+      (error (cat "m19_test: expected >=500 MiB VRAM reclaimed after freeing 20 live classic GEMM graphs, got "
+                  (str (fx/ (fx- vram2 vram1) 1048576)) " MiB"))
+      t)
+    (print (cat "  [PASS] 20 live classic GEMM_INTO graphs leased +" (str (fx- allocs1 allocs0))
+                " workspaces (-" (str (fx/ (fx- vram0 vram1) 1048576)) " MiB) and reclaimed +"
+                (str (fx/ (fx- vram2 vram1) 1048576)) " MiB on CGRAPH_FREE"))
+    t))
+
+;; Tests FFI LT_GEMM_ACC / LT_GEMM_ACC_PREPARE (epilogues, in-place CGraph, and 20 simultaneous live graphs).
+(def- test-lt-gemm-acc! () -> bool (!ffi !io !fs-ro !exec)
+  (if (and (not (cuda-device-present-p)) (not (require-cuda-p)))
+    (progn
+      (print "  [SKIP] FFI LT_GEMM_ACC & >=20 multi-shape CUDA Graphs (no /dev/nvidiactl)")
+      t)
+    (let ((ctx (ok! "open cuda" (fg/ffi-gpu-open "cuda" 0 2))))
+      (if (not (fg/ffi-gpu-is-cuda ctx))
+        (progn
+          (fg/ffi-gpu-close ctx)
+          (error "m19_test: /dev/nvidiactl present but ffi-gpu-open cuda did not attach CUDA"))
+        (let* (;; A[2, 2] = [[1, 2], [3, 4]], B[2, 2] = [[5, 6], [7, 8]] (tb=1 => B^T = [[5,7],[6,8]])
+               ;; A @ B^T = [[17, 23], [39, 53]]; C = [[-20, 20], [-45, 40]]; bias = [1, 2]
+               (ha (upload-f32! ctx (list 1.0 2.0 3.0 4.0)))
+               (hb (upload-f32! ctx (list 5.0 6.0 7.0 8.0)))
+               (hc (upload-f32! ctx (list -20.0 20.0 -45.0 40.0)))
+               (hd (cmd-int! ctx "ALLOC f32 4 UNINIT"))
+               (hbias (upload-f32! ctx (list 1.0 2.0)))
+               ;; 1. Out-of-place LT_GEMM_ACC none: D = A @ B^T + C = [-3, 43, -6, 93]
+               (_p1 (ok! "prep none" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC_PREPARE" "none" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" "0") " "))))
+               (_r1 (ok! "run none" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC" "none" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" "0") " "))))
+               (_c1 (check-vec-close! "lt_acc_none_oop" (download-f32! ctx hd 4) (list -3.0 43.0 -6.0 93.0) 0 1.0e-3))
+               ;; 2. Out-of-place LT_GEMM_ACC bias: D = A @ B^T + C + bias = [-2, 45, -5, 95]
+               (_p2 (ok! "prep bias" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC_PREPARE" "bias" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" (str hbias)) " "))))
+               (_r2 (ok! "run bias" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC" "bias" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" (str hbias)) " "))))
+               (_c2 (check-vec-close! "lt_acc_bias_oop" (download-f32! ctx hd 4) (list -2.0 45.0 -5.0 95.0) 0 1.0e-3))
+               ;; 3. Out-of-place LT_GEMM_ACC relu_bias: D = relu([-2, 45, -5, 95]) = [0, 45, 0, 95]
+               (_p3 (ok! "prep relu_bias" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC_PREPARE" "relu_bias" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" (str hbias)) " "))))
+               (_r3 (ok! "run relu_bias" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC" "relu_bias" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" (str hbias)) " "))))
+               (_c3 (check-vec-close! "lt_acc_relu_bias_oop" (download-f32! ctx hd 4) (list 0.0 45.0 0.0 95.0) 0 1.0e-3))
+               ;; 4. Out-of-place LT_GEMM_ACC gelu_bias
+               (_p4 (ok! "prep gelu_bias" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC_PREPARE" "gelu_bias" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" (str hbias)) " "))))
+               (_r4 (ok! "run gelu_bias" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC" "gelu_bias" (str ha) (str hb) (str hc) (str hd) "2" "2" "2" "0" "1" (str hbias)) " "))))
+               (_c4 (check-vec-close! "lt_acc_gelu_bias_oop" (download-f32! ctx hd 4)
+                                      (list (gelu-tanh-ref -2.0) (gelu-tanh-ref 45.0)
+                                            (gelu-tanh-ref -5.0) (gelu-tanh-ref 95.0)) 0 1.0e-2))
+               ;; 5. In-place LT_GEMM_ACC bias inside a CUDA Graph: C += A @ B^T + bias twice.
+               (hc-ip (upload-f32! ctx (list 10.0 20.0 30.0 40.0)))
+               (_cb (ok! "cg begin" (fg/ffi-gpu-cgraph-begin! ctx)))
+               (_cg1 (ok! "cg acc" (fg/ffi-gpu-cmd ctx (string-join (list "LT_GEMM_ACC" "bias" (str ha) (str hb) (str hc-ip) (str hc-ip) "2" "2" "2" "0" "1" (str hbias)) " "))))
+               (gid (ok! "cg end" (fg/ffi-gpu-cgraph-end! ctx)))
+               (_l1 (ok! "cg launch 1" (fg/ffi-gpu-cgraph-launch! ctx gid)))
+               (_l2 (ok! "cg launch 2" (fg/ffi-gpu-cgraph-launch! ctx gid)))
+               (_sy (ok! "sync" (fg/ffi-gpu-sync! ctx)))
+               ;; After 2 launches: [10,20,30,40] + 2*[18,25,40,55] = [46, 70, 110, 150]
+               (_c5 (check-vec-close! "lt_acc_bias_inplace_cgraph" (download-f32! ctx hc-ip 4)
+                                      (list 46.0 70.0 110.0 150.0) 0 1.0e-3))
+               (_fg (ok! "cg free" (fg/ffi-gpu-cgraph-free! ctx gid)))
+               (_fr (ffi-free-all! ctx (list ha hb hc hd hbias hc-ip)))
+               ;; 6. Capture and replay 20 (>=20, no 16-graph cap) simultaneously live multi-shape CUDA Graphs.
+               (graphs (capture-multi-shapes! ctx
+                         (list 2 3 4 5 6 7 8 9 10 12 14 16 18 20 24 28 32 40 48 64) nil))
+               (_mg1 (verify-multi-graphs! ctx graphs))
+               (_mg2 (free-multi-graphs! ctx graphs))
+               (_mg3 (free-multi-handles! ctx graphs))
+               ;; 7. Capture 20 live classic GEMM_INTO (ta=1) graphs and verify real >=500 MiB lease & reclaim.
+               (_cl20 (test-20-classic-graph-lease-reclaim! ctx)))
+          (if (not (fx= (fg/ffi-gpu-active-handles ctx) 0))
+            (error (cat "m19_test: leaked handles in CUDA FFI ctx: " (str (fg/ffi-gpu-active-handles ctx))))
+            t)
+          (ok! "close" (fg/ffi-gpu-close ctx))
+          (print "  [PASS] FFI LT_GEMM_ACC / LT_GEMM_ACC_PREPARE (epilogues, in-place CGraph, 20 live multi-shape graphs)")
+          t)))))
+
+;; Runs all M19 tests (daemon tests before in-process CUDA init, then FFI safetensors & LT_GEMM_ACC).
+(def main () -> i64 (!ffi !io !fs !fs-ro !net !exec !try)
+  (print "=== M19 LT_GEMM_ACC & FFI Safetensors Test ===")
+  (test-daemon-lt-acc!)
+  (test-ffi-safetensors!)
+  (test-lt-gemm-acc!)
+  (print "M19_ALL_TESTS_PASSED")
+  0)

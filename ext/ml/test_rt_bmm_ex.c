@@ -720,6 +720,40 @@ static void test_mock_cuda_suite(const char *mock_cuda, const char *mock_cublas,
         CHECK(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK);
     }
 
+    /* 20 simultaneously live mock-CUDA GEMM CUDA Graphs (real workspace lease & reclaim is verified
+     * by st_lt_graph_workspace_lease_reclaim() in ALIEN_ML_RT_FFI_SELFTEST and on live CUDA in m19). */
+    {
+        float ma[4] = {1.0f, 3.0f, 2.0f, 4.0f};
+        float mb[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+        float expected[4] = {19.0f, 22.0f, 43.0f, 50.0f};
+        uint64_t ha = 0, hb = 0, hc = 0;
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, ma, 4, &ha) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, mb, 4, &hb) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_upload(st, RT_FFI_F32, expected, 4, &hc) == RT_FFI_OK);
+        uint64_t gids[20] = {0};
+        for (int g = 0; g < 20; ++g) {
+            char cmd[192], rbuf[256];
+            rpc_raw(st, "V1 30 CGRAPH_BEGIN", rbuf, sizeof(rbuf));
+            CHECK(strncmp(rbuf, "OK ", 3) == 0);
+            snprintf(cmd, sizeof(cmd), "V1 31 GEMM_INTO %" PRIu64 " %" PRIu64 " %" PRIu64 " 2 2 2 1 0", ha, hb, hc);
+            rpc_raw(st, cmd, rbuf, sizeof(rbuf));
+            CHECK(strncmp(rbuf, "OK ", 3) == 0);
+            gids[g] = rpc_ok_u64(st, "V1 32 CGRAPH_END");
+            CHECK(gids[g] > 0);
+        }
+        for (int g = 0; g < 20; ++g) {
+            CHECK(alien_ml_ffi_cgraph_launch_ex(st, (int32_t)gids[g], 1, 1) == RT_FFI_OK);
+        }
+        for (int g = 0; g < 20; ++g) {
+            char cmd[128], rbuf[256];
+            snprintf(cmd, sizeof(cmd), "V1 34 CGRAPH_FREE %" PRIu64, gids[g]);
+            rpc_raw(st, cmd, rbuf, sizeof(rbuf));
+            CHECK(strncmp(rbuf, "OK ", 3) == 0);
+        }
+        CHECK(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK &&
+              alien_ml_ffi_free(st, hc) == RT_FFI_OK);
+    }
+
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
 
     test_mock_cublas_hw_guard(mock_cublas);
