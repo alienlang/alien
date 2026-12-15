@@ -67,9 +67,9 @@
         ((res/Err e) (res/Err e))
         ((res/Ok pl) (exif-orientation-from-riff-layout pl)))))
 
-  ;; Parses EXIF orientation (1..8) from a WebP container under 16 MP WebP limits (max-frames = 2048).
+  ;; Parses EXIF orientation (1..8) from a WebP container under 32 MP WebP limits (max-frames = 2048).
   (def exif-webp-orientation ((data str)) -> (res/Result i64 str)
-    (exif-webp-orientation-opts data (ic/codec-limits-webp 16384 16384 16777216 67108864 67108864 2048 524288) 2048))
+    (exif-webp-orientation-opts data (ic/codec-limits-webp 16384 16384 33554432 134217728 67108864 2048 524288) 2048))
 
   ;; Leniently sniffs EXIF orientation (1..8) from JPEG, PNG, or WebP; returns 1 when absent, unsupported, or malformed.
   (def exif-sniff-orientation ((data str)) -> i64
