@@ -305,7 +305,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **4xA100 70B RL & real-corpus training:**
     - **1.59x** faster GRPO (**1.43x-1.47x** DPO, `1.45x` less VRAM, [results](bench/ml/results_msl_4gpu_70b_grpo_oss.json)) and **1.52x** faster Long-CoT RL (`2.79x` less VRAM, [results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
     - **3.17x** faster cold-to-500-step real-corpus `BF16` training (`6.90` vs `21.88 s`, [results](bench/ml/results_msl_real_weights_convergence_oss.json))
-- **End-to-End RecSys, Tabular GBDT & Multimodal ([full 88-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
+- **End-to-End RecSys, Tabular GBDT & Multimodal ([full 88-chart scorecard](docs/benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)):**
   - **RecSys:** **1.73x-2.13x** faster serving (`605k req/s`) and **1.35x-4.23x** faster training on full-stack DLRM/HSTU pipelines vs PyTorch ([full-stack](bench/ml/results_a100_recsys_fullstack.json) · [v2](bench/ml/results_a100_recsys_fullstack_v2.json))
   - **GPU GBDT:** **3.05x-218.2x** faster training (`48.2 ms/tree` at 5M rows) and **11.6x-73.6x** faster 100-tree inference than CatBoost, LightGBM, and XGBoost ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
   - **Multimodal ([results](bench/ml/results_a100_multimodal_oss.json)):** **11.8x-22.2x** faster Whisper Large v3, **1.13x-1.82x** faster Qwen3-VL ViT, and **1.07x-1.29x** faster Flux.1-Schnell than PyTorch
