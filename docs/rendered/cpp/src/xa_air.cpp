@@ -1137,7 +1137,7 @@ template <typename A = AlVal, typename B = AlVal>
   if (al_is_vec(b)) {
     return al_at_c<4>(b);
   } else {
-    return al_nth(int64_t{3}, al_if(al_is_pair(b), [&]() { return al_tail(b); }, [&]() { return nullptr; }));
+    return al_nth(int64_t{4}, b);
   }
 }
 
@@ -1146,9 +1146,7 @@ template <typename A = AlVal, typename B = AlVal>
   if (al_is_vec(b)) {
     return al_at_c<5>(b);
   } else {
-    const auto t1 = al_if(al_is_pair(b), [&]() { return al_tail(b); }, [&]() { return nullptr; });
-    const auto t2 = al_if(al_is_pair(t1), [&]() { return al_tail(t1); }, [&]() { return nullptr; });
-    return al_nth(int64_t{3}, t2);
+    return al_nth(int64_t{5}, b);
   }
 }
 
@@ -1157,10 +1155,7 @@ template <typename A = AlVal, typename B = AlVal>
   if (al_is_vec(b)) {
     return al_at_c<6>(b);
   } else {
-    const auto t1 = al_if(al_is_pair(b), [&]() { return al_tail(b); }, [&]() { return nullptr; });
-    const auto t2 = al_if(al_is_pair(t1), [&]() { return al_tail(t1); }, [&]() { return nullptr; });
-    const auto t3 = al_if(al_is_pair(t2), [&]() { return al_tail(t2); }, [&]() { return nullptr; });
-    return al_nth(int64_t{3}, t3);
+    return al_nth(int64_t{6}, b);
   }
 }
 
@@ -1201,7 +1196,7 @@ template <typename A = AlVal, typename B = AlVal>
   if (al_is_vec(ins)) {
     return al_at_c<4>(ins);
   } else {
-    return al_nth(int64_t{3}, al_if(al_is_pair(ins), [&]() { return al_tail(ins); }, [&]() { return nullptr; }));
+    return al_nth(int64_t{4}, ins);
   }
 }
 
@@ -1210,9 +1205,7 @@ template <typename A = AlVal, typename B = AlVal>
   if (al_is_vec(ins)) {
     return al_at_c<5>(ins);
   } else {
-    const auto t1 = al_if(al_is_pair(ins), [&]() { return al_tail(ins); }, [&]() { return nullptr; });
-    const auto t2 = al_if(al_is_pair(t1), [&]() { return al_tail(t1); }, [&]() { return nullptr; });
-    return al_nth(int64_t{3}, t2);
+    return al_nth(int64_t{5}, ins);
   }
 }
 
@@ -1221,10 +1214,7 @@ template <typename A = AlVal, typename B = AlVal>
   if (al_is_vec(ins)) {
     return al_at_c<6>(ins);
   } else {
-    const auto t1 = al_if(al_is_pair(ins), [&]() { return al_tail(ins); }, [&]() { return nullptr; });
-    const auto t2 = al_if(al_is_pair(t1), [&]() { return al_tail(t1); }, [&]() { return nullptr; });
-    const auto t3 = al_if(al_is_pair(t2), [&]() { return al_tail(t2); }, [&]() { return nullptr; });
-    return al_nth(int64_t{3}, t3);
+    return al_nth(int64_t{6}, ins);
   }
 }
 
