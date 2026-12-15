@@ -307,38 +307,135 @@
       ((fx< (byte s i) 128) (clean-p s (fx+ i 1) n))
       (t (let ((k (utf8-len s i n))) (if (or (fx= k 0) (and (fx= k 2) (c1-p s i))) nil (clean-p s (fx+ i k) n))))))
 
+  ;; True when every character starting before lim in s[i..n) is printable ASCII or valid non-C1 UTF-8.
+  (def- clean-to-p ((s str) (i i64) (lim i64) (n i64)) -> bool
+    (cond
+      ((fx>= i lim) t)
+      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) nil)
+      ((fx< (byte s i) 128) (clean-to-p s (fx+ i 1) lim n))
+      (t (let ((k (utf8-len s i n))) (if (or (fx= k 0) (and (fx= k 2) (c1-p s i))) nil (clean-to-p s (fx+ i k) lim n))))))
+
+  ;; Cleans s[i..n) up to at most lim output bytes on whole UTF-8 scalar boundaries, returning (i . (out . acc)).
+  (def- clean-trunc-loop ((s str) (i i64) (n i64) (seg i64) (out i64) (lim i64) (acc (list str)))
+    -> (pair i64 (pair i64 (list str)))
+    (if (fx>= i n)
+      (cons i (cons out (cons (sub s seg n) acc)))
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127))
+           (if (fx> (fx+ out 1) lim)
+             (cons i (cons out (cons (sub s seg i) acc)))
+             (clean-trunc-loop s (fx+ i 1) n (fx+ i 1) (fx+ out 1) lim (cons "?" (cons (sub s seg i) acc)))))
+          ((fx< b 128)
+           (if (fx> (fx+ out 1) lim)
+             (cons i (cons out (cons (sub s seg i) acc)))
+             (clean-trunc-loop s (fx+ i 1) n seg (fx+ out 1) lim acc)))
+          (t
+           (let ((k (utf8-len s i n)))
+             (cond
+               ((fx= k 0)
+                (if (fx> (fx+ out 3) lim)
+                  (cons i (cons out (cons (sub s seg i) acc)))
+                  (clean-trunc-loop s (fx+ i 1) n (fx+ i 1) (fx+ out 3) lim
+                                    (cons (utf8-enc 65533) (cons (sub s seg i) acc)))))
+               ((and (fx= k 2) (c1-p s i))
+                (if (fx> (fx+ out 1) lim)
+                  (cons i (cons out (cons (sub s seg i) acc)))
+                  (clean-trunc-loop s (fx+ i 2) n (fx+ i 2) (fx+ out 1) lim (cons "?" (cons (sub s seg i) acc)))))
+               (t
+                (if (fx> (fx+ out k) lim)
+                  (cons i (cons out (cons (sub s seg i) acc)))
+                  (clean-trunc-loop s (fx+ i k) n seg (fx+ out k) lim acc))))))))))
+
+  ;; Finishes clean-name from a 1021-byte clean-trunc-loop result, extending up to 1024 bytes only when the tail fits.
+  (def- clean-finish ((s str) (n i64) (r (pair i64 (pair i64 (list str))))) -> str
+    (let* ((i (car r))
+           (out (car (cdr r)))
+           (acc (cdr (cdr r))))
+      (if (fx>= i n)
+        (string-join (reverse acc) "")
+        (let ((r2 (clean-trunc-loop s i n i out 1024 acc)))
+          (if (fx>= (car r2) n)
+            (string-join (reverse (cdr (cdr r2))) "")
+            (string-join (reverse (cons "..." acc)) ""))))))
+
+  ;; Moves i left over UTF-8 continuation bytes (10xxxxxx) to the start of its scalar value.
+  (def- scalar-start ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128))
+      (scalar-start s (fx- i 1))
+      i))
+
   ;; Frame name made safe for every output (no C0, DEL or C1 control characters, valid UTF-8, never empty, at most
-  ;; 1024 bytes).
+  ;; 1024 bytes). Bounds cleaned output bytes directly so U+FFFD expansion never exceeds 1024 bytes or splits UTF-8.
   (def clean-name ((s0 str)) -> str
-    (let* ((s (if (fx> (len s0) 1024) (cat (sub s0 0 1021) "...") s0))
-           (n (len s)))
+    (let ((n (len s0)))
       (cond
         ((fx= n 0) "[unknown]")
-        ((clean-p s 0 n) s)
-        (t (string-join (reverse (clean-loop s 0 n 0 nil)) "")))))
+        ((and (fx<= n 1024) (clean-p s0 0 n)) s0)
+        ((and (fx> n 1024) (clean-to-p s0 0 1025 n)) (cat (sub s0 0 (scalar-start s0 1021)) "..."))
+        ((fx<= n 341) (string-join (reverse (clean-loop s0 0 n 0 nil)) ""))
+        (t
+         (let* ((m (if (fx> n 1034) 1034 n))
+                (c (string-join (reverse (clean-loop s0 0 m 0 nil)) ""))
+                (lc (len c)))
+           (cond
+             ((and (fx= m n) (fx<= lc 1024)) c)
+             ((or (fx= m n) (fx> lc 1033)) (cat (sub c 0 (scalar-start c 1021)) "..."))
+             (t (clean-finish s0 n (clean-trunc-loop s0 0 n 0 0 1021 nil)))))))))
 
-  ;; Byte offset just past the first k UTF-8 characters of s (or len s).
+  ;; Byte width of one character step at s[i] (1..4 for valid UTF-8, 1 for any invalid or truncated byte).
+  (def- utf8-step ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((fx< b 128) 1)
+        ((fx< b 194) 1)
+        ((fx< b 224)
+         (let ((i1 (fx+ i 1)))
+           (if (and (fx< i1 n) (fx= (fxand (byte s i1) 192) 128)) 2 1)))
+        ((and (fx< b 240) (not (fx= b 224)) (not (fx= b 237)))
+         (let ((i2 (fx+ i 2)))
+           (if (and (fx< i2 n)
+                    (fx= (fxand (byte s (fx+ i 1)) 192) 128)
+                    (fx= (fxand (byte s i2) 192) 128))
+             3
+             1)))
+        (t
+         (let ((w (utf8-len s i n)))
+           (if (fx= w 0) 1 w))))))
+
+  ;; Byte offset just past the first k UTF-8 characters of s (or len s), never stepping past n or splitting scalars.
   (def- utf8-prefix ((s str) (i i64) (n i64) (k i64)) -> i64
-    (cond
-      ((or (fx>= i n) (fx<= k 0)) i)
-      (t
-       (let* ((b (byte s i))
-              (w (cond ((fx< b 192) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4))))
-         (utf8-prefix s (fx+ i w) n (fx- k 1))))))
-
-  ;; Number of UTF-8 characters in s (counting non-continuation bytes).
-  (def- utf8-count ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (utf8-count s (fx+ i 1) n (if (let ((b (byte s i))) (and (fx>= b 128) (fx< b 192))) acc (fx+ acc 1)))))
+    (if (or (fx>= i n) (fx<= k 0))
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (utf8-prefix s (fx+ i 1) n (fx- k 1)))
+          ((fx< b 194) (utf8-prefix s (fx+ i 1) n (fx- k 1)))
+          ((fx< b 224)
+           (let ((i1 (fx+ i 1)))
+             (if (and (fx< i1 n) (fx= (fxand (byte s i1) 192) 128))
+               (utf8-prefix s (fx+ i 2) n (fx- k 1))
+               (utf8-prefix s i1 n (fx- k 1)))))
+          ((and (fx< b 240) (not (fx= b 224)) (not (fx= b 237)))
+           (let ((i2 (fx+ i 2)))
+             (if (and (fx< i2 n)
+                      (fx= (fxand (byte s (fx+ i 1)) 192) 128)
+                      (fx= (fxand (byte s i2) 192) 128))
+               (utf8-prefix s (fx+ i 3) n (fx- k 1))
+               (utf8-prefix s (fx+ i 1) n (fx- k 1)))))
+          (t (utf8-prefix s (fx+ i (utf8-step s i n)) n (fx- k 1)))))))
 
   ;; Shortens name to at most k characters, marking a cut with "..".
   (def fit-label ((name str) (k i64)) -> str
     (let ((n (len name)))
       (cond
         ((fx< k 3) "")
-        ((fx<= (utf8-count name 0 n 0) k) name)
-        (t (cat (sub name 0 (utf8-prefix name 0 n (fx- k 2))) "..")))))
+        ((fx<= n k) name)
+        (t
+         (let ((p (utf8-prefix name 0 n (fx- k 2))))
+           (if (or (fx>= p n) (fx>= (utf8-prefix name p n 2) n))
+             name
+             (cat (sub name 0 p) "..")))))))
 
   ;; Strict unsigned decimal parse of 1 to 18 digits (no sign, spaces or exponent), or -1 when invalid.
   (def dec-uint ((s str)) -> i64

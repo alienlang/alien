@@ -67,13 +67,31 @@
     (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n)))
       (if (>= a b) "" (sub s a b))))
 
-  ;; Split string on single ASCII delimiter byte.
-  (def- split-ch-go ((s str) (i i64) (st i64) (n i64) (ch i64) (acc (list str))) -> (list str)
+  ;; Fast delimiter split for DQUOTE-free Accept headers and media-range items.
+  (def- split-plain ((s str) (i i64) (n i64) (ch i64) (acc (list str))) -> (list str)
+    (let ((j (if (fx>= i n) -1 (bytes-find-byte s i ch))))
+      (if (fx< j 0)
+        (reverse (cons (sub s i n) acc))
+        (split-plain s (fx+ j 1) n ch (cons (sub s i j) acc)))))
+
+  ;; Split string on ASCII delimiter byte outside RFC 9110 quoted strings (handling \" / \\ escapes).
+  ;; Returns (parts . ok?), where ok? is nil when a quoted string or trailing backslash escape is unterminated.
+  (def- split-ch-go ((s str) (i i64) (st i64) (n i64) (ch i64) (in-q bool) (acc (list str))) -> (pair (list str) bool)
     (cond
-      ((>= i n) (reverse (cons (sub s st n) acc)))
+      ((>= i n) (cons (reverse (cons (sub s st n) acc)) (not in-q)))
+      (in-q
+       (let ((b (byte s i)))
+         (cond
+           ((= b 92)
+            (if (< (+ i 1) n)
+              (split-ch-go s (+ i 2) st n ch t acc)
+              (cons nil nil)))
+           ((= b 34) (split-ch-go s (+ i 1) st n ch nil acc))
+           (t (split-ch-go s (+ i 1) st n ch t acc)))))
+      ((= (byte s i) 34) (split-ch-go s (+ i 1) st n ch t acc))
       ((= (byte s i) ch)
-       (split-ch-go s (+ i 1) (+ i 1) n ch (cons (sub s st i) acc)))
-      (t (split-ch-go s (+ i 1) st n ch acc))))
+       (split-ch-go s (+ i 1) (+ i 1) n ch nil (cons (sub s st i) acc)))
+      (t (split-ch-go s (+ i 1) st n ch nil acc))))
 
   ;; Parse RFC 9110 qvalue ("0".."1" with up to 3 decimal digits) into milli-units 0..1000, or -1 if malformed.
   (def- parse-q-frac ((s str) (i i64) (n i64) (mult i64) (acc i64)) -> i64
@@ -117,14 +135,43 @@
               (t (params-q-loop (cdr ps) qv bad))))
           (params-q-loop (cdr ps) seen-q bad)))))
 
+  ;; Fast path for DQUOTE-free Accept items (avoids quoted-string state machine, result-pair allocation, and unused param splits).
+  (def- scan-accept-items-plain ((items (list str)) (target-lo str) (best i64)) -> i64
+    (if (null items)
+      best
+      (let* ((item (car items))
+             (n (len item))
+             (semi (bytes-find-byte item 0 59))
+             (end (if (fx< semi 0) n semi))
+             (a (trim-l item 0 end))
+             (b0 (trim-r item end))
+             (b (if (fx>= a b0) a b0))
+             (mt-ok (and (fx= (fx- b a) (len target-lo))
+                         (equal (bytes-ascii-downcase (sub item a b)) target-lo))))
+        (if mt-ok
+          (let ((q (if (fx< semi 0) 1000 (params-q-loop (split-plain item (fx+ semi 1) n 59 nil) -1 nil))))
+            (if (>= q 0)
+              ;; Explicit q=0 latches rejection (-2) regardless of item order; highest valid q wins otherwise.
+              (let ((next-best
+                      (cond
+                        ((or (= q 0) (= best -2)) -2)
+                        ((> q best) q)
+                        (t best))))
+                (scan-accept-items-plain (cdr items) target-lo next-best))
+              (scan-accept-items-plain (cdr items) target-lo best)))
+          (scan-accept-items-plain (cdr items) target-lo best)))))
+
   ;; Parse exact quality weight (-1 unseen, -2 explicitly rejected via q=0, 1..1000 positive) for an exact media type
   ;; across Accept items. Wildcards (*/* and application/*) NEVER match AML media types.
   (def- scan-accept-items ((items (list str)) (target-lo str) (best i64)) -> i64
     (if (null items)
       best
-      (let* ((parts (split-ch-go (car items) 0 0 (len (car items)) 59 nil))
+      (let* ((item (car items))
+             (pr (split-ch-go item 0 0 (len item) 59 nil nil))
+             (parts (car pr))
+             (ok (cdr pr))
              (mtype (bytes-ascii-downcase (trim-ows (if (null parts) "" (car parts)))))
-             (q (if (null parts) -1 (params-q-loop (cdr parts) -1 nil))))
+             (q (if (or (not ok) (null parts)) -1 (params-q-loop (cdr parts) -1 nil))))
         (if (and (equal mtype target-lo) (>= q 0))
           ;; Explicit q=0 latches rejection (-2) regardless of item order; highest valid q wins otherwise.
           (let ((next-best
@@ -136,12 +183,21 @@
           (scan-accept-items (cdr items) target-lo best)))))
 
   ;; Fold exact quality weight across all request Accept header lines preserving latched q=0 rejections.
+  ;; Uses DQUOTE-free fast path when no '"' is present; fails closed (-2) on unterminated quoted strings.
   (def- scan-accept-hdrs ((hs (list str)) (target-lo str) (best i64)) -> i64
     (if (null hs)
       best
-      (let* ((items (split-ch-go (car hs) 0 0 (len (car hs)) 44 nil))
-             (b1 (scan-accept-items items target-lo best)))
-        (scan-accept-hdrs (cdr hs) target-lo b1))))
+      (let ((h (car hs)))
+        (if (fx< (bytes-find-byte h 0 34) 0)
+          (let ((b1 (if (fx< (len h) (len target-lo))
+                      best
+                      (scan-accept-items-plain (split-plain h 0 (len h) 44 nil) target-lo best))))
+            (scan-accept-hdrs (cdr hs) target-lo b1))
+          (let ((pr (split-ch-go h 0 0 (len h) 44 nil nil)))
+            (if (not (cdr pr))
+              -2
+              (let ((b1 (scan-accept-items (car pr) target-lo best)))
+                (scan-accept-hdrs (cdr hs) target-lo b1))))))))
 
   ;; Return exact RFC 9110 quality weight (0..1000) for `exact-mime` across all request Accept headers.
   (def accept-parse-q ((req wt/WebReq) (exact-mime str)) -> i64
