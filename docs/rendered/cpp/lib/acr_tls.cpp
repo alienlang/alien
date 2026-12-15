@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 170 fns, 3 structs | 72 effectful]
+// [Alien pure view (cpp) | 167 fns, 3 structs | 72 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -730,199 +730,6 @@ template <typename R = AlVal>
   }
 }
 
-/// Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
-// macro
-[[nodiscard]] AlVal chacha20_unrolled_xor64(auto key, auto ctr, auto nonce, auto data, auto off) {
-  const auto xsym = [=](auto i) -> AlVal {
-    return al_sym(al_cat("x", al_str(i)));
-  };
-  const auto rot32 = [=](auto v, auto l, auto r) -> AlVal {
-    return al_list(
-      al_sym("fxand"),
-      al_list(al_sym("fxor"), al_list(al_sym("fxshl"), v, l), al_list(al_sym("fxshr"), v, r)),
-      int64_t{4294967295LL}
-    );
-  };
-  const auto qr_step = [=](auto a, auto b, auto d, auto l, auto r, auto acc) -> AlVal {
-    return al_cons(al_list(d, rot32(d, l, r)), al_cons(al_list(d, al_list(al_sym("fxxor"), d, a)), al_cons(al_list(
-      a,
-      al_list(al_sym("fxand"), al_list(al_sym("fx+"), a, b), int64_t{4294967295LL})
-    ), acc)));
-  };
-  const auto qr = [=](auto ia, auto ib, auto ic, auto id, auto acc) -> AlVal {
-    const auto a = xsym(ia);
-    const auto b = xsym(ib);
-    const auto c = xsym(ic);
-    const auto d = xsym(id);
-    return qr_step(
-      c,
-      d,
-      b,
-      int64_t{7},
-      int64_t{25},
-      qr_step(
-        a,
-        b,
-        d,
-        int64_t{8},
-        int64_t{24},
-        qr_step(
-          c,
-          d,
-          b,
-          int64_t{12},
-          int64_t{20},
-          qr_step(a, b, d, int64_t{16}, int64_t{16}, acc)
-        )
-      )
-    );
-  };
-  const auto dr = [=](auto acc) -> AlVal {
-    return qr(
-      int64_t{3},
-      int64_t{4},
-      int64_t{9},
-      int64_t{14},
-      qr(
-        int64_t{2},
-        int64_t{7},
-        int64_t{8},
-        int64_t{13},
-        qr(
-          int64_t{1},
-          int64_t{6},
-          int64_t{11},
-          int64_t{12},
-          qr(
-            int64_t{0},
-            int64_t{5},
-            int64_t{10},
-            int64_t{15},
-            qr(
-              int64_t{3},
-              int64_t{7},
-              int64_t{11},
-              int64_t{15},
-              qr(
-                int64_t{2},
-                int64_t{6},
-                int64_t{10},
-                int64_t{14},
-                qr(
-                  int64_t{1},
-                  int64_t{5},
-                  int64_t{9},
-                  int64_t{13},
-                  qr(int64_t{0}, int64_t{4}, int64_t{8}, int64_t{12}, acc)
-                )
-              )
-            )
-          )
-        )
-      )
-    );
-  };
-  const auto rounds = [=](auto self, auto n, auto acc) -> AlVal {
-    if (n <= int64_t{0}) {
-      return acc;
-    } else {
-      return self(self, (n - int64_t{1}), dr(acc));
-    }
-  };
-  const auto init_bnds = al_list(
-    al_list(al_sym("k0"), al_list(al_sym("bytes-u32-at"), key, int64_t{0})),
-    al_list(al_sym("k1"), al_list(al_sym("bytes-u32-at"), key, int64_t{4})),
-    al_list(al_sym("k2"), al_list(al_sym("bytes-u32-at"), key, int64_t{8})),
-    al_list(al_sym("k3"), al_list(al_sym("bytes-u32-at"), key, int64_t{12})),
-    al_list(al_sym("k4"), al_list(al_sym("bytes-u32-at"), key, int64_t{16})),
-    al_list(al_sym("k5"), al_list(al_sym("bytes-u32-at"), key, int64_t{20})),
-    al_list(al_sym("k6"), al_list(al_sym("bytes-u32-at"), key, int64_t{24})),
-    al_list(al_sym("k7"), al_list(al_sym("bytes-u32-at"), key, int64_t{28})),
-    al_list(al_sym("n0"), al_list(al_sym("bytes-u32-at"), nonce, int64_t{0})),
-    al_list(al_sym("n1"), al_list(al_sym("bytes-u32-at"), nonce, int64_t{4})),
-    al_list(al_sym("n2"), al_list(al_sym("bytes-u32-at"), nonce, int64_t{8})),
-    sexp(al_sym("x0"), int64_t{1634760805}),
-    sexp(al_sym("x1"), int64_t{857760878}),
-    sexp(al_sym("x2"), int64_t{2036477234}),
-    sexp(al_sym("x3"), int64_t{1797285236}),
-    sexp(al_sym("x4"), al_sym("k0")),
-    sexp(al_sym("x5"), al_sym("k1")),
-    sexp(al_sym("x6"), al_sym("k2")),
-    sexp(al_sym("x7"), al_sym("k3")),
-    sexp(al_sym("x8"), al_sym("k4")),
-    sexp(al_sym("x9"), al_sym("k5")),
-    sexp(al_sym("x10"), al_sym("k6")),
-    sexp(al_sym("x11"), al_sym("k7")),
-    al_list(al_sym("x12"), ctr),
-    sexp(al_sym("x13"), al_sym("n0")),
-    sexp(al_sym("x14"), al_sym("n1")),
-    sexp(al_sym("x15"), al_sym("n2"))
-  );
-  const auto inits = al_list(
-    int64_t{1634760805},
-    int64_t{857760878},
-    int64_t{2036477234},
-    int64_t{1797285236},
-    al_sym("k0"),
-    al_sym("k1"),
-    al_sym("k2"),
-    al_sym("k3"),
-    al_sym("k4"),
-    al_sym("k5"),
-    al_sym("k6"),
-    al_sym("k7"),
-    ctr,
-    al_sym("n0"),
-    al_sym("n1"),
-    al_sym("n2")
-  );
-  const auto out_words = [=](auto self, auto i, auto ys, auto acc) -> AlVal {
-    if (al_is_null(ys)) {
-      return al_list(al_sym("let*"), al_reverse(acc), sexp(al_sym("strbuf-to-str"), al_sym("buf")));
-    } else {
-      const auto pos = al_if((i == int64_t{0}), [&]() { return off; }, [&]() { return al_list(al_sym("fx+"), off, (i * int64_t{4})); });
-      const auto word = al_list(
-        al_sym("fxxor"),
-        al_list(al_sym("fx+"), xsym(i), al_head(ys)),
-        al_list(al_sym("bytes-u32-at"), data, pos)
-      );
-      return self(
-        self,
-        (i + int64_t{1}),
-        al_tail(ys),
-        al_cons(al_list(
-          sexp(al_sym("buf"), al_sym("!strbuf")),
-          al_list(al_sym("strbuf-push-u32!"), al_sym("buf"), word)
-        ), acc)
-      );
-    }
-  };
-  const auto all_bnds = al_reverse(rounds(rounds, int64_t{10}, al_reverse(init_bnds)));
-  return al_list(
-    al_sym("let*"),
-    all_bnds,
-    out_words(
-      out_words,
-      int64_t{0},
-      inits,
-      al_list(sexp(sexp(al_sym("buf"), al_sym("!strbuf")), sexp(al_sym("strbuf-new"), int64_t{64})))
-    )
-  );
-}
-
-/// XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-/// are unrolled at compile time into flat locals so the state stays in registers/frame.
-// local
-[[nodiscard]] std::string chacha20_xor64(std::string key, int64_t ctr, std::string nonce, std::string data, int64_t off) {
-  return chacha20_unrolled_xor64(key, ctr, nonce, data, off);
-}
-
-/// Produce a block after the caller has checked key, nonce and counter bounds.
-// local
-[[nodiscard]] std::string chacha20_block_core(std::string key, int64_t counter, std::string nonce) {
-  return chacha20_xor64(key, counter, nonce, zero_bytes(int64_t{64}), int64_t{0});
-}
-
 /// Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
 // local
 [[nodiscard]] bool chacha20_inputs_ok(std::string key, int64_t ctr, std::string nonce, int64_t n) {
@@ -933,44 +740,19 @@ template <typename R = AlVal>
     (n <= ((int64_t{4294967296LL} - ctr) * int64_t{64})));
 }
 
-/// Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+/// Produce one 64-byte ChaCha20 block (`bytes-chacha20-block` SIMD fast path); reject invalid inputs before dispatch.
 [[nodiscard]] std::string chacha20_block(std::string key, int64_t counter, std::string nonce) {
   if (chacha20_inputs_ok(key, counter, nonce, int64_t{64})) {
-    return chacha20_block_core(key, counter, nonce);
+    return bytes_chacha20_block(key, counter, nonce);
   } else {
     throw std::runtime_error(al_str("Invalid ChaCha20 key, nonce or counter"));
   }
 }
 
-/// Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
-/// Only a final partial block slices its input and keystream.
-// local
-[[nodiscard]] std::string chacha20_stream(std::string key, int64_t ctr, std::string nonce, std::string data, int64_t off, int64_t end, std::vector<std::string> acc) {
-  const auto rem = al_fx_sub(end, off);
-  if (rem <= int64_t{0}) {
-    return al_bytes_concat(al_reverse(acc));
-  } else if (rem >= int64_t{64}) {
-    return chacha20_stream(
-      key,
-      al_fx_add(ctr, int64_t{1}),
-      nonce,
-      data,
-      al_fx_add(off, int64_t{64}),
-      end,
-      al_cons(chacha20_xor64(key, ctr, nonce, data, off), acc)
-    );
-  } else {
-    return al_bytes_concat(al_reverse(al_cons(bytes_xor(
-      al_sub(data, off, end),
-      al_sub(chacha20_block_core(key, ctr, nonce), int64_t{0}, rem)
-    ), acc)));
-  }
-}
-
-/// Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+/// Encrypt/decrypt a stream without ever reusing block counter zero on overflow (`bytes-chacha20-xor` SIMD fast path).
 [[nodiscard]] std::string chacha20_encrypt(std::string key, int64_t counter, std::string nonce, std::string plaintext) {
   if (chacha20_inputs_ok(key, counter, nonce, al_len(plaintext))) {
-    return chacha20_stream(key, counter, nonce, plaintext, int64_t{0}, al_len(plaintext), {});
+    return bytes_chacha20_xor(key, counter, nonce, plaintext);
   } else {
     throw std::runtime_error(al_str("Invalid ChaCha20 key, nonce or counter range"));
   }

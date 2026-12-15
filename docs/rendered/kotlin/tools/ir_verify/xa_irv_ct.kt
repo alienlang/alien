@@ -192,14 +192,14 @@ fun xcbFlagsK(fl: Any?): Any? {
     }
 }
 
-// Upper bound of b when it is a public scalar known to lie in [0, 2^16), else nil.
+// Upper bound of b when it is a public scalar known to lie in [0, 2^31], else nil.
 fun xcbSmallK(b: Any?): Any? {
     if (!(xctS(b) != null) && xctRs(b) == null && xctSo(b) == null) {
         when {
             xctKnownP(b) != null -> {
                 return xctKo(b)
             }
-            (xctNn(b) != null && numberp(xctMaxOf(b)) && xctMaxOf(b) <= 65535L) -> {
+            (xctNn(b) != null && numberp(xctMaxOf(b)) && xctMaxOf(b) <= 2147483648L) -> {
                 return xctMaxOf(b)
             }
             xctHz(b) != null -> {
@@ -220,7 +220,8 @@ fun xcbSmallK(b: Any?): Any? {
 // public pure scalar register or active slot holding orig lies in [0, 2^16) too.
 fun xcbUbRefine(st: Any?, sp: Any?, fl: Any?, holds: Boolean): Any? {
     val x = fl[2]
-    if (!holds || fl[0] != null || !pairp(x) || xcbFlagsK(fl) == null) {
+    val k = xcbFlagsK(fl)
+    if (!holds || fl[0] != null || !pairp(x) || k == null || k > 65535L) {
         return st
     } else {
         val st1 = xcbVnMap(
@@ -1143,7 +1144,7 @@ fun xcbSoImm(r: Any?, a: Any?, k: Any?): Any? {
 }
 
 // Register-register / register-immediate ALU op result and flags source: (values av src).
-fun xcbAlu(op: Long, a: Any?, b: Any?): Any? {
+fun xcbAlu(op: Long, a: Any?, b: Any?, untagP: Boolean): Any? {
     when {
         op == 266L -> {
             return Pair(xctAnd(xctAddsub(a, b, null), xctConst(4294967295L)), null)
@@ -1157,7 +1158,7 @@ fun xcbAlu(op: Long, a: Any?, b: Any?): Any? {
             return Pair(r, xcbArithSrc(r))
         }
         (op == 26L || op == 31L) -> {
-            val r = xctAnd(a, b)
+            val r = xctAndRaw(a, b, untagP)
             return Pair(r, xcbLogicSrc(r))
         }
         (op == 25L || op == 32L) -> {
@@ -1227,7 +1228,7 @@ fun xcbStepAlu(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     null
                 )
             } else {
-                val (r0, src) = xcbAlu(op, a, b)
+                val (r0, src) = xcbAlu(op, a, b, (op == 31L && s2 == -8L))
                 val k = run {
                     when {
                         op == 11L -> {
@@ -2468,7 +2469,7 @@ fun xcbStepRmw(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         else -> {
             val (c2, av) = xcbLoad(c, st, nth(1L, ins), nth(2L, ins), nth(4L, ins), 8L, null, idx)
             val b = xcbReg(st, nth(3L, ins))
-            val (r, src) = xcbAlu(nth(5L, ins), av, b)
+            val (r, src) = xcbAlu(nth(5L, ins), av, b, null)
             val (c3, st3) = xcbStore(c2, st, nth(1L, ins), nth(2L, ins), nth(4L, ins), 8L, r, idx)
             return listOf(c3, xcbSetFlags(st3, (xctS(av) != null || xctS(b) != null), src), 0L, null)
         }
@@ -3060,7 +3061,7 @@ fun xcbStepGlobal(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 op == 15L -> {
                     val r = nth(1L, ins)
                     val lbl = nth(2L, ins)
-                    val st1 = xcbSetVn(st, r, xctPtrAv("g:" + lbl.toString(), "obj"), xcbFresh(idx))
+                    val st1 = xcbSetVn(st, r, xcbGptrAv(lbl), xcbFresh(idx))
                     return listOf(c, if (xcbFnHasJtblP(c, lbl)) xcbMarkJtb(st1, r, lbl) else st1, 0L, null)
                 }
                 op == 16L -> {
@@ -3589,15 +3590,14 @@ fun xcbRtWriteAv(name: String, args: List<Any?>): Any? {
     }
 }
 
-// A runtime helper that writes through its first argument (xcb-rt-write-av) or through raw boxed pointers
-// (`zc-ffi-hash`, `zc-ffi-aead`) taints active caller stack slots; proven-disjoint ZC spans restore saved AArch64 LR
-// and record sticky `unkptr`/`unkstk`, otherwise record `unkwr`/`unkptr`/`unkst` (plus `xcb-unk-store` on TCB args).
+// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
+// (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
 fun xcbRtUnkWrite(c: XaiCfgMap, st: Any?, name: String, args: List<Any?>, where: String): Any? {
     val kind = xctRtKind(name)
     val v = xcbRtWriteAv(name, args)
     val a0 = xctArg(args, 0L)
     when {
-        (kind == "zc-ffi-hash" || kind == "zc-ffi-aead") -> {
+        (kind == "zc-ffi-hash" || kind == "zc-ffi-cc7" || kind == "zc-ffi-cc9" || kind == "zc-ffi-aead") -> {
             val d = xctMk(true, 0L, 0L, null, null, xctUnkRs(), null)
             val sp = xcbCurSp(c, st)
             val hasTc = xavListAnyP({ a -> xcaTcP(a) }, args)
@@ -3882,9 +3882,7 @@ fun xcbUserCall(c: XaiCfgMap, st: Any?, lbl: String, entryOff: Long, tailP: Bool
             val back = if (clrSl == null) back0 else (back0 + ("lr-slot" to clrSl))
             val regs = ((if (tailP) back else (back + (spk to xcbReg(st, spk)))) + ("sbfree" to st[0].getOrDefault("sbfree", xcbSbfree0())))
             val fr = xcbSbfreeIds(ex)
-            val rvn = xcbFresh(idx)
-            val edz2 = xcbDiDropPfx(exDiz, cpfx)
-            val loc0 = if (!tailP && mapp(edz2) && edz2.size > 0L) ((emptyMap() + (0L to rvn)) + ("diz:" + rvn to edz2)) else emptyMap()
+            val loc0 = xcbCallLoc0(c2, st, lbl, tailP, idx, exDiz, cpfx)
             return Pair(c2, xcbAfterCall(
                 c2,
                 xcbSbfreeAdd(listOf(regs, listOf(true, null, null), xcbDangleMap(stLive[2], fr), loc0), fr)
@@ -4215,18 +4213,24 @@ fun xcbUubRefine(st: Any?, sp: Any?, fl: Any?, cc: String, takenP: Boolean): Any
     if (u == null || u <= 0L) {
         return st
     } else {
-        return xcbVnMap(
+        return xcbRecordAuDi(
             st,
-            sp,
-            x.first,
-            { v ->
-                if (!(xctS(v) != null) && xctScalarP(v) != null && (!(needNn != null) || xctNn(v) != null)) {
-                    val old = xctUub(v)
-                    (xctWithNn(v) + (12L to if (numberp(old) && old < u) old else u))
-                } else {
-                    v
+            xcbVnMap(
+                st,
+                sp,
+                x.first,
+                { v ->
+                    if (!(xctS(v) != null) && xctScalarP(v) != null && (!(needNn != null) || xctNn(v) != null)) {
+                        val old = xctUub(v)
+                        (xctWithNn(v) + (12L to if (numberp(old) && old < u) old else u))
+                    } else {
+                        v
+                    }
                 }
-            }
+            ),
+            x.first,
+            u,
+            needNn
         )
     }
 }
@@ -4271,7 +4275,7 @@ fun xcbEdgeStates(st: Any?, sp: Any?, cc: String, fl: Any?): Any? {
         cc,
         true
     )
-    return Pair(if (ztest != null && cc == "ne") xcbApplyDiz(f0, x.first) else f0, if (ztest != null && cc == "e") xcbApplyDiz(t0, x.first) else t0)
+    return Pair(if (ztest != null && cc == "ne") xcbApplyDiz(f0, sp, x.first) else f0, if (ztest != null && cc == "e") xcbApplyDiz(t0, sp, x.first) else t0)
 }
 
 // Compare right-operand bound recorded in the flags: 2 for a public non-negative fixnum scalar, t for a public
@@ -5676,8 +5680,8 @@ fun xcbCheckMirOpts(lmod: Any?, mir: List<Any?>, want0: Any?, idxs: List<Any?>, 
         return Triple(null, lerr, null)
     } else {
         val (okf, fns, lnames, errf) = xctIndexFuncs(if (pairp(lmod)) lmod.second else null, emptyMap(), null)
-        val posLn = if (okf != null && (xcbMirPosOrderOkP(mir, lnames)) != null) lnames else null
-        val exactOk = xcbMirAllUntaggedInFnsP(mir, if (okf != null) fns else emptyMap())
+        val posLn = if (okf != null && (xcbMirPosOrderOkP(mir, lnames, fns)) != null) lnames else null
+        val exactOk = if (posLn != null) xcbMirAllUntaggedInFnsP(mir, fns) else !(xcbMirHasUntaggedGenP(mir) != null)
         val (mfns, mnames, labels) = xcbIndexMir(
             mir,
             if (okf != null) fns else emptyMap(),
@@ -5688,9 +5692,19 @@ fun xcbCheckMirOpts(lmod: Any?, mir: List<Any?>, want0: Any?, idxs: List<Any?>, 
             null
         )
         val (byAir, rerr) = if (okf != null && lnames != null) xctResolveNameEx(lnames, want, exactP) else Pair(null, null)
-        val (lbl, berr) = xcbPickMirLbl(mfns, mnames, labels, byAir, want, exactP, exactOk)
-        val (f, ferr) = if (okf != null && lnames != null && lbl != null) xcbMirAirFn(fns, byAir, mfns[lbl], lbl, exactOk) else Pair(null, null)
+        val (lbl, berr) = xcbPickMirLbl(
+            if (okf != null) fns else emptyMap(),
+            mfns,
+            mnames,
+            labels,
+            byAir,
+            want,
+            exactP,
+            exactOk
+        )
+        val (f, ferr) = if (okf != null && lnames != null && lbl != null) xcbMirAirFn(fns, mnames, byAir, mfns[lbl], lbl) else Pair(null, null)
         val kinds = if (f == null) xcbRawKinds(idxs) else reverse(xavListFold({ acc: List<Any?>, p -> Pair(xctParamKind(p), acc) }, null, nth(2L, f)))
+        val serr = xctSpanBindErr(want, kinds, idxs, ovr)
         when {
             berr != null -> {
                 return Triple(null, berr, null)
@@ -5706,15 +5720,20 @@ fun xcbCheckMirOpts(lmod: Any?, mir: List<Any?>, want0: Any?, idxs: List<Any?>, 
                 !(xavListLen(labels) == xavListLen(lnames))) -> {
                 return Triple(null, "AIR-L/MIR function count mismatch (" + xavListLen(lnames).toString() + " vs " + xavListLen(labels).toString() + "): cannot map " + want + " to its MIR label", null)
             }
+            (okf != null && lnames != null && f == null) -> {
+                return Triple(null, want + ": cannot bind MIR label " + lbl + " to a validated AIR-L signature", null)
+            }
             (f != null && xcbMixedOverflowP(nth(2L, f), xcbNreg(arch), 0L, 0L)) -> {
                 return Triple(null, want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)", null)
             }
-            ((xavListAnyP({ i -> i >= xcbNreg(arch) }, idxs)) != null &&
-                (f == null || !(xcbGprParamsP(nth(2L, f))))) -> {
+            (f == null && (xavListAnyP({ i -> i >= xcbNreg(arch) }, idxs)) != null) -> {
                 return Triple(null, want + ": secret parameter index >= " + xcbNreg(arch).toString() + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)", null)
             }
             (xavListAnyP({ i -> i >= xavListLen(kinds) }, idxs)) != null -> {
                 return Triple(null, want + ": secret parameter index out of range", null)
+            }
+            serr != null -> {
+                return Triple(null, serr, null)
             }
             else -> {
                 val c0 = xctHpInit(
@@ -5725,9 +5744,11 @@ fun xcbCheckMirOpts(lmod: Any?, mir: List<Any?>, want0: Any?, idxs: List<Any?>, 
                 )
                 val ps = if (f == null) null else nth(2L, f)
                 val (c1a, avs) = xctEntryArgsLoop(c0, kinds, 0L, idxs, ovr, null)
-                val c1 = xcbSeedExtraArgs(c1a, avs, 0L, xcbNreg(arch))
-                val est = if (arch == "a64") xcaEntryState(avs, ps) else xcbEntryState(avs, ps)
-                val viols = reverse((xcbRounds(c1, lbl, xcbSeedTcArgs(est, avs, 0L, xcbNreg(arch)), 0L))["viol"])
+                val gprOvf = (f != null && xcbGprParamsP(ps))
+                val c1 = if (gprOvf != null) xcbSeedExtraArgs(c1a, avs, 0L, xcbNreg(arch)) else c1a
+                val est0 = if (arch == "a64") xcaEntryState(avs, ps) else xcbEntryState(avs, ps)
+                val est = if (gprOvf != null) xcbSeedTcArgs(est0, avs, 0L, xcbNreg(arch)) else est0
+                val viols = reverse((xcbRounds(c1, lbl, est, 0L))["viol"])
                 return Triple(viols == null, if (viols == null) "OK" else viols.first, viols)
             }
         }
@@ -6016,6 +6037,9 @@ fun xcbSecretDesc(idxs: List<Any?>, ovr: XctAmap): String {
                                 }
                                 stringp(k) -> {
                                     k
+                                }
+                                (pairp(k) && k.first == "span") -> {
+                                    nth(1L, k) + "=" + (nth(2L, k)).toString()
                                 }
                                 else -> {
                                     "struct"

@@ -297,7 +297,8 @@
       (let* ((n (if (xav-str-ends-with-p s "0") 0 1))
              (mask (xca-bm-av n immr imms))
              (a (xca-rz st rn))
-             (r (cond ((xav-str-starts-with-p s "and") (xct-and a mask)) ((xav-str-starts-with-p s "orr") (xct-or a mask)) (t (xct-xor a mask)))))
+             (ut (and (fx= n 1) (fx= immr 61) (fx= imms 60)))
+             (r (cond ((xav-str-starts-with-p s "and") (xct-and-raw a mask ut)) ((xav-str-starts-with-p s "orr") (xct-or a mask)) (t (xct-xor a mask)))))
         (values c (if (fx= d 31) (xcb-set st 31 (xct-with-rs r (xct-rs r) nil)) (xcb-set-vn st d r (xcb-fresh idx))) 0 nil)))))
 
 ;; ubfm/sbfm: lsr/asr/lsl aliases are exact shifts (with the block-local (asr (lsl x 3) 3) == x identity and
@@ -741,11 +742,16 @@
               (values c1 st1 0 nil)))))))))
 
 ;; Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-;; writes it, with distinct value numbers for the two loaded words: (values c st).
+;; writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 (def xca-ld-pair ((c xai-cfg-map) st (idx i64) (k1 i64) (k2 i64) (b i64) (off i64) (w i64))
   (bind (c1 st1 x1 y1) (xca-ld c st idx k1 b -1 1 off w nil (xcb-fresh idx))
     (bind (c2 st2 x2 y2) (xca-ld c1 st idx k2 b -1 1 (fx+ off w) w nil (cat (xcb-fresh idx) "p"))
-      (values c2 (if (fx= k1 31) st2 (xcb-set-vn st2 k1 (xcb-reg st1 k1) (xcb-vn st1 k1)))))))
+      (let* ((so (if (fx= w 8) (xct-so (xcb-reg st b)) nil))
+             (o1 (if (null so) nil (xcb-fx-add so off)))
+             (sv1 (if (null o1) nil (get (at st1 3) (cat "sv" (str o1)))))
+             (st3 (if (fx= k1 31) st2 (xcb-set-vn st2 k1 (xcb-reg st1 k1) (xcb-vn st1 k1)))))
+        (values c2 (if (null sv1) st3
+                     (vec (at st3 0) (at st3 1) (at st3 2) (put (at st3 3) (cat "sv" (str (car sv1))) sv1))))))))
 
 ;; PC-relative address materialization and literal-pool style global loads/stores.
 (def xca-step-adr ((c xai-cfg-map) st ins (idx i64))
@@ -762,7 +768,7 @@
     (if (not ok)
       (values (xct-viol c (cat (xcb-where c idx) ": invalid AArch64 operand in " (str op) " (fail closed)")) st 3 nil)
       (let* ((code-p (or (xav-a64-local-lbl-p lbl) (not (stringp lbl))))
-             (p (if code-p (xct-pub) (xct-ptr-av (cat "g:" (str lbl)) "obj"))))
+             (p (if code-p (xct-pub) (xcb-gptr-av lbl))))
         (cond
           ((eq op 'adr-lbl)
            (let ((st1 (xca-wz st r1 p (xcb-fresh idx))))
@@ -1048,8 +1054,8 @@
              (sts (cond (bc (xcb-edge-states st sp (xca-cc (nth 1 ins)) fl))
                         ((and sg (eq op 'tbnz)) (cons (xcb-sgn-refine st sp (xcb-vn st (nth 1 ins))) st))
                         (sg (cons st (xcb-sgn-refine st sp (xcb-vn st (nth 1 ins)))))
-                        ((and (eq op 'cbz) (not (null rvn))) (cons st (xcb-apply-diz st rvn)))
-                        ((and (eq op 'cbnz) (not (null rvn))) (cons (xcb-apply-diz st rvn) st))
+                        ((and (eq op 'cbz) (not (null rvn))) (cons st (xcb-apply-diz st sp rvn)))
+                        ((and (eq op 'cbnz) (not (null rvn))) (cons (xcb-apply-diz st sp rvn) st))
                         (t (cons st st)))))
         (xca-cond-out c1 sts idx dec tgt)))))
 

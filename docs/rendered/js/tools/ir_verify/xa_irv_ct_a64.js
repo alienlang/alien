@@ -597,7 +597,8 @@ function xcaStepBm(c, st, ins, idx) {
     const n = (al_truthy(xavStrEndsWithP(s, "0")) ? 0n : 1n);
     const mask = xcaBmAv(n, immr, imms);
     const a = xcaRz(st, rn);
-    const r = (al_truthy(xavStrStartsWithP(s, "and")) ? xctAnd(a, mask) : (al_truthy(xavStrStartsWithP(s, "orr")) ? xctOr(a, mask) : xctXor(a, mask)));
+    const ut = (al_bool((n === 1n)) && (al_bool((immr === 61n)) && al_bool((imms === 60n))));
+    const r = (al_truthy(xavStrStartsWithP(s, "and")) ? xctAndRaw(a, mask, ut) : (al_truthy(xavStrStartsWithP(s, "orr")) ? xctOr(a, mask) : xctXor(a, mask)));
     return [c, (
       (d === 31n)
         ? xcbSet(st, 31n, xctWithRs(r, xctRs(r), null))
@@ -1357,13 +1358,26 @@ function xcaStepPair(c, st, ins, idx) {
 
 /**
  * Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
- * writes it, with distinct value numbers for the two loaded words: (values c st).
+ * writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
  */
 /** @param {XaiCfgMap} c @param {bigint} idx @param {bigint} k1 @param {bigint} k2 @param {bigint} b @param {bigint} off @param {bigint} w */
 function xcaLdPair(c, st, idx, k1, k2, b, off, w) {
   const [c1, st1, x1, y1] = xcaLd(c, st, idx, k1, b, -1n, 1n, off, w, null, xcbFresh(idx));
   const [c2, st2, x2, y2] = xcaLd(c1, st, idx, k2, b, -1n, 1n, al_wrap((off + w)), w, null, (xcbFresh(idx) + "p"));
-  return [c2, ((k1 === 31n) ? st2 : xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1)))];
+  const so = ((w === 8n) ? xctSo(xcbReg(st, b)) : null);
+  const o1 = ((so === null) ? null : xcbFxAdd(so, off));
+  const sv1 = ((o1 === null) ? null : ((al_at(st1, 3n)).get(("sv" + al_str(o1))) ?? null));
+  const st3 = ((k1 === 31n) ? st2 : xcbSetVn(st2, k1, xcbReg(st1, k1), xcbVn(st1, k1)));
+  return [c2, (
+    (sv1 === null)
+      ? st3
+      : [
+        al_at(st3, 0n),
+        al_at(st3, 1n),
+        al_at(st3, 2n),
+        mapPut(al_at(st3, 3n), ("sv" + al_str(head(sv1))), sv1)
+      ]
+  )];
 }
 
 /** PC-relative address materialization and literal-pool style global loads/stores. */
@@ -1390,7 +1404,7 @@ function xcaStepAdr(c, st, ins, idx) {
     return [xctViol(c, (xcbWhere(c, idx) + ": invalid AArch64 operand in " + al_str(op) + " (fail closed)")), st, 3n, null];
   } else {
     const codeP = al_or(xavA64LocalLblP(lbl), () => al_bool((!stringp(lbl))));
-    const p = (al_truthy(codeP) ? xctPub() : xctPtrAv(("g:" + al_str(lbl)), "obj"));
+    const p = (al_truthy(codeP) ? xctPub() : xcbGptrAv(lbl));
     if (al_eq(op, sym("adr-lbl"))) {
       const st1 = xcaWz(st, r1, p, xcbFresh(idx));
       return [c, (((!(r1 === 31n)) && al_truthy(xcbFnHasJtblP(c, lbl))) ? xcbMarkJtb(st1, r1, lbl) : st1), 0n, null];
@@ -2360,7 +2374,7 @@ function xcaStepCond(c, st, ins, idx) {
     );
     const rvn = ((al_truthy(bc) || al_truthy(tb) || al_truthy(secret)) ? null : xcbVn(st, nth(1n, ins)));
     const sp = xcaSp(st);
-    const sts = (al_truthy(bc) ? xcbEdgeStates(st, sp, xcaCc(nth(1n, ins)), fl) : ((al_truthy(sg) && al_eq(op, sym("tbnz"))) ? cons(xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins))), st) : (al_truthy(sg) ? cons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins)))) : ((al_eq(op, sym("cbz")) && (!(rvn === null))) ? cons(st, xcbApplyDiz(st, rvn)) : ((al_eq(op, sym("cbnz")) && (!(rvn === null))) ? cons(xcbApplyDiz(st, rvn), st) : cons(st, st))))));
+    const sts = (al_truthy(bc) ? xcbEdgeStates(st, sp, xcaCc(nth(1n, ins)), fl) : ((al_truthy(sg) && al_eq(op, sym("tbnz"))) ? cons(xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins))), st) : (al_truthy(sg) ? cons(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1n, ins)))) : ((al_eq(op, sym("cbz")) && (!(rvn === null))) ? cons(st, xcbApplyDiz(st, sp, rvn)) : ((al_eq(op, sym("cbnz")) && (!(rvn === null))) ? cons(xcbApplyDiz(st, sp, rvn), st) : cons(st, st))))));
     return xcaCondOut(c1, sts, idx, dec, tgt);
   }
 }

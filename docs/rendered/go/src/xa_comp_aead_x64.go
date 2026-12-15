@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 258 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -91,13 +91,11 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
 // Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
-// local
 func xaAeadEmitBytes(acc any, bs any) any {
 	return xaAsm(acc, ascii(xaMdBytesLoop(bs, nil)))
 }
 
 // Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
-// local
 func xaAeadStoreU32s(acc any, tmp any, off any, ws any) any {
 	if (ws == nil) {
 		return acc
@@ -118,7 +116,6 @@ func xaAeadLoadXmm128(acc any, xmm any, tmp any, off any, ws any) any {
 }
 
 // Emit `66 [REX] 0F opc2 ModRM` (e.g., pand=0xDB, por=0xEB).
-// local
 func xaAeadSse2(acc any, opc2 any, dst any, src any) any {
 	rex := xaMdRex(dst, src)
 	m := xaMdModrm(dst, src)
@@ -129,7 +126,6 @@ func xaAeadSse2(acc any, opc2 any, dst any, src any) any {
 }
 
 // Emit `66 [REX] 0F 38 opc3 ModRM` (aesenc=0xDC, aesenclast=0xDD).
-// local
 func xaAeadSse38(acc any, opc3 any, dst any, src any) any {
 	rex := xaMdRex(dst, src)
 	m := xaMdModrm(dst, src)
@@ -140,7 +136,6 @@ func xaAeadSse38(acc any, opc3 any, dst any, src any) any {
 }
 
 // Emit `66 [REX] 0F 3A opc3 ModRM imm8` (aeskeygenassist=0xDF, pclmulqdq=0x44).
-// local
 func xaAeadSse3aImm(acc any, opc3 any, dst any, src any, imm any) any {
 	rex := xaMdRex(dst, src)
 	m := xaMdModrm(dst, src)
@@ -176,67 +171,36 @@ func xaAeadVex256(acc any, mmmmm any, vvvv any, opc any, reg any, rm any, imm an
 }
 
 // Emit `aesenc dst, src`.
-// local
 func xaAeadAesenc(acc any, dst any, src any) any {
 	return xaAeadSse38(acc, 220, dst, src)
 }
 
 // Emit `aesenclast dst, src`.
-// local
 func xaAeadAesenclast(acc any, dst any, src any) any {
 	return xaAeadSse38(acc, 221, dst, src)
 }
 
 // Emit `aeskeygenassist dst, src, imm8`.
-// local
 func xaAeadAeskeygen(acc any, dst any, src any, imm any) any {
 	return xaAeadSse3aImm(acc, 223, dst, src, imm)
 }
 
 // Emit `pclmulqdq dst, src, imm8`.
-// local
 func xaAeadPclmul(acc any, dst any, src any, imm any) any {
 	return xaAeadSse3aImm(acc, 68, dst, src, imm)
 }
 
 // Emit `pslldq dst, imm8` (byte shift left).
-// local
 func xaAeadPslldq(acc any, dst any, imm any) any {
 	return xaAeadSseShift(acc, 115, 7, dst, imm)
 }
 
-// Emit `psrldq dst, imm8` (byte shift right).
-// local
-func xaAeadPsrldq(acc any, dst any, imm any) any {
-	return xaAeadSseShift(acc, 115, 3, dst, imm)
-}
-
-// Emit `psllq dst, imm8` (64-bit lane shift left).
-// local
-func xaAeadPsllq(acc any, dst any, imm any) any {
-	return xaAeadSseShift(acc, 115, 6, dst, imm)
-}
-
-// Emit `psrlq dst, imm8` (64-bit lane shift right).
-// local
-func xaAeadPsrlq(acc any, dst any, imm any) any {
-	return xaAeadSseShift(acc, 115, 2, dst, imm)
-}
-
-// Emit `psrad dst, imm8` (32-bit lane arithmetic shift right).
-// local
-func xaAeadPsrad(acc any, dst any, imm any) any {
-	return xaAeadSseShift(acc, 114, 4, dst, imm)
-}
-
 // Emit `pand dst, src`.
-// local
 func xaAeadPand(acc any, dst any, src any) any {
 	return xaAeadSse2(acc, 219, dst, src)
 }
 
 // Emit `por dst, src`.
-// local
 func xaAeadPor(acc any, dst any, src any) any {
 	return xaAeadSse2(acc, 235, dst, src)
 }
@@ -247,34 +211,10 @@ func xaAeadVpshufd(acc any, dst any, src any, imm any) any {
 	return xaAeadVex256(acc, 1, 0, 112, dst, src, imm)
 }
 
-// Emit `vpslld dst, src, imm8` (256-bit AVX2).
-// local
-func xaAeadVpslld(acc any, dst any, src any, imm any) any {
-	return xaAeadVex256(acc, 1, dst, 114, 6, src, imm)
-}
-
-// Emit `vpsrld dst, src, imm8` (256-bit AVX2).
-// local
-func xaAeadVpsrld(acc any, dst any, src any, imm any) any {
-	return xaAeadVex256(acc, 1, dst, 114, 2, src, imm)
-}
-
 // Emit `vpor dst, src1, src2` (256-bit AVX2).
 // local
 func xaAeadVpor(acc any, dst any, src1 any, src2 any) any {
 	return xaAeadVex256(acc, 1, src1, 235, dst, src2, -1)
-}
-
-// Emit `vinserti128 dst, src1, xmm_src2, imm8`.
-// local
-func xaAeadVinserti128(acc any, dst any, src1 any, src2 any, imm any) any {
-	return xaAeadVex256(acc, 3, src1, 56, dst, src2, imm)
-}
-
-// Emit `vextracti128 xmm_dst, ymm_src, imm8`.
-// local
-func xaAeadVextracti128(acc any, dst any, src any, imm any) any {
-	return xaAeadVex256(acc, 3, 0, 57, src, dst, imm)
 }
 
 // Little-endian bytes of the displacement `v` as disp8 (`n` = 1) or disp32 (`n` = 4).
@@ -334,26 +274,13 @@ func xaAeadAddqM(acc any, r any, base any, disp any) any {
 	return xaAeadGm(acc, []any{3}, r, base, disp, nil)
 }
 
-// Emit `adc r64, [base + disp]`.
-// local
-func xaAeadAdcqM(acc any, r any, base any, disp any) any {
-	return xaAeadGm(acc, []any{19}, r, base, disp, nil)
-}
-
 // Emit `xor r64, [base + disp]`.
 // local
 func xaAeadXorqM(acc any, r any, base any, disp any) any {
 	return xaAeadGm(acc, []any{51}, r, base, disp, nil)
 }
 
-// Emit `imul r64, [base + disp]` (low 64 bits of the product).
-// local
-func xaAeadImulqM(acc any, r any, base any, disp any) any {
-	return xaAeadGm(acc, []any{15, 175}, r, base, disp, nil)
-}
-
 // Emit `adc r64, imm8` (sign-extended imm8).
-// local
 func xaAeadAdcRi8(acc any, r any, imm any) any {
 	return xaAeadEmitBytes(
 		acc,
@@ -424,7 +351,6 @@ func xaAeadYpshufbM(acc any, dst any, src any, base any, disp any) any {
 }
 
 // Emit `vbroadcasti128 ymm, [base + disp]`.
-// local
 func xaAeadYbcastM(acc any, y any, base any, disp any) any {
 	return xaAeadVxm(acc, 1, 1, 2, 0, 90, y, base, disp, -1)
 }
@@ -547,7 +473,6 @@ func xaAeadMulxM(acc any, hi any, lo any, base any, disp any) any {
 }
 
 // Emit `vzeroall` (clears every ymm register, including key and keystream material).
-// local
 func xaAeadVzeroall(acc any) any {
 	return xaAeadEmitBytes(acc, []any{197, 252, 119})
 }
@@ -656,6 +581,10 @@ func xaRtAeadProbeOnto(acc any) any {
 		xorRr(1, 1),
 		cpuid(),
 		movRr(9, 1),
+		testRi(9, 512),
+		jcc("e", ".Laead_probe_chk_aes"),
+		orRi(8, 32),
+		label(".Laead_probe_chk_aes"),
 		movRr(10, 9),
 		andRi(10, 33554946),
 		cmpRi(10, 33554946),
@@ -920,7 +849,7 @@ func xaAeadGhashReduce(acc any) any {
 func xaAeadGhashFold(acc any) any {
 	a4 := xaAsm(acc, pxorXx(14, 12), pxorXx(14, 13), movdqaXx(15, 14))
 	a5 := xaAeadPslldq(a4, 15, 8)
-	a6 := xaAeadPsrldq(a5, 14, 8)
+	a6 := xaAeadSseShift(a5, 115, 3, 14, 8)
 	return xaAeadGhashReduce(xaAsm(a6, pxorXx(12, 15), pxorXx(13, 14)))
 }
 
@@ -940,10 +869,10 @@ func xaAeadGhashMul(acc any) any {
 // local
 func xaAeadGhashInitH(acc any) any {
 	a0 := xaAsm(acc, pshufdXxi(12, 8, 255))
-	a1 := xaAeadPsrad(a0, 12, 31)
+	a1 := xaAeadSseShift(a0, 114, 4, 12, 31)
 	a2 := xaAsm(a1, movdqaXx(13, 8), movdqaXx(14, 8))
-	a3 := xaAeadPsllq(a2, 13, 1)
-	a4 := xaAeadPsrlq(a3, 14, 63)
+	a3 := xaAeadSseShift(a2, 115, 6, 13, 1)
+	a4 := xaAeadSseShift(a3, 115, 2, 14, 63)
 	a5 := xaAeadPslldq(a4, 14, 8)
 	a6 := xaAeadPor(a5, 13, 14)
 	a7 := xaAeadLoadXmm128(a6, 14, 0, 256, []any{1, 0, 0, 3254779904})
@@ -1157,7 +1086,7 @@ func xaAeadYghashAcc(acc any, c any, j any, first any) any {
 // Fold the two 128-bit lanes of ymm `r` into xmm `r` (VEX.128, temporary xmm15).
 // local
 func xaAeadYfoldLanes(acc any, r any) any {
-	return xaAeadXvpxor(xaAeadVextracti128(acc, 15, r, 1), r, r, 15)
+	return xaAeadXvpxor(xaAeadVex256(acc, 3, 0, 57, r, 15, 1), r, r, 15)
 }
 
 // Emit the aggregated 8-block GHASH of the big-endian block pairs in ymm `c0`..`c3` (memory order) into xmm10:
@@ -1389,7 +1318,7 @@ func xaAeadVaesSetup(acc any, nr any, p any) any {
 // local
 func xaAeadVaesCtr(acc any, nr any, p any) any {
 	a0 := xaAsm(
-		xaAeadVinserti128(
+		xaAeadVex256(
 			xaAsm(
 				acc,
 				movRm(0, 8, 72),
@@ -1400,7 +1329,9 @@ func xaAeadVaesCtr(acc any, nr any, p any) any {
 				jcc("b", alCat(p, "_bulk4")),
 				vzeroupper(),
 			),
+			3,
 			11,
+			56,
 			11,
 			11,
 			1,
@@ -1475,7 +1406,7 @@ func xaAeadZghashPart(acc any, nr any, q any, qk any, xin any, init any, red any
 	a0 := xaAeadGcmZghashKPair(xaAeadGcmZghashKPair(acc, 0, init, nr, q, qk, xin), 2, nil, nr, q, qk, xin)
 	if alTruthy(red) {
 		return xaAeadXvpxor(
-			xaAeadVextracti128(
+			xaAeadVex256(
 				xaAeadVx(
 					xaAeadEv(
 						xaAeadZreduce(xaAeadZ3(a0, 3, 1, 37, 14, 8, 9, 150), 8, 9, 14, 12),
@@ -1498,8 +1429,11 @@ func xaAeadZghashPart(acc any, nr any, q any, qk any, xin any, init any, red any
 					12,
 					-1,
 				),
-				12,
+				3,
+				0,
+				57,
 				9,
+				12,
 				1,
 			),
 			10,
@@ -1585,12 +1519,6 @@ func xaAeadZstep(acc any, nr any, g any, ds any) any {
 		ds,
 		0,
 	)
-}
-
-// Load the 4 ciphertext quads at `[rsi]` into zmm4..zmm7.
-// local
-func xaAeadZld4(acc any) any {
-	return xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(acc, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192)
 }
 
 // Broadcast round keys rk[r..nr] from `[base + off0 + 16*r]` into zmm(16 + r).
@@ -1788,14 +1716,14 @@ func xaAeadZaesCtr(acc any, nr any, p any) any {
 		jcc("b", alCat(p, "_zo1")),
 	)
 	a6 := xaAeadZstep(
-		xaAeadZld4(a5),
+		xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(a5, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192),
 		nr,
 		xaAeadZghashPart(nil, nr, 1216, 704, true, true, nil),
 		[]any{0, 1, 2, 3},
 	)
 	a7 := xaAsm(
 		xaAeadZstep(
-			xaAeadZld4(a6),
+			xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(a6, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192),
 			nr,
 			xaAeadZghashPart(nil, nr, 960, 448, nil, nil, true),
 			[]any{0, 1, 2, 3},
@@ -1806,7 +1734,7 @@ func xaAeadZaesCtr(acc any, nr any, p any) any {
 		jcc("b", alCat(p, "_zx")),
 	)
 	a8 := xaAeadZstep(
-		xaAeadZld4(a7),
+		xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(a7, 4, 6, 0), 5, 6, 64), 6, 6, 128), 7, 6, 192),
 		nr,
 		xaAeadZghashPart(nil, nr, 960, 448, true, true, true),
 		[]any{0, 1, 2, 3},
@@ -2141,9 +2069,7 @@ func xaAeadGcmSetupOnto(acc any, nr any, p any) any {
 	)
 }
 
-// Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
-// before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
-// zmm loop wiped zmm16..zmm31).
+// Zero the 1472-byte GCM frame and xmm0..xmm15 (used on SSE/AVX2 paths).
 // local
 func xaAeadGcmWipe(acc any) any {
 	return xaAeadZeroXmms(xaAeadWipe16(xaAsm(acc, pxorXx(1, 1)), 0, 92), 0)
@@ -2155,12 +2081,20 @@ func xaAeadGcmWipe(acc any) any {
 func xaAeadGcmWipeAny(acc any, p any) any {
 	a0 := xaAsm(acc, movRm(9, 8, 72), testRi(9, 64), jcc("e", alCat(p, "_wsse")))
 	return xaAsm(
-		xaAeadGcmWipe(
-			xaAsm(
-				xaAeadVzeroall(xaAeadZwipeFrame(xaAeadZxor(a0, 0, 0, 0), 0, 23)),
-				jmp(alCat(p, "_wdone")),
-				label(alCat(p, "_wsse")),
+		xaAeadZeroXmms(
+			xaAeadWipe16(
+				xaAsm(
+					xaAsm(
+						xaAeadVzeroall(xaAeadZwipeFrame(xaAeadZxor(a0, 0, 0, 0), 0, 23)),
+						jmp(alCat(p, "_wdone")),
+						label(alCat(p, "_wsse")),
+					),
+					pxorXx(1, 1),
+				),
+				0,
+				92,
 			),
+			0,
 		),
 		label(alCat(p, "_wdone")),
 	)
@@ -2263,7 +2197,11 @@ func xaRtAeadGcm256Onto(acc any) any {
 // else via mul. Leaves d0 = r8:r14 = h0*r0 + h1*s1 and r10:r9 = h0*r1 + h1*r0 (clobbers rax, rdx).
 // local
 func xaAeadPolyHead(acc any, base any, disp any, bmi2 any) any {
-	a0 := xaAeadAdcRi8(xaAeadAdcqM(xaAeadAddqM(acc, 14, base, disp), 3, base, (disp + 8)), 5, 1)
+	a0 := xaAeadAdcRi8(
+		xaAeadGm(xaAeadAddqM(acc, 14, base, disp), []any{19}, 3, base, (disp + 8), nil),
+		5,
+		1,
+	)
 	if alTruthy(bmi2) {
 		a1 := xaAeadMulxM(xaAeadMulx(xaAsm(a0, movRr(2, 14)), 8, 14, 11), 10, 9, 4, 920)
 		a2 := xaAeadMulxM(xaAsm(a1, movRr(2, 3)), 3, 0, 4, 928)
@@ -2293,7 +2231,14 @@ func xaAeadPolyHead(acc any, base any, disp any, bmi2 any) any {
 func xaAeadPolyBlk(acc any, base any, disp any, bmi2 any) any {
 	a0 := xaAeadAdcRi8(
 		xaAsm(
-			xaAeadImulqM(xaAsm(xaAeadPolyHead(acc, base, disp, bmi2), movRr(3, 5)), 3, 4, 928),
+			xaAeadGm(
+				xaAsm(xaAeadPolyHead(acc, base, disp, bmi2), movRr(3, 5)),
+				[]any{15, 175},
+				3,
+				4,
+				928,
+				nil,
+			),
 			addRr(9, 3),
 			movRr(3, 8),
 		),
@@ -2362,7 +2307,12 @@ func xaAeadYrot(acc any, b any, tmp any, n any, v512 any) any {
 	if alTruthy(v512) {
 		return xaAeadVprold(acc, b, b, n)
 	} else {
-		return xaAeadVpor(xaAeadVpslld(xaAeadVpsrld(acc, tmp, b, (32 - n)), b, b, n), b, b, tmp)
+		return xaAeadVpor(
+			xaAeadVex256(xaAeadVex256(acc, 1, tmp, 114, 2, b, (32 - n)), 1, b, 114, 6, b, n),
+			b,
+			b,
+			tmp,
+		)
 	}
 }
 
@@ -2632,8 +2582,8 @@ func xaAeadCc8Setup(acc any) any {
 			1797285236,
 		},
 	)
-	a2 := xaAeadYbcastM(xaAeadLdq(a1, 0, 7, 0), 0, 0, 0)
-	a3 := xaAeadYst(xaAeadYbcastM(xaAeadYst(a2, 4, 32, 0), 0, 0, 16), 4, 64, 0)
+	a2 := xaAeadVxm(xaAeadLdq(a1, 0, 7, 0), 1, 1, 2, 0, 90, 0, 0, 0, -1)
+	a3 := xaAeadYst(xaAeadVxm(xaAeadYst(a2, 4, 32, 0), 1, 1, 2, 0, 90, 0, 0, 16, -1), 4, 64, 0)
 	a4 := xaAsm(
 		xaAeadLdq(a3, 6, 7, 8),
 		movRi(0, 1),
@@ -2646,7 +2596,12 @@ func xaAeadCc8Setup(acc any) any {
 		movMr32(4, 908, 0),
 	)
 	a5 := xaAeadYpadddM(
-		xaAeadStoreU32s(xaAeadYbcastM(a4, 0, 4, 896), 0, 320, []any{0, 0, 0, 0, 1, 0, 0, 0}),
+		xaAeadStoreU32s(
+			xaAeadVxm(a4, 1, 1, 2, 0, 90, 0, 4, 896, -1),
+			0,
+			320,
+			[]any{0, 0, 0, 0, 1, 0, 0, 0},
+		),
 		0,
 		0,
 		4,
@@ -2693,18 +2648,21 @@ func xaAeadCc8Small(acc any) any {
 		nil,
 	)
 	return xaAsm(
-		xaAeadLdq(xaAeadCc8Aad(xaAeadCc8PolyKey(a0, 832), ".Lcc_saad"), 0, 4, 952),
+		xaAeadLdq(
+			xaAeadCc8Io(
+				xaAeadPolyBuf(
+					xaAeadLdq(xaAeadLdq(xaAeadLdq(xaAeadCc8PolyKey(a0, 832), 7, 4, 912), 1, 7, 16), 6, 7, 24),
+					".Lcc_saad",
+				),
+			),
+			0,
+			4,
+			952,
+		),
 		cmpRi(0, 0),
 		jcc("e", ".Lcc_hrest"),
 		jmp(".Lcc_tgo"),
 	)
-}
-
-// Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
-// out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
-// local
-func xaAeadCc8Aad(acc any, p any) any {
-	return xaAeadCc8Io(xaAeadPolyBuf(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), p))
 }
 
 // Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
@@ -2715,8 +2673,12 @@ func xaAeadCc8Io(acc any) any {
 	return xaAeadStq(xaAsm(a3, testRr(8, 8), cmovcc("ne", 1, 6)), 4, 968, 1)
 }
 
+// Hash the AAD, then set rsi = in, rdi = out, rcx = ciphertext base, remaining length at `[rsp + 952]`.
+func xaAeadCc8Aad(acc any, p any) any {
+	return xaAeadCc8Io(xaAeadPolyBuf(xaAeadLdq(xaAeadLdq(xaAeadLdq(acc, 7, 4, 912), 1, 7, 16), 6, 7, 24), p))
+}
+
 // Emit `rsi += 512; rdi += 512; [rsp + 952] -= 512`.
-// local
 func xaAeadCc8Advance(acc any) any {
 	return xaAeadStq(
 		xaAsm(xaAeadLdq(xaAsm(acc, addRi(6, 512), addRi(7, 512)), 0, 4, 952), subRi(0, 512)),
@@ -2736,7 +2698,20 @@ func xaAeadCc8Bulk(acc any, p any, fast any) any {
 		jcc("b", ".Lcc_tail"),
 	)
 	return xaAsm(
-		xaAeadCc8Advance(xaAeadCc8Batch(a2, alCat(p, "_b1"), true, nil, fast)),
+		xaAeadStq(
+			xaAsm(
+				xaAeadLdq(
+					xaAsm(xaAeadCc8Batch(a2, alCat(p, "_b1"), true, nil, fast), addRi(6, 512), addRi(7, 512)),
+					0,
+					4,
+					952,
+				),
+				subRi(0, 512),
+			),
+			4,
+			952,
+			0,
+		),
 		jmp(alCat(p, "_loop")),
 	)
 }
@@ -2759,7 +2734,7 @@ func xaAeadCc8Tail(acc any) any {
 func xaAeadCc8Final(acc any) any {
 	a0 := xaAeadAdcRi8(xaAsm(acc, movRr(8, 14), addRi(8, 5), movRr(9, 3)), 9, 0)
 	a1 := xaAsm(xaAeadAdcRi8(a0, 5, 0), shrRi(5, 2), cmovcc("ne", 14, 8), cmovcc("ne", 3, 9))
-	a2 := xaAeadAdcqM(xaAeadAddqM(a1, 14, 4, 936), 3, 4, 944)
+	a2 := xaAeadGm(xaAeadAddqM(a1, 14, 4, 936), []any{19}, 3, 4, 944, nil)
 	a3 := xaAeadLdq(xaAeadLdq(xaAeadLdq(a2, 0, 4, 912), 2, 0, 56), 8, 0, 64)
 	a4 := xaAsm(
 		xaAeadStq(xaAeadStq(xaAsm(a3, testRr(8, 8), jcc("ne", ".Lcc_chk")), 2, 0, 14), 2, 8, 3),
@@ -2801,7 +2776,6 @@ func xaRtAeadChacha20Onto(acc any) any {
 }
 
 // Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).
-// local
 func xaAeadRorx(acc any, dst any, src any, imm any) any {
 	return xaAeadEmitBytes(
 		acc,
@@ -2831,23 +2805,16 @@ func xaAeadAndn(acc any, dst any, a any, b any) any {
 	)
 }
 
-// Emit VEX.128 `vpsrlq` (`ext` 2) or `vpsllq` (`ext` 6) `xmm_dst, xmm_src, imm8`.
-// local
-func xaAeadXshq(acc any, ext any, dst any, src any, imm any) any {
-	return xaAeadVx(acc, 0, 1, 1, dst, 115, ext, src, imm)
-}
-
-// Emit VEX.128 `vpaddq xmm_dst, xmm_a, xmm_b`.
-// local
-func xaAeadXpaddq(acc any, dst any, a any, b any) any {
-	return xaAeadVx(acc, 0, 1, 1, a, 212, dst, b, -1)
-}
-
 // Emit `t ^= rotr(x, r)` on both 64-bit lanes of xmm `x` (temporary `u`).
 // local
 func xaAeadXrotrAcc(acc any, t any, u any, x any, r any) any {
 	return xaAeadXvpxor(
-		xaAeadXvpxor(xaAeadXshq(xaAeadXshq(acc, 2, u, x, r), 6, 12, x, (64 - r)), t, t, u),
+		xaAeadXvpxor(
+			xaAeadVx(xaAeadVx(acc, 0, 1, 1, u, 115, 2, x, r), 0, 1, 1, 12, 115, 6, x, (64 - r)),
+			t,
+			t,
+			u,
+		),
 		t,
 		t,
 		12,
@@ -2857,7 +2824,13 @@ func xaAeadXrotrAcc(acc any, t any, u any, x any, r any) any {
 // Emit `t = rotr(x, r1) ^ rotr(x, r2) ^ (x >> s)` on both lanes of xmm `x` (temporaries `u`, xmm12): s0 or s1.
 // local
 func xaAeadXsigma(acc any, t any, u any, x any, r1 any, r2 any, s any) any {
-	return xaAeadXrotrAcc(xaAeadXrotrAcc(xaAeadXshq(acc, 2, t, x, s), t, u, x, r1), t, u, x, r2)
+	return xaAeadXrotrAcc(
+		xaAeadXrotrAcc(xaAeadVx(acc, 0, 1, 1, t, 115, 2, x, s), t, u, x, r1),
+		t,
+		u,
+		x,
+		r2,
+	)
 }
 
 // Emit schedule step `s` (0..31) for words 2s + 16 and 2s + 17 into the ring register xmm(s mod 8), then store
@@ -2872,7 +2845,17 @@ func xaAeadSha512Xsched(acc any, s any) any {
 	x7 := alMod((j + 7), 8)
 	a0 := xaAeadVx(xaAeadVx(acc, 0, 1, 3, x1, 15, 8, x0, 8), 0, 1, 3, x5, 15, 9, x4, 8)
 	a1 := xaAeadXsigma(xaAeadXsigma(a0, 10, 11, 8, 1, 8, 7), 8, 11, x7, 19, 61, 6)
-	a2 := xaAeadXpaddq(xaAeadXpaddq(xaAeadXpaddq(a1, x0, x0, 10), x0, x0, 9), x0, x0, 8)
+	a2 := xaAeadVx(
+		xaAeadVx(xaAeadVx(a1, 0, 1, 1, x0, 212, x0, 10, -1), 0, 1, 1, x0, 212, x0, 9, -1),
+		0,
+		1,
+		1,
+		x0,
+		212,
+		x0,
+		8,
+		-1,
+	)
 	return xaAeadVxm(
 		xaAeadVxm(a2, 0, 1, 1, x0, 212, 9, 4, (832 + (16 * s)), -1),
 		0,
@@ -3916,7 +3899,20 @@ func xaPqVmovqRax(acc any, x any) any {
 // (x + 2^b) >> (b + 1) is zero (OR-accumulated in ymm8, one branch on the aggregate), jump to .Lntt_skip.
 // local
 func xaPqNttGate(acc any, pfx any, b any) any {
-	a0 := xaAeadVx(xaPqVmovqRax(xaAsm(acc, movRi(0, 1), shlRi(0, b)), 1), 1, 1, 2, 0, 89, 9, 1, -1)
+	a0 := xaAeadVx(
+		xaAeadEmitBytes(
+			xaAsm(acc, movRi(0, 1), shlRi(0, b)),
+			[]any{196, 225, 249, 110, (192 + (8 * 1))},
+		),
+		1,
+		1,
+		2,
+		0,
+		89,
+		9,
+		1,
+		-1,
+	)
 	a1 := xaAsm(xaPqV3(a0, 1, 239, 8, 8, 8, -1), movRr(0, 7), movRi(10, 64), label(alCat(pfx, "g")))
 	a2 := xaPqV3(
 		xaPqVsh(xaPqV3(xaAeadYld(a1, 0, 0, 0), 1, 212, 0, 0, 9, -1), 115, 2, 0, 0, (b + 1)),
@@ -3987,20 +3983,6 @@ func xaPqGateLoop(acc any, pfx any, base any, n any, b any) any {
 		addRi(0, 32),
 		subRi(10, 1),
 		jcc("ne", pfx),
-	)
-}
-
-// Set ymm9 = 2^b in every qword and clear the ymm8 accumulator.
-// local
-func xaPqGateInit(acc any, b any) any {
-	return xaPqV3(
-		xaAeadVx(xaPqVmovqRax(xaAsm(acc, movRi(0, 1), shlRi(0, b)), 1), 1, 1, 2, 0, 89, 9, 1, -1),
-		1,
-		239,
-		8,
-		8,
-		8,
-		-1,
 	)
 }
 
@@ -4121,7 +4103,27 @@ func xaRtPqmulAvx2Onto(acc any) any {
 		cmpRi(1, 2),
 		jcc("ae", ".Lpm_kem"),
 	)
-	g0 := xaPqGateLoop(xaPqGateLoop(xaPqGateInit(a0, 29), ".Lpm_ga", 6, 64, 29), ".Lpm_gb", 2, 64, 29)
+	g0 := xaPqGateLoop(
+		xaPqGateLoop(
+			xaPqV3(
+				xaAeadVx(xaPqVmovqRax(xaAsm(a0, movRi(0, 1), shlRi(0, 29)), 1), 1, 1, 2, 0, 89, 9, 1, -1),
+				1,
+				239,
+				8,
+				8,
+				8,
+				-1,
+			),
+			".Lpm_ga",
+			6,
+			64,
+			29,
+		),
+		".Lpm_gb",
+		2,
+		64,
+		29,
+	)
 	g1 := xaAsm(g0, cmpRi(1, 0), jcc("e", ".Lpm_gd"))
 	g2 := xaAsm(xaPqGateLoop(g1, ".Lpm_gc", 7, 64, 29), label(".Lpm_gd"))
 	g3 := xaAsm(xaAeadVx(g2, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip"))
@@ -4129,7 +4131,17 @@ func xaRtPqmulAvx2Onto(acc any) any {
 	d1 := xaAsm(d0, cmpRi(1, 0), jcc("ne", ".Lpm_dacc"))
 	d2 := xaAsm(xaPqMulDsa(d1, ".Lpm_d0", nil), jmp(".Lpm_done"), label(".Lpm_dacc"))
 	d3 := xaAsm(xaPqMulDsa(d2, ".Lpm_d1", true), jmp(".Lpm_done"), label(".Lpm_kem"))
-	k1 := xaPqKemGate(xaPqGateInit(d3, 15))
+	k1 := xaPqKemGate(
+		xaPqV3(
+			xaAeadVx(xaPqVmovqRax(xaAsm(d3, movRi(0, 1), shlRi(0, 15)), 1), 1, 1, 2, 0, 89, 9, 1, -1),
+			1,
+			239,
+			8,
+			8,
+			8,
+			-1,
+		),
+	)
 	k2 := xaAsm(xaAeadVx(k1, 1, 1, 2, 0, 23, 8, 8, -1), jcc("ne", ".Lpm_skip"))
 	k3 := xaPqMulKem(xaPqBcast(xaPqBcast(k2, 15, 3329), 14, 62209), ".Lpm_k")
 	sk := xaAsm(
@@ -4287,177 +4299,61 @@ func xaRtPqcProbeOnto(acc any) any {
 	)
 }
 
+// True when any runtime symbol name in `names` is present in `rt-names`.
+func xaAeadAnyRtP(names any, rtNames any) any {
+	if (names == nil) {
+		return nil
+	} else if (!(xaSbHasP(alHead(names), rtNames) == nil)) {
+		return true
+	} else {
+		return xaAeadAnyRtP(alTail(names), rtNames)
+	}
+}
+
 // True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`.
 func xaRtAeadNeededP(rtNames any) any {
 	return alOr(
-		(!(xaSbHasP("rt_b_bytes_aes128_ecb_block", rtNames) == nil)),
+		xaAeadAnyRtP(
+			[]any{
+				"rt_b_bytes_aes128_ecb_block",
+				"rt_b_bytes_aes128_gcm_seal",
+				"rt_b_bytes_aes128_gcm_open",
+				"rt_b_bytes_aes256_gcm_seal",
+				"rt_b_bytes_aes256_gcm_open",
+				"rt_b_bytes_aes128_gcm_seal_iv",
+				"rt_b_bytes_aes128_gcm_open_iv",
+				"rt_b_bytes_aes256_gcm_seal_iv",
+				"rt_b_bytes_aes256_gcm_open_iv",
+				"rt_b_bytes_chacha20_poly1305_seal",
+				"rt_b_bytes_chacha20_poly1305_open",
+				"rt_b_bytes_aes256_gcm_siv_seal",
+				"rt_b_bytes_aes256_gcm_siv_open",
+				"rt_b_secret_slot_aead_seal",
+				"rt_b_secret_slot_aead_open",
+				"rt_b_secret_slot_aead_seal_into",
+				"rt_fbip_secret_slot_aead_seal_into",
+				"rt_b_secret_slot_aead_open_into",
+				"rt_fbip_secret_slot_aead_open_into",
+				"rt_b_secret_slot_tls13_seal",
+				"rt_b_secret_slot_tls13_open",
+				"rt_b_secret_slot_quic_1rtt_seal_into",
+				"rt_fbip_secret_slot_quic_1rtt_seal_into",
+				"rt_b_secret_slot_quic_1rtt_open_into",
+				"rt_fbip_secret_slot_quic_1rtt_open_into",
+				"rt_b_secret_slot_aes128_ecb",
+				"rt_b_secret_slot_hmac_into",
+				"rt_b_secret_slot_hkdf_expand",
+				"rt_b_bytes_sha512",
+				"rt_b_bytes_sha384",
+				"rt_b_i32_vec_argon2_fill_block",
+				"rt_fbip_i32_vec_argon2_fill_block",
+				"rt_w1d_aead_hw_flags",
+				"rt_w1d_pqc_hw_flags",
+			},
+			rtNames,
+		),
 		func() any {
-			return alOr(
-				(!(xaSbHasP("rt_b_bytes_aes128_gcm_seal", rtNames) == nil)),
-				func() any {
-					return alOr(
-						(!(xaSbHasP("rt_b_bytes_aes128_gcm_open", rtNames) == nil)),
-						func() any {
-							return alOr(
-								(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal", rtNames) == nil)),
-								func() any {
-									return alOr(
-										(!(xaSbHasP("rt_b_bytes_aes256_gcm_open", rtNames) == nil)),
-										func() any {
-											return alOr(
-												(!(xaSbHasP("rt_b_bytes_aes128_gcm_seal_iv", rtNames) == nil)),
-												func() any {
-													return alOr(
-														(!(xaSbHasP("rt_b_bytes_aes128_gcm_open_iv", rtNames) == nil)),
-														func() any {
-															return alOr(
-																(!(xaSbHasP("rt_b_bytes_aes256_gcm_seal_iv", rtNames) == nil)),
-																func() any {
-																	return alOr(
-																		(!(xaSbHasP("rt_b_bytes_aes256_gcm_open_iv", rtNames) == nil)),
-																		func() any {
-																			return alOr(
-																				(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) == nil)),
-																				func() any {
-																					return alOr(
-																						(!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) == nil)),
-																						func() any {
-																							return alOr(
-																								(!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_seal", rtNames) == nil)),
-																								func() any {
-																									return alOr(
-																										(!(xaSbHasP("rt_b_bytes_aes256_gcm_siv_open", rtNames) == nil)),
-																										func() any {
-																											return alOr(
-																												(!(xaSbHasP("rt_b_secret_slot_aead_seal", rtNames) == nil)),
-																												func() any {
-																													return alOr(
-																														(!(xaSbHasP("rt_b_secret_slot_aead_open", rtNames) == nil)),
-																														func() any {
-																															return alOr(
-																																(!(xaSbHasP("rt_b_secret_slot_aead_seal_into", rtNames) == nil)),
-																																func() any {
-																																	return alOr(
-																																		(!(xaSbHasP("rt_fbip_secret_slot_aead_seal_into", rtNames) == nil)),
-																																		func() any {
-																																			return alOr(
-																																				(!(xaSbHasP("rt_b_secret_slot_aead_open_into", rtNames) == nil)),
-																																				func() any {
-																																					return alOr(
-																																						(!(xaSbHasP("rt_fbip_secret_slot_aead_open_into", rtNames) == nil)),
-																																						func() any {
-																																							return alOr(
-																																								(!(xaSbHasP("rt_b_secret_slot_tls13_seal", rtNames) == nil)),
-																																								func() any {
-																																									return alOr(
-																																										(!(xaSbHasP("rt_b_secret_slot_tls13_open", rtNames) == nil)),
-																																										func() any {
-																																											return alOr(
-																																												(!(xaSbHasP("rt_b_secret_slot_quic_1rtt_seal_into", rtNames) == nil)),
-																																												func() any {
-																																													return alOr(
-																																														(!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_seal_into", rtNames) == nil)),
-																																														func() any {
-																																															return alOr(
-																																																(!(xaSbHasP("rt_b_secret_slot_quic_1rtt_open_into", rtNames) == nil)),
-																																																func() any {
-																																																	return alOr(
-																																																		(!(xaSbHasP("rt_fbip_secret_slot_quic_1rtt_open_into", rtNames) == nil)),
-																																																		func() any {
-																																																			return alOr(
-																																																				(!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) == nil)),
-																																																				func() any {
-																																																					return alOr(
-																																																						(!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) == nil)),
-																																																						func() any {
-																																																							return alOr(
-																																																								(!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) == nil)),
-																																																								func() any {
-																																																									return alOr(
-																																																										(!(xaSbHasP("rt_b_bytes_sha512", rtNames) == nil)),
-																																																										func() any {
-																																																											return alOr(
-																																																												(!(xaSbHasP("rt_b_bytes_sha384", rtNames) == nil)),
-																																																												func() any {
-																																																													return alOr(
-																																																														(!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) == nil)),
-																																																														func() any {
-																																																															return alOr(
-																																																																(!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) == nil)),
-																																																																func() any {
-																																																																	return alOr(
-																																																																		(!(xaSbHasP("rt_w1d_aead_hw_flags", rtNames) == nil)),
-																																																																		func() any {
-																																																																			return alOr(
-																																																																				(!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) == nil)),
-																																																																				func() any {
-																																																																					return xaRtAeadSimdNeededP(rtNames)
-																																																																				},
-																																																																			)
-																																																																		},
-																																																																	)
-																																																																},
-																																																															)
-																																																														},
-																																																													)
-																																																												},
-																																																											)
-																																																										},
-																																																									)
-																																																								},
-																																																							)
-																																																						},
-																																																					)
-																																																				},
-																																																			)
-																																																		},
-																																																	)
-																																																},
-																																															)
-																																														},
-																																													)
-																																												},
-																																											)
-																																										},
-																																									)
-																																								},
-																																							)
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
+			return xaRtAeadSimdNeededP(rtNames)
 		},
 	)
 }
@@ -4487,7 +4383,6 @@ func xaRtAeadX64Ir() any {
 }
 
 // Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
-// local
 func xaEccAdx(acc any, pfx any, dst any, src any) any {
 	return xaAeadEmitBytes(
 		acc,
@@ -4634,7 +4529,7 @@ func xaEccRed25519(acc any) any {
 }
 
 // One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3) — zero adc0 tail.
+// deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
 // local
 func xaEccPstep(acc any, i any) any {
 	t := (8 + i)
@@ -4666,19 +4561,13 @@ func xaEccRedp256Reg(acc any) any {
 	return xaEccCmovc(xaEccCmovc(xaEccCmovc(xaEccCmovc(a4, 12, 8), 13, 9), 14, 10), 15, 11)
 }
 
-// [rdi] = r8..r15 * 2^-256 mod p, canonical.
-// local
-func xaEccRedp256(acc any) any {
-	return xaEccStore4(xaEccRedp256Reg(acc), 12)
-}
-
 // Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 // local
 func xaEccRed(acc any, f any) any {
 	if (f == 0) {
 		return xaEccRed25519(acc)
 	} else {
-		return xaEccRedp256(acc)
+		return xaEccStore4(xaEccRedp256Reg(acc), 12)
 	}
 }
 
@@ -5015,12 +4904,6 @@ func xaEccCswap4(acc any, oa any, ob any, k any) any {
 	}
 }
 
-// Constant-time scalar swap of 32-byte stack slots `[rsp + oa]` and `[rsp + ob]` when `bit-off` low bit is 1.
-// local
-func xaEccCswapStk(acc any, oa any, ob any, bitOff any) any {
-	return xaEccCswap4(xaAsm(acc, movRm(0, 4, bitOff), andRi(0, 1), negR(0)), oa, ob, 0)
-}
-
 // Fused leaf epilogue: wipe `ny` 32-byte stack slots via legacy SSE2 (zero AVX transition penalty), release `fsz`
 // bytes, zero scratch GPRs and return 1.
 // local
@@ -5252,20 +5135,25 @@ func xaRtEdAddOnto(acc any) any {
 		movMr(4, 336, 2),
 		movMr(4, 344, 1),
 	)
-	a1 := xaEccCswapStk(
-		xaEccRunSeq(
-			a0,
-			0,
-			320,
-			328,
-			[]any{
-				[]any{alSym("copy"), 256, alCons(alSym("q"), 0)},
-				[]any{alSym("copy"), 288, alCons(alSym("q"), 32)},
-			},
+	a1 := xaEccCswap4(
+		xaAsm(
+			xaEccRunSeq(
+				a0,
+				0,
+				320,
+				328,
+				[]any{
+					[]any{alSym("copy"), 256, alCons(alSym("q"), 0)},
+					[]any{alSym("copy"), 288, alCons(alSym("q"), 32)},
+				},
+			),
+			movRm(0, 4, 336),
+			andRi(0, 1),
+			negR(0),
 		),
 		256,
 		288,
-		336,
+		0,
 	)
 	a2 := xaAsm(
 		xaEccRunSeq(
@@ -5309,22 +5197,27 @@ func xaRtEdAddOnto(acc any) any {
 			[]any{alSym("mul"), 96, alCons(alSym("p"), 64), alCons(alSym("q"), 64)},
 		},
 	)
-	a5 := xaEccCswapStk(
-		xaEccRunSeq(
-			xaAsm(a4, label(".Leda_t")),
-			0,
-			320,
-			328,
-			[]any{
-				[]any{alSym("sub"), 128, 32, 0},
-				[]any{alSym("add"), 224, 32, 0},
-				[]any{alSym("sub"), 160, 96, 64},
-				[]any{alSym("add"), 192, 96, 64},
-			},
+	a5 := xaEccCswap4(
+		xaAsm(
+			xaEccRunSeq(
+				xaAsm(a4, label(".Leda_t")),
+				0,
+				320,
+				328,
+				[]any{
+					[]any{alSym("sub"), 128, 32, 0},
+					[]any{alSym("add"), 224, 32, 0},
+					[]any{alSym("sub"), 160, 96, 64},
+					[]any{alSym("add"), 192, 96, 64},
+				},
+			),
+			movRm(0, 4, 336),
+			andRi(0, 1),
+			negR(0),
 		),
 		160,
 		192,
-		336,
+		0,
 	)
 	a6 := xaAsm(
 		xaEccRunSeq(
@@ -5401,7 +5294,7 @@ func xaRtEccLookupOnto(acc any) any {
 		cmovcc("b", 10, 8),
 	)
 	a1 := xaAeadVx(
-		xaAeadVpsrld(
+		xaAeadVex256(
 			xaAeadVx(
 				xaAeadVx(xaAeadVx(xaEccVmovq(a0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1),
 				1,
@@ -5413,7 +5306,10 @@ func xaRtEccLookupOnto(acc any) any {
 				8,
 				-1,
 			),
+			1,
 			9,
+			114,
+			2,
 			9,
 			31,
 		),
@@ -5443,23 +5339,6 @@ func xaRtEccLookupOnto(acc any) any {
 	return xaEccLkpExit(xaAsm(xaAeadYst(a5, 7, 64, 2), label(".Llkp_dn")))
 }
 
-// Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-// local
-func xaRtEccProbeOnto(acc any) any {
-	return xaRtEnvCpuidProbeOnto(
-		acc,
-		"rt_ecc_hw_probe",
-		".Lecp_",
-		[]any{1162431553, 1330536270, 1599555679, 1027818309},
-		524576,
-		1,
-		3,
-		0,
-		0,
-	)
-}
-
 // True when the field VM is present in the shaken runtime routine set `rt-names`.
 func xaRtEccNeededP(rtNames any) any {
 	return (!(xaSbHasP("rt_w1d_ecc_hw_flags", rtNames) == nil))
@@ -5481,7 +5360,21 @@ func xaRtEccX64Ir() any {
 												xaRtEccSqOnto(
 													xaRtEccMulOnto(
 														xaRtEccSqOnto(
-															xaRtEccMulOnto(xaRtEccProbeOnto(nil), "rt_fe25519_mul_hw", 0),
+															xaRtEccMulOnto(
+																xaRtEnvCpuidProbeOnto(
+																	nil,
+																	"rt_ecc_hw_probe",
+																	".Lecp_",
+																	[]any{1162431553, 1330536270, 1599555679, 1027818309},
+																	524576,
+																	1,
+																	3,
+																	0,
+																	0,
+																),
+																"rt_fe25519_mul_hw",
+																0,
+															),
 															"rt_fe25519_sq_hw",
 															0,
 														),
@@ -5524,12 +5417,6 @@ func xaModexpAdxM(acc any, pfx any, dst any, base any, disp any) any {
 		acc,
 		alCons(pfx, alCons((72 + func() any { if (dst >= 8) { return 4 }; return 0 }() + func() any { if (base >= 8) { return 1 }; return 0 }()), alCons(15, alCons(56, alCons(246, xaAeadMemop(dst, base, disp)))))),
 	)
-}
-
-// Emit `sbb r64, [base + disp]`.
-// local
-func xaModexpSbbqM(acc any, dst any, base any, disp any) any {
-	return xaAeadGm(acc, []any{27}, dst, base, disp, nil)
 }
 
 // Emit one limb of a 4x-unrolled multiply-add loop (`[rdi + o] += [rsi + o] * rdx`) using `lo` and alternating `hi`.
@@ -5627,7 +5514,7 @@ func xaModexpSosReduce(acc any, pfx any) any {
 		label(alCat(pfx, "ro")),
 		movRm(7, 4, 8),
 	)
-	a1 := xaAeadImulqM(xaAeadLdq(a0, 2, 7, 0), 2, 14, 1040)
+	a1 := xaAeadGm(xaAeadLdq(a0, 2, 7, 0), []any{15, 175}, 2, 14, 1040, nil)
 	a2 := xaAsm(a1, movRr(6, 13), movRr(1, 15), xorRr(10, 10))
 	a3 := xaModexpMaddLoop(
 		a2,
@@ -5660,7 +5547,10 @@ func xaModexpSosReduce(acc any, pfx any) any {
 		label(alCat(pfx, "sb")),
 	)
 	a6 := xaAeadStq(
-		xaAsm(xaModexpSbbqM(xaAsm(xaAeadLdq(a5, 0, 6, 0), addRr(9, 9)), 0, 8, 0), sbbRr(9, 9)),
+		xaAsm(
+			xaAeadGm(xaAsm(xaAeadLdq(a5, 0, 6, 0), addRr(9, 9)), []any{27}, 0, 8, 0, nil),
+			sbbRr(9, 9),
+		),
 		7,
 		0,
 		0,
@@ -6012,7 +5902,10 @@ func xaRtMontRmodnHwOnto(acc any) any {
 		movRr(8, 0),
 	)
 	a4 := xaAeadStq(
-		xaAsm(xaModexpSbbqM(xaAsm(xaAeadStq(a3, 7, 0, 10), addRr(9, 9)), 10, 6, 0), sbbRr(9, 9)),
+		xaAsm(
+			xaAeadGm(xaAsm(xaAeadStq(a3, 7, 0, 10), addRr(9, 9)), []any{27}, 10, 6, 0, nil),
+			sbbRr(9, 9),
+		),
 		3,
 		0,
 		10,
@@ -6066,23 +5959,6 @@ func xaRtMontRmodnHwOnto(acc any) any {
 	)
 }
 
-// Emit `rt_modexp_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_MOD=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
-// and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
-// local
-func xaRtModexpProbeOnto(acc any) any {
-	return xaRtEnvCpuidProbeOnto(
-		acc,
-		"rt_modexp_hw_probe",
-		".Lmep_",
-		[]any{1162431553, 1330536270, 1599555679, 1027886925},
-		524576,
-		1,
-		3,
-		0,
-		0,
-	)
-}
-
 // True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
 func xaRtModexpNeededP(rtNames any) any {
 	return (!(xaSbHasP("rt_w1d_modexp_hw_flags", rtNames) == nil))
@@ -6090,6 +5966,26 @@ func xaRtModexpNeededP(rtNames any) any {
 
 // Emit the modexp CPUID probe, BMI2+ADX SOS multiply/squaring leaves, R mod N leaf, and AVX2 constant-time gather leaf.
 func xaRtModexpX64Ir() any {
-	return reverse(xaRtMontRmodnHwOnto(xaRtMontGatherHwOnto(xaRtMontSqrHwOnto(xaRtMontMulHwOnto(xaRtModexpProbeOnto(nil))))))
+	return reverse(
+		xaRtMontRmodnHwOnto(
+			xaRtMontGatherHwOnto(
+				xaRtMontSqrHwOnto(
+					xaRtMontMulHwOnto(
+						xaRtEnvCpuidProbeOnto(
+							nil,
+							"rt_modexp_hw_probe",
+							".Lmep_",
+							[]any{1162431553, 1330536270, 1599555679, 1027886925},
+							524576,
+							1,
+							3,
+							0,
+							0,
+						),
+					),
+				),
+			),
+		),
+	)
 }
 

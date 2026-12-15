@@ -4,8 +4,8 @@
 ;;; Extends Level A (AIR-L) and Level B (post-RA x86-64 / AArch64 MIR) constant-time taint verification
 ;;; for borrowed raw buffers (`p` secret / `P` public raw pointer, `c[...]` raw C-ABI struct layout),
 ;;; opt-in privileged runtime auditing (`--ct-rt`), sound `l.alloca` stack-subregion isolation, x86-64
-;;; `rep movsb`/`rep movsq`/`lock xchg`, and exact fail-closed summaries for the 6 `--ct-leaf`-audited
-;;; hardware crypto leaves and 8 `rt_ffi_zc_*` `!ffi` builtins.
+;;; `rep movsb`/`rep movsq`/`lock xchg`, and exact fail-closed summaries for the 8 `--ct-leaf`-audited
+;;; hardware crypto leaves and 11 `rt_ffi_zc_*` `!ffi` builtins.
 
 ;;; ---------------------------------------------------------------------------
 ;;; Raw C-ABI struct (`c[...]`) entry parameter construction
@@ -41,29 +41,140 @@
 ;;; Level A: `l.alloca`, `v.load` / `v.store`, and `--ct-rt` `call.ext.raw`
 ;;; ---------------------------------------------------------------------------
 
-;; Build entry argument values, tagging exact boxed `(rawbuf, fix)` entry span pairs `(i, i+1)` with
-;; `"p:arg<i>"` and `"c:arg<i>"` in slot 13 for proven-disjoint `rt_ffi_zc_*` output span verification.
+;; True when an override map entry is an explicit borrowed-span declaration `('span kind cap)`.
+(def xct-span-entry-p (v) -> bool
+  (and (pairp v) (eq (car v) 'span)))
+
+;; Parse `<p|P>=<cap-idx>` at offset `i` of spec string `s` for pointer index `acc`: `(cons ('span kind cap) next)` or `'bad`.
+(def xct-parse-span-cap ((s str) (i i64) (acc i64))
+  (let* ((k (xct-suffix-kind (at s i)))
+         (e (xct-digits-end s (fx+ i 2))))
+    (if (and (stringp k) (fx> e (fx+ i 2)) (fx<= (fx- e (fx+ i 2)) 6)
+             (or (fx= e (len s)) (fx= (at s e) 44)))
+      (let ((cap (xct-digits-val s (fx+ i 2) e 0)))
+        (if (fx= cap acc) 'bad (cons (list 'span k cap) e)))
+      'bad)))
+
+;; Validate explicit borrowed-span preconditions in `ovr`: each `('span kind cap)` target must be unique and not in `idxs`/`ovr`.
+(def xct-span-ovr-ok-p ((idxs list) (ovr xct-amap)) -> bool
+  (car (xav-list-fold
+         (lambda (st (k i64))
+           (if (not (car st)) st
+             (let ((v (get ovr k)))
+               (if (xct-span-entry-p v)
+                 (let ((cap (nth 2 v)))
+                   (if (or (fx= cap k) (has (cdr st) cap) (has ovr cap)
+                           (xav-list-any-p (lambda ((j i64)) -> bool (fx= j cap)) idxs))
+                     (cons nil (cdr st))
+                     (cons t (put (cdr st) cap t))))
+                 st))))
+         (cons t (map)) (map-keys ovr))))
+
+;; Validate every explicit `('span kind cap)` declaration against parameter `kinds`, `idxs`, and `ovr`.
+;; Returns an explicit spec error string on any out-of-range, duplicate, secret, or non-fixnum span binding, or nil.
+(def xct-span-bind-err ((name str) (kinds xai-str-list) (idxs list) (ovr xct-amap)) -> (? str)
+  (let ((n (xav-list-len kinds)))
+    (car (xav-list-fold
+           (lambda (st (i i64))
+             (if (not (null (car st))) st
+               (let ((oi (get ovr i)))
+                 (if (not (xct-span-entry-p oi))
+                   st
+                   (let* ((cap (nth 2 oi))
+                          (ki (if (and (fx>= i 0) (fx< i n)) (nth i kinds) ""))
+                          (kc (if (and (fx>= cap 0) (fx< cap n)) (nth cap kinds) ""))
+                          (err (cond
+                                 ((or (fx< i 0) (fx>= i n))
+                                  (cat name ": invalid borrowed-span pointer index " (str i) " out of range (arity " (str n) ")"))
+                                 ((or (fx< cap 0) (fx>= cap n))
+                                  (cat name ": invalid borrowed-span capacity index " (str cap) " out of range (arity " (str n) ")"))
+                                 ((fx= cap i)
+                                  (cat name ": invalid borrowed-span self-capacity on parameter " (str i)))
+                                 ((has (cdr st) cap)
+                                  (cat name ": duplicate borrowed-span capacity parameter " (str cap)))
+                                 ((or (has ovr cap) (xav-list-any-p (lambda ((j i64)) -> bool (fx= j cap)) idxs))
+                                  (cat name ": invalid borrowed-span capacity parameter " (str cap) " is secret or overridden"))
+                                 ((not (or (equal ki "fix") (equal ki "val")))
+                                  (cat name ": invalid borrowed-span pointer parameter " (str i) " (expected boxed fix/val, got " ki ")"))
+                                 ((not (equal kc "fix"))
+                                  (cat name ": invalid borrowed-span capacity parameter " (str cap) " (expected boxed fixnum, got " kc ")"))
+                                 (t nil))))
+                     (if (null err) (cons nil (put (cdr st) cap t)) (cons err (cdr st))))))))
+           (cons nil (map)) (map-keys ovr)))))
+
+;; Shared bitwise-and core: preserves pointer region attribution only when `keep-ptr` holds (exact `-8` untagging);
+;; every other pointer-derived mask marks the result unattributed (`"unk"` in `rs`, `po = nil`).
+(def xct-and-raw (a b (keep-ptr bool))
+  (let* ((hz (or (xct-hz a) (xct-hz b)))
+         (nfx (or (and (xct-nn a) (xct-fx a)) (and (xct-nn b) (xct-fx b))))
+         (rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)))
+         (rs (if (or (null rs0) keep-ptr) rs0 (xct-rs-add-unk rs0)))
+         (r (xct-mk (or (xct-s a) (xct-s b)) (fxor (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b)) hz
+                    (or hz nfx (and (xct-fx a) (xct-fx b))) rs nil))
+         (r1 (if (or (xct-nn a) (xct-nn b)) (xct-with-nn r) r))
+         (ua (if (and (xct-nn a) (xct-scalar-p a) (xct-scalar-p b)) (xct-uub a) nil))
+         (ub (if (and (xct-nn b) (xct-scalar-p a) (xct-scalar-p b)) (xct-uub b) nil))
+         (u (cond ((and (numberp ua) (numberp ub)) (if (fx< ua ub) ua ub)) ((numberp ua) ua) ((numberp ub) ub) (t nil))))
+    (if (and (numberp u) (not (xct-known-p r1))) (put r1 12 u) r1)))
+
+;; Data-dependent scalar result whose pointer provenance is invalidated (`"unk"` added to any non-empty region set).
+(def xct-data-unattr ((avs list))
+  (let* ((r (xct-data avs))
+         (rs (xct-rs r)))
+    (if (null rs) r (xct-with-rs r (xct-rs-add-unk rs) nil))))
+
+;; Global address pointer for MIR `lea`/`adr-lbl`: string literals (`xstr_*`) start at byte offset 0 so `+ 2` yields `po = 2`.
+(def xcb-gptr-av (lbl)
+  (let ((p (xct-ptr-av (cat "g:" (str lbl)) "obj")))
+    (if (and (stringp lbl) (xav-str-starts-with-p lbl "xstr_")) (xct-with-po p 0) p)))
+
+;; True when an `h.const` form is an explicit string literal or a `(data ...)` reference carrying `(facts (kind string))`.
+(def xct-hconst-str-p (x cls) -> bool
+  (or (and (pairp x) (equal (xav-air-id (car x)) "str"))
+      (and (pairp x) (equal (xav-air-id (car x)) "data") (pairp cls)
+           (xav-list-any-p (lambda (cl) -> bool
+                             (and (pairp cl) (equal (xav-air-id (car cl)) "facts")
+                                  (xct-facts-kind-p (cdr cl) "string")))
+                           cls))))
+
+;; Build `(cons ptr-ok cap->pid)` maps from explicit `('span kind cap)` preconditions validated against AIR parameter `kinds`.
+(def- xct-span-bind-maps ((kinds xai-str-list) (idxs list) (ovr xct-amap))
+  (let ((n (xav-list-len kinds)))
+    (xav-list-fold
+      (lambda (st (i i64))
+        (let ((oi (get ovr i)))
+          (if (and (pairp oi) (eq (car oi) 'span))
+            (let* ((cap (nth 2 oi))
+                   (ki (if (and (fx>= i 0) (fx< i n)) (nth i kinds) ""))
+                   (kc (if (and (fx>= cap 0) (fx< cap n)) (nth cap kinds) ""))
+                   (ok (and (or (equal ki "fix") (equal ki "val")) (equal kc "fix")
+                            (not (has ovr cap))
+                            (not (xav-list-any-p (lambda ((j i64)) -> bool (fx= j cap)) idxs)))))
+              (if ok (cons (put (car st) i t) (put (cdr st) cap (cat "arg" (str i)))) st))
+            st)))
+      (cons (map) (map)) (map-keys ovr))))
+
+;; Build entry argument values, stamping `"p:arg<i>"` and `"c:arg<i>"` ONLY for explicit `p=<cap>`/`P=<cap>`
+;; borrowed-span preconditions (never inferring borrowed capacity from bare parameter adjacency).
 (def xct-entry-args-zc ((c xai-cfg-map) (kinds xai-str-list) (i i64) (idxs list) (ovr xct-amap) prev-id (acc list))
+  (let ((bm (if (null prev-id) (xct-span-bind-maps kinds idxs ovr) prev-id)))
+    (xct-entry-args-zc-loop c kinds i idxs ovr (car bm) (cdr bm) acc)))
+
+;; Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p)` borrowed-span bindings.
+(def- xct-entry-args-zc-loop ((c xai-cfg-map) (kinds xai-str-list) (i i64) (idxs list) (ovr xct-amap) (pok xct-amap) (c2p xct-amap) (acc list))
   (if (null kinds)
     (values c (reverse acc))
     (let* ((ki (car kinds))
            (oi (get ovr i))
-           (k (if (null oi) ki oi))
-           (sec (xav-list-any-p (lambda (j) -> bool (fx= j i)) idxs))
-           (id (cat "arg" (str i)))
-           (pair-p (and (null prev-id)
-                        (or (equal oi "rawbuf-s") (equal oi "rawbuf-p"))
-                        (or (equal ki "fix") (equal ki "val"))
-                        (pairp (cdr kinds))
-                        (equal (cadr kinds) "fix")
-                        (let ((on (get ovr (fx+ i 1)))) (or (null on) (equal on "fix")))
-                        (not (xav-list-any-p (lambda (j) -> bool (fx= j (fx+ i 1))) idxs)))))
+           (span-p (and (pairp oi) (eq (car oi) 'span)))
+           (k (cond (span-p (nth 1 oi)) ((null oi) ki) (t oi)))
+           (sec (xav-list-any-p (lambda (j) -> bool (fx= j i)) idxs)))
       (bind (c2 av0) (xct-entry-arg c k i sec)
         (let ((av (cond
-                    (pair-p (put av0 13 (cat "p:" id)))
-                    ((stringp prev-id) (put av0 13 (cat "c:" prev-id)))
+                    ((and span-p (has pok i)) (put av0 13 (cat "p:arg" (str i))))
+                    ((has c2p i) (put av0 13 (cat "c:" (get c2p i))))
                     (t av0))))
-          (xct-entry-args-zc c2 (cdr kinds) (fx+ i 1) idxs ovr (if pair-p id nil) (cons av acc)))))))
+          (xct-entry-args-zc-loop c2 (cdr kinds) (fx+ i 1) idxs ovr pok c2p (cons av acc)))))))
 
 ;; Return the set of functions in call graph `adj` (`fn -> (list callee)`) lying on any directed cycle (`u ->+ u`).
 (def- xct-cg-rec-fns ((adj xct-amap)) -> xct-amap
@@ -167,8 +278,8 @@
   (or all-in-fns (not (xcb-gen-mir-lbl-p lbl))))
 
 ;; Resolve AIR-L function matching MIR entry `fe`: `(values f err)`. Rejects unresolved or conflicting explicit
-;; `(air-fn NAME)` tags when AIR-L is present instead of silently falling back to raw GPR argument kinds.
-(def xcb-mir-air-fn ((fns xai-cfg-map) by-air fe (lbl str) (all-in-fns bool))
+;; `(air-fn NAME)` tags when AIR-L is present, and consults validated `mnames[lbl]` when selecting a raw MIR label.
+(def xcb-mir-air-fn ((fns xai-cfg-map) (mnames xai-cfg-map) by-air fe (lbl str))
   (let ((anm (xcb-mir-air-tag fe)))
     (cond
       ((stringp anm)
@@ -179,8 +290,10 @@
           (values nil (cat lbl ": MIR air-fn tag '" anm "' disagrees with AIR function '" by-air "'")))
          (t (values (get fns anm) nil))))
       ((not (null by-air)) (values (get fns by-air) nil))
-      ((and (xcb-exact-lbl-ok-p lbl all-in-fns) (has fns lbl)) (values (get fns lbl) nil))
-      (t (values nil nil)))))
+      (t (let ((mair (get mnames lbl)))
+           (if (and (stringp mair) (has fns mair))
+             (values (get fns mair) nil)
+             (values nil nil)))))))
 
 ;; Priority of MIR label `l` matching AIR name `by-air`: 3 = explicit `air-fn` tag, 2 = exact name matching `mnames`, 1 = positional, 0 = none.
 (def xcb-mir-bind-prio ((mfns xai-cfg-map) (mnames xai-cfg-map) (l str) (by-air str) (all-in-fns bool)) -> i64
@@ -195,18 +308,24 @@
 (def xcb-resolve-mir-lbl ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) (by-air str) (all-in-fns bool))
   (xcb-resolve-mir-lbl-loop mfns mnames labels by-air all-in-fns 0 nil nil))
 
-;; Pick the unique MIR label for `want`/`by-air`, checking AIR-name priority/ties before eligible raw MIR label fallback.
-(def xcb-pick-mir-lbl ((mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) by-air (want str) (exact-p bool) (all-in-fns bool))
+;; Pick the unique MIR label for `want`/`by-air`: an AIR request (`by-air` non-nil) requires a priority >= 1 match
+;; from `xcb-resolve-mir-lbl` (never falling back to a priority-0 raw MIR label under an AIR signature; if `want`
+;; carries an explicit conflicting/unresolved `(air-fn ...)` tag, surface its exact tag error with `lbl = nil`).
+(def xcb-pick-mir-lbl ((fns xai-cfg-map) (mfns xai-cfg-map) (mnames xai-cfg-map) (labels list) by-air (want str) (exact-p bool) (all-in-fns bool))
   (cond
     ((not (null by-air))
      (bind (rl re) (xcb-resolve-mir-lbl mfns mnames labels by-air all-in-fns)
-       (cond ((not (null re)) (values nil re))
-             ((not (null rl)) (values rl nil))
-             ((and (not exact-p) (has mfns want)
-                   (or (stringp (xcb-mir-air-tag (get mfns want)))
-                       (and (xcb-exact-lbl-ok-p want all-in-fns) (equal (get mnames want) by-air))))
-              (values want nil))
-             (t (values nil nil)))))
+       (cond
+         ((not (null re)) (values nil re))
+         ((not (null rl)) (values rl nil))
+         ((and (not exact-p) (has mfns want))
+          (let ((anm (xcb-mir-air-tag (get mfns want))))
+            (if (stringp anm)
+              (values nil (if (not (has fns anm))
+                            (cat want ": MIR air-fn tag '" anm "' names absent AIR-L function")
+                            (cat want ": MIR air-fn tag '" anm "' disagrees with AIR function '" by-air "'")))
+              (values nil nil))))
+         (t (values nil nil)))))
     ((and (not exact-p) (has mfns want)) (values want nil))
     (t (values nil nil))))
 
@@ -221,15 +340,29 @@
         ((and (fx> p 0) (fx= p bp)) (xcb-resolve-mir-lbl-loop mfns mnames (cdr labels) by-air all-in-fns bp bl t))
         (t (xcb-resolve-mir-lbl-loop mfns mnames (cdr labels) by-air all-in-fns bp bl tied))))))
 
-;; True when `mir` and `lnames` have equal length and no explicit `(air-fn NAME)` tag contradicts its positional `lnames` entry.
-(def xcb-mir-pos-order-ok-p ((mir list) (lnames list)) -> bool
+;; Tail helper for `xcb-mir-pos-order-ok-p`: checks equal length, no contradicting `(air-fn NAME)` tag, no untagged
+;; `fns` label contradicting its positional `lnames` entry, and strictly increasing IDs across untagged `xfn_<digits>` labels.
+(def- xcb-mir-pos-order-loop ((mir list) (lnames list) (fns xai-cfg-map) (prev-id i64)) -> bool
   (cond
     ((and (null mir) (null lnames)) t)
     ((or (null mir) (null lnames)) nil)
-    (t (let ((tag (xcb-mir-air-tag (car mir))))
-         (if (and (stringp tag) (not (equal tag (car lnames))))
-           nil
-           (xcb-mir-pos-order-ok-p (cdr mir) (cdr lnames)))))))
+    (t (let* ((e (car mir))
+              (tag (xcb-mir-air-tag e))
+              (lbl (if (pairp e) (nth 0 e) nil)))
+         (cond
+           ((and (stringp tag) (not (equal tag (car lnames)))) nil)
+           ((and (null tag) (stringp lbl) (has fns lbl) (not (equal lbl (car lnames)))) nil)
+           ((and (null tag) (stringp lbl) (xcb-gen-mir-lbl-p lbl))
+            (let ((id (xcb-digits (sub lbl 4 (len lbl)) 0 0)))
+              (if (and (numberp id) (fx> id prev-id))
+                (xcb-mir-pos-order-loop (cdr mir) (cdr lnames) fns id)
+                nil)))
+           (t (xcb-mir-pos-order-loop (cdr mir) (cdr lnames) fns prev-id)))))))
+
+;; True when `mir` and `lnames` have equal length, no explicit `(air-fn NAME)` tag or untagged `fns` label contradicts
+;; its positional `lnames` entry, and untagged generated `xfn_<digits>` labels are strictly increasing.
+(def xcb-mir-pos-order-ok-p ((mir list) (lnames list) (fns xai-cfg-map)) -> bool
+  (xcb-mir-pos-order-loop mir lnames fns -1))
 
 ;; True when every untagged MIR entry label in `mir` matches a function name in `fns` (pure name-matched dump).
 (def xcb-mir-all-untagged-in-fns-p ((mir list) (fns xai-cfg-map)) -> bool
@@ -241,12 +374,22 @@
      (xcb-mir-all-untagged-in-fns-p (cdr mir) fns))
     (t nil)))
 
+;; True when `mir` contains any untagged compiler-generated numbered label `xfn_<digits>`.
+(def xcb-mir-has-untagged-gen-p ((mir list)) -> bool
+  (cond
+    ((null mir) nil)
+    ((let* ((e (car mir))
+            (lbl (if (pairp e) (nth 0 e) nil)))
+       (and (stringp lbl) (null (xcb-mir-air-tag e)) (xcb-gen-mir-lbl-p lbl)))
+     t)
+    (t (xcb-mir-has-untagged-gen-p (cdr mir)))))
+
 ;; Choose the recorded AIR name for MIR entry `fe`: explicit `(air-fn NAME)`, then eligible exact `fns` match
-;; (`all-in-fns` or non-`xfn_<digits>` label when positional order is absent or all untagged labels match), else positional `lnames`.
+;; (`all-in-fns` with positional order, or non-`xfn_<digits>` label in a purely symbolic untagged dump), else positional `lnames`.
 (def xcb-mir-put-name ((nm xai-cfg-map) (lbl str) fe (fns xai-cfg-map) (lnames list) (all-in-fns bool)) -> xai-cfg-map
   (let ((tag (xcb-mir-air-tag fe)))
     (cond ((stringp tag) (put nm lbl tag))
-          ((and (has fns lbl) (or all-in-fns (and (null lnames) (not (xcb-gen-mir-lbl-p lbl))))) (put nm lbl lbl))
+          ((and all-in-fns (has fns lbl) (or (pairp lnames) (not (xcb-gen-mir-lbl-p lbl)))) (put nm lbl lbl))
           ((pairp lnames) (put nm lbl (car lnames)))
           (t nm))))
 
@@ -296,7 +439,9 @@
 
 ;; True when `kind` is one of the trusted `--ct-leaf`-audited HW leaf summary kinds that may never be shadowed by a stub.
 (def xct-rt-hw-leaf-kind-p (kind) -> bool
-  (and (stringp kind) (or (equal kind "hw-probe") (equal kind "zc-gcm-hw") (equal kind "zc-cc-hw") (equal kind "zc-shani"))))
+  (and (stringp kind)
+       (or (equal kind "hw-probe") (equal kind "zc-gcm-hw") (equal kind "zc-cc-hw")
+           (equal kind "zc-cc-blk-hw") (equal kind "zc-cc-xor-hw") (equal kind "zc-shani"))))
 
 ;; Level A `l.alloca` span check for scalar/vector access `[base + disp (+ idx*sc)]` of width `w`: `(values oerr widen-p)`.
 (def xct-alloca-access-check ((c xai-cfg-map) (ids xai-str-list) base (indexed bool) idx sc disp raw-orel (w i64))
@@ -364,10 +509,92 @@
             (let* ((u (xcb-digits (sub k 2 c2) 0 0))
                    (old (xct-uub v))
                    (nv0 (if (and (numberp u) (fx> u 0) (or (not (numberp old)) (fx< u old))) (put v 12 u) v))
-                   (nv (if (and (numberp (xct-uub nv0)) (fx<= (xct-uub nv0) 65536)) (put (put (xct-with-nn nv0) 3 t) 4 t) nv0)))
+                   (nu (xct-uub nv0))
+                   (nv (cond
+                         ((and (numberp nu) (fx<= nu 65536)) (put (put (xct-with-nn nv0) 3 t) 4 t))
+                         ((and (numberp nu) (fx<= nu 2147483649)) (put (xct-with-nn nv0) 4 t))
+                         (t nv0))))
               (xct-refine-u-facts (cdr ks) n vn nv))
             (xct-refine-u-facts (cdr ks) n vn v)))
         (xct-refine-u-facts (cdr ks) n vn v)))))
+
+;; True when no terminator in parsed AIR-L function `pf` targets its entry block (entry parameters are immutable).
+(def- xct-entry-untargeted-p (pf) -> bool
+  (let* ((bs (at pf 2))
+         (ename (at (car bs) 0)))
+    (xav-list-all-p
+      (lambda (b) -> bool
+        (let* ((tm (at b 3))
+               (op (nth 1 tm))
+               (args (nth 2 tm)))
+          (cond
+            ((equal op "jump") (not (equal (xav-air-id (car args)) ename)))
+            ((equal op "br")
+             (bind (o1 r1 _e1) (xav-air-parse-blk-ref (nth 1 args))
+               (bind (o2 r2 _e2) (xav-air-parse-blk-ref (nth 2 args))
+                 (and o1 o2 (not (equal (car r1) ename)) (not (equal (car r2) ename))))))
+            ((equal op "switch")
+             (bind (ok tgts _vs _e) (xav-air-term-info tm)
+               (and ok (xav-list-all-p (lambda (tg) -> bool (not (equal (car tg) ename))) tgts))))
+            (t t))))
+      bs)))
+
+;; Augment `ret == 0` definite-init map `di` with proven entry-parameter upper bounds `"au:<idx>:<U>"` for Level A.
+(def xct-ret-diz-facts ((c xai-cfg-map) (di xct-amap)) -> xct-amap
+  (let* ((pf (get c "pf"))
+         (fks (if (null pf) nil (map-keys (get c "facts")))))
+    (if (or (null pf) (not (xav-list-any-p (lambda ((k str)) -> bool (xav-str-starts-with-p k "u:")) fks))
+            (not (xct-entry-untargeted-p pf)))
+      di
+      (xct-ret-diz-au-loop c (at (car (at pf 2)) 1) 0 fks di))))
+
+;; Scan entry parameters `ps` at `ret == 0` recording all proven `"au:<j>:<U>"` bounds into `acc`.
+(def- xct-ret-diz-au-loop ((c xai-cfg-map) (ps list) (j i64) (fks xai-str-list) (acc xct-amap)) -> xct-amap
+  (if (null ps)
+    acc
+    (let* ((pn (str (car ps)))
+           (pv (xct-tag0-refine c pn (get (get c "vals") pn))))
+      (if (and (not (null pv)) (not (xct-s pv)) (xct-scalar-p pv) (xct-nn pv))
+        (let* ((u (xct-uub-of pv))
+               (a1 (if (and (numberp u) (fx> u 0) (fx<= u 2147483649))
+                     (put acc (cat "au:" (str j) ":" (str u)) t) acc))
+               (a2 (xav-list-fold
+                     (lambda ((m xct-amap) (fk str)) -> xct-amap
+                       (if (xav-str-starts-with-p fk "u:")
+                         (let ((c2 (string-find fk ":" 2)))
+                           (if (and (fx> c2 2) (equal (sub fk (fx+ c2 1) (len fk)) pn))
+                             (put m (cat "au:" (str j) ":" (sub fk 2 c2)) t)
+                             m))
+                         m))
+                     a1 fks)))
+          (xct-ret-diz-au-loop c (cdr ps) (fx+ j 1) fks a2))
+        (xct-ret-diz-au-loop c (cdr ps) (fx+ j 1) fks acc)))))
+
+;; Translate callee `"au:<j>:<U>"` keys in `cdefs["diz:<dst>"]` into caller `"<arg>"` + `"u:<U>:<arg>"` facts.
+(def xct-resolve-diz-au ((c xai-cfg-map) (dst str) (arg-exprs list)) -> xai-cfg-map
+  (let* ((dk (cat "diz:" dst))
+         (m (if (fx> (len dst) 0) (get (get c "cdefs") dk) nil)))
+    (if (not (mapp m))
+      c
+      (let ((m2 (xav-list-fold
+                  (lambda ((acc xct-amap) (k str)) -> xct-amap
+                    (if (not (xav-str-starts-with-p k "au:"))
+                      (put acc k t)
+                      (let* ((c2 (string-find k ":" 3))
+                             (j (if (fx> c2 3) (xcb-digits (sub k 3 c2) 0 0) nil))
+                             (us (if (fx> c2 3) (sub k (fx+ c2 1) (len k)) ""))
+                             (u (if (fx> (len us) 0) (xcb-digits us 0 0) nil))
+                             (ae (if (and (numberp j) (fx>= j 0) (fx< j (xav-list-len arg-exprs))) (nth j arg-exprs) nil)))
+                        (if (and (numberp u) (fx> u 0) (fx<= u 2147483649) (symbolp ae) (not (null ae)) (not (eq ae t)))
+                          (let* ((nm (str ae))
+                                 (vn (xct-vn c ae))
+                                 (a1 (put (put acc nm t) (cat "u:" us ":" nm) t)))
+                            (if (and (not (null vn)) (not (equal vn nm)))
+                              (put (put a1 vn t) (cat "u:" us ":" vn) t)
+                              a1))
+                          acc))))
+                  (map) (map-keys m))))
+        (put c "cdefs" (put (get c "cdefs") dk m2))))))
 
 ;; Apply a memoized callee summary `(list r rdi rdz)` back into caller `c` (updating `facts` and `cdefs["diz:<dst>"]`).
 (def xct-apply-call-sum ((c xai-cfg-map) sum (dst str))
@@ -399,9 +626,8 @@
       (xav-list-fold (lambda (acc (id str)) (xct-join acc (get (get (get c "fld") id) objrel))) nil ids)
       nil)))
 
-;; Join of two object positions: exact match stays unchanged; two distinct exact integers widen immediately (stopping
-;; `p += k` streaming pointer loops in 1 step); merging with a finite interval `(lo . hi)` up to 4096 preserves bounded
-;; `l.alloca` loop offsets in Level A SSA joins without climbing on streaming pointers.
+;; Join two object positions: equal values stay unchanged, negative lowers widen to nil, distinct exact integers widen
+;; to `(lo)`, and non-negative finite intervals `<= 4096` merge to `(lo . hi)` so streaming loops converge in 1 step.
 (def xct-po-join (a b)
   (cond
     ((or (null a) (null b)) nil)
@@ -411,8 +637,9 @@
            (ua (xct-po-ub a))
            (ub (xct-po-ub b)))
        (cond
+         ((fx< lo 0) nil)
          ((and (numberp a) (numberp b)) (list lo))
-         ((and (numberp ua) (numberp ub) (fx>= lo 0))
+         ((and (numberp ua) (numberp ub))
           (let ((hi (if (fx> ua ub) ua ub)))
             (if (fx<= hi 4096) (cons lo hi) (list lo))))
          (t (list lo)))))))
@@ -517,11 +744,163 @@
                      (if (xav-str-starts-with-p k pfx) (del acc k) acc))
                    m (map-keys m))))
 
-;; Drop all `di` and `diz` entries matching prefix `pfx` from register map `regs`.
+;; Drop all `di` and `diz` entries matching prefix `pfx` (and callee-private `"au:"` bounds) from register map `regs`.
 (def xcb-regs-drop-di-pfx ((regs xct-amap) (pfx str)) -> xct-amap
-  (let* ((r1 (if (has regs "di") (put regs "di" (xcb-di-drop-pfx (get regs "di") pfx)) regs))
-         (r2 (if (has r1 "diz") (put r1 "diz" (xcb-di-drop-pfx (get r1 "diz") pfx)) r1)))
+  (let* ((r1 (if (has regs "di") (put regs "di" (xcb-di-drop-pfx (xcb-di-drop-pfx (get regs "di") pfx) "au:")) regs))
+         (r2 (if (has r1 "diz") (put r1 "diz" (xcb-di-drop-pfx (xcb-di-drop-pfx (get r1 "diz") pfx) "au:")) r1)))
     r2))
+
+;; True when any register in `st` holding VN `vn` is a public scalar satisfying `(or (not need-nn) (xct-nn v))`.
+(def- xcb-vn-refinable-p (st (vn str) (need-nn bool)) -> bool
+  (xav-list-any-p
+    (lambda (k) -> bool
+      (and (numberp k) (equal (get (at st 3) k) vn)
+           (let ((v (xcb-reg st k)))
+             (and (not (xct-s v)) (xct-scalar-p v) (or (not need-nn) (xct-nn v))))))
+    (map-keys (at st 3))))
+
+;; Record `"au:<r>:<u>"` in `st1`'s `"di"` map when `xcb-uub-refine` refined an entry-register VN `"e0r<r>"`.
+(def xcb-record-au-di (st st1 vn (u i64) (need-nn bool))
+  (if (and (stringp vn) (xav-str-starts-with-p vn "e0r") (fx> u 0) (fx<= u 2147483649)
+           (xcb-vn-refinable-p st vn need-nn))
+    (let ((r (xcb-digits (sub vn 3 (len vn)) 0 0)))
+      (if (and (numberp r) (fx>= r 0) (fx<= r 30))
+        (xcb-set-di st1 (put (xcb-di st1) (cat "au:" (str r) ":" (str u)) t))
+        st1))
+    st1))
+
+;; Scan pure-leaf MIR callee `fe` (zero stores, zero calls, zero external branches); return `(cons ok written-gprs)`.
+;; Returns `(cons nil nil)` fail-closed if any instruction may write memory, transfer externally, or is unrecognized.
+(def- xcb-leaf-written-gprs (insts (a64-p bool) (w xct-amap))
+  (if (not (pairp insts))
+    (cons t w)
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((not (pairp ins)) (cons nil nil))
+        (a64-p
+         (cond
+           ((case op ((lbl cmp-i cmp-r ccmp-i tst-bm tst-r ret) t) (else nil))
+            (xcb-leaf-written-gprs (cdr insts) t w))
+           ((and (case op ((bcond cbz cbnz b) t) (else nil)) (numberp (nth (if (eq op 'b) 1 2) ins)))
+            (xcb-leaf-written-gprs (cdr insts) t w))
+           ((and (or (eq op 'tbz) (eq op 'tbnz)) (numberp (nth 3 ins)))
+            (xcb-leaf-written-gprs (cdr insts) t w))
+           ((and (case op ((movz movn movk mov-rr add-i add-r sub-i sub-r and-bm and-bm0 orr-bm orr-bm0
+                            eor-bm eor-bm0 and-r orr-r eor-r ubfm sbfm csel) t) (else nil))
+                 (numberp (nth 1 ins)))
+            (xcb-leaf-written-gprs (cdr insts) t (put w (nth 1 ins) t)))
+           (t (cons nil nil))))
+        ((not (numberp op)) (cons nil nil))
+        ((or (fx= op 0) (fx= op 10) (fx= op 13) (fx= op 21) (fx= op 22) (fx= op 28))
+         (xcb-leaf-written-gprs (cdr insts) nil w))
+        ((and (or (fx= op 5) (fx= op 7)) (numberp (nth (if (fx= op 7) 1 2) ins)))
+         (xcb-leaf-written-gprs (cdr insts) nil w))
+        ((and (fx= op 76) (numberp (nth 2 ins)))
+         (xcb-leaf-written-gprs (cdr insts) nil (put w (nth 2 ins) t)))
+        ((and (or (fx= op 1) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14) (fx= op 23) (fx= op 24)
+                  (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34)
+                  (fx= op 35) (fx= op 36) (fx= op 148) (fx= op 163))
+              (numberp (nth 1 ins)))
+         (xcb-leaf-written-gprs (cdr insts) nil (put w (nth 1 ins) t)))
+        (t (cons nil nil))))))
+
+;; True when GPR `r` may survive across a pure-leaf call (excludes r0, SP, AArch64 x30 via `gmax`, AArch64 IP0/IP1
+;; linker-veneer scratch `x16`/`x17`, and any register written by the callee).
+(def- xcb-auz-gpr-ok-p ((r i64) (spk i64) (gmax i64) (a64-p bool) (wr xct-amap)) -> bool
+  (and (fx> r 0) (fx< r gmax) (not (fx= r spk))
+       (not (and a64-p (or (fx= r 16) (fx= r 17))))
+       (not (has wr r))))
+
+;; Propagate post-call VN `cvn` to every unmodified GPR (excluding r0, sp, and AArch64 x16/x17/x30) and active aligned
+;; pure-public-scalar stack slot holding pre-call VN `avn`: returns `(values any-bound-p loc-add)`.
+(def- xcb-call-auz-locs ((lks list) st (wr xct-amap) (loc xct-amap) (spk i64) sp (gmax i64) (a64-p bool) (avn str) (cvn str) (any-p bool) (ladd xct-amap))
+  (if (null lks)
+    (values any-p ladd)
+    (let ((lk (car lks)))
+      (cond
+        ((and (numberp lk) (xcb-auz-gpr-ok-p lk spk gmax a64-p wr) (equal (get loc lk) avn))
+         (let ((v (xcb-reg st lk)))
+           (if (and (not (xct-s v)) (xct-scalar-p v))
+             (xcb-call-auz-locs (cdr lks) st wr loc spk sp gmax a64-p avn cvn t (put ladd lk cvn))
+             (xcb-call-auz-locs (cdr lks) st wr loc spk sp gmax a64-p avn cvn any-p ladd))))
+        ((and (stringp lk) (xav-str-starts-with-p lk "sv"))
+         (let ((e (get loc lk)))
+           (if (and (pairp e) (equal (cdr e) avn) (numberp (car e)) (xcb-active-slot-p sp (car e)))
+             (let ((v (xcb-slot st sp (car e))))
+               (if (and (not (xct-s v)) (xct-scalar-p v))
+                 (xcb-call-auz-locs (cdr lks) st wr loc spk sp gmax a64-p avn cvn t (put ladd lk (cons (car e) cvn)))
+                 (xcb-call-auz-locs (cdr lks) st wr loc spk sp gmax a64-p avn cvn any-p ladd)))
+             (xcb-call-auz-locs (cdr lks) st wr loc spk sp gmax a64-p avn cvn any-p ladd))))
+        (t (xcb-call-auz-locs (cdr lks) st wr loc spk sp gmax a64-p avn cvn any-p ladd))))))
+
+;; Loop over `ex-diz` keys recording `"au:<rj>:<u>"` postconditions with one compact `"auv:<idx>:<seq>"` ID per distinct incoming VN.
+(def- xcb-call-auz-loop ((dks list) st (wr xct-amap) (loc xct-amap) (spk i64) sp (gmax i64) (a64-p bool) (lks list) (idx i64) (seq i64) (vmap xct-amap) (auz list) (ladd xct-amap))
+  (if (null dks)
+    (values auz ladd)
+    (let ((k (car dks)))
+      (if (not (xav-str-starts-with-p k "au:"))
+        (xcb-call-auz-loop (cdr dks) st wr loc spk sp gmax a64-p lks idx seq vmap auz ladd)
+        (let* ((c2 (string-find k ":" 3))
+               (rj (if (fx> c2 3) (xcb-digits (sub k 3 c2) 0 0) nil))
+               (u (if (fx> c2 3) (xcb-digits (sub k (fx+ c2 1) (len k)) 0 0) nil))
+               (avn (if (numberp rj) (xcb-vn st rj) nil)))
+          (cond
+            ((or (not (numberp rj)) (and a64-p (or (fx= rj 16) (fx= rj 17))) (null u) (fx<= u 0) (fx> u 2147483649))
+             (xcb-call-auz-loop (cdr dks) st wr loc spk sp gmax a64-p lks idx seq vmap auz ladd))
+            ((stringp avn)
+             (let ((ex (get vmap avn)))
+               (if (stringp ex)
+                 (xcb-call-auz-loop (cdr dks) st wr loc spk sp gmax a64-p lks idx seq vmap
+                                    (if (fx> (len ex) 0) (cons (cons ex u) auz) auz) ladd)
+                 (let ((cvn (cat "auv:" (str idx) ":" (str seq))))
+                   (bind (any-p ladd2) (xcb-call-auz-locs lks st wr loc spk sp gmax a64-p avn cvn nil ladd)
+                     (xcb-call-auz-loop (cdr dks) st wr loc spk sp gmax a64-p lks idx (fx+ seq 1)
+                                        (put vmap avn (if any-p cvn ""))
+                                        (if any-p (cons (cons cvn u) auz) auz) ladd2))))))
+            (t
+             (let ((rv (xcb-reg st rj)))
+               (if (and (xcb-auz-gpr-ok-p rj spk gmax a64-p wr)
+                        (not (xct-s rv)) (xct-scalar-p rv))
+                 (let ((ex (get vmap rj)))
+                   (if (stringp ex)
+                     (xcb-call-auz-loop (cdr dks) st wr loc spk sp gmax a64-p lks idx seq vmap (cons (cons ex u) auz) ladd)
+                     (let ((cvn (cat "auv:" (str idx) ":" (str seq))))
+                       (xcb-call-auz-loop (cdr dks) st wr loc spk sp gmax a64-p lks idx (fx+ seq 1)
+                                          (put vmap rj cvn) (cons (cons cvn u) auz) (put ladd rj cvn)))))
+                 (xcb-call-auz-loop (cdr dks) st wr loc spk sp gmax a64-p lks idx seq vmap auz ladd))))))))))
+
+;; Collect surviving `(cvn . U)` refinements and preserved post-call `loc` VN bindings after a pure-leaf call.
+(def- xcb-call-auz-bind ((c xai-cfg-map) st (lbl str) (idx i64) (ex-diz xct-amap))
+  (let* ((dks (map-keys ex-diz))
+         (has-au (xav-list-any-p (lambda ((k str)) -> bool (xav-str-starts-with-p k "au:")) dks))
+         (a64-p (equal (get c "arch") "a64"))
+         (fe (if has-au (get (get c "mfns") lbl) nil))
+         (insts (if (and (pairp fe) (fx>= (xav-list-len fe) 5)) (nth 4 fe) nil))
+         (lw (if (and has-au (not (null insts)) (not (get c "unkwr")) (not (get c "unkst")) (not (get c "unkstk")))
+               (xcb-leaf-written-gprs insts a64-p (map))
+               (cons nil nil))))
+    (if (not (car lw))
+      (values nil (map))
+      (let* ((wr (if a64-p (put (put (cdr lw) 16 t) 17 t) (cdr lw)))
+             (loc (at st 3))
+             (spk (get-or c "spreg" 4))
+             (sp (xct-so (xcb-reg st spk)))
+             (gmax (if a64-p 30 16))
+             (lks (map-keys loc)))
+        (xcb-call-auz-loop dks st wr loc spk sp gmax a64-p lks idx 0 (map) nil (map))))))
+
+;; Build post-call `loc0` for `xcb-user-call`, binding `diz:<rvn>` (without `"au:"`), `auz:<rvn>`, and surviving `"auv:..."` VNs.
+(def xcb-call-loc0 ((c xai-cfg-map) st (lbl str) (tail-p bool) (idx i64) ex-diz (cpfx str)) -> xct-amap
+  (if (or tail-p (not (mapp ex-diz)) (fx= (map-len ex-diz) 0))
+    (map)
+    (let* ((rvn (xcb-fresh idx))
+           (edz0 (xcb-di-drop-pfx ex-diz cpfx))
+           (edz (xcb-di-drop-pfx edz0 "au:")))
+      (bind (auz ladd) (xcb-call-auz-bind c st lbl idx edz0)
+        (let* ((m0 (if (or (fx> (map-len edz) 0) (pairp auz)) (put ladd 0 rvn) (map)))
+               (m1 (if (fx> (map-len edz) 0) (put m0 (cat "diz:" rvn) edz) m0)))
+          (if (pairp auz) (put m1 (cat "auz:" rvn) auz) m1))))))
 
 ;; True when register `x30` currently holds the uncorrupted incoming return address on AArch64.
 (def xcb-a64-lr-reg-p (st) -> bool
@@ -558,9 +937,8 @@
                                 (equal (at (xct-rg-get c id) 3) "rawbuf")))
                          (map-keys rs)))))
 
-;; True when `(pv, cv)` is an exact, unmodified boxed entry borrowed-buffer `(ptr, cap)` span pair (`"p:arg<i>"`
-;; paired with fixnum `"c:arg<i>"` on single `"rawbuf"` region `arg<i>` at `po == 0`), proving `rt_ffi_val_to_u64(pv)`
-;; and `rt_ffi_val_to_i64(cv)` decode the exact caller-borrowed span validated by `rt_zc_span_bad` before any write.
+;; True when `(pv, cv)` is an exact unmodified entry borrowed-span pair (`"p:arg<i>"` + fixnum `"c:arg<i>"` on single
+;; `"rawbuf"` region `arg<i>` at `po == 0`), proving `rt_ffi_val_to_{u64,i64}` decode a caller-owned disjoint span.
 (def- xcb-zc-ffi-span-ok-p ((c xai-cfg-map) pv cv) -> bool
   (let ((pz (if (null pv) nil (xct-zct pv)))
         (cz (if (null cv) nil (xct-zct cv)))
@@ -577,7 +955,10 @@
 (def xcb-zc-ffi-disjoint-p ((c xai-cfg-map) (name str) (args list)) -> bool
   (cond
     ((equal name "rt_ffi_zc_sha256") (xcb-zc-ffi-span-ok-p c (xct-arg args 2) (xct-arg args 3)))
-    ((equal name "rt_ffi_zc_hmac_sha256") (xcb-zc-ffi-span-ok-p c (xct-arg args 4) (xct-arg args 5)))
+    ((or (equal name "rt_ffi_zc_hmac_sha256") (equal name "rt_ffi_zc_chacha20_hp_mask"))
+     (xcb-zc-ffi-span-ok-p c (xct-arg args 4) (xct-arg args 5)))
+    ((equal name "rt_ffi_zc_chacha20_block") (xcb-zc-ffi-span-ok-p c (xct-arg args 5) (xct-arg args 6)))
+    ((equal name "rt_ffi_zc_chacha20_xor") (xcb-zc-ffi-span-ok-p c (xct-arg args 7) (xct-arg args 8)))
     ((xav-str-ends-with-p name "_seal")
      (and (xcb-zc-ffi-span-ok-p c (xct-arg args 8) (xct-arg args 9))
           (xcb-zc-ffi-span-ok-p c (xct-arg args 10) (xct-arg args 11))))
@@ -588,12 +969,31 @@
 (def xcb-mnames-has-val-p ((m xct-amap) (want str)) -> bool
   (and (mapp m) (xav-list-any-p (lambda ((k str)) -> bool (equal (get m k) want)) (map-keys m))))
 
-;; Level B helper: apply conditional zero-return definite-init map `diz:<vn>` onto `st` when `vn == 0` holds.
-(def xcb-apply-diz (st vn)
+;; Tighten public scalar `v` with proven non-negative exclusive upper bound `u` (never widening existing `uub`).
+(def- xcb-tighten-uub (v (u i64))
+  (if (and (not (null v)) (not (xct-s v)) (xct-scalar-p v))
+    (let* ((old (xct-uub v))
+           (nu (if (and (numberp old) (fx< old u)) old u))
+           (v1 (put (xct-with-nn v) 12 nu)))
+      (if (fx<= nu 2147483649) (put v1 4 t) v1))
+    v))
+
+;; Level B helper: apply conditional zero-return `diz:<vn>` definite-init and `auz:<vn>` VN-checked bounds onto `st`.
+(def xcb-apply-diz (st sp vn)
   (if (null vn)
     st
-    (let ((diz (get (at st 3) (cat "diz:" (str vn)))))
-      (if (and (mapp diz) (fx> (map-len diz) 0)) (xcb-set-di st (xct-di-union (xcb-di st) diz)) st))))
+    (let* ((diz (get (at st 3) (cat "diz:" (str vn))))
+           (st1 (if (and (mapp diz) (fx> (map-len diz) 0)) (xcb-set-di st (xct-di-union (xcb-di st) diz)) st))
+           (auz (get (at st1 3) (cat "auz:" (str vn)))))
+      (if (not (pairp auz))
+        st1
+        (xav-list-fold
+          (lambda (acc e)
+            (let ((cvn (car e)) (u (cdr e)))
+              (if (and (stringp cvn) (numberp u))
+                (xcb-vn-map acc sp cvn (lambda (v) (xcb-tighten-uub v u)))
+                acc)))
+          st1 auz)))))
 
 ;; Byte width of a supported AIR-L vector type `(type (v T N))` or `(type (vec T N))` (8, 16, 32, or 64 bytes),
 ;; or 0 (fail closed) on invalid element type, non-fixnum/out-of-range lane count, or unsupported vector width.
@@ -703,12 +1103,36 @@
 ;;; Exact fail-closed CT summaries for HW crypto leaves and `rt_ffi_zc_*` builtins
 ;;; ---------------------------------------------------------------------------
 
-;; True when every region in `rs` is attributed (not nil, not `"unk"`, not `"tcb"`).
+;; True when `v` is a non-stack pointer whose every region in `rs` is attributed (not nil, not `"unk"`, not `"tcb"`).
 (def- xct-zc-attr-ptr-p (v) -> bool
-  (let ((rs (xct-rs v)))
-    (and (not (null rs))
+  (let ((rs (if (null v) nil (xct-rs v))))
+    (and (not (null v)) (null (xct-so v)) (not (null rs))
          (xav-list-all-p (lambda ((id str)) -> bool (and (not (equal id "unk")) (not (equal id "tcb"))))
                          (map-keys rs)))))
+
+;; True when `v` is an attributed non-stack pointer whose tracked offset `po` survived address computation with finite
+;; non-negative bounds (`0 <= lb(po) <= ub(po)`), rejecting bitwise-mangled, negative, or unbounded pointers.
+(def- xct-zc-proven-ptr-p (v) -> bool
+  (let* ((po (if (null v) nil (xct-po v)))
+         (lo (xct-po-lb po))
+         (hi (xct-po-ub po)))
+    (and (xct-zc-attr-ptr-p v) (numberp lo) (fx>= lo 0) (numberp hi))))
+
+;; Proven non-negative inclusive byte/count upper bound of scalar `v` in `[0, lim]`, or nil when unproved.
+(def- xct-zc-len-ub (v (lim i64))
+  (cond
+    ((null v) nil)
+    ((and (xct-known-p v) (fx>= (xct-ko v) 0) (fx<= (xct-ko v) lim)) (xct-ko v))
+    ((and (xct-nn v) (xct-scalar-p v) (numberp (xct-max-of v)) (fx>= (xct-max-of v) 0) (fx<= (xct-max-of v) lim))
+     (xct-max-of v))
+    (t nil)))
+
+;; True when `pv` has surviving provenance (`xct-zc-proven-ptr-p`) and `nbytes` is a proven non-negative upper bound
+;; whose span end `ub(po) + nbytes` does not overflow 61-bit offsets.
+(def- xct-zc-span-bound-p (pv nbytes) -> bool
+  (and (xct-zc-proven-ptr-p pv)
+       (fixnump nbytes) (fx>= nbytes 0)
+       (not (null (xcb-fx-add (xct-po-ub (xct-po pv)) nbytes)))))
 
 ;; Read exact aligned 8-byte `ctx` slot `off` from `ids`, verifying it exists in `fld` and is public: `(values c av ok)`.
 (def- xct-zc-ctx-word ((c xai-cfg-map) (ids xai-str-list) (off i64) (name str) (where str))
@@ -785,29 +1209,40 @@
                         (xct-viol c3 (cat where ": non-constant or out-of-range isdec in ctx passed to " name " (fail closed)"))))
                  (c4 (if fast-ok c4a
                        (xct-viol c4a (cat where ": non-zero auxiliary ctx slot outside exact ZC fast path in " name " (fail closed)"))))
-                 (dst-ok (and (xct-zc-attr-ptr-p outp) (xct-zc-attr-ptr-p tagp)))
                  (klen (if (equal name "rt_aead_aes128_gcm_hw") 16 32))
-                 (nlen (if gcm-p (if (xct-known-p (get wm 80)) (xct-ko (get wm 80)) nil) 12))
-                 (an (if (xct-known-p alen) (xct-ko alen) nil))
-                 (in-n (if (xct-known-p ilen) (xct-ko ilen) nil))
-                 (buf-ae (or (xct-zc-buf-alloca-err c4 outp in-n "out" name)
-                             (xct-zc-buf-alloca-err c4 tagp 16 "tag" name)
-                             (xct-zc-buf-alloca-err c4 kp klen "key" name)
+                 (nlen (if gcm-p (xct-zc-len-ub (get wm 80) 1073741824) 12))
+                 (an (xct-zc-len-ub alen 1073741824))
+                 (in-n (xct-zc-len-ub ilen 1073741824))
+                 (zero-a (and (xct-known-p alen) (fx= (xct-ko alen) 0)))
+                 (zero-in (and (xct-known-p ilen) (fx= (xct-ko ilen) 0)))
+                 (dst-ok (and (xct-zc-span-bound-p outp in-n) (xct-zc-span-bound-p tagp 16)))
+                 (src-ok (and (xct-zc-span-bound-p kp klen) (xct-zc-span-bound-p np nlen)
+                              (or zero-a (xct-zc-span-bound-p ap an)) (or zero-in (xct-zc-span-bound-p inp in-n))))
+                 (dst-ae (or (xct-zc-buf-alloca-err c4 outp in-n "out" name)
+                             (xct-zc-buf-alloca-err c4 tagp 16 "tag" name)))
+                 (src-ae (or (xct-zc-buf-alloca-err c4 kp klen "key" name)
                              (xct-zc-buf-alloca-err c4 np nlen "nonce" name)
-                             (xct-zc-buf-alloca-err c4 ap an "aad" name)
-                             (xct-zc-buf-alloca-err c4 inp in-n "in" name)))
-                 (c5 (cond
-                       ((not dst-ok) (xct-viol c4 (cat where ": unattributed out/tag pointer in ctx passed to " name " (fail closed)")))
-                       ((not (null buf-ae)) (xct-viol c4 (cat where ": " buf-ae)))
-                       (t c4)))
-                 (in-ids (append (xct-base-ids kp)
-                           (append (xct-base-ids np)
-                             (append (xct-base-ids ap)
-                               (append (xct-base-ids inp) (xct-base-ids tagp)))))))
+                             (if zero-a nil (xct-zc-buf-alloca-err c4 ap an "aad" name))
+                             (if zero-in nil (xct-zc-buf-alloca-err c4 inp in-n "in" name))))
+                 (buf-ae (or dst-ae src-ae))
+                 (c5a (if dst-ok c4 (xct-viol c4 (cat where ": unattributed out/tag pointer in ctx passed to " name " (fail closed)"))))
+                 (c5b (if src-ok c5a (xct-viol c5a (cat where ": unattributed source pointer in ctx passed to " name " (fail closed)"))))
+                 (c5 (if (null buf-ae) c5b (xct-viol c5b (cat where ": " buf-ae))))
+                 (in-ids0 (append (xct-base-ids kp)
+                            (append (xct-base-ids np)
+                              (append (if zero-a nil (xct-base-ids ap))
+                                (append (if zero-in nil (xct-base-ids inp)) (xct-base-ids tagp))))))
+                 (in-ids (if (and src-ok (null src-ae)) in-ids0 (cons "unk" (xcb-alloca-all-ids c5 in-ids0))))
+                 (out-ids (cond ((not dst-ok) (cons "unk" (xcb-alloca-all-ids c5 (xct-base-ids outp))))
+                                ((not (null dst-ae)) (xcb-alloca-all-ids c5 (xct-base-ids outp)))
+                                (t (xct-base-ids outp))))
+                 (tag-ids (cond ((not dst-ok) (cons "unk" (xcb-alloca-all-ids c5 (xct-base-ids tagp))))
+                                ((not (null dst-ae)) (xcb-alloca-all-ids c5 (xct-base-ids tagp)))
+                                (t (xct-base-ids tagp)))))
             (bind (cs _cfx) (xct-rg-read-loop c5 in-ids nil nil t)
-              (let* ((c6 (xct-rg-write-loop c5 (xct-base-ids outp) nil cs nil))
+              (let* ((c6 (xct-rg-write-loop c5 out-ids nil cs nil))
                      (open-only (and dec-known (fx= (xct-ko isdec) 1)))
-                     (c7 (if open-only c6 (xct-rg-write-loop c6 (xct-base-ids tagp) nil cs nil)))
+                     (c7 (if open-only c6 (xct-rg-write-loop c6 tag-ids nil cs nil)))
                      (fn (get c "fn"))
                      (pub-open (and open-only (or (xct-declass-p c fn) (and (get c "rt-mode") (xct-zc-hw-open-owner-p fn)))))
                      (ret (cond
@@ -826,45 +1261,174 @@
          (c1 (xct-need-pub (xct-need-pub (xct-need-pub c st (cat "state pointer passed to " name) where)
                                          blk (cat "block pointer passed to " name) where)
                            nblks (cat "block count passed to " name) where))
-         (st-ok (xct-zc-attr-ptr-p st))
+         (st-ok (xct-zc-span-bound-p st 32))
+         (zero-b (and (xct-known-p nblks) (fx= (xct-ko nblks) 0)))
+         (nb-ub (xct-zc-len-ub nblks 16777216))
+         (blk-n (if (null nb-ub) nil (fx* nb-ub 64)))
+         (blk-ok (or zero-b (xct-zc-span-bound-p blk blk-n)))
          (st-ae (if st-ok (xct-zc-buf-alloca-err c1 st 32 "state" name) nil))
-         (blk-ae (xct-zc-buf-alloca-err c1 blk
-                   (if (and (xct-known-p nblks) (fx>= (xct-ko nblks) 0) (fx<= (xct-ko nblks) 67108864))
-                     (fx* (xct-ko nblks) 64) nil)
-                   "block" name))
+         (blk-ae (if zero-b nil (xct-zc-buf-alloca-err c1 blk blk-n "block" name)))
+         (c2a (if st-ok c1 (xct-viol c1 (cat where ": unattributed state pointer passed to " name " (fail closed)"))))
+         (c2b (if blk-ok c2a (xct-viol c2a (cat where ": unattributed block pointer passed to " name " (fail closed)"))))
          (c2 (cond
-               ((not st-ok) (xct-viol c1 (cat where ": unattributed state pointer passed to " name " (fail closed)")))
-               ((not (null st-ae)) (xct-viol c1 (cat where ": " st-ae)))
-               ((not (null blk-ae)) (xct-viol c1 (cat where ": " blk-ae)))
-               (t c1))))
-    (bind (cs _cfx) (xct-rg-read-loop c2 (append (xct-base-ids st) (xct-base-ids blk)) nil nil t)
-      (values (xct-rg-write-loop c2 (xct-base-ids st) nil cs nil) (xct-sec)))))
+               ((not (null st-ae)) (xct-viol c2b (cat where ": " st-ae)))
+               ((not (null blk-ae)) (xct-viol c2b (cat where ": " blk-ae)))
+               (t c2b)))
+         (rids0 (if zero-b (xct-base-ids st) (append (xct-base-ids st) (xct-base-ids blk))))
+         (rids (if (and st-ok blk-ok (null st-ae) (null blk-ae)) rids0 (cons "unk" (xcb-alloca-all-ids c2 rids0))))
+         (wids (if (and st-ok (null st-ae)) (xct-base-ids st) (cons "unk" (xcb-alloca-all-ids c2 (xct-base-ids st))))))
+    (bind (cs _cfx) (xct-rg-read-loop c2 rids nil nil t)
+      (values (xct-rg-write-loop c2 wids nil cs nil) (xct-sec)))))
 
-;; Conservatively record an arbitrary raw-pointer secret write from `rt_ffi_zc_*`: kills every field-tracked
-;; slot and taints every non-TCB heap/global/borrowed-buffer region in `c["store"]` (preserving `"rawbuf"` kind
-;; on external borrowed buffers) without poisoning `TCB[504]` stack guards or `TCB[512..]` extra-argument spill words.
-(def- xct-zc-ffi-taint-mem ((c xai-cfg-map)) -> xai-cfg-map
-  (let ((c1 (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map (xct-fld-kill acc id))
-                           c (map-keys (get c "fld")))))
-    (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map
-                     (if (equal id "tcb") acc
-                       (let ((k (if (equal (at (xct-rg-get acc id) 3) "rawbuf") "rawbuf" "obj")))
-                         (xct-rg-put (xct-mark-dhdr acc id) id t t nil k))))
-                   c1 (map-keys (get c1 "store")))))
+;; Record a raw-pointer secret write from `rt_ffi_zc_*`: kills `fld` and taints all regions in `store` (skipping
+;; `"tcb"` only when `disj` proves TCB-disjoint output spans); otherwise marks `"tcb"`, `"unkdhdr"`, and `"unkst"`.
+(def- xct-zc-ffi-taint-mem ((c xai-cfg-map) (disj bool)) -> xai-cfg-map
+  (let* ((c1 (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map (xct-fld-kill acc id))
+                            c (map-keys (get c "fld"))))
+         (c2 (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map
+                              (if (and disj (equal id "tcb"))
+                                acc
+                                (let ((k (if (equal (at (xct-rg-get acc id) 3) "rawbuf") "rawbuf" "obj")))
+                                  (xct-rg-put (xct-mark-dhdr acc id) id t t nil k))))
+                            c1 (map-keys (get c1 "store")))))
+    (if disj
+      c2
+      (let* ((c3 (xct-rg-put c2 "tcb" t t nil "obj"))
+             (c4 (if (get c3 "unkdhdr") c3 (put (put c3 "unkdhdr" t) "sver" (fx+ (get-or c3 "sver" 0) 1)))))
+        (if (get c4 "unkst") c4 (put (put c4 "unkst" t) "sver" (fx+ (get-or c4 "sver" 0) 1)))))))
 
-;; Exact CT summary for the 8 boxed `!ffi` zero-copy crypto builtins (`rt_ffi_zc_*`):
-;; requires all 4 / 6 / 12 boxed `(ptr, len)` arguments public (never secret pointers or secret lengths), conservatively
-;; applies an unattributed secret memory write over all non-TCB heap/global/buffer regions (killing all `fld` slots),
-;; and returns a secret fixnum on `*_open` unless explicitly `--ct-declassify`'d.
+;; True when `v` is a proven base pointer to an Alien string (`po == 2`, attributed non-stack, non-`l.alloca`,
+;; and every target region has proven `"str"` layout).
+(def- xct-cc-str-base-p ((c xai-cfg-map) v) -> bool
+  (let ((alsz (get c "alsz")))
+    (and (xct-zc-attr-ptr-p v) (equal (xct-po v) 2)
+         (xav-list-all-p (lambda ((id str)) -> bool
+                           (and (or (null alsz) (not (has alsz id)))
+                                (equal (at (xct-rg-get c id) 3) "str")))
+                         (map-keys (xct-rs v))))))
+
+;; Validate one string arg of `rt_b_bytes_chacha20_*`: secret-reaching regions require proven `"str"` layout and
+;; `po == 2`; the public fallback requires surviving unmodified param/literal provenance (`"val0"`) or exact `po == 2`
+;; over string/literal regions (`"str"` / `"g:xstr_*"`), rejecting bit-mangled, offset, or unattributed pointers.
+(def- xct-cc-str-arg ((c xai-cfg-map) v (role str) (name str) (where str))
+  (let* ((c1 (xct-need-pub c v (cat role " pointer passed to " name) where))
+         (alsz (get c1 "alsz"))
+         (attr-ok (and (xct-zc-attr-ptr-p v)
+                       (or (null alsz)
+                           (xav-list-all-p (lambda ((id str)) -> bool (not (has alsz id))) (map-keys (xct-rs v))))))
+         (pub-prov-ok (and attr-ok
+                           (or (equal (xct-zct v) "val0")
+                               (and (equal (xct-po v) 2)
+                                    (xav-list-all-p (lambda ((id str)) -> bool
+                                                      (or (equal (at (xct-rg-get c1 id) 3) "str")
+                                                          (xav-str-starts-with-p id "g:xstr_")))
+                                                    (map-keys (xct-rs v))))))))
+    (cond
+      ((not attr-ok)
+       (values (xct-viol c1 (cat where ": unattributed or non-base " role " string pointer passed to " name " (fail closed)")) t))
+      ((xct-cc-str-base-p c1 v)
+       (let ((ids (xct-base-ids v)))
+         (bind (ms _mfx) (xct-rg-read-meta c1 ids)
+           (bind (cs _cfx) (xct-rg-read-loop c1 ids 16 nil t)
+             (values (if ms (xct-viol c1 (cat where ": secret string length passed to " name)) c1) cs)))))
+      ((not pub-prov-ok)
+       (values (xct-viol c1 (cat where ": unattributed or non-base " role " string pointer passed to " name " (fail closed)")) t))
+      (t
+       (bind (any-s _afx) (xct-rg-read-loop c1 (xct-base-ids v) nil nil t)
+         (if any-s
+           (values (xct-viol c1 (cat where ": unattributed or non-base " role " string pointer passed to " name " (fail closed)")) t)
+           (values c1 nil)))))))
+
+;; CT summary for `bytes-chacha20-block(key, counter, nonce)` and `bytes-chacha20-xor(key, counter, nonce, data)`:
+;; requires public proven string bases (`po == 2`), public lengths and counter; joins content taints into fresh `str`.
+(def xct-rt-cc-stream ((c xai-cfg-map) (xor-p bool) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0))
+         (a1 (xct-arg args 1))
+         (a2 (xct-arg args 2))
+         (a3 (if xor-p (xct-arg args 3) nil))
+         (c1 (xct-need-pub c a1 (cat "counter passed to " name) where))
+         (ln (if xor-p (xct-ln a3) (put (map) 64 t))))
+    (bind (c2 s0) (xct-cc-str-arg c1 a0 "key" name where)
+      (bind (c3 s2) (xct-cc-str-arg c2 a2 "nonce" name where)
+        (bind (c4 s3) (if xor-p (xct-cc-str-arg c3 a3 "data" name where) (values c3 nil))
+          (values (xct-rg-put c4 site nil (or s0 s2 s3) nil "str")
+                  (xct-with-ln (xct-ptr-av site "str") ln)))))))
+
+;; Exact `--ct-rt` CT summary for `rt_aead_chacha20_{block,xor}_hw(ctx)` (40B/56B): verifies public attributed `ctx`,
+;; `outp`, `kp`, `np`, `inp`, `l.alloca` span bounds (`ilen` upper bound for XOR), secret `block_hw` `ctr`, and ret 1.
+(def xct-rt-zc-cc-hw ((c xai-cfg-map) (xor-p bool) (name str) (args list) (where str))
+  (let* ((ctx (xct-arg args 0))
+         (c1 (xct-need-pub c ctx (cat "ctx pointer passed to " name) where))
+         (ctx-ok (and (equal (xct-po ctx) 0) (xct-zc-attr-ptr-p ctx)))
+         (ctx-sz (if xor-p 56 40))
+         (ctx-ae (if ctx-ok (xct-zc-buf-alloca-err c1 ctx ctx-sz "ctx" name) nil))
+         (c2 (cond
+               ((not ctx-ok) (xct-viol c1 (cat where ": unattributed or misaligned ctx passed to " name " (fail closed)")))
+               ((not (null ctx-ae)) (xct-viol c1 (cat where ": " ctx-ae)))
+               (t c1)))
+         (pub-offs (if xor-p '(0 8 16 24 32 40 48) '(0 8 24 32))))
+    (if (or (not ctx-ok) (not (null ctx-ae)))
+      (values c2 (xct-sec))
+      (bind (c3 wm ok) (xct-zc-ctx-check c2 (xct-base-ids ctx) pub-offs name where (map) t)
+        (let* ((ctrv (if xor-p (get wm 16) (xct-fld-load c3 (xct-base-ids ctx) 16 8)))
+               (ctr-miss (null ctrv))
+               (c3b (if ctr-miss
+                      (xct-viol c3 (cat where ": unverified or missing ctx[16] word passed to " name " (fail closed)"))
+                      c3)))
+          (if (or (not ok) ctr-miss)
+            (values c3b (xct-sec))
+            (let* ((kp (get wm 0)) (np (get wm 8))
+                   (outp (get wm (if xor-p 40 24)))
+                   (ilen (if xor-p (get wm 32) (xct-const 64)))
+                   (inp (if xor-p (get wm 24) nil))
+                   (zero-in (and xor-p (xct-known-p ilen) (fx= (xct-ko ilen) 0)))
+                   (in-n (xct-zc-len-ub ilen 1073741824))
+                   (dst-ok (xct-zc-span-bound-p outp in-n))
+                   (src-ok (and (xct-zc-span-bound-p kp 32) (xct-zc-span-bound-p np 12)
+                                (or (not xor-p) zero-in (xct-zc-span-bound-p inp in-n))))
+                   (dst-ae (xct-zc-buf-alloca-err c3b outp in-n "out" name))
+                   (src-ae (or (xct-zc-buf-alloca-err c3b kp 32 "key" name)
+                               (xct-zc-buf-alloca-err c3b np 12 "nonce" name)
+                               (if (and xor-p (not zero-in)) (xct-zc-buf-alloca-err c3b inp in-n "in" name) nil)))
+                   (buf-ae (or dst-ae src-ae))
+                   (c4a (if dst-ok c3b (xct-viol c3b (cat where ": unattributed out pointer in ctx passed to " name " (fail closed)"))))
+                   (c4b (if src-ok c4a (xct-viol c4a (cat where ": unattributed source pointer in ctx passed to " name " (fail closed)"))))
+                   (c4 (if (null buf-ae) c4b (xct-viol c4b (cat where ": " buf-ae))))
+                   (in-ids0 (append (xct-base-ids kp)
+                              (if (and xor-p (not zero-in)) (append (xct-base-ids np) (xct-base-ids inp)) (xct-base-ids np))))
+                   (in-ids (if (and src-ok (null src-ae)) in-ids0 (cons "unk" (xcb-alloca-all-ids c4 in-ids0))))
+                   (out-ids (cond ((not dst-ok) (cons "unk" (xcb-alloca-all-ids c4 (xct-base-ids outp))))
+                                  ((not (null dst-ae)) (xcb-alloca-all-ids c4 (xct-base-ids outp)))
+                                  (t (xct-base-ids outp)))))
+              (bind (cs _cfx) (xct-rg-read-loop c4 in-ids nil nil t)
+                (let ((ts (or cs (xct-s ctrv))))
+                  (values (xct-rg-write-loop c4 out-ids nil ts nil) (xct-const 1)))))))))))
+
+;; Exact CT summary for the 11 boxed `!ffi` zero-copy crypto builtins (`rt_ffi_zc_*`): requires all boxed arguments
+;; public, taints memory (including `"tcb"`/`"unkst"` unless output spans are proven TCB-disjoint), and taints `*_open`.
 (def xct-rt-zc-ffi ((c xai-cfg-map) (name str) (args list) (where str))
-  (let* ((n (cond ((equal name "rt_ffi_zc_sha256") 4) ((equal name "rt_ffi_zc_hmac_sha256") 6) (t 12)))
-         (c1 (if (fx< (xav-list-len args) n)
+  (let* ((n (cond
+              ((equal name "rt_ffi_zc_sha256") 4)
+              ((or (equal name "rt_ffi_zc_hmac_sha256") (equal name "rt_ffi_zc_chacha20_hp_mask")) 6)
+              ((equal name "rt_ffi_zc_chacha20_block") 7)
+              ((equal name "rt_ffi_zc_chacha20_xor") 9)
+              (t 12)))
+         (enough-p (fx>= (xav-list-len args) n))
+         (c1 (if (not enough-p)
                (xct-viol c (cat where ": missing arguments to " name " (fail closed)"))
                (xct-rt-zc-ffi-chk c args 0 n name where)))
-         (c2 (xct-zc-ffi-taint-mem c1))
+         (has-tc (xav-list-any-p (lambda (a) -> bool (xca-tc-p a)) args))
+         (disj (and enough-p (not has-tc) (xcb-zc-ffi-disjoint-p c1 name args)))
+         (c2 (xct-zc-ffi-taint-mem c1 disj))
          (open-p (xav-str-ends-with-p name "_open"))
          (sec-ret (and open-p (not (xct-declass-p c (get c "fn"))))))
     (values c2 (xct-fixnum-av sec-ret))))
+
+;; True when argument index `i` of an `n`-arg `rt_ffi_zc_*` wrapper is a borrowed raw-buffer pointer position.
+(def- xct-zc-ffi-ptr-pos-p ((n i64) (i i64)) -> bool
+  (if (or (fx= n 7) (fx= n 9))
+    (or (fx= i 0) (and (fx>= i 3) (fx= (fxand i 1) 1)))
+    (fx= (fxand i 1) 0)))
 
 ;; Check that boxed arguments `i..n-1` of `rt_ffi_zc_*` are public values carrying no secret pointer targets or raw stack pointers.
 (def- xct-rt-zc-ffi-chk ((c xai-cfg-map) (args list) (i i64) (n i64) (name str) (where str)) -> xai-cfg-map
@@ -875,7 +1439,7 @@
            (c2 (cond
                  ((not (null (xct-so v)))
                   (xct-viol c1 (cat where ": raw stack pointer argument #" (str i) " passed to " name " (fail closed)")))
-                 ((and (xct-reach-secret-p c1 v) (not (and (fx= (fxand i 1) 0) (xct-zc-rawbuf-ptr-p c1 v))))
+                 ((and (xct-reach-secret-p c1 v) (not (and (xct-zc-ffi-ptr-pos-p n i) (xct-zc-rawbuf-ptr-p c1 v))))
                   (xct-viol c1 (cat where ": argument #" (str i) " reaching secret heap data passed to " name " (fail closed)")))
                  (t c1))))
       (xct-rt-zc-ffi-chk c2 args (fx+ i 1) n name where))))
@@ -887,8 +1451,9 @@
     (cond
       ((equal kind "sslot-quic-seal") (if (fx< nreg 8) (fx- 8 nreg) 0))
       ((or (equal kind "argon2-fill") (equal kind "sslot-seal-into") (equal kind "sslot-open-into")
-           (equal kind "sslot-quic-open"))
+           (equal kind "sslot-quic-open") (equal kind "zc-ffi-cc7"))
        (if (fx< nreg 7) (fx- 7 nreg) 0))
+      ((equal kind "zc-ffi-cc9") (fx- 9 nreg))
       ((equal kind "zc-ffi-aead") (fx- 12 nreg))
       (t 0))))
 
@@ -1043,9 +1608,9 @@
 (def xcb-build-alloca-map ((c xai-cfg-map) (lbl str) (tot i64) iv)
   (if (not (get c "rt-mode"))
     (values nil nil nil)
-    (let* ((fname (get-or (get c "mnames") lbl lbl))
+    (let* ((fname (get (get c "mnames") lbl))
            (afns (get c "afns"))
-           (afn (get afns fname))
+           (afn (if (stringp fname) (get afns fname) nil))
            (sizes (if (and (pairp afn) (fx>= (xav-list-len afn) 4)) (xcb-scan-alloca-blks (cdr (cdr (cdr afn))) nil) nil)))
       (if (null sizes)
         (values nil nil nil)

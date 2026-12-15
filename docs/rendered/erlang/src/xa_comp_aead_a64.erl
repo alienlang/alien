@@ -1,15 +1,36 @@
-% [Alien pure view (erlang) | 107 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_a64_aead_leaf_ir/2, xa_a64_sha1_hw_ir/1]).
+
+%% Compact register-argument AArch64 IR builders (thread-last `acc` for `->>`, zero static-quote `.bss` overhead).
+% local
+xa_a64_c1(A, Acc) ->
+    al_cons([A], Acc).
+
+% local
+xa_a64_c2(A, B, Acc) ->
+    al_cons([A, B], Acc).
+
+% local
+xa_a64_c3(A, B, C, Acc) ->
+    al_cons([A, B, C], Acc).
+
+% local
+xa_a64_c4(A, B, C, D, Acc) ->
+    al_cons([A, B, C, D], Acc).
+
+% local
+xa_a64_c5(A, B, C, D, E, Acc) ->
+    al_cons([A, B, C, D, E], Acc).
 
 %% Emit `dst = SubWord(src)` for a 32-bit word: broadcast it to all four columns so ShiftRows is the identity, then
 %% AESE against the zero key in v6 (clobbers v7).
 % local
 xa_a64ae_subword(Acc, Dst, Src) ->
     _Th1 = Acc,
-    _Th2 = al_cons(['v-dup-gpr', s4, 7, Src], _Th1),
-    _Th3 = al_cons(['v-aese', 7, 6], _Th2),
-    al_cons(['v-umov-s', Dst, 7, 0], _Th3).
+    _Th2 = xa_a64_c4('v-dup-gpr', s4, 7, Src, _Th1),
+    _Th3 = xa_a64_c3('v-aese', 7, 6, _Th2),
+    xa_a64_c4('v-umov-s', Dst, 7, 0, _Th3).
 
 %% Store 32-bit words from registers `regs` to consecutive `[sp + off]` slots.
 % local
@@ -48,9 +69,9 @@ xa_a64ae_exp_step(Acc, Src, Rcon, Regs, Off) ->
     A1 = case (Rcon > 0) of
         true ->
             _Th1 = A0,
-            _Th2 = al_cons(['ror-i32', 9, 9, 8], _Th1),
-            _Th3 = al_cons([movz, 10, Rcon, 0], _Th2),
-            al_cons(['eor-r', 9, 9, 10], _Th3);
+            _Th2 = xa_a64_c4('ror-i32', 9, 9, 8, _Th1),
+            _Th3 = xa_a64_c4(movz, 10, Rcon, 0, _Th2),
+            xa_a64_c4('eor-r', 9, 9, 10, _Th3);
         false -> A0
     end,
     xa_a64ae_store_words(xa_a64ae_chain(A1, 9, Regs), Regs, Off).
@@ -163,8 +184,8 @@ xa_a64ae_product(Acc, Op, Dst, A, H, First) ->
         true -> al_cons([Op, Dst, A, H], Acc);
         false ->
             _Th1 = Acc,
-            _Th2 = al_cons([Op, 31, A, H], _Th1),
-            al_cons(['v-eor', Dst, Dst, 31], _Th2)
+            _Th2 = xa_a64_c4(Op, 31, A, H, _Th1),
+            xa_a64_c4('v-eor', Dst, Dst, 31, _Th2)
     end.
 
 %% Accumulate a Karatsuba product in v4/v5/v6. The cross term is reconstructed once after all products are summed.
@@ -176,10 +197,10 @@ xa_a64ae_mul(Acc, A, H, First) ->
     xa_a64ae_product(
         begin
             _Th1 = A1,
-            _Th2 = al_cons(['v-ext', 31, A, A, 8], _Th1),
-            _Th3 = al_cons(['v-eor', A, A, 31], _Th2),
-            _Th4 = al_cons(['v-ext', 31, H, H, 8], _Th3),
-            al_cons(['v-eor', 31, 31, H], _Th4)
+            _Th2 = xa_a64_c5('v-ext', 31, A, A, 8, _Th1),
+            _Th3 = xa_a64_c4('v-eor', A, A, 31, _Th2),
+            _Th4 = xa_a64_c5('v-ext', 31, H, H, 8, _Th3),
+            xa_a64_c4('v-eor', 31, 31, H, _Th4)
         end,
         'v-pmull',
         6,
@@ -192,15 +213,15 @@ xa_a64ae_mul(Acc, A, H, First) ->
 % local
 xa_a64ae_reduce(Acc, Out) ->
     _Th1 = Acc,
-    _Th2 = al_cons(['v-eor', 6, 6, 4], _Th1),
-    _Th3 = al_cons(['v-eor', 6, 6, 5], _Th2),
-    _Th4 = al_cons(['v-ext', 7, 4, 5, 8], _Th3),
-    _Th5 = al_cons(['v-eor', 6, 6, 7], _Th4),
-    _Th6 = al_cons(['v-pmull2', 7, 5, 15], _Th5),
-    _Th7 = al_cons(['v-eor', 6, 6, 7], _Th6),
-    _Th8 = al_cons(['v-pmull2', 7, 6, 15], _Th7),
-    _Th9 = al_cons(['v-zip1-d', Out, 4, 6], _Th8),
-    al_cons(['v-eor', Out, Out, 7], _Th9).
+    _Th2 = xa_a64_c4('v-eor', 6, 6, 4, _Th1),
+    _Th3 = xa_a64_c4('v-eor', 6, 6, 5, _Th2),
+    _Th4 = xa_a64_c5('v-ext', 7, 4, 5, 8, _Th3),
+    _Th5 = xa_a64_c4('v-eor', 6, 6, 7, _Th4),
+    _Th6 = xa_a64_c4('v-pmull2', 7, 5, 15, _Th5),
+    _Th7 = xa_a64_c4('v-eor', 6, 6, 7, _Th6),
+    _Th8 = xa_a64_c4('v-pmull2', 7, 6, 15, _Th7),
+    _Th9 = xa_a64_c4('v-zip1-d', Out, 4, 6, _Th8),
+    xa_a64_c4('v-eor', Out, Out, 7, _Th9).
 
 %% GHASH one raw block in v0 into X (v8): X = (X ^ rbit(v0)) * H.
 % local
@@ -209,8 +230,8 @@ xa_a64ae_hash1(Acc) ->
         xa_a64ae_mul(
             begin
                 _Th1 = Acc,
-                _Th2 = al_cons(['v-rbit', 0, 0], _Th1),
-                al_cons(['v-eor', 0, 0, 8], _Th2)
+                _Th2 = xa_a64_c3('v-rbit', 0, 0, _Th1),
+                xa_a64_c4('v-eor', 0, 0, 8, _Th2)
             end,
             0,
             11,
@@ -232,8 +253,8 @@ xa_a64ae_hash4(Acc, Ptr, I, Nr) ->
         false ->
             A1 = begin
                 _Th1 = A0,
-                _Th2 = al_cons(['ldr-q', 7, Ptr, (16 * I)], _Th1),
-                al_cons(['v-rbit', 7, 7], _Th2)
+                _Th2 = xa_a64_c4('ldr-q', 7, Ptr, (16 * I), _Th1),
+                xa_a64_c3('v-rbit', 7, 7, _Th2)
             end,
             A2 = case (I == 0) of
                 true -> al_cons(['v-eor', 7, 7, 8], A1);
@@ -247,18 +268,18 @@ xa_a64ae_hash4(Acc, Ptr, I, Nr) ->
 % local
 xa_a64ae_partial(Acc, Lbl, Src, Cnt) ->
     _Th1 = Acc,
-    _Th2 = al_cons(['str-x', 31, 31, 240], _Th1),
-    _Th3 = al_cons(['str-x', 31, 31, 248], _Th2),
-    _Th4 = al_cons([movz, 16, 240, 0], _Th3),
-    _Th5 = al_cons(['sub-i', Src, Src, 240], _Th4),
-    _Th6 = al_cons(['add-i', Cnt, Cnt, 240], _Th5),
-    _Th7 = al_cons([lbl, Lbl], _Th6),
-    _Th8 = al_cons(['ldr-rb', 17, Src, 16, 0], _Th7),
-    _Th9 = al_cons(['str-rb', 17, 31, 16, 0], _Th8),
-    _Th10 = al_cons(['add-i', 16, 16, 1], _Th9),
-    _Th11 = al_cons(['cmp-r', 16, Cnt], _Th10),
-    _Th12 = al_cons([bcond, "lo", Lbl], _Th11),
-    al_cons(['ldr-q', 0, 31, 240], _Th12).
+    _Th2 = xa_a64_c4('str-x', 31, 31, 240, _Th1),
+    _Th3 = xa_a64_c4('str-x', 31, 31, 248, _Th2),
+    _Th4 = xa_a64_c4(movz, 16, 240, 0, _Th3),
+    _Th5 = xa_a64_c4('sub-i', Src, Src, 240, _Th4),
+    _Th6 = xa_a64_c4('add-i', Cnt, Cnt, 240, _Th5),
+    _Th7 = xa_a64_c2(lbl, Lbl, _Th6),
+    _Th8 = xa_a64_c5('ldr-rb', 17, Src, 16, 0, _Th7),
+    _Th9 = xa_a64_c5('str-rb', 17, 31, 16, 0, _Th8),
+    _Th10 = xa_a64_c4('add-i', 16, 16, 1, _Th9),
+    _Th11 = xa_a64_c3('cmp-r', 16, Cnt, _Th10),
+    _Th12 = xa_a64_c3(bcond, "lo", Lbl, _Th11),
+    xa_a64_c4('ldr-q', 0, 31, 240, _Th12).
 
 %% GHASH `len` bytes at `[ptr]` (4-block aggregated, then 1-block, then zero-padded partial) into X; label prefix
 %% `p` must be unique per call site. Clobbers `ptr` and `len` (the partial-block copy leaves them biased, not at
@@ -267,27 +288,27 @@ xa_a64ae_partial(Acc, Lbl, Src, Cnt) ->
 xa_a64ae_hash_buf(Acc, P, Ptr, Len) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons([lbl, (P ++ "4")], _Th1),
-        _Th3 = al_cons(['cmp-i', Len, 64], _Th2),
-        al_cons([bcond, "lo", (P ++ "1")], _Th3)
+        _Th2 = xa_a64_c2(lbl, (P ++ "4"), _Th1),
+        _Th3 = xa_a64_c3('cmp-i', Len, 64, _Th2),
+        xa_a64_c3(bcond, "lo", (P ++ "1"), _Th3)
     end,
     A1 = begin
         _Th1_1 = xa_a64ae_hash4(A0, Ptr, 0, 0),
-        _Th2_1 = al_cons(['add-i', Ptr, Ptr, 64], _Th1_1),
-        _Th3_1 = al_cons(['sub-i', Len, Len, 64], _Th2_1),
-        _Th4 = al_cons([b, (P ++ "4")], _Th3_1),
-        _Th5 = al_cons([lbl, (P ++ "1")], _Th4),
-        _Th6 = al_cons(['cmp-i', Len, 16], _Th5),
-        _Th7 = al_cons([bcond, "lo", (P ++ "r")], _Th6),
-        _Th8 = al_cons(['ldr-q', 0, Ptr, 0], _Th7),
-        _Th9 = al_cons(['add-i', Ptr, Ptr, 16], _Th8),
-        al_cons(['sub-i', Len, Len, 16], _Th9)
+        _Th2_1 = xa_a64_c4('add-i', Ptr, Ptr, 64, _Th1_1),
+        _Th3_1 = xa_a64_c4('sub-i', Len, Len, 64, _Th2_1),
+        _Th4 = xa_a64_c2(b, (P ++ "4"), _Th3_1),
+        _Th5 = xa_a64_c2(lbl, (P ++ "1"), _Th4),
+        _Th6 = xa_a64_c3('cmp-i', Len, 16, _Th5),
+        _Th7 = xa_a64_c3(bcond, "lo", (P ++ "r"), _Th6),
+        _Th8 = xa_a64_c4('ldr-q', 0, Ptr, 0, _Th7),
+        _Th9 = xa_a64_c4('add-i', Ptr, Ptr, 16, _Th8),
+        xa_a64_c4('sub-i', Len, Len, 16, _Th9)
     end,
     A2 = begin
         _Th1_2 = xa_a64ae_hash1(A1),
-        _Th2_2 = al_cons([b, (P ++ "1")], _Th1_2),
-        _Th3_2 = al_cons([lbl, (P ++ "r")], _Th2_2),
-        al_cons([cbz, Len, (P ++ "d")], _Th3_2)
+        _Th2_2 = xa_a64_c2(b, (P ++ "1"), _Th1_2),
+        _Th3_2 = xa_a64_c2(lbl, (P ++ "r"), _Th2_2),
+        xa_a64_c3(cbz, Len, (P ++ "d"), _Th3_2)
     end,
     al_cons([lbl, (P ++ "d")], xa_a64ae_hash1(xa_a64ae_partial(A2, (P ++ "c"), Ptr, Len))).
 
@@ -295,8 +316,8 @@ xa_a64ae_hash_buf(Acc, P, Ptr, Len) ->
 % local
 xa_a64ae_ctr_next(Acc, B) ->
     _Th1 = Acc,
-    _Th2 = al_cons(['v-add', s4, 9, 9, 10], _Th1),
-    al_cons(['v-rev32', B, 9], _Th2).
+    _Th2 = xa_a64_c5('v-add', s4, 9, 9, 10, _Th1),
+    xa_a64_c3('v-rev32', B, 9, _Th2).
 
 %% Load round keys rk[i..nr] from `[base + off + 16*i]` into v(16 + i).
 % local
@@ -335,50 +356,50 @@ xa_a64ae_store_keys_base(Acc, Base, Off, I, Nr) ->
 xa_a64ae_gcm_prologue(Acc, Nr, P) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons(['sub-i', 31, 31, 352], _Th1),
-        _Th3 = al_cons(['stp-d-off', 8, 9, 31, 36], _Th2),
-        _Th4 = al_cons(['stp-d-off', 10, 11, 31, 38], _Th3),
-        _Th5 = al_cons(['stp-d-off', 12, 13, 31, 40], _Th4),
-        _Th6 = al_cons(['stp-d-off', 14, 15, 31, 42], _Th5),
-        _Th7 = al_cons(['mov-rr', 15, 0], _Th6),
-        _Th8 = al_cons([movz, 9, 135, 0], _Th7),
-        _Th9 = al_cons(['v-dup-gpr', d2, 15, 9], _Th8),
-        _Th10 = al_cons(['ldr-x', 11, 15, 88], _Th9),
-        _Th11 = al_cons(['ldr-x', 12, 15, 96], _Th10),
-        _Th12 = al_cons(['cmp-i', 12, 2], _Th11),
-        al_cons([bcond, "ne", (P ++ "_kexp")], _Th12)
+        _Th2 = xa_a64_c4('sub-i', 31, 31, 352, _Th1),
+        _Th3 = xa_a64_c5('stp-d-off', 8, 9, 31, 36, _Th2),
+        _Th4 = xa_a64_c5('stp-d-off', 10, 11, 31, 38, _Th3),
+        _Th5 = xa_a64_c5('stp-d-off', 12, 13, 31, 40, _Th4),
+        _Th6 = xa_a64_c5('stp-d-off', 14, 15, 31, 42, _Th5),
+        _Th7 = xa_a64_c3('mov-rr', 15, 0, _Th6),
+        _Th8 = xa_a64_c4(movz, 9, 135, 0, _Th7),
+        _Th9 = xa_a64_c4('v-dup-gpr', d2, 15, 9, _Th8),
+        _Th10 = xa_a64_c4('ldr-x', 11, 15, 88, _Th9),
+        _Th11 = xa_a64_c4('ldr-x', 12, 15, 96, _Th10),
+        _Th12 = xa_a64_c3('cmp-i', 12, 2, _Th11),
+        xa_a64_c3(bcond, "ne", (P ++ "_kexp"), _Th12)
     end,
     A1 = begin
         _Th1_1 = xa_a64ae_load_keys_base(A0, 11, 64, 0, Nr),
-        _Th2_1 = al_cons(['ldr-q', 11, 11, 304], _Th1_1),
-        _Th3_1 = al_cons(['ldr-q', 12, 11, 320], _Th2_1),
-        _Th4_1 = al_cons(['ldr-q', 13, 11, 336], _Th3_1),
-        _Th5_1 = al_cons(['ldr-q', 14, 11, 352], _Th4_1),
-        _Th6_1 = al_cons([b, (P ++ "_kdone")], _Th5_1),
-        _Th7_1 = al_cons([lbl, (P ++ "_kexp")], _Th6_1),
-        al_cons(['ldr-x', 11, 15, 0], _Th7_1)
+        _Th2_1 = xa_a64_c4('ldr-q', 11, 11, 304, _Th1_1),
+        _Th3_1 = xa_a64_c4('ldr-q', 12, 11, 320, _Th2_1),
+        _Th4_1 = xa_a64_c4('ldr-q', 13, 11, 336, _Th3_1),
+        _Th5_1 = xa_a64_c4('ldr-q', 14, 11, 352, _Th4_1),
+        _Th6_1 = xa_a64_c2(b, (P ++ "_kdone"), _Th5_1),
+        _Th7_1 = xa_a64_c2(lbl, (P ++ "_kexp"), _Th6_1),
+        xa_a64_c4('ldr-x', 11, 15, 0, _Th7_1)
     end,
     A2 = begin
         _Th1_2 = xa_a64ae_enc1(al_cons(['v-movi0', 0], xa_a64ae_expand(A1, Nr)), 0, Nr),
-        _Th2_2 = al_cons(['v-rbit', 11, 0], _Th1_2),
-        al_cons(['v-mov', 0, 11], _Th2_2)
+        _Th2_2 = xa_a64_c3('v-rbit', 11, 0, _Th1_2),
+        xa_a64_c3('v-mov', 0, 11, _Th2_2)
     end,
     A3 = xa_a64ae_reduce(xa_a64ae_mul(A2, 0, 11, true), 12),
     A4 = xa_a64ae_reduce(xa_a64ae_mul(al_cons(['v-mov', 0, 12], A3), 0, 11, true), 13),
     A5 = begin
         _Th1_3 = xa_a64ae_reduce(xa_a64ae_mul(al_cons(['v-mov', 0, 13], A4), 0, 11, true), 14),
-        _Th2_3 = al_cons(['ldr-x', 11, 15, 88], _Th1_3),
-        _Th3_2 = al_cons(['ldr-x', 12, 15, 96], _Th2_3),
-        _Th4_2 = al_cons(['cmp-i', 12, 1], _Th3_2),
-        al_cons([bcond, "ne", (P ++ "_kdone")], _Th4_2)
+        _Th2_3 = xa_a64_c4('ldr-x', 11, 15, 88, _Th1_3),
+        _Th3_2 = xa_a64_c4('ldr-x', 12, 15, 96, _Th2_3),
+        _Th4_2 = xa_a64_c3('cmp-i', 12, 1, _Th3_2),
+        xa_a64_c3(bcond, "ne", (P ++ "_kdone"), _Th4_2)
     end,
     A6 = begin
         _Th1_4 = xa_a64ae_store_keys_base(A5, 11, 64, 0, Nr),
-        _Th2_4 = al_cons(['str-q', 11, 11, 304], _Th1_4),
-        _Th3_3 = al_cons(['str-q', 12, 11, 320], _Th2_4),
-        _Th4_3 = al_cons(['str-q', 13, 11, 336], _Th3_3),
-        _Th5_2 = al_cons(['str-q', 14, 11, 352], _Th4_3),
-        al_cons([lbl, (P ++ "_kdone")], _Th5_2)
+        _Th2_4 = xa_a64_c4('str-q', 11, 11, 304, _Th1_4),
+        _Th3_3 = xa_a64_c4('str-q', 12, 11, 320, _Th2_4),
+        _Th4_3 = xa_a64_c4('str-q', 13, 11, 336, _Th3_3),
+        _Th5_2 = xa_a64_c4('str-q', 14, 11, 352, _Th4_3),
+        xa_a64_c2(lbl, (P ++ "_kdone"), _Th5_2)
     end,
     A6.
 
@@ -388,33 +409,33 @@ xa_a64ae_gcm_prologue(Acc, Nr, P) ->
 xa_a64ae_gcm_j0(Acc, P) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons(['ldr-x', 2, 15, 8], _Th1),
-        _Th3 = al_cons(['ldr-x', 3, 15, 80], _Th2),
-        _Th4 = al_cons(['cmp-i', 3, 12], _Th3),
-        _Th5 = al_cons([bcond, "ne", (P ++ "_j0_iv")], _Th4),
-        _Th6 = al_cons(['ldr-x', 10, 2, 0], _Th5),
-        _Th7 = al_cons(['ldr-w', 11, 2, 8], _Th6),
-        _Th8 = al_cons(['str-x', 10, 31, 240], _Th7),
-        _Th9 = al_cons(['str-w', 11, 31, 248], _Th8),
-        _Th10 = al_cons([movz, 12, 256, 1], _Th9),
-        _Th11 = al_cons(['str-w', 12, 31, 252], _Th10),
-        _Th12 = al_cons(['ldr-q', 9, 31, 240], _Th11),
-        _Th13 = al_cons([b, (P ++ "_j0_done")], _Th12),
-        _Th14 = al_cons([lbl, (P ++ "_j0_iv")], _Th13),
-        al_cons(['v-movi0', 8], _Th14)
+        _Th2 = xa_a64_c4('ldr-x', 2, 15, 8, _Th1),
+        _Th3 = xa_a64_c4('ldr-x', 3, 15, 80, _Th2),
+        _Th4 = xa_a64_c3('cmp-i', 3, 12, _Th3),
+        _Th5 = xa_a64_c3(bcond, "ne", (P ++ "_j0_iv"), _Th4),
+        _Th6 = xa_a64_c4('ldr-x', 10, 2, 0, _Th5),
+        _Th7 = xa_a64_c4('ldr-w', 11, 2, 8, _Th6),
+        _Th8 = xa_a64_c4('str-x', 10, 31, 240, _Th7),
+        _Th9 = xa_a64_c4('str-w', 11, 31, 248, _Th8),
+        _Th10 = xa_a64_c4(movz, 12, 256, 1, _Th9),
+        _Th11 = xa_a64_c4('str-w', 12, 31, 252, _Th10),
+        _Th12 = xa_a64_c4('ldr-q', 9, 31, 240, _Th11),
+        _Th13 = xa_a64_c2(b, (P ++ "_j0_done"), _Th12),
+        _Th14 = xa_a64_c2(lbl, (P ++ "_j0_iv"), _Th13),
+        xa_a64_c2('v-movi0', 8, _Th14)
     end,
     A1 = begin
         _Th1_1 = xa_a64ae_hash_buf(A0, (P ++ "_iv"), 2, 3),
-        _Th2_1 = al_cons(['str-x', 31, 31, 240], _Th1_1),
-        _Th3_1 = al_cons(['ldr-x', 14, 15, 80], _Th2_1),
-        _Th4_1 = al_cons([ubfm, 14, 14, 61, 60], _Th3_1),
-        _Th5_1 = al_cons([rev, 14, 14], _Th4_1),
-        _Th6_1 = al_cons(['str-x', 14, 31, 248], _Th5_1),
-        al_cons(['ldr-q', 0, 31, 240], _Th6_1)
+        _Th2_1 = xa_a64_c4('str-x', 31, 31, 240, _Th1_1),
+        _Th3_1 = xa_a64_c4('ldr-x', 14, 15, 80, _Th2_1),
+        _Th4_1 = xa_a64_c5(ubfm, 14, 14, 61, 60, _Th3_1),
+        _Th5_1 = xa_a64_c3(rev, 14, 14, _Th4_1),
+        _Th6_1 = xa_a64_c4('str-x', 14, 31, 248, _Th5_1),
+        xa_a64_c4('ldr-q', 0, 31, 240, _Th6_1)
     end,
     _Th1_2 = xa_a64ae_hash1(A1),
-    _Th2_2 = al_cons(['v-rbit', 9, 8], _Th1_2),
-    al_cons([lbl, (P ++ "_j0_done")], _Th2_2).
+    _Th2_2 = xa_a64_c3('v-rbit', 9, 8, _Th1_2),
+    xa_a64_c2(lbl, (P ++ "_j0_done"), _Th2_2).
 
 %% Emit GCM setup: J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
 %% Round keys v16..v(16+nr), H^1..H^4 (v11..v14), and G (v15) are already populated by xa-a64ae-gcm-prologue.
@@ -422,19 +443,19 @@ xa_a64ae_gcm_j0(Acc, P) ->
 xa_a64ae_gcm_setup(Acc, Nr, P) ->
     A4 = al_cons(['v-mov', 0, 9], xa_a64ae_gcm_j0(Acc, P)),
     _Th1 = xa_a64ae_enc1(A4, 0, Nr),
-    _Th2 = al_cons(['str-q', 0, 31, 256], _Th1),
-    _Th3 = al_cons(['v-rev32', 9, 9], _Th2),
-    _Th4 = al_cons(['v-movi0', 10], _Th3),
-    _Th5 = al_cons([movz, 12, 1, 0], _Th4),
-    _Th6 = al_cons(['v-ins-s', 10, 12, 3], _Th5),
-    _Th7 = al_cons(['v-movi0', 8], _Th6),
-    _Th8 = al_cons(['ldr-x', 3, 15, 16], _Th7),
-    _Th9 = al_cons(['ldr-x', 4, 15, 24], _Th8),
-    _Th10 = al_cons(['ldr-x', 5, 15, 32], _Th9),
-    _Th11 = al_cons(['ldr-x', 6, 15, 40], _Th10),
-    _Th12 = al_cons(['ldr-x', 7, 15, 48], _Th11),
-    _Th13 = al_cons(['ldr-x', 8, 15, 56], _Th12),
-    al_cons(['ldr-x', 9, 15, 64], _Th13).
+    _Th2 = xa_a64_c4('str-q', 0, 31, 256, _Th1),
+    _Th3 = xa_a64_c3('v-rev32', 9, 9, _Th2),
+    _Th4 = xa_a64_c2('v-movi0', 10, _Th3),
+    _Th5 = xa_a64_c4(movz, 12, 1, 0, _Th4),
+    _Th6 = xa_a64_c4('v-ins-s', 10, 12, 3, _Th5),
+    _Th7 = xa_a64_c2('v-movi0', 8, _Th6),
+    _Th8 = xa_a64_c4('ldr-x', 3, 15, 16, _Th7),
+    _Th9 = xa_a64_c4('ldr-x', 4, 15, 24, _Th8),
+    _Th10 = xa_a64_c4('ldr-x', 5, 15, 32, _Th9),
+    _Th11 = xa_a64_c4('ldr-x', 6, 15, 40, _Th10),
+    _Th12 = xa_a64_c4('ldr-x', 7, 15, 48, _Th11),
+    _Th13 = xa_a64_c4('ldr-x', 8, 15, 56, _Th12),
+    xa_a64_c4('ldr-x', 9, 15, 64, _Th13).
 
 %% Emit the next batch of CTR blocks in v0..v3, then load all input before storing any output.
 % local
@@ -448,18 +469,18 @@ xa_a64ae_ctr4_blocks(Acc, B) ->
 % local
 xa_a64ae_ctr4_store(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons(['ldr-q', 4, 10, 0], _Th1),
-    _Th3 = al_cons(['ldr-q', 5, 10, 16], _Th2),
-    _Th4 = al_cons(['ldr-q', 6, 10, 32], _Th3),
-    _Th5 = al_cons(['ldr-q', 7, 10, 48], _Th4),
-    _Th6 = al_cons(['v-eor', 0, 0, 4], _Th5),
-    _Th7 = al_cons(['v-eor', 1, 1, 5], _Th6),
-    _Th8 = al_cons(['v-eor', 2, 2, 6], _Th7),
-    _Th9 = al_cons(['v-eor', 3, 3, 7], _Th8),
-    _Th10 = al_cons(['str-q', 0, 12, 0], _Th9),
-    _Th11 = al_cons(['str-q', 1, 12, 16], _Th10),
-    _Th12 = al_cons(['str-q', 2, 12, 32], _Th11),
-    al_cons(['str-q', 3, 12, 48], _Th12).
+    _Th2 = xa_a64_c4('ldr-q', 4, 10, 0, _Th1),
+    _Th3 = xa_a64_c4('ldr-q', 5, 10, 16, _Th2),
+    _Th4 = xa_a64_c4('ldr-q', 6, 10, 32, _Th3),
+    _Th5 = xa_a64_c4('ldr-q', 7, 10, 48, _Th4),
+    _Th6 = xa_a64_c4('v-eor', 0, 0, 4, _Th5),
+    _Th7 = xa_a64_c4('v-eor', 1, 1, 5, _Th6),
+    _Th8 = xa_a64_c4('v-eor', 2, 2, 6, _Th7),
+    _Th9 = xa_a64_c4('v-eor', 3, 3, 7, _Th8),
+    _Th10 = xa_a64_c4('str-q', 0, 12, 0, _Th9),
+    _Th11 = xa_a64_c4('str-q', 1, 12, 16, _Th10),
+    _Th12 = xa_a64_c4('str-q', 2, 12, 32, _Th11),
+    xa_a64_c4('str-q', 3, 12, 48, _Th12).
 
 %% Pipeline AES for the next batch with GHASH of the preceding batch (seal only). x13 is the pending output
 %% pointer, or zero for the first batch and for every open batch, since open authenticates before this loop.
@@ -467,33 +488,33 @@ xa_a64ae_ctr4_store(Acc) ->
 xa_a64ae_gcm_ctr4(Acc, Nr, P) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons([lbl, (P ++ "_ctr")], _Th1),
-        _Th3 = al_cons(['mov-rr', 10, 5], _Th2),
-        _Th4 = al_cons(['mov-rr', 11, 6], _Th3),
-        _Th5 = al_cons(['mov-rr', 12, 7], _Th4),
-        _Th6 = al_cons([movz, 13, 0, 0], _Th5),
-        _Th7 = al_cons([lbl, (P ++ "_b4")], _Th6),
-        _Th8 = al_cons(['cmp-i', 11, 64], _Th7),
-        al_cons([bcond, "lo", (P ++ "_drain")], _Th8)
+        _Th2 = xa_a64_c2(lbl, (P ++ "_ctr"), _Th1),
+        _Th3 = xa_a64_c3('mov-rr', 10, 5, _Th2),
+        _Th4 = xa_a64_c3('mov-rr', 11, 6, _Th3),
+        _Th5 = xa_a64_c3('mov-rr', 12, 7, _Th4),
+        _Th6 = xa_a64_c4(movz, 13, 0, 0, _Th5),
+        _Th7 = xa_a64_c2(lbl, (P ++ "_b4"), _Th6),
+        _Th8 = xa_a64_c3('cmp-i', 11, 64, _Th7),
+        xa_a64_c3(bcond, "lo", (P ++ "_drain"), _Th8)
     end,
     A1 = al_cons([cbnz, 13, (P ++ "_stitched")], xa_a64ae_ctr4_blocks(A0, 0)),
     A2 = begin
         _Th1_1 = xa_a64ae_enc4(A1, 0, 5, Nr),
-        _Th2_1 = al_cons([b, (P ++ "_aes_rest")], _Th1_1),
-        al_cons([lbl, (P ++ "_stitched")], _Th2_1)
+        _Th2_1 = xa_a64_c2(b, (P ++ "_aes_rest"), _Th1_1),
+        xa_a64_c2(lbl, (P ++ "_stitched"), _Th2_1)
     end,
     A3 = al_cons([lbl, (P ++ "_aes_rest")], xa_a64ae_hash4(A2, 13, 0, Nr)),
     A4 = begin
         _Th1_2 = xa_a64ae_ctr4_store(xa_a64ae_enc4(A3, 5, Nr, Nr)),
-        _Th2_2 = al_cons([cbnz, 9, (P ++ "_next4")], _Th1_2),
-        _Th3_1 = al_cons(['mov-rr', 13, 12], _Th2_2),
-        _Th4_1 = al_cons([lbl, (P ++ "_next4")], _Th3_1),
-        _Th5_1 = al_cons(['add-i', 10, 10, 64], _Th4_1),
-        _Th6_1 = al_cons(['add-i', 12, 12, 64], _Th5_1),
-        _Th7_1 = al_cons(['sub-i', 11, 11, 64], _Th6_1),
-        _Th8_1 = al_cons([b, (P ++ "_b4")], _Th7_1),
-        _Th9 = al_cons([lbl, (P ++ "_drain")], _Th8_1),
-        al_cons([cbz, 13, (P ++ "_b1")], _Th9)
+        _Th2_2 = xa_a64_c3(cbnz, 9, (P ++ "_next4"), _Th1_2),
+        _Th3_1 = xa_a64_c3('mov-rr', 13, 12, _Th2_2),
+        _Th4_1 = xa_a64_c2(lbl, (P ++ "_next4"), _Th3_1),
+        _Th5_1 = xa_a64_c4('add-i', 10, 10, 64, _Th4_1),
+        _Th6_1 = xa_a64_c4('add-i', 12, 12, 64, _Th5_1),
+        _Th7_1 = xa_a64_c4('sub-i', 11, 11, 64, _Th6_1),
+        _Th8_1 = xa_a64_c2(b, (P ++ "_b4"), _Th7_1),
+        _Th9 = xa_a64_c2(lbl, (P ++ "_drain"), _Th8_1),
+        xa_a64_c3(cbz, 13, (P ++ "_b1"), _Th9)
     end,
     xa_a64ae_hash4(A4, 13, 0, 0).
 
@@ -502,19 +523,19 @@ xa_a64ae_gcm_ctr4(Acc, Nr, P) ->
 xa_a64ae_gcm_ctr_bulk(Acc, Nr, P) ->
     A3 = begin
         _Th1 = xa_a64ae_gcm_ctr4(Acc, Nr, P),
-        _Th2 = al_cons([lbl, (P ++ "_b1")], _Th1),
-        _Th3 = al_cons(['cmp-i', 11, 16], _Th2),
-        al_cons([bcond, "lo", (P ++ "_rem")], _Th3)
+        _Th2 = xa_a64_c2(lbl, (P ++ "_b1"), _Th1),
+        _Th3 = xa_a64_c3('cmp-i', 11, 16, _Th2),
+        xa_a64_c3(bcond, "lo", (P ++ "_rem"), _Th3)
     end,
     A4 = begin
         _Th1_1 = xa_a64ae_enc1(xa_a64ae_ctr_next(A3, 0), 0, Nr),
-        _Th2_1 = al_cons(['ldr-q', 4, 10, 0], _Th1_1),
-        _Th3_1 = al_cons(['v-eor', 0, 0, 4], _Th2_1),
-        _Th4 = al_cons(['str-q', 0, 12, 0], _Th3_1),
-        _Th5 = al_cons(['add-i', 10, 10, 16], _Th4),
-        _Th6 = al_cons(['add-i', 12, 12, 16], _Th5),
-        _Th7 = al_cons(['sub-i', 11, 11, 16], _Th6),
-        al_cons([cbnz, 9, (P ++ "_b1")], _Th7)
+        _Th2_1 = xa_a64_c4('ldr-q', 4, 10, 0, _Th1_1),
+        _Th3_1 = xa_a64_c4('v-eor', 0, 0, 4, _Th2_1),
+        _Th4 = xa_a64_c4('str-q', 0, 12, 0, _Th3_1),
+        _Th5 = xa_a64_c4('add-i', 10, 10, 16, _Th4),
+        _Th6 = xa_a64_c4('add-i', 12, 12, 16, _Th5),
+        _Th7 = xa_a64_c4('sub-i', 11, 11, 16, _Th6),
+        xa_a64_c3(cbnz, 9, (P ++ "_b1"), _Th7)
     end,
     al_cons([b, (P ++ "_b1")], xa_a64ae_hash1(A4)).
 
@@ -525,50 +546,50 @@ xa_a64ae_gcm_ctr_bulk(Acc, Nr, P) ->
 xa_a64ae_gcm_ctr_tail(Acc, Nr, P) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons([lbl, (P ++ "_rem")], _Th1),
-        _Th3 = al_cons([cbnz, 11, (P ++ "_hasrem")], _Th2),
-        _Th4 = al_cons([cbnz, 9, (P ++ "_pdone")], _Th3),
-        _Th5 = al_cons(['ldr-x', 13, 15, 104], _Th4),
-        _Th6 = al_cons([cbz, 13, (P ++ "_pdone")], _Th5),
-        al_cons([lbl, (P ++ "_hasrem")], _Th6)
+        _Th2 = xa_a64_c2(lbl, (P ++ "_rem"), _Th1),
+        _Th3 = xa_a64_c3(cbnz, 11, (P ++ "_hasrem"), _Th2),
+        _Th4 = xa_a64_c3(cbnz, 9, (P ++ "_pdone"), _Th3),
+        _Th5 = xa_a64_c4('ldr-x', 13, 15, 104, _Th4),
+        _Th6 = xa_a64_c3(cbz, 13, (P ++ "_pdone"), _Th5),
+        xa_a64_c2(lbl, (P ++ "_hasrem"), _Th6)
     end,
     A1 = begin
         _Th1_1 = xa_a64ae_enc1(xa_a64ae_ctr_next(A0, 0), 0, Nr),
-        _Th2_1 = al_cons(['str-q', 0, 31, 240], _Th1_1),
-        _Th3_1 = al_cons(['str-x', 31, 31, 272], _Th2_1),
-        _Th4_1 = al_cons(['str-x', 31, 31, 280], _Th3_1),
-        _Th5_1 = al_cons([movz, 16, 240, 0], _Th4_1),
-        _Th6_1 = al_cons(['sub-i', 10, 10, 240], _Th5_1),
-        _Th7 = al_cons(['sub-i', 12, 12, 240], _Th6_1),
-        _Th8 = al_cons(['add-i', 11, 11, 240], _Th7),
-        _Th9 = al_cons(['cmp-r', 16, 11], _Th8),
-        _Th10 = al_cons([bcond, "hs", (P ++ "_rtrl")], _Th9),
-        _Th11 = al_cons([lbl, (P ++ "_rlp")], _Th10),
-        _Th12 = al_cons(['ldr-rb', 13, 10, 16, 0], _Th11),
-        _Th13 = al_cons(['ldr-rb', 14, 31, 16, 0], _Th12),
-        _Th14 = al_cons(['eor-r', 13, 13, 14], _Th13),
-        _Th15 = al_cons(['str-rb', 13, 12, 16, 0], _Th14),
-        _Th16 = al_cons(['add-i', 17, 16, 32], _Th15),
-        _Th17 = al_cons(['str-rb', 13, 31, 17, 0], _Th16),
-        _Th18 = al_cons(['add-i', 16, 16, 1], _Th17),
-        _Th19 = al_cons(['cmp-r', 16, 11], _Th18),
-        _Th20 = al_cons([bcond, "lo", (P ++ "_rlp")], _Th19),
-        _Th21 = al_cons([lbl, (P ++ "_rtrl")], _Th20),
-        _Th22 = al_cons([cbnz, 9, (P ++ "_ok")], _Th21),
-        _Th23 = al_cons(['ldr-x', 13, 15, 104], _Th22),
-        _Th24 = al_cons([cbz, 13, (P ++ "_rhash")], _Th23),
-        _Th25 = al_cons([ubfm, 13, 13, 0, 7], _Th24),
-        _Th26 = al_cons(['ldr-rb', 14, 31, 16, 0], _Th25),
-        _Th27 = al_cons(['eor-r', 13, 13, 14], _Th26),
-        _Th28 = al_cons(['str-rb', 13, 12, 16, 0], _Th27),
-        _Th29 = al_cons(['add-i', 17, 16, 32], _Th28),
-        _Th30 = al_cons(['str-rb', 13, 31, 17, 0], _Th29),
-        _Th31 = al_cons([lbl, (P ++ "_rhash")], _Th30),
-        al_cons(['ldr-q', 0, 31, 272], _Th31)
+        _Th2_1 = xa_a64_c4('str-q', 0, 31, 240, _Th1_1),
+        _Th3_1 = xa_a64_c4('str-x', 31, 31, 272, _Th2_1),
+        _Th4_1 = xa_a64_c4('str-x', 31, 31, 280, _Th3_1),
+        _Th5_1 = xa_a64_c4(movz, 16, 240, 0, _Th4_1),
+        _Th6_1 = xa_a64_c4('sub-i', 10, 10, 240, _Th5_1),
+        _Th7 = xa_a64_c4('sub-i', 12, 12, 240, _Th6_1),
+        _Th8 = xa_a64_c4('add-i', 11, 11, 240, _Th7),
+        _Th9 = xa_a64_c3('cmp-r', 16, 11, _Th8),
+        _Th10 = xa_a64_c3(bcond, "hs", (P ++ "_rtrl"), _Th9),
+        _Th11 = xa_a64_c2(lbl, (P ++ "_rlp"), _Th10),
+        _Th12 = xa_a64_c5('ldr-rb', 13, 10, 16, 0, _Th11),
+        _Th13 = xa_a64_c5('ldr-rb', 14, 31, 16, 0, _Th12),
+        _Th14 = xa_a64_c4('eor-r', 13, 13, 14, _Th13),
+        _Th15 = xa_a64_c5('str-rb', 13, 12, 16, 0, _Th14),
+        _Th16 = xa_a64_c4('add-i', 17, 16, 32, _Th15),
+        _Th17 = xa_a64_c5('str-rb', 13, 31, 17, 0, _Th16),
+        _Th18 = xa_a64_c4('add-i', 16, 16, 1, _Th17),
+        _Th19 = xa_a64_c3('cmp-r', 16, 11, _Th18),
+        _Th20 = xa_a64_c3(bcond, "lo", (P ++ "_rlp"), _Th19),
+        _Th21 = xa_a64_c2(lbl, (P ++ "_rtrl"), _Th20),
+        _Th22 = xa_a64_c3(cbnz, 9, (P ++ "_ok"), _Th21),
+        _Th23 = xa_a64_c4('ldr-x', 13, 15, 104, _Th22),
+        _Th24 = xa_a64_c3(cbz, 13, (P ++ "_rhash"), _Th23),
+        _Th25 = xa_a64_c5(ubfm, 13, 13, 0, 7, _Th24),
+        _Th26 = xa_a64_c5('ldr-rb', 14, 31, 16, 0, _Th25),
+        _Th27 = xa_a64_c4('eor-r', 13, 13, 14, _Th26),
+        _Th28 = xa_a64_c5('str-rb', 13, 12, 16, 0, _Th27),
+        _Th29 = xa_a64_c4('add-i', 17, 16, 32, _Th28),
+        _Th30 = xa_a64_c5('str-rb', 13, 31, 17, 0, _Th29),
+        _Th31 = xa_a64_c2(lbl, (P ++ "_rhash"), _Th30),
+        xa_a64_c4('ldr-q', 0, 31, 272, _Th31)
     end,
     _Th1_2 = xa_a64ae_hash1(A1),
-    _Th2_2 = al_cons([lbl, (P ++ "_pdone")], _Th1_2),
-    al_cons([cbnz, 9, (P ++ "_ok")], _Th2_2).
+    _Th2_2 = xa_a64_c2(lbl, (P ++ "_pdone"), _Th1_2),
+    xa_a64_c3(cbnz, 9, (P ++ "_ok"), _Th2_2).
 
 %% Emit tag computation, seal store / open constant-time compare, and the common epilogue. Erase all 32 vector
 %% registers before restoring only the AAPCS64-preserved D halves, then erase the entire frame.
@@ -576,52 +597,52 @@ xa_a64ae_gcm_ctr_tail(Acc, Nr, P) ->
 xa_a64ae_gcm_final(Acc, P) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons([lbl, (P ++ "_len")], _Th1),
-        _Th3 = al_cons(['ldr-x', 13, 15, 24], _Th2),
-        _Th4 = al_cons(['ldr-x', 14, 15, 40], _Th3),
-        _Th5 = al_cons([cbnz, 9, (P ++ "_len_nt")], _Th4),
-        _Th6 = al_cons(['ldr-x', 16, 15, 104], _Th5),
-        _Th7 = al_cons([cbz, 16, (P ++ "_len_nt")], _Th6),
-        _Th8 = al_cons(['add-i', 14, 14, 1], _Th7),
-        _Th9 = al_cons([lbl, (P ++ "_len_nt")], _Th8),
-        _Th10 = al_cons([ubfm, 13, 13, 61, 60], _Th9),
-        _Th11 = al_cons([ubfm, 14, 14, 61, 60], _Th10),
-        _Th12 = al_cons([rev, 13, 13], _Th11),
-        _Th13 = al_cons([rev, 14, 14], _Th12),
-        _Th14 = al_cons(['str-x', 13, 31, 240], _Th13),
-        _Th15 = al_cons(['str-x', 14, 31, 248], _Th14),
-        al_cons(['ldr-q', 0, 31, 240], _Th15)
+        _Th2 = xa_a64_c2(lbl, (P ++ "_len"), _Th1),
+        _Th3 = xa_a64_c4('ldr-x', 13, 15, 24, _Th2),
+        _Th4 = xa_a64_c4('ldr-x', 14, 15, 40, _Th3),
+        _Th5 = xa_a64_c3(cbnz, 9, (P ++ "_len_nt"), _Th4),
+        _Th6 = xa_a64_c4('ldr-x', 16, 15, 104, _Th5),
+        _Th7 = xa_a64_c3(cbz, 16, (P ++ "_len_nt"), _Th6),
+        _Th8 = xa_a64_c4('add-i', 14, 14, 1, _Th7),
+        _Th9 = xa_a64_c2(lbl, (P ++ "_len_nt"), _Th8),
+        _Th10 = xa_a64_c5(ubfm, 13, 13, 61, 60, _Th9),
+        _Th11 = xa_a64_c5(ubfm, 14, 14, 61, 60, _Th10),
+        _Th12 = xa_a64_c3(rev, 13, 13, _Th11),
+        _Th13 = xa_a64_c3(rev, 14, 14, _Th12),
+        _Th14 = xa_a64_c4('str-x', 13, 31, 240, _Th13),
+        _Th15 = xa_a64_c4('str-x', 14, 31, 248, _Th14),
+        xa_a64_c4('ldr-q', 0, 31, 240, _Th15)
     end,
     _Th1_1 = xa_a64ae_hash1(A0),
-    _Th2_1 = al_cons(['v-rbit', 0, 8], _Th1_1),
-    _Th3_1 = al_cons(['ldr-q', 1, 31, 256], _Th2_1),
-    _Th4_1 = al_cons(['v-eor', 0, 0, 1], _Th3_1),
-    _Th5_1 = al_cons([cbz, 9, (P ++ "_st")], _Th4_1),
-    _Th6_1 = al_cons(['ldr-q', 1, 8, 0], _Th5_1),
-    _Th7_1 = al_cons(['v-eor', 0, 0, 1], _Th6_1),
-    _Th8_1 = al_cons(['v-umov-d', 13, 0, 0], _Th7_1),
-    _Th9_1 = al_cons(['v-umov-d', 14, 0, 1], _Th8_1),
-    _Th10_1 = al_cons(['orr-r', 13, 13, 14], _Th9_1),
-    _Th11_1 = al_cons([cbz, 13, (P ++ "_ctr")], _Th10_1),
-    _Th12_1 = al_cons([movz, 0, 0, 0], _Th11_1),
-    _Th13_1 = al_cons([b, (P ++ "_ret")], _Th12_1),
-    _Th14_1 = al_cons([lbl, (P ++ "_st")], _Th13_1),
-    _Th15_1 = al_cons(['str-q', 0, 8, 0], _Th14_1),
-    _Th16 = al_cons([lbl, (P ++ "_ok")], _Th15_1),
-    _Th17 = al_cons([movz, 0, 1, 0], _Th16),
-    _Th18 = al_cons([lbl, (P ++ "_ret")], _Th17),
+    _Th2_1 = xa_a64_c3('v-rbit', 0, 8, _Th1_1),
+    _Th3_1 = xa_a64_c4('ldr-q', 1, 31, 256, _Th2_1),
+    _Th4_1 = xa_a64_c4('v-eor', 0, 0, 1, _Th3_1),
+    _Th5_1 = xa_a64_c3(cbz, 9, (P ++ "_st"), _Th4_1),
+    _Th6_1 = xa_a64_c4('ldr-q', 1, 8, 0, _Th5_1),
+    _Th7_1 = xa_a64_c4('v-eor', 0, 0, 1, _Th6_1),
+    _Th8_1 = xa_a64_c4('v-umov-d', 13, 0, 0, _Th7_1),
+    _Th9_1 = xa_a64_c4('v-umov-d', 14, 0, 1, _Th8_1),
+    _Th10_1 = xa_a64_c4('orr-r', 13, 13, 14, _Th9_1),
+    _Th11_1 = xa_a64_c3(cbz, 13, (P ++ "_ctr"), _Th10_1),
+    _Th12_1 = xa_a64_c4(movz, 0, 0, 0, _Th11_1),
+    _Th13_1 = xa_a64_c2(b, (P ++ "_ret"), _Th12_1),
+    _Th14_1 = xa_a64_c2(lbl, (P ++ "_st"), _Th13_1),
+    _Th15_1 = xa_a64_c4('str-q', 0, 8, 0, _Th14_1),
+    _Th16 = xa_a64_c2(lbl, (P ++ "_ok"), _Th15_1),
+    _Th17 = xa_a64_c4(movz, 0, 1, 0, _Th16),
+    _Th18 = xa_a64_c2(lbl, (P ++ "_ret"), _Th17),
     _Th19 = xa_a64ae_wipe_all_vregs(_Th18),
-    _Th20 = al_cons(['ldp-d-off', 8, 9, 31, 36], _Th19),
-    _Th21 = al_cons(['ldp-d-off', 10, 11, 31, 38], _Th20),
-    _Th22 = al_cons(['ldp-d-off', 12, 13, 31, 40], _Th21),
-    _Th23 = al_cons(['ldp-d-off', 14, 15, 31, 42], _Th22),
+    _Th20 = xa_a64_c5('ldp-d-off', 8, 9, 31, 36, _Th19),
+    _Th21 = xa_a64_c5('ldp-d-off', 10, 11, 31, 38, _Th20),
+    _Th22 = xa_a64_c5('ldp-d-off', 12, 13, 31, 40, _Th21),
+    _Th23 = xa_a64_c5('ldp-d-off', 14, 15, 31, 42, _Th22),
     _Th24 = xa_a64ae_wipe_gcm_frame(_Th23),
-    _Th25 = al_cons([movz, 1, 0, 0], _Th24),
-    _Th26 = al_cons([movz, 13, 0, 0], _Th25),
-    _Th27 = al_cons([movz, 14, 0, 0], _Th26),
-    _Th28 = al_cons([movz, 17, 0, 0], _Th27),
-    _Th29 = al_cons(['add-i', 31, 31, 352], _Th28),
-    al_cons([ret], _Th29).
+    _Th25 = xa_a64_c4(movz, 1, 0, 0, _Th24),
+    _Th26 = xa_a64_c4(movz, 13, 0, 0, _Th25),
+    _Th27 = xa_a64_c4(movz, 14, 0, 0, _Th26),
+    _Th28 = xa_a64_c4(movz, 17, 0, 0, _Th27),
+    _Th29 = xa_a64_c4('add-i', 31, 31, 352, _Th28),
+    xa_a64_c1(ret, _Th29).
 
 %% Emit a complete AES-GCM leaf at label `lbl` for `nr` rounds with local label prefix `p`.
 %% Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
@@ -631,8 +652,8 @@ xa_a64ae_gcm_ir(Lbl, Nr, P) ->
     A1 = al_cons([cbz, 9, (P ++ "_ctr")], xa_a64ae_hash_buf(A0, (P ++ "_aad"), 3, 4)),
     A2 = begin
         _Th1 = A1,
-        _Th2 = al_cons(['mov-rr', 10, 5], _Th1),
-        al_cons(['mov-rr', 11, 6], _Th2)
+        _Th2 = xa_a64_c3('mov-rr', 10, 5, _Th1),
+        xa_a64_c3('mov-rr', 11, 6, _Th2)
     end,
     A3 = al_cons([b, (P ++ "_len")], xa_a64ae_hash_buf(A2, (P ++ "_auth"), 10, 11)),
     A4 = xa_a64ae_gcm_ctr_tail(xa_a64ae_gcm_ctr_bulk(A3, Nr, P), Nr, P),
@@ -719,16 +740,16 @@ xa_a64ae_dec1_loop(Acc, B, R) ->
     case (R == 1) of
         true ->
             _Th1 = Acc,
-            _Th2 = al_cons(['v-aesimc', 7, 17], _Th1),
-            _Th3 = al_cons(['v-aesd', B, 7], _Th2),
-            al_cons(['v-eor', B, B, 16], _Th3);
+            _Th2 = xa_a64_c3('v-aesimc', 7, 17, _Th1),
+            _Th3 = xa_a64_c3('v-aesd', B, 7, _Th2),
+            xa_a64_c4('v-eor', B, B, 16, _Th3);
         false ->
             xa_a64ae_dec1_loop(
                 begin
                     _Th1_1 = Acc,
-                    _Th2_1 = al_cons(['v-aesimc', 7, (16 + R)], _Th1_1),
-                    _Th3_1 = al_cons(['v-aesd', B, 7], _Th2_1),
-                    al_cons(['v-aesimc', B, B], _Th3_1)
+                    _Th2_1 = xa_a64_c3('v-aesimc', 7, (16 + R), _Th1_1),
+                    _Th3_1 = xa_a64_c3('v-aesd', B, 7, _Th2_1),
+                    xa_a64_c3('v-aesimc', B, B, _Th3_1)
                 end,
                 B,
                 (R - 1)
@@ -741,8 +762,8 @@ xa_a64ae_dec1(Acc, B, Nr) ->
     xa_a64ae_dec1_loop(
         begin
             _Th1 = Acc,
-            _Th2 = al_cons(['v-aesd', B, (16 + Nr)], _Th1),
-            al_cons(['v-aesimc', B, B], _Th2)
+            _Th2 = xa_a64_c3('v-aesd', B, (16 + Nr), _Th1),
+            xa_a64_c3('v-aesimc', B, B, _Th2)
         end,
         B,
         (Nr - 1)
@@ -753,52 +774,52 @@ xa_a64ae_dec1(Acc, B, Nr) ->
 xa_a64ae_ecb_gen_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
-        _Th2 = al_cons(['sub-i', 31, 31, 240], _Th1),
-        _Th3 = al_cons(['mov-rr', 15, 0], _Th2),
-        _Th4 = al_cons(['ldr-x', 11, 15, 0], _Th3),
-        _Th5 = al_cons(['ldr-x', 14, 15, 24], _Th4),
-        _Th6 = al_cons(['cmp-i', 14, 14], _Th5),
-        al_cons([bcond, "eq", ".La_aecb_256"], _Th6)
+        _Th2 = xa_a64_c4('sub-i', 31, 31, 240, _Th1),
+        _Th3 = xa_a64_c3('mov-rr', 15, 0, _Th2),
+        _Th4 = xa_a64_c4('ldr-x', 11, 15, 0, _Th3),
+        _Th5 = xa_a64_c4('ldr-x', 14, 15, 24, _Th4),
+        _Th6 = xa_a64_c3('cmp-i', 14, 14, _Th5),
+        xa_a64_c3(bcond, "eq", ".La_aecb_256", _Th6)
     end,
     A1 = begin
         _Th1_1 = xa_a64ae_expand(A0, 10),
-        _Th2_1 = al_cons(['ldr-x', 12, 15, 8], _Th1_1),
-        _Th3_1 = al_cons(['ldr-q', 0, 12, 0], _Th2_1),
-        _Th4_1 = al_cons(['ldr-x', 14, 15, 32], _Th3_1),
-        al_cons([cbnz, 14, ".La_aecb_128d"], _Th4_1)
+        _Th2_1 = xa_a64_c4('ldr-x', 12, 15, 8, _Th1_1),
+        _Th3_1 = xa_a64_c4('ldr-q', 0, 12, 0, _Th2_1),
+        _Th4_1 = xa_a64_c4('ldr-x', 14, 15, 32, _Th3_1),
+        xa_a64_c3(cbnz, 14, ".La_aecb_128d", _Th4_1)
     end,
     A2 = begin
         _Th1_2 = xa_a64ae_enc1(A1, 0, 10),
-        _Th2_2 = al_cons([b, ".La_aecb_st"], _Th1_2),
-        al_cons([lbl, ".La_aecb_128d"], _Th2_2)
+        _Th2_2 = xa_a64_c2(b, ".La_aecb_st", _Th1_2),
+        xa_a64_c2(lbl, ".La_aecb_128d", _Th2_2)
     end,
     A3 = begin
         _Th1_3 = xa_a64ae_dec1(A2, 0, 10),
-        _Th2_3 = al_cons([b, ".La_aecb_st"], _Th1_3),
-        al_cons([lbl, ".La_aecb_256"], _Th2_3)
+        _Th2_3 = xa_a64_c2(b, ".La_aecb_st", _Th1_3),
+        xa_a64_c2(lbl, ".La_aecb_256", _Th2_3)
     end,
     A4 = begin
         _Th1_4 = xa_a64ae_expand(A3, 14),
-        _Th2_4 = al_cons(['ldr-x', 12, 15, 8], _Th1_4),
-        _Th3_2 = al_cons(['ldr-q', 0, 12, 0], _Th2_4),
-        _Th4_2 = al_cons(['ldr-x', 14, 15, 32], _Th3_2),
-        al_cons([cbnz, 14, ".La_aecb_256d"], _Th4_2)
+        _Th2_4 = xa_a64_c4('ldr-x', 12, 15, 8, _Th1_4),
+        _Th3_2 = xa_a64_c4('ldr-q', 0, 12, 0, _Th2_4),
+        _Th4_2 = xa_a64_c4('ldr-x', 14, 15, 32, _Th3_2),
+        xa_a64_c3(cbnz, 14, ".La_aecb_256d", _Th4_2)
     end,
     A5 = begin
         _Th1_5 = xa_a64ae_enc1(A4, 0, 14),
-        _Th2_5 = al_cons([b, ".La_aecb_st"], _Th1_5),
-        al_cons([lbl, ".La_aecb_256d"], _Th2_5)
+        _Th2_5 = xa_a64_c2(b, ".La_aecb_st", _Th1_5),
+        xa_a64_c2(lbl, ".La_aecb_256d", _Th2_5)
     end,
     lists:reverse(begin
     _Th1_6 = xa_a64ae_dec1(A5, 0, 14),
-    _Th2_6 = al_cons([lbl, ".La_aecb_st"], _Th1_6),
-    _Th3_3 = al_cons(['ldr-x', 13, 15, 16], _Th2_6),
-    _Th4_3 = al_cons(['str-q', 0, 13, 0], _Th3_3),
+    _Th2_6 = xa_a64_c2(lbl, ".La_aecb_st", _Th1_6),
+    _Th3_3 = xa_a64_c4('ldr-x', 13, 15, 16, _Th2_6),
+    _Th4_3 = xa_a64_c4('str-q', 0, 13, 0, _Th3_3),
     _Th5_1 = xa_a64ae_wipe_tail(240, _Th4_3),
     _Th6_1 = xa_a64ae_zero_gprs([1, 2, 3, 4, 5, 6, 7, 8, 9], _Th5_1),
-    _Th7 = al_cons(['add-i', 31, 31, 240], _Th6_1),
-    _Th8 = al_cons([movz, 0, 0, 0], _Th7),
-    al_cons([ret], _Th8)
+    _Th7 = xa_a64_c4('add-i', 31, 31, 240, _Th6_1),
+    _Th8 = xa_a64_c4(movz, 0, 0, 0, _Th7),
+    xa_a64_c1(ret, _Th8)
 end).
 
 %% Emit `rt_aead_aes128_cbcmac_hw(x0 = ctx {key, iv, in, nblocks, out}) -> 0` (1 key expansion, full wipe).
@@ -807,36 +828,36 @@ xa_a64ae_cbcmac_ir(Lbl) ->
     A0 = xa_a64ae_expand(
         begin
             _Th1 = [[lbl, Lbl]],
-            _Th2 = al_cons(['sub-i', 31, 31, 176], _Th1),
-            _Th3 = al_cons(['mov-rr', 15, 0], _Th2),
-            al_cons(['ldr-x', 11, 15, 0], _Th3)
+            _Th2 = xa_a64_c4('sub-i', 31, 31, 176, _Th1),
+            _Th3 = xa_a64_c3('mov-rr', 15, 0, _Th2),
+            xa_a64_c4('ldr-x', 11, 15, 0, _Th3)
         end,
         10
     ),
     A1 = begin
         _Th1_1 = A0,
-        _Th2_1 = al_cons(['ldr-x', 12, 15, 8], _Th1_1),
-        _Th3_1 = al_cons(['ldr-q', 0, 12, 0], _Th2_1),
-        _Th4 = al_cons(['ldr-x', 12, 15, 16], _Th3_1),
-        _Th5 = al_cons(['ldr-x', 13, 15, 24], _Th4),
-        _Th6 = al_cons([lbl, ".La_cm_lp"], _Th5),
-        _Th7 = al_cons([cbz, 13, ".La_cm_dn"], _Th6),
-        _Th8 = al_cons(['ldr-q', 1, 12, 0], _Th7),
-        al_cons(['v-eor', 0, 0, 1], _Th8)
+        _Th2_1 = xa_a64_c4('ldr-x', 12, 15, 8, _Th1_1),
+        _Th3_1 = xa_a64_c4('ldr-q', 0, 12, 0, _Th2_1),
+        _Th4 = xa_a64_c4('ldr-x', 12, 15, 16, _Th3_1),
+        _Th5 = xa_a64_c4('ldr-x', 13, 15, 24, _Th4),
+        _Th6 = xa_a64_c2(lbl, ".La_cm_lp", _Th5),
+        _Th7 = xa_a64_c3(cbz, 13, ".La_cm_dn", _Th6),
+        _Th8 = xa_a64_c4('ldr-q', 1, 12, 0, _Th7),
+        xa_a64_c4('v-eor', 0, 0, 1, _Th8)
     end,
     lists:reverse(begin
     _Th1_2 = xa_a64ae_enc1(A1, 0, 10),
-    _Th2_2 = al_cons(['add-i', 12, 12, 16], _Th1_2),
-    _Th3_2 = al_cons(['sub-i', 13, 13, 1], _Th2_2),
-    _Th4_1 = al_cons([b, ".La_cm_lp"], _Th3_2),
-    _Th5_1 = al_cons([lbl, ".La_cm_dn"], _Th4_1),
-    _Th6_1 = al_cons(['ldr-x', 13, 15, 32], _Th5_1),
-    _Th7_1 = al_cons(['str-q', 0, 13, 0], _Th6_1),
+    _Th2_2 = xa_a64_c4('add-i', 12, 12, 16, _Th1_2),
+    _Th3_2 = xa_a64_c4('sub-i', 13, 13, 1, _Th2_2),
+    _Th4_1 = xa_a64_c2(b, ".La_cm_lp", _Th3_2),
+    _Th5_1 = xa_a64_c2(lbl, ".La_cm_dn", _Th4_1),
+    _Th6_1 = xa_a64_c4('ldr-x', 13, 15, 32, _Th5_1),
+    _Th7_1 = xa_a64_c4('str-q', 0, 13, 0, _Th6_1),
     _Th8_1 = xa_a64ae_wipe_tail(176, _Th7_1),
     _Th9 = xa_a64ae_zero_gprs([1, 2, 3, 4, 9], _Th8_1),
-    _Th10 = al_cons(['add-i', 31, 31, 176], _Th9),
-    _Th11 = al_cons([movz, 0, 0, 0], _Th10),
-    al_cons([ret], _Th11)
+    _Th10 = xa_a64_c4('add-i', 31, 31, 176, _Th9),
+    _Th11 = xa_a64_c4(movz, 0, 0, 0, _Th10),
+    xa_a64_c1(ret, _Th11)
 end).
 
 %% Emit `rt_aead_aes128_ctr_hw(x0 = ctx {key, iv, in, in_len, out}) -> 0` (4-block CTR32BE, full wipe).
@@ -845,81 +866,81 @@ xa_a64ae_ctr_ir(Lbl) ->
     A0 = xa_a64ae_expand(
         begin
             _Th1 = [[lbl, Lbl]],
-            _Th2 = al_cons(['sub-i', 31, 31, 192], _Th1),
-            _Th3 = al_cons(['mov-rr', 15, 0], _Th2),
-            al_cons(['ldr-x', 11, 15, 0], _Th3)
+            _Th2 = xa_a64_c4('sub-i', 31, 31, 192, _Th1),
+            _Th3 = xa_a64_c3('mov-rr', 15, 0, _Th2),
+            xa_a64_c4('ldr-x', 11, 15, 0, _Th3)
         end,
         10
     ),
     A1 = begin
         _Th1_1 = A0,
-        _Th2_1 = al_cons(['ldr-x', 12, 15, 8], _Th1_1),
-        _Th3_1 = al_cons(['ldr-q', 27, 12, 0], _Th2_1),
-        _Th4 = al_cons(['v-rev32', 27, 27], _Th3_1),
-        _Th5 = al_cons(['v-movi0', 28], _Th4),
-        _Th6 = al_cons([movz, 12, 1, 0], _Th5),
-        _Th7 = al_cons(['v-ins-s', 28, 12, 3], _Th6),
-        _Th8 = al_cons(['ldr-x', 10, 15, 16], _Th7),
-        _Th9 = al_cons(['ldr-x', 11, 15, 24], _Th8),
-        _Th10 = al_cons(['ldr-x', 12, 15, 32], _Th9),
-        _Th11 = al_cons([lbl, ".La_ctr_b4"], _Th10),
-        _Th12 = al_cons(['cmp-i', 11, 64], _Th11),
-        _Th13 = al_cons([bcond, "lo", ".La_ctr_b1"], _Th12),
-        _Th14 = al_cons(['v-rev32', 0, 27], _Th13),
-        _Th15 = al_cons(['v-add', s4, 27, 27, 28], _Th14),
-        _Th16 = al_cons(['v-rev32', 1, 27], _Th15),
-        _Th17 = al_cons(['v-add', s4, 27, 27, 28], _Th16),
-        _Th18 = al_cons(['v-rev32', 2, 27], _Th17),
-        _Th19 = al_cons(['v-add', s4, 27, 27, 28], _Th18),
-        _Th20 = al_cons(['v-rev32', 3, 27], _Th19),
-        al_cons(['v-add', s4, 27, 27, 28], _Th20)
+        _Th2_1 = xa_a64_c4('ldr-x', 12, 15, 8, _Th1_1),
+        _Th3_1 = xa_a64_c4('ldr-q', 27, 12, 0, _Th2_1),
+        _Th4 = xa_a64_c3('v-rev32', 27, 27, _Th3_1),
+        _Th5 = xa_a64_c2('v-movi0', 28, _Th4),
+        _Th6 = xa_a64_c4(movz, 12, 1, 0, _Th5),
+        _Th7 = xa_a64_c4('v-ins-s', 28, 12, 3, _Th6),
+        _Th8 = xa_a64_c4('ldr-x', 10, 15, 16, _Th7),
+        _Th9 = xa_a64_c4('ldr-x', 11, 15, 24, _Th8),
+        _Th10 = xa_a64_c4('ldr-x', 12, 15, 32, _Th9),
+        _Th11 = xa_a64_c2(lbl, ".La_ctr_b4", _Th10),
+        _Th12 = xa_a64_c3('cmp-i', 11, 64, _Th11),
+        _Th13 = xa_a64_c3(bcond, "lo", ".La_ctr_b1", _Th12),
+        _Th14 = xa_a64_c3('v-rev32', 0, 27, _Th13),
+        _Th15 = xa_a64_c5('v-add', s4, 27, 27, 28, _Th14),
+        _Th16 = xa_a64_c3('v-rev32', 1, 27, _Th15),
+        _Th17 = xa_a64_c5('v-add', s4, 27, 27, 28, _Th16),
+        _Th18 = xa_a64_c3('v-rev32', 2, 27, _Th17),
+        _Th19 = xa_a64_c5('v-add', s4, 27, 27, 28, _Th18),
+        _Th20 = xa_a64_c3('v-rev32', 3, 27, _Th19),
+        xa_a64_c5('v-add', s4, 27, 27, 28, _Th20)
     end,
     A2 = begin
         _Th1_2 = xa_a64ae_ctr4_store(xa_a64ae_enc4(A1, 0, 10, 10)),
-        _Th2_2 = al_cons(['add-i', 10, 10, 64], _Th1_2),
-        _Th3_2 = al_cons(['add-i', 12, 12, 64], _Th2_2),
-        _Th4_1 = al_cons(['sub-i', 11, 11, 64], _Th3_2),
-        _Th5_1 = al_cons([b, ".La_ctr_b4"], _Th4_1),
-        _Th6_1 = al_cons([lbl, ".La_ctr_b1"], _Th5_1),
-        _Th7_1 = al_cons(['cmp-i', 11, 16], _Th6_1),
-        _Th8_1 = al_cons([bcond, "lo", ".La_ctr_rem"], _Th7_1),
-        _Th9_1 = al_cons(['v-rev32', 0, 27], _Th8_1),
-        al_cons(['v-add', s4, 27, 27, 28], _Th9_1)
+        _Th2_2 = xa_a64_c4('add-i', 10, 10, 64, _Th1_2),
+        _Th3_2 = xa_a64_c4('add-i', 12, 12, 64, _Th2_2),
+        _Th4_1 = xa_a64_c4('sub-i', 11, 11, 64, _Th3_2),
+        _Th5_1 = xa_a64_c2(b, ".La_ctr_b4", _Th4_1),
+        _Th6_1 = xa_a64_c2(lbl, ".La_ctr_b1", _Th5_1),
+        _Th7_1 = xa_a64_c3('cmp-i', 11, 16, _Th6_1),
+        _Th8_1 = xa_a64_c3(bcond, "lo", ".La_ctr_rem", _Th7_1),
+        _Th9_1 = xa_a64_c3('v-rev32', 0, 27, _Th8_1),
+        xa_a64_c5('v-add', s4, 27, 27, 28, _Th9_1)
     end,
     A3 = begin
         _Th1_3 = xa_a64ae_enc1(A2, 0, 10),
-        _Th2_3 = al_cons(['ldr-q', 4, 10, 0], _Th1_3),
-        _Th3_3 = al_cons(['v-eor', 0, 0, 4], _Th2_3),
-        _Th4_2 = al_cons(['str-q', 0, 12, 0], _Th3_3),
-        _Th5_2 = al_cons(['add-i', 10, 10, 16], _Th4_2),
-        _Th6_2 = al_cons(['add-i', 12, 12, 16], _Th5_2),
-        _Th7_2 = al_cons(['sub-i', 11, 11, 16], _Th6_2),
-        _Th8_2 = al_cons([b, ".La_ctr_b1"], _Th7_2),
-        _Th9_2 = al_cons([lbl, ".La_ctr_rem"], _Th8_2),
-        _Th10_1 = al_cons([cbz, 11, ".La_ctr_dn"], _Th9_2),
-        al_cons(['v-rev32', 0, 27], _Th10_1)
+        _Th2_3 = xa_a64_c4('ldr-q', 4, 10, 0, _Th1_3),
+        _Th3_3 = xa_a64_c4('v-eor', 0, 0, 4, _Th2_3),
+        _Th4_2 = xa_a64_c4('str-q', 0, 12, 0, _Th3_3),
+        _Th5_2 = xa_a64_c4('add-i', 10, 10, 16, _Th4_2),
+        _Th6_2 = xa_a64_c4('add-i', 12, 12, 16, _Th5_2),
+        _Th7_2 = xa_a64_c4('sub-i', 11, 11, 16, _Th6_2),
+        _Th8_2 = xa_a64_c2(b, ".La_ctr_b1", _Th7_2),
+        _Th9_2 = xa_a64_c2(lbl, ".La_ctr_rem", _Th8_2),
+        _Th10_1 = xa_a64_c3(cbz, 11, ".La_ctr_dn", _Th9_2),
+        xa_a64_c3('v-rev32', 0, 27, _Th10_1)
     end,
     lists:reverse(begin
     _Th1_4 = xa_a64ae_enc1(A3, 0, 10),
-    _Th2_4 = al_cons(['str-q', 0, 31, 176], _Th1_4),
-    _Th3_4 = al_cons([movz, 16, 176, 0], _Th2_4),
-    _Th4_3 = al_cons(['sub-i', 10, 10, 176], _Th3_4),
-    _Th5_3 = al_cons(['sub-i', 12, 12, 176], _Th4_3),
-    _Th6_3 = al_cons(['add-i', 11, 11, 176], _Th5_3),
-    _Th7_3 = al_cons([lbl, ".La_ctr_rlp"], _Th6_3),
-    _Th8_3 = al_cons(['ldr-rb', 13, 10, 16, 0], _Th7_3),
-    _Th9_3 = al_cons(['ldr-rb', 14, 31, 16, 0], _Th8_3),
-    _Th10_2 = al_cons(['eor-r', 13, 13, 14], _Th9_3),
-    _Th11_1 = al_cons(['str-rb', 13, 12, 16, 0], _Th10_2),
-    _Th12_1 = al_cons(['add-i', 16, 16, 1], _Th11_1),
-    _Th13_1 = al_cons(['cmp-r', 16, 11], _Th12_1),
-    _Th14_1 = al_cons([bcond, "lo", ".La_ctr_rlp"], _Th13_1),
-    _Th15_1 = al_cons([lbl, ".La_ctr_dn"], _Th14_1),
+    _Th2_4 = xa_a64_c4('str-q', 0, 31, 176, _Th1_4),
+    _Th3_4 = xa_a64_c4(movz, 16, 176, 0, _Th2_4),
+    _Th4_3 = xa_a64_c4('sub-i', 10, 10, 176, _Th3_4),
+    _Th5_3 = xa_a64_c4('sub-i', 12, 12, 176, _Th4_3),
+    _Th6_3 = xa_a64_c4('add-i', 11, 11, 176, _Th5_3),
+    _Th7_3 = xa_a64_c2(lbl, ".La_ctr_rlp", _Th6_3),
+    _Th8_3 = xa_a64_c5('ldr-rb', 13, 10, 16, 0, _Th7_3),
+    _Th9_3 = xa_a64_c5('ldr-rb', 14, 31, 16, 0, _Th8_3),
+    _Th10_2 = xa_a64_c4('eor-r', 13, 13, 14, _Th9_3),
+    _Th11_1 = xa_a64_c5('str-rb', 13, 12, 16, 0, _Th10_2),
+    _Th12_1 = xa_a64_c4('add-i', 16, 16, 1, _Th11_1),
+    _Th13_1 = xa_a64_c3('cmp-r', 16, 11, _Th12_1),
+    _Th14_1 = xa_a64_c3(bcond, "lo", ".La_ctr_rlp", _Th13_1),
+    _Th15_1 = xa_a64_c2(lbl, ".La_ctr_dn", _Th14_1),
     _Th16_1 = xa_a64ae_wipe_tail(192, _Th15_1),
     _Th17_1 = xa_a64ae_zero_gprs([1, 2, 3, 4, 9, 13, 14], _Th16_1),
-    _Th18_1 = al_cons(['add-i', 31, 31, 192], _Th17_1),
-    _Th19_1 = al_cons([movz, 0, 0, 0], _Th18_1),
-    al_cons([ret], _Th19_1)
+    _Th18_1 = xa_a64_c4('add-i', 31, 31, 192, _Th17_1),
+    _Th19_1 = xa_a64_c4(movz, 0, 0, 0, _Th18_1),
+    xa_a64_c1(ret, _Th19_1)
 end).
 
 %% Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0`, wiping the scalar and vector schedule and its frame.
@@ -928,8 +949,8 @@ xa_a64ae_ecb_ir(Lbl) ->
     A0 = xa_a64ae_expand(
         begin
             _Th1 = [[lbl, Lbl]],
-            _Th2 = al_cons(['sub-i', 31, 31, 176], _Th1),
-            al_cons(['ldr-x', 11, 0, 0], _Th2)
+            _Th2 = xa_a64_c4('sub-i', 31, 31, 176, _Th1),
+            xa_a64_c4('ldr-x', 11, 0, 0, _Th2)
         end,
         10
     ),
@@ -937,19 +958,19 @@ xa_a64ae_ecb_ir(Lbl) ->
     _Th1_2 = xa_a64ae_enc1(
         begin
             _Th1_1 = A0,
-            _Th2_1 = al_cons(['ldr-x', 12, 0, 8], _Th1_1),
-            al_cons(['ldr-q', 0, 12, 0], _Th2_1)
+            _Th2_1 = xa_a64_c4('ldr-x', 12, 0, 8, _Th1_1),
+            xa_a64_c4('ldr-q', 0, 12, 0, _Th2_1)
         end,
         0,
         10
     ),
-    _Th2_2 = al_cons(['ldr-x', 13, 0, 16], _Th1_2),
-    _Th3 = al_cons(['str-q', 0, 13, 0], _Th2_2),
+    _Th2_2 = xa_a64_c4('ldr-x', 13, 0, 16, _Th1_2),
+    _Th3 = xa_a64_c4('str-q', 0, 13, 0, _Th2_2),
     _Th4 = xa_a64ae_wipe_tail(176, _Th3),
     _Th5 = xa_a64ae_zero_gprs([1, 2, 3, 4, 9], _Th4),
-    _Th6 = al_cons(['add-i', 31, 31, 176], _Th5),
-    _Th7 = al_cons([movz, 0, 0, 0], _Th6),
-    al_cons([ret], _Th7)
+    _Th6 = xa_a64_c4('add-i', 31, 31, 176, _Th5),
+    _Th7 = xa_a64_c4(movz, 0, 0, 0, _Th6),
+    xa_a64_c1(ret, _Th7)
 end).
 
 %% Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.
@@ -993,9 +1014,9 @@ xa_a64cc_rot(Acc, X, T, N) ->
         true -> al_cons(['v-rev32-h', X, X], Acc);
         false ->
             _Th1 = Acc,
-            _Th2 = al_cons(['v-shl-s4', T, X, N], _Th1),
-            _Th3 = al_cons(['v-sri-s4', T, X, (32 - N)], _Th2),
-            al_cons(['v-mov', X, T], _Th3)
+            _Th2 = xa_a64_c4('v-shl-s4', T, X, N, _Th1),
+            _Th3 = xa_a64_c4('v-sri-s4', T, X, (32 - N), _Th2),
+            xa_a64_c3('v-mov', X, T, _Th3)
     end.
 
 %% Emit `w[x] += w[y]` (4 lanes) for every quarter round in `qs`.
@@ -1060,8 +1081,8 @@ xa_a64cc_dround(Acc) ->
 % local
 xa_a64cc_splat(Acc, Off) ->
     _Th1 = Acc,
-    _Th2 = al_cons(['v-dup-gpr', s4, 16, 9], _Th1),
-    al_cons(['str-q', 16, 31, Off], _Th2).
+    _Th2 = xa_a64_c4('v-dup-gpr', s4, 16, 9, _Th1),
+    xa_a64_c4('str-q', 16, 31, Off, _Th2).
 
 %% Emit the splats of the 32-bit words at `[base + 4 i]`, i = 0.., into frame slots from `off`.
 % local
@@ -1098,15 +1119,15 @@ xa_a64cc_setup(Acc) ->
     A1 = xa_a64cc_splat_words(al_cons(['ldr-x', 10, 15, 0], A0), 10, 0, 8, 64),
     A2 = begin
         _Th1 = A1,
-        _Th2 = al_cons([movz, 9, 0, 0], _Th1),
-        _Th3 = al_cons(['v-dup-gpr', s4, 16, 9], _Th2),
-        _Th4 = al_cons([movz, 10, 1, 0], _Th3),
-        _Th5 = al_cons(['v-ins-s', 16, 10, 1], _Th4),
-        _Th6 = al_cons([movz, 10, 2, 0], _Th5),
-        _Th7 = al_cons(['v-ins-s', 16, 10, 2], _Th6),
-        _Th8 = al_cons([movz, 10, 3, 0], _Th7),
-        _Th9 = al_cons(['v-ins-s', 16, 10, 3], _Th8),
-        al_cons(['str-q', 16, 31, 192], _Th9)
+        _Th2 = xa_a64_c4(movz, 9, 0, 0, _Th1),
+        _Th3 = xa_a64_c4('v-dup-gpr', s4, 16, 9, _Th2),
+        _Th4 = xa_a64_c4(movz, 10, 1, 0, _Th3),
+        _Th5 = xa_a64_c4('v-ins-s', 16, 10, 1, _Th4),
+        _Th6 = xa_a64_c4(movz, 10, 2, 0, _Th5),
+        _Th7 = xa_a64_c4('v-ins-s', 16, 10, 2, _Th6),
+        _Th8 = xa_a64_c4(movz, 10, 3, 0, _Th7),
+        _Th9 = xa_a64_c4('v-ins-s', 16, 10, 3, _Th8),
+        xa_a64_c4('str-q', 16, 31, 192, _Th9)
     end,
     xa_a64cc_splat_words(al_cons(['ldr-x', 10, 15, 8], A2), 10, 0, 3, 208).
 
@@ -1120,9 +1141,9 @@ xa_a64cc_words(Acc, I, Add) ->
                 case al_truthy(Add) of
                     true ->
                         _Th1 = Acc,
-                        _Th2 = al_cons(['ldp-q-off', 16, 17, 31, I], _Th1),
-                        _Th3 = al_cons(['v-add', s4, I, I, 16], _Th2),
-                        al_cons(['v-add', s4, (I + 1), (I + 1), 17], _Th3);
+                        _Th2 = xa_a64_c5('ldp-q-off', 16, 17, 31, I, _Th1),
+                        _Th3 = xa_a64_c5('v-add', s4, I, I, 16, _Th2),
+                        xa_a64_c5('v-add', s4, (I + 1), (I + 1), 17, _Th3);
                     false -> al_cons(['ldp-q-off', I, (I + 1), 31, I], Acc)
                 end,
                 (I + 2),
@@ -1136,18 +1157,18 @@ xa_a64cc_out_group(Acc, G) ->
     W = (4 * G),
     Off = (256 + (16 * G)),
     _Th1 = Acc,
-    _Th2 = al_cons(['v-zip1-s4', 16, W, (W + 1)], _Th1),
-    _Th3 = al_cons(['v-zip2-s4', 17, W, (W + 1)], _Th2),
-    _Th4 = al_cons(['v-zip1-s4', 18, (W + 2), (W + 3)], _Th3),
-    _Th5 = al_cons(['v-zip2-s4', 19, (W + 2), (W + 3)], _Th4),
-    _Th6 = al_cons(['v-zip1-d', 20, 16, 18], _Th5),
-    _Th7 = al_cons(['v-zip2-d', 21, 16, 18], _Th6),
-    _Th8 = al_cons(['v-zip1-d', 22, 17, 19], _Th7),
-    _Th9 = al_cons(['v-zip2-d', 23, 17, 19], _Th8),
-    _Th10 = al_cons(['str-q', 20, 31, Off], _Th9),
-    _Th11 = al_cons(['str-q', 21, 31, (Off + 64)], _Th10),
-    _Th12 = al_cons(['str-q', 22, 31, (Off + 128)], _Th11),
-    al_cons(['str-q', 23, 31, (Off + 192)], _Th12).
+    _Th2 = xa_a64_c4('v-zip1-s4', 16, W, (W + 1), _Th1),
+    _Th3 = xa_a64_c4('v-zip2-s4', 17, W, (W + 1), _Th2),
+    _Th4 = xa_a64_c4('v-zip1-s4', 18, (W + 2), (W + 3), _Th3),
+    _Th5 = xa_a64_c4('v-zip2-s4', 19, (W + 2), (W + 3), _Th4),
+    _Th6 = xa_a64_c4('v-zip1-d', 20, 16, 18, _Th5),
+    _Th7 = xa_a64_c4('v-zip2-d', 21, 16, 18, _Th6),
+    _Th8 = xa_a64_c4('v-zip1-d', 22, 17, 19, _Th7),
+    _Th9 = xa_a64_c4('v-zip2-d', 23, 17, 19, _Th8),
+    _Th10 = xa_a64_c4('str-q', 20, 31, Off, _Th9),
+    _Th11 = xa_a64_c4('str-q', 21, 31, (Off + 64), _Th10),
+    _Th12 = xa_a64_c4('str-q', 22, 31, (Off + 128), _Th11),
+    xa_a64_c4('str-q', 23, 31, (Off + 192), _Th12).
 
 %% Generate one four-block keystream batch (label prefix `p`) and continue with the pending payload chunk: `.La_cc`
 %% returns to `.La_cc_chunk` (x4 = 3: the first batch, back to `.La_cc_otk`), `.La_cd` to the open decrypt loop.
@@ -1157,56 +1178,56 @@ xa_a64cc_batch(Acc, P) ->
     A1 = xa_a64cc_dround(
         begin
             _Th1 = A0,
-            _Th2 = al_cons([movz, 14, 10, 0], _Th1),
-            al_cons([lbl, (P ++ "_round")], _Th2)
+            _Th2 = xa_a64_c4(movz, 14, 10, 0, _Th1),
+            xa_a64_c2(lbl, (P ++ "_round"), _Th2)
         end
     ),
     A2 = xa_a64cc_words(
         begin
             _Th1_1 = A1,
-            _Th2_1 = al_cons(['sub-i', 14, 14, 1], _Th1_1),
-            al_cons([cbnz, 14, (P ++ "_round")], _Th2_1)
+            _Th2_1 = xa_a64_c4('sub-i', 14, 14, 1, _Th1_1),
+            xa_a64_c3(cbnz, 14, (P ++ "_round"), _Th2_1)
         end,
         0,
         true
     ),
     A3 = begin
         _Th1_2 = xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(A2, 0), 1), 2), 3),
-        _Th2_2 = al_cons([movz, 14, 4, 0], _Th1_2),
-        _Th3 = al_cons(['v-dup-gpr', s4, 16, 14], _Th2_2),
-        _Th4 = al_cons(['ldr-q', 17, 31, 192], _Th3),
-        _Th5 = al_cons(['v-add', s4, 17, 17, 16], _Th4),
-        _Th6 = al_cons(['str-q', 17, 31, 192], _Th5),
-        al_cons([movz, 3, 256, 0], _Th6)
+        _Th2_2 = xa_a64_c4(movz, 14, 4, 0, _Th1_2),
+        _Th3 = xa_a64_c4('v-dup-gpr', s4, 16, 14, _Th2_2),
+        _Th4 = xa_a64_c4('ldr-q', 17, 31, 192, _Th3),
+        _Th5 = xa_a64_c5('v-add', s4, 17, 17, 16, _Th4),
+        _Th6 = xa_a64_c4('str-q', 17, 31, 192, _Th5),
+        xa_a64_c4(movz, 3, 256, 0, _Th6)
     end,
     case (P =:= ".La_cd") of
         true -> al_cons([b, ".La_cd_chunk"], A3);
         false ->
             _Th1_3 = A3,
-            _Th2_3 = al_cons(['cmp-i', 4, 3], _Th1_3),
-            _Th3_1 = al_cons([bcond, "eq", ".La_cc_otk"], _Th2_3),
-            al_cons([b, ".La_cc_chunk"], _Th3_1)
+            _Th2_3 = xa_a64_c3('cmp-i', 4, 3, _Th1_3),
+            _Th3_1 = xa_a64_c3(bcond, "eq", ".La_cc_otk", _Th2_3),
+            xa_a64_c2(b, ".La_cc_chunk", _Th3_1)
     end.
 
 %% Clamp the one-time r from keystream block 0, save the pad s at [sp + 528], and zero the Poly1305 accumulator.
 % local
 xa_a64cc_poly_key(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([lbl, ".La_cc_otk"], _Th1),
-    _Th3 = al_cons(['ldr-x', 6, 31, 272], _Th2),
-    _Th4 = al_cons(['ldr-x', 7, 31, 280], _Th3),
-    _Th5 = al_cons(['str-x', 6, 31, 528], _Th4),
-    _Th6 = al_cons(['str-x', 7, 31, 536], _Th5),
+    _Th2 = xa_a64_c2(lbl, ".La_cc_otk", _Th1),
+    _Th3 = xa_a64_c4('ldr-x', 6, 31, 272, _Th2),
+    _Th4 = xa_a64_c4('ldr-x', 7, 31, 280, _Th3),
+    _Th5 = xa_a64_c4('str-x', 6, 31, 528, _Th4),
+    _Th6 = xa_a64_c4('str-x', 7, 31, 536, _Th5),
     _Th7 = xa_be_a64_emit_imm64_onto(16, 1152921487695413247, _Th6),
-    _Th8 = al_cons(['ldr-x', 11, 31, 256], _Th7),
-    _Th9 = al_cons(['ldr-x', 12, 31, 264], _Th8),
-    _Th10 = al_cons(['and-r', 11, 11, 16], _Th9),
-    _Th11 = al_cons(['and-r', 12, 12, 16], _Th10),
-    _Th12 = al_cons(['and-bm', 12, 12, 62, 61], _Th11),
-    _Th13 = al_cons(['add-r-lsr', 13, 12, 12, 2], _Th12),
-    _Th14 = al_cons([movz, 8, 0, 0], _Th13),
-    _Th15 = al_cons([movz, 9, 0, 0], _Th14),
-    al_cons([movz, 10, 0, 0], _Th15).
+    _Th8 = xa_a64_c4('ldr-x', 11, 31, 256, _Th7),
+    _Th9 = xa_a64_c4('ldr-x', 12, 31, 264, _Th8),
+    _Th10 = xa_a64_c4('and-r', 11, 11, 16, _Th9),
+    _Th11 = xa_a64_c4('and-r', 12, 12, 16, _Th10),
+    _Th12 = xa_a64_c5('and-bm', 12, 12, 62, 61, _Th11),
+    _Th13 = xa_a64_c5('add-r-lsr', 13, 12, 12, 2, _Th12),
+    _Th14 = xa_a64_c4(movz, 8, 0, 0, _Th13),
+    _Th15 = xa_a64_c4(movz, 9, 0, 0, _Th14),
+    xa_a64_c4(movz, 10, 0, 0, _Th15).
 
 %% Add block x7:x6 and its implicit 2^128 bit, then multiply by r and fold bits above 130 back with factor 5.
 %% r1 is a multiple of four, hence terms crossing bit 128 use s1 = 5*r1/4. As on x86-64, the reduced high limb
@@ -1214,150 +1235,150 @@ xa_a64cc_poly_key(Acc) ->
 % local
 xa_a64cc_poly_block(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([lbl, ".La_cc_poly"], _Th1),
-    _Th3 = al_cons(['adds-r', 8, 8, 6], _Th2),
-    _Th4 = al_cons([adcs, 9, 9, 7], _Th3),
-    _Th5 = al_cons([adc, 10, 10, 31], _Th4),
-    _Th6 = al_cons(['add-i', 10, 10, 1], _Th5),
-    _Th7 = al_cons([mul, 14, 8, 11], _Th6),
-    _Th8 = al_cons([umulh, 16, 8, 11], _Th7),
-    _Th9 = al_cons([mul, 7, 9, 13], _Th8),
-    _Th10 = al_cons([umulh, 6, 9, 13], _Th9),
-    _Th11 = al_cons(['adds-r', 14, 14, 7], _Th10),
-    _Th12 = al_cons([adc, 16, 16, 6], _Th11),
-    _Th13 = al_cons([mul, 7, 8, 12], _Th12),
-    _Th14 = al_cons([umulh, 17, 8, 12], _Th13),
-    _Th15 = al_cons([mul, 6, 9, 11], _Th14),
-    _Th16 = al_cons([umulh, 9, 9, 11], _Th15),
-    _Th17 = al_cons(['adds-r', 7, 7, 6], _Th16),
-    _Th18 = al_cons([adc, 17, 17, 9], _Th17),
-    _Th19 = al_cons([mul, 6, 10, 13], _Th18),
-    _Th20 = al_cons(['adds-r', 7, 7, 6], _Th19),
-    _Th21 = al_cons([adc, 17, 17, 31], _Th20),
-    _Th22 = al_cons([mul, 6, 10, 11], _Th21),
-    _Th23 = al_cons(['adds-r', 9, 16, 7], _Th22),
-    _Th24 = al_cons([adc, 17, 17, 6], _Th23),
-    _Th25 = al_cons([ubfm, 6, 17, 2, 63], _Th24),
-    _Th26 = al_cons(['and-bm', 10, 17, 0, 1], _Th25),
-    _Th27 = al_cons(['add-r-lsl', 6, 6, 6, 2], _Th26),
-    _Th28 = al_cons(['adds-r', 8, 14, 6], _Th27),
-    _Th29 = al_cons([adcs, 9, 9, 31], _Th28),
-    _Th30 = al_cons([adc, 10, 10, 31], _Th29),
-    _Th31 = al_cons(['cmp-i', 4, 2], _Th30),
-    al_cons([bcond, "ne", ".La_cc_next"], _Th31).
+    _Th2 = xa_a64_c2(lbl, ".La_cc_poly", _Th1),
+    _Th3 = xa_a64_c4('adds-r', 8, 8, 6, _Th2),
+    _Th4 = xa_a64_c4(adcs, 9, 9, 7, _Th3),
+    _Th5 = xa_a64_c4(adc, 10, 10, 31, _Th4),
+    _Th6 = xa_a64_c4('add-i', 10, 10, 1, _Th5),
+    _Th7 = xa_a64_c4(mul, 14, 8, 11, _Th6),
+    _Th8 = xa_a64_c4(umulh, 16, 8, 11, _Th7),
+    _Th9 = xa_a64_c4(mul, 7, 9, 13, _Th8),
+    _Th10 = xa_a64_c4(umulh, 6, 9, 13, _Th9),
+    _Th11 = xa_a64_c4('adds-r', 14, 14, 7, _Th10),
+    _Th12 = xa_a64_c4(adc, 16, 16, 6, _Th11),
+    _Th13 = xa_a64_c4(mul, 7, 8, 12, _Th12),
+    _Th14 = xa_a64_c4(umulh, 17, 8, 12, _Th13),
+    _Th15 = xa_a64_c4(mul, 6, 9, 11, _Th14),
+    _Th16 = xa_a64_c4(umulh, 9, 9, 11, _Th15),
+    _Th17 = xa_a64_c4('adds-r', 7, 7, 6, _Th16),
+    _Th18 = xa_a64_c4(adc, 17, 17, 9, _Th17),
+    _Th19 = xa_a64_c4(mul, 6, 10, 13, _Th18),
+    _Th20 = xa_a64_c4('adds-r', 7, 7, 6, _Th19),
+    _Th21 = xa_a64_c4(adc, 17, 17, 31, _Th20),
+    _Th22 = xa_a64_c4(mul, 6, 10, 11, _Th21),
+    _Th23 = xa_a64_c4('adds-r', 9, 16, 7, _Th22),
+    _Th24 = xa_a64_c4(adc, 17, 17, 6, _Th23),
+    _Th25 = xa_a64_c5(ubfm, 6, 17, 2, 63, _Th24),
+    _Th26 = xa_a64_c5('and-bm', 10, 17, 0, 1, _Th25),
+    _Th27 = xa_a64_c5('add-r-lsl', 6, 6, 6, 2, _Th26),
+    _Th28 = xa_a64_c4('adds-r', 8, 14, 6, _Th27),
+    _Th29 = xa_a64_c4(adcs, 9, 9, 31, _Th28),
+    _Th30 = xa_a64_c4(adc, 10, 10, 31, _Th29),
+    _Th31 = xa_a64_c3('cmp-i', 4, 2, _Th30),
+    xa_a64_c3(bcond, "ne", ".La_cc_next", _Th31).
 
 %% Read a whole AAD or payload chunk: phase 0 (AAD, or the open ciphertext pass) only authenticates it, the seal
 %% payload (phase 1) is transformed and the output authenticated.
 % local
 xa_a64cc_chunks(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([lbl, ".La_cc_next"], _Th1),
-    _Th3 = al_cons([cbz, 2, ".La_cc_phase"], _Th2),
-    _Th4 = al_cons([cbz, 4, ".La_cc_chunk"], _Th3),
-    _Th5 = al_cons(['cmp-i', 3, 512], _Th4),
-    _Th6 = al_cons([bcond, "hs", ".La_cc_batch"], _Th5),
-    _Th7 = al_cons([lbl, ".La_cc_chunk"], _Th6),
-    _Th8 = al_cons(['cmp-i', 2, 16], _Th7),
-    _Th9 = al_cons([bcond, "lo", ".La_cc_tail"], _Th8),
-    _Th10 = al_cons(['ldr-q', 24, 0, 0], _Th9),
-    _Th11 = al_cons(['add-i', 0, 0, 16], _Th10),
-    _Th12 = al_cons(['sub-i', 2, 2, 16], _Th11),
-    _Th13 = al_cons([cbz, 4, ".La_cc_auth"], _Th12),
-    _Th14 = al_cons([ubfm, 17, 3, 0, 8], _Th13),
-    _Th15 = al_cons(['ldr-rq', 25, 31, 17, 0], _Th14),
-    _Th16 = al_cons(['v-eor', 25, 25, 24], _Th15),
-    _Th17 = al_cons(['str-q', 25, 1, 0], _Th16),
-    _Th18 = al_cons(['add-i', 1, 1, 16], _Th17),
-    _Th19 = al_cons(['add-i', 3, 3, 16], _Th18),
-    _Th20 = al_cons(['v-mov', 24, 25], _Th19),
-    _Th21 = al_cons([lbl, ".La_cc_auth"], _Th20),
-    _Th22 = al_cons(['v-umov-d', 6, 24, 0], _Th21),
-    _Th23 = al_cons(['v-umov-d', 7, 24, 1], _Th22),
-    al_cons([b, ".La_cc_poly"], _Th23).
+    _Th2 = xa_a64_c2(lbl, ".La_cc_next", _Th1),
+    _Th3 = xa_a64_c3(cbz, 2, ".La_cc_phase", _Th2),
+    _Th4 = xa_a64_c3(cbz, 4, ".La_cc_chunk", _Th3),
+    _Th5 = xa_a64_c3('cmp-i', 3, 512, _Th4),
+    _Th6 = xa_a64_c3(bcond, "hs", ".La_cc_batch", _Th5),
+    _Th7 = xa_a64_c2(lbl, ".La_cc_chunk", _Th6),
+    _Th8 = xa_a64_c3('cmp-i', 2, 16, _Th7),
+    _Th9 = xa_a64_c3(bcond, "lo", ".La_cc_tail", _Th8),
+    _Th10 = xa_a64_c4('ldr-q', 24, 0, 0, _Th9),
+    _Th11 = xa_a64_c4('add-i', 0, 0, 16, _Th10),
+    _Th12 = xa_a64_c4('sub-i', 2, 2, 16, _Th11),
+    _Th13 = xa_a64_c3(cbz, 4, ".La_cc_auth", _Th12),
+    _Th14 = xa_a64_c5(ubfm, 17, 3, 0, 8, _Th13),
+    _Th15 = xa_a64_c5('ldr-rq', 25, 31, 17, 0, _Th14),
+    _Th16 = xa_a64_c4('v-eor', 25, 25, 24, _Th15),
+    _Th17 = xa_a64_c4('str-q', 25, 1, 0, _Th16),
+    _Th18 = xa_a64_c4('add-i', 1, 1, 16, _Th17),
+    _Th19 = xa_a64_c4('add-i', 3, 3, 16, _Th18),
+    _Th20 = xa_a64_c3('v-mov', 24, 25, _Th19),
+    _Th21 = xa_a64_c2(lbl, ".La_cc_auth", _Th20),
+    _Th22 = xa_a64_c4('v-umov-d', 6, 24, 0, _Th21),
+    _Th23 = xa_a64_c4('v-umov-d', 7, 24, 1, _Th22),
+    xa_a64_c2(b, ".La_cc_poly", _Th23).
 
 %% Transform the last 1..15 bytes without accessing past either buffer, and zero-pad the authentication block.
 % local
 xa_a64cc_tail(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([lbl, ".La_cc_tail"], _Th1),
-    _Th3 = al_cons(['str-x', 31, 31, 512], _Th2),
-    _Th4 = al_cons(['str-x', 31, 31, 520], _Th3),
-    _Th5 = al_cons([movz, 16, 0, 0], _Th4),
-    _Th6 = al_cons([lbl, ".La_cc_tail_byte"], _Th5),
-    _Th7 = al_cons(['ldr-rb', 6, 0, 16, 0], _Th6),
-    _Th8 = al_cons([cbz, 4, ".La_cc_tail_auth"], _Th7),
-    _Th9 = al_cons(['add-r', 17, 3, 16], _Th8),
-    _Th10 = al_cons([ubfm, 17, 17, 0, 8], _Th9),
-    _Th11 = al_cons(['ldr-rb', 7, 31, 17, 0], _Th10),
-    _Th12 = al_cons(['eor-r', 7, 7, 6], _Th11),
-    _Th13 = al_cons(['str-rb', 7, 1, 16, 0], _Th12),
-    _Th14 = al_cons(['cmp-i', 5, 0], _Th13),
-    _Th15 = al_cons([csel, 6, 7, 6, "eq"], _Th14),
-    _Th16 = al_cons([lbl, ".La_cc_tail_auth"], _Th15),
-    _Th17 = al_cons(['add-i', 14, 16, 512], _Th16),
-    _Th18 = al_cons(['str-rb', 6, 31, 14, 0], _Th17),
-    _Th19 = al_cons(['add-i', 16, 16, 1], _Th18),
-    _Th20 = al_cons(['cmp-i', 16, 15], _Th19),
-    _Th21 = al_cons([bcond, "hs", ".La_cc_tail_done"], _Th20),
-    _Th22 = al_cons(['cmp-r', 16, 2], _Th21),
-    _Th23 = al_cons([bcond, "lo", ".La_cc_tail_byte"], _Th22),
-    _Th24 = al_cons([lbl, ".La_cc_tail_done"], _Th23),
-    _Th25 = al_cons([movz, 2, 0, 0], _Th24),
-    _Th26 = al_cons(['ldr-x', 6, 31, 512], _Th25),
-    _Th27 = al_cons(['ldr-x', 7, 31, 520], _Th26),
-    al_cons([b, ".La_cc_poly"], _Th27).
+    _Th2 = xa_a64_c2(lbl, ".La_cc_tail", _Th1),
+    _Th3 = xa_a64_c4('str-x', 31, 31, 512, _Th2),
+    _Th4 = xa_a64_c4('str-x', 31, 31, 520, _Th3),
+    _Th5 = xa_a64_c4(movz, 16, 0, 0, _Th4),
+    _Th6 = xa_a64_c2(lbl, ".La_cc_tail_byte", _Th5),
+    _Th7 = xa_a64_c5('ldr-rb', 6, 0, 16, 0, _Th6),
+    _Th8 = xa_a64_c3(cbz, 4, ".La_cc_tail_auth", _Th7),
+    _Th9 = xa_a64_c4('add-r', 17, 3, 16, _Th8),
+    _Th10 = xa_a64_c5(ubfm, 17, 17, 0, 8, _Th9),
+    _Th11 = xa_a64_c5('ldr-rb', 7, 31, 17, 0, _Th10),
+    _Th12 = xa_a64_c4('eor-r', 7, 7, 6, _Th11),
+    _Th13 = xa_a64_c5('str-rb', 7, 1, 16, 0, _Th12),
+    _Th14 = xa_a64_c3('cmp-i', 5, 0, _Th13),
+    _Th15 = xa_a64_c5(csel, 6, 7, 6, "eq", _Th14),
+    _Th16 = xa_a64_c2(lbl, ".La_cc_tail_auth", _Th15),
+    _Th17 = xa_a64_c4('add-i', 14, 16, 512, _Th16),
+    _Th18 = xa_a64_c5('str-rb', 6, 31, 14, 0, _Th17),
+    _Th19 = xa_a64_c4('add-i', 16, 16, 1, _Th18),
+    _Th20 = xa_a64_c3('cmp-i', 16, 15, _Th19),
+    _Th21 = xa_a64_c3(bcond, "hs", ".La_cc_tail_done", _Th20),
+    _Th22 = xa_a64_c3('cmp-r', 16, 2, _Th21),
+    _Th23 = xa_a64_c3(bcond, "lo", ".La_cc_tail_byte", _Th22),
+    _Th24 = xa_a64_c2(lbl, ".La_cc_tail_done", _Th23),
+    _Th25 = xa_a64_c4(movz, 2, 0, 0, _Th24),
+    _Th26 = xa_a64_c4('ldr-x', 6, 31, 512, _Th25),
+    _Th27 = xa_a64_c4('ldr-x', 7, 31, 520, _Th26),
+    xa_a64_c2(b, ".La_cc_poly", _Th27).
 
 %% End a phase: after the AAD, seal starts its payload and open hashes the input ciphertext first (x4 = 0, x3 = 1);
 %% then authenticate the original lengths as a final full block.
 % local
 xa_a64cc_phase(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([lbl, ".La_cc_phase"], _Th1),
-    _Th3 = al_cons([cbnz, 4, ".La_cc_lengths"], _Th2),
-    _Th4 = al_cons(['cmp-i', 3, 1], _Th3),
-    _Th5 = al_cons([bcond, "eq", ".La_cc_lengths"], _Th4),
-    _Th6 = al_cons(['ldr-x', 0, 15, 32], _Th5),
-    _Th7 = al_cons(['ldr-x', 2, 15, 40], _Th6),
-    _Th8 = al_cons([movz, 3, 1, 0], _Th7),
-    _Th9 = al_cons([cbnz, 5, ".La_cc_next"], _Th8),
-    _Th10 = al_cons([movz, 4, 1, 0], _Th9),
-    _Th11 = al_cons(['ldr-x', 1, 15, 48], _Th10),
-    _Th12 = al_cons([movz, 3, 320, 0], _Th11),
-    _Th13 = al_cons([b, ".La_cc_next"], _Th12),
-    _Th14 = al_cons([lbl, ".La_cc_lengths"], _Th13),
-    _Th15 = al_cons([movz, 4, 2, 0], _Th14),
-    _Th16 = al_cons(['ldr-x', 6, 15, 24], _Th15),
-    al_cons(['ldr-x', 7, 15, 40], _Th16).
+    _Th2 = xa_a64_c2(lbl, ".La_cc_phase", _Th1),
+    _Th3 = xa_a64_c3(cbnz, 4, ".La_cc_lengths", _Th2),
+    _Th4 = xa_a64_c3('cmp-i', 3, 1, _Th3),
+    _Th5 = xa_a64_c3(bcond, "eq", ".La_cc_lengths", _Th4),
+    _Th6 = xa_a64_c4('ldr-x', 0, 15, 32, _Th5),
+    _Th7 = xa_a64_c4('ldr-x', 2, 15, 40, _Th6),
+    _Th8 = xa_a64_c4(movz, 3, 1, 0, _Th7),
+    _Th9 = xa_a64_c3(cbnz, 5, ".La_cc_next", _Th8),
+    _Th10 = xa_a64_c4(movz, 4, 1, 0, _Th9),
+    _Th11 = xa_a64_c4('ldr-x', 1, 15, 48, _Th10),
+    _Th12 = xa_a64_c4(movz, 3, 320, 0, _Th11),
+    _Th13 = xa_a64_c2(b, ".La_cc_next", _Th12),
+    _Th14 = xa_a64_c2(lbl, ".La_cc_lengths", _Th13),
+    _Th15 = xa_a64_c4(movz, 4, 2, 0, _Th14),
+    _Th16 = xa_a64_c4('ldr-x', 6, 15, 24, _Th15),
+    xa_a64_c4('ldr-x', 7, 15, 40, _Th16).
 
 %% Freeze h modulo 2^130-5 and add the pad modulo 2^128. The open verdict follows both tag-word comparisons.
 % local
 xa_a64cc_tag(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([movz, 14, 5, 0], _Th1),
-    _Th3 = al_cons(['adds-r', 6, 8, 14], _Th2),
-    _Th4 = al_cons([adcs, 7, 9, 31], _Th3),
-    _Th5 = al_cons([adc, 10, 10, 31], _Th4),
-    _Th6 = al_cons(['cmp-i', 10, 4], _Th5),
-    _Th7 = al_cons([csel, 8, 6, 8, "hs"], _Th6),
-    _Th8 = al_cons([csel, 9, 7, 9, "hs"], _Th7),
-    _Th9 = al_cons(['ldr-x', 6, 31, 528], _Th8),
-    _Th10 = al_cons(['ldr-x', 7, 31, 536], _Th9),
-    _Th11 = al_cons(['adds-r', 8, 8, 6], _Th10),
-    _Th12 = al_cons([adc, 9, 9, 7], _Th11),
-    _Th13 = al_cons([movz, 0, 1, 0], _Th12),
-    _Th14 = al_cons([cbnz, 5, ".La_cc_verify"], _Th13),
-    _Th15 = al_cons(['ldr-x', 14, 15, 56], _Th14),
-    _Th16 = al_cons(['str-x', 8, 14, 0], _Th15),
-    _Th17 = al_cons(['str-x', 9, 14, 8], _Th16),
-    _Th18 = al_cons([b, ".La_cc_exit"], _Th17),
-    _Th19 = al_cons([lbl, ".La_cc_verify"], _Th18),
-    _Th20 = al_cons(['ldr-x', 14, 15, 56], _Th19),
-    _Th21 = al_cons(['ldr-x', 6, 14, 0], _Th20),
-    _Th22 = al_cons(['ldr-x', 7, 14, 8], _Th21),
-    _Th23 = al_cons(['eor-r', 8, 8, 6], _Th22),
-    _Th24 = al_cons(['eor-r', 9, 9, 7], _Th23),
-    _Th25 = al_cons(['orr-r', 8, 8, 9], _Th24),
-    al_cons([cbz, 8, ".La_cc_decrypt"], _Th25).
+    _Th2 = xa_a64_c4(movz, 14, 5, 0, _Th1),
+    _Th3 = xa_a64_c4('adds-r', 6, 8, 14, _Th2),
+    _Th4 = xa_a64_c4(adcs, 7, 9, 31, _Th3),
+    _Th5 = xa_a64_c4(adc, 10, 10, 31, _Th4),
+    _Th6 = xa_a64_c3('cmp-i', 10, 4, _Th5),
+    _Th7 = xa_a64_c5(csel, 8, 6, 8, "hs", _Th6),
+    _Th8 = xa_a64_c5(csel, 9, 7, 9, "hs", _Th7),
+    _Th9 = xa_a64_c4('ldr-x', 6, 31, 528, _Th8),
+    _Th10 = xa_a64_c4('ldr-x', 7, 31, 536, _Th9),
+    _Th11 = xa_a64_c4('adds-r', 8, 8, 6, _Th10),
+    _Th12 = xa_a64_c4(adc, 9, 9, 7, _Th11),
+    _Th13 = xa_a64_c4(movz, 0, 1, 0, _Th12),
+    _Th14 = xa_a64_c3(cbnz, 5, ".La_cc_verify", _Th13),
+    _Th15 = xa_a64_c4('ldr-x', 14, 15, 56, _Th14),
+    _Th16 = xa_a64_c4('str-x', 8, 14, 0, _Th15),
+    _Th17 = xa_a64_c4('str-x', 9, 14, 8, _Th16),
+    _Th18 = xa_a64_c2(b, ".La_cc_exit", _Th17),
+    _Th19 = xa_a64_c2(lbl, ".La_cc_verify", _Th18),
+    _Th20 = xa_a64_c4('ldr-x', 14, 15, 56, _Th19),
+    _Th21 = xa_a64_c4('ldr-x', 6, 14, 0, _Th20),
+    _Th22 = xa_a64_c4('ldr-x', 7, 14, 8, _Th21),
+    _Th23 = xa_a64_c4('eor-r', 8, 8, 6, _Th22),
+    _Th24 = xa_a64_c4('eor-r', 9, 9, 7, _Th23),
+    _Th25 = xa_a64_c4('orr-r', 8, 8, 9, _Th24),
+    xa_a64_c3(cbz, 8, ".La_cc_decrypt", _Th25).
 
 %% A mismatch returns 0 with the output untouched (open has written nothing). A match decrypts the input into the
 %% output in a keystream-only loop of its own (from the kept first batch at offset 320, then `.La_cd_batch`), which
@@ -1365,44 +1386,44 @@ xa_a64cc_tag(Acc) ->
 % local
 xa_a64cc_open_end(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([movz, 0, 0, 0], _Th1),
-    _Th3 = al_cons([b, ".La_cc_exit"], _Th2),
-    _Th4 = al_cons([lbl, ".La_cc_decrypt"], _Th3),
-    _Th5 = al_cons(['ldr-x', 0, 15, 32], _Th4),
-    _Th6 = al_cons(['ldr-x', 2, 15, 40], _Th5),
-    _Th7 = al_cons(['ldr-x', 1, 15, 48], _Th6),
-    _Th8 = al_cons([movz, 3, 320, 0], _Th7),
-    _Th9 = al_cons([lbl, ".La_cd_next"], _Th8),
-    _Th10 = al_cons([cbz, 2, ".La_cd_done"], _Th9),
-    _Th11 = al_cons(['cmp-i', 3, 512], _Th10),
-    _Th12 = al_cons([bcond, "hs", ".La_cd_batch"], _Th11),
-    _Th13 = al_cons([lbl, ".La_cd_chunk"], _Th12),
-    _Th14 = al_cons(['cmp-i', 2, 16], _Th13),
-    _Th15 = al_cons([bcond, "lo", ".La_cd_tail"], _Th14),
-    _Th16 = al_cons(['ldr-q', 24, 0, 0], _Th15),
-    _Th17 = al_cons(['add-i', 0, 0, 16], _Th16),
-    _Th18 = al_cons(['sub-i', 2, 2, 16], _Th17),
-    _Th19 = al_cons([ubfm, 17, 3, 0, 8], _Th18),
-    _Th20 = al_cons(['ldr-rq', 25, 31, 17, 0], _Th19),
-    _Th21 = al_cons(['v-eor', 25, 25, 24], _Th20),
-    _Th22 = al_cons(['str-q', 25, 1, 0], _Th21),
-    _Th23 = al_cons(['add-i', 1, 1, 16], _Th22),
-    _Th24 = al_cons(['add-i', 3, 3, 16], _Th23),
-    _Th25 = al_cons([b, ".La_cd_next"], _Th24),
-    _Th26 = al_cons([lbl, ".La_cd_tail"], _Th25),
-    _Th27 = al_cons([movz, 16, 0, 0], _Th26),
-    _Th28 = al_cons([lbl, ".La_cd_byte"], _Th27),
-    _Th29 = al_cons(['ldr-rb', 6, 0, 16, 0], _Th28),
-    _Th30 = al_cons(['add-r', 17, 3, 16], _Th29),
-    _Th31 = al_cons([ubfm, 17, 17, 0, 8], _Th30),
-    _Th32 = al_cons(['ldr-rb', 7, 31, 17, 0], _Th31),
-    _Th33 = al_cons(['eor-r', 7, 7, 6], _Th32),
-    _Th34 = al_cons(['str-rb', 7, 1, 16, 0], _Th33),
-    _Th35 = al_cons(['add-i', 16, 16, 1], _Th34),
-    _Th36 = al_cons(['cmp-r', 16, 2], _Th35),
-    _Th37 = al_cons([bcond, "lo", ".La_cd_byte"], _Th36),
-    _Th38 = al_cons([lbl, ".La_cd_done"], _Th37),
-    al_cons([movz, 0, 1, 0], _Th38).
+    _Th2 = xa_a64_c4(movz, 0, 0, 0, _Th1),
+    _Th3 = xa_a64_c2(b, ".La_cc_exit", _Th2),
+    _Th4 = xa_a64_c2(lbl, ".La_cc_decrypt", _Th3),
+    _Th5 = xa_a64_c4('ldr-x', 0, 15, 32, _Th4),
+    _Th6 = xa_a64_c4('ldr-x', 2, 15, 40, _Th5),
+    _Th7 = xa_a64_c4('ldr-x', 1, 15, 48, _Th6),
+    _Th8 = xa_a64_c4(movz, 3, 320, 0, _Th7),
+    _Th9 = xa_a64_c2(lbl, ".La_cd_next", _Th8),
+    _Th10 = xa_a64_c3(cbz, 2, ".La_cd_done", _Th9),
+    _Th11 = xa_a64_c3('cmp-i', 3, 512, _Th10),
+    _Th12 = xa_a64_c3(bcond, "hs", ".La_cd_batch", _Th11),
+    _Th13 = xa_a64_c2(lbl, ".La_cd_chunk", _Th12),
+    _Th14 = xa_a64_c3('cmp-i', 2, 16, _Th13),
+    _Th15 = xa_a64_c3(bcond, "lo", ".La_cd_tail", _Th14),
+    _Th16 = xa_a64_c4('ldr-q', 24, 0, 0, _Th15),
+    _Th17 = xa_a64_c4('add-i', 0, 0, 16, _Th16),
+    _Th18 = xa_a64_c4('sub-i', 2, 2, 16, _Th17),
+    _Th19 = xa_a64_c5(ubfm, 17, 3, 0, 8, _Th18),
+    _Th20 = xa_a64_c5('ldr-rq', 25, 31, 17, 0, _Th19),
+    _Th21 = xa_a64_c4('v-eor', 25, 25, 24, _Th20),
+    _Th22 = xa_a64_c4('str-q', 25, 1, 0, _Th21),
+    _Th23 = xa_a64_c4('add-i', 1, 1, 16, _Th22),
+    _Th24 = xa_a64_c4('add-i', 3, 3, 16, _Th23),
+    _Th25 = xa_a64_c2(b, ".La_cd_next", _Th24),
+    _Th26 = xa_a64_c2(lbl, ".La_cd_tail", _Th25),
+    _Th27 = xa_a64_c4(movz, 16, 0, 0, _Th26),
+    _Th28 = xa_a64_c2(lbl, ".La_cd_byte", _Th27),
+    _Th29 = xa_a64_c5('ldr-rb', 6, 0, 16, 0, _Th28),
+    _Th30 = xa_a64_c4('add-r', 17, 3, 16, _Th29),
+    _Th31 = xa_a64_c5(ubfm, 17, 17, 0, 8, _Th30),
+    _Th32 = xa_a64_c5('ldr-rb', 7, 31, 17, 0, _Th31),
+    _Th33 = xa_a64_c4('eor-r', 7, 7, 6, _Th32),
+    _Th34 = xa_a64_c5('str-rb', 7, 1, 16, 0, _Th33),
+    _Th35 = xa_a64_c4('add-i', 16, 16, 1, _Th34),
+    _Th36 = xa_a64_c3('cmp-r', 16, 2, _Th35),
+    _Th37 = xa_a64_c3(bcond, "lo", ".La_cd_byte", _Th36),
+    _Th38 = xa_a64_c2(lbl, ".La_cd_done", _Th37),
+    xa_a64_c4(movz, 0, 1, 0, _Th38).
 
 %% Wipe starting words and keystream two vectors at a time with zero in v0.
 % local
@@ -1417,53 +1438,397 @@ xa_a64cc_wipe_pairs(Acc, I) ->
 xa_a64cc_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
-        _Th2 = al_cons(['sub-i', 31, 31, 64], _Th1),
-        _Th3 = al_cons(['stp-d-off', 8, 9, 31, 0], _Th2),
-        _Th4 = al_cons(['stp-d-off', 10, 11, 31, 2], _Th3),
-        _Th5 = al_cons(['stp-d-off', 12, 13, 31, 4], _Th4),
-        _Th6 = al_cons(['stp-d-off', 14, 15, 31, 6], _Th5),
-        _Th7 = al_cons(['sub-i', 31, 31, 544], _Th6),
-        al_cons(['mov-rr', 15, 0], _Th7)
+        _Th2 = xa_a64_c4('sub-i', 31, 31, 64, _Th1),
+        _Th3 = xa_a64_c5('stp-d-off', 8, 9, 31, 0, _Th2),
+        _Th4 = xa_a64_c5('stp-d-off', 10, 11, 31, 2, _Th3),
+        _Th5 = xa_a64_c5('stp-d-off', 12, 13, 31, 4, _Th4),
+        _Th6 = xa_a64_c5('stp-d-off', 14, 15, 31, 6, _Th5),
+        _Th7 = xa_a64_c4('sub-i', 31, 31, 544, _Th6),
+        xa_a64_c3('mov-rr', 15, 0, _Th7)
     end,
     A1 = begin
         _Th1_2 = xa_a64cc_poly_key(
             begin
                 _Th1_1 = xa_a64cc_setup(A0),
-                _Th2_1 = al_cons([movz, 4, 3, 0], _Th1_1),
-                al_cons([b, ".La_cc_batch"], _Th2_1)
+                _Th2_1 = xa_a64_c4(movz, 4, 3, 0, _Th1_1),
+                xa_a64_c2(b, ".La_cc_batch", _Th2_1)
             end
         ),
-        _Th2_2 = al_cons(['ldr-x', 0, 15, 16], _Th1_2),
-        _Th3_1 = al_cons(['ldr-x', 2, 15, 24], _Th2_2),
-        _Th4_1 = al_cons(['ldr-x', 5, 15, 64], _Th3_1),
-        al_cons([movz, 4, 0, 0], _Th4_1)
+        _Th2_2 = xa_a64_c4('ldr-x', 0, 15, 16, _Th1_2),
+        _Th3_1 = xa_a64_c4('ldr-x', 2, 15, 24, _Th2_2),
+        _Th4_1 = xa_a64_c4('ldr-x', 5, 15, 64, _Th3_1),
+        xa_a64_c4(movz, 4, 0, 0, _Th4_1)
     end,
     A2 = xa_a64cc_phase(xa_a64cc_tail(xa_a64cc_chunks(A1))),
     A3 = xa_a64cc_open_end(xa_a64cc_tag(xa_a64cc_poly_block(A2))),
     Wiped = xa_a64cc_wipe_pairs(xa_a64ae_wipe_all_vregs(al_cons([lbl, ".La_cc_exit"], A3)), 0),
     A4 = begin
         _Th1_3 = Wiped,
-        _Th2_3 = al_cons(['add-i', 31, 31, 544], _Th1_3),
-        _Th3_2 = al_cons(['ldp-d-off', 8, 9, 31, 0], _Th2_3),
-        _Th4_2 = al_cons(['ldp-d-off', 10, 11, 31, 2], _Th3_2),
-        _Th5_1 = al_cons(['ldp-d-off', 12, 13, 31, 4], _Th4_2),
-        _Th6_1 = al_cons(['ldp-d-off', 14, 15, 31, 6], _Th5_1),
-        _Th7_1 = al_cons(['stp-q-off', 0, 0, 31, 0], _Th6_1),
-        al_cons(['stp-q-off', 0, 0, 31, 2], _Th7_1)
+        _Th2_3 = xa_a64_c4('add-i', 31, 31, 544, _Th1_3),
+        _Th3_2 = xa_a64_c5('ldp-d-off', 8, 9, 31, 0, _Th2_3),
+        _Th4_2 = xa_a64_c5('ldp-d-off', 10, 11, 31, 2, _Th3_2),
+        _Th5_1 = xa_a64_c5('ldp-d-off', 12, 13, 31, 4, _Th4_2),
+        _Th6_1 = xa_a64_c5('ldp-d-off', 14, 15, 31, 6, _Th5_1),
+        _Th7_1 = xa_a64_c5('stp-q-off', 0, 0, 31, 0, _Th6_1),
+        xa_a64_c5('stp-q-off', 0, 0, 31, 2, _Th7_1)
     end,
     A5 = xa_a64ae_zero_gprs([6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17], A4),
     lists:reverse(xa_a64cc_batch(
     xa_a64cc_batch(
         begin
             _Th1_4 = A5,
-            _Th2_4 = al_cons(['cmp-i', 0, 0], _Th1_4),
-            _Th3_3 = al_cons(['add-i', 31, 31, 64], _Th2_4),
-            al_cons([ret], _Th3_3)
+            _Th2_4 = xa_a64_c3('cmp-i', 0, 0, _Th1_4),
+            _Th3_3 = xa_a64_c4('add-i', 31, 31, 64, _Th2_4),
+            xa_a64_c1(ret, _Th3_3)
         end,
         ".La_cc"
     ),
     ".La_cd"
 )).
+
+%% One 4-wide NEON ChaCha20 quarter-round row step on `v0..v3` using temp `v16`.
+% local
+xa_a64cc1_qstep(Acc) ->
+    A0 = begin
+        _Th1 = Acc,
+        _Th2 = xa_a64_c5('v-add', s4, 0, 0, 1, _Th1),
+        _Th3 = xa_a64_c4('v-eor', 3, 3, 0, _Th2),
+        xa_a64_c3('v-rev32-h', 3, 3, _Th3)
+    end,
+    A1 = begin
+        _Th1_1 = A0,
+        _Th2_1 = xa_a64_c5('v-add', s4, 2, 2, 3, _Th1_1),
+        _Th3_1 = xa_a64_c4('v-eor', 1, 1, 2, _Th2_1),
+        _Th4 = xa_a64_c4('v-shl-s4', 16, 1, 12, _Th3_1),
+        _Th5 = xa_a64_c4('v-sri-s4', 16, 1, 20, _Th4),
+        xa_a64_c3('v-mov', 1, 16, _Th5)
+    end,
+    A2 = begin
+        _Th1_2 = A1,
+        _Th2_2 = xa_a64_c5('v-add', s4, 0, 0, 1, _Th1_2),
+        _Th3_2 = xa_a64_c4('v-eor', 3, 3, 0, _Th2_2),
+        _Th4_1 = xa_a64_c4('v-shl-s4', 16, 3, 8, _Th3_2),
+        _Th5_1 = xa_a64_c4('v-sri-s4', 16, 3, 24, _Th4_1),
+        xa_a64_c3('v-mov', 3, 16, _Th5_1)
+    end,
+    _Th1_3 = A2,
+    _Th2_3 = xa_a64_c5('v-add', s4, 2, 2, 3, _Th1_3),
+    _Th3_3 = xa_a64_c4('v-eor', 1, 1, 2, _Th2_3),
+    _Th4_2 = xa_a64_c4('v-shl-s4', 16, 1, 7, _Th3_3),
+    _Th5_2 = xa_a64_c4('v-sri-s4', 16, 1, 25, _Th4_2),
+    xa_a64_c3('v-mov', 1, 16, _Th5_2).
+
+%% One 4-wide NEON ChaCha20 double-round on `v0..v3` (`vext` diagonalize / undiagonalize).
+% local
+xa_a64cc1_dround(Acc) ->
+    A0 = begin
+        _Th1 = xa_a64cc1_qstep(Acc),
+        _Th2 = xa_a64_c5('v-ext', 1, 1, 1, 4, _Th1),
+        _Th3 = xa_a64_c5('v-ext', 2, 2, 2, 8, _Th2),
+        xa_a64_c5('v-ext', 3, 3, 3, 12, _Th3)
+    end,
+    _Th1_1 = xa_a64cc1_qstep(A0),
+    _Th2_1 = xa_a64_c5('v-ext', 1, 1, 1, 12, _Th1_1),
+    _Th3_1 = xa_a64_c5('v-ext', 2, 2, 2, 8, _Th2_1),
+    xa_a64_c5('v-ext', 3, 3, 3, 4, _Th3_1).
+
+%% Load ChaCha20 initial 4x4 state into `v4..v7` from `x15` = `{key(+0), nonce(+8), ctr(+16), ...}` (12 B nonce).
+% local
+xa_a64cc1_load_init(Acc) ->
+    A0 = begin
+        _Th1 = al_cons(['v-movi0', 4], Acc),
+        _Th2 = xa_be_a64_emit_imm64_onto(1, 1634760805, _Th1),
+        _Th3 = xa_a64_c4('v-ins-s', 4, 1, 0, _Th2),
+        _Th4 = xa_be_a64_emit_imm64_onto(1, 857760878, _Th3),
+        _Th5 = xa_a64_c4('v-ins-s', 4, 1, 1, _Th4),
+        _Th6 = xa_be_a64_emit_imm64_onto(1, 2036477234, _Th5),
+        _Th7 = xa_a64_c4('v-ins-s', 4, 1, 2, _Th6),
+        _Th8 = xa_be_a64_emit_imm64_onto(1, 1797285236, _Th7),
+        xa_a64_c4('v-ins-s', 4, 1, 3, _Th8)
+    end,
+    A1 = begin
+        _Th1_1 = A0,
+        _Th2_1 = xa_a64_c4('ldr-x', 1, 15, 0, _Th1_1),
+        _Th3_1 = xa_a64_c4('ldr-q', 5, 1, 0, _Th2_1),
+        xa_a64_c4('ldr-q', 6, 1, 16, _Th3_1)
+    end,
+    _Th1_2 = A1,
+    _Th2_2 = xa_a64_c2('v-movi0', 7, _Th1_2),
+    _Th3_2 = xa_a64_c4('ldr-w', 1, 15, 16, _Th2_2),
+    _Th4_1 = xa_a64_c4('v-ins-s', 7, 1, 0, _Th3_2),
+    _Th5_1 = xa_a64_c4('ldr-x', 2, 15, 8, _Th4_1),
+    _Th6_1 = xa_a64_c4('ldr-w', 1, 2, 0, _Th5_1),
+    _Th7_1 = xa_a64_c4('v-ins-s', 7, 1, 1, _Th6_1),
+    _Th8_1 = xa_a64_c4('ldr-w', 1, 2, 4, _Th7_1),
+    _Th9 = xa_a64_c4('v-ins-s', 7, 1, 2, _Th8_1),
+    _Th10 = xa_a64_c4('ldr-w', 1, 2, 8, _Th9),
+    xa_a64_c4('v-ins-s', 7, 1, 3, _Th10).
+
+%% Run 10 double-rounds on `v4..v7` -> `v0..v3` with feed-forward (loop counter `x3`, label `rlbl`).
+% local
+xa_a64cc1_run(Acc, Rlbl) ->
+    A0 = begin
+        _Th1 = Acc,
+        _Th2 = xa_a64_c3('v-mov', 0, 4, _Th1),
+        _Th3 = xa_a64_c3('v-mov', 1, 5, _Th2),
+        _Th4 = xa_a64_c3('v-mov', 2, 6, _Th3),
+        _Th5 = xa_a64_c3('v-mov', 3, 7, _Th4),
+        _Th6 = xa_a64_c4(movz, 3, 10, 0, _Th5),
+        xa_a64_c2(lbl, Rlbl, _Th6)
+    end,
+    A1 = begin
+        _Th1_1 = xa_a64cc1_dround(A0),
+        _Th2_1 = xa_a64_c4('sub-i', 3, 3, 1, _Th1_1),
+        xa_a64_c3(cbnz, 3, Rlbl, _Th2_1)
+    end,
+    _Th1_2 = A1,
+    _Th2_2 = xa_a64_c5('v-add', s4, 0, 0, 4, _Th1_2),
+    _Th3_1 = xa_a64_c5('v-add', s4, 1, 1, 5, _Th2_2),
+    _Th4_1 = xa_a64_c5('v-add', s4, 2, 2, 6, _Th3_1),
+    xa_a64_c5('v-add', s4, 3, 3, 7, _Th4_1).
+
+%% Emit frameless NEON `rt_aead_chacha20_block_hw(x0 = ctx {key, nonce, ctr_u32, out64, hw_flags}) -> x0 = 1`.
+% local
+xa_a64cc_block_ir(Lbl) ->
+    A0 = xa_a64cc1_run(xa_a64cc1_load_init([['mov-rr', 15, 0] | [[lbl, Lbl]]]), ".La_ccb_r"),
+    A1 = begin
+        _Th1 = A0,
+        _Th2 = xa_a64_c4('ldr-x', 4, 15, 24, _Th1),
+        _Th3 = xa_a64_c4('str-q', 0, 4, 0, _Th2),
+        _Th4 = xa_a64_c4('str-q', 1, 4, 16, _Th3),
+        _Th5 = xa_a64_c4('str-q', 2, 4, 32, _Th4),
+        xa_a64_c4('str-q', 3, 4, 48, _Th5)
+    end,
+    A2 = xa_a64ae_zero_vregs(A1, [0, 1, 2, 3, 4, 5, 6, 7, 16]),
+    A3 = xa_a64ae_zero_gprs([1, 2, 3, 4, 5, 6, 15], A2),
+    lists:reverse(begin
+    _Th1_1 = A3,
+    _Th2_1 = xa_a64_c3('cmp-i', 0, 0, _Th1_1),
+    _Th3_1 = xa_a64_c4(movz, 0, 1, 0, _Th2_1),
+    xa_a64_c1(ret, _Th3_1)
+end).
+
+%% Emit initial 4-block splats `[sp+0..255]` from `x15` = `ctx` with arbitrary 32-bit `ctr` at `ctx+16`.
+% local
+xa_a64ccx_setup4(Acc) ->
+    A0 = xa_a64cc_sigma(Acc, [1634760805, 857760878, 2036477234, 1797285236], 0),
+    A1 = xa_a64cc_splat_words(al_cons(['ldr-x', 10, 15, 0], A0), 10, 0, 8, 64),
+    A2 = begin
+        _Th1 = A1,
+        _Th2 = xa_a64_c4('ldr-w', 9, 15, 16, _Th1),
+        _Th3 = xa_a64_c4('v-dup-gpr', s4, 16, 9, _Th2),
+        _Th4 = xa_a64_c4('add-i', 10, 9, 1, _Th3),
+        _Th5 = xa_a64_c4('v-ins-s', 16, 10, 1, _Th4),
+        _Th6 = xa_a64_c4('add-i', 10, 9, 2, _Th5),
+        _Th7 = xa_a64_c4('v-ins-s', 16, 10, 2, _Th6),
+        _Th8 = xa_a64_c4('add-i', 10, 9, 3, _Th7),
+        _Th9 = xa_a64_c4('v-ins-s', 16, 10, 3, _Th8),
+        xa_a64_c4('str-q', 16, 31, 192, _Th9)
+    end,
+    xa_a64cc_splat_words(al_cons(['ldr-x', 10, 15, 8], A2), 10, 0, 3, 208).
+
+%% Emit one 4-block NEON keystream generation into `[sp+256..511]` and advance `[sp+192]` by +4 (label `rlbl`).
+% local
+xa_a64ccx_gen4(Acc, Rlbl) ->
+    A0 = xa_a64cc_words(Acc, 0, nil),
+    A1 = xa_a64cc_dround(
+        begin
+            _Th1 = A0,
+            _Th2 = xa_a64_c4(movz, 14, 10, 0, _Th1),
+            xa_a64_c2(lbl, Rlbl, _Th2)
+        end
+    ),
+    A2 = xa_a64cc_words(
+        begin
+            _Th1_1 = A1,
+            _Th2_1 = xa_a64_c4('sub-i', 14, 14, 1, _Th1_1),
+            xa_a64_c3(cbnz, 14, Rlbl, _Th2_1)
+        end,
+        0,
+        true
+    ),
+    _Th1_2 = xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(xa_a64cc_out_group(A2, 0), 1), 2), 3),
+    _Th2_2 = xa_a64_c4(movz, 14, 4, 0, _Th1_2),
+    _Th3 = xa_a64_c4('v-dup-gpr', s4, 16, 14, _Th2_2),
+    _Th4 = xa_a64_c4('ldr-q', 17, 31, 192, _Th3),
+    _Th5 = xa_a64_c5('v-add', s4, 17, 17, 16, _Th4),
+    xa_a64_c4('str-q', 17, 31, 192, _Th5).
+
+%% Wipe 512-byte frame `[sp + 0..511]` two Q-vectors at a time using zero `v0`.
+% local
+xa_a64ccx_wipe512(Acc, I) ->
+    case (I >= 32) of
+        true -> Acc;
+        false -> xa_a64ccx_wipe512(al_cons(['stp-q-off', 0, 0, 31, I], Acc), (I + 2))
+    end.
+
+%% Emit the 4-block NEON path (`len >= 256 B`) of `rt_aead_chacha20_xor_hw`.
+% local
+xa_a64ccx_bulk4(Acc) ->
+    A0 = begin
+        _Th1 = Acc,
+        _Th2 = xa_a64_c2(lbl, ".La_ccx_b4", _Th1),
+        _Th3 = xa_a64_c4('sub-i', 31, 31, 64, _Th2),
+        _Th4 = xa_a64_c5('stp-d-off', 8, 9, 31, 0, _Th3),
+        _Th5 = xa_a64_c5('stp-d-off', 10, 11, 31, 2, _Th4),
+        _Th6 = xa_a64_c5('stp-d-off', 12, 13, 31, 4, _Th5),
+        _Th7 = xa_a64_c5('stp-d-off', 14, 15, 31, 6, _Th6),
+        xa_a64_c4('sub-i', 31, 31, 512, _Th7)
+    end,
+    A1 = begin
+        _Th1_1 = xa_a64ccx_setup4(A0),
+        _Th2_1 = xa_a64_c4('ldr-x', 0, 15, 24, _Th1_1),
+        _Th3_1 = xa_a64_c4('ldr-x', 1, 15, 40, _Th2_1),
+        _Th4_1 = xa_a64_c4('ldr-x', 2, 15, 32, _Th3_1),
+        _Th5_1 = xa_a64_c2(lbl, ".La_ccx_4lp", _Th4_1),
+        _Th6_1 = xa_a64_c3('cmp-i', 2, 256, _Th5_1),
+        xa_a64_c3(bcond, "lo", ".La_ccx_4rem", _Th6_1)
+    end,
+    A2 = begin
+        _Th1_2 = xa_a64ccx_gen4(A1, ".La_ccx_4r1"),
+        _Th2_2 = xa_a64_c4(movz, 3, 256, 0, _Th1_2),
+        _Th3_2 = xa_a64_c2(lbl, ".La_ccx_4x", _Th2_2),
+        _Th4_2 = xa_a64_c4('ldr-q', 24, 0, 0, _Th3_2),
+        _Th5_2 = xa_a64_c4('add-i', 0, 0, 16, _Th4_2),
+        _Th6_2 = xa_a64_c5(ubfm, 17, 3, 0, 8, _Th5_2),
+        _Th7_1 = xa_a64_c5('ldr-rq', 25, 31, 17, 0, _Th6_2),
+        _Th8 = xa_a64_c4('v-eor', 25, 25, 24, _Th7_1),
+        _Th9 = xa_a64_c4('str-q', 25, 1, 0, _Th8),
+        _Th10 = xa_a64_c4('add-i', 1, 1, 16, _Th9),
+        _Th11 = xa_a64_c4('add-i', 3, 3, 16, _Th10),
+        _Th12 = xa_a64_c3('cmp-i', 3, 512, _Th11),
+        _Th13 = xa_a64_c3(bcond, "lo", ".La_ccx_4x", _Th12),
+        _Th14 = xa_a64_c4('sub-i', 2, 2, 256, _Th13),
+        _Th15 = xa_a64_c2(b, ".La_ccx_4lp", _Th14),
+        _Th16 = xa_a64_c2(lbl, ".La_ccx_4rem", _Th15),
+        xa_a64_c3(cbz, 2, ".La_ccx_4wipe", _Th16)
+    end,
+    A3 = begin
+        _Th1_3 = xa_a64ccx_gen4(A2, ".La_ccx_4r2"),
+        _Th2_3 = xa_a64_c4(movz, 3, 256, 0, _Th1_3),
+        _Th3_3 = xa_a64_c2(lbl, ".La_ccx_4t16", _Th2_3),
+        _Th4_3 = xa_a64_c3('cmp-i', 2, 16, _Th3_3),
+        _Th5_3 = xa_a64_c3(bcond, "lo", ".La_ccx_4t1", _Th4_3),
+        _Th6_3 = xa_a64_c4('ldr-q', 24, 0, 0, _Th5_3),
+        _Th7_2 = xa_a64_c4('add-i', 0, 0, 16, _Th6_3),
+        _Th8_1 = xa_a64_c4('sub-i', 2, 2, 16, _Th7_2),
+        _Th9_1 = xa_a64_c5(ubfm, 17, 3, 0, 8, _Th8_1),
+        _Th10_1 = xa_a64_c5('ldr-rq', 25, 31, 17, 0, _Th9_1),
+        _Th11_1 = xa_a64_c4('v-eor', 25, 25, 24, _Th10_1),
+        _Th12_1 = xa_a64_c4('str-q', 25, 1, 0, _Th11_1),
+        _Th13_1 = xa_a64_c4('add-i', 1, 1, 16, _Th12_1),
+        _Th14_1 = xa_a64_c4('add-i', 3, 3, 16, _Th13_1),
+        _Th15_1 = xa_a64_c2(b, ".La_ccx_4t16", _Th14_1),
+        _Th16_1 = xa_a64_c2(lbl, ".La_ccx_4t1", _Th15_1),
+        _Th17 = xa_a64_c3(cbz, 2, ".La_ccx_4wipe", _Th16_1),
+        _Th18 = xa_a64_c4(movz, 16, 0, 0, _Th17),
+        _Th19 = xa_a64_c2(lbl, ".La_ccx_4tb", _Th18),
+        _Th20 = xa_a64_c5('ldr-rb', 6, 0, 16, 0, _Th19),
+        _Th21 = xa_a64_c4('add-r', 17, 3, 16, _Th20),
+        _Th22 = xa_a64_c5(ubfm, 17, 17, 0, 8, _Th21),
+        _Th23 = xa_a64_c5('ldr-rb', 7, 31, 17, 0, _Th22),
+        _Th24 = xa_a64_c4('eor-r', 7, 7, 6, _Th23),
+        _Th25 = xa_a64_c5('str-rb', 7, 1, 16, 0, _Th24),
+        _Th26 = xa_a64_c4('add-i', 16, 16, 1, _Th25),
+        _Th27 = xa_a64_c3('cmp-r', 16, 2, _Th26),
+        xa_a64_c3(bcond, "lo", ".La_ccx_4tb", _Th27)
+    end,
+    A4 = begin
+        _Th1_4 = xa_a64ccx_wipe512(xa_a64ae_wipe_all_vregs(al_cons([lbl, ".La_ccx_4wipe"], A3)), 0),
+        _Th2_4 = xa_a64_c4('add-i', 31, 31, 512, _Th1_4),
+        _Th3_4 = xa_a64_c5('ldp-d-off', 8, 9, 31, 0, _Th2_4),
+        _Th4_4 = xa_a64_c5('ldp-d-off', 10, 11, 31, 2, _Th3_4),
+        _Th5_4 = xa_a64_c5('ldp-d-off', 12, 13, 31, 4, _Th4_4),
+        _Th6_4 = xa_a64_c5('ldp-d-off', 14, 15, 31, 6, _Th5_4),
+        _Th7_3 = xa_a64_c5('stp-q-off', 0, 0, 31, 0, _Th6_4),
+        _Th8_2 = xa_a64_c5('stp-q-off', 0, 0, 31, 2, _Th7_3),
+        xa_a64_c4('add-i', 31, 31, 64, _Th8_2)
+    end,
+    _Th1_5 = xa_a64ae_zero_gprs([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], A4),
+    _Th2_5 = xa_a64_c3('cmp-i', 0, 0, _Th1_5),
+    _Th3_5 = xa_a64_c4(movz, 0, 1, 0, _Th2_5),
+    xa_a64_c1(ret, _Th3_5).
+
+%% Emit NEON `rt_aead_chacha20_xor_hw(x0 = ctx {key, nonce, ctr_u32, in, len, out, hw_flags}) -> x0 = 1`.
+%% Uses 4-block NEON for `>= 256 B` and 1-block NEON (no `d8..d15` spills) for `< 256 B`; full wipe on exit.
+% local
+xa_a64cc_xor_ir(Lbl) ->
+    A0 = begin
+        _Th1 = [[lbl, Lbl]],
+        _Th2 = xa_a64_c3('mov-rr', 15, 0, _Th1),
+        _Th3 = xa_a64_c4('ldr-x', 2, 15, 32, _Th2),
+        _Th4 = xa_a64_c3(cbz, 2, ".La_ccx_ret1", _Th3),
+        _Th5 = xa_a64_c3('cmp-i', 2, 256, _Th4),
+        _Th6 = xa_a64_c3(bcond, "hs", ".La_ccx_b4", _Th5),
+        xa_a64_c4('sub-i', 31, 31, 64, _Th6)
+    end,
+    A1 = begin
+        _Th1_1 = xa_a64cc1_load_init(A0),
+        _Th2_1 = xa_a64_c2('v-movi0', 17, _Th1_1),
+        _Th3_1 = xa_a64_c4(movz, 3, 1, 0, _Th2_1),
+        _Th4_1 = xa_a64_c4('v-ins-s', 17, 3, 0, _Th3_1),
+        _Th5_1 = xa_a64_c4('ldr-x', 0, 15, 24, _Th4_1),
+        _Th6_1 = xa_a64_c4('ldr-x', 1, 15, 40, _Th5_1),
+        _Th7 = xa_a64_c4('ldr-x', 2, 15, 32, _Th6_1),
+        _Th8 = xa_a64_c2(lbl, ".La_ccx_s64", _Th7),
+        _Th9 = xa_a64_c3('cmp-i', 2, 64, _Th8),
+        xa_a64_c3(bcond, "lo", ".La_ccx_srem", _Th9)
+    end,
+    A2 = begin
+        _Th1_2 = xa_a64cc1_run(A1, ".La_ccx_sr1"),
+        _Th2_2 = xa_a64_c4('ldr-q', 18, 0, 0, _Th1_2),
+        _Th3_2 = xa_a64_c4('ldr-q', 19, 0, 16, _Th2_2),
+        _Th4_2 = xa_a64_c4('ldr-q', 20, 0, 32, _Th3_2),
+        _Th5_2 = xa_a64_c4('ldr-q', 21, 0, 48, _Th4_2),
+        _Th6_2 = xa_a64_c4('v-eor', 0, 0, 18, _Th5_2),
+        _Th7_1 = xa_a64_c4('v-eor', 1, 1, 19, _Th6_2),
+        _Th8_1 = xa_a64_c4('v-eor', 2, 2, 20, _Th7_1),
+        _Th9_1 = xa_a64_c4('v-eor', 3, 3, 21, _Th8_1),
+        _Th10 = xa_a64_c4('str-q', 0, 1, 0, _Th9_1),
+        _Th11 = xa_a64_c4('str-q', 1, 1, 16, _Th10),
+        _Th12 = xa_a64_c4('str-q', 2, 1, 32, _Th11),
+        _Th13 = xa_a64_c4('str-q', 3, 1, 48, _Th12),
+        _Th14 = xa_a64_c5('v-add', s4, 7, 7, 17, _Th13),
+        _Th15 = xa_a64_c4('add-i', 0, 0, 64, _Th14),
+        _Th16 = xa_a64_c4('add-i', 1, 1, 64, _Th15),
+        _Th17 = xa_a64_c4('sub-i', 2, 2, 64, _Th16),
+        _Th18 = xa_a64_c2(b, ".La_ccx_s64", _Th17),
+        _Th19 = xa_a64_c2(lbl, ".La_ccx_srem", _Th18),
+        xa_a64_c3(cbz, 2, ".La_ccx_swipe", _Th19)
+    end,
+    A3 = begin
+        _Th1_3 = xa_a64cc1_run(A2, ".La_ccx_sr2"),
+        _Th2_3 = xa_a64_c4('str-q', 0, 31, 0, _Th1_3),
+        _Th3_3 = xa_a64_c4('str-q', 1, 31, 16, _Th2_3),
+        _Th4_3 = xa_a64_c4('str-q', 2, 31, 32, _Th3_3),
+        _Th5_3 = xa_a64_c4('str-q', 3, 31, 48, _Th4_3),
+        _Th6_3 = xa_a64_c4(movz, 4, 0, 0, _Th5_3),
+        _Th7_2 = xa_a64_c2(lbl, ".La_ccx_sb", _Th6_3),
+        _Th8_2 = xa_a64_c5('ldr-rb', 5, 0, 4, 0, _Th7_2),
+        _Th9_2 = xa_a64_c5('ldr-rb', 6, 31, 4, 0, _Th8_2),
+        _Th10_1 = xa_a64_c4('eor-r', 5, 5, 6, _Th9_2),
+        _Th11_1 = xa_a64_c5('str-rb', 5, 1, 4, 0, _Th10_1),
+        _Th12_1 = xa_a64_c4('add-i', 4, 4, 1, _Th11_1),
+        _Th13_1 = xa_a64_c3('cmp-r', 4, 2, _Th12_1),
+        xa_a64_c3(bcond, "lo", ".La_ccx_sb", _Th13_1)
+    end,
+    A4 = begin
+        _Th1_4 = xa_a64ae_zero_vregs(
+            al_cons([lbl, ".La_ccx_swipe"], A3),
+            [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21]
+        ),
+        _Th2_4 = xa_a64_c5('stp-q-off', 0, 0, 31, 0, _Th1_4),
+        _Th3_4 = xa_a64_c5('stp-q-off', 0, 0, 31, 2, _Th2_4),
+        xa_a64_c4('add-i', 31, 31, 64, _Th3_4)
+    end,
+    A5 = begin
+        _Th1_5 = xa_a64ae_zero_gprs([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], A4),
+        _Th2_5 = xa_a64_c2(lbl, ".La_ccx_ret1", _Th1_5),
+        _Th3_5 = xa_a64_c3('cmp-i', 0, 0, _Th2_5),
+        _Th4_4 = xa_a64_c4(movz, 0, 1, 0, _Th3_5),
+        xa_a64_c1(ret, _Th4_4)
+    end,
+    lists:reverse(xa_a64ccx_bulk4(A5)).
 
 %% Rotating working-state register roles (i0 i1 i2 i3 i4) of double round `d` (period 5).
 % local
@@ -1493,18 +1858,18 @@ xa_a64ae_sha512_dround(Acc, D) ->
     Su = (D < 32),
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons(['ldr-q', 16, 4, (16 * D)], _Th1),
-        _Th3 = al_cons(['v-add', d2, 5, 16, W0], _Th2),
-        _Th4 = al_cons(['v-ext', 6, I2, I3, 8], _Th3),
-        _Th5 = al_cons(['v-ext', 5, 5, 5, 8], _Th4),
-        _Th6 = al_cons(['v-ext', 7, I1, I2, 8], _Th5),
-        al_cons(['v-add', d2, I3, I3, 5], _Th6)
+        _Th2 = xa_a64_c4('ldr-q', 16, 4, (16 * D), _Th1),
+        _Th3 = xa_a64_c5('v-add', d2, 5, 16, W0, _Th2),
+        _Th4 = xa_a64_c5('v-ext', 6, I2, I3, 8, _Th3),
+        _Th5 = xa_a64_c5('v-ext', 5, 5, 5, 8, _Th4),
+        _Th6 = xa_a64_c5('v-ext', 7, I1, I2, 8, _Th5),
+        xa_a64_c5('v-add', d2, I3, I3, 5, _Th6)
     end,
     A1 = case al_truthy(Su) of
         true ->
             _Th1_1 = A0,
-            _Th2_1 = al_cons(['v-ext', 5, W3, W4, 8], _Th1_1),
-            al_cons(['v-sha512su0', W0, W1], _Th2_1);
+            _Th2_1 = xa_a64_c5('v-ext', 5, W3, W4, 8, _Th1_1),
+            xa_a64_c3('v-sha512su0', W0, W1, _Th2_1);
         false -> A0
     end,
     A2 = al_cons(['v-sha512h', I3, 6, 7], A1),
@@ -1513,8 +1878,8 @@ xa_a64ae_sha512_dround(Acc, D) ->
         false -> A2
     end,
     _Th1_2 = A3,
-    _Th2_2 = al_cons(['v-add', d2, I4, I1, I3], _Th1_2),
-    al_cons(['v-sha512h2', I3, I1, I0], _Th2_2).
+    _Th2_2 = xa_a64_c5('v-add', d2, I4, I1, I3, _Th1_2),
+    xa_a64_c4('v-sha512h2', I3, I1, I0, _Th2_2).
 
 %% Emit double rounds d..39.
 % local
@@ -1533,8 +1898,8 @@ xa_a64ae_load_wq(Acc, I) ->
             xa_a64ae_load_wq(
                 begin
                     _Th1 = Acc,
-                    _Th2 = al_cons(['ldr-q', (24 + I), 1, (16 * I)], _Th1),
-                    al_cons(['v-rev64', (24 + I), (24 + I)], _Th2)
+                    _Th2 = xa_a64_c4('ldr-q', (24 + I), 1, (16 * I), _Th1),
+                    xa_a64_c3('v-rev64', (24 + I), (24 + I), _Th2)
                 end,
                 (I + 1)
             )
@@ -1553,42 +1918,42 @@ xa_a64ae_zero_vregs(Acc, Regs) ->
 xa_a64ae_sha512_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
-        _Th2 = al_cons(['ldr-q', 20, 0, 0], _Th1),
-        _Th3 = al_cons(['ldr-q', 21, 0, 16], _Th2),
-        _Th4 = al_cons(['ldr-q', 22, 0, 32], _Th3),
-        _Th5 = al_cons(['ldr-q', 23, 0, 48], _Th4),
-        _Th6 = al_cons(['mov-rr', 4, 3], _Th5),
-        al_cons([lbl, ".La_sha512_blk"], _Th6)
+        _Th2 = xa_a64_c4('ldr-q', 20, 0, 0, _Th1),
+        _Th3 = xa_a64_c4('ldr-q', 21, 0, 16, _Th2),
+        _Th4 = xa_a64_c4('ldr-q', 22, 0, 32, _Th3),
+        _Th5 = xa_a64_c4('ldr-q', 23, 0, 48, _Th4),
+        _Th6 = xa_a64_c3('mov-rr', 4, 3, _Th5),
+        xa_a64_c2(lbl, ".La_sha512_blk", _Th6)
     end,
     A1 = xa_a64ae_load_wq(A0, 0),
     A2 = begin
         _Th1_1 = A1,
-        _Th2_1 = al_cons(['add-i', 1, 1, 128], _Th1_1),
-        _Th3_1 = al_cons(['v-mov', 0, 20], _Th2_1),
-        _Th4_1 = al_cons(['v-mov', 1, 21], _Th3_1),
-        _Th5_1 = al_cons(['v-mov', 2, 22], _Th4_1),
-        al_cons(['v-mov', 3, 23], _Th5_1)
+        _Th2_1 = xa_a64_c4('add-i', 1, 1, 128, _Th1_1),
+        _Th3_1 = xa_a64_c3('v-mov', 0, 20, _Th2_1),
+        _Th4_1 = xa_a64_c3('v-mov', 1, 21, _Th3_1),
+        _Th5_1 = xa_a64_c3('v-mov', 2, 22, _Th4_1),
+        xa_a64_c3('v-mov', 3, 23, _Th5_1)
     end,
     A3 = begin
         _Th1_2 = xa_a64ae_sha512_drounds(A2, 0),
-        _Th2_2 = al_cons(['v-add', d2, 20, 20, 0], _Th1_2),
-        _Th3_2 = al_cons(['v-add', d2, 21, 21, 1], _Th2_2),
-        _Th4_2 = al_cons(['v-add', d2, 22, 22, 2], _Th3_2),
-        _Th5_2 = al_cons(['v-add', d2, 23, 23, 3], _Th4_2),
-        _Th6_1 = al_cons(['sub-i', 2, 2, 1], _Th5_2),
-        _Th7 = al_cons([cbnz, 2, ".La_sha512_blk"], _Th6_1),
-        _Th8 = al_cons(['str-q', 20, 0, 0], _Th7),
-        _Th9 = al_cons(['str-q', 21, 0, 16], _Th8),
-        _Th10 = al_cons(['str-q', 22, 0, 32], _Th9),
-        al_cons(['str-q', 23, 0, 48], _Th10)
+        _Th2_2 = xa_a64_c5('v-add', d2, 20, 20, 0, _Th1_2),
+        _Th3_2 = xa_a64_c5('v-add', d2, 21, 21, 1, _Th2_2),
+        _Th4_2 = xa_a64_c5('v-add', d2, 22, 22, 2, _Th3_2),
+        _Th5_2 = xa_a64_c5('v-add', d2, 23, 23, 3, _Th4_2),
+        _Th6_1 = xa_a64_c4('sub-i', 2, 2, 1, _Th5_2),
+        _Th7 = xa_a64_c3(cbnz, 2, ".La_sha512_blk", _Th6_1),
+        _Th8 = xa_a64_c4('str-q', 20, 0, 0, _Th7),
+        _Th9 = xa_a64_c4('str-q', 21, 0, 16, _Th8),
+        _Th10 = xa_a64_c4('str-q', 22, 0, 32, _Th9),
+        xa_a64_c4('str-q', 23, 0, 48, _Th10)
     end,
     lists:reverse(begin
     _Th1_3 = xa_a64ae_zero_vregs(
         A3,
         [0, 1, 2, 3, 4, 5, 6, 7, 16, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
     ),
-    _Th2_3 = al_cons([movz, 0, 1, 0], _Th1_3),
-    al_cons([ret], _Th2_3)
+    _Th2_3 = xa_a64_c4(movz, 0, 1, 0, _Th1_3),
+    xa_a64_c1(ret, _Th2_3)
 end).
 
 %% Add flags for each required AT_HWCAP bit, stopping at the first missing bit.
@@ -1618,42 +1983,42 @@ xa_a64ae_cap_probe(Lbl, Env, Caps) ->
     RetLbl = (P ++ "_ret"),
     lists:reverse(begin
     _Th1 = A0,
-    _Th2 = al_cons(['adr-lbl', 9, "rt_cli_envp"], _Th1),
-    _Th3 = al_cons(['ldr-x', 9, 9, 0], _Th2),
-    _Th4 = al_cons(['mov-rr', 11, 0], _Th3),
-    _Th5 = al_cons([movz, 0, 1, 0], _Th4),
-    _Th6 = al_cons([cbnz, 9, EnvLbl], _Th5),
-    _Th7 = al_cons([cbz, 11, RetLbl], _Th6),
-    _Th8 = al_cons([ubfm, 11, 11, 1, 63], _Th7),
-    _Th9 = al_cons([b, CapLbl], _Th8),
-    _Th10 = al_cons([lbl, EnvLbl], _Th9),
-    _Th11 = al_cons(['ldr-x', 10, 9, 0], _Th10),
-    _Th12 = al_cons(['add-i', 9, 9, 8], _Th11),
-    _Th13 = al_cons([cbz, 10, AuxLbl], _Th12),
-    _Th14 = al_cons([movz, 11, 0, 0], _Th13),
-    _Th15 = al_cons([lbl, CmpLbl], _Th14),
-    _Th16 = al_cons(['ldr-b', 12, 10, 0], _Th15),
-    _Th17 = al_cons(['ldr-rb', 13, 31, 11, 0], _Th16),
-    _Th18 = al_cons(['cmp-r', 12, 13], _Th17),
-    _Th19 = al_cons([bcond, "ne", EnvLbl], _Th18),
-    _Th20 = al_cons([cbz, 13, RetLbl], _Th19),
-    _Th21 = al_cons(['add-i', 10, 10, 1], _Th20),
-    _Th22 = al_cons(['add-i', 11, 11, 1], _Th21),
-    _Th23 = al_cons(['cmp-i', 11, (1 + al_len(Env))], _Th22),
-    _Th24 = al_cons([bcond, "lo", CmpLbl], _Th23),
-    _Th25 = al_cons([b, RetLbl], _Th24),
-    _Th26 = al_cons([lbl, AuxLbl], _Th25),
-    _Th27 = al_cons(['ldr-x', 10, 9, 0], _Th26),
-    _Th28 = al_cons(['ldr-x', 11, 9, 8], _Th27),
-    _Th29 = al_cons(['add-i', 9, 9, 16], _Th28),
-    _Th30 = al_cons([cbz, 10, RetLbl], _Th29),
-    _Th31 = al_cons(['cmp-i', 10, 16], _Th30),
-    _Th32 = al_cons([bcond, "ne", AuxLbl], _Th31),
-    _Th33 = al_cons([lbl, CapLbl], _Th32),
+    _Th2 = xa_a64_c3('adr-lbl', 9, "rt_cli_envp", _Th1),
+    _Th3 = xa_a64_c4('ldr-x', 9, 9, 0, _Th2),
+    _Th4 = xa_a64_c3('mov-rr', 11, 0, _Th3),
+    _Th5 = xa_a64_c4(movz, 0, 1, 0, _Th4),
+    _Th6 = xa_a64_c3(cbnz, 9, EnvLbl, _Th5),
+    _Th7 = xa_a64_c3(cbz, 11, RetLbl, _Th6),
+    _Th8 = xa_a64_c5(ubfm, 11, 11, 1, 63, _Th7),
+    _Th9 = xa_a64_c2(b, CapLbl, _Th8),
+    _Th10 = xa_a64_c2(lbl, EnvLbl, _Th9),
+    _Th11 = xa_a64_c4('ldr-x', 10, 9, 0, _Th10),
+    _Th12 = xa_a64_c4('add-i', 9, 9, 8, _Th11),
+    _Th13 = xa_a64_c3(cbz, 10, AuxLbl, _Th12),
+    _Th14 = xa_a64_c4(movz, 11, 0, 0, _Th13),
+    _Th15 = xa_a64_c2(lbl, CmpLbl, _Th14),
+    _Th16 = xa_a64_c4('ldr-b', 12, 10, 0, _Th15),
+    _Th17 = xa_a64_c5('ldr-rb', 13, 31, 11, 0, _Th16),
+    _Th18 = xa_a64_c3('cmp-r', 12, 13, _Th17),
+    _Th19 = xa_a64_c3(bcond, "ne", EnvLbl, _Th18),
+    _Th20 = xa_a64_c3(cbz, 13, RetLbl, _Th19),
+    _Th21 = xa_a64_c4('add-i', 10, 10, 1, _Th20),
+    _Th22 = xa_a64_c4('add-i', 11, 11, 1, _Th21),
+    _Th23 = xa_a64_c3('cmp-i', 11, (1 + al_len(Env)), _Th22),
+    _Th24 = xa_a64_c3(bcond, "lo", CmpLbl, _Th23),
+    _Th25 = xa_a64_c2(b, RetLbl, _Th24),
+    _Th26 = xa_a64_c2(lbl, AuxLbl, _Th25),
+    _Th27 = xa_a64_c4('ldr-x', 10, 9, 0, _Th26),
+    _Th28 = xa_a64_c4('ldr-x', 11, 9, 8, _Th27),
+    _Th29 = xa_a64_c4('add-i', 9, 9, 16, _Th28),
+    _Th30 = xa_a64_c3(cbz, 10, RetLbl, _Th29),
+    _Th31 = xa_a64_c3('cmp-i', 10, 16, _Th30),
+    _Th32 = xa_a64_c3(bcond, "ne", AuxLbl, _Th31),
+    _Th33 = xa_a64_c2(lbl, CapLbl, _Th32),
     _Th34 = xa_a64ae_cap_flags(Caps, RetLbl, _Th33),
-    _Th35 = al_cons([lbl, RetLbl], _Th34),
-    _Th36 = al_cons(['add-i', 31, 31, 32], _Th35),
-    al_cons([ret], _Th36)
+    _Th35 = xa_a64_c2(lbl, RetLbl, _Th34),
+    _Th36 = xa_a64_c4('add-i', 31, 31, 32, _Th35),
+    xa_a64_c1(ret, _Th36)
 end).
 
 %% Load or store the 25 lanes as individual 64-bit words, without reaching past the 200-byte state.
@@ -1674,8 +2039,8 @@ xa_a64kk_parity(Acc, X) ->
             xa_a64kk_parity(
                 begin
                     _Th1 = Acc,
-                    _Th2 = al_cons(['v-eor3', C, X, (X + 5), (X + 10)], _Th1),
-                    al_cons(['v-eor3', C, C, (X + 15), (X + 20)], _Th2)
+                    _Th2 = xa_a64_c5('v-eor3', C, X, (X + 5), (X + 10), _Th1),
+                    xa_a64_c5('v-eor3', C, C, (X + 15), (X + 20), _Th2)
                 end,
                 (X + 1)
             )
@@ -1731,8 +2096,8 @@ xa_a64kk_chi(Acc, I) ->
             A0 = case (X == 0) of
                 true ->
                     _Th1 = Acc,
-                    _Th2 = al_cons(['v-mov', 25, I], _Th1),
-                    al_cons(['v-mov', 26, (I + 1)], _Th2);
+                    _Th2 = xa_a64_c3('v-mov', 25, I, _Th1),
+                    xa_a64_c3('v-mov', 26, (I + 1), _Th2);
                 false -> Acc
             end,
             B1 = case (X == 4) of
@@ -1754,54 +2119,54 @@ xa_a64kk_chi(Acc, I) ->
 xa_a64kk_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
-        _Th2 = al_cons(['sub-i', 31, 31, 64], _Th1),
-        _Th3 = al_cons(['stp-d-off', 8, 9, 31, 0], _Th2),
-        _Th4 = al_cons(['stp-d-off', 10, 11, 31, 2], _Th3),
-        _Th5 = al_cons(['stp-d-off', 12, 13, 31, 4], _Th4),
-        al_cons(['stp-d-off', 14, 15, 31, 6], _Th5)
+        _Th2 = xa_a64_c4('sub-i', 31, 31, 64, _Th1),
+        _Th3 = xa_a64_c5('stp-d-off', 8, 9, 31, 0, _Th2),
+        _Th4 = xa_a64_c5('stp-d-off', 10, 11, 31, 2, _Th3),
+        _Th5 = xa_a64_c5('stp-d-off', 12, 13, 31, 4, _Th4),
+        xa_a64_c5('stp-d-off', 14, 15, 31, 6, _Th5)
     end,
     A1 = begin
         _Th1_1 = xa_a64kk_lanes(A0, 'ldr-d', 0),
-        _Th2_1 = al_cons([movz, 2, 24, 0], _Th1_1),
-        _Th3_1 = al_cons(['v-movi0', 31], _Th2_1),
-        al_cons([lbl, ".La_keccak_round"], _Th3_1)
+        _Th2_1 = xa_a64_c4(movz, 2, 24, 0, _Th1_1),
+        _Th3_1 = xa_a64_c2('v-movi0', 31, _Th2_1),
+        xa_a64_c2(lbl, ".La_keccak_round", _Th3_1)
     end,
     A2 = al_cons(['v-mov', 30, 1], xa_a64kk_theta(xa_a64kk_parity(A1, 0), 0)),
     A3 = begin
         _Th1_2 = xa_a64kk_chi(xa_a64kk_rhopi(A2, 1, xa_air_rt_w1d_kk_rho()), 0),
-        _Th2_2 = al_cons(['ldr-d', 30, 1, 0], _Th1_2),
-        _Th3_2 = al_cons(['v-eor', 0, 0, 30], _Th2_2),
-        _Th4_1 = al_cons(['add-i', 1, 1, 8], _Th3_2),
-        _Th5_1 = al_cons(['sub-i', 2, 2, 1], _Th4_1),
-        al_cons([cbnz, 2, ".La_keccak_round"], _Th5_1)
+        _Th2_2 = xa_a64_c4('ldr-d', 30, 1, 0, _Th1_2),
+        _Th3_2 = xa_a64_c4('v-eor', 0, 0, 30, _Th2_2),
+        _Th4_1 = xa_a64_c4('add-i', 1, 1, 8, _Th3_2),
+        _Th5_1 = xa_a64_c4('sub-i', 2, 2, 1, _Th4_1),
+        xa_a64_c3(cbnz, 2, ".La_keccak_round", _Th5_1)
     end,
     lists:reverse(begin
     _Th1_3 = xa_a64ae_wipe_all_vregs(xa_a64kk_lanes(A3, 'str-d', 0)),
-    _Th2_3 = al_cons(['ldp-d-off', 8, 9, 31, 0], _Th1_3),
-    _Th3_3 = al_cons(['ldp-d-off', 10, 11, 31, 2], _Th2_3),
-    _Th4_2 = al_cons(['ldp-d-off', 12, 13, 31, 4], _Th3_3),
-    _Th5_2 = al_cons(['ldp-d-off', 14, 15, 31, 6], _Th4_2),
-    _Th6 = al_cons(['str-q', 0, 31, 0], _Th5_2),
-    _Th7 = al_cons(['str-q', 0, 31, 16], _Th6),
-    _Th8 = al_cons(['str-q', 0, 31, 32], _Th7),
-    _Th9 = al_cons(['str-q', 0, 31, 48], _Th8),
-    _Th10 = al_cons(['add-i', 31, 31, 64], _Th9),
-    _Th11 = al_cons([movz, 0, 1, 0], _Th10),
-    al_cons([ret], _Th11)
+    _Th2_3 = xa_a64_c5('ldp-d-off', 8, 9, 31, 0, _Th1_3),
+    _Th3_3 = xa_a64_c5('ldp-d-off', 10, 11, 31, 2, _Th2_3),
+    _Th4_2 = xa_a64_c5('ldp-d-off', 12, 13, 31, 4, _Th3_3),
+    _Th5_2 = xa_a64_c5('ldp-d-off', 14, 15, 31, 6, _Th4_2),
+    _Th6 = xa_a64_c4('str-q', 0, 31, 0, _Th5_2),
+    _Th7 = xa_a64_c4('str-q', 0, 31, 16, _Th6),
+    _Th8 = xa_a64_c4('str-q', 0, 31, 32, _Th7),
+    _Th9 = xa_a64_c4('str-q', 0, 31, 48, _Th8),
+    _Th10 = xa_a64_c4('add-i', 31, 31, 64, _Th9),
+    _Th11 = xa_a64_c4(movz, 0, 1, 0, _Th10),
+    xa_a64_c1(ret, _Th11)
 end).
 
 %% Form the low 64 bits of each product from the low product and the two cross products.
 % local
 xa_a64pq_mul(D, A, B, Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons(['v-rev64-s4', 16, B], _Th1),
-    _Th3 = al_cons(['v-mul', s4, 16, A, 16], _Th2),
-    _Th4 = al_cons(['v-addp-s4', 16, 16, 16], _Th3),
-    _Th5 = al_cons(['v-uzp1-s4', 17, A, A], _Th4),
-    _Th6 = al_cons(['v-uzp1-s4', 18, B, B], _Th5),
-    _Th7 = al_cons(['v-umull-s2', D, 17, 18], _Th6),
-    _Th8 = al_cons(['v-shll-s2', 16, 16], _Th7),
-    al_cons(['v-add', d2, D, D, 16], _Th8).
+    _Th2 = xa_a64_c3('v-rev64-s4', 16, B, _Th1),
+    _Th3 = xa_a64_c5('v-mul', s4, 16, A, 16, _Th2),
+    _Th4 = xa_a64_c4('v-addp-s4', 16, 16, 16, _Th3),
+    _Th5 = xa_a64_c4('v-uzp1-s4', 17, A, A, _Th4),
+    _Th6 = xa_a64_c4('v-uzp1-s4', 18, B, B, _Th5),
+    _Th7 = xa_a64_c4('v-umull-s2', D, 17, 18, _Th6),
+    _Th8 = xa_a64_c3('v-shll-s2', 16, 16, _Th7),
+    xa_a64_c5('v-add', d2, D, D, 16, _Th8).
 
 %% Emit a signed right shift, optionally wrapping its input to a signed 61-bit fixnum first.
 % local
@@ -1809,8 +2174,8 @@ xa_a64pq_shift(D, Src, Sh, Wrap, Acc) ->
     case al_truthy(Wrap) of
         true ->
             _Th1 = Acc,
-            _Th2 = al_cons(['v-shl-d2', D, Src, 3], _Th1),
-            al_cons(['v-sshr', d2, D, D, (Sh + 3)], _Th2);
+            _Th2 = xa_a64_c4('v-shl-d2', D, Src, 3, _Th1),
+            xa_a64_c5('v-sshr', d2, D, D, (Sh + 3), _Th2);
         false -> al_cons(['v-sshr', d2, D, Src, Sh], Acc)
     end.
 
@@ -1819,14 +2184,14 @@ xa_a64pq_shift(D, Src, Sh, Wrap, Acc) ->
 xa_a64pq_mont(D, Src, Kem, Wrap, Acc) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons(['v-uzp1-s4', 16, Src, Src], _Th1),
-        al_cons(['v-mul', s2, 16, 16, 22], _Th2)
+        _Th2 = xa_a64_c4('v-uzp1-s4', 16, Src, Src, _Th1),
+        xa_a64_c5('v-mul', s2, 16, 16, 22, _Th2)
     end,
     A1 = case al_truthy(Kem) of
         true ->
             _Th1_1 = A0,
-            _Th2_1 = al_cons(['v-shl-s2', 16, 16, 16], _Th1_1),
-            al_cons(['v-sshr', s2, 16, 16, 16], _Th2_1);
+            _Th2_1 = xa_a64_c4('v-shl-s2', 16, 16, 16, _Th1_1),
+            xa_a64_c5('v-sshr', s2, 16, 16, 16, _Th2_1);
         false -> A0
     end,
     xa_a64pq_shift(
@@ -1839,8 +2204,8 @@ xa_a64pq_mont(D, Src, Kem, Wrap, Acc) ->
         Wrap,
         begin
             _Th1_2 = A1,
-            _Th2_2 = al_cons(['v-smull-s2', 16, 16, 21], _Th1_2),
-            al_cons(['v-sub', d2, D, Src, 16], _Th2_2)
+            _Th2_2 = xa_a64_c4('v-smull-s2', 16, 16, 21, _Th1_2),
+            xa_a64_c5('v-sub', d2, D, Src, 16, _Th2_2)
         end
     ).
 
@@ -1862,7 +2227,7 @@ xa_a64pq_constants(Kem, Acc) ->
     end,
     _Th1 = Acc,
     _Th2 = xa_a64pq_const(d2, 20, Q, _Th1),
-    _Th3 = al_cons(['v-dup-gpr', s2, 21, 12], _Th2),
+    _Th3 = xa_a64_c4('v-dup-gpr', s2, 21, 12, _Th2),
     _Th4 = xa_a64pq_const(
         s2,
         22,
@@ -1891,7 +2256,7 @@ xa_a64pq_reduce(D, Kem, Wrap, Acc) ->
     end,
     A1 = begin
         _Th1 = A0,
-        _Th2 = al_cons(['v-add', d2, 19, 19, 23], _Th1),
+        _Th2 = xa_a64_c5('v-add', d2, 19, 19, 23, _Th1),
         _Th3 = xa_a64pq_shift(
             19,
             19,
@@ -1903,7 +2268,7 @@ xa_a64pq_reduce(D, Kem, Wrap, Acc) ->
             _Th2
         ),
         _Th4 = xa_a64pq_mul(19, 19, 20, _Th3),
-        al_cons(['v-sub', d2, D, D, 19], _Th4)
+        xa_a64_c5('v-sub', d2, D, D, 19, _Th4)
     end,
     case al_truthy(Wrap) of
         true -> xa_a64pq_shift(D, D, 0, true, A1);
@@ -1918,7 +2283,7 @@ xa_a64pq_butterfly(P, Kem, Inv, Acc) ->
         true ->
             A0 = begin
                 _Th1 = Acc,
-                _Th2 = al_cons(['v-add', d2, 2, 0, 1], _Th1),
+                _Th2 = xa_a64_c5('v-add', d2, 2, 0, 1, _Th1),
                 _Th3 = al_cons(case al_truthy(Kem) of
     true -> ['v-sub', d2, 1, 1, 0];
     false -> ['v-sub', d2, 1, 0, 1]
@@ -1929,25 +2294,25 @@ end, _Th2),
             A1 = case al_truthy(Kem) of
                 true ->
                     _Th1_1 = A0,
-                    _Th2_1 = al_cons(['cmp-i', 3, 64], _Th1_1),
-                    _Th3_1 = al_cons([bcond, "eq", (P ++ "red")], _Th2_1),
-                    _Th4_1 = al_cons(['cmp-i', 3, 256], _Th3_1),
-                    _Th5 = al_cons([bcond, "ne", (P ++ "sum")], _Th4_1),
-                    al_cons([lbl, (P ++ "red")], _Th5);
+                    _Th2_1 = xa_a64_c3('cmp-i', 3, 64, _Th1_1),
+                    _Th3_1 = xa_a64_c3(bcond, "eq", (P ++ "red"), _Th2_1),
+                    _Th4_1 = xa_a64_c3('cmp-i', 3, 256, _Th3_1),
+                    _Th5 = xa_a64_c3(bcond, "ne", (P ++ "sum"), _Th4_1),
+                    xa_a64_c2(lbl, (P ++ "red"), _Th5);
                 false -> A0
             end,
             _Th1_2 = A1,
             _Th2_2 = xa_a64pq_reduce(2, Kem, nil, _Th1_2),
-            _Th3_2 = al_cons([lbl, (P ++ "sum")], _Th2_2),
-            al_cons(['v-mov', 0, 2], _Th3_2);
+            _Th3_2 = xa_a64_c2(lbl, (P ++ "sum"), _Th2_2),
+            xa_a64_c3('v-mov', 0, 2, _Th3_2);
         false ->
             A0_1 = begin
                 _Th1_3 = Acc,
                 _Th2_3 = xa_a64pq_mul(1, 1, 25, _Th1_3),
                 _Th3_3 = xa_a64pq_mont(1, 1, Kem, nil, _Th2_3),
-                _Th4_2 = al_cons(['v-sub', d2, 2, 0, 1], _Th3_3),
-                _Th5_1 = al_cons(['v-add', d2, 0, 0, 1], _Th4_2),
-                al_cons(['v-mov', 1, 2], _Th5_1)
+                _Th4_2 = xa_a64_c5('v-sub', d2, 2, 0, 1, _Th3_3),
+                _Th5_1 = xa_a64_c5('v-add', d2, 0, 0, 1, _Th4_2),
+                xa_a64_c3('v-mov', 1, 2, _Th5_1)
             end,
             case al_truthy(Kem) of
                 true -> A0_1;
@@ -1981,17 +2346,17 @@ end),
         true -> Acc;
         false ->
             _Th1 = Acc,
-            _Th2 = al_cons(['cmp-i', 3, 8], _Th1),
-            _Th3 = al_cons([bcond, "ne", Wide], _Th2),
-            _Th4 = al_cons([Dop, 0, 4, 0], _Th3),
-            _Th5 = al_cons([Dop, 1, 5, 0], _Th4),
-            _Th6 = al_cons([b, End], _Th5),
-            al_cons([lbl, Wide], _Th6)
+            _Th2 = xa_a64_c3('cmp-i', 3, 8, _Th1),
+            _Th3 = xa_a64_c3(bcond, "ne", Wide, _Th2),
+            _Th4 = xa_a64_c4(Dop, 0, 4, 0, _Th3),
+            _Th5 = xa_a64_c4(Dop, 1, 5, 0, _Th4),
+            _Th6 = xa_a64_c2(b, End, _Th5),
+            xa_a64_c2(lbl, Wide, _Th6)
     end,
     _Th1_1 = A0,
-    _Th2_1 = al_cons([Qop, 0, 4, 0], _Th1_1),
-    _Th3_1 = al_cons([Qop, 1, 5, 0], _Th2_1),
-    al_cons([lbl, End], _Th3_1).
+    _Th2_1 = xa_a64_c4(Qop, 0, 4, 0, _Th1_1),
+    _Th3_1 = xa_a64_c4(Qop, 1, 5, 0, _Th2_1),
+    xa_a64_c2(lbl, End, _Th3_1).
 
 %% Emit the public layer, block and butterfly loops for one transform.
 %% x3 is step in bytes, x4/x5 walk each block, x6 is the lower half's end and x9 walks zetas.
@@ -1999,20 +2364,21 @@ end),
 xa_a64pq_ntt_layers(P, Kem, Inv, Acc) ->
     A0 = begin
         _Th1 = Acc,
-        _Th2 = al_cons(['add-i', 7, 0, 2048], _Th1),
-        _Th3 = al_cons([
-    movz,
-    3,
-    case al_truthy(Inv) of
-        true ->
-            case al_truthy(Kem) of
-                true -> 16;
-                false -> 8
-            end;
-        false -> 1024
-    end,
-    0
-], _Th2),
+        _Th2 = xa_a64_c4('add-i', 7, 0, 2048, _Th1),
+        _Th3 = xa_a64_c4(
+            movz,
+            3,
+            case al_truthy(Inv) of
+                true ->
+                    case al_truthy(Kem) of
+                        true -> 16;
+                        false -> 8
+                    end;
+                false -> 1024
+            end,
+            0,
+            _Th2
+        ),
         _Th4 = al_cons(case al_truthy(Inv) of
     true ->
         [
@@ -2026,18 +2392,18 @@ xa_a64pq_ntt_layers(P, Kem, Inv, Acc) ->
         ];
     false -> ['add-i', 9, 2, 4]
 end, _Th3),
-        _Th5 = al_cons([lbl, (P ++ "layer")], _Th4),
-        _Th6 = al_cons(['mov-rr', 4, 0], _Th5),
-        al_cons([movz, 11, 16, 0], _Th6)
+        _Th5 = xa_a64_c2(lbl, (P ++ "layer"), _Th4),
+        _Th6 = xa_a64_c3('mov-rr', 4, 0, _Th5),
+        xa_a64_c4(movz, 11, 16, 0, _Th6)
     end,
     A1 = case al_truthy(Kem) of
         true -> A0;
         false ->
             _Th1_1 = A0,
-            _Th2_1 = al_cons(['cmp-i', 3, 8], _Th1_1),
-            _Th3_1 = al_cons([bcond, "ne", (P ++ "stride")], _Th2_1),
-            _Th4_1 = al_cons([movz, 11, 8, 0], _Th3_1),
-            al_cons([lbl, (P ++ "stride")], _Th4_1)
+            _Th2_1 = xa_a64_c3('cmp-i', 3, 8, _Th1_1),
+            _Th3_1 = xa_a64_c3(bcond, "ne", (P ++ "stride"), _Th2_1),
+            _Th4_1 = xa_a64_c4(movz, 11, 8, 0, _Th3_1),
+            xa_a64_c2(lbl, (P ++ "stride"), _Th4_1)
     end,
     A2 = case al_truthy(Inv) of
         true -> al_cons(['add-r-lsl', 9, 2, 10, 2], A1);
@@ -2045,10 +2411,10 @@ end, _Th3),
     end,
     A3 = begin
         _Th1_2 = A2,
-        _Th2_2 = al_cons([lbl, (P ++ "block")], _Th1_2),
-        _Th3_2 = al_cons(['add-r', 5, 4, 3], _Th2_2),
-        _Th4_2 = al_cons(['mov-rr', 6, 5], _Th3_2),
-        _Th5_1 = al_cons(['ldrsw-x', 12, 9, 0], _Th4_2),
+        _Th2_2 = xa_a64_c2(lbl, (P ++ "block"), _Th1_2),
+        _Th3_2 = xa_a64_c4('add-r', 5, 4, 3, _Th2_2),
+        _Th4_2 = xa_a64_c3('mov-rr', 6, 5, _Th3_2),
+        _Th5_1 = xa_a64_c4('ldrsw-x', 12, 9, 0, _Th4_2),
         al_cons(case al_truthy(Inv) of
     true -> ['sub-i', 9, 9, 4];
     false -> ['add-i', 9, 9, 4]
@@ -2060,45 +2426,47 @@ end, _Th5_1)
     end,
     A5 = begin
         _Th1_3 = A4,
-        _Th2_3 = al_cons(['v-dup-gpr', d2, 25, 12], _Th1_3),
-        _Th3_3 = al_cons([lbl, (P ++ "pair")], _Th2_3),
+        _Th2_3 = xa_a64_c4('v-dup-gpr', d2, 25, 12, _Th1_3),
+        _Th3_3 = xa_a64_c2(lbl, (P ++ "pair"), _Th2_3),
         _Th4_3 = xa_a64pq_ntt_io(P, Kem, nil, _Th3_3),
         _Th5_2 = xa_a64pq_butterfly(P, Kem, Inv, _Th4_3),
         _Th6_1 = xa_a64pq_ntt_io(P, Kem, true, _Th5_2),
-        _Th7 = al_cons(['add-r', 4, 4, 11], _Th6_1),
-        _Th8 = al_cons(['add-r', 5, 5, 11], _Th7),
-        _Th9 = al_cons(['cmp-r', 4, 6], _Th8),
-        _Th10 = al_cons([bcond, "ne", (P ++ "pair")], _Th9),
-        _Th11 = al_cons(['mov-rr', 4, 5], _Th10),
-        _Th12 = al_cons(['cmp-r', 4, 7], _Th11),
-        al_cons([bcond, "ne", (P ++ "block")], _Th12)
+        _Th7 = xa_a64_c4('add-r', 4, 4, 11, _Th6_1),
+        _Th8 = xa_a64_c4('add-r', 5, 5, 11, _Th7),
+        _Th9 = xa_a64_c3('cmp-r', 4, 6, _Th8),
+        _Th10 = xa_a64_c3(bcond, "ne", (P ++ "pair"), _Th9),
+        _Th11 = xa_a64_c3('mov-rr', 4, 5, _Th10),
+        _Th12 = xa_a64_c3('cmp-r', 4, 7, _Th11),
+        xa_a64_c3(bcond, "ne", (P ++ "block"), _Th12)
     end,
     case al_truthy(Inv) of
         true ->
             _Th1_4 = A5,
-            _Th2_4 = al_cons([ubfm, 10, 10, 1, 63], _Th1_4),
-            _Th3_4 = al_cons(['add-r', 3, 3, 3], _Th2_4),
-            _Th4_4 = al_cons([
-    'cmp-i',
-    3,
-    case al_truthy(Kem) of
-        true -> 1024;
-        false -> 2048
-    end
-], _Th3_4),
-            al_cons([bcond, "ne", (P ++ "layer")], _Th4_4);
+            _Th2_4 = xa_a64_c5(ubfm, 10, 10, 1, 63, _Th1_4),
+            _Th3_4 = xa_a64_c4('add-r', 3, 3, 3, _Th2_4),
+            _Th4_4 = xa_a64_c3(
+                'cmp-i',
+                3,
+                case al_truthy(Kem) of
+                    true -> 1024;
+                    false -> 2048
+                end,
+                _Th3_4
+            ),
+            xa_a64_c3(bcond, "ne", (P ++ "layer"), _Th4_4);
         false ->
             _Th1_5 = A5,
-            _Th2_5 = al_cons([ubfm, 3, 3, 1, 63], _Th1_5),
-            _Th3_5 = al_cons([
-    'cmp-i',
-    3,
-    case al_truthy(Kem) of
-        true -> 16;
-        false -> 8
-    end
-], _Th2_5),
-            al_cons([bcond, "hs", (P ++ "layer")], _Th3_5)
+            _Th2_5 = xa_a64_c5(ubfm, 3, 3, 1, 63, _Th1_5),
+            _Th3_5 = xa_a64_c3(
+                'cmp-i',
+                3,
+                case al_truthy(Kem) of
+                    true -> 16;
+                    false -> 8
+                end,
+                _Th2_5
+            ),
+            xa_a64_c3(bcond, "hs", (P ++ "layer"), _Th3_5)
     end.
 
 %% Finish the ML-KEM inverse with layer 128 fused with its two Montgomery scales.
@@ -2107,24 +2475,24 @@ xa_a64pq_kem_inv_final(Acc, P) ->
     _Th1 = Acc,
     _Th2 = xa_a64pq_const(d2, 25, 1441, _Th1),
     _Th3 = xa_a64pq_const(d2, 26, 1397, _Th2),
-    _Th4 = al_cons(['mov-rr', 4, 0], _Th3),
-    _Th5 = al_cons(['add-i', 5, 0, 1024], _Th4),
-    _Th6 = al_cons(['mov-rr', 6, 5], _Th5),
-    _Th7 = al_cons([lbl, (P ++ "scale")], _Th6),
-    _Th8 = al_cons(['ldr-q', 0, 4, 0], _Th7),
-    _Th9 = al_cons(['ldr-q', 1, 5, 0], _Th8),
-    _Th10 = al_cons(['v-add', d2, 2, 0, 1], _Th9),
-    _Th11 = al_cons(['v-sub', d2, 1, 1, 0], _Th10),
+    _Th4 = xa_a64_c3('mov-rr', 4, 0, _Th3),
+    _Th5 = xa_a64_c4('add-i', 5, 0, 1024, _Th4),
+    _Th6 = xa_a64_c3('mov-rr', 6, 5, _Th5),
+    _Th7 = xa_a64_c2(lbl, (P ++ "scale"), _Th6),
+    _Th8 = xa_a64_c4('ldr-q', 0, 4, 0, _Th7),
+    _Th9 = xa_a64_c4('ldr-q', 1, 5, 0, _Th8),
+    _Th10 = xa_a64_c5('v-add', d2, 2, 0, 1, _Th9),
+    _Th11 = xa_a64_c5('v-sub', d2, 1, 1, 0, _Th10),
     _Th12 = xa_a64pq_mul(0, 2, 25, _Th11),
     _Th13 = xa_a64pq_mul(1, 1, 26, _Th12),
     _Th14 = xa_a64pq_mont(0, 0, true, nil, _Th13),
     _Th15 = xa_a64pq_mont(1, 1, true, nil, _Th14),
-    _Th16 = al_cons(['str-q', 0, 4, 0], _Th15),
-    _Th17 = al_cons(['str-q', 1, 5, 0], _Th16),
-    _Th18 = al_cons(['add-i', 4, 4, 16], _Th17),
-    _Th19 = al_cons(['add-i', 5, 5, 16], _Th18),
-    _Th20 = al_cons(['cmp-r', 4, 6], _Th19),
-    al_cons([bcond, "ne", (P ++ "scale")], _Th20).
+    _Th16 = xa_a64_c4('str-q', 0, 4, 0, _Th15),
+    _Th17 = xa_a64_c4('str-q', 1, 5, 0, _Th16),
+    _Th18 = xa_a64_c4('add-i', 4, 4, 16, _Th17),
+    _Th19 = xa_a64_c4('add-i', 5, 5, 16, _Th18),
+    _Th20 = xa_a64_c3('cmp-r', 4, 6, _Th19),
+    xa_a64_c3(bcond, "ne", (P ++ "scale"), _Th20).
 
 %% Finish the remaining modes with the scalar routine's last reduction/scale and fixnum normalization.
 % local
@@ -2138,9 +2506,9 @@ xa_a64pq_ntt_final(P, Kem, Inv, Acc) ->
             end,
             A1 = begin
                 _Th1 = A0,
-                _Th2 = al_cons(['mov-rr', 4, 0], _Th1),
-                _Th3 = al_cons([lbl, (P ++ "scale")], _Th2),
-                al_cons(['ldr-q', 0, 4, 0], _Th3)
+                _Th2 = xa_a64_c3('mov-rr', 4, 0, _Th1),
+                _Th3 = xa_a64_c2(lbl, (P ++ "scale"), _Th2),
+                xa_a64_c4('ldr-q', 0, 4, 0, _Th3)
             end,
             A2 = case al_truthy(Inv) of
                 true -> _Th1_1 = A1,
@@ -2153,10 +2521,10 @@ xa_a64pq_ntt_final(P, Kem, Inv, Acc) ->
             end,
             _Th1_2 = A2,
             _Th2_2 = xa_a64pq_shift(0, 0, 0, true, _Th1_2),
-            _Th3_1 = al_cons(['str-q', 0, 4, 0], _Th2_2),
-            _Th4 = al_cons(['add-i', 4, 4, 16], _Th3_1),
-            _Th5 = al_cons(['cmp-r', 4, 7], _Th4),
-            al_cons([bcond, "ne", (P ++ "scale")], _Th5)
+            _Th3_1 = xa_a64_c4('str-q', 0, 4, 0, _Th2_2),
+            _Th4 = xa_a64_c4('add-i', 4, 4, 16, _Th3_1),
+            _Th5 = xa_a64_c3('cmp-r', 4, 7, _Th4),
+            xa_a64_c3(bcond, "ne", (P ++ "scale"), _Th5)
     end.
 
 %% Emit one NTT mode and share register clearing and return across all four modes.
@@ -2170,7 +2538,7 @@ xa_a64pq_ntt_mode(P, Kem, Inv, Acc) ->
     _Th1 = A1,
     _Th2 = xa_a64pq_ntt_layers(P, Kem, Inv, _Th1),
     _Th3 = xa_a64pq_ntt_final(P, Kem, Inv, _Th2),
-    al_cons([b, ".La_pqn_done"], _Th3).
+    xa_a64_c2(b, ".La_pqn_done", _Th3).
 
 %% Clear the vector registers that held polynomial data before returning.
 % local
@@ -2182,20 +2550,20 @@ xa_a64pq_clear(Regs, Acc) ->
 xa_a64pq_ntt_ir(Lbl) ->
     lists:reverse(begin
     _Th1 = [[lbl, Lbl]],
-    _Th2 = al_cons([cbz, 1, ".La_pqn_df"], _Th1),
-    _Th3 = al_cons(['cmp-i', 1, 1], _Th2),
-    _Th4 = al_cons([bcond, "eq", ".La_pqn_di"], _Th3),
-    _Th5 = al_cons(['cmp-i', 1, 2], _Th4),
-    _Th6 = al_cons([bcond, "eq", ".La_pqn_kf"], _Th5),
-    _Th7 = al_cons([b, ".La_pqn_ki"], _Th6),
+    _Th2 = xa_a64_c3(cbz, 1, ".La_pqn_df", _Th1),
+    _Th3 = xa_a64_c3('cmp-i', 1, 1, _Th2),
+    _Th4 = xa_a64_c3(bcond, "eq", ".La_pqn_di", _Th3),
+    _Th5 = xa_a64_c3('cmp-i', 1, 2, _Th4),
+    _Th6 = xa_a64_c3(bcond, "eq", ".La_pqn_kf", _Th5),
+    _Th7 = xa_a64_c2(b, ".La_pqn_ki", _Th6),
     _Th8 = xa_a64pq_ntt_mode(".La_pqn_df", nil, nil, _Th7),
     _Th9 = xa_a64pq_ntt_mode(".La_pqn_di", nil, true, _Th8),
     _Th10 = xa_a64pq_ntt_mode(".La_pqn_kf", true, nil, _Th9),
     _Th11 = xa_a64pq_ntt_mode(".La_pqn_ki", true, true, _Th10),
-    _Th12 = al_cons([lbl, ".La_pqn_done"], _Th11),
+    _Th12 = xa_a64_c2(lbl, ".La_pqn_done", _Th11),
     _Th13 = xa_a64pq_clear([0, 1, 2, 16, 17, 18, 19, 25], _Th12),
-    _Th14 = al_cons([movz, 0, 1, 0], _Th13),
-    al_cons([ret], _Th14)
+    _Th14 = xa_a64_c4(movz, 0, 1, 0, _Th13),
+    xa_a64_c1(ret, _Th14)
 end).
 
 %% Emit ML-DSA pointwise multiplication, optionally accumulating with reduce32.
@@ -2204,84 +2572,84 @@ end).
 xa_a64pq_mul_dsa(Acc) ->
     _Th1 = Acc,
     _Th2 = xa_a64pq_constants(nil, _Th1),
-    _Th3 = al_cons(['add-i', 6, 0, 2048], _Th2),
-    _Th4 = al_cons([lbl, ".La_pqm_dsa"], _Th3),
-    _Th5 = al_cons(['ldr-q', 0, 1, 0], _Th4),
-    _Th6 = al_cons(['ldr-q', 1, 2, 0], _Th5),
+    _Th3 = xa_a64_c4('add-i', 6, 0, 2048, _Th2),
+    _Th4 = xa_a64_c2(lbl, ".La_pqm_dsa", _Th3),
+    _Th5 = xa_a64_c4('ldr-q', 0, 1, 0, _Th4),
+    _Th6 = xa_a64_c4('ldr-q', 1, 2, 0, _Th5),
     _Th7 = xa_a64pq_mul(0, 0, 1, _Th6),
     _Th8 = xa_a64pq_mont(0, 0, nil, true, _Th7),
-    _Th9 = al_cons([cbz, 3, ".La_pqm_store"], _Th8),
-    _Th10 = al_cons(['ldr-q', 1, 0, 0], _Th9),
-    _Th11 = al_cons(['v-add', d2, 0, 0, 1], _Th10),
+    _Th9 = xa_a64_c3(cbz, 3, ".La_pqm_store", _Th8),
+    _Th10 = xa_a64_c4('ldr-q', 1, 0, 0, _Th9),
+    _Th11 = xa_a64_c5('v-add', d2, 0, 0, 1, _Th10),
     _Th12 = xa_a64pq_reduce(0, nil, true, _Th11),
-    _Th13 = al_cons([lbl, ".La_pqm_store"], _Th12),
-    _Th14 = al_cons(['str-q', 0, 0, 0], _Th13),
-    _Th15 = al_cons(['add-i', 0, 0, 16], _Th14),
-    _Th16 = al_cons(['add-i', 1, 1, 16], _Th15),
-    _Th17 = al_cons(['add-i', 2, 2, 16], _Th16),
-    _Th18 = al_cons(['cmp-r', 0, 6], _Th17),
-    _Th19 = al_cons([bcond, "ne", ".La_pqm_dsa"], _Th18),
-    al_cons([b, ".La_pqm_done"], _Th19).
+    _Th13 = xa_a64_c2(lbl, ".La_pqm_store", _Th12),
+    _Th14 = xa_a64_c4('str-q', 0, 0, 0, _Th13),
+    _Th15 = xa_a64_c4('add-i', 0, 0, 16, _Th14),
+    _Th16 = xa_a64_c4('add-i', 1, 1, 16, _Th15),
+    _Th17 = xa_a64_c4('add-i', 2, 2, 16, _Th16),
+    _Th18 = xa_a64_c3('cmp-r', 0, 6, _Th17),
+    _Th19 = xa_a64_c3(bcond, "ne", ".La_pqm_dsa", _Th18),
+    xa_a64_c2(b, ".La_pqm_done", _Th19).
 
 %% Emit one ML-KEM coefficient pair at a time, summing products over the public term count first.
 %% v4 holds S00/S11; v5 holds the two halves of S01 until their horizontal sum.
 % local
 xa_a64pq_mul_kem(Acc) ->
     _Th1 = Acc,
-    _Th2 = al_cons([lbl, ".La_pqm_kem"], _Th1),
+    _Th2 = xa_a64_c2(lbl, ".La_pqm_kem", _Th1),
     _Th3 = xa_a64pq_constants(true, _Th2),
-    _Th4 = al_cons([ubfm, 3, 3, 2, 63], _Th3),
-    _Th5 = al_cons(['add-i', 6, 0, 2048], _Th4),
-    _Th6 = al_cons([lbl, ".La_pqm_pair"], _Th5),
-    _Th7 = al_cons(['mov-rr', 7, 1], _Th6),
-    _Th8 = al_cons(['mov-rr', 9, 2], _Th7),
-    _Th9 = al_cons(['mov-rr', 10, 3], _Th8),
-    _Th10 = al_cons(['v-movi0', 4], _Th9),
-    _Th11 = al_cons(['v-movi0', 5], _Th10),
-    _Th12 = al_cons([lbl, ".La_pqm_term"], _Th11),
-    _Th13 = al_cons(['ldr-q', 0, 7, 0], _Th12),
-    _Th14 = al_cons(['ldr-q', 1, 9, 0], _Th13),
+    _Th4 = xa_a64_c5(ubfm, 3, 3, 2, 63, _Th3),
+    _Th5 = xa_a64_c4('add-i', 6, 0, 2048, _Th4),
+    _Th6 = xa_a64_c2(lbl, ".La_pqm_pair", _Th5),
+    _Th7 = xa_a64_c3('mov-rr', 7, 1, _Th6),
+    _Th8 = xa_a64_c3('mov-rr', 9, 2, _Th7),
+    _Th9 = xa_a64_c3('mov-rr', 10, 3, _Th8),
+    _Th10 = xa_a64_c2('v-movi0', 4, _Th9),
+    _Th11 = xa_a64_c2('v-movi0', 5, _Th10),
+    _Th12 = xa_a64_c2(lbl, ".La_pqm_term", _Th11),
+    _Th13 = xa_a64_c4('ldr-q', 0, 7, 0, _Th12),
+    _Th14 = xa_a64_c4('ldr-q', 1, 9, 0, _Th13),
     _Th15 = xa_a64pq_mul(2, 0, 1, _Th14),
-    _Th16 = al_cons(['v-add', d2, 4, 4, 2], _Th15),
-    _Th17 = al_cons(['v-ext', 1, 1, 1, 8], _Th16),
+    _Th16 = xa_a64_c5('v-add', d2, 4, 4, 2, _Th15),
+    _Th17 = xa_a64_c5('v-ext', 1, 1, 1, 8, _Th16),
     _Th18 = xa_a64pq_mul(2, 0, 1, _Th17),
-    _Th19 = al_cons(['v-add', d2, 5, 5, 2], _Th18),
-    _Th20 = al_cons(['add-r', 7, 7, 4], _Th19),
-    _Th21 = al_cons(['add-i', 9, 9, 2048], _Th20),
-    _Th22 = al_cons(['sub-i', 10, 10, 1], _Th21),
-    _Th23 = al_cons([cbnz, 10, ".La_pqm_term"], _Th22),
-    _Th24 = al_cons(['ldrsw-x', 12, 5, 0], _Th23),
-    _Th25 = al_cons(['v-dup-gpr', d2, 25, 12], _Th24),
-    _Th26 = al_cons(['v-dup-elt', d2, 0, 4, 1], _Th25),
+    _Th19 = xa_a64_c5('v-add', d2, 5, 5, 2, _Th18),
+    _Th20 = xa_a64_c4('add-r', 7, 7, 4, _Th19),
+    _Th21 = xa_a64_c4('add-i', 9, 9, 2048, _Th20),
+    _Th22 = xa_a64_c4('sub-i', 10, 10, 1, _Th21),
+    _Th23 = xa_a64_c3(cbnz, 10, ".La_pqm_term", _Th22),
+    _Th24 = xa_a64_c4('ldrsw-x', 12, 5, 0, _Th23),
+    _Th25 = xa_a64_c4('v-dup-gpr', d2, 25, 12, _Th24),
+    _Th26 = xa_a64_c5('v-dup-elt', d2, 0, 4, 1, _Th25),
     _Th27 = xa_a64pq_mont(0, 0, true, true, _Th26),
     _Th28 = xa_a64pq_mul(0, 0, 25, _Th27),
-    _Th29 = al_cons(['v-add', d2, 0, 0, 4], _Th28),
-    _Th30 = al_cons(['v-ext', 1, 5, 5, 8], _Th29),
-    _Th31 = al_cons(['v-add', d2, 1, 1, 5], _Th30),
+    _Th29 = xa_a64_c5('v-add', d2, 0, 0, 4, _Th28),
+    _Th30 = xa_a64_c5('v-ext', 1, 5, 5, 8, _Th29),
+    _Th31 = xa_a64_c5('v-add', d2, 1, 1, 5, _Th30),
     _Th32 = xa_a64pq_mont(0, 0, true, true, _Th31),
     _Th33 = xa_a64pq_mont(1, 1, true, true, _Th32),
-    _Th34 = al_cons(['v-zip1-d', 0, 0, 1], _Th33),
-    _Th35 = al_cons(['str-q', 0, 0, 0], _Th34),
-    _Th36 = al_cons(['add-i', 0, 0, 16], _Th35),
-    _Th37 = al_cons(['add-i', 1, 1, 16], _Th36),
-    _Th38 = al_cons(['add-i', 2, 2, 16], _Th37),
-    _Th39 = al_cons(['add-i', 5, 5, 8], _Th38),
-    _Th40 = al_cons(['cmp-r', 0, 6], _Th39),
-    al_cons([bcond, "ne", ".La_pqm_pair"], _Th40).
+    _Th34 = xa_a64_c4('v-zip1-d', 0, 0, 1, _Th33),
+    _Th35 = xa_a64_c4('str-q', 0, 0, 0, _Th34),
+    _Th36 = xa_a64_c4('add-i', 0, 0, 16, _Th35),
+    _Th37 = xa_a64_c4('add-i', 1, 1, 16, _Th36),
+    _Th38 = xa_a64_c4('add-i', 2, 2, 16, _Th37),
+    _Th39 = xa_a64_c4('add-i', 5, 5, 8, _Th38),
+    _Th40 = xa_a64_c3('cmp-r', 0, 6, _Th39),
+    xa_a64_c3(bcond, "ne", ".La_pqm_pair", _Th40).
 
 %% Emit rt_pqmul_avx2 (d, a, b, ctl, a_stride, signed_zetas) -> 1 for the validated spec.
 % local
 xa_a64pq_mul_ir(Lbl) ->
     lists:reverse(begin
     _Th1 = [[lbl, Lbl]],
-    _Th2 = al_cons(['cmp-i', 3, 2], _Th1),
-    _Th3 = al_cons([bcond, "hs", ".La_pqm_kem"], _Th2),
+    _Th2 = xa_a64_c3('cmp-i', 3, 2, _Th1),
+    _Th3 = xa_a64_c3(bcond, "hs", ".La_pqm_kem", _Th2),
     _Th4 = xa_a64pq_mul_dsa(_Th3),
     _Th5 = xa_a64pq_mul_kem(_Th4),
-    _Th6 = al_cons([lbl, ".La_pqm_done"], _Th5),
+    _Th6 = xa_a64_c2(lbl, ".La_pqm_done", _Th5),
     _Th7 = xa_a64pq_clear([0, 1, 2, 4, 5, 16, 17, 18, 19, 25], _Th6),
-    _Th8 = al_cons([movz, 0, 1, 0], _Th7),
-    al_cons([ret], _Th8)
+    _Th8 = xa_a64_c4(movz, 0, 1, 0, _Th7),
+    xa_a64_c1(ret, _Th8)
 end).
 
 %% Hand-written AArch64 IR for the `a64-aead-hw` runtime stub `fname`, labelled `lbl`; raises for unknown names.
@@ -2302,19 +2670,25 @@ xa_a64_aead_leaf_ir(Fname, Lbl) ->
                                 true -> xa_a64ae_gcm_ir(Lbl, 14, ".La_g256");
                                 false -> case (Fname =:= "rt_aead_chacha20_avx2") of
                                     true -> xa_a64cc_ir(Lbl);
-                                    false -> case (Fname =:= "rt_sha512_hw_probe") of
-                                        true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_SHA=1", [[21, 3]]);
-                                        false -> case (Fname =:= "rt_pqc_hw_probe") of
-                                            true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_PQC=1", [[1, 3], [17, 7]]);
-                                            false -> case (Fname =:= "rt_keccak1x_hw") of
-                                                true -> xa_a64kk_ir(Lbl);
-                                                false -> case (Fname =:= "rt_ntt_avx2") of
-                                                    true -> al_cons([lbl, "rt_ntt_a64"], xa_a64pq_ntt_ir(Lbl));
-                                                    false -> case (Fname =:= "rt_pqmul_avx2") of
-                                                        true -> al_cons([lbl, "rt_pqmul_a64"], xa_a64pq_mul_ir(Lbl));
-                                                        false -> case (Fname =:= "rt_sha512_blocks_hw") of
-                                                            true -> xa_a64ae_sha512_ir(Lbl);
-                                                            false -> error(("xa-a64-aead-leaf-ir: unknown AEAD leaf " ++ Fname))
+                                    false -> case (Fname =:= "rt_aead_chacha20_block_hw") of
+                                        true -> xa_a64cc_block_ir(Lbl);
+                                        false -> case (Fname =:= "rt_aead_chacha20_xor_hw") of
+                                            true -> xa_a64cc_xor_ir(Lbl);
+                                            false -> case (Fname =:= "rt_sha512_hw_probe") of
+                                                true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_SHA=1", [[21, 3]]);
+                                                false -> case (Fname =:= "rt_pqc_hw_probe") of
+                                                    true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_PQC=1", [[1, 3], [17, 7]]);
+                                                    false -> case (Fname =:= "rt_keccak1x_hw") of
+                                                        true -> xa_a64kk_ir(Lbl);
+                                                        false -> case (Fname =:= "rt_ntt_avx2") of
+                                                            true -> al_cons([lbl, "rt_ntt_a64"], xa_a64pq_ntt_ir(Lbl));
+                                                            false -> case (Fname =:= "rt_pqmul_avx2") of
+                                                                true -> al_cons([lbl, "rt_pqmul_a64"], xa_a64pq_mul_ir(Lbl));
+                                                                false -> case (Fname =:= "rt_sha512_blocks_hw") of
+                                                                    true -> xa_a64ae_sha512_ir(Lbl);
+                                                                    false -> error(("xa-a64-aead-leaf-ir: unknown AEAD leaf " ++ Fname))
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -2334,9 +2708,9 @@ xa_a64_aead_leaf_ir(Fname, Lbl) ->
 % local
 xa_a64_sha1_k(Acc, Vreg, Lo, Hi) ->
     _Th1 = Acc,
-    _Th2 = al_cons([movz, 3, Lo, 0], _Th1),
-    _Th3 = al_cons([movk, 3, Hi, 1], _Th2),
-    al_cons(['v-dup-gpr', s4, Vreg, 3], _Th3).
+    _Th2 = xa_a64_c4(movz, 3, Lo, 0, _Th1),
+    _Th3 = xa_a64_c4(movk, 3, Hi, 1, _Th2),
+    xa_a64_c4('v-dup-gpr', s4, Vreg, 3, _Th3).
 
 %% Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
 % local
@@ -2366,15 +2740,15 @@ xa_a64_sha1_group(Acc, G) ->
     end,
     A1 = begin
         _Th1 = Acc,
-        _Th2 = al_cons(['v-add', s4, 3, M0, Kreg], _Th1),
-        _Th3 = al_cons(['v-sha1h', ENxt, 0], _Th2),
-        al_cons([Op, 0, ECur, 3], _Th3)
+        _Th2 = xa_a64_c5('v-add', s4, 3, M0, Kreg, _Th1),
+        _Th3 = xa_a64_c3('v-sha1h', ENxt, 0, _Th2),
+        xa_a64_c4(Op, 0, ECur, 3, _Th3)
     end,
     case (G < 16) of
         true ->
             _Th1_1 = A1,
-            _Th2_1 = al_cons(['v-sha1su0', M0, M1, M2], _Th1_1),
-            al_cons(['v-sha1su1', M0, M3], _Th2_1);
+            _Th2_1 = xa_a64_c4('v-sha1su0', M0, M1, M2, _Th1_1),
+            xa_a64_c3('v-sha1su1', M0, M3, _Th2_1);
         false -> A1
     end.
 
@@ -2390,8 +2764,8 @@ xa_a64_sha1_groups(Acc, G) ->
 xa_a64_sha1_hw_ir(Lbl) ->
     A0 = begin
         _Th1 = [[lbl, Lbl]],
-        _Th2 = al_cons(['cmp-i', 2, 0], _Th1),
-        al_cons([bcond, "le", ".La_sha1_done"], _Th2)
+        _Th2 = xa_a64_c3('cmp-i', 2, 0, _Th1),
+        xa_a64_c3(bcond, "le", ".La_sha1_done", _Th2)
     end,
     A1 = xa_a64_sha1_k(
         xa_a64_sha1_k(
@@ -2406,35 +2780,35 @@ xa_a64_sha1_hw_ir(Lbl) ->
     ),
     A2 = begin
         _Th1_1 = A1,
-        _Th2_1 = al_cons([movz, 3, 0, 0], _Th1_1),
-        _Th3 = al_cons(['ldr-q', 0, 0, 0], _Th2_1),
-        _Th4 = al_cons(['ldr-s', 1, 0, 16], _Th3),
-        _Th5 = al_cons([lbl, ".La_sha1_blk"], _Th4),
-        _Th6 = al_cons(['v-mov', 20, 0], _Th5),
-        _Th7 = al_cons(['v-mov', 21, 1], _Th6),
-        _Th8 = al_cons(['ldr-q', 4, 1, 0], _Th7),
-        _Th9 = al_cons(['v-rev32', 4, 4], _Th8),
-        _Th10 = al_cons(['ldr-q', 5, 1, 16], _Th9),
-        _Th11 = al_cons(['v-rev32', 5, 5], _Th10),
-        _Th12 = al_cons(['ldr-q', 6, 1, 32], _Th11),
-        _Th13 = al_cons(['v-rev32', 6, 6], _Th12),
-        _Th14 = al_cons(['ldr-q', 7, 1, 48], _Th13),
-        _Th15 = al_cons(['v-rev32', 7, 7], _Th14),
-        al_cons(['add-i', 1, 1, 64], _Th15)
+        _Th2_1 = xa_a64_c4(movz, 3, 0, 0, _Th1_1),
+        _Th3 = xa_a64_c4('ldr-q', 0, 0, 0, _Th2_1),
+        _Th4 = xa_a64_c4('ldr-s', 1, 0, 16, _Th3),
+        _Th5 = xa_a64_c2(lbl, ".La_sha1_blk", _Th4),
+        _Th6 = xa_a64_c3('v-mov', 20, 0, _Th5),
+        _Th7 = xa_a64_c3('v-mov', 21, 1, _Th6),
+        _Th8 = xa_a64_c4('ldr-q', 4, 1, 0, _Th7),
+        _Th9 = xa_a64_c3('v-rev32', 4, 4, _Th8),
+        _Th10 = xa_a64_c4('ldr-q', 5, 1, 16, _Th9),
+        _Th11 = xa_a64_c3('v-rev32', 5, 5, _Th10),
+        _Th12 = xa_a64_c4('ldr-q', 6, 1, 32, _Th11),
+        _Th13 = xa_a64_c3('v-rev32', 6, 6, _Th12),
+        _Th14 = xa_a64_c4('ldr-q', 7, 1, 48, _Th13),
+        _Th15 = xa_a64_c3('v-rev32', 7, 7, _Th14),
+        xa_a64_c4('add-i', 1, 1, 64, _Th15)
     end,
     A3 = begin
         _Th1_2 = xa_a64_sha1_groups(A2, 0),
-        _Th2_2 = al_cons(['v-add', s4, 0, 0, 20], _Th1_2),
-        _Th3_1 = al_cons(['v-add', s4, 1, 1, 21], _Th2_2),
-        _Th4_1 = al_cons(['subs-i', 2, 2, 1], _Th3_1),
-        _Th5_1 = al_cons([bcond, "ne", ".La_sha1_blk"], _Th4_1),
-        _Th6_1 = al_cons(['str-q', 0, 0, 0], _Th5_1),
-        al_cons(['str-s', 1, 0, 16], _Th6_1)
+        _Th2_2 = xa_a64_c5('v-add', s4, 0, 0, 20, _Th1_2),
+        _Th3_1 = xa_a64_c5('v-add', s4, 1, 1, 21, _Th2_2),
+        _Th4_1 = xa_a64_c4('subs-i', 2, 2, 1, _Th3_1),
+        _Th5_1 = xa_a64_c3(bcond, "ne", ".La_sha1_blk", _Th4_1),
+        _Th6_1 = xa_a64_c4('str-q', 0, 0, 0, _Th5_1),
+        xa_a64_c4('str-s', 1, 0, 16, _Th6_1)
     end,
     lists:reverse(begin
     _Th1_3 = xa_a64ae_zero_vregs(A3, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21]),
-    _Th2_3 = al_cons([lbl, ".La_sha1_done"], _Th1_3),
-    al_cons([ret], _Th2_3)
+    _Th2_3 = xa_a64_c2(lbl, ".La_sha1_done", _Th1_3),
+    xa_a64_c1(ret, _Th2_3)
 end).
 
 %% Alien semantics helpers

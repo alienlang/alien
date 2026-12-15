@@ -16,7 +16,8 @@
     alien-aes128-gcm-seal alien-aes128-gcm-open
     alien-aes256-gcm-seal alien-aes256-gcm-open
     alien-chacha20-poly1305-seal alien-chacha20-poly1305-open
-    alien-sha256 alien-hmac-sha256)
+    alien-sha256 alien-hmac-sha256
+    alien-chacha20-block alien-chacha20-hp-mask alien-chacha20-xor)
 
   ;; Zero-copy AES-128-GCM seal over borrowed C buffers; returns `src-len` or -1 (arg).
   (def alien-aes128-gcm-seal ((key int) (key-len int) (nonce int) (nonce-len int)
@@ -63,6 +64,21 @@
                           (out int) (out-cap int)) -> int !ffi
     (ffi-hmac-sha256 key key-len msg msg-len out out-cap))
 
+  ;; Zero-copy RFC 8439 ChaCha20 64-byte keystream block over borrowed C buffers; returns 64 or -1 (arg).
+  (def alien-chacha20-block ((key int) (key-len int) (counter int) (nonce int) (nonce-len int)
+                             (out int) (out-cap int)) -> int !ffi
+    (ffi-chacha20-block key key-len counter nonce nonce-len out out-cap))
+
+  ;; Zero-copy RFC 9001 §5.4.4 QUIC ChaCha20 header-protection mask (key=32, sample=16 -> 5 B mask); returns 5 or -1.
+  (def alien-chacha20-hp-mask ((key int) (key-len int) (sample int) (sample-len int)
+                               (mask-out int) (mask-cap int)) -> int !ffi
+    (ffi-chacha20-hp-mask key key-len sample sample-len mask-out mask-cap))
+
+  ;; Zero-copy RFC 8439 ChaCha20 XOR stream (exact `dst == src` in-place allowed); returns `src-len` or -1 (arg).
+  (def alien-chacha20-xor ((key int) (key-len int) (counter int) (nonce int) (nonce-len int)
+                           (src int) (src-len int) (dst int) (dst-cap int)) -> int !ffi
+    (ffi-chacha20-xor key key-len counter nonce nonce-len src src-len dst dst-cap))
+
   (export-c "alien_aes128_gcm_seal" alien-aes128-gcm-seal
     ((key c-ptr) (key_len i64) (nonce c-ptr) (nonce_len i64)
      (aad c-ptr) (aad_len i64) (src c-ptr) (src_len i64)
@@ -98,4 +114,16 @@
 
   (export-c "alien_hmac_sha256" alien-hmac-sha256
     ((key c-ptr) (key_len i64) (msg c-ptr) (msg_len i64)
-     (out c-ptr) (out_cap i64)) -> i64 :on-error -3))
+     (out c-ptr) (out_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_chacha20_block" alien-chacha20-block
+    ((key c-ptr) (key_len i64) (counter i64) (nonce c-ptr) (nonce_len i64)
+     (out c-ptr) (out_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_chacha20_hp_mask" alien-chacha20-hp-mask
+    ((key c-ptr) (key_len i64) (sample c-ptr) (sample_len i64)
+     (mask_out c-ptr) (mask_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_chacha20_xor" alien-chacha20-xor
+    ((key c-ptr) (key_len i64) (counter i64) (nonce c-ptr) (nonce_len i64)
+     (src c-ptr) (src_len i64) (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3))

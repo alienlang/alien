@@ -33,6 +33,10 @@ func xaAirRtW1dHmacData() any {
 			"string",
 			"bytes-sha256-slice: invalid offset, length, or total size\n",
 		},
+		[]any{alSym("data"), "rt_d_cc_bad_key", "string", "bytes-chacha20: key must be 32 bytes\n"},
+		[]any{alSym("data"), "rt_d_cc_bad_nonce", "string", "bytes-chacha20: nonce must be 12 bytes\n"},
+		[]any{alSym("data"), "rt_d_cc_bad_ctr", "string", "bytes-chacha20: counter out of u32 range\n"},
+		[]any{alSym("data"), "rt_d_cc_ctr_ovf", "string", "bytes-chacha20: counter overflow\n"},
 	}
 }
 
@@ -2870,11 +2874,12 @@ func xaAirRtW1dSslotQuicOps() any {
 				},
 				[]any{
 					alSym("call-void"),
-					"rt_w1d_chacha20_block_sw",
+					"rt_w1d_chacha20_block_hw",
 					alSym("hpp"),
 					[]any{alSym("+"), alSym("samplep"), 4},
 					alSym("ctr"),
-					alSym("blk"),
+					[]any{alSym("ptr->i64"), alSym("blk")},
+					alSym("fl"),
 				},
 				[]any{
 					alSym("store"),

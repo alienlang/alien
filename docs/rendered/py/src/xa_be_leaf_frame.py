@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 187 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2227,15 +2227,7 @@ def xa_be_x64_leaf_clone_u_ex(u_ir, flbl, c_sym, fixr, win64_p, cs_p, mem_p, spi
         if al_eq(body0, sym("fail"))
         else xa_be_x64_leaf_label_map(body0, flbl, (".Llf_" + (c_sym + "_")), {}, {})
     )
-    lm = (
-        sym("fail")
-        if (al_eq(lm0, sym("fail")) or (b0 in lm0) or (al_truthy(ro_err_p) and (tail(bail) in lm0)))
-        else (
-            map_put(map_put(lm0, head(bail), head(bail)), tail(bail), tail(bail))
-            if pairp(bail)
-            else map_put(lm0, bail, bail)
-        )
-    )
+    lm = (sym("fail") if (al_eq(lm0, sym("fail")) or (b0 in lm0) or (al_truthy(ro_err_p) and (tail(bail) in lm0))) else (map_put(map_put(lm0, head(bail), head(bail)), tail(bail), tail(bail)) if pairp(bail) else map_put(lm0, bail, bail)))
     tails = (
         None
         if al_eq(lm, sym("fail"))
@@ -3315,6 +3307,9 @@ def xa_be_leaf_zc_rt_target(rtn, n):
         [
             cons("rt_ffi_zc_sha256", cons(4, "rt_zc_sha256_raw")),
             cons("rt_ffi_zc_hmac_sha256", cons(6, "rt_zc_hmac_sha256_raw")),
+            cons("rt_ffi_zc_chacha20_hp_mask", cons(6, "rt_zc_chacha20_hp_mask_raw")),
+            cons("rt_ffi_zc_chacha20_block", cons(7, "rt_zc_chacha20_block_raw")),
+            cons("rt_ffi_zc_chacha20_xor", cons(9, "rt_zc_chacha20_xor_raw")),
             cons("rt_ffi_zc_aes128_gcm_seal", cons(12, "rt_zc_aes128_gcm_seal_ctx")),
             cons("rt_ffi_zc_aes128_gcm_open", cons(12, "rt_zc_aes128_gcm_open_ctx")),
             cons("rt_ffi_zc_aes256_gcm_seal", cons(12, "rt_zc_aes256_gcm_seal_ctx")),
@@ -3330,15 +3325,47 @@ def xa_be_leaf_zc_rt_target(rtn, n):
 
 # True when `params` is a list of alternating `(c-ptr, i64)` pairs.
 # local
-def xa_be_leaf_zc_params_ok_p(params):
+def xa_be_leaf_zc_pairs_ok_p(params):
     if (params is None):
         return True
     elif (pairp(tail(params)) and
         al_equal(xa_be_x64_param_fty(head(params)), "c-ptr") and
         al_equal(xa_be_x64_param_fty(head(tail(params))), "i64")):
-        return xa_be_leaf_zc_params_ok_p(tail(tail(params)))
+        return xa_be_leaf_zc_pairs_ok_p(tail(tail(params)))
     else:
         return None
+
+# True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+# local
+def xa_be_leaf_zc_params_ok_p(params, nparams):
+    if (al_num_eq(nparams, 7) or al_num_eq(nparams, 9)):
+        return (
+            (
+                (
+                    (
+                        (
+                            (
+                                xa_be_leaf_zc_pairs_ok_p(tail(tail(tail(params))))
+                                if al_equal(xa_be_x64_param_fty(nth(2, params)), "i64")
+                                else None
+                            )
+                            if al_equal(xa_be_x64_param_fty(head(tail(params))), "i64")
+                            else None
+                        )
+                        if al_equal(xa_be_x64_param_fty(head(params)), "c-ptr")
+                        else None
+                    )
+                    if pairp(tail(tail(params)))
+                    else None
+                )
+                if pairp(tail(params))
+                else None
+            )
+            if pairp(params)
+            else None
+        )
+    else:
+        return xa_be_leaf_zc_pairs_ok_p(params)
 
 # Build name -> block map for AIR-L function blocks `blks` from index `i` to `nb`.
 # local
@@ -3595,9 +3622,13 @@ def xa_be_leaf_zc_crypto_match(d, flbl, idx):
     nparams = xa_list_len(params)
     ret_ty = str(xa_ffi_exp_ret(d))
     if (not (pairp(hit) and
-        (al_num_eq(nparams, 4) or al_num_eq(nparams, 6) or al_num_eq(nparams, 12)) and
+        (al_num_eq(nparams, 4) or
+            al_num_eq(nparams, 6) or
+            al_num_eq(nparams, 7) or
+            al_num_eq(nparams, 9) or
+            al_num_eq(nparams, 12)) and
         (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")) and
-        al_truthy(xa_be_leaf_zc_params_ok_p(params)) and
+        al_truthy(xa_be_leaf_zc_params_ok_p(params, nparams)) and
         al_equal(string_downcase(str(xa_air_fn_name(head(hit)))), string_downcase(str(xa_ffi_exp_alien_fn(d)))))):
         return None
     else:
@@ -3611,41 +3642,47 @@ def xa_be_leaf_zc_crypto_match(d, flbl, idx):
         else:
             return xa_be_leaf_zc_walk(xa_be_leaf_zc_blk_map(blks, 0, nb, {}), eblk, head(pm), tail(pm), nparams, {}, 64)
 
-# Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR body: 1-insn tail jump (4/6-arg hash) or 96B framed stack packer (12-arg AEAD).
+# Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
 # local
 def xa_be_x64_leaf_zc_fast_body(c_sym, rt_zc_sym, nparams):
     if (nparams <= 6):
         return [[0, xa_be_leaf_fast_lbl(c_sym)], [7, rt_zc_sym]]
     else:
-        d = xa_be_leaf_mk_desc("x86-64", "sysv", True, None, None, 96, None)
+        fsz = (64 if al_num_eq(nparams, 7) else (80 if al_num_eq(nparams, 9) else 96))
+        b0 = al_wrap((0 - fsz))
+        d = xa_be_leaf_mk_desc("x86-64", "sysv", True, None, None, fsz, None)
+        pack_regs = [
+            [3, 5, b0, 7],
+            [3, 5, al_wrap((b0 + 8)), 6],
+            [3, 5, al_wrap((b0 + 16)), 2],
+            [3, 5, al_wrap((b0 + 24)), 1],
+            [3, 5, al_wrap((b0 + 32)), 8],
+            [3, 5, al_wrap((b0 + 40)), 9]
+        ]
+        pack_stk = ([[2, 0, 5, 16], [3, 5, -16, 0]] if al_num_eq(nparams, 7) else ([[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -32, 0], [3, 5, -24, 10], [2, 0, 5, 32], [3, 5, -16, 0]] if al_num_eq(nparams, 9) else [
+            [2, 0, 5, 16],
+            [2, 10, 5, 24],
+            [3, 5, -48, 0],
+            [3, 5, -40, 10],
+            [2, 0, 5, 32],
+            [2, 10, 5, 40],
+            [3, 5, -32, 0],
+            [3, 5, -24, 10],
+            [2, 0, 5, 48],
+            [2, 10, 5, 56],
+            [3, 5, -16, 0],
+            [3, 5, -8, 10]
+        ]))
         return cons(
             [0, xa_be_leaf_fast_lbl(c_sym)],
             xa_append_fast(
                 xa_be_x64_leaf_prologue(d),
                 xa_append_fast(
-                    [
-                        [3, 5, -96, 7],
-                        [3, 5, -88, 6],
-                        [3, 5, -80, 2],
-                        [3, 5, -72, 1],
-                        [3, 5, -64, 8],
-                        [3, 5, -56, 9],
-                        [2, 0, 5, 16],
-                        [2, 10, 5, 24],
-                        [3, 5, -48, 0],
-                        [3, 5, -40, 10],
-                        [2, 0, 5, 32],
-                        [2, 10, 5, 40],
-                        [3, 5, -32, 0],
-                        [3, 5, -24, 10],
-                        [2, 0, 5, 48],
-                        [2, 10, 5, 56],
-                        [3, 5, -16, 0],
-                        [3, 5, -8, 10],
-                        [1, 7, 4],
-                        [9, rt_zc_sym]
-                    ],
-                    xa_be_x64_leaf_epilogue(d, [21])
+                    pack_regs,
+                    xa_append_fast(
+                        pack_stk,
+                        xa_append_fast([[1, 7, 4], [9, rt_zc_sym]], xa_be_x64_leaf_epilogue(d, [21]))
+                    )
                 )
             )
         )

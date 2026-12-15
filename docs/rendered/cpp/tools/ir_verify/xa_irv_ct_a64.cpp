@@ -1104,9 +1104,10 @@ template <typename M> inline auto al_map_keys(const M& m) {
     const auto n = (al_truthy(xav_str_ends_with_p(s, "0")) ? int64_t{0} : int64_t{1});
     const auto mask = xca_bm_av(n, immr, imms);
     const auto a = xca_rz(st, rn);
+    const auto ut = ((n == int64_t{1}) && (immr == int64_t{61}) && (imms == int64_t{60}));
     const auto r = [&]() -> AlVal {
       if (al_truthy(xav_str_starts_with_p(s, "and"))) {
-        return xct_and(a, mask);
+        return xct_and_raw(a, mask, ut);
       } else if (al_truthy(xav_str_starts_with_p(s, "orr"))) {
         return xct_or(a, mask);
       } else {
@@ -2090,7 +2091,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
 }
 
 /// Load a register pair from [b + off] and [b + off + w], both addressed through the base value before the pair
-/// writes it, with distinct value numbers for the two loaded words: (values c st).
+/// writes it, with distinct value numbers for the two loaded words and both stack-slot VNs preserved: (values c st).
 [[nodiscard]] std::tuple<AlVal, AlVal> xca_ld_pair(XaiCfgMap c, auto st, int64_t idx, int64_t k1, int64_t k2, int64_t b, int64_t off, int64_t w) {
   const auto [c1, st1, x1, y1] = xca_ld(c, st, idx, k1, b, int64_t{-1}, int64_t{1}, off, w, false, xcb_fresh(idx));
   const auto [c2, st2, x2, y2] = xca_ld(
@@ -2106,7 +2107,22 @@ template <typename M> inline auto al_map_keys(const M& m) {
     false,
     al_cat(xcb_fresh(idx), "p")
   );
-  return std::make_tuple(c2, al_if((k1 == int64_t{31}), [&]() { return st2; }, [&]() { return xcb_set_vn(st2, k1, xcb_reg(st1, k1), xcb_vn(st1, k1)); }));
+  const auto so = al_if((w == int64_t{8}), [&]() { return xct_so(xcb_reg(st, b)); }, [&]() { return nullptr; });
+  const auto o1 = al_if(al_is_null(so), [&]() { return nullptr; }, [&]() { return xcb_fx_add(so, off); });
+  const auto sv1 = al_if(al_is_null(o1), [&]() { return nullptr; }, [&]() { return al_get(al_at_c<3>(st1), al_cat("sv", al_str(o1))); });
+  const auto st3 = al_if((k1 == int64_t{31}), [&]() { return st2; }, [&]() { return xcb_set_vn(st2, k1, xcb_reg(st1, k1), xcb_vn(st1, k1)); });
+  return std::make_tuple(c2, [&]() -> AlVal {
+    if (al_is_null(sv1)) {
+      return st3;
+    } else {
+      return std::vector<AlVal>{
+        al_at_c<0>(st3),
+        al_at_c<1>(st3),
+        al_at_c<2>(st3),
+        al_put(al_at_c<3>(st3), al_cat("sv", al_str(al_head(sv1))), sv1),
+      };
+    }
+  }());
 }
 
 /// PC-relative address materialization and literal-pool style global loads/stores.
@@ -2137,7 +2153,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
     ), st, int64_t{3}, nullptr);
   } else {
     const auto code_p = al_or(xav_a64_local_lbl_p(lbl), [&]() -> AlVal { return (!al_is_str(lbl)); });
-    const auto p = al_if(al_truthy(code_p), [&]() { return xct_pub(); }, [&]() { return xct_ptr_av(al_cat("g:", al_str(lbl)), "obj"); });
+    const auto p = al_if(al_truthy(code_p), [&]() { return xct_pub(); }, [&]() { return xcb_gptr_av(lbl); });
     if (al_eq(op, al_sym("adr-lbl"))) {
       const auto st1 = xca_wz(st, r1, p, xcb_fresh(idx));
       return std::make_tuple(c, al_if(((!(r1 == int64_t{31})) && al_truthy(xcb_fn_has_jtbl_p(c, lbl))), [&]() { return xcb_mark_jtb(st1, r1, lbl); }, [&]() { return st1; }), int64_t{0}, nullptr);
@@ -2809,9 +2825,9 @@ template <typename M> inline auto al_map_keys(const M& m) {
       } else if (al_truthy(sg)) {
         return al_cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, al_nth(int64_t{1}, ins))));
       } else if (al_eq(op, al_sym("cbz")) && (!al_is_null(rvn))) {
-        return al_cons(st, xcb_apply_diz(st, rvn));
+        return al_cons(st, xcb_apply_diz(st, sp, rvn));
       } else if (al_eq(op, al_sym("cbnz")) && (!al_is_null(rvn))) {
-        return al_cons(xcb_apply_diz(st, rvn), st);
+        return al_cons(xcb_apply_diz(st, sp, rvn), st);
       } else {
         return al_cons(st, st);
       }

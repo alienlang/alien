@@ -1099,7 +1099,16 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
                     al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_seal") ||
                     (
                       al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_open") ||
-                      (al_equal(lbl, "rt_ffi_zc_sha256") || al_equal(lbl, "rt_ffi_zc_hmac_sha256"))
+                      (
+                        al_equal(lbl, "rt_ffi_zc_sha256") ||
+                        (
+                          al_equal(lbl, "rt_ffi_zc_hmac_sha256") ||
+                          (
+                            al_equal(lbl, "rt_ffi_zc_chacha20_block") ||
+                            (al_equal(lbl, "rt_ffi_zc_chacha20_hp_mask") || al_equal(lbl, "rt_ffi_zc_chacha20_xor"))
+                          )
+                        )
+                      )
                     )
                   )
                 )
@@ -1691,6 +1700,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_blake2b") ||
         al_equal(nm, "rt_b_bytes_aes128_cbc_mac") ||
         al_equal(nm, "rt_b_bytes_aes128_ctr32be") ||
+        al_equal(nm, "rt_b_bytes_chacha20_block") ||
         al_equal(nm, "rt_b_bytes_modexp_ct"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_bytes_find_byte_in") ||
@@ -1707,6 +1717,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_aes256_gcm_open_iv") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") ||
+        al_equal(nm, "rt_b_bytes_chacha20_xor") ||
         al_equal(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
         al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
@@ -2480,6 +2491,9 @@ function xavAmirRtArityFfi(nm: string): bigint {
         } else if (al_equal(nm, "rt_ffi_zc_sha256")) {
           return 4n;
         } else if ((al_equal(nm, "rt_ffi_zc_hmac_sha256") ||
+          al_equal(nm, "rt_ffi_zc_chacha20_block") ||
+          al_equal(nm, "rt_ffi_zc_chacha20_hp_mask") ||
+          al_equal(nm, "rt_ffi_zc_chacha20_xor") ||
           al_equal(nm, "rt_ffi_zc_aes128_gcm_seal") ||
           al_equal(nm, "rt_ffi_zc_aes128_gcm_open") ||
           al_equal(nm, "rt_ffi_zc_aes256_gcm_seal") ||
@@ -2738,6 +2752,8 @@ function xavAmirRtArity(tgt: string): bigint {
     al_equal(tgt, "rt_aead_aes_ecb_hw") ||
     al_equal(tgt, "rt_aead_aes128_cbcmac_hw") ||
     al_equal(tgt, "rt_aead_aes128_ctr_hw") ||
+    al_equal(tgt, "rt_aead_chacha20_block_hw") ||
+    al_equal(tgt, "rt_aead_chacha20_xor_hw") ||
     al_equal(tgt, "rt_aead_aes128_gcm_hw") ||
     al_equal(tgt, "rt_aead_aes256_gcm_hw") ||
     al_equal(tgt, "rt_aead_chacha20_avx2"))) {

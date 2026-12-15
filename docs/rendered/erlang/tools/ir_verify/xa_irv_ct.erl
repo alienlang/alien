@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 235 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_yh_key/1, xcb_yh/2, xcb_ymm/2, xcb_set_yh/3, xcb_set_ymm/4, xcb_vzeroupper/2, xcb_fn_has_jtbl_p/2, xcb_jtbl_span/2, xcb_jtbl_load_lbl/4, xcb_mark_jtb/3, xcb_mark_jtt/3, xcb_jtb_of/2, xcb_jtt_of/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/4, xcb_sp/1, xcb_cur_sp/2, xcb_active_slot_p/2, xcb_slot/3, xcb_set_slot/4, xcb_set_slot_vn/5, xcb_kill_below_sp/2, xcb_sp_norm/3, xcb_drop_sv/1, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/3, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc_ok_p/1, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_mem_op_err/4, xcb_load/8, xcb_load_sc/9, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/5, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_scaled_idx_nn_p/3, xcb_store/8, xcb_store_sc/9, xcb_store_vn/9, xcb_store_vn_sc/10, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/3, xcb_stack_store/5, xcb_stack_store_vn/6, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/3, xcb_vn_map/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_load_vex256_p/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld_gpr/9, xcb_bind_stack_ld_vn/9, xcb_ld_gpr_sc/10, xcb_ld_xmm_sc/11, xcb_st/8, xcb_st_sc/9, xcb_st_gpr/8, xcb_st_gpr_sc/9, xcb_st_xmm/8, xcb_st_xmm_sc/9, xcb_st_reg/6, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_simd_op_err/2, xcb_simd_vex128_p/2, xcb_simd_vex256_p/2, xcb_simd_read/3, xcb_simd_write/5, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_fx_add/2, xcb_fx_sub/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_local_tgt_p/2, xcb_rt_target_p/2, xcb_rt_abort_tgt_p/2, xcb_hw_stub_shadow_p/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_uub_refine/5, xcb_edge_states/4, xcb_bnd/1, xcb_fall_facts/4, xcb_jcc_out/8, xcb_jtbl_resolve/2, xcb_jtbl_idxs/1, xcb_jtbl_idxs_for/2, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_loc_eq/4, xcb_loc_eq_loop/7, xcb_eq_rep/2, xcb_eq_inter/3, xcb_eq_inter_loop/6, xcb_ser_eq/1, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/5, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/4, xcb_widen_map/1, xcb_call_key/3, xcb_call_fn/4, xcb_coord_selftest_ok_p/0, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_entry_yh_loop/2, xcb_bind_arg_regs/3, xcb_index_mir/7, xcb_admit_mir_labels_opts/3, xcb_admit_mir_labels/2, xcb_check_mir_opts/9, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_check_form_pre/9, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump_opts/7, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_yh_key/1, xcb_yh/2, xcb_ymm/2, xcb_set_yh/3, xcb_set_ymm/4, xcb_vzeroupper/2, xcb_fn_has_jtbl_p/2, xcb_jtbl_span/2, xcb_jtbl_load_lbl/4, xcb_mark_jtb/3, xcb_mark_jtt/3, xcb_jtb_of/2, xcb_jtt_of/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/4, xcb_sp/1, xcb_cur_sp/2, xcb_active_slot_p/2, xcb_slot/3, xcb_set_slot/4, xcb_set_slot_vn/5, xcb_kill_below_sp/2, xcb_sp_norm/3, xcb_drop_sv/1, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/3, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc_ok_p/1, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_mem_op_err/4, xcb_load/8, xcb_load_sc/9, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/5, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_scaled_idx_nn_p/3, xcb_store/8, xcb_store_sc/9, xcb_store_vn/9, xcb_store_vn_sc/10, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/3, xcb_stack_store/5, xcb_stack_store_vn/6, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/4, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/3, xcb_vn_map/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_load_vex256_p/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld_gpr/9, xcb_bind_stack_ld_vn/9, xcb_ld_gpr_sc/10, xcb_ld_xmm_sc/11, xcb_st/8, xcb_st_sc/9, xcb_st_gpr/8, xcb_st_gpr_sc/9, xcb_st_xmm/8, xcb_st_xmm_sc/9, xcb_st_reg/6, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_simd_op_err/2, xcb_simd_vex128_p/2, xcb_simd_vex256_p/2, xcb_simd_read/3, xcb_simd_write/5, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_fx_add/2, xcb_fx_sub/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_local_tgt_p/2, xcb_rt_target_p/2, xcb_rt_abort_tgt_p/2, xcb_hw_stub_shadow_p/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_uub_refine/5, xcb_edge_states/4, xcb_bnd/1, xcb_fall_facts/4, xcb_jcc_out/8, xcb_jtbl_resolve/2, xcb_jtbl_idxs/1, xcb_jtbl_idxs_for/2, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_loc_eq/4, xcb_loc_eq_loop/7, xcb_eq_rep/2, xcb_eq_inter/3, xcb_eq_inter_loop/6, xcb_ser_eq/1, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/5, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/4, xcb_widen_map/1, xcb_call_key/3, xcb_call_fn/4, xcb_coord_selftest_ok_p/0, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_entry_yh_loop/2, xcb_bind_arg_regs/3, xcb_index_mir/7, xcb_admit_mir_labels_opts/3, xcb_admit_mir_labels/2, xcb_check_mir_opts/9, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_check_form_pre/9, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump_opts/7, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -193,13 +193,13 @@ xcb_flags_k(Fl) ->
         false -> nil
     end.
 
-%% Upper bound of b when it is a public scalar known to lie in [0, 2^16), else nil.
+%% Upper bound of b when it is a public scalar known to lie in [0, 2^31], else nil.
 xcb_small_k(B) ->
     case ((not al_truthy(xct_s(B))) andalso al_null(xct_rs(B)) andalso al_null(xct_so(B))) of
         true ->
             case al_truthy(xct_known_p(B)) of
                 true -> xct_ko(B);
-                false -> case (al_truthy(xct_nn(B)) andalso is_number(xct_max_of(B)) andalso (xct_max_of(B) =< 65535)) of
+                false -> case (al_truthy(xct_nn(B)) andalso is_number(xct_max_of(B)) andalso (xct_max_of(B) =< 2147483648)) of
                     true -> xct_max_of(B);
                     false -> case al_truthy(xct_hz(B)) of
                         true -> 65535;
@@ -217,10 +217,12 @@ xcb_small_k(B) ->
 % -spec xcb_ub_refine(any(), any(), any(), boolean()) -> any().
 xcb_ub_refine(St, Sp, Fl, Holds) ->
     X = al_at(Fl, 2),
+    K = xcb_flags_k(Fl),
     case ((not al_truthy(Holds)) orelse
         al_truthy(al_at(Fl, 0)) orelse
         (not (is_list(X) andalso X =/= [])) orelse
-        al_null(xcb_flags_k(Fl))) of
+        (K =:= nil orelse K =:= []) orelse
+        (K > 65535)) of
         true -> St;
         false ->
             St1 = xcb_vn_map(
@@ -1205,8 +1207,8 @@ xcb_so_imm(R, A, K) ->
     end.
 
 %% Register-register / register-immediate ALU op result and flags source: (values av src).
-% -spec xcb_alu(integer(), any(), any()) -> any().
-xcb_alu(Op, A, B) ->
+% -spec xcb_alu(integer(), any(), any(), boolean()) -> any().
+xcb_alu(Op, A, B, UntagP) ->
     case (Op =:= 266) of
         true -> {values, xct_and(xct_addsub(A, B, nil), xct_const(4294967295)), nil};
         false -> case ((Op =:= 23) orelse (Op =:= 11)) of
@@ -1216,7 +1218,7 @@ xcb_alu(Op, A, B) ->
                 true -> R_1 = xct_addsub(A, B, true),
                 {values, R_1, xcb_arith_src(R_1)};
                 false -> case ((Op =:= 26) orelse (Op =:= 31)) of
-                    true -> R_2 = xct_and(A, B),
+                    true -> R_2 = xct_and_raw(A, B, UntagP),
                     {values, R_2, xcb_logic_src(R_2)};
                     false -> case ((Op =:= 25) orelse (Op =:= 32)) of
                         true -> R_3 = xct_or(A, B),
@@ -1263,7 +1265,7 @@ xcb_step_alu(C, St, Ins, Idx) ->
                     case (al_truthy(Same) andalso ((Op =:= 27) orelse (Op =:= 24))) of
                         true -> {values, C, xcb_set_flags(xcb_set_vn(St, D, xct_const(0), xcb_fresh(Idx)), nil, ["eq"]), 0, nil};
                         false ->
-                            {values, R0, Src} = xcb_alu(Op, A, B),
+                            {values, R0, Src} = xcb_alu(Op, A, B, ((Op =:= 31) andalso (S2 =:= -8))),
                             K = case (Op =:= 11) of
                                 true -> S2;
                                 false -> case (Op =:= 12) of
@@ -2401,7 +2403,7 @@ xcb_step_rmw(C, St, Ins, Idx) ->
                 true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": invalid source register in read-modify-write (fail closed)")), St, 3, nil};
                 false -> {values, C2, Av} = xcb_load(C, St, al_nth(1, Ins), al_nth(2, Ins), al_nth(4, Ins), 8, nil, Idx),
                 B = xcb_reg(St, al_nth(3, Ins)),
-                {values, R, Src} = xcb_alu(al_nth(5, Ins), Av, B),
+                {values, R, Src} = xcb_alu(al_nth(5, Ins), Av, B, nil),
                 {values, C3, St3} = xcb_store(C2, St, al_nth(1, Ins), al_nth(2, Ins), al_nth(4, Ins), 8, R, Idx),
                 {values, C3, xcb_set_flags(
     St3,
@@ -2959,7 +2961,7 @@ xcb_step_global(C, St, Ins, Idx) ->
                     false -> case (Op =:= 15) of
                         true -> R = al_nth(1, Ins),
                         Lbl = al_nth(2, Ins),
-                        St1 = xcb_set_vn(St, R, xct_ptr_av(("g:" ++ al_str(Lbl)), "obj"), xcb_fresh(Idx)),
+                        St1 = xcb_set_vn(St, R, xcb_gptr_av(Lbl), xcb_fresh(Idx)),
                         {values, C, case al_truthy(xcb_fn_has_jtbl_p(C, Lbl)) of
     true -> xcb_mark_jtb(St1, R, Lbl);
     false -> St1
@@ -3683,15 +3685,17 @@ xcb_rt_write_av(Name, Args) ->
         end
     end.
 
-%% A runtime helper that writes through its first argument (xcb-rt-write-av) or through raw boxed pointers
-%% (`zc-ffi-hash`, `zc-ffi-aead`) taints active caller stack slots; proven-disjoint ZC spans restore saved AArch64 LR
-%% and record sticky `unkptr`/`unkstk`, otherwise record `unkwr`/`unkptr`/`unkst` (plus `xcb-unk-store` on TCB args).
+%% Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
+%% (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
 % -spec xcb_rt_unk_write(xai_cfg_map(), any(), string(), list(), string()) -> any().
 xcb_rt_unk_write(C, St, Name, Args, Where) ->
     Kind = xct_rt_kind(Name),
     V = xcb_rt_write_av(Name, Args),
     A0 = xct_arg(Args, 0),
-    case ((Kind =:= "zc-ffi-hash") orelse (Kind =:= "zc-ffi-aead")) of
+    case ((Kind =:= "zc-ffi-hash") orelse
+        (Kind =:= "zc-ffi-cc7") orelse
+        (Kind =:= "zc-ffi-cc9") orelse
+        (Kind =:= "zc-ffi-aead")) of
         true -> D = xct_mk(true, 0, 0, nil, nil, xct_unk_rs(), nil),
         Sp = xcb_cur_sp(C, St),
         HasTc = xav_list_any_p(fun(A) -> xca_tc_p(A) end, Args),
@@ -3969,12 +3973,7 @@ xcb_user_call(C, St, Lbl, EntryOff, TailP, Idx) ->
     false -> al_put(Back, Spk, xcb_reg(St, Spk))
 end, "sbfree", al_map_get_or(al_at(St, 0), "sbfree", xcb_sbfree0())),
                     Fr = xcb_sbfree_ids(Ex),
-                    Rvn = xcb_fresh(Idx),
-                    Edz2 = xcb_di_drop_pfx(ExDiz, Cpfx),
-                    Loc0 = case ((not al_truthy(TailP)) andalso is_map(Edz2) andalso (al_len(Edz2) > 0)) of
-                        true -> al_put(al_put(#{}, 0, Rvn), ("diz:" ++ Rvn), Edz2);
-                        false -> #{}
-                    end,
+                    Loc0 = xcb_call_loc0(C2, St, Lbl, TailP, Idx, ExDiz, Cpfx),
                     {values, C2, xcb_after_call(
     C2,
     xcb_sbfree_add(
@@ -4342,21 +4341,27 @@ xcb_uub_refine(St, Sp, Fl, Cc, TakenP) ->
     case ((U =:= nil orelse U =:= []) orelse (U =< 0)) of
         true -> St;
         false ->
-            xcb_vn_map(
+            xcb_record_au_di(
                 St,
-                Sp,
+                xcb_vn_map(
+                    St,
+                    Sp,
+                    al_car(X),
+                    fun(V) -> case ((not al_truthy(xct_s(V))) andalso
+                            al_truthy(xct_scalar_p(V)) andalso
+                            ((not al_truthy(NeedNn)) orelse al_truthy(xct_nn(V)))) of
+                            true ->
+                                Old = xct_uub(V),
+                                al_put(xct_with_nn(V), 12, case (is_number(Old) andalso (Old < U)) of
+                        true -> Old;
+                        false -> U
+                    end);
+                            false -> V
+                        end end
+                ),
                 al_car(X),
-                fun(V) -> case ((not al_truthy(xct_s(V))) andalso
-                        al_truthy(xct_scalar_p(V)) andalso
-                        ((not al_truthy(NeedNn)) orelse al_truthy(xct_nn(V)))) of
-                        true ->
-                            Old = xct_uub(V),
-                            al_put(xct_with_nn(V), 12, case (is_number(Old) andalso (Old < U)) of
-                    true -> Old;
-                    false -> U
-                end);
-                        false -> V
-                    end end
+                U,
+                NeedNn
             )
     end.
 
@@ -4422,10 +4427,10 @@ xcb_edge_states(St, Sp, Cc, Fl) ->
         true
     ),
     al_cons(case (al_truthy(Ztest) andalso (Cc =:= "ne")) of
-    true -> xcb_apply_diz(F0, al_car(X));
+    true -> xcb_apply_diz(F0, Sp, al_car(X));
     false -> F0
 end, case (al_truthy(Ztest) andalso (Cc =:= "e")) of
-    true -> xcb_apply_diz(T0, al_car(X));
+    true -> xcb_apply_diz(T0, Sp, al_car(X));
     false -> T0
 end).
 
@@ -6143,17 +6148,14 @@ xcb_check_mir_opts(Lmod, Mir, Want0, Idxs, Ovr, Declass, RtTbls, Arch, RtMode) -
                 #{},
                 nil
             ),
-            PosLn = case (al_truthy(Okf) andalso al_truthy(xcb_mir_pos_order_ok_p(Mir, Lnames))) of
+            PosLn = case (al_truthy(Okf) andalso al_truthy(xcb_mir_pos_order_ok_p(Mir, Lnames, Fns))) of
                 true -> Lnames;
                 false -> nil
             end,
-            ExactOk = xcb_mir_all_untagged_in_fns_p(
-                Mir,
-                case al_truthy(Okf) of
-                    true -> Fns;
-                    false -> #{}
-                end
-            ),
+            ExactOk = case (not (PosLn =:= nil orelse PosLn =:= [])) of
+                true -> xcb_mir_all_untagged_in_fns_p(Mir, Fns);
+                false -> (not al_truthy(xcb_mir_has_untagged_gen_p(Mir)))
+            end,
             {values, Mfns, Mnames, Labels} = xcb_index_mir(
                 Mir,
                 case al_truthy(Okf) of
@@ -6170,17 +6172,30 @@ xcb_check_mir_opts(Lmod, Mir, Want0, Idxs, Ovr, Declass, RtTbls, Arch, RtMode) -
                 true -> xct_resolve_name_ex(Lnames, Want, ExactP);
                 false -> {values, nil, nil}
             end,
-            {values, Lbl, Berr} = xcb_pick_mir_lbl(Mfns, Mnames, Labels, ByAir, Want, ExactP, ExactOk),
+            {values, Lbl, Berr} = xcb_pick_mir_lbl(
+                case al_truthy(Okf) of
+                    true -> Fns;
+                    false -> #{}
+                end,
+                Mfns,
+                Mnames,
+                Labels,
+                ByAir,
+                Want,
+                ExactP,
+                ExactOk
+            ),
             {values, F, Ferr} = case (al_truthy(Okf) andalso
                 (not (Lnames =:= nil orelse Lnames =:= [])) andalso
                 (not (Lbl =:= nil orelse Lbl =:= []))) of
-                true -> xcb_mir_air_fn(Fns, ByAir, maps:get(Lbl, Mfns, nil), Lbl, ExactOk);
+                true -> xcb_mir_air_fn(Fns, Mnames, ByAir, maps:get(Lbl, Mfns, nil), Lbl);
                 false -> {values, nil, nil}
             end,
             Kinds = case (F =:= nil orelse F =:= []) of
                 true -> xcb_raw_kinds(Idxs);
                 false -> lists:reverse(xav_list_fold(fun(Acc, P) -> al_cons(xct_param_kind(P), Acc) end, nil, al_nth(2, F)))
             end,
+            Serr = xct_span_bind_err(Want, Kinds, Idxs, Ovr),
             case (not (Berr =:= nil orelse Berr =:= [])) of
                 true -> {values, nil, Berr, nil};
                 false -> case (not (Ferr =:= nil orelse Ferr =:= [])) of
@@ -6194,38 +6209,54 @@ end, nil};
                             (xcb_mir_bind_prio(Mfns, Mnames, Lbl, ByAir, ExactOk) =:= 1) andalso
                             (not (xav_list_len(Labels) =:= xav_list_len(Lnames)))) of
                             true -> {values, nil, ("AIR-L/MIR function count mismatch (" ++ al_str(xav_list_len(Lnames)) ++ " vs " ++ al_str(xav_list_len(Labels)) ++ "): cannot map " ++ Want ++ " to its MIR label"), nil};
-                            false -> case ((not (F =:= nil orelse F =:= [])) andalso
-                                al_truthy(xcb_mixed_overflow_p(al_nth(2, F), xcb_nreg(Arch), 0, 0))) of
-                                true -> {values, nil, (Want ++ ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), nil};
-                                false -> case (al_truthy(xav_list_any_p(fun(I) -> (I >= xcb_nreg(Arch)) end, Idxs)) andalso
-                                    ((F =:= nil orelse F =:= []) orelse (not al_truthy(xcb_gpr_params_p(al_nth(2, F)))))) of
-                                    true -> {values, nil, (Want ++ ": secret parameter index >= " ++ al_str(xcb_nreg(Arch)) ++ " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), nil};
-                                    false -> case al_truthy(xav_list_any_p(fun(I_1) -> (I_1 >= xav_list_len(Kinds)) end, Idxs)) of
-                                        true -> {values, nil, (Want ++ ": secret parameter index out of range"), nil};
-                                        false -> C0 = xct_hp_init(
-                                            xcb_arch_ctx(
-                                                al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "rt-mode", RtMode), "afns", case al_truthy(Okf) of
-                                                    true -> Fns;
-                                                    false -> #{}
-                                                end), "mfns", Mfns), "mnames", Mnames), "mlbls", Mlbls), "rt", RtTbls), "gs", #{}), "rec-fns", xcb_precompute_rec_fns(Mfns, (Arch =:= "a64"))),
-                                                Arch
-                                            )
-                                        ),
-                                        Ps = case (F =:= nil orelse F =:= []) of
-                                            true -> nil;
-                                            false -> al_nth(2, F)
-                                        end,
-                                        {values, C1a, Avs} = xct_entry_args_loop(C0, Kinds, 0, Idxs, Ovr, nil),
-                                        C1 = xcb_seed_extra_args(C1a, Avs, 0, xcb_nreg(Arch)),
-                                        Est = case (Arch =:= "a64") of
-                                            true -> xca_entry_state(Avs, Ps);
-                                            false -> xcb_entry_state(Avs, Ps)
-                                        end,
-                                        Viols = lists:reverse(maps:get("viol", xcb_rounds(C1, Lbl, xcb_seed_tc_args(Est, Avs, 0, xcb_nreg(Arch)), 0), nil)),
-                                        {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
+                            false -> case (al_truthy(Okf) andalso
+                                (not (Lnames =:= nil orelse Lnames =:= [])) andalso
+                                (F =:= nil orelse F =:= [])) of
+                                true -> {values, nil, (Want ++ ": cannot bind MIR label " ++ Lbl ++ " to a validated AIR-L signature"), nil};
+                                false -> case ((not (F =:= nil orelse F =:= [])) andalso
+                                    al_truthy(xcb_mixed_overflow_p(al_nth(2, F), xcb_nreg(Arch), 0, 0))) of
+                                    true -> {values, nil, (Want ++ ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), nil};
+                                    false -> case ((F =:= nil orelse F =:= []) andalso
+                                        al_truthy(xav_list_any_p(fun(I) -> (I >= xcb_nreg(Arch)) end, Idxs))) of
+                                        true -> {values, nil, (Want ++ ": secret parameter index >= " ++ al_str(xcb_nreg(Arch)) ++ " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), nil};
+                                        false -> case al_truthy(xav_list_any_p(fun(I_1) -> (I_1 >= xav_list_len(Kinds)) end, Idxs)) of
+                                            true -> {values, nil, (Want ++ ": secret parameter index out of range"), nil};
+                                            false -> case (not (Serr =:= nil orelse Serr =:= [])) of
+                                                true -> {values, nil, Serr, nil};
+                                                false -> C0 = xct_hp_init(
+                                                    xcb_arch_ctx(
+                                                        al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "rt-mode", RtMode), "afns", case al_truthy(Okf) of
+                                                            true -> Fns;
+                                                            false -> #{}
+                                                        end), "mfns", Mfns), "mnames", Mnames), "mlbls", Mlbls), "rt", RtTbls), "gs", #{}), "rec-fns", xcb_precompute_rec_fns(Mfns, (Arch =:= "a64"))),
+                                                        Arch
+                                                    )
+                                                ),
+                                                Ps = case (F =:= nil orelse F =:= []) of
+                                                    true -> nil;
+                                                    false -> al_nth(2, F)
+                                                end,
+                                                {values, C1a, Avs} = xct_entry_args_loop(C0, Kinds, 0, Idxs, Ovr, nil),
+                                                GprOvf = case (not (F =:= nil orelse F =:= [])) of true -> xcb_gpr_params_p(Ps); false -> nil end,
+                                                C1 = case al_truthy(GprOvf) of
+                                                    true -> xcb_seed_extra_args(C1a, Avs, 0, xcb_nreg(Arch));
+                                                    false -> C1a
+                                                end,
+                                                Est0 = case (Arch =:= "a64") of
+                                                    true -> xca_entry_state(Avs, Ps);
+                                                    false -> xcb_entry_state(Avs, Ps)
+                                                end,
+                                                Est = case al_truthy(GprOvf) of
+                                                    true -> xcb_seed_tc_args(Est0, Avs, 0, xcb_nreg(Arch));
+                                                    false -> Est0
+                                                end,
+                                                Viols = lists:reverse(maps:get("viol", xcb_rounds(C1, Lbl, Est, 0), nil)),
+                                                {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
     true -> "OK";
     false -> al_car(Viols)
 end, Viols}
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -6488,7 +6519,10 @@ xcb_secret_desc(Idxs, Ovr) ->
                         true -> "auto";
                         false -> case is_list(K) of
                             true -> K;
-                            false -> "struct"
+                            false -> case ((is_list(K) andalso K =/= []) andalso (al_car(K) =:= span)) of
+                                true -> (al_nth(1, K) ++ "=" ++ al_str(al_nth(2, K)));
+                                false -> "struct"
+                            end
                         end
                     end), Acc) end,
                     nil,

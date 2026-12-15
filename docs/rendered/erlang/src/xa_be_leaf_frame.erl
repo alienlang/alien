@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 186 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 187 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_leaf_bail_lbl/1, xa_be_leaf_bail_pair/2, xa_be_leaf_bail_any_p/2, xa_be_leaf_merge_ro_bail/5, xa_be_leaf_ro_err_mir_lbls/2, xa_be_leaf_ro_err_mir_loop/4, xa_be_leaf_fast_lbl/1, xa_be_leaf_slow_lbl/1, xa_be_leaf_ctx_data_map/2, xa_be_leaf_nojt_fn/2, xa_be_leaf_nojt_arms/5, xa_be_leaf_nojt_bmap/3, xa_be_leaf_nojt_succs/1, xa_be_leaf_nojt_reach_p/5, xa_be_leaf_nojt_p/1, xa_be_leaf_nojt_max_arms/0, xa_be_leaf_nojt_jinfo/2, xa_be_leaf_ctx_of/1, xa_be_leaf_last_lbl/3, xa_be_x64_leaf_bail_lower/2, xa_be_a64_leaf_bail_lower/2, xa_be_leaf_tag_div/7, xa_be_leaf_tag_seg/4, xa_be_leaf_tag_seg_acc/5, xa_be_leaf_op_tag_loc/2, xa_be_x64_leaf_tag_div/9, xa_be_a64_leaf_tag_div/9, xa_be_leaf_div_tag_p/1, xa_be_leaf_keep_div_tag/2, xa_be_leaf_strip_div_tags/2, xa_be_leaf_last/1, xa_be_leaf_butlast/1, xa_be_leaf_mk_desc/7, xa_be_leaf_desc_isa/1, xa_be_leaf_desc_abi/1, xa_be_leaf_desc_framed_p/1, xa_be_leaf_desc_raw_p/1, xa_be_leaf_desc_cs/1, xa_be_leaf_desc_n/1, xa_be_leaf_desc_saves/1, xa_be_leaf_frameless_desc/2, xa_be_leaf_align16/1, xa_be_leaf_save_slots/3, xa_be_leaf_c_abi_plan/1, xa_be_leaf_cls_has_stack_p/1, xa_be_leaf_cls_reg_counts/3, xa_be_x64_leaf_mk_desc_ex/6, xa_be_a64_leaf_mk_desc_ex/5, xa_be_leaf_uniq_p/2, xa_be_leaf_saves_ok_p/5, xa_be_leaf_cs_allowed/2, xa_be_leaf_subset_p/2, xa_be_leaf_desc_ok_p/2, xa_be_x64_leaf_arg_regs/6, xa_be_x64_leaf_slot_moves/3, xa_be_x64_leaf_prologue/1, xa_be_x64_leaf_push_list/2, xa_be_x64_leaf_epilogue/2, xa_be_x64_leaf_pop_rev/2, xa_be_x64_leaf_bail_stub/2, xa_be_x64_leaf_frame_rets/3, xa_be_x64_leaf_fast_body/5, xa_be_x64_leaf_rmask/2, xa_be_x64_leaf_rbit/2, xa_be_x64_leaf_rbits/4, xa_be_x64_leaf_xmms_ok_p/3, xa_be_x64_leaf_i32_p/1, xa_be_x64_leaf_idx_disp/1, xa_be_x64_leaf_idx_ok_p/1, xa_be_x64_leaf_mo_ro/1, xa_be_leaf_mm_ffi_p/1, xa_be_leaf_mm_al_sz/1, xa_be_leaf_mm_ro_only_p/1, xa_be_x64_leaf_mir_regs/5, xa_be_x64_leaf_spill_p/2, xa_be_x64_leaf_stk_p/3, xa_be_x64_leaf_mir_mem_regs/5, xa_be_x64_leaf_u_succs/4, xa_be_x64_leaf_u_reach/6, xa_be_x64_leaf_u_emit_insts/8, xa_be_x64_leaf_u_emit_blks/8, xa_be_leaf_bail_refs/3, xa_be_leaf_used_cs/3, xa_be_x64_leaf_ra_unframe/1, xa_be_x64_leaf_unframe_exits/2, xa_be_x64_leaf_remap_spills/3, xa_be_x64_leaf_min_neg_rbp/2, xa_be_x64_leaf_uses_rbp_off_p/2, xa_be_leaf_stk_desc_matches_cls_p/3, xa_be_leaf_stk_has_gpr_p/2, xa_be_leaf_promo_find_load/6, xa_be_leaf_promo_skip_conv/4, xa_be_leaf_promo_fp_load_p/2, xa_be_leaf_promo_priv_store_p/2, xa_be_leaf_promo_step/3, xa_be_leaf_promo_walk/8, xa_be_leaf_promo_forwarded_p/7, xa_be_leaf_remap_stk_desc_body_ex/6, xa_be_leaf_remap_stk_desc_loop/10, xa_be_leaf_prov_tracked_p/1, xa_be_leaf_prov_ovlp_spill_p/4, xa_be_leaf_prov_mem_ok_p/6, xa_be_leaf_prov_idx_ok_p/8, xa_be_leaf_prov_off/2, xa_be_leaf_prov_comb/4, xa_be_leaf_prov_set/3, xa_be_leaf_prov_clr_spills/4, xa_be_leaf_prov_reads_tr_p/4, xa_be_leaf_x64_gw/1, xa_be_leaf_prov_kill_ws/3, xa_be_leaf_prov_kill/3, xa_be_leaf_prov_meet_val/2, xa_be_leaf_prov_meet_ks/4, xa_be_leaf_prov_meet/2, xa_be_leaf_prov_eq_p/2, xa_be_leaf_prov_eq_ks/3, xa_be_leaf_x64_mem_sz/1, xa_be_leaf_x64_sib_sc/2, xa_be_leaf_prov_step_x64/5, xa_be_leaf_prov_step_a64/6, xa_be_leaf_prov_walk/10, xa_be_leaf_prov_map/6, xa_be_leaf_mir_mem_prov_ok_p/6, xa_be_x64_leaf_clone_u_ex/9, xa_be_leaf_c_params_ok_p/1, xa_be_x64_leaf_u_sig_p/3, xa_be_x64_leaf_cabi_split/9, xa_be_x64_leaf_cabi_load_stk/3, xa_be_x64_emit_entry_params_leaf_c_abi/9, xa_be_x64_leaf_param_homes/5, xa_be_x64_leaf_param_homes_loop/8, xa_be_x64_leaf_arg_regs_cls/3, xa_be_x64_leaf_fix_regs_cls/4, xa_be_leaf_cnt_tag61/2, xa_be_x64_leaf_chk_cls/5, xa_be_x64_leaf_chk_cls_loop/6, xa_be_x64_leaf_tag_cls/4, xa_be_x64_leaf_ra_tgt_cs/1, xa_be_x64_leaf_u_compile_plan/6, xa_be_leaf_fn_has_op_p/2, xa_be_leaf_has_op_blks/3, xa_be_leaf_has_op_insts/3, xa_be_leaf_mem_ok_p/2, xa_be_leaf_fn_alloca_bytes/1, xa_be_leaf_al_blks/4, xa_be_leaf_mem_mode/3, xa_be_leaf_addr_tag_p/1, xa_be_x64_leaf_u_clone_checked_ex/9, xa_be_x64_leaf_u_try/4, xa_be_x64_leaf_u_try_fin/5, xa_be_x64_leaf_u_try_plain/1, xa_be_x64_leaf_u_try_opt/5, xa_be_x64_leaf_u_try_opt_u/6, xa_be_leaf_win64_t2_p/1, xa_be_x64_leaf_u_assemble/6, xa_be_x64_leaf_final_ok_p/4, xa_be_leaf_mir_max/0, xa_be_leaf_mir_cap_ok_p/2, xa_be_leaf_prefix_eq_p/3, xa_be_x64_leaf_final_scan/7, xa_be_x64_leaf_emit_tramp3/8, xa_be_x64_leaf_g_early/3, xa_obj_x64_leaf_fast_p/1, xa_obj_x64_unw_has_alloc_p/1, xa_obj_x64_leaf_unw_close/6, xa_be_x64_leaf_code_pushes/3, xa_be_x64_leaf_code_alloc/1, xa_be_x64_leaf_code_alloc_at/2, xa_be_x64_leaf_epi_indep_p/4, xa_be_x64_leaf_epi_pops_p/4, xa_be_leaf_zc_rt_target/2, xa_be_leaf_zc_crypto_match/3, xa_be_x64_leaf_zc_tramp_try/4]).
 
@@ -2997,11 +2997,10 @@ xa_be_x64_leaf_clone_u_ex(UIr, Flbl, CSym, Fixr, Win64P, CsP, MemP, SpillP, StkD
         maps:is_key(B0, Lm0) orelse
         (al_truthy(RoErrP) andalso maps:is_key(al_cdr(Bail), Lm0))) of
         true -> fail;
-        false ->
-            case (is_list(Bail) andalso Bail =/= []) of
-                true -> al_put(al_put(Lm0, al_car(Bail), al_car(Bail)), al_cdr(Bail), al_cdr(Bail));
-                false -> al_put(Lm0, Bail, Bail)
-            end
+        false -> case (is_list(Bail) andalso Bail =/= []) of
+            true -> al_put(al_put(Lm0, al_car(Bail), al_car(Bail)), al_cdr(Bail), al_cdr(Bail));
+            false -> al_put(Lm0, Bail, Bail)
+        end
     end,
     Tails = case (Lm =:= fail) of
         true -> nil;
@@ -4501,6 +4500,9 @@ xa_be_leaf_zc_rt_target(Rtn, N) ->
         [
             ["rt_ffi_zc_sha256", 4 | "rt_zc_sha256_raw"],
             ["rt_ffi_zc_hmac_sha256", 6 | "rt_zc_hmac_sha256_raw"],
+            ["rt_ffi_zc_chacha20_hp_mask", 6 | "rt_zc_chacha20_hp_mask_raw"],
+            ["rt_ffi_zc_chacha20_block", 7 | "rt_zc_chacha20_block_raw"],
+            ["rt_ffi_zc_chacha20_xor", 9 | "rt_zc_chacha20_xor_raw"],
             ["rt_ffi_zc_aes128_gcm_seal", 12 | "rt_zc_aes128_gcm_seal_ctx"],
             ["rt_ffi_zc_aes128_gcm_open", 12 | "rt_zc_aes128_gcm_open_ctx"],
             ["rt_ffi_zc_aes256_gcm_seal", 12 | "rt_zc_aes256_gcm_seal_ctx"],
@@ -4516,15 +4518,48 @@ xa_be_leaf_zc_rt_target(Rtn, N) ->
 
 %% True when `params` is a list of alternating `(c-ptr, i64)` pairs.
 % local
-xa_be_leaf_zc_params_ok_p(Params) ->
+xa_be_leaf_zc_pairs_ok_p(Params) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> true;
         false -> case (al_pairp(al_cdr(Params)) andalso
             (xa_be_x64_param_fty(al_car(Params)) =:= "c-ptr") andalso
             (xa_be_x64_param_fty(al_car(al_cdr(Params))) =:= "i64")) of
-            true -> xa_be_leaf_zc_params_ok_p(al_cdr(al_cdr(Params)));
+            true -> xa_be_leaf_zc_pairs_ok_p(al_cdr(al_cdr(Params)));
             false -> nil
         end
+    end.
+
+%% True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+% local
+xa_be_leaf_zc_params_ok_p(Params, Nparams) ->
+    case ((Nparams =:= 7) orelse (Nparams =:= 9)) of
+        true ->
+            case (is_list(Params) andalso Params =/= []) of
+                true ->
+                    case al_pairp(al_cdr(Params)) of
+                        true ->
+                            case al_pairp(al_cdr(al_cdr(Params))) of
+                                true ->
+                                    case (xa_be_x64_param_fty(al_car(Params)) =:= "c-ptr") of
+                                        true ->
+                                            case (xa_be_x64_param_fty(al_car(al_cdr(Params))) =:= "i64") of
+                                                true ->
+                                                    case (xa_be_x64_param_fty(al_nth(2, Params)) =:= "i64") of
+                                                        true ->
+                                                            xa_be_leaf_zc_pairs_ok_p(al_cdr(al_cdr(al_cdr(Params))));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> xa_be_leaf_zc_pairs_ok_p(Params)
     end.
 
 %% Build name -> block map for AIR-L function blocks `blks` from index `i` to `nb`.
@@ -4789,9 +4824,13 @@ xa_be_leaf_zc_crypto_match(D, Flbl, Idx) ->
     Nparams = xa_list_len(Params),
     RetTy = al_str(xa_ffi_exp_ret(D)),
     case (not ((is_list(Hit) andalso Hit =/= []) andalso
-        ((Nparams =:= 4) orelse (Nparams =:= 6) orelse (Nparams =:= 12)) andalso
+        ((Nparams =:= 4) orelse
+            (Nparams =:= 6) orelse
+            (Nparams =:= 7) orelse
+            (Nparams =:= 9) orelse
+            (Nparams =:= 12)) andalso
         ((RetTy =:= "i64") orelse (RetTy =:= "int")) andalso
-        al_truthy(xa_be_leaf_zc_params_ok_p(Params)) andalso
+        al_truthy(xa_be_leaf_zc_params_ok_p(Params, Nparams)) andalso
         (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D)))))) of
         true -> nil;
         false ->
@@ -4825,39 +4864,54 @@ xa_be_leaf_zc_crypto_match(D, Flbl, Idx) ->
             end
     end.
 
-%% Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR body: 1-insn tail jump (4/6-arg hash) or 96B framed stack packer (12-arg AEAD).
+%% Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
 % local
 xa_be_x64_leaf_zc_fast_body(CSym, RtZcSym, Nparams) ->
     case (Nparams =< 6) of
         true -> [[0, xa_be_leaf_fast_lbl(CSym)], [7, RtZcSym]];
         false ->
-            D = xa_be_leaf_mk_desc("x86-64", "sysv", true, nil, nil, 96, nil),
+            Fsz = case (Nparams =:= 7) of
+                true -> 64;
+                false -> case (Nparams =:= 9) of
+                    true -> 80;
+                    false -> 96
+                end
+            end,
+            B0 = al_wrap((0 - Fsz)),
+            D = xa_be_leaf_mk_desc("x86-64", "sysv", true, nil, nil, Fsz, nil),
+            PackRegs = [
+                [3, 5, B0, 7],
+                [3, 5, al_wrap((B0 + 8)), 6],
+                [3, 5, al_wrap((B0 + 16)), 2],
+                [3, 5, al_wrap((B0 + 24)), 1],
+                [3, 5, al_wrap((B0 + 32)), 8],
+                [3, 5, al_wrap((B0 + 40)), 9]
+            ],
+            PackStk = case (Nparams =:= 7) of
+                true -> [[2, 0, 5, 16], [3, 5, -16, 0]];
+                false -> case (Nparams =:= 9) of
+                    true -> [[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -32, 0], [3, 5, -24, 10], [2, 0, 5, 32], [3, 5, -16, 0]];
+                    false -> [
+                        [2, 0, 5, 16],
+                        [2, 10, 5, 24],
+                        [3, 5, -48, 0],
+                        [3, 5, -40, 10],
+                        [2, 0, 5, 32],
+                        [2, 10, 5, 40],
+                        [3, 5, -32, 0],
+                        [3, 5, -24, 10],
+                        [2, 0, 5, 48],
+                        [2, 10, 5, 56],
+                        [3, 5, -16, 0],
+                        [3, 5, -8, 10]
+                    ]
+                end
+            end,
             al_cons([0, xa_be_leaf_fast_lbl(CSym)], xa_append_fast(
     xa_be_x64_leaf_prologue(D),
     xa_append_fast(
-        [
-            [3, 5, -96, 7],
-            [3, 5, -88, 6],
-            [3, 5, -80, 2],
-            [3, 5, -72, 1],
-            [3, 5, -64, 8],
-            [3, 5, -56, 9],
-            [2, 0, 5, 16],
-            [2, 10, 5, 24],
-            [3, 5, -48, 0],
-            [3, 5, -40, 10],
-            [2, 0, 5, 32],
-            [2, 10, 5, 40],
-            [3, 5, -32, 0],
-            [3, 5, -24, 10],
-            [2, 0, 5, 48],
-            [2, 10, 5, 56],
-            [3, 5, -16, 0],
-            [3, 5, -8, 10],
-            [1, 7, 4],
-            [9, RtZcSym]
-        ],
-        xa_be_x64_leaf_epilogue(D, [21])
+        PackRegs,
+        xa_append_fast(PackStk, xa_append_fast([[1, 7, 4], [9, RtZcSym]], xa_be_x64_leaf_epilogue(D, [21])))
     )
 ))
     end.

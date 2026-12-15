@@ -97,80 +97,20 @@
   ;; 2. RFC 8439 ChaCha20-Poly1305 AEAD
   ;; ============================================================
 
-  ;; Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers.
-  (defmacro chacha20-unrolled-xor64 (key ctr nonce data off)
-    (let* ((xsym (lambda (i) (sym (cat "x" (str i)))))
-           (rot32 (lambda (v l r)
-                    (list 'fxand (list 'fxor (list 'fxshl v l) (list 'fxshr v r)) 4294967295)))
-           (qr-step (lambda (a b d l r acc)
-                      (cons (list d (rot32 d l r))
-                        (cons (list d (list 'fxxor d a))
-                          (cons (list a (list 'fxand (list 'fx+ a b) 4294967295)) acc)))))
-           (qr (lambda (ia ib ic id acc)
-                 (let ((a (xsym ia)) (b (xsym ib)) (c (xsym ic)) (d (xsym id)))
-                   (qr-step c d b 7 25
-                     (qr-step a b d 8 24
-                       (qr-step c d b 12 20
-                         (qr-step a b d 16 16 acc)))))))
-           (dr (lambda (acc)
-                 (qr 3 4 9 14 (qr 2 7 8 13 (qr 1 6 11 12 (qr 0 5 10 15
-                   (qr 3 7 11 15 (qr 2 6 10 14 (qr 1 5 9 13 (qr 0 4 8 12 acc))))))))))
-           (rounds (lambda (self n acc)
-                     (if (<= n 0) acc (self self (- n 1) (dr acc)))))
-           (init-bnds
-             (list (list 'k0 (list 'bytes-u32-at key 0)) (list 'k1 (list 'bytes-u32-at key 4))
-                   (list 'k2 (list 'bytes-u32-at key 8)) (list 'k3 (list 'bytes-u32-at key 12))
-                   (list 'k4 (list 'bytes-u32-at key 16)) (list 'k5 (list 'bytes-u32-at key 20))
-                   (list 'k6 (list 'bytes-u32-at key 24)) (list 'k7 (list 'bytes-u32-at key 28))
-                   (list 'n0 (list 'bytes-u32-at nonce 0)) (list 'n1 (list 'bytes-u32-at nonce 4))
-                   (list 'n2 (list 'bytes-u32-at nonce 8))
-                   '(x0 1634760805) '(x1 857760878) '(x2 2036477234) '(x3 1797285236)
-                   '(x4 k0) '(x5 k1) '(x6 k2) '(x7 k3) '(x8 k4) '(x9 k5) '(x10 k6) '(x11 k7)
-                   (list 'x12 ctr) '(x13 n0) '(x14 n1) '(x15 n2)))
-           (inits (list 1634760805 857760878 2036477234 1797285236
-                        'k0 'k1 'k2 'k3 'k4 'k5 'k6 'k7 ctr 'n0 'n1 'n2))
-           (out-words (lambda (self i ys acc)
-                        (if (null ys)
-                          (list 'let* (reverse acc) '(strbuf-to-str buf))
-                          (let* ((pos (if (= i 0) off (list 'fx+ off (* i 4))))
-                                 (word (list 'fxxor (list 'fx+ (xsym i) (car ys)) (list 'bytes-u32-at data pos))))
-                            (self self (+ i 1) (cdr ys)
-                              (cons (list '(buf !strbuf) (list 'strbuf-push-u32! 'buf word)) acc))))))
-           (all-bnds (reverse (rounds rounds 10 (reverse init-bnds)))))
-      (list 'let* all-bnds (out-words out-words 0 inits (list '((buf !strbuf) (strbuf-new 64)))))))
-
-  ;; XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-  ;; are unrolled at compile time into flat locals so the state stays in registers/frame.
-  (def- chacha20-xor64 ((key str) (ctr i64) (nonce str) (data str) (off i64)) -> str
-    (chacha20-unrolled-xor64 key ctr nonce data off))
-  ;; Produce a block after the caller has checked key, nonce and counter bounds.
-  (def- chacha20-block-core ((key str) (counter i64) (nonce str)) -> str
-    (chacha20-xor64 key counter nonce (zero-bytes 64) 0))
-
   ;; Check the IETF key and nonce sizes and that the last block cannot wrap the 32-bit counter.
   (def- chacha20-inputs-ok ((key str) (ctr i64) (nonce str) (n i64)) -> bool
     (and (fx= (len key) 32) (fx= (len nonce) 12) (>= ctr 0) (<= ctr 4294967295)
          (<= n (* (- 4294967296 ctr) 64))))
 
-  ;; Produce one 64-byte ChaCha20 block; reject invalid inputs before doing word arithmetic.
+  ;; Produce one 64-byte ChaCha20 block (`bytes-chacha20-block` SIMD fast path); reject invalid inputs before dispatch.
   (def chacha20-block ((key str) (counter i64) (nonce str)) -> str
-    (if (chacha20-inputs-ok key counter nonce 64) (chacha20-block-core key counter nonce)
+    (if (chacha20-inputs-ok key counter nonce 64) (bytes-chacha20-block key counter nonce)
       (error "Invalid ChaCha20 key, nonce or counter")))
 
-  ;; Encrypt/decrypt data[off..end) in place-read 64-byte blocks, one output string per block, joined once.
-  ;; Only a final partial block slices its input and keystream.
-  (def- chacha20-stream ((key str) (ctr i64) (nonce str) (data str) (off i64) (end i64) (acc (list str))) -> str
-    (let ((rem (fx- end off)))
-      (cond
-        ((fx<= rem 0) (bytes-concat (reverse acc)))
-        ((fx>= rem 64)
-         (chacha20-stream key (fx+ ctr 1) nonce data (fx+ off 64) end (cons (chacha20-xor64 key ctr nonce data off) acc)))
-        (t (bytes-concat (reverse (cons (bytes-xor (sub data off end) (sub (chacha20-block-core key ctr nonce) 0 rem)) acc)))))))
-
-  ;; Encrypt/decrypt a stream without ever reusing block counter zero on overflow.
+  ;; Encrypt/decrypt a stream without ever reusing block counter zero on overflow (`bytes-chacha20-xor` SIMD fast path).
   (def chacha20-encrypt ((key str) (counter i64) (nonce str) (plaintext str)) -> str
     (if (chacha20-inputs-ok key counter nonce (len plaintext))
-      (chacha20-stream key counter nonce plaintext 0 (len plaintext) nil)
+      (bytes-chacha20-xor key counter nonce plaintext)
       (error "Invalid ChaCha20 key, nonce or counter range")))
 
   ;; Finish Poly1305 by fully carrying, selecting h or h-p without a branch, and adding s.
@@ -1380,10 +1320,12 @@
            (sl (if client (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m)))
            (seq (tls-write-seq c))
            (iv (if client (tlsconnection-c-iv c) (tlsconnection-s-iv c))))
-      (if (fx>= (tls-seq-count seq) (tls-record-limit (tls-dir-klen c client) nil)) nil
-        (if (fx> sl 0)
-          (tls-seal-slot (tlsconnmeta-cipher m) sl iv seq ct body)
-          (tls-seal (if client (tlsconnection-c-key c) (tlsconnection-s-key c)) iv seq ct body)))))
+      (cond
+        ((fx>= (tls-seq-count seq) (tls-record-limit (tls-dir-klen c client) nil))
+         nil)
+        ((fx> sl 0) (tls-seal-slot (tlsconnmeta-cipher m) sl iv seq ct body))
+        (t
+         (tls-seal (if client (tlsconnection-c-key c) (tlsconnection-s-key c)) iv seq ct body)))))
 
   ;; True once the next transmit record must be a KeyUpdate to keep the key within its RFC 8446 5.5 record budget.
   (def- tls-tx-at-limit ((c TLSConnection)) -> bool
@@ -1562,14 +1504,17 @@
            (rslot (if client (tlsconnmeta-s-key-slot m) (tlsconnmeta-c-key-slot m)))
            (rkey (if client (tlsconnection-s-key conn) (tlsconnection-c-key conn)))
            (rklen (tls-dir-klen conn (not client))))
-      (if (or (fx<= budget 0) (not (and (tls-seq-ok seq) (fx< (tls-seq-count seq) (tls-record-limit rklen t))))) nil
+      (if (or (fx<= budget 0) (not (and (tls-seq-ok seq) (fx< (tls-seq-count seq) (tls-record-limit rklen t)))))
+        nil
         (let* ((rr (tls-buf-record (tlsconnection-fd conn) (tlsconnmeta-rbuf m) (tlsconnmeta-roff m) deadline))
                (rec (if (null rr) nil (at rr 0)))
                (riv (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)))
-               (dec (if (null rec) nil
-                      (if (fx> rslot 0)
-                        (tls-decrypt-record-slot rec (tlsconnmeta-cipher m) rslot riv seq)
-                        (tls-decrypt-record rec rkey riv seq)))))
+               (dec
+                 (cond
+                   ((null rec) nil)
+                   ((fx> rslot 0)
+                    (tls-decrypt-record-slot rec (tlsconnmeta-cipher m) rslot riv seq))
+                   (t (tls-decrypt-record rec rkey riv seq)))))
           (if (null dec) nil
             (let* ((ct (car dec)) (body (cdr dec)) (c1 (tls-update-seq conn (not client) (tls-seq-next seq)))
                    (m1 (tlsconnmeta-with-rbuf (tlsconnection-meta c1) (if (null rr) "" (at rr 1))))

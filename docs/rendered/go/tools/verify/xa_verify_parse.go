@@ -1333,6 +1333,9 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-chacha20-poly1305-open") ||
 			alEqual(s, "ffi-sha256") ||
 			alEqual(s, "ffi-hmac-sha256") ||
+			alEqual(s, "ffi-chacha20-block") ||
+			alEqual(s, "ffi-chacha20-hp-mask") ||
+			alEqual(s, "ffi-chacha20-xor") ||
 			alEqual(s, "ffi-ext-bytes-wrap") ||
 			alEqual(s, "mut-bytes-set-u8!") ||
 			alEqual(s, "mut-bytes-set-u16!") ||

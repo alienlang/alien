@@ -2164,7 +2164,9 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 			} else if (alEqual(argc, 3) && alTruthy(xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr"))) {
 				return "int"
 			} else if ((alEqual(argc, 4) && alEqual(hn, "ffi-sha256")) ||
-				(alEqual(argc, 6) && alEqual(hn, "ffi-hmac-sha256")) ||
+				(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask"))) ||
+				(alEqual(argc, 7) && alEqual(hn, "ffi-chacha20-block")) ||
+				(alEqual(argc, 9) && alEqual(hn, "ffi-chacha20-xor")) ||
 				(alEqual(argc, 12) &&
 					alTruthy(xaStrIn(
 						hn,

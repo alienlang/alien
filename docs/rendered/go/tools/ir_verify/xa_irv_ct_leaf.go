@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -538,6 +538,8 @@ func xclEa(st any, mem any) any {
 		}
 	} else if (bv == 4) {
 		return []any{1, 0, 0}
+	} else if ((bv == 83) && (x >= 0) && (!(xv == 0)) && (!(xclK(xv) == 3)) && (!(xv == 43))) {
+		return []any{2, d, 83}
 	} else if ((bv == 0) || (xv == 0) || (bv == 43) || ((xclK(bv) == 3) && (x >= 0)) || (xclK(xv) == 3)) {
 		return []any{6, 0, 0}
 	} else if ((xclK(bv) == 3) && (x < 0)) {
@@ -615,6 +617,28 @@ func xclLoadEx(st any, ea any, w int64, pubm bool, pk int64) int64 {
 		sub := alAt(ea, 2)
 		if (sub == 3) {
 			return 1
+		} else if (sub == 67) {
+			if ((d < 0) || (alWrap((d + w)) > 40)) {
+				return 2
+			} else if ((d < 24) && (alWrap((d + w)) > 16)) {
+				return 2
+			} else if ((d == 24) && (w == 8)) {
+				return 83
+			} else {
+				return 1
+			}
+		} else if (sub == 75) {
+			if ((d < 0) || (alWrap((d + w)) > 56)) {
+				return 2
+			} else if ((d < 24) && (alWrap((d + w)) > 16)) {
+				return 2
+			} else if ((d == 40) && (w == 8)) {
+				return 83
+			} else {
+				return 1
+			}
+		} else if (sub == 83) {
+			return 2
 		} else if (sub == 11) {
 			if (d == 0) {
 				return 11
@@ -752,14 +776,37 @@ func xclStoreEx(st any, ea any, w int64, v int64, sp int64, pk int64) any {
 	return xclStorePol(st, ea, w, v, sp, []any{pk, 0})
 }
 
+// ChaCha20 HW leaf policy tag (`'cc-blk` = 40B ctx/outp@24, `'cc-xor` = 56B ctx/outp@40), or nil.
+// local
+func xclCcLeafTag(pol any) any {
+	if ((!(pol == nil)) && (alLen(pol) > 3)) {
+		return alAt(pol, 3)
+	} else {
+		return nil
+	}
+}
+
+// Exact byte-range check for ChaCha20 HW leaf ctx loads (`67` = 40 B block ctx, `75` = 56 B xor ctx).
+// local
+func xclCcCtxLoadErr(sub int64, d int64, w int64) *string {
+	if ((sub == 67) && ((d < 0) || (alWrap((d + w)) > 40))) {
+		return "ChaCha20 block ctx load out of 40B bounds"
+	} else if ((sub == 75) && ((d < 0) || (alWrap((d + w)) > 56))) {
+		return "ChaCha20 xor ctx load out of 56B bounds"
+	} else {
+		return nil
+	}
+}
+
 // Policy-aware variant of `xcl-store`: enforces strict provenance separation on TCB (`11`), TCB_HI (`51+`),
-// write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), and CALLER_FP (`59`), clears
-// stale trap FP/SP (`-1`/`-2`) and invalidated save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]`
-// pairing, and splits `st[84]` ONLY on `EXACT1 (14)`.
+// write-only CATCH_REC (`19`), read-only GLOBAL (`27`), bounded TC_SAVE_BUF (`35`), CALLER_FP (`59`),
+// ChaCha20 ctx (`67`/`75`) and declared `outp` role (`83`), clears stale trap FP/SP (`-1`/`-2`) and invalidated
+// save-buffer token (`-3`), enforces `pk == 8` entry `buf[128]`/`TCB[360]` pairing, and splits `st[84]` on `EXACT1 (14)`.
 func xclStorePol(st any, ea any, w int64, v int64, sp int64, pol any) any {
 	k := alAt(ea, 0)
 	vk := xclK(v)
 	pk := func() any { if (pol == nil) { return 0 }; return alAt(pol, 0) }()
+	cc := xclCcLeafTag(pol)
 	subP := func() any { if ((!(pol == nil)) && (alLen(pol) > 2)) { return alAt(pol, 2) }; return nil }()
 	if (k == 0) {
 		lo := alAt(ea, 1)
@@ -779,7 +826,15 @@ func xclStorePol(st any, ea any, w int64, v int64, sp int64, pol any) any {
 			return alCons(func() any { if alTruthy(isFlag1) { return xclSet(st2, 84, 2) }; return st2 }(), nil)
 		}
 	} else if (k == 1) {
-		return alCons(xclSmear(st, sp, v), func() any { if (v == 2) { return "secret stored to the stack at an unbounded offset" }; return nil }())
+		return alCons(xclSmear(st, sp, v), func() any {
+			if (!(cc == nil)) {
+				return "unbounded stack store in ChaCha20 HW leaf"
+			} else if (v == 2) {
+				return "secret stored to the stack at an unbounded offset"
+			} else {
+				return nil
+			}
+		}())
 	} else if ((k == 2) && (!(alAt(ea, 2) == 3))) {
 		d := alAt(ea, 1)
 		sub := alAt(ea, 2)
@@ -794,7 +849,23 @@ func xclStorePol(st any, ea any, w int64, v int64, sp int64, pol any) any {
 				)
 			},
 		)
-		if ((v == 2) || alTruthy(xclVerdictP(v))) {
+		if (sub == 83) {
+			if (d < 0) {
+				return alCons(st, "negative offset store through ChaCha20 outp forbidden")
+			} else if alTruthy(xclStkP(v)) {
+				return alCons(st, "stack pointer stored outside the frame")
+			} else if ((vk == 3) || (v == 0)) {
+				return alCons(st, "context/global pointer stored into output buffer")
+			} else if (v == 15) {
+				return alCons(st, "clobbered/undefined value stored into output buffer")
+			} else if alTruthy(xclVerdictP(v)) {
+				return alCons(st, "verdict value stored into output buffer")
+			} else {
+				return alCons(st, nil)
+			}
+		} else if ((sub == 67) || (sub == 75)) {
+			return alCons(st, "store into read-only ChaCha20 ctx forbidden")
+		} else if ((v == 2) || alTruthy(xclVerdictP(v))) {
 			return alCons(st, "secret or verdict stored into TCB/context memory")
 		} else if (v == 15) {
 			return alCons(st, "clobbered/undefined value stored into TCB/context memory")
@@ -881,6 +952,12 @@ func xclStorePol(st any, ea any, w int64, v int64, sp int64, pol any) any {
 		} else {
 			return alCons(st, "store through disallowed context subkind")
 		}
+	} else if (k == 5) {
+		return alCons(st, "secret-indexed memory access")
+	} else if (k == 7) {
+		return alCons(st, "clobbered/undefined register used as memory address")
+	} else if (!(cc == nil)) {
+		return alCons(st, "ChaCha20 HW leaf store outside declared outp buffer")
 	} else if alTruthy(xclStkP(v)) {
 		return alCons(st, "stack pointer stored outside the frame")
 	} else if (((v == 2) || (v == 15) || alTruthy(xclVerdictP(v))) && (k == 2)) {
@@ -891,10 +968,6 @@ func xclStorePol(st any, ea any, w int64, v int64, sp int64, pol any) any {
 		return alCons(st, "secret/clobbered/verdict stored through a pointer that may alias context or global memory")
 	} else if (((vk == 3) || (v == 0)) && ((k == 2) || (k == 4) || (k == 6))) {
 		return alCons(st, "context/global pointer stored into public-read memory")
-	} else if (k == 5) {
-		return alCons(st, "secret-indexed memory access")
-	} else if (k == 7) {
-		return alCons(st, "clobbered/undefined register used as memory address")
 	} else {
 		return alCons(st, nil)
 	}
@@ -1003,6 +1076,12 @@ func xclMloadEx(st any, ins any, pubm bool, pol any, arch string) struct{ Head i
 		} else if ((alAt(ea, 0) == 2) && (alAt(ea, 2) == 59) && (!(alAt(mem, 4) == 0))) {
 			return struct{ Head int64; Tail any }{Head: 2, Tail: "load through caller frame pointer forbidden"}
 		} else if ((alAt(ea, 0) == 2) &&
+			(!(alAt(mem, 4) == 0)) &&
+			(!(xclCcCtxLoadErr(alAt(ea, 2), alAt(ea, 1), alAt(mem, 3)) == nil))) {
+			return struct{ Head int64; Tail any }{Head: 2, Tail: xclCcCtxLoadErr(alAt(ea, 2), alAt(ea, 1), alAt(mem, 3))}
+		} else if ((!(xclCcLeafTag(pol) == nil)) && (alAt(ea, 0) == 6) && (!(alAt(mem, 4) == 0))) {
+			return struct{ Head int64; Tail any }{Head: 2, Tail: "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)"}
+		} else if ((alAt(ea, 0) == 2) &&
 			(alAt(ea, 2) == 35) &&
 			(!(xclShimP8BufLoadErr(st, pol, alAt(ea, 1), alAt(mem, 3)) == nil))) {
 			return struct{ Head int64; Tail any }{Head: 2, Tail: xclShimP8BufLoadErr(st, pol, alAt(ea, 1), alAt(mem, 3))}
@@ -1084,6 +1163,8 @@ func xclAddiVEx(v int64, imm int64, pk int64) int64 {
 		} else {
 			return v
 		}
+	} else if ((v == 83) && (imm >= 0)) {
+		return 83
 	} else if ((xclK(v) == 3) || (v == 0)) {
 		return 0
 	} else if ((imm >= 0) && (xclUb(v) >= 0)) {
@@ -1199,15 +1280,15 @@ func xclStepStack(st any, ins any, op int64, av any) any {
 			alTruthy(xclVerdictP(cv))) {
 			return alCons(st, []any{"secret or clobbered memory access in stos"})
 		} else {
-			r := xclStore(
+			r := xclStorePol(
 				st,
 				func() any {
 					if alTruthy(xclStkP(dv)) {
 						return []any{1, 0, 0}
 					} else if (dv == 0) {
 						return []any{6, 0, 0}
-					} else if (dv == 3) {
-						return []any{2, 0, 0}
+					} else if (xclK(dv) == 3) {
+						return []any{2, 0, dv}
 					} else {
 						return []any{3, 0, 0}
 					}
@@ -1215,6 +1296,7 @@ func xclStepStack(st any, ins any, op int64, av any) any {
 				1,
 				xclRv(st, 0),
 				xclRv(st, spk),
+				pol,
 			)
 			return alCons(xclSet(xclSet(xclSet(alHead(r), 7, xclNorm(dv)), 1, xclPv(0)), 81, -1), func() any { if (alTail(r) == nil) { return nil }; return []any{alTail(r)} }())
 		}
@@ -1308,6 +1390,10 @@ func xclStepA64Ldpstp(st any, ins any, av any, pubm bool, pk int64, arch string,
 				return "load from write-only CATCH_REC"
 			} else if ((ek == 2) && (alAt(ea, 2) == 59)) {
 				return "load through caller frame pointer forbidden"
+			} else if ((ek == 2) && (!(xclCcCtxLoadErr(alAt(ea, 2), alAt(ea, 1), 16) == nil))) {
+				return xclCcCtxLoadErr(alAt(ea, 2), alAt(ea, 1), 16)
+			} else if ((!(xclCcLeafTag(pol) == nil)) && (ek == 6)) {
+				return "pointer arithmetic on ctx/outp in ChaCha20 HW leaf (fail closed)"
 			} else if ((ek == 2) && (alAt(ea, 2) == 35)) {
 				return xclShimP8BufLoadErr(st, pol, alAt(ea, 1), 16)
 			} else {
@@ -1464,7 +1550,7 @@ func xclStep(st any, ins any, av any) any {
 			return xclFinish(
 				st,
 				ins,
-				func() any { if (((pk == 6) || (pk == 8)) && (alAt(ins, 9) == 1)) { return 14 }; return xclPv(alAt(ins, 9)) }(),
+				func() any { if (((pk == 6) || (pk == 8) || (!(xclCcLeafTag(pol) == nil))) && (alAt(ins, 9) == 1)) { return 14 }; return xclPv(alAt(ins, 9)) }(),
 				av,
 				e0,
 			)
@@ -1799,7 +1885,9 @@ func xclZref(st any, ins any, taken bool) any {
 
 // Register name of key k for diagnostics.
 func xclKname(cx any, k int64) string {
-	if alEqual(alGet(cx, "arch"), "aarch64") {
+	if (k == 80) {
+		return "flags"
+	} else if alEqual(alGet(cx, "arch"), "aarch64") {
 		if (k >= 32) {
 			return alCat("v", alStr(alWrap((k - 32))))
 		} else {
@@ -1952,6 +2040,7 @@ func xclMarkExit(cx any, bit int64) any {
 func xclRet(cx any, i int64, st any) any {
 	pol := alGet(cx, "pol")
 	pk := alAt(pol, 0)
+	cc := xclCcLeafTag(pol)
 	rv := xclRv(st, 0)
 	openOk := alAnd(
 		((pk == 5) || (pk == 6)),
@@ -1971,19 +2060,21 @@ func xclRet(cx any, i int64, st any) any {
 	)
 	cx0 := xclRetBase(xclMarkExit(cx, 1), i, st)
 	cx1 := func() any {
-		if ((pk >= 4) && (pk <= 6) && (rv == 15)) {
+		if ((((pk >= 4) && (pk <= 6)) || (!(cc == nil))) && (rv == 15)) {
 			return xclErr(cx0, i, "call-clobbered/undefined value returned in rax/x0")
-		} else if ((pk >= 4) && (rv == 2)) {
+		} else if (((pk >= 4) || (!(cc == nil))) && (rv == 2)) {
 			return xclErr(cx0, i, "secret value returned in rax/x0")
 		} else if ((pk >= 4) && alTruthy(xclVerdictP(rv)) && (!(alTruthy(openOk) && (rv == 22)))) {
 			return xclErr(cx0, i, "secret verdict returned in rax/x0 outside open-shim policy")
+		} else if ((!(cc == nil)) && (!(rv == 14))) {
+			return xclErr(cx0, i, "ChaCha20 HW leaf must return exact public constant 1 in rax/x0")
 		} else {
 			return cx0
 		}
 	}()
 	if (pk == 4) {
 		return xclErr(cx1, i, "entry shim must dispatch to slow/fast paths, not ret")
-	} else if ((pk == 5) && (!alTruthy(xclShimAead12P(pol)))) {
+	} else if ((pk == 5) && (xclShimNargs(pol) <= 6)) {
 		return xclErr(cx1, i, "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret")
 	} else if ((pk == 5) && (!(xclRv(st, 87) == 1))) {
 		return xclErr(cx1, i, "fast AEAD shim returned without calling paired rt_zc_* kernel")
@@ -2326,6 +2417,20 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_aead_aes_ecb_hw", 1, 0, []any{1, 2, 3, 4, 5, 6, 7, 8, 9}},
 				[]any{"rt_aead_aes128_cbcmac_hw", 1, 0, []any{1, 2, 3, 4, 9}},
 				[]any{"rt_aead_aes128_ctr_hw", 1, 0, []any{1, 2, 3, 4, 9, 13, 14}},
+				[]any{
+					"rt_aead_chacha20_block_hw",
+					1,
+					0,
+					[]any{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 80},
+					alSym("cc-blk"),
+				},
+				[]any{
+					"rt_aead_chacha20_xor_hw",
+					1,
+					0,
+					[]any{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 80},
+					alSym("cc-xor"),
+				},
 				[]any{"rt_aead_aes128_gcm_hw", 1, 1},
 				[]any{"rt_aead_aes256_gcm_hw", 1, 1},
 				[]any{"rt_aead_chacha20_avx2", 1, 1, alSym("strict-cc")},
@@ -2345,6 +2450,14 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_aead_aes_ecb_hw", 1, 0},
 				[]any{"rt_aead_aes128_cbcmac_hw", 1, 0},
 				[]any{"rt_aead_aes128_ctr_hw", 1, 0},
+				[]any{
+					"rt_aead_chacha20_block_hw",
+					1,
+					0,
+					[]any{0, 1, 2, 6, 7, 8, 9, 10, 11, 80},
+					alSym("cc-blk"),
+				},
+				[]any{"rt_aead_chacha20_xor_hw", 1, 0, []any{0, 1, 2, 6, 7, 8, 9, 10, 11, 80}, alSym("cc-xor")},
 				[]any{"rt_aead_aes128_gcm_hw", 1, 1},
 				[]any{"rt_aead_aes256_gcm_hw", 1, 1},
 				[]any{"rt_aead_chacha20_avx2", 1, 1},
@@ -2388,8 +2501,10 @@ func xclPolicyFind(tbl any, name string) any {
 		row := cdar(tbl)
 		if (alTail(alTail(row)) == nil) {
 			return []any{alHead(row), nth(1, row)}
-		} else {
+		} else if (alTail(alTail(alTail(row))) == nil) {
 			return []any{alHead(row), nth(1, row), nth(2, row)}
+		} else {
+			return []any{alHead(row), nth(1, row), nth(2, row), nth(3, row)}
 		}
 	} else {
 		return xclPolicyFind(alTail(tbl), name)
@@ -2409,6 +2524,8 @@ func xclKnownLeaves(arch string) any {
 					"rt_aead_aes_ecb_hw",
 					"rt_aead_aes128_cbcmac_hw",
 					"rt_aead_aes128_ctr_hw",
+					"rt_aead_chacha20_block_hw",
+					"rt_aead_chacha20_xor_hw",
 					"rt_aead_aes128_gcm_hw",
 					"rt_aead_aes256_gcm_hw",
 					"rt_aead_chacha20_avx2",
@@ -2429,6 +2546,8 @@ func xclKnownLeaves(arch string) any {
 						"rt_aead_aes_ecb_hw",
 						"rt_aead_aes128_cbcmac_hw",
 						"rt_aead_aes128_ctr_hw",
+						"rt_aead_chacha20_block_hw",
+						"rt_aead_chacha20_xor_hw",
 						"rt_aead_aes128_gcm_hw",
 						"rt_aead_aes256_gcm_hw",
 						"rt_aead_chacha20_avx2",
@@ -2592,7 +2711,17 @@ func xclAuditEx(code string, p int64, size int64, addr int64, arch string, sym s
 		csInit,
 		func() any {
 			if (pk == 1) {
-				return []any{alCons(ctxk, 3)}
+				return []any{
+					alCons(ctxk, func() any {
+						if alEqual(sym, "rt_aead_chacha20_block_hw") {
+							return 67
+						} else if alEqual(sym, "rt_aead_chacha20_xor_hw") {
+							return 75
+						} else {
+							return 3
+						}
+					}()),
+				}
 			} else if (pk == 7) {
 				return []any{alCons(28, 11), alCons(9, 35)}
 			} else if ((pk == 8) && alEq(alAt(pol, 2), alSym("entry"))) {
@@ -2679,7 +2808,7 @@ func xclAuditEx(code string, p int64, size int64, addr int64, arch string, sym s
 			} else {
 				return alCat(sym, ": entry shim has no reachable slow/fast dispatch exit")
 			}
-		} else if ((pk == 5) && (!alTruthy(xclShimAead12P(pol)))) {
+		} else if ((pk == 5) && (xclShimNargs(pol) <= 6)) {
 			if (!((exm & 2) == 0)) {
 				return nil
 			} else {

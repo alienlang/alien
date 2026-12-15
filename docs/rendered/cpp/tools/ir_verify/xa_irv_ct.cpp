@@ -855,12 +855,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Upper bound of b when it is a public scalar known to lie in [0, 2^16), else nil.
+/// Upper bound of b when it is a public scalar known to lie in [0, 2^31], else nil.
 [[nodiscard]] AlVal xcb_small_k(auto b) {
   if ((!al_truthy(xct_s(b))) && al_is_null(xct_rs(b)) && al_is_null(xct_so(b))) {
     if (al_truthy(xct_known_p(b))) {
       return xct_ko(b);
-    } else if (al_truthy(xct_nn(b)) && al_is_int(xct_max_of(b)) && (xct_max_of(b) <= int64_t{65535})) {
+    } else if (al_truthy(xct_nn(b)) &&
+      al_is_int(xct_max_of(b)) &&
+      (xct_max_of(b) <= int64_t{2147483648LL})) {
       return xct_max_of(b);
     } else if (al_truthy(xct_hz(b))) {
       return int64_t{65535};
@@ -878,7 +880,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// public pure scalar register or active slot holding orig lies in [0, 2^16) too.
 [[nodiscard]] AlVal xcb_ub_refine(auto st, auto sp, auto fl, bool holds) {
   const auto x = al_at_c<2>(fl);
-  if ((!holds) || al_truthy(al_at_c<0>(fl)) || (!al_is_pair(x)) || al_is_null(xcb_flags_k(fl))) {
+  const auto k = xcb_flags_k(fl);
+  if ((!holds) ||
+    al_truthy(al_at_c<0>(fl)) ||
+    (!al_is_pair(x)) ||
+    al_is_null(k) ||
+    (k > int64_t{65535})) {
     return st;
   } else {
     const auto st1 = xcb_vn_map(
@@ -1826,7 +1833,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Register-register / register-immediate ALU op result and flags source: (values av src).
-[[nodiscard]] std::tuple<AlVal, AlVal> xcb_alu(int64_t op, auto a, auto b) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xcb_alu(int64_t op, auto a, auto b, bool untag_p) {
   if (op == int64_t{266}) {
     return std::make_tuple(xct_and(xct_addsub(a, b, nullptr), xct_const(int64_t{4294967295LL})), nullptr);
   } else if ((op == int64_t{23}) || (op == int64_t{11})) {
@@ -1836,7 +1843,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto r = xct_addsub(a, b, true);
     return std::make_tuple(r, xcb_arith_src(r));
   } else if ((op == int64_t{26}) || (op == int64_t{31})) {
-    const auto r = xct_and(a, b);
+    const auto r = xct_and_raw(a, b, untag_p);
     return std::make_tuple(r, xcb_logic_src(r));
   } else if ((op == int64_t{25}) || (op == int64_t{32})) {
     const auto r = xct_or(a, b);
@@ -1887,7 +1894,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         al_list("eq")
       ), int64_t{0}, nullptr);
     } else {
-      const auto [r0, src] = xcb_alu(op, a, b);
+      const auto [r0, src] = xcb_alu(op, a, b, ((op == int64_t{31}) && (s2 == int64_t{-8})));
       const auto k = [&]() -> AlVal {
         if (op == int64_t{11}) {
           return s2;
@@ -3164,7 +3171,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       idx
     );
     const auto b = xcb_reg(st, al_nth(int64_t{3}, ins));
-    const auto [r, src] = xcb_alu(al_nth(int64_t{5}, ins), av, b);
+    const auto [r, src] = xcb_alu(al_nth(int64_t{5}, ins), av, b, false);
     const auto [c3, st3] = xcb_store(
       c2,
       st,
@@ -3759,7 +3766,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     } else if (op == int64_t{15}) {
       const auto r = al_nth(int64_t{1}, ins);
       const auto lbl = al_nth(int64_t{2}, ins);
-      const auto st1 = xcb_set_vn(st, r, xct_ptr_av(al_cat("g:", al_str(lbl)), "obj"), xcb_fresh(idx));
+      const auto st1 = xcb_set_vn(st, r, xcb_gptr_av(lbl), xcb_fresh(idx));
       return std::make_tuple(c, al_if(xcb_fn_has_jtbl_p(c, lbl), [&]() { return xcb_mark_jtb(st1, r, lbl); }, [&]() { return st1; }), int64_t{0}, nullptr);
     } else if (op == int64_t{16}) {
       return std::make_tuple(c, xcb_set_vn(
@@ -4586,14 +4593,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// A runtime helper that writes through its first argument (xcb-rt-write-av) or through raw boxed pointers
-/// (`zc-ffi-hash`, `zc-ffi-aead`) taints active caller stack slots; proven-disjoint ZC spans restore saved AArch64 LR
-/// and record sticky `unkptr`/`unkstk`, otherwise record `unkwr`/`unkptr`/`unkst` (plus `xcb-unk-store` on TCB args).
+/// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
+/// (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
 [[nodiscard]] std::tuple<AlVal, AlVal> xcb_rt_unk_write(XaiCfgMap c, auto st, std::string name, std::vector<AlVal> args, std::string where) {
   const auto kind = xct_rt_kind(name);
   const auto v = xcb_rt_write_av(name, args);
   const auto a0 = xct_arg(args, int64_t{0});
-  if (al_equal(kind, "zc-ffi-hash") || al_equal(kind, "zc-ffi-aead")) {
+  if (al_equal(kind, "zc-ffi-hash") ||
+    al_equal(kind, "zc-ffi-cc7") ||
+    al_equal(kind, "zc-ffi-cc9") ||
+    al_equal(kind, "zc-ffi-aead")) {
     const auto d = xct_mk(true, int64_t{0}, int64_t{0}, nullptr, nullptr, xct_unk_rs(), nullptr);
     const auto sp = xcb_cur_sp(c, st);
     const auto has_tc = xav_list_any_p(
@@ -4938,9 +4947,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       const auto back = al_if(al_is_null(clr_sl), [&]() { return back0; }, [&]() { return al_put(back0, "lr-slot", clr_sl); });
       const auto regs = al_put(al_if(tail_p, [&]() { return back; }, [&]() { return al_put(back, spk, xcb_reg(st, spk)); }), "sbfree", al_map_get_or(al_at_c<0>(st), "sbfree", xcb_sbfree0()));
       const auto fr = xcb_sbfree_ids(ex);
-      const auto rvn = xcb_fresh(idx);
-      const auto edz2 = xcb_di_drop_pfx(ex_diz, cpfx);
-      const auto loc0 = al_if(((!tail_p) && al_is_map(edz2) && (al_len(edz2) > int64_t{0})), [&]() { return al_put(al_put(AlMap{}, int64_t{0}, rvn), al_cat("diz:", rvn), edz2); }, [&]() { return AlMap{}; });
+      const auto loc0 = xcb_call_loc0(c2, st, lbl, tail_p, idx, ex_diz, cpfx);
       return std::make_tuple(c2, xcb_after_call(
         c2,
         xcb_sbfree_add(
@@ -5266,20 +5273,26 @@ inline std::string al_read_file(const std::string&) { return {}; }
   if (al_is_null(u) || (u <= int64_t{0})) {
     return st;
   } else {
-    return xcb_vn_map(
+    return xcb_record_au_di(
       st,
-      sp,
-      al_head(x),
-      [=](auto v) -> AlVal {
-        if ((!al_truthy(xct_s(v))) &&
-          al_truthy(xct_scalar_p(v)) &&
-          ((!al_truthy(need_nn)) || al_truthy(xct_nn(v)))) {
-          const auto old = xct_uub(v);
-          return al_put(xct_with_nn(v), int64_t{12}, al_if((al_is_int(old) && (old < u)), [&]() { return old; }, [&]() { return u; }));
-        } else {
-          return v;
+      xcb_vn_map(
+        st,
+        sp,
+        al_head(x),
+        [=](auto v) -> AlVal {
+          if ((!al_truthy(xct_s(v))) &&
+            al_truthy(xct_scalar_p(v)) &&
+            ((!al_truthy(need_nn)) || al_truthy(xct_nn(v)))) {
+            const auto old = xct_uub(v);
+            return al_put(xct_with_nn(v), int64_t{12}, al_if((al_is_int(old) && (old < u)), [&]() { return old; }, [&]() { return u; }));
+          } else {
+            return v;
+          }
         }
-      }
+      ),
+      al_head(x),
+      u,
+      need_nn
     );
   }
 }
@@ -5334,7 +5347,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     cc,
     true
   );
-  return al_cons(al_if((al_truthy(ztest) && al_equal(cc, "ne")), [&]() { return xcb_apply_diz(f0, al_head(x)); }, [&]() { return f0; }), al_if((al_truthy(ztest) && al_equal(cc, "e")), [&]() { return xcb_apply_diz(t0, al_head(x)); }, [&]() { return t0; }));
+  return al_cons(al_if((al_truthy(ztest) && al_equal(cc, "ne")), [&]() { return xcb_apply_diz(f0, sp, al_head(x)); }, [&]() { return f0; }), al_if((al_truthy(ztest) && al_equal(cc, "e")), [&]() { return xcb_apply_diz(t0, sp, al_head(x)); }, [&]() { return t0; }));
 }
 
 /// Compare right-operand bound recorded in the flags: 2 for a public non-negative fixnum scalar, t for a public
@@ -6968,11 +6981,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       AlMap{},
       nullptr
     );
-    const auto pos_ln = al_if((al_truthy(okf) && al_truthy(xcb_mir_pos_order_ok_p(mir, lnames))), [&]() { return lnames; }, [&]() { return nullptr; });
-    const auto exact_ok = xcb_mir_all_untagged_in_fns_p(
-      mir,
-      al_if(al_truthy(okf), [&]() { return fns; }, [&]() { return AlMap{}; })
-    );
+    const auto pos_ln = al_if((al_truthy(okf) && al_truthy(xcb_mir_pos_order_ok_p(mir, lnames, fns))), [&]() { return lnames; }, [&]() { return nullptr; });
+    const auto exact_ok = al_if((!al_is_null(pos_ln)), [&]() { return xcb_mir_all_untagged_in_fns_p(mir, fns); }, [&]() { return (!al_truthy(xcb_mir_has_untagged_gen_p(mir))); });
     const auto [mfns, mnames, labels] = xcb_index_mir(
       mir,
       al_if(al_truthy(okf), [&]() { return fns; }, [&]() { return AlMap{}; }),
@@ -6989,10 +6999,19 @@ inline std::string al_read_file(const std::string&) { return {}; }
         return std::make_tuple(nullptr, nullptr);
       }
     }();
-    const auto [lbl, berr] = xcb_pick_mir_lbl(mfns, mnames, labels, by_air, want, exact_p, exact_ok);
+    const auto [lbl, berr] = xcb_pick_mir_lbl(
+      al_if(al_truthy(okf), [&]() { return fns; }, [&]() { return AlMap{}; }),
+      mfns,
+      mnames,
+      labels,
+      by_air,
+      want,
+      exact_p,
+      exact_ok
+    );
     const auto [f, ferr] = [&]() -> std::tuple<AlVal, AlVal> {
       if (al_truthy(okf) && (!al_is_null(lnames)) && (!al_is_null(lbl))) {
-        return xcb_mir_air_fn(fns, by_air, al_get(mfns, lbl), lbl, exact_ok);
+        return xcb_mir_air_fn(fns, mnames, by_air, al_get(mfns, lbl), lbl);
       } else {
         return std::make_tuple(nullptr, nullptr);
       }
@@ -7010,6 +7029,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         ));
       }
     }();
+    const auto serr = xct_span_bind_err(want, kinds, idxs, ovr);
     if (!al_is_null(berr)) {
       return std::make_tuple(nullptr, berr, nullptr);
     } else if (!al_is_null(ferr)) {
@@ -7020,16 +7040,18 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (xcb_mir_bind_prio(mfns, mnames, lbl, by_air, exact_ok) == int64_t{1}) &&
       (!(xav_list_len(labels) == xav_list_len(lnames)))) {
       return std::make_tuple(nullptr, al_cat("AIR-L/MIR function count mismatch (", al_str(xav_list_len(lnames)), " vs ", al_str(xav_list_len(labels)), "): cannot map ", want, " to its MIR label"), nullptr);
+    } else if (al_truthy(okf) && (!al_is_null(lnames)) && al_is_null(f)) {
+      return std::make_tuple(nullptr, al_cat(want, ": cannot bind MIR label ", lbl, " to a validated AIR-L signature"), nullptr);
     } else if ((!al_is_null(f)) &&
       xcb_mixed_overflow_p(al_nth(int64_t{2}, f), xcb_nreg(arch), int64_t{0}, int64_t{0})) {
       return std::make_tuple(nullptr, al_cat(want, ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), nullptr);
-    } else if (al_truthy(xav_list_any_p(
+    } else if (al_is_null(f) &&
+      al_truthy(xav_list_any_p(
         [=](auto i) -> bool {
           return (i >= xcb_nreg(arch));
         },
         idxs
-      )) &&
-      (al_is_null(f) || (!(xcb_gpr_params_p(al_nth(int64_t{2}, f)))))) {
+      ))) {
       return std::make_tuple(nullptr, al_cat(want, ": secret parameter index >= ", al_str(xcb_nreg(arch)), " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), nullptr);
     } else if (al_truthy(xav_list_any_p(
       [=](auto i) -> bool {
@@ -7038,6 +7060,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       idxs
     ))) {
       return std::make_tuple(nullptr, al_cat(want, ": secret parameter index out of range"), nullptr);
+    } else if (!al_is_null(serr)) {
+      return std::make_tuple(nullptr, serr, nullptr);
     } else {
       const auto c0 = xct_hp_init(
         xcb_arch_ctx(
@@ -7047,9 +7071,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
       );
       const auto ps = al_if(al_is_null(f), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{2}, f); });
       const auto [c1a, avs] = xct_entry_args_loop(c0, kinds, int64_t{0}, idxs, ovr, nullptr);
-      const auto c1 = xcb_seed_extra_args(c1a, avs, int64_t{0}, xcb_nreg(arch));
-      const auto est = al_if(al_equal(arch, "a64"), [&]() { return xca_entry_state(avs, ps); }, [&]() { return xcb_entry_state(avs, ps); });
-      const auto viols = al_reverse(al_get(xcb_rounds(c1, lbl, xcb_seed_tc_args(est, avs, int64_t{0}, xcb_nreg(arch)), int64_t{0}), "viol"));
+      const auto gpr_ovf = ((!al_is_null(f)) && xcb_gpr_params_p(ps));
+      const auto c1 = al_if(al_truthy(gpr_ovf), [&]() { return xcb_seed_extra_args(c1a, avs, int64_t{0}, xcb_nreg(arch)); }, [&]() { return c1a; });
+      const auto est0 = al_if(al_equal(arch, "a64"), [&]() { return xca_entry_state(avs, ps); }, [&]() { return xcb_entry_state(avs, ps); });
+      const auto est = al_if(al_truthy(gpr_ovf), [&]() { return xcb_seed_tc_args(est0, avs, int64_t{0}, xcb_nreg(arch)); }, [&]() { return est0; });
+      const auto viols = al_reverse(al_get(xcb_rounds(c1, lbl, est, int64_t{0}), "viol"));
       return std::make_tuple(al_is_null(viols), al_if(al_is_null(viols), [&]() { return "OK"; }, [&]() { return al_head(viols); }), viols);
     }
   }
@@ -7306,6 +7332,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
             return "auto";
           } else if (al_is_str(k)) {
             return k;
+          } else if (al_is_pair(k) && al_eq(al_head(k), al_sym("span"))) {
+            return al_cat(al_nth(int64_t{1}, k), "=", al_str(al_nth(int64_t{2}, k)));
           } else {
             return "struct";
           }

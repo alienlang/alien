@@ -1461,7 +1461,14 @@ def xa_comp_rt_live_w1d_subs(visited, acc, em):
     )
     s8 = (
         xa_comp_rt_live_from_forms(xa_air_rt_w1d_hmac_data(), None, visited, None, head(s7), tail(s7))
-        if ("rt_d_hmac_sha256_bad_st" in visited)
+        if (("rt_d_hmac_sha256_bad_st" in visited) or
+            ("rt_d_sha256_mid_bad_blk" in visited) or
+            ("rt_d_sha256_mid_bad_arg" in visited) or
+            ("rt_d_sha256_slice_bad_arg" in visited) or
+            ("rt_d_cc_bad_key" in visited) or
+            ("rt_d_cc_bad_nonce" in visited) or
+            ("rt_d_cc_bad_ctr" in visited) or
+            ("rt_d_cc_ctr_ovf" in visited))
         else s7
     )
     s9 = (
