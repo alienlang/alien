@@ -1742,7 +1742,7 @@ def xa_be_x64_lv_rw_op(ins, op, rem, live, o0, o0_op, l0, out, out_lives, lbl_to
 # live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
 # `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
 # `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
-def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask, safe_slot_min, nz_r, local_slot_m):
+def xa_be_x64_lv_rewrite_blk(rev_insts, live: int, out, out_lives, lbl_to_bid, live_in_m, call_arity_m, ret_mask: int, safe_slot_min, nz_r, local_slot_m):
     if (rev_insts is None):
         return xa_be_x64_lv_finish_blk(nz_r, out, out_lives)
     else:
