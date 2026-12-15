@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml/bench_a100_oss_frameworks.aln -- A100-80GB Alien-ML vs open-source GPU frameworks (OSS-GPU-BENCH)
 ;;;
-;;; Orchestrates the matched Llama-3 1B / 3B / 8B head-to-head of Alien-ML against three upstream open-source GPU
+;;; Orchestrates the matched Llama-3 1B / 3B / 8B head-to-head of Alien-ML against upstream open-source GPU
 ;;; stacks on one NVIDIA A100-SXM4-80GB, each on its strongest native path (see bench_a100_oss_frameworks.py):
 ;;;   - JAX + XLA (jax.jit whole-step programs, cuDNN or XLA attention, BF16 and strict FP32), run under the default
 ;;;     XLA flags and with Triton GEMM disabled; each cell keeps the faster configuration
@@ -12,12 +12,13 @@
 ;;;   parity  PyTorch fixture dump -> Alien-ML parity -> PyTorch check -> JAX / ONNX Runtime / llama.cpp parity
 ;;;           against Alien-ML's logits (cosine >= 0.9999 FP32, >= 0.999 BF16 / quantized)
 ;;;   bench   --trials independent trials; each runs Alien-ML (KV depth --ctx-len) then every framework
-;;;   merge   scorecard JSON (medians / p95 / min / max over trials, 3% tie rule, losses listed, plus the
-;;;           profiled root causes from --diagnosis-json)
+;;;   merge   pure-Alien scorecard JSON builder (zero Python/NumPy dependency; medians / p95 / min / max over
+;;;           trials, 3% tie rule, losses listed, fail-closed parity/commit/base-commit checks, real git_dirty
+;;;           and sources_match_git_commit verification)
 ;;; Every GPU step runs under `flock <--lock>` with only --gpu visible. The Alien-ML daemon comes from
-;;; $ALIEN_ML_RT / $ALIEN_ML_RT_BIN or rt-build-daemon (content-hash cached build of ext/ml).
+;;; --rt, $ALIEN_ML_RT / $ALIEN_ML_RT_BIN, or rt-build-daemon (content-hash cached build of ext/ml).
 ;;;
-;;; Run from repo root on the CUDA host:
+;;; Run from any directory (repo root auto-discovered via --repo-root, CWD, $ALIEN_REPO_ROOT, or $ALIEN_SCRIPT_PATH):
 ;;;   ./bench/ml/bench_a100_oss_frameworks.aln --work /scratch/oss --py-jax /scratch/venv/bin/python \
 ;;;     --py-ort /scratch/venv_ort/bin/python --py-pt /scratch/venv_pt/bin/python --py-vllm /scratch/venv_vllm/bin/python \
 ;;;     --llama-cpp /scratch/llama.cpp --llama-lib /scratch/cuda/lib64 --aln-lib /opt/cuda/lib \
@@ -25,11 +26,17 @@
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as sjson)
+(import tsdb_query :as tsq)
+(import ml.math_pure :as math)
 (import ml.runtime :as rt)
 
 ;; Orchestrator settings parsed from the command line.
 (struct OssCfg
+  (repo str)
   (work str)
+  (rt str)
+  (rt-set bool)
   (py-jax str)
   (py-ort str)
   (py-pt str)
@@ -41,11 +48,25 @@
   (lock str)
   (models str)
   (ctx str)
+  (iters str)
   (trials i64)
   (out-json str)
   (diag str)
   (git-commit str)
+  (reuse-baseline str)
+  (base-commit str)
   (steps (list str)))
+
+;; Llama-3 architecture constants for FLOP and algorithmic HBM byte accounting.
+(struct LlamaShape
+  (name str)
+  (d i64)
+  (n-layers i64)
+  (n-heads i64)
+  (n-kv-heads i64)
+  (ffn i64)
+  (vocab i64)
+  (tied bool))
 
 ;; Returns user arguments after "--" or the raw tail of sys-argv.
 (def- cli-args ((xs (list str))) -> (list str)
@@ -54,201 +75,1338 @@
     ((equal (car xs) "--") (cdr xs))
     (t (cli-args (cdr xs)))))
 
-;; Looks up a "--flag value" pair, returning dflt when absent.
+;; True iff flag appears in args.
+(def- cli-has-flag ((args (list str)) (flag str)) -> bool
+  (not (null (member flag args))))
+
+;; Rejects --rt=... forms so invalid paths never silently fall back to env or default builds.
+(def- cli-reject-rt-eq! ((args (list str))) -> bool
+  (cond
+    ((null args) t)
+    ((s/starts-with (car args) "--rt=")
+     (error (cat "bench_a100_oss_frameworks: use '--rt <path>' instead of " (car args))))
+    (t (cli-reject-rt-eq! (cdr args)))))
+
+;; Counts occurrences of flag in args (for rejecting duplicate --rt flags).
+(def- cli-count-flag ((args (list str)) (flag str) (acc i64)) -> i64
+  (cond
+    ((null args) acc)
+    ((equal (car args) flag) (cli-count-flag (cdr args) flag (fx+ acc 1)))
+    (t (cli-count-flag (cdr args) flag acc))))
+
+;; Looks up a "--flag value" pair, raising on a dangling flag and returning dflt when absent.
 (def- cli-opt ((args (list str)) (flag str) (dflt str)) -> str
   (cond
-    ((or (null args) (null (cdr args))) dflt)
-    ((equal (car args) flag) (car (cdr args)))
+    ((null args) dflt)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "bench_a100_oss_frameworks: missing value for " flag))
+       (car (cdr args))))
     (t (cli-opt (cdr args) flag dflt))))
 
-;; Builds the orchestrator configuration from argv.
-(def- parse-cfg ((args (list str))) -> OssCfg
-  (make-osscfg (cli-opt args "--work" "./oss_work")
-               (cli-opt args "--py-jax" "python3")
-               (cli-opt args "--py-ort" (cli-opt args "--py-jax" "python3"))
-               (cli-opt args "--py-pt" "python3")
-               (cli-opt args "--py-vllm" "")
-               (cli-opt args "--llama-cpp" "")
-               (cli-opt args "--llama-lib" "")
-               (cli-opt args "--aln-lib" "")
-               (cli-opt args "--gpu" "0")
-               (cli-opt args "--lock" "")
-               (cli-opt args "--models" "llama3_1b,llama3_3b,llama3_8b")
-               (cli-opt args "--ctx-len" "512")
-               (or (s/parse-int-strict (cli-opt args "--trials" "3")) 3)
-               (cli-opt args "--out-json" "bench/ml/results_a100_oss_frameworks.json")
-               (cli-opt args "--diagnosis-json" "")
-               (cli-opt args "--git-commit" "")
-               (s/split-str (cli-opt args "--steps" "parity,bench,merge") ",")))
+;; Single-quotes a string for POSIX sh so paths with spaces or special characters pass verbatim.
+(def- sh-quote ((txt str)) -> str
+  (cat "'" (s/replace-all txt "'" "'\\''") "'"))
 
-;; Resolves the Alien-ML daemon: $ALIEN_ML_RT, then $ALIEN_ML_RT_BIN, then a verified rt-build-daemon build.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec)
-  (let ((e1 (sh/getenv "ALIEN_ML_RT"))
+;; Finds the index of the last '/' in txt, or -1 when absent.
+(def- last-slash ((txt str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte txt i) 47) i)
+    (t (last-slash txt (fx- i 1)))))
+
+;; Returns the parent directory of p, or "" when p has no parent.
+(def- parent-dir ((p str)) -> str
+  (let* ((n (len p))
+         (trimmed (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) (sub p 0 (fx- n 1)) p))
+         (idx (last-slash trimmed (fx- (len trimmed) 1))))
+    (cond
+      ((fx< idx 0) "")
+      ((fx= idx 0) "/")
+      (t (sub trimmed 0 idx)))))
+
+;; Walks up to depth ancestor directories from dir looking for bench/ml/bench_a100_oss_frameworks.py.
+(def- find-repo-anc ((dir str) (depth i64)) -> str !fs-ro
+  (cond
+    ((or (fx<= depth 0) (fx= (len dir) 0)) "")
+    ((sh/file-p (cat dir "/bench/ml/bench_a100_oss_frameworks.py")) dir)
+    (t (let ((par (parent-dir dir)))
+         (if (equal par dir) "" (find-repo-anc par (fx- depth 1)))))))
+
+;; Resolves a candidate file path via realpath and walks up its ancestors to find the Alien repo root.
+(def- repo-from-script! ((p str)) -> str (!io !fs-ro !exec)
+  (if (fx= (len p) 0)
+    ""
+    (let* ((rp (sh/exec-cmd (list "realpath" p) nil))
+           (realp (if (fx= (at rp 0) 0) (s/trim (at rp 1)) p)))
+      (find-repo-anc (parent-dir realp) 8))))
+
+;; Resolves the Alien repo root from --repo-root, CWD, $ALIEN_REPO_ROOT, $ALIEN_SCRIPT_PATH, or argv[0].
+(def- resolve-repo-root! ((cli-root str)) -> str (!io !fs-ro !exec)
+  (let* ((env-root (sh/getenv "ALIEN_REPO_ROOT"))
+         (env-script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (from-script (if (and (stringp env-script) (fx> (len env-script) 0))
+                        (repo-from-script! env-script)
+                        ""))
+         (argv0 (if (null (sys-argv)) "" (car (sys-argv))))
+         (from-argv (if (fx= (len from-script) 0) (repo-from-script! argv0) "")))
+    (cond
+      ((fx> (len cli-root) 0)
+       (if (sh/file-p (cat cli-root "/bench/ml/bench_a100_oss_frameworks.py"))
+         cli-root
+         (error (cat "bench_a100_oss_frameworks: invalid --repo-root: " cli-root))))
+      ((sh/file-p "bench/ml/bench_a100_oss_frameworks.py") ".")
+      ((and (stringp env-root) (fx> (len env-root) 0)
+            (sh/file-p (cat env-root "/bench/ml/bench_a100_oss_frameworks.py")))
+       env-root)
+      ((fx> (len from-script) 0) from-script)
+      ((fx> (len from-argv) 0) from-argv)
+      (t (error "bench_a100_oss_frameworks: cannot locate repo root (pass --repo-root <path>)")))))
+
+;; Resolves a repo-relative path under the discovered repo root.
+(def- rpath ((c OssCfg) (rel str)) -> str
+  (if (equal (osscfg-repo c) ".") rel (cat (osscfg-repo c) "/" rel)))
+
+;; Parses a required positive integer CLI option, failing closed on non-integer or <= 0 values.
+(def- parse-pos-int! ((flag str) (raw str)) -> i64
+  (let ((v (s/parse-int-strict raw)))
+    (if (and (not (null v)) (> v 0))
+      v
+      (error (cat "bench_a100_oss_frameworks: invalid positive integer for " flag ": " raw)))))
+
+;; Builds the orchestrator configuration from argv.
+(def- parse-cfg ((args (list str))) -> OssCfg (!io !fs-ro !exec)
+  (let ((ctx-i (parse-pos-int! "--ctx-len" (cli-opt args "--ctx-len" "512")))
+        (iters-i (parse-pos-int! "--iters" (cli-opt args "--iters" "15")))
+        (trials-i (parse-pos-int! "--trials" (cli-opt args "--trials" "3"))))
+    (make-osscfg (resolve-repo-root! (cli-opt args "--repo-root" ""))
+                 (cli-opt args "--work" "./oss_work")
+                 (cli-opt args "--rt" "")
+                 (cli-has-flag args "--rt")
+                 (cli-opt args "--py-jax" "python3")
+                 (cli-opt args "--py-ort" (cli-opt args "--py-jax" "python3"))
+                 (cli-opt args "--py-pt" "python3")
+                 (cli-opt args "--py-vllm" "")
+                 (cli-opt args "--llama-cpp" "")
+                 (cli-opt args "--llama-lib" "")
+                 (cli-opt args "--aln-lib" "")
+                 (cli-opt args "--gpu" "0")
+                 (cli-opt args "--lock" "")
+                 (cli-opt args "--models" "llama3_1b,llama3_3b,llama3_8b")
+                 (str ctx-i)
+                 (str iters-i)
+                 trials-i
+                 (cli-opt args "--out-json" "bench/ml/results_a100_oss_frameworks.json")
+                 (cli-opt args "--diagnosis-json" "")
+                 (let ((gc (cli-opt args "--git-commit" "")))
+                   (if (fx> (len gc) 0) gc (cli-opt args "--commit" "")))
+                 (cli-opt args "--reuse-baseline-json" "")
+                 (cli-opt args "--base-commit" "")
+                 (s/split-str (cli-opt args "--steps" "parity,bench,merge") ","))))
+
+;; Validates an explicitly supplied daemon path and fails closed when it is empty, missing, or non-executable.
+(def- require-exec-rt! ((src str) (p str)) -> str !fs-ro
+  (if (and (fx> (len p) 0) (sh/exec-p p))
+    p
+    (error (cat "bench_a100_oss_frameworks: " src " daemon not found or not executable: " p))))
+
+;; Resolves the Alien-ML daemon: --rt (never falls through when set), then $ALIEN_ML_RT / $ALIEN_ML_RT_BIN, then build.
+(def- resolve-daemon! ((c OssCfg)) -> str (!io !fs !fs-ro !exec)
+  (let ((cli-rt (osscfg-rt c))
+        (e1 (sh/getenv "ALIEN_ML_RT"))
         (e2 (sh/getenv "ALIEN_ML_RT_BIN")))
     (cond
-      ((and (stringp e1) (fx> (len e1) 0)) e1)
-      ((and (stringp e2) (fx> (len e2) 0)) e2)
-      (t (let ((r (rt/rt-build-daemon "." nil)))
+      ((osscfg-rt-set c) (require-exec-rt! "--rt" cli-rt))
+      ((and (stringp e1) (fx> (len e1) 0)) (require-exec-rt! "ALIEN_ML_RT" e1))
+      ((and (stringp e2) (fx> (len e2) 0)) (require-exec-rt! "ALIEN_ML_RT_BIN" e2))
+      (t (let ((r (rt/rt-build-daemon (osscfg-repo c) nil)))
            (if (eq (car r) 'ok)
              (cdr r)
              (error (cat "[SKIP] bench_a100_oss_frameworks: cannot build alien-ml-rt: " (str (cdr r))))))))))
 
-;; True when the vLLM arm is enabled (--py-vllm given).
+;; True when the vLLM arm is enabled (--py-vllm given or reusing a baseline that includes vLLM).
 (def- vllm-p ((c OssCfg)) -> bool
-  (fx> (len (osscfg-py-vllm c)) 0))
+  (or (fx> (len (osscfg-py-vllm c)) 0) (fx> (len (osscfg-reuse-baseline c)) 0)))
+
+;; True when reusing carried-forward framework baselines from --reuse-baseline-json.
+(def- reuse-p ((c OssCfg)) -> bool
+  (fx> (len (osscfg-reuse-baseline c)) 0))
+
+;; Optional --git-commit CLI tail forwarded to child Alien-ML benchmark and parity runs.
+(def- git-commit-tail ((c OssCfg)) -> str
+  (if (fx> (len (osscfg-git-commit c)) 0)
+    (cat " --git-commit " (sh-quote (osscfg-git-commit c)))
+    ""))
 
 ;; Prefixes a command with the GPU lock (when set) and the single visible device.
 (def- gpu-wrap ((c OssCfg) (cmd str)) -> str
   (let ((lk (osscfg-lock c)))
-    (cat (if (fx> (len lk) 0) (cat "flock " lk " ") "")
-         "env CUDA_VISIBLE_DEVICES=" (osscfg-gpu c) " " cmd)))
+    (cat (if (fx> (len lk) 0) (cat "flock " (sh-quote lk) " ") "")
+         "env CUDA_VISIBLE_DEVICES=" (sh-quote (osscfg-gpu c)) " " cmd)))
 
-;; Runs one shell step with output in <work>/logs/<name>.log; returns t on exit status 0.
+;; Runs one shell step capturing stdout (<name>.out) and stderr (<name>.err) separately, plus combined <name>.log.
 (def- run-step! ((c OssCfg) (name str) (cmd str)) -> bool (!io !exec)
-  (let* ((log (cat (osscfg-work c) "/logs/" name ".log"))
+  (let* ((base (cat (osscfg-work c) "/logs/" name))
+         (outf (cat base ".out"))
+         (errf (cat base ".err"))
+         (logf (cat base ".log"))
          (t0 (sys-time-ns))
-         (r (sh/exec-cmd (list "sh" "-c" (cat cmd " > " log " 2>&1")) nil))
+         (sh-cmd (cat cmd " > " (sh-quote outf) " 2> " (sh-quote errf)
+                      "; rc=$?; cat " (sh-quote outf) " " (sh-quote errf) " > " (sh-quote logf) "; exit $rc"))
+         (r (sh/exec-cmd (list "sh" "-c" sh-cmd) nil))
          (secs (fx/ (fx- (sys-time-ns) t0) 1000000000))
          (rc (at r 0)))
-    (print (cat "[STEP] " name " rc=" (str rc) " (" (str secs) " s) log=" log))
+    (print (cat "[STEP] " name " rc=" (str rc) " (" (str secs) " s) log=" logf))
     (fx= rc 0)))
 
-;; Runs a step and aborts the orchestration when it fails.
-(def- must-step! ((c OssCfg) (name str) (cmd str)) -> bool (!io !exec)
-  (if (run-step! c name cmd) t (error (cat "bench_a100_oss_frameworks: step failed: " name))))
+;; Strips a single trailing carriage return (\r) without trimming spaces.
+(def- strip-cr ((ln str)) -> str
+  (if (s/ends-with ln "\r") (sub ln 0 (fx- (len ln) 1)) ln))
+
+;; True iff any line in xs satisfies pred (with only optional trailing CR stripped).
+(def- any-line-p ((xs (list str)) (pred (fn (str) bool))) -> bool
+  (cond
+    ((null xs) nil)
+    ((funcall pred (strip-cr (car xs))) t)
+    (t (any-line-p (cdr xs) pred))))
+
+;; True when a completed step's stdout (<name>.out) contains an exact standalone line equal to marker.
+(def- stdout-has-exact-line-p ((c OssCfg) (name str) (marker str)) -> bool !fs-ro
+  (let ((outf (cat (osscfg-work c) "/logs/" name ".out")))
+    (and (sh/file-p outf)
+         (any-line-p (s/split-str (read-file outf) "\n") (lambda ((ln str)) (equal ln marker))))))
+
+;; True when a completed Alien-ML step's stdout contains the exact standalone CPU-only CUDA-unavailable skip line.
+(def- step-skipped-p ((c OssCfg) (name str)) -> bool !fs-ro
+  (let ((outf (cat (osscfg-work c) "/logs/" name ".out"))
+        (pfx "[SKIP] bench_a100_pt_vs_aln_infer: CUDA unavailable (ERR_NO_CUDA UNAVAILABLE:"))
+    (and (sh/file-p outf)
+         (any-line-p (s/split-str (read-file outf) "\n")
+                     (lambda ((ln str)) (and (s/starts-with ln pfx) (s/ends-with ln ")")))))))
+
+;; Echoes any ERR_CUDA_INIT_FAIL: or ERR_* diagnostic lines from a failed child step's log to stderr.
+(def- echo-err-lines! ((xs (list str))) -> bool !io
+  (cond
+    ((null xs) t)
+    ((or (s/contains (car xs) "ERR_CUDA_INIT_FAIL:") (s/contains (car xs) "ERR_"))
+     (progn
+       (print-err (strip-cr (car xs)))
+       (echo-err-lines! (cdr xs))))
+    (t (echo-err-lines! (cdr xs)))))
+
+;; Runs a step, echoes any ERR_* child diagnostics to stderr on failure, and aborts orchestration.
+(def- must-step! ((c OssCfg) (name str) (cmd str)) -> bool (!io !fs-ro !exec)
+  (if (run-step! c name cmd)
+    t
+    (let ((logf (cat (osscfg-work c) "/logs/" name ".log")))
+      (if (sh/file-p logf) (echo-err-lines! (s/split-str (read-file logf) "\n")) t)
+      (error (cat "bench_a100_oss_frameworks: step failed: " name)))))
 
 ;; Path of a file under the work directory.
 (def- wpath ((c OssCfg) (rel str)) -> str
   (cat (osscfg-work c) "/" rel))
 
 ;; Python harness invocation prefix for one interpreter.
-(def- harness ((py str)) -> str
-  (cat py " bench/ml/bench_a100_oss_frameworks.py"))
+(def- harness ((c OssCfg) (py str)) -> str
+  (cat (sh-quote py) " " (sh-quote (rpath c "bench/ml/bench_a100_oss_frameworks.py"))))
 
 ;; Command for the compiled Alien-ML bench binary with the daemon's cuBLAS library path. The benchmark models are
 ;; inference deployments whose weights are never written after loading, so the daemon runs in its declared
 ;; static-weight mode (ALIEN_ML_STATIC_WEIGHTS=1: FP32 prefill may keep K-major weight copies), for parity and timing.
 (def- aln-cmd ((c OssCfg) (rt-bin str) (tail str)) -> str
   (let ((ll (osscfg-aln-lib c)))
-    (gpu-wrap c (cat (if (fx> (len ll) 0) (cat "env LD_LIBRARY_PATH=" ll " ") "") "env ALIEN_ML_STATIC_WEIGHTS=1 "
-                     (wpath c "bench_a100_aln") " --call main -- " tail " --rt " rt-bin))))
+    (gpu-wrap c (cat (if (fx> (len ll) 0) (cat "env LD_LIBRARY_PATH=" (sh-quote ll) " ") "")
+                     "env ALIEN_ML_STATIC_WEIGHTS=1 " (sh-quote (wpath c "bench_a100_aln"))
+                     " --call main -- " tail " --rt " (sh-quote rt-bin)))))
 
 ;; Shared harness options for the llama.cpp modes (CUDA library path for its runtime).
 (def- llama-cmd ((c OssCfg) (tail str)) -> str
   (let ((ll (osscfg-llama-lib c)))
-    (gpu-wrap c (cat (if (fx> (len ll) 0) (cat "env LD_LIBRARY_PATH=" ll " ") "")
-                     (harness (osscfg-py-jax c)) " --llama-cpp " (osscfg-llama c) " " tail))))
+    (gpu-wrap c (cat (if (fx> (len ll) 0) (cat "env LD_LIBRARY_PATH=" (sh-quote ll) " ") "")
+                     (harness c (osscfg-py-jax c)) " --llama-cpp " (sh-quote (osscfg-llama c)) " " tail))))
 
 ;; Parity step: fixture dump, Alien-ML parity, PyTorch cross-check, then every framework vs Alien-ML.
-(def- step-parity! ((c OssCfg) (rt-bin str)) -> bool (!io !exec)
-  (let* ((pdir (wpath c "parity"))
-         (common (cat " --parity-dir " pdir " --work " (wpath c "tmp"))))
-    (must-step! c "parity_dump" (gpu-wrap c (cat (osscfg-py-pt c) " bench/ml/bench_a100_pt_infer.py"
+;; Returns 'skip when the Alien-ML child reports a CPU-only CUDA [SKIP], else 'ok.
+(def- step-parity! ((c OssCfg) (rt-bin str)) -> sym (!io !fs-ro !exec)
+  (let* ((pdir (sh-quote (wpath c "parity")))
+         (pt-py (sh-quote (rpath c "bench/ml/bench_a100_pt_infer.py")))
+         (common (cat " --parity-dir " pdir " --work " (sh-quote (wpath c "tmp")))))
+    (must-step! c "parity_dump" (gpu-wrap c (cat (sh-quote (osscfg-py-pt c)) " " pt-py
                                                  " --mode dump-parity --parity-dir " pdir)))
-    (must-step! c "parity_alien" (aln-cmd c rt-bin (cat "--mode parity --parity-dir " pdir)))
-    (must-step! c "parity_pt_check" (cat (osscfg-py-pt c) " bench/ml/bench_a100_pt_infer.py --mode check-parity"
-                                         " --parity-dir " pdir " --out-json " (wpath c "parity_pt.json")))
-    (must-step! c "parity_jax" (gpu-wrap c (cat (harness (osscfg-py-jax c)) " --mode jax-parity" common
-                                                " --out-json " (wpath c "parity_jax.json"))))
-    (must-step! c "parity_ort" (gpu-wrap c (cat (harness (osscfg-py-ort c)) " --mode ort-parity" common
-                                                " --out-json " (wpath c "parity_ort.json"))))
-    (must-step! c "parity_llamacpp" (llama-cmd c (cat "--mode llamacpp-parity" common
-                                                      " --out-json " (wpath c "parity_llamacpp.json"))))
-    (if (vllm-p c)
-      (must-step! c "parity_vllm" (gpu-wrap c (cat (harness (osscfg-py-vllm c)) " --mode vllm-parity" common
-                                                   " --out-json " (wpath c "parity_vllm.json"))))
-      t)))
+    (must-step! c "parity_alien" (aln-cmd c rt-bin (cat "--mode parity --parity-dir " pdir (git-commit-tail c))))
+    (if (step-skipped-p c "parity_alien")
+      (progn
+        (print "[SKIP] bench_a100_oss_frameworks: Alien-ML parity skipped (CUDA unavailable)")
+        'skip)
+      (progn
+        (if (not (stdout-has-exact-line-p c "parity_alien" "ALN_PARITY_OK"))
+          (error "bench_a100_oss_frameworks: parity_alien exited 0 without exact stdout line ALN_PARITY_OK")
+          nil)
+        (must-step! c "parity_pt_check" (cat (sh-quote (osscfg-py-pt c)) " " pt-py
+                                             " --mode check-parity"
+                                             " --parity-dir " pdir " --out-json " (sh-quote (wpath c "parity_pt.json"))))
+        (if (reuse-p c)
+          'ok
+          (progn
+            (must-step! c "parity_jax" (gpu-wrap c (cat (harness c (osscfg-py-jax c)) " --mode jax-parity" common
+                                                        " --out-json " (sh-quote (wpath c "parity_jax.json")))))
+            (must-step! c "parity_ort" (gpu-wrap c (cat (harness c (osscfg-py-ort c)) " --mode ort-parity" common
+                                                        " --out-json " (sh-quote (wpath c "parity_ort.json")))))
+            (must-step! c "parity_llamacpp" (llama-cmd c (cat "--mode llamacpp-parity" common
+                                                              " --out-json " (sh-quote (wpath c "parity_llamacpp.json")))))
+            (if (vllm-p c)
+              (must-step! c "parity_vllm" (gpu-wrap c (cat (harness c (osscfg-py-vllm c)) " --mode vllm-parity" common
+                                                           " --out-json " (sh-quote (wpath c "parity_vllm.json")))))
+              t)
+            'ok))))))
 
-;; One benchmark trial: Alien-ML, JAX (two XLA configurations), ONNX Runtime, llama.cpp.
-(def- step-trial! ((c OssCfg) (rt-bin str) (r i64)) -> bool (!io !exec)
+;; One benchmark trial: Alien-ML, and (unless reusing a baseline) JAX, ONNX Runtime, llama.cpp, vLLM.
+;; Returns 'skip when the Alien-ML child reports a CPU-only CUDA [SKIP], else 'ok.
+(def- step-trial! ((c OssCfg) (rt-bin str) (r i64)) -> sym (!io !fs-ro !exec)
   (let* ((tag (str r))
-         (base (cat " --models " (osscfg-models c) " --ctx-len " (osscfg-ctx c) " --work " (wpath c "tmp")))
-         (jx (harness (osscfg-py-jax c))))
-    (must-step! c (cat "alien_r" tag)
-                (aln-cmd c rt-bin (cat "--mode bench --models " (osscfg-models c) " --dtypes bf16,f32,w8a16,w4a16"
-                                       " --ctx-len " (osscfg-ctx c) " --iters 20 --out-json "
-                                       (wpath c (cat "alien_r" tag ".json")))))
-    (must-step! c (cat "jax_r" tag "_default")
-                (gpu-wrap c (cat "env OSS_BENCH_CONFIG=xla_default " jx " --mode jax-bench" base
-                                 " --dtypes bf16,f32 --out-json " (wpath c (cat "jax_r" tag "_default.json")))))
-    (must-step! c (cat "jax_r" tag "_notriton")
-                (gpu-wrap c (cat "env OSS_BENCH_CONFIG=xla_no_triton_gemm XLA_FLAGS=--xla_gpu_enable_triton_gemm=false "
-                                 jx " --mode jax-bench" base " --dtypes bf16,f32 --out-json "
-                                 (wpath c (cat "jax_r" tag "_notriton.json")))))
-    (must-step! c (cat "ort_r" tag)
-                (gpu-wrap c (cat (harness (osscfg-py-ort c)) " --mode ort-bench" base
-                                 " --dtypes bf16,f32 --out-json " (wpath c (cat "ort_r" tag ".json")))))
-    (must-step! c (cat "llamacpp_r" tag)
-                (llama-cmd c (cat "--mode llamacpp-bench" base " --dtypes bf16,w8a16,w4a16 --keep-gguf --out-json "
-                                  (wpath c (cat "llamacpp_r" tag ".json")))))
-    (if (vllm-p c)
-      (must-step! c (cat "vllm_r" tag)
-                  (gpu-wrap c (cat (harness (osscfg-py-vllm c)) " --mode vllm-bench" base " --dtypes bf16 --out-json "
-                                   (wpath c (cat "vllm_r" tag ".json")))))
-      t)))
+         (aname (cat "alien_r" tag))
+         (base (cat " --models " (sh-quote (osscfg-models c)) " --ctx-len " (sh-quote (osscfg-ctx c))
+                    " --work " (sh-quote (wpath c "tmp"))))
+         (jx (harness c (osscfg-py-jax c))))
+    (must-step! c aname
+                (aln-cmd c rt-bin (cat "--mode bench --models " (sh-quote (osscfg-models c))
+                                       " --dtypes bf16,f32,w8a16,w4a16 --ctx-len " (sh-quote (osscfg-ctx c))
+                                       " --iters " (sh-quote (osscfg-iters c)) (git-commit-tail c)
+                                       " --out-json "
+                                       (sh-quote (wpath c (cat "alien_r" tag ".json"))))))
+    (cond
+      ((step-skipped-p c aname)
+       (progn
+         (print "[SKIP] bench_a100_oss_frameworks: Alien-ML bench skipped (CUDA unavailable)")
+         'skip))
+      ((reuse-p c) 'ok)
+      (t
+       (progn
+         (must-step! c (cat "jax_r" tag "_default")
+                     (gpu-wrap c (cat "env OSS_BENCH_CONFIG=xla_default " jx " --mode jax-bench" base
+                                      " --dtypes bf16,f32 --out-json "
+                                      (sh-quote (wpath c (cat "jax_r" tag "_default.json"))))))
+         (must-step! c (cat "jax_r" tag "_notriton")
+                     (gpu-wrap c (cat "env OSS_BENCH_CONFIG=xla_no_triton_gemm XLA_FLAGS=--xla_gpu_enable_triton_gemm=false "
+                                      jx " --mode jax-bench" base " --dtypes bf16,f32 --out-json "
+                                      (sh-quote (wpath c (cat "jax_r" tag "_notriton.json"))))))
+         (must-step! c (cat "ort_r" tag)
+                     (gpu-wrap c (cat (harness c (osscfg-py-ort c)) " --mode ort-bench" base
+                                      " --dtypes bf16,f32 --out-json "
+                                      (sh-quote (wpath c (cat "ort_r" tag ".json"))))))
+         (must-step! c (cat "llamacpp_r" tag)
+                     (llama-cmd c (cat "--mode llamacpp-bench" base " --dtypes bf16,w8a16,w4a16 --keep-gguf --out-json "
+                                       (sh-quote (wpath c (cat "llamacpp_r" tag ".json"))))))
+         (if (vllm-p c)
+           (must-step! c (cat "vllm_r" tag)
+                       (gpu-wrap c (cat (harness c (osscfg-py-vllm c)) " --mode vllm-bench" base " --dtypes bf16 --out-json "
+                                        (sh-quote (wpath c (cat "vllm_r" tag ".json"))))))
+           t)
+         'ok)))))
 
-;; Runs trials [r, n).
-(def- run-trials! ((c OssCfg) (rt-bin str) (r i64) (n i64)) -> bool (!io !exec)
-  (if (fx>= r n)
+;; Runs trials [r, n), stopping early with 'skip if Alien-ML skips due to absent CUDA.
+(def- run-trials! ((c OssCfg) (rt-bin str) (r i64) (n i64)) -> sym (!io !fs-ro !exec)
+  (cond
+    ((fx>= r n) 'ok)
+    ((eq (step-trial! c rt-bin r) 'skip) 'skip)
+    (t (run-trials! c rt-bin (fx+ r 1) n))))
+
+;; IEEE round-half-to-even for non-negative or negative f64 values (matches Python round()).
+(def- round-half-even ((x f64)) -> f64
+  (let* ((lo (f64-floor x))
+         (frac (f64- x lo)))
+    (cond
+      ((f64< frac 0.5) lo)
+      ((f64> frac 0.5) (f64+ lo 1.0))
+      (t (let ((li (f64->int lo)))
+           (if (fx= (fxand li 1) 0) lo (f64+ lo 1.0)))))))
+
+;; Rounds x to d decimal places using round-half-to-even.
+(def- round-n ((x f64) (d i64)) -> f64
+  (let ((sc (cond
+              ((fx= d 1) 10.0)
+              ((fx= d 2) 100.0)
+              ((fx= d 3) 1000.0)
+              ((fx= d 4) 10000.0)
+              (t 1.0))))
+    (f64/ (round-half-even (f64* x sc)) sc)))
+
+;; Copies an f64 list into an unboxed f64-vec in one O(n) pass.
+(def- fill-f64-vec ((xs (list f64)) (i i64) (dst !f64-vec)) -> f64-vec
+  (if (null xs) dst (fill-f64-vec (cdr xs) (fx+ i 1) (f64-vec-set dst i (car xs)))))
+
+;; Converts a non-empty list of f64 values into an unboxed f64-vec in O(n) time.
+(def- list->f64-vec ((xs (list f64))) -> f64-vec
+  (fill-f64-vec xs 0 (f64-vec-make (len xs) 0.0)))
+
+;; Single-pass O(n) minimum and maximum over an unboxed f64-vec.
+(def- f64-vec-minmax ((v f64-vec) (i i64) (n i64) (mn f64) (mx f64)) -> (pair f64 f64)
+  (if (fx>= i n)
+    (cons mn mx)
+    (let ((x (f64-vec-ref v i)))
+      (f64-vec-minmax v (fx+ i 1) n (if (f64< x mn) x mn) (if (f64> x mx) x mx)))))
+
+;; Linear-interpolated quantile q in [0, 1] over xs in O(n) time via Introselect (matches numpy.percentile linear).
+(def- quantile-f64-list ((xs (list f64)) (q f64)) -> f64
+  (let* ((fv (list->f64-vec xs))
+         (n (f64-vec-len fv)))
+    (tsq/quantile-of fv 0 n q)))
+
+;; Rounds each f64 in xs to 4 decimal places in O(n) time.
+(def- map-r4 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (map-r4 (cdr xs) (cons (round-n (car xs) 4) acc))))
+
+;; Converts a list of f64 values into a rounded JSON vector (4 decimals) in O(n) time.
+(def- f64-list->r4-vec ((xs (list f64))) -> (vec any)
+  (apply vec (map-r4 xs nil)))
+
+;; Computes median / p95 / min / max / trials_ms summary map over independent trial latencies in O(n) time.
+(def- agg-f64 ((vals (list f64))) -> (map str any)
+  (let* ((fv (list->f64-vec vals))
+         (n (f64-vec-len fv))
+         (v0 (f64-vec-ref fv 0))
+         (mm (f64-vec-minmax fv 1 n v0 v0))
+         (tv (f64-list->r4-vec vals)))
+    (map-put (map-put (map-put (map-put (map-put (map)
+              "median_ms" (round-n (tsq/quantile-of fv 0 n 0.5) 4))
+              "p95_ms" (round-n (tsq/quantile-of fv 0 n 0.95) 4))
+              "min_ms" (round-n (car mm) 4))
+              "max_ms" (round-n (cdr mm) 4))
+             "trials_ms" tv)))
+
+;; Returns the Llama-3 architecture specification table in canonical benchmark order.
+(def- llama-models () -> (list LlamaShape)
+  (list (make-llamashape "llama3_1b" 2048 16 32 8 8192 128256 t)
+        (make-llamashape "llama3_3b" 3072 28 24 8 8192 128256 t)
+        (make-llamashape "llama3_8b" 4096 32 32 8 14336 128256 nil)))
+
+;; Prefill FLOPs for one Llama-3 model at prompt length s (B=1, causal attention, last-token lm_head).
+(def- prefill-flops ((sh LlamaShape) (s i64)) -> f64
+  (let* ((d (f64 (llamashape-d sh)))
+         (nl (f64 (llamashape-n-layers sh)))
+         (nh (f64 (llamashape-n-heads sh)))
+         (nkv (f64 (llamashape-n-kv-heads sh)))
+         (dh (f64/ d nh))
+         (qkv (f64+ d (f64* 2.0 (f64* nkv dh))))
+         (ffn (f64 (llamashape-ffn sh)))
+         (voc (f64 (llamashape-vocab sh)))
+         (sf (f64 s))
+         (lin (f64* 2.0 (f64* sf (f64* d (f64+ qkv (f64+ d (f64* 3.0 ffn)))))))
+         (attn (f64* 2.0 (f64* sf (f64* sf (f64* nh dh))))))
+    (f64+ (f64* nl (f64+ lin attn)) (f64* 2.0 (f64* d voc)))))
+
+;; Decode-step FLOPs for b rows attending ctx+1 keys.
+(def- decode-flops ((sh LlamaShape) (b i64) (ctx i64)) -> f64
+  (let* ((d (f64 (llamashape-d sh)))
+         (nl (f64 (llamashape-n-layers sh)))
+         (nh (f64 (llamashape-n-heads sh)))
+         (nkv (f64 (llamashape-n-kv-heads sh)))
+         (dh (f64/ d nh))
+         (qkv (f64+ d (f64* 2.0 (f64* nkv dh))))
+         (ffn (f64 (llamashape-ffn sh)))
+         (voc (f64 (llamashape-vocab sh)))
+         (lin (f64* 2.0 (f64* d (f64+ qkv (f64+ d (f64* 3.0 ffn))))))
+         (attn (f64* 4.0 (f64* nh (f64* dh (f64 (fx+ ctx 1)))))))
+    (f64* (f64 b) (f64+ (f64* nl (f64+ lin attn)) (f64* 2.0 (f64* d voc))))))
+
+;; Algorithmic HBM bytes per decode step (weights + KV) matching bench_a100_oss_frameworks.py.
+(def- decode-bytes ((sh LlamaShape) (prec str) (b i64) (ctx i64)) -> f64
+  (let* ((wb (cond ((equal prec "f32") 4.0) ((equal prec "bf16") 2.0) ((equal prec "w8a16") 1.0) (t 0.53125)))
+         (ab (if (equal prec "f32") 4.0 2.0))
+         (d (f64 (llamashape-d sh)))
+         (nl (f64 (llamashape-n-layers sh)))
+         (nh (f64 (llamashape-n-heads sh)))
+         (nkv (f64 (llamashape-n-kv-heads sh)))
+         (dh (f64/ d nh))
+         (qkv (f64+ d (f64* 2.0 (f64* nkv dh))))
+         (ffn (f64 (llamashape-ffn sh)))
+         (voc (f64 (llamashape-vocab sh)))
+         (lin (f64* nl (f64* d (f64+ qkv (f64+ d (f64* 3.0 ffn))))))
+         (norms (f64* (f64+ (f64* 2.0 nl) 1.0) d))
+         (kv (f64* (f64 b) (f64* nl (f64* 2.0 (f64* nkv (f64* (f64 (fx+ ctx 1)) (f64* dh ab))))))))
+    (f64+ (f64* lin wb) (f64+ (f64* (f64+ norms (f64* voc d)) ab) kv))))
+
+;; Attaches throughput, TF/s, and utilization metrics onto an aggregated latency map.
+(def- add-cell-metrics ((entry (map str any)) (sh LlamaShape) (prec str) (phase str) (cell str) (ctx i64))
+  -> (map str any)
+  (let* ((ms (sjson/jget-f64 entry "median_ms" 0.0))
+         (peak (if (equal prec "f32") 19.5 312.0))
+         (n (or (s/parse-int-strict (sub cell 1 (len cell))) 1)))
+    (if (equal phase "prefill")
+      (let* ((tf (f64/ (prefill-flops sh n) (f64* ms 1000000000.0)))
+             (m1 (map-put entry "tok_s" (round-n (f64/ (f64* (f64 n) 1000.0) ms) 1)))
+             (m2 (map-put m1 "tflops" (round-n tf 2))))
+        (map-put m2 "tc_pct" (round-n (f64/ (f64* 100.0 tf) peak) 2)))
+      (let* ((tf (f64/ (decode-flops sh n ctx) (f64* ms 1000000000.0)))
+             (bw (f64/ (decode-bytes sh prec n ctx) (f64* ms 1000000.0)))
+             (m1 (map-put entry "tok_s" (round-n (f64/ (f64* (f64 n) 1000.0) ms) 1)))
+             (m2 (map-put m1 "tflops" (round-n tf 3)))
+             (m3 (map-put m2 "hbm_gbs" (round-n bw 1))))
+        (map-put m3 "hbm_pct" (round-n (f64/ (f64* 100.0 bw) 2039.0) 2))))))
+
+;; Classifies winner under the symmetric 3% tie rule.
+(def- classify-winner ((aln-ms f64) (fw-ms f64)) -> str
+  (cond
+    ((f64> fw-ms (f64* aln-ms 1.03)) "alien")
+    ((f64> aln-ms (f64* fw-ms 1.03)) "framework")
+    (t "tie")))
+
+;; Resolves the target git commit for merge provenance (--git-commit/--commit or HEAD), failing closed if empty.
+(def- resolve-target-commit! ((c OssCfg)) -> str (!io !fs-ro !exec)
+  (let ((gc (osscfg-git-commit c)))
+    (if (fx> (len gc) 0)
+      gc
+      (let* ((res (sh/exec-cmd (list "git" "-C" (osscfg-repo c) "rev-parse" "HEAD") nil))
+             (rc (at res 0))
+             (out (s/trim (at res 1))))
+        (if (and (fx= rc 0) (fx> (len out) 0))
+          out
+          (error "bench_a100_oss_frameworks: unable to resolve target git commit"))))))
+
+;; Decodes a JSON file as a map, failing closed on missing or invalid JSON.
+(def- read-json-map! ((path str)) -> (map str any) !fs-ro
+  (if (not (sh/file-p path))
+    (error (cat "bench_a100_oss_frameworks: missing JSON file: " path))
+    (let ((dec (sjson/decode (read-file path))))
+      (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+        (cdr dec)
+        (error (cat "bench_a100_oss_frameworks: invalid JSON object in " path))))))
+
+;; Computes SHA-256 hex digest of a file via sha256sum, returning "" when absent.
+(def- file-sha256! ((path str)) -> str (!io !fs-ro !exec)
+  (if (not (sh/file-p path))
+    ""
+    (let* ((r (sh/exec-cmd (list "sha256sum" path) nil))
+           (out (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (fx>= (len out) 64))
+        (sub out 0 64)
+        ""))))
+
+;; Computes SHA-256 hex digest of a git blob <rev>:<rel> in repo, returning "" on error or missing blob.
+(def- git-blob-sha256! ((repo str) (rev str) (rel str)) -> str (!io !fs-ro !exec)
+  (let* ((spec (cat rev ":" rel))
+         (chk (sh/exec-cmd (list "git" "-C" repo "cat-file" "-e" spec) nil)))
+    (if (not (fx= (at chk 0) 0))
+      ""
+      (let* ((cmd (cat "git -C " (sh-quote repo) " cat-file blob " (sh-quote spec) " | sha256sum"))
+             (r (sh/exec-cmd (list "sh" "-c" cmd) nil))
+             (out (s/trim (at r 1))))
+        (if (and (fx= (at r 0) 0) (fx>= (len out) 64))
+          (sub out 0 64)
+          "")))))
+
+;; Computes live git_dirty boolean from git status --porcelain --untracked-files=no (fails safe to true).
+(def- compute-git-dirty! ((repo str)) -> sym (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "git" "-C" repo "status" "--porcelain" "--untracked-files=no") nil)))
+    (if (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0))
+      '__sjson_false
+      '__sjson_true)))
+
+;; True iff working-tree tracked files under ext/ml, lib/ml, and bench/ml (excluding output JSON) match target commit.
+(def- tree-sources-match-commit! ((repo str) (target str)) -> bool (!io !fs-ro !exec)
+  (let ((chk (sh/exec-cmd (list "git" "-C" repo "rev-parse" "--verify" "--quiet" (cat target "^{commit}")) nil)))
+    (if (not (fx= (at chk 0) 0))
+      nil
+      (let ((dr (sh/exec-cmd (list "git" "-C" repo "diff" "--quiet" target "--"
+                                   "ext/ml" "lib/ml" "bench/ml"
+                                   ":(exclude)bench/ml/results_a100_oss_frameworks.json")
+                             nil)))
+        (fx= (at dr 0) 0)))))
+
+;; Computes script_sha256 map and verifies scripts plus ext/ml, lib/ml, and bench/ml sources match target commit.
+(def- compute-script-hashes! ((c OssCfg) (target str) (names (list str)) (hmap (map str any)) (all-match bool))
+  -> (pair (map str any) bool) (!io !fs-ro !exec)
+  (if (null names)
+    (cons hmap (and all-match (tree-sources-match-commit! (osscfg-repo c) target)))
+    (let* ((name (car names))
+           (rel (cat "bench/ml/" name))
+           (live-h (file-sha256! (rpath c rel)))
+           (blob-h (git-blob-sha256! (osscfg-repo c) target rel))
+           (matched (and (fx> (len live-h) 0) (equal live-h blob-h)))
+           (hmap2 (if (fx> (len live-h) 0) (map-put hmap name live-h) hmap)))
+      (compute-script-hashes! c target (cdr names) hmap2 (and all-match matched)))))
+
+;; Requires --base-commit when reusing a baseline and verifies SHA-256 against git blob at <base_commit>.
+(def- check-base-commit! ((c OssCfg)) -> bool (!io !fs-ro !exec)
+  (let ((bc (osscfg-base-commit c)))
+    (if (fx= (len bc) 0)
+      (error "bench_a100_oss_frameworks: --reuse-baseline-json requires explicit --base-commit <sha>")
+      (let* ((blob-h (git-blob-sha256! (osscfg-repo c) bc "bench/ml/results_a100_oss_frameworks.json"))
+             (file-h (file-sha256! (osscfg-reuse-baseline c))))
+        (cond
+          ((fx= (len blob-h) 0)
+           (error (cat "bench_a100_oss_frameworks: --base-commit blob not found: " bc)))
+          ((not (equal blob-h file-h))
+           (error (cat "bench_a100_oss_frameworks: --reuse-baseline-json sha256 (" file-h
+                       ") does not match --base-commit " bc " (" blob-h ")")))
+          (t t))))))
+
+;; Validates every expected mode record under one parity_pt.json config entry has ok == true.
+(def- check-parity-modes! ((cfg str) (cmap (map str any)) (modes (list str))) -> bool
+  (if (null modes)
     t
-    (progn
-      (step-trial! c rt-bin r)
-      (run-trials! c rt-bin (fx+ r 1) n))))
+    (let* ((md (car modes))
+           (entry (map-get-or cmap md nil)))
+      (cond
+        ((not (mapp entry))
+         (error (cat "bench_a100_oss_frameworks: missing parity_pt case " cfg "." md)))
+        ((not (eq (map-get-or entry "ok" nil) '__sjson_true))
+         (error (cat "bench_a100_oss_frameworks: parity_pt case failed: " cfg "." md)))
+        (t (check-parity-modes! cfg cmap (cdr modes)))))))
 
-;; Work-dir paths <prefix>r<r><suffix> for each suffix (several native configurations of one trial).
-(def- trial-files ((c OssCfg) (prefix str) (r i64) (suffixes (list str)) (acc (list str))) -> (list str)
+;; Validates the 7 expected parity_pt.json case records (exact config & mode counts and ok == true on every case).
+(def- check-parity-cases-map! ((cases any)) -> bool
+  (if (not (mapp cases))
+    (error "bench_a100_oss_frameworks: parity_pt.json missing cases object")
+    (let ((specs (list (cons "parity_1b_dh64" (list "f32" "bf16" "w8a16" "w4a16"))
+                       (cons "parity_3b_dh128" (list "f32" "bf16"))
+                       (cons "parity_8b_dh128" (list "bf16")))))
+      (if (not (fx= (len cases) (len specs)))
+        (error (cat "bench_a100_oss_frameworks: parity_pt.json cases config count mismatch: got="
+                    (str (len cases)) " expected=" (str (len specs))))
+        (check-parity-specs! cases specs)))))
+
+;; Validates each (config . modes) pair in parity_pt.json cases has exact mode count and all ok == true.
+(def- check-parity-specs! ((cases (map str any)) (specs (list (pair str (list str))))) -> bool
+  (if (null specs)
+    t
+    (let* ((cfg (car (car specs)))
+           (modes (cdr (car specs)))
+           (cmap (map-get-or cases cfg nil)))
+      (cond
+        ((not (mapp cmap))
+         (error (cat "bench_a100_oss_frameworks: parity_pt.json missing config " cfg)))
+        ((not (fx= (len cmap) (len modes)))
+         (error (cat "bench_a100_oss_frameworks: parity_pt.json mode count mismatch for " cfg
+                     ": got=" (str (len cmap)) " expected=" (str (len modes)))))
+        (t (progn
+             (check-parity-modes! cfg cmap modes)
+             (check-parity-specs! cases (cdr specs))))))))
+
+;; Validates one parity_alien_meta.json file (git_commit, all_ok == true, active_handles_end == 0, cases == 7).
+(def- check-parity-alien-meta! ((path str) (expected str) (exp-cases i64)) -> bool (!io !fs-ro)
+  (let* ((m (read-json-map! path))
+         (got (sjson/jget-str m "git_commit" ""))
+         (ok (map-get-or m "all_ok" nil))
+         (handles (map-get-or m "active_handles_end" -1))
+         (cases (map-get-or m "cases" -1)))
+    (cond
+      ((not (equal got expected))
+       (error (cat "bench_a100_oss_frameworks: parity_alien_meta git_commit mismatch in " path
+                   ": got=" got " expected=" expected)))
+      ((not (eq ok '__sjson_true))
+       (error (cat "bench_a100_oss_frameworks: parity_alien_meta all_ok != true in " path)))
+      ((or (not (integerp handles)) (not (= handles 0)))
+       (error (cat "bench_a100_oss_frameworks: parity_alien_meta active_handles_end != 0 in " path)))
+      ((or (not (integerp cases)) (not (= cases exp-cases)))
+       (error (cat "bench_a100_oss_frameworks: parity_alien_meta cases mismatch in " path
+                   ": got=" (str cases) " expected=" (str exp-cases))))
+      (t t))))
+
+;; Validates parity_pt.json and mandatory parity_alien_meta.json before publishing any timings.
+(def- validate-alien-parity! ((c OssCfg) (expected str)) -> (map str any) (!io !fs-ro)
+  (let* ((pt-path (wpath c "parity_pt.json"))
+         (pt (read-json-map! pt-path))
+         (pt-gc (sjson/jget-str pt "git_commit" ""))
+         (pt-ok (map-get-or pt "all_ok" nil))
+         (pt-cases (map-get-or pt "checked_cases" -1))
+         (am1 (wpath c "parity/parity_alien_meta.json"))
+         (am2 (wpath c "parity_alien_meta.json"))
+         (has1 (sh/file-p am1))
+         (has2 (sh/file-p am2)))
+    (cond
+      ((and (fx> (len pt-gc) 0) (not (equal pt-gc expected)))
+       (error (cat "bench_a100_oss_frameworks: parity_pt git_commit mismatch: got=" pt-gc " expected=" expected)))
+      ((not (eq pt-ok '__sjson_true))
+       (error "bench_a100_oss_frameworks: parity_pt all_ok != true"))
+      ((or (not (integerp pt-cases)) (not (= pt-cases 7)))
+       (error (cat "bench_a100_oss_frameworks: parity_pt checked_cases != 7: got=" (str pt-cases))))
+      ((and (not has1) (not has2))
+       (error (cat "bench_a100_oss_frameworks: missing mandatory parity_alien_meta.json under " (osscfg-work c))))
+      (t
+       (progn
+         (check-parity-cases-map! (map-get-or pt "cases" nil))
+         (if has1 (check-parity-alien-meta! am1 expected (sjson/jget-int pt "checked_cases" 7)) t)
+         (if has2 (check-parity-alien-meta! am2 expected (sjson/jget-int pt "checked_cases" 7)) t)
+         (map-put (map-put (map-put (map) "all_ok" pt-ok) "checked_cases" pt-cases)
+                  "cases" (map-get-or pt "cases" (map))))))))
+
+;; Loads and validates Alien-ML trials [r, n): backend == cuda (if set), git_commit == target, active_handles_end == 0.
+(def- load-alien-trials! ((c OssCfg) (expected str) (r i64) (n i64) (acc (list (map str any))) (hs (list i64)))
+  -> (pair (list (map str any)) (list i64)) (!io !fs-ro)
+  (if (fx>= r n)
+    (cons (reverse acc) (reverse hs))
+    (let* ((path (wpath c (cat "alien_r" (str r) ".json")))
+           (doc (read-json-map! path))
+           (be (sjson/jget-str doc "backend" ""))
+           (got (sjson/jget-str doc "git_commit" ""))
+           (ah (map-get-or doc "active_handles_end" -1)))
+      (cond
+        ((and (fx> (len be) 0) (not (equal be "alien-ml-cuda")) (not (equal be "cuda")))
+         (error (cat "bench_a100_oss_frameworks: non-cuda backend in " path ": " be)))
+        ((not (equal got expected))
+         (error (cat "bench_a100_oss_frameworks: commit mismatch in " path ": got=" got " expected=" expected)))
+        ((or (not (integerp ah)) (not (= ah 0)))
+         (error (cat "bench_a100_oss_frameworks: active_handles_end != 0 in " path ": " (str ah))))
+        (t (load-alien-trials! c expected (fx+ r 1) n (cons doc acc) (cons 0 hs)))))))
+
+;; Validates that a present JSON timing value is numeric and strictly positive (rejects null, <= 0.0, NaN).
+(def- require-pos-ms! ((ce (map str any)) (key str) (lbl str)) -> f64
+  (if (not (map-has ce key))
+    (error (cat "bench_a100_oss_frameworks: missing " key " for " lbl))
+    (let ((raw (map-get ce key)))
+      (if (or (f64p raw) (integerp raw))
+        (let ((v (f64+ 0.0 raw)))
+          (if (f64> v 0.0)
+            v
+            (error (cat "bench_a100_oss_frameworks: invalid " key " for " lbl ": " (str v)))))
+        (error (cat "bench_a100_oss_frameworks: non-numeric " key " for " lbl))))))
+
+;; Extracts and validates one Alien-ML trial latency; returns nil ONLY when cell is absent, else positive f64.
+(def- alien-cell-ms! ((doc (map str any)) (m str) (prec str) (phase str) (cell str) (ctx i64)) -> any
+  (let* ((runs (map-get-or doc "runs" nil))
+         (mm (if (mapp runs) (map-get-or runs m nil) nil))
+         (pm (if (mapp mm) (map-get-or mm prec nil) nil))
+         (phm (if (mapp pm) (map-get-or pm phase nil) nil))
+         (ce (if (mapp phm) (map-get-or phm cell nil) nil))
+         (lbl (cat m "." prec "." phase "." cell))
+         (exp-n (parse-pos-int! "cell" (sub cell 1 (len cell)))))
+    (if (not (mapp ce))
+      nil
+      (let* ((ah-after (map-get-or pm "active_handles_after" 0))
+             (_chk-ah (if (or (not (integerp ah-after)) (not (= ah-after 0)))
+                        (error (cat "bench_a100_oss_frameworks: active_handles_after != 0 for " m "." prec))
+                        t)))
+        (if (equal phase "prefill")
+          (let ((sl (map-get-or ce "seq_len" -1)))
+            (if (or (not (integerp sl)) (not (= sl exp-n)))
+              (error (cat "bench_a100_oss_frameworks: seq_len mismatch for " lbl
+                          ": got=" (str sl) " expected=" (str exp-n)))
+              (require-pos-ms! ce "cudagraph_gpu_ms" lbl)))
+          (let ((bt (map-get-or ce "batch" -1))
+                (cl (map-get-or ce "ctx_len" -1)))
+            (cond
+              ((or (not (integerp bt)) (not (= bt exp-n)))
+               (error (cat "bench_a100_oss_frameworks: batch mismatch for " lbl
+                           ": got=" (str bt) " expected=" (str exp-n))))
+              ((or (not (integerp cl)) (not (= cl ctx)))
+               (error (cat "bench_a100_oss_frameworks: ctx_len mismatch for " lbl
+                           ": got=" (str cl) " expected=" (str ctx))))
+              (t (require-pos-ms! ce "step_ms" lbl)))))))))
+
+;; Collects Alien-ML trial latencies across all trials; fails closed on partial, missing (when req), <= 0.0, or NaN.
+(def- collect-alien-vals! ((trials (list (map str any))) (m str) (prec str) (phase str) (cell str)
+                           (ctx i64) (req bool) (had-miss bool) (acc (list f64))) -> (list f64)
+  (if (null trials)
+    (reverse acc)
+    (let ((v (alien-cell-ms! (car trials) m prec phase cell ctx)))
+      (cond
+        ((null v)
+         (if (or req (not (null acc)))
+           (error (cat "bench_a100_oss_frameworks: missing Alien timing for "
+                       m "." prec "." phase "." cell))
+           (collect-alien-vals! (cdr trials) m prec phase cell ctx req t acc)))
+        (had-miss
+         (error (cat "bench_a100_oss_frameworks: partial Alien trial coverage for "
+                     m "." prec "." phase "." cell)))
+        (t (collect-alien-vals! (cdr trials) m prec phase cell ctx req nil (cons (f64+ 0.0 v) acc)))))))
+
+;; Canonical O(1) lookup key for a benchmark cell.
+(def- cell-key ((m str) (prec str) (phase str) (cell str)) -> str
+  (cat m "|" prec "|" phase "|" cell))
+
+;; Indexes baseline cells vector once into an O(1) lookup map keyed by model|precision|phase|cell.
+(def- index-base-cells ((bcells (vec any)) (i i64) (out (map str any))) -> (map str any)
+  (if (fx>= i (len bcells))
+    out
+    (let* ((bc (at bcells i))
+           (k (cell-key (sjson/jget-str bc "model" "")
+                        (sjson/jget-str bc "precision" "")
+                        (sjson/jget-str bc "phase" "")
+                        (sjson/jget-str bc "cell" ""))))
+      (index-base-cells bcells (fx+ i 1) (map-put out k bc)))))
+
+;; Fails closed when any baseline cell in base_results.json is missing or invalid in any Alien trial.
+(def- check-all-base-cells-in-trials! ((bcells (vec any)) (trials (list (map str any))) (ctx i64) (i i64)) -> bool
+  (if (fx>= i (len bcells))
+    t
+    (let* ((bc (at bcells i))
+           (m (sjson/jget-str bc "model" ""))
+           (prec (sjson/jget-str bc "precision" ""))
+           (phase (sjson/jget-str bc "phase" ""))
+           (cell (sjson/jget-str bc "cell" "")))
+      (collect-alien-vals! trials m prec phase cell ctx t nil nil)
+      (check-all-base-cells-in-trials! bcells trials ctx (fx+ i 1)))))
+
+;; Updates alien_speedup and winner on carried-forward framework entries while preserving every baseline field bit-for-bit.
+(def- recompute-reuse-fws ((bfws (map str any)) (aln-ms f64) (fws (list str)) (out (map str any))) -> (map str any)
+  (if (null fws)
+    out
+    (let* ((fw (car fws))
+           (be (map-get-or bfws fw nil)))
+      (if (null be)
+        (recompute-reuse-fws bfws aln-ms (cdr fws) out)
+        (let* ((fw-ms (sjson/jget-f64 be "median_ms" 0.0))
+               (e1 (map-put be "alien_speedup" (round-n (f64/ fw-ms aln-ms) 3)))
+               (e2 (map-put e1 "winner" (classify-winner aln-ms fw-ms))))
+          (recompute-reuse-fws bfws aln-ms (cdr fws) (map-put out fw e2)))))))
+
+;; Selects the faster timed framework cell, ignoring error-only cells lacking "ms" and preserving invalid <=0 timings to fail closed.
+(def- merge-two-fw-cells ((a (map str any)) (b (map str any))) -> (map str any)
+  (let ((ha (map-has a "ms"))
+        (hb (map-has b "ms")))
+    (cond
+      ((and ha (not hb)) a)
+      ((and hb (not ha)) b)
+      ((and (not ha) (not hb)) a)
+      (t
+       (let ((ma (sjson/jget-f64 a "ms" -1.0))
+             (mb (sjson/jget-f64 b "ms" -1.0)))
+         (cond
+           ((not (f64> ma 0.0)) a)
+           ((not (f64> mb 0.0)) b)
+           ((f64< mb ma) b)
+           (t a)))))))
+
+;; Extracts one live framework cell map from a trial's file list (choosing the faster timed config when multiple exist).
+(def- fw-cell-from-files ((docs (list (map str any))) (m str) (prec str) (phase str) (cell str) (best any)) -> any
+  (if (null docs)
+    best
+    (let* ((runs (map-get-or (car docs) "runs" nil))
+           (mm (if (mapp runs) (map-get-or runs m nil) nil))
+           (pm (if (mapp mm) (map-get-or mm prec nil) nil))
+           (phm (if (mapp pm) (map-get-or pm phase nil) nil))
+           (ce (if (mapp phm) (map-get-or phm cell nil) nil))
+           (nb (cond ((not (mapp ce)) best) ((null best) ce) (t (merge-two-fw-cells best ce)))))
+      (fw-cell-from-files (cdr docs) m prec phase cell nb))))
+
+;; Records unique strings in O(1) amortized time using a seen-map while preserving insertion order.
+(def- add-str-uniq ((x str) (acc (pair (list str) (map str bool)))) -> (pair (list str) (map str bool))
+  (if (map-has (cdr acc) x)
+    acc
+    (cons (cons x (car acc)) (map-put (cdr acc) x t))))
+
+;; Validates and appends strictly positive finite f64 samples from a windows_ms JSON vector onto acc.
+(def- push-pos-f64-vec! ((lbl str) (v (vec any)) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (len v))
+    acc
+    (let ((elem (at v i)))
+      (if (or (f64p elem) (integerp elem))
+        (let ((x (f64+ 0.0 elem)))
+          (if (f64> x 0.0)
+            (push-pos-f64-vec! lbl v (fx+ i 1) (cons x acc))
+            (error (cat "bench_a100_oss_frameworks: invalid windows_ms sample for " lbl ": " (str x)))))
+        (error (cat "bench_a100_oss_frameworks: non-numeric windows_ms sample for " lbl))))))
+
+;; Aggregates one live framework's trials for a single cell; fails closed on <= 0.0, NaN, bad windows_ms, or partial coverage.
+(def- build-live-fw-entry ((fw str) (tlists (list (list (map str any)))) (sh LlamaShape) (prec str) (phase str)
+                           (cell str) (ctx i64) (aln-ms f64) (had-miss bool) (ms-acc (list f64)) (win-acc (list f64))
+                           (vars (pair (list str) (map str bool))) (cfgs (pair (list str) (map str bool)))) -> any
+  (if (null tlists)
+    (if (null ms-acc)
+      nil
+      (let* ((e0 (agg-f64 (reverse ms-acc)))
+             (pw (round-n (quantile-f64-list win-acc 0.95) 4))
+             (e1 (map-put (map-put (map-put e0 "p95_windows_ms" pw)
+                                   "variant" (apply vec (reverse (car vars))))
+                          "config" (apply vec (reverse (car cfgs)))))
+             (e2 (add-cell-metrics e1 sh prec phase cell ctx))
+             (fw-ms (sjson/jget-f64 e2 "median_ms" 0.0))
+             (e3 (map-put e2 "alien_speedup" (round-n (f64/ fw-ms aln-ms) 3))))
+        (map-put e3 "winner" (classify-winner aln-ms fw-ms))))
+    (let* ((lbl (cat fw " " (llamashape-name sh) "." prec "." phase "." cell))
+           (ce (fw-cell-from-files (car tlists) (llamashape-name sh) prec phase cell nil)))
+      (if (or (null ce) (not (map-has ce "ms")))
+        (if (not (null ms-acc))
+          (error (cat "bench_a100_oss_frameworks: partial " lbl " trial coverage"))
+          (build-live-fw-entry fw (cdr tlists) sh prec phase cell ctx aln-ms t ms-acc win-acc vars cfgs))
+        (let ((ms (require-pos-ms! ce "ms" lbl)))
+          (if had-miss
+            (error (cat "bench_a100_oss_frameworks: partial " lbl " trial coverage"))
+            (let* ((wv (sjson/jget-vec ce "windows_ms" (vec)))
+                   (w2 (if (fx> (len wv) 0) (push-pos-f64-vec! lbl wv 0 win-acc) (cons ms win-acc)))
+                   (v2 (add-str-uniq (sjson/jget-str ce "variant" "default") vars))
+                   (c2 (add-str-uniq (sjson/jget-str ce "config" "default") cfgs)))
+              (build-live-fw-entry fw (cdr tlists) sh prec phase cell ctx aln-ms nil
+                                   (cons ms ms-acc) w2 v2 c2))))))))
+
+;; Computes per-cell frameworks map from live trials across all active frameworks.
+(def- build-live-fws-map ((fw-trials (list (pair str (list (list (map str any)))))) (sh LlamaShape) (prec str)
+                          (phase str) (cell str) (ctx i64) (aln-ms f64) (out (map str any))) -> (map str any)
+  (if (null fw-trials)
+    out
+    (let* ((fw (car (car fw-trials)))
+           (tlists (cdr (car fw-trials)))
+           (entry (build-live-fw-entry fw tlists sh prec phase cell ctx aln-ms nil nil nil
+                                       (cons nil (map)) (cons nil (map)))))
+      (build-live-fws-map (cdr fw-trials) sh prec phase cell ctx aln-ms
+                          (if (null entry) out (map-put out fw entry))))))
+
+;; Builds all cells for one (model, precision, phase) over a list of shape keys.
+(def- build-phase-cells ((sh LlamaShape) (prec str) (phase str) (keys (list str)) (ctx i64)
+                         (aln-trials (list (map str any))) (reuse bool) (bmap (map str any))
+                         (fw-trials (list (pair str (list (list (map str any)))))) (acc (list (map str any))))
+  -> (list (map str any))
+  (if (null keys)
+    acc
+    (let* ((ck (car keys))
+           (m (llamashape-name sh))
+           (av (collect-alien-vals! aln-trials m prec phase ck ctx t nil nil)))
+      (if (null av)
+        (build-phase-cells sh prec phase (cdr keys) ctx aln-trials reuse bmap fw-trials acc)
+        (let* ((aln-m (add-cell-metrics (agg-f64 av) sh prec phase ck ctx))
+               (aln-ms (sjson/jget-f64 aln-m "median_ms" 0.0))
+               (fws (if reuse
+                      (let ((bc (map-get-or bmap (cell-key m prec phase ck) nil)))
+                        (if (null bc)
+                          (error (cat "bench_a100_oss_frameworks: missing baseline cell for " m "." prec "." phase "." ck))
+                          (recompute-reuse-fws (sjson/jget-map bc "frameworks" (map)) aln-ms
+                                               (list "jax" "onnxruntime" "llamacpp" "vllm") (map))))
+                      (build-live-fws-map fw-trials sh prec phase ck ctx aln-ms (map))))
+               (rec (map-put (map-put (map-put (map-put (map-put (map-put (map)
+                      "model" m) "precision" prec) "phase" phase) "cell" ck) "alien" aln-m) "frameworks" fws)))
+          (build-phase-cells sh prec phase (cdr keys) ctx aln-trials reuse bmap fw-trials (cons rec acc)))))))
+
+;; Builds all cells for one model across all precisions.
+(def- build-model-cells ((sh LlamaShape) (precs (list str)) (ctx i64) (aln-trials (list (map str any)))
+                         (reuse bool) (bmap (map str any)) (fw-trials (list (pair str (list (list (map str any))))))
+                         (acc (list (map str any)))) -> (list (map str any))
+  (if (null precs)
+    acc
+    (let ((prec (car precs)))
+      (->> acc
+        (build-phase-cells sh
+          prec
+          "prefill"
+          (list "s128" "s512")
+          ctx
+          aln-trials
+          reuse
+          bmap
+          fw-trials)
+        (build-phase-cells sh
+          prec
+          "decode"
+          (list "b1" "b8" "b32")
+          ctx
+          aln-trials
+          reuse
+          bmap
+          fw-trials)
+        (build-model-cells sh (cdr precs) ctx aln-trials reuse bmap fw-trials)))))
+
+;; Builds all cells across llama3_1b, llama3_3b, llama3_8b in canonical order.
+(def- build-all-cells ((models (list LlamaShape)) (ctx i64) (aln-trials (list (map str any))) (reuse bool)
+                       (bmap (map str any)) (fw-trials (list (pair str (list (list (map str any))))))
+                       (acc (list (map str any)))) -> (list (map str any))
+  (if (null models)
+    (reverse acc)
+    (let ((a1 (build-model-cells (car models) (list "bf16" "f32" "w8a16" "w4a16") ctx aln-trials
+                                 reuse bmap fw-trials acc)))
+      (build-all-cells (cdr models) ctx aln-trials reuse bmap fw-trials a1))))
+
+;; Computes scorecard summary (per_framework counts + geomean_alien_speedup, and framework_win_cells list).
+(def- scorecard-for-fw ((cells (list (map str any))) (fw str) (n i64) (w i64) (ti i64) (l i64)
+                        (logsum f64) (losses (list (map str any)))) -> (pair any (list (map str any)))
+  (if (null cells)
+    (if (fx= n 0)
+      (cons nil losses)
+      (let* ((gm (round-n (math/exp (f64/ logsum (f64 n))) 3))
+             (s (map-put (map-put (map-put (map-put (map-put (map)
+                  "cells" n) "alien_wins" w) "ties" ti) "framework_wins" l)
+                  "geomean_alien_speedup" gm)))
+        (cons s losses)))
+    (let* ((rec (car cells))
+           (fws (sjson/jget-map rec "frameworks" (map)))
+           (e (map-get-or fws fw nil)))
+      (if (null e)
+        (scorecard-for-fw (cdr cells) fw n w ti l logsum losses)
+        (let* ((sp (sjson/jget-f64 e "alien_speedup" 1.0))
+               (win (sjson/jget-str e "winner" "tie"))
+               (w2 (if (equal win "alien") (fx+ w 1) w))
+               (ti2 (if (equal win "tie") (fx+ ti 1) ti))
+               (l2 (if (equal win "framework") (fx+ l 1) l))
+               (ls2 (if (equal win "framework")
+                      (let* ((aln-ms (sjson/jget-f64 (sjson/jget-map rec "alien" (map)) "median_ms" 0.0))
+                             (fw-ms (sjson/jget-f64 e "median_ms" 0.0))
+                             (lrec (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
+                                     "framework" fw) "model" (sjson/jget-str rec "model" ""))
+                                     "precision" (sjson/jget-str rec "precision" ""))
+                                     "phase" (sjson/jget-str rec "phase" ""))
+                                     "cell" (sjson/jget-str rec "cell" ""))
+                                     "alien_ms" aln-ms) "framework_ms" fw-ms)
+                                     "framework_variant" (sjson/jget-vec e "variant" (vec)))
+                                     "alien_slower_pct" (round-n (f64* 100.0 (f64- (f64/ aln-ms fw-ms) 1.0)) 2))))
+                        (cons lrec losses))
+                      losses)))
+          (scorecard-for-fw (cdr cells) fw (fx+ n 1) w2 ti2 l2 (f64+ logsum (math/log sp)) ls2))))))
+
+;; Builds the full scorecard map over all four frameworks.
+(def- build-scorecard ((cells (list (map str any))) (fws (list str)) (pf (map str any))
+                       (losses (list (map str any)))) -> (map str any)
+  (if (null fws)
+    (map-put (map-put (map) "per_framework" pf) "framework_win_cells" (apply vec (reverse losses)))
+    (let* ((fw (car fws))
+           (res (scorecard-for-fw cells fw 0 0 0 0 0.0 losses))
+           (pf2 (if (null (car res)) pf (map-put pf fw (car res)))))
+      (build-scorecard cells (cdr fws) pf2 (cdr res)))))
+
+;; Verifies every expected framework arm produced at least one merged cell in fresh (non-reuse) mode.
+(def- check-live-fw-arms! ((pf (map str any)) (fws (list str))) -> bool
+  (if (null fws)
+    t
+    (let* ((fw (car fws))
+           (entry (map-get-or pf fw nil))
+           (n (if (mapp entry) (sjson/jget-int entry "cells" 0) 0)))
+      (if (fx<= n 0)
+        (error (cat "bench_a100_oss_frameworks: missing live framework cells for expected arm " fw))
+        (check-live-fw-arms! pf (cdr fws))))))
+
+;; Queries current UTC timestamp in ISO-8601 format via POSIX date.
+(def- utc-now! () -> str (!io !exec)
+  (let ((r (sh/exec-cmd (list "date" "-u" "+%Y-%m-%dT%H:%M:%SZ") nil)))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "1970-01-01T00:00:00Z")))
+
+;; Queries local NVIDIA driver version via nvidia-smi, falling back to fallback when absent or unknown.
+(def- detect-driver-version! ((fallback str)) -> str (!io !exec)
+  (let* ((r (sh/exec-cmd (list "nvidia-smi" "--query-gpu=driver_version" "--format=csv,noheader") nil))
+         (out (if (fx= (at r 0) 0) (s/trim (at r 1)) ""))
+         (first-ln (if (fx> (len out) 0) (s/trim (car (s/split-str out "\n"))) "")))
+    (cond
+      ((and (fx> (len first-ln) 0) (not (equal first-ln "unknown"))) first-ln)
+      ((fx> (len fallback) 0) fallback)
+      (t "unknown"))))
+
+;; Loads live framework trial JSONs for one engine across trials [r, n) with suffix list.
+(def- load-live-fw-trials! ((c OssCfg) (prefix str) (suffixes (list str)) (r i64) (n i64)
+                            (acc (list (list (map str any))))) -> (list (list (map str any))) (!io !fs-ro)
+  (if (fx>= r n)
+    (reverse acc)
+    (let ((docs (load-trial-suffix-docs! c prefix r suffixes nil)))
+      (load-live-fw-trials! c prefix suffixes (fx+ r 1) n (cons docs acc)))))
+
+;; Loads all configuration files for one trial index r.
+(def- load-trial-suffix-docs! ((c OssCfg) (prefix str) (r i64) (suffixes (list str)) (acc (list (map str any))))
+  -> (list (map str any)) (!io !fs-ro)
   (if (null suffixes)
     (reverse acc)
-    (trial-files c prefix r (cdr suffixes) (cons (wpath c (cat prefix "r" (str r) (car suffixes))) acc))))
+    (let ((p (wpath c (cat prefix "r" (str r) (car suffixes)))))
+      (load-trial-suffix-docs! c prefix r (cdr suffixes) (cons (read-json-map! p) acc)))))
 
-;; ';'-joined trial file list for one engine over trials [r, n), with '+' joining one trial's files.
-(def- trial-spec ((c OssCfg) (prefix str) (suffixes (list str)) (r i64) (n i64) (acc (list str))) -> str
-  (if (fx>= r n)
-    (string-join (reverse acc) ";")
-    (trial-spec c prefix suffixes (fx+ r 1) n (cons (string-join (trial-files c prefix r suffixes nil) "+") acc))))
+;; Verifies every required framework parity record exists in par and has all_ok == true.
+(def- check-fw-parities-ok! ((par (map str any)) (fws (list str))) -> bool
+  (if (null fws)
+    t
+    (let* ((fw (car fws))
+           (entry (map-get-or par fw nil)))
+      (cond
+        ((null entry)
+         (error (cat "bench_a100_oss_frameworks: missing framework parity record for " fw)))
+        ((not (eq (map-get-or entry "all_ok" nil) '__sjson_true))
+         (error (cat "bench_a100_oss_frameworks: framework parity failed for " fw)))
+        (t (check-fw-parities-ok! par (cdr fws)))))))
 
-;; Merge step: builds the scorecard JSON from every trial and parity record.
-(def- step-merge! ((c OssCfg)) -> bool (!io !exec)
+;; Loads live framework parity JSONs from work directory when --reuse-baseline-json is not set.
+(def- load-live-fw-parities! ((c OssCfg) (pairs (list (pair str str))) (out (map str any))) -> (map str any) (!io !fs-ro)
+  (if (null pairs)
+    out
+    (let* ((fw (car (car pairs)))
+           (path (wpath c (cdr (car pairs))))
+           (doc (read-json-map! path)))
+      (load-live-fw-parities! c (cdr pairs) (map-put out fw doc)))))
+
+;; Builds the models metadata section matching bench_a100_oss_frameworks.py.
+(def- build-models-meta ((ms (list LlamaShape)) (out (map str any))) -> (map str any)
+  (if (null ms)
+    out
+    (let* ((sh (car ms))
+           (dh (fx/ (llamashape-d sh) (llamashape-n-heads sh)))
+           (m (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
+                "d" (llamashape-d sh)) "L" (llamashape-n-layers sh)) "H" (llamashape-n-heads sh))
+                "KV" (llamashape-n-kv-heads sh)) "Dh" dh) "FFN" (llamashape-ffn sh))
+                "V" (llamashape-vocab sh))
+                "tied_lm_head" (if (llamashape-tied sh) '__sjson_true '__sjson_false))))
+      (build-models-meta (cdr ms) (map-put out (llamashape-name sh) m)))))
+
+;; Builds the hardware metadata section for NVIDIA A100-SXM4-80GB.
+(def- build-hardware-meta () -> (map str any)
+  (map-put (map-put (map-put (map-put (map-put (map-put (map)
+           "gpu" "NVIDIA A100-SXM4-80GB") "vram_gib" 80) "compute_cap" "8.0")
+           "hbm2e_peak_gbs" 2039.0) "bf16_tc_peak_tflops" 312.0) "fp32_peak_tflops" 19.5))
+
+;; Builds the timing_protocol provenance map.
+(def- build-timing-protocol () -> (map str any)
+  (map-put (map-put (map-put (map-put (map-put (map-put (map)
+           "alien_ml" "CUDA-event pair around N back-to-back CUDA Graph replays / N (bench_a100_pt_vs_aln_infer.aln)")
+           "jax" "jax.jit step dispatched N times back-to-back, one block_until_ready per window, median of windows")
+           "onnxruntime" "run_with_iobinding replays (CUDA graph per shape, no per-run EP sync), one sync per window")
+           "llamacpp" "llama-bench / llama-batched-bench wall time per test (tools' own protocol)")
+           "vllm" "LLM.generate wall time (V1 engine, CUDA graphs): prefill = one max_tokens=1 request; decode step = (T(1+n) - T(1)) / n for B requests with 512-token prompts (engine scheduling included)")
+           "statistics" "median / p95 / min / max over independent trial processes (warmup excluded)"))
+
+;; Builds the methodology notes vector.
+(def- build-provenance-notes () -> (vec any)
+  (vec
+    "Decode cells write one new token per row at KV depth 512 and attend 513 keys (Alien-ML, JAX, ONNX Runtime); llama.cpp's tools time n_gen tokens starting at depth 512, so they attend 513..512+n_gen."
+    "llama.cpp keeps separate Q/K/V and gate/up projections (its native GGUF layout); Q8_0 / Q4_0 GGUFs keep token_embd and output in F16 to match Alien-ML's W8A16 / W4A16 bytes; 16-bit cells keep the faster of F16 and BF16."
+    "ONNX Runtime uses the com.microsoft GroupQueryAttention contrib op (the onnxruntime-genai CUDA path); it has no FP32 CUDA kernel, so ORT FP32 runs prefill only, through standard-op attention."
+    "Alien-ML's decode step also runs on-device greedy argmax over the vocabulary; the framework decode steps return logits only (see gap_diagnosis)."
+    "Alien-ML runs in its declared static-weight inference mode (ALIEN_ML_STATIC_WEIGHTS=1, weights are never written after loading): FP32 GEMMs with M > 8 (prefill and decode B=32) may keep a K-major copy of a weight when the NN kernel times faster (the [K, N] layout JAX uses natively), at up to 2x the FP32 linear-weight memory; parity runs in the same mode."
+    "vLLM parity compares mean-centered log-softmax rows (vLLM exposes full-vocabulary log-probs, not logits) and runs BF16 only."))
+
+;; Builds the self-contained pure-Alien merge-only reproduction command (zero Python/NumPy dependency).
+(def- build-repro-alien-merge ((c OssCfg) (base-sha str) (target str)) -> str
+  (cat "mkdir -p /tmp/oss_work && git show " base-sha ":bench/ml/results_a100_oss_frameworks.json > /tmp/oss_work/base_results.json && "
+       "./bench/ml/bench_a100_oss_frameworks.aln --work /tmp/oss_work"
+       " --reuse-baseline-json /tmp/oss_work/base_results.json --base-commit " base-sha
+       " --gpu " (osscfg-gpu c) " --ctx-len " (osscfg-ctx c) " --iters " (osscfg-iters c)
+       " --trials " (str (osscfg-trials c)) " --git-commit " target
+       " --steps merge --out-json /tmp/oss_work/results_a100_oss_frameworks.json"))
+
+;; Builds the self-contained full A100 Alien-ML capture + baseline-reuse merge reproduction command.
+(def- build-repro-alien-capture ((c OssCfg) (base-sha str) (target str)) -> str
+  (cat "mkdir -p /tmp/oss_work && git show " base-sha ":bench/ml/results_a100_oss_frameworks.json > /tmp/oss_work/base_results.json && "
+       "./bench/ml/bench_a100_oss_frameworks.aln --work /tmp/oss_work --rt ext/ml/build/alien-ml-rt"
+       " --reuse-baseline-json /tmp/oss_work/base_results.json --base-commit " base-sha
+       " --py-pt python3 --gpu " (osscfg-gpu c) " --ctx-len " (osscfg-ctx c) " --iters " (osscfg-iters c)
+       " --trials " (str (osscfg-trials c)) " --git-commit " target
+       " --steps parity,bench,merge --out-json /tmp/oss_work/results_a100_oss_frameworks.json"))
+
+;; Fails closed if any internal/private identifier appears in the serialized public JSON text.
+(def- check-hygiene-list! ((low str) (terms (list str))) -> bool
+  (cond
+    ((null terms) t)
+    ((s/contains low (car terms))
+     (error (cat "bench_a100_oss_frameworks: hygiene violation in output JSON: " (car terms))))
+    (t (check-hygiene-list! low (cdr terms)))))
+
+;; Runs public-output hygiene check (split tokens so this source file never matches its own scan).
+(def- check-public-hygiene! ((txt str)) -> bool
+  (check-hygiene-list! (string-downcase txt)
+                       (list (cat "face" "book") (cat "dev" "vm") (cat "+" "fb") (cat "pg" "509")
+                             (cat "ben" "to") (cat "yar" "iv") (cat "fb" "code") (cat "fb" "source")
+                             (cat "/ho" "me/") (cat "clang." "par") (cat "platform" "010")
+                             (cat "meta tele" "metry"))))
+
+;; Builds trials_per_engine preserving carried-forward framework counts in reuse mode.
+(def- build-trials-per-engine ((c OssCfg) (n i64) (reuse bool) (bprov (map str any))) -> (pair (map str any) i64)
+  (let* ((btpe (if reuse (sjson/jget-map bprov "trials_per_engine" (map)) (map)))
+         (jn (if reuse (sjson/jget-int btpe "jax" n) n))
+         (on (if reuse (sjson/jget-int btpe "onnxruntime" n) n))
+         (ln (if reuse (sjson/jget-int btpe "llamacpp" n) n))
+         (vn (if reuse (sjson/jget-int btpe "vllm" n) n))
+         (tpe0 (map-put (map-put (map-put (map-put (map) "alien_ml" n) "jax" jn) "onnxruntime" on) "llamacpp" ln))
+         (tpe (if (vllm-p c) (map-put tpe0 "vllm" vn) tpe0))
+         (same-fw (and (fx= jn on) (fx= jn ln) (or (not (vllm-p c)) (fx= jn vn)))))
+    (cons tpe (if same-fw jn -1))))
+
+;; Builds provenance map for pure-Alien merge output (both reuse-baseline and fresh full-framework modes).
+(def- build-provenance ((c OssCfg) (target str) (n i64) (ctx i64) (reuse bool) (base (map str any))
+                        (sh-res (pair (map str any) bool)) (dirty sym)) -> (map str any) (!io !exec)
+  (let* ((bprov (if reuse (sjson/jget-map base "provenance" (map)) (map)))
+         (default-repro "./bench/ml/bench_a100_oss_frameworks.aln --steps parity,bench,merge (interpreters, llama.cpp build, GPU and lock flags in its header); each harness mode is also runnable on its own")
+         (repro-full (let ((r (sjson/jget-str bprov "reproduce" "")))
+                       (if (fx> (len r) 0) r default-repro)))
+         (tpe-pair (build-trials-per-engine c n reuse bprov))
+         (tpe (car tpe-pair))
+         (fw-n (cdr tpe-pair))
+         (tie-rule (cond
+                     ((or (not reuse) (fx= fw-n n))
+                      (cat "winner='tie' unless one side's " (str n) "-trial median is more than 3.0% faster"))
+                     ((fx> fw-n 0)
+                      (cat "winner='tie' unless one side's median (" (str fw-n)
+                           "-trial framework baseline vs " (str n) "-trial Alien-ML) is more than 3.0% faster"))
+                     (t (cat "winner='tie' unless one side's median (carried-forward framework baseline vs "
+                             (str n) "-trial Alien-ML) is more than 3.0% faster"))))
+         (p0 (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
+               "generated_by" "bench/ml/bench_a100_oss_frameworks.aln --steps merge")
+               "date_utc" (utc-now!))
+               "git_commit" target)
+               "capture_commit" target)
+               "validation_commit" target)
+               "git_dirty" dirty)
+               "sources_match_git_commit" (if (cdr sh-res) '__sjson_true '__sjson_false))
+               "script_sha256" (car sh-res))
+               "host" "a100-80gb")
+               "reproduce" repro-full))
+         (p1 (map-put (map-put (map-put (map-put (map-put p0
+               "trials_per_engine" tpe)
+               "decode_kv_depth" ctx)
+               "tie_rule" tie-rule)
+               "timing_protocol" (build-timing-protocol))
+               "notes" (build-provenance-notes))))
+    (if (not reuse)
+      p1
+      (let* ((orig-sha (sjson/jget-str bprov "git_commit" ""))
+             (pin-sha (if (fx> (len (osscfg-base-commit c)) 0) (osscfg-base-commit c) orig-sha))
+             (bdate-raw (sjson/jget-str bprov "date_utc" ""))
+             (bdate (if (fx>= (len bdate-raw) 10) (sub bdate-raw 0 10) bdate-raw))
+             (land-clause (if (s/starts-with orig-sha "98ed32ec")
+                            (cat ", landed on main in 73a786a3de on " bdate)
+                            (cat " on " bdate)))
+             (bp (map-put (map-put (map-put (map-put (map-put (map)
+                   "alien_runs" (cat "fresh_" (str n) "_process_runs_on_same_a100_host"))
+                   "framework_baselines" "carried_forward_same_host_a100_trials")
+                   "carried_forward_baseline_commit" orig-sha)
+                   "carried_forward_baseline_date" bdate)
+                   "carried_forward_window_p95_note"
+                   (cat "Framework p95_windows_ms, variant, config, and trial medians are preserved bit-for-bit from the pinned carried-forward baseline; Alien-ML timings and speedups recompute from the fresh "
+                        (str n) "-trial capture.")))
+             (p2 (map-put (map-put (map-put p1 "pinned_base_commit" pin-sha)
+                                   "baseline_provenance" bp)
+                          "baseline_reuse_note"
+                          (cat "Alien-ML timings and parity are freshly captured at " target
+                               "; framework baselines are carried forward bit-for-bit from pinned base commit " pin-sha
+                               " (whose carried-forward baseline provenance records original same-host A100 capture "
+                               orig-sha land-clause ")."))))
+        (map-put (map-put (map-put p2 "repro_cmd_full" repro-full)
+                          "repro_cmd_alien_merge" (build-repro-alien-merge c pin-sha target))
+                 "repro_cmd_alien_capture" (build-repro-alien-capture c pin-sha target))))))
+
+;; Pure-Alien merge step (zero Python/NumPy dependency): validates inputs, builds scorecard, checks hygiene, writes JSON.
+(def- step-merge! ((c OssCfg)) -> bool (!io !fs !fs-ro !exec)
   (let* ((n (osscfg-trials c))
-         (cmd (cat (harness (osscfg-py-jax c)) " --mode merge --ctx-len " (osscfg-ctx c)
-                   " --aln-runs '" (trial-spec c "alien_" (list ".json") 0 n nil) "'"
-                   " --jax-runs '" (trial-spec c "jax_" (list "_default.json" "_notriton.json") 0 n nil) "'"
-                   " --onnxruntime-runs '" (trial-spec c "ort_" (list ".json") 0 n nil) "'"
-                   " --llamacpp-runs '" (trial-spec c "llamacpp_" (list ".json") 0 n nil) "'"
-                   (if (vllm-p c) (cat " --vllm-runs '" (trial-spec c "vllm_" (list ".json") 0 n nil) "'") "")
-                   " --parity-jsons " (wpath c "parity_jax.json") "," (wpath c "parity_ort.json") ","
-                   (wpath c "parity_llamacpp.json") (if (vllm-p c) (cat "," (wpath c "parity_vllm.json")) "")
-                   " --pt-parity-json " (wpath c "parity_pt.json")
-                   (if (fx> (len (osscfg-diag c)) 0) (cat " --diagnosis-json " (osscfg-diag c)) "")
-                   (if (fx> (len (osscfg-git-commit c)) 0) (cat " --git-commit " (osscfg-git-commit c)) "")
-                   " --min-trials " (str n) " --out-json " (osscfg-out-json c))))
-    (must-step! c "merge" cmd)))
+         (ctx (parse-pos-int! "--ctx-len" (osscfg-ctx c)))
+         (target (resolve-target-commit! c))
+         (reuse (reuse-p c))
+         (_chk-bc (if reuse (check-base-commit! c) t))
+         (base (if reuse (read-json-map! (osscfg-reuse-baseline c)) (map)))
+         (base-ctx (if reuse (sjson/jget-int (sjson/jget-map base "provenance" (map)) "decode_kv_depth" -1) ctx))
+         (_chk-bctx (if (and reuse (not (fx= base-ctx ctx)))
+                      (error (cat "bench_a100_oss_frameworks: --ctx-len (" (str ctx)
+                                  ") does not match baseline decode_kv_depth (" (str base-ctx) ")"))
+                      t))
+         (bcells (if reuse (sjson/jget-vec base "cells" (vec)) (vec)))
+         (bmap (if reuse (index-base-cells bcells 0 (map)) (map)))
+         (aln-pair (load-alien-trials! c target 0 n nil nil))
+         (aln-trials (car aln-pair))
+         (handles (cdr aln-pair))
+         (_chk-base-cells (if reuse (check-all-base-cells-in-trials! bcells aln-trials ctx 0) t))
+         (pt-par (validate-alien-parity! c target))
+         (fw-par (if reuse
+                   (sjson/jget-map (sjson/jget-map base "parity" (map)) "frameworks" (map))
+                   (load-live-fw-parities! c
+                                           (if (vllm-p c)
+                                             (list (cons "jax" "parity_jax.json")
+                                                   (cons "onnxruntime" "parity_ort.json")
+                                                   (cons "llamacpp" "parity_llamacpp.json")
+                                                   (cons "vllm" "parity_vllm.json"))
+                                             (list (cons "jax" "parity_jax.json")
+                                                   (cons "onnxruntime" "parity_ort.json")
+                                                   (cons "llamacpp" "parity_llamacpp.json")))
+                                           (map))))
+         (_chk-fwp (check-fw-parities-ok! fw-par
+                                          (if (vllm-p c)
+                                            (list "jax" "onnxruntime" "llamacpp" "vllm")
+                                            (list "jax" "onnxruntime" "llamacpp"))))
+         (fw-trials (if reuse
+                      nil
+                      (let ((t0 (list (cons "jax" (load-live-fw-trials! c "jax_" (list "_default.json" "_notriton.json") 0 n nil))
+                                      (cons "onnxruntime" (load-live-fw-trials! c "ort_" (list ".json") 0 n nil))
+                                      (cons "llamacpp" (load-live-fw-trials! c "llamacpp_" (list ".json") 0 n nil)))))
+                        (if (vllm-p c)
+                          (append t0 (list (cons "vllm" (load-live-fw-trials! c "vllm_" (list ".json") 0 n nil))))
+                          t0))))
+         (cells-l (build-all-cells (llama-models) ctx aln-trials reuse bmap fw-trials nil))
+         (_chk-cnt (if (and reuse (not (fx= (len cells-l) (len bcells))))
+                     (error (cat "bench_a100_oss_frameworks: merged cell count mismatch: got="
+                                 (str (len cells-l)) " expected=" (str (len bcells))))
+                     t))
+         (sc (build-scorecard cells-l (list "jax" "onnxruntime" "llamacpp" "vllm") (map) nil))
+         (_chk-arms (if reuse
+                      t
+                      (check-live-fw-arms! (sjson/jget-map sc "per_framework" (map))
+                                           (if (vllm-p c)
+                                             (list "jax" "onnxruntime" "llamacpp" "vllm")
+                                             (list "jax" "onnxruntime" "llamacpp")))))
+         (bsoft (if reuse (sjson/jget-map base "software" (map)) (map)))
+         (drv (detect-driver-version! (sjson/jget-str bsoft "cuda_driver_version" "unknown")))
+         (fw-vers (if reuse
+                    (sjson/jget-map bsoft "frameworks" (map))
+                    (collect-live-fw-versions fw-trials (map))))
+         (soft (map-put (map-put (map) "cuda_driver_version" drv) "frameworks" fw-vers))
+         (par (map-put (map-put (map-put (map-put (map-put (map)
+                "cosine_gate_f32" 0.9999)
+                "cosine_gate_bf16_quant" 0.999)
+                "frameworks" fw-par)
+                "alien_vs_pytorch_reference" pt-par)
+                "all_ok" '__sjson_true))
+         (scripts (list "bench_a100_oss_frameworks.py" "bench_a100_oss_frameworks.aln"
+                        "bench_a100_pt_vs_aln_infer.aln" "bench_a100_pt_infer.py"))
+         (sh-res (compute-script-hashes! c target scripts (map) t))
+         (_chk-src (if (and (fx> (len (osscfg-git-commit c)) 0) (not (cdr sh-res)))
+                     (error (cat "bench_a100_oss_frameworks: working-tree sources do not match --git-commit " target))
+                     t))
+         (dirty (compute-git-dirty! (osscfg-repo c)))
+         (prov (build-provenance c target n ctx reuse base sh-res dirty))
+         (diag (cond
+                 ((fx> (len (osscfg-diag c)) 0) (read-json-map! (osscfg-diag c)))
+                 ((and reuse (map-has base "gap_diagnosis")) (map-get base "gap_diagnosis"))
+                 (t (map))))
+         (out (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
+                "schema_version" 1)
+                "suite" "a100_oss_gpu_frameworks_vs_alien_ml")
+                "provenance" prov)
+                "hardware" (build-hardware-meta))
+                "software" soft)
+                "models" (build-models-meta (llama-models) (map)))
+                "parity" par)
+                "active_handles_per_alien_run" (apply vec handles))
+                "scorecard" sc)
+                "cells" (apply vec cells-l)))
+         (out2 (map-put out "gap_diagnosis" diag))
+         (txt (cat (sjson/encode-pretty out2) "\n")))
+    (check-public-hygiene! txt)
+    (write-file (osscfg-out-json c) txt)
+    (print (cat "[STEP] merge rc=0 (pure-alien) out=" (osscfg-out-json c)))
+    t))
+
+;; Collects versions map from live framework trial 0 documents.
+(def- collect-live-fw-versions ((fw-trials (list (pair str (list (list (map str any)))))) (out (map str any)))
+  -> (map str any)
+  (if (null fw-trials)
+    out
+    (let* ((fw (car (car fw-trials)))
+           (t0 (car (cdr (car fw-trials))))
+           (doc0 (car t0)))
+      (collect-live-fw-versions (cdr fw-trials) (map-put out fw (sjson/jget-map doc0 "versions" (map)))))))
 
 ;; True when step name was requested.
 (def- want-p ((c OssCfg) (name str)) -> bool
   (not (null (member name (osscfg-steps c)))))
 
-;; Entry point: resolves the daemon, builds the Alien-ML bench binary, then runs the requested steps.
+;; Entry point: validates CLI flags upfront, resolves the daemon, builds the Alien-ML bench binary, then runs steps.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((raw (cli-args (sys-argv)))
          (args (if (null raw) (cdr (sys-argv)) raw))
+         (_eq (cli-reject-rt-eq! args))
+         (_dup (if (fx> (cli-count-flag args "--rt" 0) 1)
+                 (error "bench_a100_oss_frameworks: duplicate --rt flag")
+                 nil))
          (c (parse-cfg args))
+         (_rt-chk (if (osscfg-rt-set c) (require-exec-rt! "--rt" (osscfg-rt c)) ""))
          (_mk (sh/mkdir-p (wpath c "logs")))
          (_mt (sh/mkdir-p (wpath c "tmp")))
          (needs-gpu (or (want-p c "parity") (want-p c "bench")))
-         (rt-bin (if needs-gpu (resolve-daemon!) "")))
+         (rt-bin (if needs-gpu (resolve-daemon! c) "")))
     (print (cat "=== OSS-GPU-BENCH: models=" (osscfg-models c) " ctx=" (osscfg-ctx c)
                 " trials=" (str (osscfg-trials c)) " gpu=" (osscfg-gpu c) " ==="))
     (if needs-gpu
       (must-step! c "build_alien_bench"
-                  (cat "build/alien --file bench/ml/bench_a100_pt_vs_aln_infer.aln --lib-dir lib --bin "
-                       (wpath c "bench_a100_aln") " -O2"))
+                  (cat (sh-quote (rpath c "build/alien"))
+                       " --file " (sh-quote (rpath c "bench/ml/bench_a100_pt_vs_aln_infer.aln"))
+                       " --lib-dir " (sh-quote (rpath c "lib"))
+                       " --bin " (sh-quote (wpath c "bench_a100_aln")) " -O2"))
       nil)
-    (if (want-p c "parity") (step-parity! c rt-bin) nil)
-    (if (want-p c "bench") (run-trials! c rt-bin 0 (osscfg-trials c)) nil)
-    (if (want-p c "merge") (step-merge! c) nil)
-    (print "OSS_GPU_BENCH_DONE")
-    0))
+    (let* ((st-p (if (want-p c "parity") (step-parity! c rt-bin) 'ok))
+           (st-b (if (and (eq st-p 'ok) (want-p c "bench"))
+                   (run-trials! c rt-bin 0 (osscfg-trials c))
+                   st-p)))
+      (if (and (eq st-b 'ok) (want-p c "merge")) (step-merge! c) nil)
+      (if (eq st-b 'skip)
+        (print "[SKIP] bench_a100_oss_frameworks: stopped GPU orchestration cleanly on CPU-only host")
+        (print "OSS_GPU_BENCH_DONE"))
+      0)))
 
 ;; Exposes main for alien-run script execution.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

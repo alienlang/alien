@@ -4,6 +4,19 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #endif
+#if defined(__linux__)
+#include <link.h>
+#include <sys/auxv.h>
+#endif
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
+#if defined(__x86_64__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#define RT_CUDA_HAVE_GLIBC_X86_PLATFORM 1
+#include <sys/platform/x86.h>
+#else
+#define RT_CUDA_HAVE_GLIBC_X86_PLATFORM 0
+#endif
 #include "rt_ptx_entry.h"
 
 /* Per-DSO reference table for loaded CUDA driver handles so closing DSO A clears A's optional
@@ -102,8 +115,1043 @@ static bool rt_cuda_cast_ensure(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 static void rt_cu_pool_cap_from_env(RtState *st); /* CR11-W5 */
 static bool rt_cu_pool_join_hook(void *st); /* CR11-W5 */
 
-static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
-                         char *errbuf, size_t errsz) {
+typedef enum {
+    RT_CUDA_INIT_OK = 0,
+    RT_CUDA_INIT_FAIL = -1,
+    RT_CUDA_INIT_UNAVAILABLE = -2,
+} RtCudaInitStatus;
+
+/* True only when dlerror() matches an exact full-string absence diagnostic for libcuda.so.1 itself
+ * (never malformed ELF, unresolved symbol, missing transitive DT_NEEDED such as libaudit_libcuda.so.1,
+ * or permission error). */
+static bool rt_cuda_dlopen_is_absent(const char *derr) {
+    if (!derr || !derr[0]) return false;
+    return strcmp(derr, "libcuda.so.1: cannot open shared object file: No such file or directory") == 0 ||
+           strcmp(derr, "Error loading shared library libcuda.so.1: No such file or directory") == 0;
+}
+
+static bool rt_cuda_probe_path(const char *path, char *found_path, size_t found_cap) {
+    struct stat st;
+    errno = 0;
+    if (lstat(path, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) {
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "%s", path);
+        return true;
+    }
+    return false;
+}
+
+static bool rt_cuda_join_path(char *out, size_t out_cap, const char *dir, size_t dir_len,
+                              const char *rel) {
+    int n;
+    if (dir_len == 0) {
+        n = snprintf(out, out_cap, "./%s", rel);
+    } else {
+        while (dir_len > 1 && dir[dir_len - 1] == '/') dir_len--;
+        if (dir_len == 1 && dir[0] == '/')
+            n = snprintf(out, out_cap, "/%s", rel);
+        else
+            n = snprintf(out, out_cap, "%.*s/%s", (int)dir_len, dir, rel);
+    }
+    return n > 0 && (size_t)n < out_cap;
+}
+
+typedef struct {
+    unsigned hw_mask;
+    bool legacy_hwcaps;
+    bool legacy_avx512_1;
+    bool legacy_hwcap_x86_64;
+    bool inhibit_cache;
+    bool has_mask;
+    unsigned mask_bits;
+    const char *at_platform;
+    char prepend_list[4096];
+    size_t prepend_len;
+    bool prepend_overflow;
+} RtCudaHwcapsCtx;
+
+#if defined(__GLIBC__)
+/* Returns true iff glibc runtime version ver still probes legacy hwcap subdirectories
+ * (glibc < 2.37; glibc 2.37 removed legacy tls/platform/hwcap subdir probing completely).
+ * Fails safe (true) on NULL, empty, overflowing, or unexpected version strings. */
+static bool rt_cuda_parse_glibc_legacy_hwcaps(const char *ver) {
+    if (!ver || !ver[0]) return true;
+    const char *p = ver;
+    unsigned long maj = 0, min = 0;
+    if (*p < '0' || *p > '9') return true;
+    while (*p >= '0' && *p <= '9') {
+        if (maj > 10000UL) return true;
+        maj = maj * 10UL + (unsigned long)(*p - '0');
+        p++;
+    }
+    if (*p != '.') return true;
+    p++;
+    if (*p < '0' || *p > '9') return true;
+    while (*p >= '0' && *p <= '9') {
+        if (min > 10000UL) return true;
+        min = min * 10UL + (unsigned long)(*p - '0');
+        p++;
+    }
+    if (*p != '\0' && *p != '.') return true;
+    return (maj < 2UL) || (maj == 2UL && min < 37UL);
+}
+#endif
+
+/* Resolves glibc < 2.37 GLRO(dl_platform) on x86-64 (sysdeps/x86/cpu-features.c:752-757):
+ * GenuineIntel overrides AT_PLATFORM to "xeon_phi" (usable AVX512CD + AVX512ER + AVX512PF + ZMM,
+ * without requiring active AVX512F) or "haswell" (AVX2 + FMA + BMI1 + BMI2 + LZCNT + MOVBE +
+ * POPCNT + YMM); non-Intel keeps AT_PLATFORM. */
+static const char *rt_cuda_resolve_legacy_platform_x86(
+    bool is_intel, bool has_xeon_phi, bool has_zmm,
+    bool has_haswell, bool has_ymm, const char *at_platform) {
+    if (is_intel) {
+        if (has_xeon_phi && has_zmm) return "xeon_phi";
+        if (has_haswell && has_ymm) return "haswell";
+    }
+    return at_platform;
+}
+
+static void rt_cuda_apply_hwcap_mask_tok(const char *tok, size_t len, unsigned *mask_bits) {
+    if (len == 9 && memcmp(tok, "x86-64-v2", 9) == 0) *mask_bits |= 1u;
+    else if (len == 9 && memcmp(tok, "x86-64-v3", 9) == 0) *mask_bits |= 2u;
+    else if (len == 9 && memcmp(tok, "x86-64-v4", 9) == 0) *mask_bits |= 4u;
+}
+
+/* Streams /proc/self/cmdline up to the program argument (or "--") when launched via ld.so
+ * (getauxval(AT_BASE) == 0) to record the final --glibc-hwcaps-prepend, --glibc-hwcaps-mask
+ * (last-wins), and --inhibit-cache options with zero heap allocation. An oversized superseded
+ * --glibc-hwcaps-prepend is cleared when a later --glibc-hwcaps-prepend overrides it; only an
+ * oversized winning prepend fails closed. */
+static bool rt_cuda_parse_cmdline_hwcaps(RtCudaHwcapsCtx *ctx, char *err_path, size_t err_cap) {
+    errno = 0;
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (err_path && err_cap > 0) snprintf(err_path, err_cap, "/proc/self/cmdline");
+        return false;
+    }
+    enum {
+        ARG_OPT = 0,
+        ARG_SKIP = 1,
+        ARG_PREPEND = 2,
+        ARG_MASK = 3,
+        ARG_DONE = 4
+    };
+    int mode = ARG_SKIP; /* skip argv[0] */
+    char buf[4096];
+    char opt[64];
+    size_t opt_len = 0;
+    bool opt_overflow = false;
+    char mtok[16];
+    size_t mtok_len = 0;
+    bool mtok_overflow = false;
+    size_t p_len = 0;
+    for (;;) {
+        errno = 0;
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            if (err_path && err_cap > 0) snprintf(err_path, err_cap, "/proc/self/cmdline");
+            return false;
+        }
+        if (r == 0) break;
+        for (ssize_t i = 0; i < r && mode != ARG_DONE; ++i) {
+            char ch = buf[i];
+            if (ch == '\0') {
+                if (mode == ARG_SKIP) {
+                    mode = ARG_OPT;
+                } else if (mode == ARG_PREPEND) {
+                    ctx->prepend_list[p_len] = '\0';
+                    ctx->prepend_len = p_len;
+                    mode = ARG_OPT;
+                } else if (mode == ARG_MASK) {
+                    if (mtok_len > 0 && !mtok_overflow) {
+                        rt_cuda_apply_hwcap_mask_tok(mtok, mtok_len, &ctx->mask_bits);
+                    }
+                    mtok_len = 0;
+                    mtok_overflow = false;
+                    mode = ARG_OPT;
+                } else if (mode == ARG_OPT) {
+                    opt[opt_len] = '\0';
+                    if (opt_overflow || opt_len == 0 || opt[0] != '-' ||
+                        (opt_len == 2 && opt[0] == '-' && opt[1] == '-')) {
+                        mode = ARG_DONE;
+                    } else if (strcmp(opt, "--glibc-hwcaps-prepend") == 0) {
+                        p_len = 0;
+                        ctx->prepend_len = 0;
+                        ctx->prepend_list[0] = '\0';
+                        ctx->prepend_overflow = false;
+                        mode = ARG_PREPEND;
+                    } else if (strcmp(opt, "--glibc-hwcaps-mask") == 0) {
+                        ctx->has_mask = true;
+                        ctx->mask_bits = 0;
+                        mtok_len = 0;
+                        mtok_overflow = false;
+                        mode = ARG_MASK;
+                    } else if (strcmp(opt, "--inhibit-cache") == 0) {
+                        ctx->inhibit_cache = true;
+                        mode = ARG_OPT;
+                    } else if (strcmp(opt, "--library-path") == 0 ||
+                               strcmp(opt, "--inhibit-rpath") == 0 ||
+                               strcmp(opt, "--audit") == 0 ||
+                               strcmp(opt, "--preload") == 0 ||
+                               strcmp(opt, "--argv0") == 0) {
+                        mode = ARG_SKIP;
+                    } else if (strcmp(opt, "--list") == 0 ||
+                               strcmp(opt, "--verify") == 0 ||
+                               strcmp(opt, "--list-tunables") == 0 ||
+                               strcmp(opt, "--list-diagnostics") == 0 ||
+                               strcmp(opt, "--help") == 0 ||
+                               strcmp(opt, "--version") == 0) {
+                        mode = ARG_OPT;
+                    } else {
+                        mode = ARG_DONE;
+                    }
+                    opt_len = 0;
+                    opt_overflow = false;
+                }
+                continue;
+            }
+            if (mode == ARG_OPT) {
+                if (opt_len + 1 < sizeof(opt)) opt[opt_len++] = ch;
+                else opt_overflow = true;
+            } else if (mode == ARG_PREPEND) {
+                if (!ctx->prepend_overflow) {
+                    if (p_len + 1 < sizeof(ctx->prepend_list)) {
+                        ctx->prepend_list[p_len++] = ch;
+                    } else {
+                        ctx->prepend_overflow = true;
+                    }
+                }
+            } else if (mode == ARG_MASK) {
+                if (ch == ':') {
+                    if (mtok_len > 0 && !mtok_overflow) {
+                        rt_cuda_apply_hwcap_mask_tok(mtok, mtok_len, &ctx->mask_bits);
+                    }
+                    mtok_len = 0;
+                    mtok_overflow = false;
+                } else if (mtok_len + 1 < sizeof(mtok)) {
+                    mtok[mtok_len++] = ch;
+                } else {
+                    mtok_overflow = true;
+                }
+            }
+        }
+        if (mode == ARG_DONE) break;
+    }
+    if (mode == ARG_PREPEND) {
+        ctx->prepend_list[p_len] = '\0';
+        ctx->prepend_len = p_len;
+    } else if (mode == ARG_MASK && mtok_len > 0 && !mtok_overflow) {
+        rt_cuda_apply_hwcap_mask_tok(mtok, mtok_len, &ctx->mask_bits);
+    }
+    close(fd);
+    if (ctx->prepend_overflow) {
+        if (err_path && err_cap > 0) snprintf(err_path, err_cap, "<hwcaps-prepend-too-long>");
+        return false;
+    }
+    return true;
+}
+
+/* Computes active glibc-hwcaps bitmask, legacy subdirs, and ld.so cmdline options once per scan.
+ * On glibc >= 2.33 x86-64, reads glibc's own post-tunables active CPU feature bitmap directly via
+ * <sys/platform/x86.h> CPU_FEATURE_ACTIVE(...) so GLIBC_TUNABLES overrides (including duplicate
+ * execve entries and post-startup setenv/unsetenv) match the dynamic loader identically. */
+static bool rt_cuda_init_hwcaps_ctx(RtCudaHwcapsCtx *ctx, char *err_path, size_t err_cap) {
+    memset(ctx, 0, sizeof(*ctx));
+#if defined(__linux__)
+    ctx->at_platform = (const char *)getauxval(AT_PLATFORM);
+    /* AT_BASE is 0 iff the process was invoked explicitly through ld.so (not direct exec). */
+    if (getauxval(AT_BASE) == 0) {
+        if (!rt_cuda_parse_cmdline_hwcaps(ctx, err_path, err_cap)) {
+            return false;
+        }
+    }
+#else
+    (void)err_path;
+    (void)err_cap;
+#endif
+#if defined(__GLIBC__)
+    ctx->legacy_hwcaps = rt_cuda_parse_glibc_legacy_hwcaps(gnu_get_libc_version());
+#else
+    ctx->legacy_hwcaps = true;
+#endif
+#if defined(__x86_64__)
+    unsigned hw = 0;
+    bool is_intel = false;
+    bool has_xeon_phi = false;
+    bool has_zmm = false;
+    bool has_haswell = false;
+    bool has_ymm = false;
+    bool v4_feat = false;
+#if defined(__GNUC__) || defined(__clang__)
+    unsigned a0 = 0, b0 = 0, c0 = 0, d0 = 0;
+    __get_cpuid(0, &a0, &b0, &c0, &d0);
+    is_intel = (b0 == 0x756e6547u && d0 == 0x49656e69u && c0 == 0x6c65746eu);
+#endif
+#if RT_CUDA_HAVE_GLIBC_X86_PLATFORM
+    bool v2 = CPU_FEATURE_ACTIVE(CMOV) && CPU_FEATURE_ACTIVE(CX8) &&
+              CPU_FEATURE_ACTIVE(SSE2) && CPU_FEATURE_ACTIVE(SSE3) &&
+              CPU_FEATURE_ACTIVE(SSSE3) && CPU_FEATURE_ACTIVE(SSE4_1) &&
+              CPU_FEATURE_ACTIVE(SSE4_2) && CPU_FEATURE_ACTIVE(POPCNT) &&
+              CPU_FEATURE_ACTIVE(CMPXCHG16B) && CPU_FEATURE_ACTIVE(LAHF64_SAHF64);
+    bool v3 = v2 && CPU_FEATURE_ACTIVE(AVX) && CPU_FEATURE_ACTIVE(AVX2) &&
+              CPU_FEATURE_ACTIVE(BMI1) && CPU_FEATURE_ACTIVE(BMI2) &&
+              CPU_FEATURE_ACTIVE(F16C) && CPU_FEATURE_ACTIVE(FMA) &&
+              CPU_FEATURE_ACTIVE(LZCNT) && CPU_FEATURE_ACTIVE(MOVBE) &&
+              CPU_FEATURE_ACTIVE(OSXSAVE);
+    bool v4 = v3 && CPU_FEATURE_ACTIVE(AVX512F) && CPU_FEATURE_ACTIVE(AVX512BW) &&
+              CPU_FEATURE_ACTIVE(AVX512CD) && CPU_FEATURE_ACTIVE(AVX512DQ) &&
+              CPU_FEATURE_ACTIVE(AVX512VL);
+    if (v2) hw |= 1u;
+    if (v3) hw |= 2u;
+    if (v4) hw |= 4u;
+    v4_feat = v4;
+    has_xeon_phi = CPU_FEATURE_ACTIVE(AVX512CD) &&
+                   CPU_FEATURE_ACTIVE(AVX512ER) &&
+                   CPU_FEATURE_ACTIVE(AVX512PF);
+    has_zmm = true; /* CPU_FEATURE_ACTIVE(AVX512CD/ER/PF) already requires ZMM usability */
+    has_haswell = CPU_FEATURE_ACTIVE(AVX2) && CPU_FEATURE_ACTIVE(FMA) &&
+                  CPU_FEATURE_ACTIVE(BMI1) && CPU_FEATURE_ACTIVE(BMI2) &&
+                  CPU_FEATURE_ACTIVE(LZCNT) && CPU_FEATURE_ACTIVE(MOVBE) &&
+                  CPU_FEATURE_ACTIVE(POPCNT);
+    has_ymm = CPU_FEATURE_ACTIVE(OSXSAVE);
+#elif defined(__GNUC__) || defined(__clang__)
+    unsigned max_leaf = __get_cpuid_max(0, NULL);
+    unsigned max_ext = __get_cpuid_max(0x80000000u, NULL);
+    unsigned a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+    unsigned a7 = 0, b7 = 0, c7 = 0, d7 = 0;
+    unsigned ax = 0, bx = 0, cx = 0, dx = 0;
+    if (max_leaf >= 1) __get_cpuid(1, &a1, &b1, &c1, &d1);
+    if (max_leaf >= 7) __get_cpuid_count(7, 0, &a7, &b7, &c7, &d7);
+    if (max_ext >= 0x80000001u) __get_cpuid(0x80000001u, &ax, &bx, &cx, &dx);
+    bool v2 = ((d1 & (1u << 8)) != 0) && ((d1 & (1u << 15)) != 0) &&
+              ((d1 & (1u << 26)) != 0) && ((c1 & (1u << 0)) != 0) &&
+              ((c1 & (1u << 9)) != 0) && ((c1 & (1u << 19)) != 0) &&
+              ((c1 & (1u << 20)) != 0) && ((c1 & (1u << 23)) != 0) &&
+              ((c1 & (1u << 13)) != 0) && ((cx & (1u << 0)) != 0);
+    unsigned xcr0_lo = 0, xcr0_hi = 0;
+    bool osxsave = (c1 & (1u << 27)) != 0;
+    if (osxsave) {
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        (void)xcr0_hi;
+    }
+    has_ymm = osxsave && ((xcr0_lo & 0x6u) == 0x6u);
+    has_zmm = osxsave && ((xcr0_lo & 0xE6u) == 0xE6u);
+    has_haswell = ((b7 & (1u << 5)) != 0) && ((c1 & (1u << 12)) != 0) &&
+                  ((b7 & (1u << 3)) != 0) && ((b7 & (1u << 8)) != 0) &&
+                  ((cx & (1u << 5)) != 0) && ((c1 & (1u << 22)) != 0) &&
+                  ((c1 & (1u << 23)) != 0);
+    has_xeon_phi = ((b7 & (1u << 28)) != 0) &&
+                   ((b7 & (1u << 27)) != 0) &&
+                   ((b7 & (1u << 26)) != 0);
+    bool v3 = v2 && has_ymm && ((c1 & (1u << 28)) != 0) && has_haswell &&
+              ((c1 & (1u << 29)) != 0);
+    bool v4 = v3 && has_zmm && ((b7 & (1u << 16)) != 0) && ((b7 & (1u << 30)) != 0) &&
+              ((b7 & (1u << 28)) != 0) && ((b7 & (1u << 17)) != 0) &&
+              ((b7 & (1u << 31)) != 0);
+    if (v2) hw |= 1u;
+    if (v3) hw |= 2u;
+    if (v4) hw |= 4u;
+    v4_feat = v4;
+#else
+    hw = 1u | 2u | 4u;
+#endif
+    ctx->at_platform = rt_cuda_resolve_legacy_platform_x86(
+        is_intel, has_xeon_phi, has_zmm, has_haswell, has_ymm, ctx->at_platform);
+#if defined(__linux__)
+    {
+        /* Use unmasked getauxval(AT_HWCAP) directly as a strictly fail-closed superset:
+         * narrowing via getenv("LD_HWCAP_MASK") would fail open when GLIBC_TUNABLES=
+         * glibc.cpu.hwcap_mask=... overrides LD_HWCAP_MASK at startup or after post-startup
+         * setenv("LD_HWCAP_MASK", ...), whereas unmasked AT_HWCAP has zero false failures
+         * on clean CPU-only hosts and never misses a loader-reachable legacy libcuda.so.1. */
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        ctx->legacy_hwcap_x86_64 = (hwcap & 0x2UL) != 0;
+        ctx->legacy_avx512_1 = (hwcap & 0x4UL) != 0;
+        (void)v4_feat;
+    }
+#else
+    ctx->legacy_hwcap_x86_64 = true;
+    ctx->legacy_avx512_1 = is_intel && v4_feat;
+#endif
+    if (ctx->has_mask) hw &= ctx->mask_bits;
+    ctx->hw_mask = hw;
+#endif
+    return true;
+}
+
+/* Probes every non-empty ':'-separated component of the final --glibc-hwcaps-prepend list
+ * literally under <dir>/glibc-hwcaps/<name>/libcuda.so.1 (matching glibc 2.34 dl-hwcaps.c,
+ * including names containing '/', '.', or '..'; fails closed on path truncation). */
+static bool rt_cuda_probe_hwcaps_prepend_list(const RtCudaHwcapsCtx *ctx,
+                                              const char *dir, size_t dir_len,
+                                              char *found_path, size_t found_cap) {
+    size_t i = 0;
+    while (i < ctx->prepend_len) {
+        size_t start = i;
+        while (i < ctx->prepend_len && ctx->prepend_list[i] != ':') ++i;
+        size_t nlen = i - start;
+        if (i < ctx->prepend_len && ctx->prepend_list[i] == ':') ++i;
+        if (nlen == 0) continue;
+        char rel[4096];
+        int rn = snprintf(rel, sizeof(rel), "glibc-hwcaps/%.*s/libcuda.so.1",
+                          (int)nlen, ctx->prepend_list + start);
+        if (rn <= 0 || (size_t)rn >= sizeof(rel)) {
+            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<hwcaps-prepend-too-long>");
+            return true;
+        }
+        char cand[4096];
+        if (!rt_cuda_join_path(cand, sizeof(cand), dir, dir_len, rel)) {
+            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<hwcaps-prepend-path-too-long>");
+            return true;
+        }
+        if (rt_cuda_probe_path(cand, found_path, found_cap)) return true;
+    }
+    return false;
+}
+
+/* Checks whether a single intermediate legacy directory exists (or fails closed on non-ENOENT). */
+static int rt_cuda_probe_dir_exists(const char *sub, char *found_path, size_t found_cap) {
+    struct stat st;
+    errno = 0;
+    if (lstat(sub, &st) != 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "%s", sub);
+            return -1;
+        }
+        return 0;
+    }
+    if (S_ISDIR(st.st_mode)) return 1;
+    if (S_ISLNK(st.st_mode)) {
+        struct stat st2;
+        errno = 0;
+        if (stat(sub, &st2) == 0) return S_ISDIR(st2.st_mode) ? 1 : 0;
+        if (errno != ENOENT && errno != ENOTDIR) {
+            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "%s", sub);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Probes one search directory matching glibc's exact order: base dir, --glibc-hwcaps-prepend,
+ * active glibc-hwcaps/x86-64-v{4,3,2}, and (on glibc < 2.37 only) the exact _dl_important_hwcaps()
+ * legacy subset power-set (never deduping AT_PLATFORM against HWCAP_X86_64, so glibc 2.34's
+ * tls/x86_64/x86_64 and x86_64/x86_64 are probed while non-glibc tls/tls and x86_64/tls are not;
+ * glibc >= 2.37 removed legacy hwcap subdirectories completely). */
+static bool rt_cuda_check_dir_for_libcuda(const RtCudaHwcapsCtx *ctx,
+                                          const char *dir, size_t dir_len,
+                                          char *found_path, size_t found_cap) {
+    char cand[4096];
+    if (rt_cuda_join_path(cand, sizeof(cand), dir, dir_len, "libcuda.so.1") &&
+        rt_cuda_probe_path(cand, found_path, found_cap)) {
+        return true;
+    }
+    if (ctx->prepend_len > 0 &&
+        rt_cuda_probe_hwcaps_prepend_list(ctx, dir, dir_len, found_path, found_cap)) {
+        return true;
+    }
+#if defined(__x86_64__)
+    static const struct {
+        unsigned bit;
+        const char *rel;
+    } k_hwcaps[] = {
+        {4u, "glibc-hwcaps/x86-64-v4/libcuda.so.1"},
+        {2u, "glibc-hwcaps/x86-64-v3/libcuda.so.1"},
+        {1u, "glibc-hwcaps/x86-64-v2/libcuda.so.1"},
+    };
+    for (size_t i = 0; i < sizeof(k_hwcaps) / sizeof(k_hwcaps[0]); ++i) {
+        if ((ctx->hw_mask & k_hwcaps[i].bit) == 0) continue;
+        if (rt_cuda_join_path(cand, sizeof(cand), dir, dir_len, k_hwcaps[i].rel) &&
+            rt_cuda_probe_path(cand, found_path, found_cap)) {
+            return true;
+        }
+    }
+#endif
+    if (!ctx->legacy_hwcaps) return false;
+    /* Build ordered legacy hwcaps tokens matching glibc < 2.37 _dl_important_hwcaps():
+     * ["tls", GLRO(dl_platform) (if != "tls"), ("avx512_1" if AT_HWCAP & 0x4), ("x86_64" if AT_HWCAP & 0x2)].
+     * Note: AT_PLATFORM ("x86_64" on AMD, "haswell"/"xeon_phi" on Intel) and HWCAP_X86_64 ("x86_64")
+     * are intentionally separate tokens gated by unmasked AT_HWCAP (strictly fail-closed superset
+     * over startup glibc.cpu.hwcap_mask / LD_HWCAP_MASK and immune to post-startup setenv). */
+    const char *tokens[6];
+    size_t n_tok = 0;
+#if defined(__x86_64__)
+    tokens[n_tok++] = "tls";
+    if (ctx->at_platform && ctx->at_platform[0] != '\0' && strcmp(ctx->at_platform, "tls") != 0) {
+        tokens[n_tok++] = ctx->at_platform;
+    }
+    if (ctx->legacy_avx512_1) {
+        tokens[n_tok++] = "avx512_1";
+    }
+    if (ctx->legacy_hwcap_x86_64) {
+        tokens[n_tok++] = "x86_64";
+    }
+#elif defined(__aarch64__)
+    tokens[n_tok++] = "tls";
+    tokens[n_tok++] = "aarch64";
+    tokens[n_tok++] = "v8";
+    tokens[n_tok++] = "neon";
+#else
+    tokens[n_tok++] = "tls";
+    if (ctx->at_platform && ctx->at_platform[0] != '\0' && strcmp(ctx->at_platform, "tls") != 0) {
+        tokens[n_tok++] = ctx->at_platform;
+    }
+#endif
+    unsigned max_mask = (1u << n_tok);
+    for (unsigned mask = max_mask - 1u; mask >= 1u; --mask) {
+        char cur[4096];
+        size_t cur_len = 0;
+        if (dir_len == 0) {
+            cur[0] = '.';
+            cur[1] = '\0';
+            cur_len = 1;
+        } else {
+            size_t dl = dir_len;
+            while (dl > 1 && dir[dl - 1] == '/') dl--;
+            if (dl >= sizeof(cur)) continue;
+            memcpy(cur, dir, dl);
+            cur[dl] = '\0';
+            cur_len = dl;
+        }
+        bool ok = true;
+        for (size_t bit = 0; bit < n_tok; ++bit) {
+            if ((mask & (1u << bit)) == 0) continue;
+            char next[4096];
+            if (!rt_cuda_join_path(next, sizeof(next), cur, cur_len, tokens[bit])) {
+                ok = false;
+                break;
+            }
+            int st = rt_cuda_probe_dir_exists(next, found_path, found_cap);
+            if (st < 0) return true;
+            if (st == 0) {
+                ok = false;
+                break;
+            }
+            cur_len = strlen(next);
+            memcpy(cur, next, cur_len + 1);
+        }
+        if (ok && rt_cuda_join_path(cand, sizeof(cand), cur, cur_len, "libcuda.so.1") &&
+            rt_cuda_probe_path(cand, found_path, found_cap)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool rt_cuda_check_ld_so_cache(char *found_path, size_t found_cap) {
+    enum { RT_LD_CACHE_MAX = 8 * 1024 * 1024 };
+    errno = 0;
+    int fd = open("/etc/ld.so.cache", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "/etc/ld.so.cache");
+            return true;
+        }
+        return false;
+    }
+    struct stat st;
+    errno = 0;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "/etc/ld.so.cache");
+        return true;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return false;
+    }
+    size_t cap = (size_t)st.st_size;
+    if (cap > RT_LD_CACHE_MAX) cap = RT_LD_CACHE_MAX;
+    char *buf = (char *)malloc(cap + 1);
+    if (!buf) {
+        close(fd);
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<ld-so-cache-oom>");
+        return true;
+    }
+    size_t nread = 0;
+    while (nread < cap) {
+        ssize_t r = read(fd, buf + nread, cap - nread);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<ld-so-cache-read-error>");
+            return true;
+        }
+        if (r == 0) break;
+        nread += (size_t)r;
+    }
+    close(fd);
+    buf[nread] = '\0';
+
+    bool hit = false;
+    size_t pos = 0;
+    while (pos < nread) {
+        while (pos < nread && buf[pos] == '\0') pos++;
+        if (pos >= nread) break;
+        const char *s = buf + pos;
+        size_t slen = strlen(s);
+        if (s[0] == '/' && slen >= 13 && strcmp(s + slen - 13, "/libcuda.so.1") == 0) {
+            if (rt_cuda_probe_path(s, found_path, found_cap)) {
+                hit = true;
+                break;
+            }
+        } else if (strcmp(s, "libcuda.so.1") == 0) {
+            size_t nxt = pos + slen + 1;
+            size_t pad = 0;
+            while (nxt < nread && buf[nxt] == '\0' && pad < 16) {
+                nxt++;
+                pad++;
+            }
+            if (nxt < nread && buf[nxt] == '/' &&
+                rt_cuda_probe_path(buf + nxt, found_path, found_cap)) {
+                hit = true;
+                break;
+            }
+        }
+        pos += slen + 1;
+    }
+    free(buf);
+    return hit;
+}
+
+static bool rt_cuda_nvidia_driver_present(char *found_path, size_t found_cap) {
+    static const char *const k_drv_nodes[] = {
+        "/proc/driver/nvidia/version",
+        "/dev/nvidiactl",
+    };
+    for (size_t i = 0; i < sizeof(k_drv_nodes) / sizeof(k_drv_nodes[0]); ++i) {
+        if (rt_cuda_probe_path(k_drv_nodes[i], found_path, found_cap)) return true;
+    }
+    return false;
+}
+
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 4))
+/* Detect unreadable (mode 000 file/dir) libcuda.so.1 entries or dangling symlinks on the exact
+ * glibc loader search path for this runtime object (self_lmap).
+ * Queries ONLY self_lmap via dladdr1(..., RTLD_DL_LINKMAP) + dlinfo(self_lmap, RTLD_DI_SERINFO):
+ *   - zero foreign-DSO dl_iterate_phdr / dlopen(RTLD_NOLOAD) / dlclose() (immune to UAF and
+ *     destructor self-deadlock under concurrent dlopen/dlclose),
+ *   - exact match to glibc's startup LD_LIBRARY_PATH, ld.so --library-path, DT_RPATH / DT_RUNPATH
+ *     along the runtime's real l_loader chain, DST expansion ($ORIGIN/$LIB/$PLATFORM), symlinks,
+ *     renamed directories, and default system dirs,
+ *   - fails closed (returns true) on any loader-query failure or OOM so unknown loader state is
+ *     never misclassified as ERR_NO_CUDA UNAVAILABLE. */
+static bool rt_cuda_libcuda_exists_on_search_path(char *found_path, size_t found_cap) {
+    Dl_info dli;
+    void *self_lmap = NULL;
+    if (!dladdr1((const void *)&rt_cuda_libcuda_exists_on_search_path, &dli, &self_lmap,
+                 RTLD_DL_LINKMAP) ||
+        !self_lmap) {
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-linkmap-unavailable>");
+        return true;
+    }
+    Dl_serinfo ssz;
+    memset(&ssz, 0, sizeof(ssz));
+    if (dlinfo(self_lmap, RTLD_DI_SERINFOSIZE, &ssz) != 0 || ssz.dls_size < sizeof(Dl_serinfo)) {
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-serinfosize-failed>");
+        return true;
+    }
+    Dl_serinfo *si = (Dl_serinfo *)malloc(ssz.dls_size);
+    if (!si) {
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-serinfo-oom>");
+        return true;
+    }
+    memset(si, 0, ssz.dls_size);
+    si->dls_size = ssz.dls_size;
+    si->dls_cnt = ssz.dls_cnt;
+    if (dlinfo(self_lmap, RTLD_DI_SERINFO, si) != 0) {
+        free(si);
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-serinfo-failed>");
+        return true;
+    }
+    RtCudaHwcapsCtx hwctx;
+    if (!rt_cuda_init_hwcaps_ctx(&hwctx, found_path, found_cap)) {
+        free(si);
+        return true;
+    }
+    bool hit = false;
+    for (unsigned int j = 0; j < si->dls_cnt; ++j) {
+        const char *d = si->dls_serpath[j].dls_name;
+        if (!d || d[0] == '\0') continue;
+        size_t dlen = strlen(d);
+        while (dlen > 2 && d[dlen - 2] == '/' && d[dlen - 1] == '.') dlen -= 2;
+        while (dlen > 1 && d[dlen - 1] == '/') --dlen;
+        if (rt_cuda_check_dir_for_libcuda(&hwctx, d, dlen, found_path, found_cap)) {
+            hit = true;
+            break;
+        }
+    }
+    free(si);
+    if (hit) return true;
+    if (hwctx.inhibit_cache) return false;
+    return rt_cuda_check_ld_so_cache(found_path, found_cap);
+}
+#else
+static void rt_cuda_get_origin_dir(char *out, size_t out_cap) {
+#if defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", out, out_cap - 1);
+    if (n > 0 && (size_t)n < out_cap) {
+        out[n] = '\0';
+        char *slash = strrchr(out, '/');
+        if (!slash) {
+            snprintf(out, out_cap, ".");
+        } else if (slash == out) {
+            out[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+        return;
+    }
+#endif
+    snprintf(out, out_cap, ".");
+}
+
+static bool rt_cuda_match_dst(const char *s, size_t rem, const char *name, size_t *consumed) {
+    size_t nlen = strlen(name);
+    if (rem >= nlen + 3 && s[0] == '$' && s[1] == '{' &&
+        memcmp(s + 2, name, nlen) == 0 && s[2 + nlen] == '}') {
+        *consumed = nlen + 3;
+        return true;
+    }
+    if (rem >= nlen + 1 && s[0] == '$' && memcmp(s + 1, name, nlen) == 0) {
+        if (rem == nlen + 1 ||
+            (!isalnum((unsigned char)s[1 + nlen]) && s[1 + nlen] != '_')) {
+            *consumed = nlen + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool rt_cuda_expand_dst_once(const char *entry, size_t entry_len,
+                                    const char *origin, const char *lib_val, const char *plat_val,
+                                    char *out, size_t out_cap, size_t *out_len) {
+    size_t j = 0;
+    for (size_t i = 0; i < entry_len; ) {
+        size_t adv = 0;
+        const char *rep = NULL;
+        if (entry[i] == '$') {
+            size_t rem = entry_len - i;
+            if (rt_cuda_match_dst(entry + i, rem, "ORIGIN", &adv)) rep = origin;
+            else if (rt_cuda_match_dst(entry + i, rem, "LIB", &adv)) rep = lib_val;
+            else if (rt_cuda_match_dst(entry + i, rem, "PLATFORM", &adv)) rep = plat_val;
+        }
+        if (rep) {
+            size_t rlen = strlen(rep);
+            if (j + rlen >= out_cap) return false;
+            memcpy(out + j, rep, rlen);
+            j += rlen;
+            i += adv;
+        } else {
+            if (j + 1 >= out_cap) return false;
+            out[j++] = entry[i++];
+        }
+    }
+    out[j] = '\0';
+    *out_len = j;
+    return true;
+}
+
+static bool rt_cuda_check_ld_entry(const RtCudaHwcapsCtx *hwctx,
+                                   const char *entry, size_t entry_len, const char *origin,
+                                   char *found_path, size_t found_cap) {
+    if (!memchr(entry, '$', entry_len)) {
+        return rt_cuda_check_dir_for_libcuda(hwctx, entry, entry_len, found_path, found_cap);
+    }
+#if defined(__aarch64__)
+    static const char *const k_plat_vals[] = { "aarch64" };
+#else
+    static const char *const k_plat_vals[] = { "x86_64", "haswell" };
+#endif
+    static const char *const k_lib_vals[] = {
+        "lib64",
+        "lib",
+        "lib/x86_64-linux-gnu",
+        "lib/aarch64-linux-gnu",
+    };
+    char expanded[4096];
+    for (size_t pi = 0; pi < sizeof(k_plat_vals) / sizeof(k_plat_vals[0]); ++pi) {
+        for (size_t i = 0; i < sizeof(k_lib_vals) / sizeof(k_lib_vals[0]); ++i) {
+            size_t elen = 0;
+            if (rt_cuda_expand_dst_once(entry, entry_len, origin, k_lib_vals[i], k_plat_vals[pi],
+                                        expanded, sizeof(expanded), &elen) &&
+                rt_cuda_check_dir_for_libcuda(hwctx, expanded, elen, found_path, found_cap)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool rt_cuda_check_path_list(const RtCudaHwcapsCtx *hwctx,
+                                    const char *plist, const char *origin,
+                                    bool split_semicolon,
+                                    char *found_path, size_t found_cap) {
+    if (!plist || plist[0] == '\0') return false;
+    for (const char *p = plist; ; ) {
+        const char *c = split_semicolon ? strpbrk(p, ":;") : strchr(p, ':');
+        size_t len = c ? (size_t)(c - p) : strlen(p);
+        if (rt_cuda_check_ld_entry(hwctx, p, len, origin, found_path, found_cap)) return true;
+        if (!c) break;
+        p = c + 1;
+    }
+    return false;
+}
+
+#if defined(__linux__)
+typedef struct {
+    bool is_main;
+    char *name;
+    char *rpath;
+    char *runpath;
+    uintptr_t load_addr;
+} RtCudaPhdrEntry;
+
+typedef struct {
+    RtCudaPhdrEntry inline_entries[64];
+    RtCudaPhdrEntry *entries;
+    size_t count;
+    size_t cap;
+    bool oom;
+} RtCudaPhdrCtx;
+
+static void rt_cuda_dirname_copy(const char *path, char *out, size_t out_cap) {
+    if (!path || path[0] == '\0') {
+        snprintf(out, out_cap, ".");
+        return;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash) {
+        snprintf(out, out_cap, ".");
+    } else if (slash == path) {
+        snprintf(out, out_cap, "/");
+    } else {
+        size_t n = (size_t)(slash - path);
+        if (n >= out_cap) n = out_cap - 1;
+        memcpy(out, path, n);
+        out[n] = '\0';
+    }
+}
+
+static bool rt_cuda_origin_from_proc_maps(uintptr_t addr, char *out, size_t out_cap) {
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (!fp) return false;
+    char line[4608];
+    bool ok = false;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *p = line;
+        unsigned long long start = strtoull(p, &p, 16);
+        if (*p != '-') continue;
+        ++p;
+        unsigned long long end = strtoull(p, &p, 16);
+        if ((unsigned long long)addr < start || (unsigned long long)addr >= end) continue;
+        for (int col = 0; col < 4; ++col) {
+            while (*p == ' ' || *p == '\t') ++p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') ++p;
+        }
+        while (*p == ' ' || *p == '\t') ++p;
+        size_t len = strlen(p);
+        while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) {
+            p[--len] = '\0';
+        }
+        if (p[0] != '/') break;
+        if (len > 10 && strcmp(p + len - 10, " (deleted)") == 0) {
+            p[len - 10] = '\0';
+        }
+        rt_cuda_dirname_copy(p, out, out_cap);
+        ok = true;
+        break;
+    }
+    fclose(fp);
+    return ok;
+}
+
+static int rt_cuda_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    RtCudaPhdrCtx *ctx = (RtCudaPhdrCtx *)data;
+    if (!info || !ctx) return 1;
+    if (!info->dlpi_phdr || info->dlpi_phnum == 0) return 0;
+    bool is_main = (!info->dlpi_name || info->dlpi_name[0] == '\0');
+    /* Skip vDSO/gate pseudo-objects only when basename-only (no '/'). */
+    if (!is_main && strchr(info->dlpi_name, '/') == NULL &&
+        (strncmp(info->dlpi_name, "linux-vdso", 10) == 0 ||
+         strncmp(info->dlpi_name, "linux-gate", 10) == 0)) {
+        return 0;
+    }
+
+    const ElfW(Dyn) *dyn = NULL;
+    uintptr_t load_addr = 0;
+    bool has_load = false;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        if (!dyn && info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = (const ElfW(Dyn) *)(uintptr_t)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+        }
+        if (!has_load && info->dlpi_phdr[i].p_type == PT_LOAD && info->dlpi_phdr[i].p_memsz > 0) {
+            load_addr = (uintptr_t)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            has_load = true;
+        }
+    }
+    if (!dyn) return 0;
+
+    ElfW(Addr) strtab_raw = 0;
+    size_t strsz = 0;
+    bool has_rpath = false, has_runpath = false;
+    size_t rpath_off = 0, runpath_off = 0;
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag == DT_STRTAB) strtab_raw = d->d_un.d_ptr;
+        else if (d->d_tag == DT_STRSZ) strsz = (size_t)d->d_un.d_val;
+        else if (d->d_tag == DT_RPATH) { has_rpath = true; rpath_off = (size_t)d->d_un.d_val; }
+        else if (d->d_tag == DT_RUNPATH) { has_runpath = true; runpath_off = (size_t)d->d_un.d_val; }
+    }
+    if (!strtab_raw || (!has_rpath && !has_runpath)) return 0;
+
+    const char *strtab = (info->dlpi_addr && strtab_raw < info->dlpi_addr)
+                             ? (const char *)(uintptr_t)(info->dlpi_addr + strtab_raw)
+                             : (const char *)(uintptr_t)strtab_raw;
+    const char *rpath = (has_rpath && (strsz == 0 || rpath_off < strsz)) ? (strtab + rpath_off) : NULL;
+    const char *runpath = (has_runpath && (strsz == 0 || runpath_off < strsz)) ? (strtab + runpath_off) : NULL;
+    if (!rpath && !runpath) return 0;
+
+    if (ctx->count == ctx->cap) {
+        if (ctx->cap >= ((size_t)1 << 20)) {
+            ctx->oom = true;
+            return 1;
+        }
+        size_t new_cap = ctx->cap * 2;
+        RtCudaPhdrEntry *grown = NULL;
+        if (ctx->entries == ctx->inline_entries) {
+            grown = (RtCudaPhdrEntry *)malloc(new_cap * sizeof(RtCudaPhdrEntry));
+            if (grown) memcpy(grown, ctx->inline_entries, ctx->count * sizeof(RtCudaPhdrEntry));
+        } else {
+            grown = (RtCudaPhdrEntry *)realloc(ctx->entries, new_cap * sizeof(RtCudaPhdrEntry));
+        }
+        if (!grown) {
+            ctx->oom = true;
+            return 1;
+        }
+        ctx->entries = grown;
+        ctx->cap = new_cap;
+    }
+
+    char *name_cp = strdup(is_main ? "" : info->dlpi_name);
+    char *rp_cp = rpath ? strdup(rpath) : NULL;
+    char *runp_cp = runpath ? strdup(runpath) : NULL;
+    if (!name_cp || (rpath && !rp_cp) || (runpath && !runp_cp)) {
+        free(name_cp);
+        free(rp_cp);
+        free(runp_cp);
+        ctx->oom = true;
+        return 1;
+    }
+
+    RtCudaPhdrEntry *e = &ctx->entries[ctx->count++];
+    e->is_main = is_main;
+    e->name = name_cp;
+    e->rpath = rp_cp;
+    e->runpath = runp_cp;
+    e->load_addr = has_load ? load_addr : 0;
+    return 0;
+}
+
+static bool rt_cuda_check_elf_rpath_runpath(const RtCudaHwcapsCtx *hwctx,
+                                            const char *exe_origin,
+                                            char *found_path, size_t found_cap) {
+    RtCudaPhdrCtx ctx;
+    ctx.entries = ctx.inline_entries;
+    ctx.count = 0;
+    ctx.cap = sizeof(ctx.inline_entries) / sizeof(ctx.inline_entries[0]);
+    ctx.oom = false;
+    dl_iterate_phdr(rt_cuda_phdr_cb, &ctx);
+
+    bool hit = false;
+    if (ctx.oom) {
+        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-phdr-oom>");
+        hit = true;
+    }
+    for (size_t i = 0; i < ctx.count && !hit; ++i) {
+        const RtCudaPhdrEntry *e = &ctx.entries[i];
+        char obj_origin[4096];
+        if (e->is_main) {
+            snprintf(obj_origin, sizeof(obj_origin), "%s", exe_origin);
+        } else if (e->load_addr != 0 &&
+                   rt_cuda_origin_from_proc_maps(e->load_addr, obj_origin, sizeof(obj_origin))) {
+            /* resolved from /proc/self/maps */
+        } else if (e->name && strchr(e->name, '/') != NULL) {
+            rt_cuda_dirname_copy(e->name, obj_origin, sizeof(obj_origin));
+        } else {
+            snprintf(obj_origin, sizeof(obj_origin), ".");
+        }
+        if (e->rpath && rt_cuda_check_path_list(hwctx, e->rpath, obj_origin, false, found_path, found_cap)) {
+            hit = true;
+            break;
+        }
+        if (e->runpath && rt_cuda_check_path_list(hwctx, e->runpath, obj_origin, false, found_path, found_cap)) {
+            hit = true;
+            break;
+        }
+    }
+    for (size_t i = 0; i < ctx.count; ++i) {
+        free(ctx.entries[i].name);
+        free(ctx.entries[i].rpath);
+        free(ctx.entries[i].runpath);
+    }
+    if (ctx.entries != ctx.inline_entries) free(ctx.entries);
+    return hit;
+}
+#else
+static bool rt_cuda_check_elf_rpath_runpath(const RtCudaHwcapsCtx *hwctx,
+                                            const char *exe_origin,
+                                            char *found_path, size_t found_cap) {
+    (void)hwctx;
+    (void)exe_origin;
+    (void)found_path;
+    (void)found_cap;
+    return false;
+}
+#endif
+
+static bool rt_cuda_libcuda_exists_on_search_path(char *found_path, size_t found_cap) {
+    RtCudaHwcapsCtx hwctx;
+    if (!rt_cuda_init_hwcaps_ctx(&hwctx, found_path, found_cap)) return true;
+    char origin[4096];
+    rt_cuda_get_origin_dir(origin, sizeof(origin));
+    if (rt_cuda_check_elf_rpath_runpath(&hwctx, origin, found_path, found_cap)) return true;
+    const char *ldp = getenv("LD_LIBRARY_PATH");
+    if (rt_cuda_check_path_list(&hwctx, ldp, origin, true, found_path, found_cap)) return true;
+    static const char *const k_sys_dirs[] = {
+        "/lib64",
+        "/usr/lib64",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib",
+        "/usr/lib",
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda/targets/x86_64-linux/lib",
+        "/usr/local/nvidia/lib64",
+    };
+    for (size_t i = 0; i < sizeof(k_sys_dirs) / sizeof(k_sys_dirs[0]); ++i) {
+        if (rt_cuda_check_dir_for_libcuda(&hwctx, k_sys_dirs[i], strlen(k_sys_dirs[i]), found_path, found_cap))
+            return true;
+    }
+    return rt_cuda_check_ld_so_cache(found_path, found_cap);
+}
+#endif
+
+/* Initialize CUDA driver state with explicit status classification.
+ * Contract: RT_CUDA_INIT_UNAVAILABLE is returned ONLY when:
+ *   (a) non-mock dlopen("libcuda.so.1") fails with an exact absence dlerror, AND libcuda.so.1
+ *       is not present or unreadable (lstat == 0 || EACCES) across host/caller DT_RPATH/DT_RUNPATH,
+ *       LD_LIBRARY_PATH (with ':'/';' splitting, DST expansion, glibc-hwcaps/<subarch>, and
+ *       nested legacy capability subdirs up to depth 4), standard system dirs, or /etc/ld.so.cache,
+ *       AND neither /proc/driver/nvidia/version nor /dev/nvidiactl is present, OR
+ *   (b) cuInit returns CUDA_ERROR_NO_DEVICE (100), OR
+ *   (c) cuDeviceGetCount returns (CUDA_SUCCESS, count == 0) or CUDA_ERROR_NO_DEVICE (100).
+ * Every driver/stub/version (including 34 and 35), missing-symbol, loader, permission,
+ * invalid-ordinal, context, or stream fault returns RT_CUDA_INIT_FAIL. */
+static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int device_id,
+                                        char *errbuf, size_t errsz) {
     rt_cu_pool_cap_from_env(st); /* CR11-W5 */
     st->cu_pool_join_fn = rt_cu_pool_join_hook;
     if (device_id < 0) {
@@ -111,7 +1159,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         if (errbuf && errsz > 0) {
             snprintf(errbuf, errsz, "invalid CUDA device_id: %d", device_id);
         }
-        return !require_cuda;
+        return require_cuda ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
     }
 
     const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
@@ -127,13 +1175,39 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
 
     void *h = dlopen(lib_path, RTLD_NOW);
     if (!h) {
+        /* Copy dlerror() immediately: subsequent dlopen(RTLD_NOLOAD)/dlinfo calls overwrite TLS dlerror(). */
+        const char *raw_detail = dlerror();
+        char detail[512];
+        snprintf(detail, sizeof(detail), "%s", raw_detail ? raw_detail : "unknown");
         st->is_cuda = false;
-        if (!require_cuda) return true;
-        if (errbuf && errsz > 0) {
-            const char *detail = dlerror();
-            snprintf(errbuf, errsz, "dlopen(%s) failed: %s", lib_path, detail ? detail : "unknown");
+        if (!require_cuda) return RT_CUDA_INIT_OK;
+        if (!is_mock && rt_cuda_dlopen_is_absent(detail)) {
+            char found[4096];
+            if (rt_cuda_libcuda_exists_on_search_path(found, sizeof(found))) {
+                if (errbuf && errsz > 0) {
+                    snprintf(errbuf, errsz,
+                             "libcuda.so.1 exists or is unreadable at %.120s (%.80s)",
+                             found, detail);
+                }
+                return RT_CUDA_INIT_FAIL;
+            }
+            if (rt_cuda_nvidia_driver_present(found, sizeof(found))) {
+                if (errbuf && errsz > 0) {
+                    snprintf(errbuf, errsz,
+                             "NVIDIA driver present (%.100s) but libcuda.so.1 failed to load (%.80s)",
+                             found, detail);
+                }
+                return RT_CUDA_INIT_FAIL;
+            }
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "dlopen(%.64s) failed: %.160s", lib_path, detail);
+            }
+            return RT_CUDA_INIT_UNAVAILABLE;
         }
-        return false;
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "dlopen(%.64s) failed: %.160s", lib_path, detail);
+        }
+        return RT_CUDA_INIT_FAIL;
     }
 
     CudaApi cu;
@@ -197,25 +1271,31 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     if (!ok) {
         dlclose(h);
         st->is_cuda = false;
-        return !require_cuda;
+        return require_cuda ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
     }
 
     CUresult r = cu.cuInit(0);
     if (r != CUDA_SUCCESS) {
+        /* Only CUDA_ERROR_NO_DEVICE (100) indicates host CUDA absence; stub (34) and
+         * insufficient-driver (35) are driver installation faults and fail closed. */
+        bool unavail = (r == (CUresult)100);
         dlclose(h);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuInit failed: %d", r);
         st->is_cuda = false;
-        return !require_cuda;
+        if (!require_cuda) return RT_CUDA_INIT_OK;
+        return unavail ? RT_CUDA_INIT_UNAVAILABLE : RT_CUDA_INIT_FAIL;
     }
 
     int dev_count = 1;
     if (cu.cuDeviceGetCount) {
         r = cu.cuDeviceGetCount(&dev_count);
         if (r != CUDA_SUCCESS || dev_count <= 0) {
+            bool unavail = ((r == CUDA_SUCCESS && dev_count == 0) || r == (CUresult)100);
             dlclose(h);
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuDeviceGetCount failed: r=%d count=%d", r, dev_count);
             st->is_cuda = false;
-            return !require_cuda;
+            if (!require_cuda) return RT_CUDA_INIT_OK;
+            return unavail ? RT_CUDA_INIT_UNAVAILABLE : RT_CUDA_INIT_FAIL;
         }
         if (device_id >= dev_count) {
             dlclose(h);
@@ -224,7 +1304,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
                          device_id, dev_count);
             }
             st->is_cuda = false;
-            return !require_cuda;
+            return require_cuda ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
         }
     }
 
@@ -233,7 +1313,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         dlclose(h);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuDeviceGet(%d) failed: %d", device_id, r);
         st->is_cuda = false;
-        return !require_cuda;
+        return require_cuda ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
     }
 
     char raw_name[128];
@@ -275,7 +1355,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         dlclose(h);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuDevicePrimaryCtxRetain failed: %d", r);
         st->is_cuda = false;
-        return !require_cuda;
+        return require_cuda ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
     }
 
     cu.caller_ctx_known = cu.cuCtxGetCurrent && cu.cuCtxGetCurrent(&cu.caller_ctx) == CUDA_SUCCESS;
@@ -286,7 +1366,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         dlclose(h);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuCtxSetCurrent failed: %d", r);
         st->is_cuda = false;
-        return !require_cuda;
+        return require_cuda ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
     }
 
     /* Keep this a blocking stream: pageable HtoD uploads/fallback fills use
@@ -298,7 +1378,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
         dlclose(h);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamCreate failed: %d", r);
         st->is_cuda = false;
-        return !require_cuda;
+        return require_cuda ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
     }
 
     /* Pre-create reusable batch timing events once per session (destroyed in rt_cuda_shutdown). */
@@ -325,7 +1405,13 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     (void)rt_cublas_init(st);
     /* CR9-W1: load the CAST kernels now; a CUDA Graph capture cannot load a module later. */
     (void)rt_cuda_cast_ensure(st);
-    return true;
+    return RT_CUDA_INIT_OK;
+}
+
+/* Backwards-compatible boolean wrapper for in-process callers expecting true on success. */
+static inline bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
+                                char *errbuf, size_t errsz) {
+    return rt_cuda_init_ex(st, require_cuda, device_id, errbuf, errsz) == RT_CUDA_INIT_OK;
 }
 
 static void rt_cuda_paged_attn_teardown(RtState *st); /* rt_cuda_paged_attn.h */
