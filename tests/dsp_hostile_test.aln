@@ -569,6 +569,56 @@
               ((res/Ok v2) (and (fx= (f64-vec-len v1) (f64-vec-len v2))
                                 (f64-vec-bits-eq? v1 v2 0 (f64-vec-len v1))))))))))
 
+;; Max |a[i] - b[i]| across [i, n) for numeric parity checks.
+(def- f64-vec-max-diff ((a f64-vec) (b f64-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n) m
+    (let ((d (dc/dsp-fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+      (f64-vec-max-diff a b (fx+ i 1) n (if (f64> d m) d m)))))
+
+;; Verifies fused mode-4 OLA (m=16384 vs direct, m=65536 seq==par) and sparse mel (2048/512 quarter-reuse + non-pow2 seq==par).
+(def- reg-swing236-fused-ola-and-sparse-mel () -> bool
+  (let* ((x16 (mk-par-sig (f64-vec-make 10000 0.0) 0 10000))
+         (h16 (fill-ramp (f64-vec-make 4097 0.0) 0 4097))
+         (ola16-ok (match (dsx/dsp-fft-convolve x16 h16)
+                     ((res/Err _) nil)
+                     ((res/Ok yf)
+                      (match (dsx/dsp-convolve-direct x16 h16)
+                        ((res/Err _) nil)
+                        ((res/Ok yd)
+                         (and (fx= (f64-vec-len yf) (f64-vec-len yd))
+                              (f64< (f64-vec-max-diff yf yd 0 (f64-vec-len yd) 0.0) 1.0e-9)))))))
+         (x64 (fill-ramp (f64-vec-make 120000 0.0) 0 120000))
+         (h64 (fill-ramp (f64-vec-make 8192 0.0) 0 8192))
+         (ola64-ok (match (dsx/dsp-fft-convolve x64 h64)
+                     ((res/Err _) nil)
+                     ((res/Ok ys)
+                      (match (dsx/dsp-fft-convolve-par x64 h64 4)
+                        ((res/Err _) nil)
+                        ((res/Ok yp) (and (fx= (f64-vec-len ys) (f64-vec-len yp))
+                                          (f64-vec-bits-eq? ys yp 0 (f64-vec-len ys))))))))
+         (xm (mk-par-sig (f64-vec-make 36000 0.0) 0 36000))
+         (mel512-ok (match (dsx/dsp-mel-spectrogram xm 48000.0 2048 512 128 0.0 24000.0 nil)
+                      ((res/Err _) nil)
+                      ((res/Ok fs)
+                       (match (dsx/dsp-mel-spectrogram-par xm 48000.0 2048 512 128 0.0 24000.0 nil 4)
+                         ((res/Err _) nil)
+                         ((res/Ok fp)
+                          (let ((ds (dsx/dspframes-data fs)) (dp (dsx/dspframes-data fp)))
+                            (and (fx= (dsx/dspframes-rows fs) (dsx/dspframes-rows fp))
+                                 (fx= (f64-vec-len ds) (f64-vec-len dp))
+                                 (f64-vec-bits-eq? ds dp 0 (f64-vec-len ds)))))))))
+         (xm2 (mk-par-sig (f64-vec-make 6000 0.0) 0 6000))
+         (melnp2-ok (match (dsx/dsp-mel-spectrogram xm2 48000.0 600 200 40 0.0 24000.0 nil)
+                      ((res/Err _) nil)
+                      ((res/Ok fs)
+                       (match (dsx/dsp-mel-spectrogram-par xm2 48000.0 600 200 40 0.0 24000.0 nil 3)
+                         ((res/Err _) nil)
+                         ((res/Ok fp)
+                          (let ((ds (dsx/dspframes-data fs)) (dp (dsx/dspframes-data fp)))
+                            (and (fx= (f64-vec-len ds) (f64-vec-len dp))
+                                 (f64-vec-bits-eq? ds dp 0 (f64-vec-len ds))))))))))
+    (and ola16-ok ola64-ok mel512-ok melnp2-ok)))
+
 ;; Replays every review reproducer; returns the number of failures.
 (def regress () -> i64 (!io !try)
   (fx+ (fx+ (fx+ (reg-run "C1 dct2/mfcc basis cap" (lambda () -> bool (reg-c1)))
@@ -595,8 +645,10 @@
                                                              (lambda () -> bool (reg-forged-sos-a0)))
                                                     (fx+ (reg-run "dsp-sinc extreme finite and collapsed mel filterbank edges"
                                                                   (lambda () -> bool (reg-sinc-and-mel-collapsed)))
-                                                         (reg-run "resample-poly-par overflow error & multi-subchunk parity"
-                                                                  (lambda () -> bool (reg-resample-par-parity)))))))))))))))
+                                                         (fx+ (reg-run "resample-poly-par overflow error & multi-subchunk parity"
+                                                                       (lambda () -> bool (reg-resample-par-parity)))
+                                                              (reg-run "fused mode-4 OLA and sparse mel parity"
+                                                                       (lambda () -> bool (reg-swing236-fused-ola-and-sparse-mel))))))))))))))))
 
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)
