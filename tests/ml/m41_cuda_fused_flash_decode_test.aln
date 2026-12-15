@@ -1155,11 +1155,11 @@
     (print "[PASS] Gate 2b: A/B/A CUDA Graph replay (cgraph=1, captures=1, replays=2, B!=A1 & raw-byte A2==A1, 0 leaks)\n")
     t))
 
-;; Regression test for odd 16-token splits (Tkv=16 and Tkv=48 with partial -Inf keys in tokens 16..23
-;; and finite keys in tokens 24..31, plus distinct V per tile and exact LSE verification).
+;; Fill slice [i, end) of an f32-vec with constant x for odd-tile K/V fixture construction.
 (def- set-range-val-lp ((v f32-vec) (i i64) (end i64) (x f64)) -> f32-vec
   (if (fx>= i end) v (set-range-val-lp (f32-vec-set v i x) (fx+ i 1) end x)))
 
+;; Verify odd 16-token splits (Tkv=16/48) with partial -Inf keys, distinct per-tile V, and exact LSE.
 (def- check-odd-tile-ninf! ((sess rt/RtSession) (lbl str) (dt sym) (tkv i64) (paged bool)) -> bool (!io !fs !net !try)
   (let* ((d 128) (ps 16) (mb (fx/ (fx+ tkv 15) 16)) (sc 0.0883883476)
          (c (ffd/make-flashdecodecfg dt 1 1 1 d tkv 1 sc 0.0 paged ps))
@@ -1194,6 +1194,7 @@
     (unwrap "pf" (ffd/ffd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hd))
     (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
 
+;; Assert every output element in [0, d) is finite and within tol of constant want.
 (def- chk-const-lp ((lbl str) (go f32-vec) (i i64) (d i64) (want f64) (tol f64)) -> bool
   (if (fx>= i d) t
     (let ((v (f32-vec-ref go i)))
