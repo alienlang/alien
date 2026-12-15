@@ -271,22 +271,25 @@
           (sy (eg/d4-map-y sw sh ori dx dy)))
       (fx+ soff (fx+ (fx* sy sstride) (fx* sx ch)))))
 
-  ;; Applies D4 EXIF orientation 1..8 into freshly allocated tightly packed affine dst for ch in {1, 3, 4} bytes/px.
+  ;; Applies D4 EXIF orientation 1..8 into freshly allocated tightly packed affine dst.
+  ;; Preconditions: ori in 1..8, ch in {1, 3, 4}, dstride = dw * ch, nbytes = dh * dstride, in-bounds src/dst.
   (def orient-buf! ((src u8-vec) (soff i64) (sstride i64) (sw i64) (sh i64) (ori i64) (ch i64)
                     (dst !u8-vec) (dw i64) (dh i64) (dstride i64) (nbytes i64)) -> !u8-vec
-    (let* ((sbase (orient-src-at soff sstride sw sh ori ch 0 0))
-           (sdx (fx- (orient-src-at soff sstride sw sh ori ch 1 0) sbase))
-           (sdy (fx- (orient-src-at soff sstride sw sh ori ch 0 1) sbase)))
-      (cond
-        ((fx= ori 1)
-         (if (fx= sstride dstride)
-           (u8-vec-copy dst 0 src sbase nbytes)
-           (orient-copy-rows! src sbase sdy dst 0 dstride dh)))
-        ((fx= ori 4)
-         (orient-copy-rows! src sbase sdy dst 0 dstride dh))
-        ((or (fx= ori 2) (fx= ori 3))
-         (orient-rev-rows! src (fx- sbase (fx* (fx- sw 1) ch)) sdy ch dst 0 dstride dh))
-        (t
-         (let ((slen (u8-vec-len src))
-               (tw (if (fx= (fxand sstride 1023) 0) 16 64)))
-           (orient-tiles! tw 64 src slen sbase sdx sdy ch dst dw dh dstride 0 0)))))))
+    (if (or (fx<= dw 0) (fx<= dh 0))
+      dst
+      (let* ((sbase (orient-src-at soff sstride sw sh ori ch 0 0))
+             (sdx (fx- (orient-src-at soff sstride sw sh ori ch 1 0) sbase))
+             (sdy (fx- (orient-src-at soff sstride sw sh ori ch 0 1) sbase)))
+        (cond
+          ((fx= ori 1)
+           (if (fx= sstride dstride)
+             (u8-vec-copy dst 0 src sbase nbytes)
+             (orient-copy-rows! src sbase sdy dst 0 dstride dh)))
+          ((fx= ori 4)
+           (orient-copy-rows! src sbase sdy dst 0 dstride dh))
+          ((or (fx= ori 2) (fx= ori 3))
+           (orient-rev-rows! src (fx- sbase (fx* (fx- sw 1) ch)) sdy ch dst 0 dstride dh))
+          (t
+           (let ((slen (u8-vec-len src))
+                 (tw (if (fx= (fxand sstride 1023) 0) 16 64)))
+             (orient-tiles! tw 64 src slen sbase sdx sdy ch dst dw dh dstride 0 0))))))))
