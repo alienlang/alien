@@ -304,7 +304,22 @@
                                 (f64= (f64-vec-ref pa-ob 2) (f64-vec-ref pb-ob 2))
                                 (f64= (f64-vec-ref pa-lw 0) (f64-vec-ref pb-lw 0))
                                 (f64= (f64-vec-ref pa-lw 2) (f64-vec-ref pb-lw 2)))
-                "power-of-two weight scaling preserves exact bit-identity for max-w=3.0")))
+                "power-of-two weight scaling preserves exact bit-identity for max-w=3.0"))
+         ;; 5. Mixed-scale subnormal weights alongside max-w=1.0 with l2=0 and min-child-hess=0:
+         ;;    normalized gradients must not overflow leaf updates or poison split gains with NaN.
+         (x3s (mk-f64 (list 0.0 1.0 2.0)))
+         (y3s (mk-f64 (list 0.0 1.0 1.0)))
+         (w3s (mk-f64 (list 1.0 5e-324 5e-324)))
+         (cfg-s1 (gb/make-gbdtcfg 1 1 4 0.1 0.0 0.0 1.0 1 42))
+         (p-s1 (gb/gbdt-predict (gb/gbdt-fit x3s y3s w3s 3 1 cfg-s1) x3s 3))
+         (_17 (assert-near (f64-vec-ref p-s1 1) 0.1 1e-12 "mixed subnormal weight depth-1 exact Newton"))
+         (x5s (mk-f64 (list 0.0 1.0 2.0 3.0 4.0)))
+         (y5s (mk-f64 (list 0.0 1.0 1.0 2.0 2.0)))
+         (w5s (mk-f64 (list 1.0 5e-324 5e-324 5e-324 5e-324)))
+         (cfg-s2 (gb/make-gbdtcfg 1 2 8 0.5 0.0 0.0 1.0 1 42))
+         (p-s2 (gb/gbdt-predict (gb/gbdt-fit x5s y5s w5s 5 1 cfg-s2) x5s 5))
+         (_18 (assert-near (f64-vec-ref p-s2 1) 0.5 1e-12 "mixed subnormal weight depth-2 split leaf1"))
+         (_19 (assert-near (f64-vec-ref p-s2 3) 1.0 1e-12 "mixed subnormal weight depth-2 split leaf2")))
     0))
 
 ;; Assert that a 0-arg thunk raises an error whose message starts with expected prefix.
