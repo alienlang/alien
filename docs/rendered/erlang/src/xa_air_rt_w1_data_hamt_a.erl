@@ -1,13 +1,92 @@
-% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_x64_arm/2, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_routines/0, xa_air_rt_w1d_ext_bytes_f32_beam_api/0]).
+-export([xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_arch_arms/3, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_hamt_a_routines/0, xa_air_rt_w1d_ext_bytes_f32_beam_api/0]).
 
-%% Typed Alien-S unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
-%% Compares 8 bytes per step (little-endian words: the lowest differing byte is the first difference), then
-%% one overlapping word ending at `lim` (ranked by its first differing byte); shorter slices use the byte loop; `tie`
-%% (the length order) is computed first so the lengths are dead in the loops. Every `at`/`load-u64`
-%% is checked, and the bounds facts (`lim <= len`, loop conditions, `i >= 0`) let the expander drop all checks.
+%% Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
+% local
+xa_air_rt_w1d_cmp_bytes_simd(WithAvx) ->
+    Body = [
+        [
+            'let',
+            [[i, i64, 0]],
+            [
+                while,
+                ['<=', ['+', i, 16], lim],
+                case al_truthy(WithAvx) of
+                    true ->
+                        [
+                            'let',
+                            [[m, i64, [vmask, [veq, [vload, [vec, i8, 16], pa, i], [vload, [vec, i8, 16], pb, i]]]]],
+                            ['if', ['!=', m, 65535], [progn, ['set!', i, ['+', i, [ctz, ['xor', m, 65535]]]], [break]]]
+                        ];
+                    false ->
+                        [
+                            'if',
+                            ['==', [vred, max, [veq, [vload, [vec, i8, 16], pa, i], [vload, [vec, i8, 16], pb, i]]], 0],
+                            [break]
+                        ]
+                end,
+                ['set!', i, ['+', i, 16]]
+            ],
+            [
+                while,
+                ['<=', ['+', i, 8], lim],
+                [
+                    'let',
+                    [[wa, i64, [load, i64, pa, i]], [wb, i64, [load, i64, pb, i]]],
+                    ['if', ['!=', wa, wb], [progn, ['set!', i, ['+', i, [shr, [ctz, ['xor', wa, wb]], 3]]], [break]]]
+                ],
+                ['set!', i, ['+', i, 8]]
+            ],
+            [
+                while,
+                ['<', i, lim],
+                [
+                    'let',
+                    [[ca, i64, [zext, i64, [load, i8, pa, i]]], [cb, i64, [zext, i64, [load, i8, pb, i]]]],
+                    ['if', ['!=', ca, cb], [ret, [select, ['<', ca, cb], -1, 1]]]
+                ],
+                ['set!', i, ['+', i, 1]]
+            ],
+            [ret, tie]
+        ]
+    ],
+    [
+        [
+            'let*',
+            [
+                [
+                    tie,
+                    i64,
+                    [select, ['<', 'xa-s-len-a', 'xa-s-len-b'], -1, [select, ['>', 'xa-s-len-a', 'xa-s-len-b'], 1, 0]]
+                ],
+                [lim, i64, [select, ['<', 'xa-s-len-a', 'xa-s-len-b'], 'xa-s-len-a', 'xa-s-len-b']]
+            ],
+            ['if', ['or', ['==', lim, 0], ['==', 'xa-s-base-a', 'xa-s-base-b']], [ret, tie]],
+            ['let' | al_cons([[pa, ptr, ['i64->ptr', 'xa-s-base-a']], [pb, ptr, ['i64->ptr', 'xa-s-base-b']]], case al_truthy(WithAvx) of
+                true ->
+                    al_cons([
+                'if',
+                ['and', ['>=', lim, 32], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
+                [tailcall, "rt_w1x_cmp_bytes_avx", pa, pb, lim, tie]
+            ], Body);
+                false -> Body
+            end)]
+        ]
+    ].
+
+%% Unsigned lexicographic byte comparator (`rt_w1d_cmp_bytes`, 4-i64 flattened slice ABI, noguard).
+%% Uses AVX2/SSE2 on x86-64, NEON 16B on AArch64, and the typed Alien-S 8B word loop on portable targets.
 xa_air_rt_w1d_cmp_bytes_routine() ->
+    xa_air_rt_w1d_with_arch_arms(
+        xa_air_rt_w1d_cmp_bytes_portable(),
+        xa_air_rt_w1d_cmp_bytes_simd(true),
+        xa_air_rt_w1d_cmp_bytes_simd(nil)
+    ).
+
+%% Typed Alien-S portable body of `rt_w1d_cmp_bytes` (zero SIMD ops, --wasm-no-simd safe).
+% local
+xa_air_rt_w1d_cmp_bytes_portable() ->
     xa_air_rt_s_expand(
         [
             def,
@@ -75,18 +154,18 @@ xa_air_rt_w1d_cmp_bytes_routine() ->
     ).
 
 %% Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
-%% Equal lengths of 8+ bytes compare 8-byte words, finishing with one overlapping word ending at `n`;
-%% shorter slices use the checked byte loop. `n = (len a) = (len b)` and the loop conditions prove every access.
-%% On x86-64 it tail-calls the 16-byte SSE2 compare rt_w1x_eq_bytes (same result, same read range).
+%% On x86-64 it tail-calls rt_w1x_eq_bytes; on other targets it uses the typed Alien-S 8B word loop.
 xa_air_rt_w1d_eq_bytes_raw_routine() ->
-    xa_air_rt_w1d_with_x64_arm(
+    xa_air_rt_w1d_with_arch_arms(
         xa_air_rt_w1d_eq_bytes_raw_portable(),
-        [[tailcall, "rt_w1x_eq_bytes", 'xa-s-base-a', 'xa-s-len-a', 'xa-s-base-b', 'xa-s-len-b']]
+        [[tailcall, "rt_w1x_eq_bytes", 'xa-s-base-a', 'xa-s-len-a', 'xa-s-base-b', 'xa-s-len-b']],
+        nil
     ).
 
 %% Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
-%% `(impl ...)` whose x86-64 arm is `x86-stmts`.
-xa_air_rt_w1d_with_x64_arm(Rform, X86Stmts) ->
+%% `(impl ...)` with `x86-64` and optional `aarch64` arms.
+xa_air_rt_w1d_with_arch_arms(Rform, X86Stmts, A64Stmts) ->
+    Rest = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Rform)))))),
     ([
     al_nth(0, Rform),
     al_nth(1, Rform),
@@ -95,11 +174,10 @@ xa_air_rt_w1d_with_x64_arm(Rform, X86Stmts) ->
     al_nth(4, Rform),
     al_nth(5, Rform)
 ] ++ [
-    [
-        impl,
-        al_cons('x86-64', X86Stmts),
-        al_cons(portable, al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Rform)))))))
-    ]
+    case al_truthy(A64Stmts) of
+        true -> [impl, al_cons('x86-64', X86Stmts), al_cons(aarch64, A64Stmts), al_cons(portable, Rest)];
+        false -> [impl, al_cons('x86-64', X86Stmts), al_cons(portable, Rest)]
+    end
 ]).
 
 %% The typed Alien-S portable body of `rt_w1d_eq_bytes_raw` (see xa-air-rt-w1d-eq-bytes-raw-routine).
@@ -5667,6 +5745,10 @@ xa_air_rt_w1d_ext_bytes_f32_beam_api() ->
     ].
 
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
