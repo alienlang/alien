@@ -2051,6 +2051,7 @@ xa_be_x64_lv_rw_op(Ins, Op, Rem, Live, O0, O0Op, L0, Out, OutLives, LblToBid, Li
 %% live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
 %% `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
 %% `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
+% -spec xa_be_x64_lv_rewrite_blk(any(), integer(), any(), any(), any(), any(), any(), integer(), any(), any(), any()) -> any().
 xa_be_x64_lv_rewrite_blk(RevInsts, Live, Out, OutLives, LblToBid, LiveInM, CallArityM, RetMask, SafeSlotMin, NzR, LocalSlotM) ->
     case (RevInsts =:= nil orelse RevInsts =:= []) of
         true -> xa_be_x64_lv_finish_blk(NzR, Out, OutLives);

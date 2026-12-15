@@ -1074,148 +1074,22 @@ def xa_builtin_info_f32(name):
 
 # Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 def xa_builtin_info_ffi(name):
-    if al_equal(name, "ffi-null-ptr"):
-        return [0, "rt_ffi_null_ptr", "rt_clo_ffi_null_ptr"]
-    elif al_equal(name, "ffi-ptr-null?"):
-        return [1, "rt_ffi_ptr_null_p", "rt_clo_ffi_ptr_null_p"]
-    elif al_equal(name, "ffi-ptr-add"):
-        return [2, "rt_ffi_ptr_add", "rt_clo_ffi_ptr_add"]
-    elif al_equal(name, "ffi-read-bytes"):
-        return [2, "rt_ffi_read_bytes", "rt_clo_ffi_read_bytes"]
-    elif al_equal(name, "ffi-read-bytes-into!"):
-        return [3, "rt_ffi_read_bytes_into", "rt_clo_ffi_read_bytes_into"]
-    elif al_equal(name, "ffi-write-bytes"):
-        return [3, "rt_ffi_write_bytes", "rt_clo_ffi_write_bytes"]
-    elif al_equal(name, "ffi-crc32c"):
-        return [2, "rt_ffi_crc32c", "rt_clo_ffi_crc32c"]
-    elif al_equal(name, "ffi-xxh64"):
-        return [3, "rt_ffi_xxh64", "rt_clo_ffi_xxh64"]
-    elif al_equal(name, "ffi-find-byte"):
-        return [4, "rt_ffi_find_byte", "rt_clo_ffi_find_byte"]
-    elif al_equal(name, "ffi-read-str"):
-        return [2, "rt_ffi_read_str", "rt_clo_ffi_read_str"]
-    elif al_equal(name, "ffi-read-cstr"):
-        return [2, "rt_ffi_read_cstr", "rt_clo_ffi_read_cstr"]
-    elif al_equal(name, "ffi-read-i64"):
-        return [2, "rt_ffi_read_i64", "rt_clo_ffi_read_i64"]
-    elif al_equal(name, "ffi-read-i64-fx"):
-        return [2, "rt_ffi_read_i64_fx", "rt_clo_ffi_read_i64_fx"]
-    elif al_equal(name, "ffi-write-i64"):
-        return [3, "rt_ffi_write_i64", "rt_clo_ffi_write_i64"]
-    elif al_equal(name, "ffi-read-i32"):
-        return [2, "rt_ffi_read_i32", "rt_clo_ffi_read_i32"]
-    elif al_equal(name, "ffi-read-u32"):
-        return [2, "rt_ffi_read_u32", "rt_clo_ffi_read_u32"]
-    elif al_equal(name, "ffi-write-i32"):
-        return [3, "rt_ffi_write_i32", "rt_clo_ffi_write_i32"]
-    elif al_equal(name, "ffi-read-f64"):
-        return [2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"]
-    elif al_equal(name, "ffi-write-f64"):
-        return [3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"]
-    elif al_equal(name, "ffi-read-f32"):
-        return [2, "rt_ffi_read_f32", "rt_clo_ffi_read_f32"]
-    elif al_equal(name, "ffi-write-f32"):
-        return [3, "rt_ffi_write_f32", "rt_clo_ffi_write_f32"]
-    elif al_equal(name, "ffi-read-u32-be"):
-        return [2, "rt_ffi_read_u32_be", "rt_clo_ffi_read_u32_be"]
-    elif al_equal(name, "ffi-write-u32-be"):
-        return [3, "rt_ffi_write_u32_be", "rt_clo_ffi_write_u32_be"]
-    elif al_equal(name, "ffi-read-u64-be"):
-        return [2, "rt_ffi_read_u64_be", "rt_clo_ffi_read_u64_be"]
-    elif al_equal(name, "ffi-write-u64-be"):
-        return [3, "rt_ffi_write_u64_be", "rt_clo_ffi_write_u64_be"]
-    elif al_equal(name, "ffi-alloc-buf"):
-        return [1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"]
-    elif al_equal(name, "ffi-free-buf"):
-        return [2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"]
-    elif al_equal(name, "ffi-state-get"):
-        return [0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
-    elif al_equal(name, "ffi-state-set"):
-        return [1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
-    elif al_equal(name, "ffi-handle-new"):
-        return [1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"]
-    elif al_equal(name, "ffi-handle-get"):
-        return [1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"]
-    elif al_equal(name, "ffi-handle-set"):
-        return [2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"]
-    elif al_equal(name, "ffi-handle-take"):
-        return [1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"]
-    elif al_equal(name, "ffi-handle-put"):
-        return [2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"]
-    elif al_equal(name, "ffi-handle-poison"):
-        return [1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"]
-    elif al_equal(name, "ffi-handle-free"):
-        return [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
-    elif al_equal(name, "ffi-handle-valid-p"):
-        return [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
-    elif al_equal(name, "ffi-ext-bytes-wrap"):
-        return [1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"]
-    elif al_equal(name, "ffi-secret-alloc"):
-        return [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
-    elif al_equal(name, "ffi-zeroize!"):
-        return [2, "rt_ffi_zeroize", "rt_clo_ffi_zeroize"]
-    elif al_equal(name, "ffi-read-u8"):
-        return [2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"]
-    elif al_equal(name, "ffi-write-u8"):
-        return [3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"]
-    elif al_equal(name, "ffi-memcpy"):
-        return [3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"]
-    elif al_equal(name, "ffi-find-json-special"):
-        return [3, "rt_ffi_find_json_special", "rt_clo_ffi_find_json_special"]
-    elif al_equal(name, "ffi-skip-json-ws"):
-        return [3, "rt_ffi_skip_json_ws", "rt_clo_ffi_skip_json_ws"]
-    elif al_equal(name, "ffi-memset"):
-        return [3, "rt_ffi_memset", "rt_clo_ffi_memset"]
-    elif al_equal(name, "ffi-span-eq"):
-        return [3, "rt_ffi_span_eq", "rt_clo_ffi_span_eq"]
-    elif al_equal(name, "ffi-copy-at"):
-        return [5, "rt_ffi_copy_at", "rt_clo_ffi_copy_at"]
-    elif al_equal(name, "ffi-scan-copy-json-str"):
-        return [6, "rt_ffi_scan_copy_json_str", "rt_clo_ffi_scan_copy_json_str"]
-    elif al_equal(name, "ffi-parse-i64-to"):
-        return [5, "rt_ffi_parse_i64_to", "rt_clo_ffi_parse_i64_to"]
-    elif al_equal(name, "ffi-parse-f64-to"):
-        return [5, "rt_ffi_parse_f64_to", "rt_clo_ffi_parse_f64_to"]
-    elif al_equal(name, "ffi-memeq"):
-        return [5, "rt_ffi_memeq", "rt_clo_ffi_memeq"]
-    elif al_equal(name, "ffi-read-leb128-to"):
-        return [5, "rt_ffi_read_leb128_to", "rt_clo_ffi_read_leb128_to"]
-    elif al_equal(name, "ffi-read-zigzag-to"):
-        return [5, "rt_ffi_read_zigzag_to", "rt_clo_ffi_read_zigzag_to"]
-    elif al_equal(name, "ffi-read-zigzag-array"):
-        return [5, "rt_ffi_read_zigzag_array", "rt_clo_ffi_read_zigzag_array"]
-    elif al_equal(name, "ffi-write-leb128"):
-        return [4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"]
-    elif al_equal(name, "ffi-write-zigzag"):
-        return [4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"]
-    elif al_equal(name, "ffi-write-i64-dec"):
-        return [4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"]
-    elif al_equal(name, "ffi-write-zigzag-from"):
-        return [5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"]
-    elif al_equal(name, "ffi-write-zigzag-array"):
-        return [5, "rt_ffi_write_zigzag_array", "rt_clo_ffi_write_zigzag_array"]
-    elif al_equal(name, "ffi-read-f64-vec"):
-        return [2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"]
-    elif al_equal(name, "ffi-read-f64-vec-into!"):
-        return [3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"]
-    elif al_equal(name, "ffi-write-f64-vec"):
-        return [3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"]
-    elif al_equal(name, "ffi-read-i64-vec"):
-        return [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
-    elif al_equal(name, "ffi-write-i64-vec"):
-        return [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
-    elif al_equal(name, "ffi-read-i32-vec"):
-        return [2, "rt_ffi_read_i32_vec", "rt_clo_ffi_read_i32_vec"]
-    elif al_equal(name, "ffi-read-i32-vec-into!"):
-        return [3, "rt_ffi_read_i32_vec_into", "rt_clo_ffi_read_i32_vec_into"]
-    elif al_equal(name, "ffi-write-i32-vec"):
-        return [3, "rt_ffi_write_i32_vec", "rt_clo_ffi_write_i32_vec"]
-    elif al_equal(name, "ffi-f64-dot-ptr"):
-        return [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"]
-    elif al_equal(name, "ffi-f64-dot-norm-ptr"):
-        return [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"]
-    else:
+    if ((not stringp(name)) or
+        (al_len(name) < 5) or
+        (not al_truthy(string_eq_at(name, 0, "ffi-"))) or
+        (string_find(name, " ", 0) >= 0) or
+        (string_find(name, ":", 0) >= 0)):
         return None
+    else:
+        tbl = " null-ptr:0 ptr-null?:1 ptr-add:2 read-bytes:2 read-bytes-into!:3 write-bytes:3 crc32c:2 xxh64:3 find-byte:4 read-str:2 read-cstr:2 read-i64:2 read-i64-fx:2 write-i64:3 read-i32:2 read-u32:2 write-i32:3 read-f64:2 write-f64:3 read-f32:2 write-f32:3 read-u32-be:2 write-u32-be:3 read-u64-be:2 write-u64-be:3 alloc-buf:1 free-buf:2 state-get:0 state-set:1 handle-new:1 handle-get:1 handle-set:2 handle-take:1 handle-put:2 handle-poison:1 handle-free:1 handle-valid-p:1 ext-bytes-wrap:1 secret-alloc:1 zeroize!:2 read-u8:2 write-u8:3 memcpy:3 find-json-special:3 skip-json-ws:3 memset:3 span-eq:3 copy-at:5 scan-copy-json-str:6 parse-i64-to:5 parse-f64-to:5 memeq:5 read-leb128-to:5 read-zigzag-to:5 read-zigzag-array:5 write-leb128:4 write-zigzag:4 write-i64-dec:4 write-zigzag-from:5 write-zigzag-array:5 read-f64-vec:2 read-f64-vec-into!:3 write-f64-vec:3 read-i64-vec:2 write-i64-vec:3 read-i32-vec:2 read-i32-vec-into!:3 write-i32-vec:3 f64-dot-ptr:3 f64-dot-norm-ptr:3 "
+        pat = (" " + (al_sub(name, 4, al_len(name)) + ":"))
+        pos = string_find(tbl, pat, 0)
+        if (pos < 0):
+            return None
+        else:
+            ar = al_wrap((al_at(tbl, al_wrap((pos + al_len(pat)))) - 48))
+            st = xa_bi_stem_u(name, 4, al_len(name), None)
+            return [ar, ("rt_ffi_" + st), ("rt_clo_ffi_" + st)]
 
 # Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
 def xa_builtin_info_f(name):
