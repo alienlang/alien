@@ -3641,76 +3641,10 @@ using XaCompPred = std::function<bool(A)>;
         const auto rtn = al_nth(int64_t{2}, bi);
         return al_or(xa_be_x64_peep_rt_sv_p(rtn), [&]() -> AlVal { return al_has(rt_m, rtn); });
       }())) ||
-    al_equal(nm, "cons") ||
-    al_equal(nm, "car") ||
-    al_equal(nm, "cdr") ||
-    al_equal(nm, "list") ||
-    al_equal(nm, "vec") ||
-    al_equal(nm, "null") ||
-    al_equal(nm, "not") ||
-    al_equal(nm, "eq") ||
-    al_equal(nm, "equal") ||
-    al_equal(nm, "error") ||
-    al_equal(nm, "+") ||
-    al_equal(nm, "-") ||
-    al_equal(nm, "*") ||
-    al_equal(nm, "/") ||
-    al_equal(nm, "mod") ||
-    al_equal(nm, "=") ||
-    al_equal(nm, "<") ||
-    al_equal(nm, ">") ||
-    al_equal(nm, "<=") ||
-    al_equal(nm, ">=") ||
-    al_equal(nm, "fx+") ||
-    al_equal(nm, "fx-") ||
-    al_equal(nm, "fx*") ||
-    al_equal(nm, "fx/") ||
-    al_equal(nm, "fxmod") ||
-    al_equal(nm, "fx=") ||
-    al_equal(nm, "fx<") ||
-    al_equal(nm, "fx>") ||
-    al_equal(nm, "fx<=") ||
-    al_equal(nm, "fx>=") ||
-    al_equal(nm, "f64") ||
-    al_equal(nm, "f64+") ||
-    al_equal(nm, "f64-") ||
-    al_equal(nm, "f64*") ||
-    al_equal(nm, "f64/") ||
-    al_equal(nm, "f64=") ||
-    al_equal(nm, "f64<") ||
-    al_equal(nm, "f64>") ||
-    al_equal(nm, "f64<=") ||
-    al_equal(nm, "f64>=") ||
-    al_equal(nm, "f64p") ||
-    al_equal(nm, "pairp") ||
-    al_equal(nm, "symbolp") ||
-    al_equal(nm, "stringp") ||
-    al_equal(nm, "numberp") ||
-    al_equal(nm, "vecp") ||
-    al_equal(nm, "int") ||
-    al_equal(nm, "str") ||
-    al_equal(nm, "sym") ||
-    al_equal(nm, "sub") ||
-    al_equal(nm, "cat") ||
-    al_equal(nm, "len") ||
-    al_equal(nm, "at") ||
-    al_equal(nm, "put") ||
-    al_equal(nm, "get") ||
-    al_equal(nm, "has") ||
-    al_equal(nm, "nth") ||
-    al_equal(nm, "reverse") ||
-    al_equal(nm, "string-join") ||
-    al_equal(nm, "string-append") ||
-    al_equal(nm, "string-ref") ||
-    al_equal(nm, "char-code-at") ||
-    al_equal(nm, "vec-ref") ||
-    al_equal(nm, "vec-len") ||
-    al_equal(nm, "vec-set") ||
-    al_equal(nm, "i64-vec-ref") ||
-    al_equal(nm, "i32-vec-ref") ||
-    al_equal(nm, "u8-vec-ref") ||
-    al_equal(nm, "f64-vec-ref") ||
-    al_equal(nm, "f32-vec-ref"));
+    (xa_kv_code(
+      nm,
+      " cons:1 car:1 cdr:1 list:1 vec:1 null:1 not:1 eq:1 equal:1 error:1 +:1 -:1 *:1 /:1 mod:1 =:1 <:1 >:1 <=:1 >=:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fx=:1 fx<:1 fx>:1 fx<=:1 fx>=:1 f64:1 f64+:1 f64-:1 f64*:1 f64/:1 f64=:1 f64<:1 f64>:1 f64<=:1 f64>=:1 f64p:1 pairp:1 symbolp:1 stringp:1 numberp:1 vecp:1 int:1 str:1 sym:1 sub:1 cat:1 len:1 at:1 put:1 get:1 has:1 nth:1 reverse:1 string-join:1 string-append:1 string-ref:1 char-code-at:1 vec-ref:1 vec-len:1 vec-set:1 i64-vec-ref:1 i32-vec-ref:1 u8-vec-ref:1 f64-vec-ref:1 f32-vec-ref:1 "
+    ) > int64_t{0}));
 }
 
 /// Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.

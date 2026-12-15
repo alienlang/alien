@@ -318,185 +318,22 @@ export function xaUmacCapSpecP(x: unknown): unknown {
 /** Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine. */
 export function xaUmacReservedP(hn: unknown): unknown {
   return (
-    al_equal(hn, "nil") ||
-    (
-      al_equal(hn, "t") ||
-      (
-        al_equal(hn, "quote") ||
-        (
-          al_equal(hn, "quasiquote") ||
-          (
-            al_equal(hn, "dyn") ||
-            (
-              al_equal(hn, "pack-dyn") ||
-              (
-                al_equal(hn, "unquote") ||
-                (
-                  al_equal(hn, "unquote-splicing") ||
-                  (
-                    al_equal(hn, "if") ||
-                    (
-                      al_equal(hn, "cond") ||
-                      (
-                        al_equal(hn, "case") ||
-                        (
-                          al_equal(hn, "match") ||
-                          (
-                            al_equal(hn, "recv-match") ||
-                            (
-                              al_equal(hn, "let") ||
-                              (
-                                al_equal(hn, "let*") ||
-                                (
-                                  al_equal(hn, "par-let") ||
-                                  (
-                                    al_equal(hn, "mv-let") ||
-                                    (
-                                      al_equal(hn, "bind") ||
-                                      (
-                                        al_equal(hn, "lambda") ||
-                                        (
-                                          al_equal(hn, "progn") ||
-                                          (
-                                            al_equal(hn, "and") ||
-                                            (
-                                              al_equal(hn, "or") ||
-                                              (
-                                                al_equal(hn, "def") ||
-                                                (
-                                                  al_equal(hn, "defun") ||
-                                                  (
-                                                    al_equal(hn, "def-") ||
-                                                    (
-                                                      al_equal(hn, "defun-local") ||
-                                                      (
-                                                        al_equal(hn, "defmacro") ||
-                                                        (
-                                                          al_equal(hn, "struct") ||
-                                                          (
-                                                            al_equal(hn, "defstruct") ||
-                                                            (
-                                                              al_equal(hn, "data") ||
-                                                              (
-                                                                al_equal(hn, "type") ||
-                                                                (
-                                                                  al_equal(hn, "trait") ||
-                                                                  (
-                                                                    al_equal(hn, "impl") ||
-                                                                    (
-                                                                      al_equal(hn, "module") ||
-                                                                      (
-                                                                        al_equal(hn, "import") ||
-                                                                        (
-                                                                          al_equal(hn, "export") ||
-                                                                          (
-                                                                            al_equal(hn, "law") ||
-                                                                            (
-                                                                              al_equal(hn, "bidi-law") ||
-                                                                              (
-                                                                                al_equal(hn, "verify-theorem") ||
-                                                                                (
-                                                                                  al_equal(hn, "requires") ||
-                                                                                  (
-                                                                                    al_equal(hn, "ensures") ||
-                                                                                    (
-                                                                                      al_equal(hn, "decreases") ||
-                                                                                      (
-                                                                                        al_equal(hn, "setq") ||
-                                                                                        (
-                                                                                          al_equal(hn, "defvar") ||
-                                                                                          (
-                                                                                            al_equal(hn, "while") ||
-                                                                                            (
-                                                                                              al_equal(hn, "with-arena") ||
-                                                                                              (
-                                                                                                al_equal(hn, "catch-return") ||
-                                                                                                (
-                                                                                                  al_equal(hn, "return-val") ||
-                                                                                                  (
-                                                                                                    al_equal(hn, "values") ||
-                                                                                                    (
-                                                                                                      al_equal(hn, "future") ||
-                                                                                                      (
-                                                                                                        al_equal(hn, "map") ||
-                                                                                                        (
-                                                                                                          al_equal(hn, "->>") ||
-                                                                                                          (
-                                                                                                            al_equal(hn, "if-some") ||
-                                                                                                            (
-                                                                                                              al_equal(hn, "when-some") ||
-                                                                                                              (
-                                                                                                                al_equal(hn, "if-match") ||
-                                                                                                                (
-                                                                                                                  al_equal(hn, "when-match") ||
-                                                                                                                  (
-                                                                                                                    al_equal(hn, "newtype") ||
-                                                                                                                    (
-                                                                                                                      (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
-                                                                                                                      (
-                                                                                                                        (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
-                                                                                                                        (
-                                                                                                                          (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
-                                                                                                                          (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
-                                                                                                                        )
-                                                                                                                      )
-                                                                                                                    )
-                                                                                                                  )
-                                                                                                                )
-                                                                                                              )
-                                                                                                            )
-                                                                                                          )
-                                                                                                        )
-                                                                                                      )
-                                                                                                    )
-                                                                                                  )
-                                                                                                )
-                                                                                              )
-                                                                                            )
-                                                                                          )
-                                                                                        )
-                                                                                      )
-                                                                                    )
-                                                                                  )
-                                                                                )
-                                                                              )
-                                                                            )
-                                                                          )
-                                                                        )
-                                                                      )
-                                                                    )
-                                                                  )
-                                                                )
-                                                              )
-                                                            )
-                                                          )
-                                                        )
-                                                      )
-                                                    )
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
+    (xaKvCode(
+      hn,
+      " nil:1 t:1 quote:1 quasiquote:1 dyn:1 pack-dyn:1 unquote:1 unquote-splicing:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 defmacro:1 struct:1 defstruct:1 data:1 type:1 trait:1 impl:1 module:1 import:1 export:1 law:1 bidi-law:1 verify-theorem:1 requires:1 ensures:1 decreases:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 if-some:1 when-some:1 if-match:1 when-match:1 newtype:1 "
+    ) > 0n)
+      ? true
+      : (
+        stringp(hn)
+          ? al_or(
+            stringEqAt(hn, 0n, "__xa_"),
+            () => al_or(
+              stringEqAt(hn, 0n, "__xam_"),
+              () => al_or(stringEqAt(hn, 0n, "xa-std-"), () => stringEqAt(hn, 0n, "xa-pvec-"))
             )
           )
-        )
+          : null
       )
-    )
   );
 }
 

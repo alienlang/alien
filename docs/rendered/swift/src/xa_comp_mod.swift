@@ -2596,76 +2596,10 @@ private func xaAirM4bSafeTailBiP(_ nm: String, _ rtM: Any?) -> Bool {
                 let rtn = nth(2, bi)
                 return (xaBeX64PeepRtSvP(rtn) != nil || (rtM.index(forKey: rtn) != nil))
             }()) != nil) ||
-        nm == "cons" ||
-        nm == "car" ||
-        nm == "cdr" ||
-        nm == "list" ||
-        nm == "vec" ||
-        nm == "null" ||
-        nm == "not" ||
-        nm == "eq" ||
-        nm == "equal" ||
-        nm == "error" ||
-        nm == "+" ||
-        nm == "-" ||
-        nm == "*" ||
-        nm == "/" ||
-        nm == "mod" ||
-        nm == "=" ||
-        nm == "<" ||
-        nm == ">" ||
-        nm == "<=" ||
-        nm == ">=" ||
-        nm == "fx+" ||
-        nm == "fx-" ||
-        nm == "fx*" ||
-        nm == "fx/" ||
-        nm == "fxmod" ||
-        nm == "fx=" ||
-        nm == "fx<" ||
-        nm == "fx>" ||
-        nm == "fx<=" ||
-        nm == "fx>=" ||
-        nm == "f64" ||
-        nm == "f64+" ||
-        nm == "f64-" ||
-        nm == "f64*" ||
-        nm == "f64/" ||
-        nm == "f64=" ||
-        nm == "f64<" ||
-        nm == "f64>" ||
-        nm == "f64<=" ||
-        nm == "f64>=" ||
-        nm == "f64p" ||
-        nm == "pairp" ||
-        nm == "symbolp" ||
-        nm == "stringp" ||
-        nm == "numberp" ||
-        nm == "vecp" ||
-        nm == "int" ||
-        nm == "str" ||
-        nm == "sym" ||
-        nm == "sub" ||
-        nm == "cat" ||
-        nm == "len" ||
-        nm == "at" ||
-        nm == "put" ||
-        nm == "get" ||
-        nm == "has" ||
-        nm == "nth" ||
-        nm == "reverse" ||
-        nm == "string-join" ||
-        nm == "string-append" ||
-        nm == "string-ref" ||
-        nm == "char-code-at" ||
-        nm == "vec-ref" ||
-        nm == "vec-len" ||
-        nm == "vec-set" ||
-        nm == "i64-vec-ref" ||
-        nm == "i32-vec-ref" ||
-        nm == "u8-vec-ref" ||
-        nm == "f64-vec-ref" ||
-        nm == "f32-vec-ref")
+        xaKvCode(
+            nm,
+            " cons:1 car:1 cdr:1 list:1 vec:1 null:1 not:1 eq:1 equal:1 error:1 +:1 -:1 *:1 /:1 mod:1 =:1 <:1 >:1 <=:1 >=:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fx=:1 fx<:1 fx>:1 fx<=:1 fx>=:1 f64:1 f64+:1 f64-:1 f64*:1 f64/:1 f64=:1 f64<:1 f64>:1 f64<=:1 f64>=:1 f64p:1 pairp:1 symbolp:1 stringp:1 numberp:1 vecp:1 int:1 str:1 sym:1 sub:1 cat:1 len:1 at:1 put:1 get:1 has:1 nth:1 reverse:1 string-join:1 string-append:1 string-ref:1 char-code-at:1 vec-ref:1 vec-len:1 vec-set:1 i64-vec-ref:1 i32-vec-ref:1 u8-vec-ref:1 f64-vec-ref:1 f32-vec-ref:1 "
+        ) > 0)
 }
 
 /// Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.

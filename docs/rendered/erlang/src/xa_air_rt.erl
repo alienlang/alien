@@ -861,180 +861,23 @@ xa_air_rt_target_pal_sys_p(Target) ->
 
 %% Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
 xa_air_rt_sys_pal_name(Sname) ->
-    case (Sname =:= "mmap") of
-        true -> "rt_pal_sys_mmap";
-        false -> case (Sname =:= "munmap") of
-            true -> "rt_pal_munmap";
-            false -> case (Sname =:= "mprotect") of
-                true -> "rt_pal_mprotect";
-                false -> case (Sname =:= "madvise") of
-                    true -> "rt_pal_madvise";
-                    false -> case (Sname =:= "close") of
-                        true -> "rt_pal_close";
-                        false -> case (Sname =:= "read") of
-                            true -> "rt_pal_read";
-                            false -> case (Sname =:= "write") of
-                                true -> "rt_pal_write";
-                                false -> case (Sname =:= "openat") of
-                                    true -> "rt_pal_sys_openat";
-                                    false -> case (Sname =:= "exit_group") of
-                                        true -> "rt_pal_exit";
-                                        false -> case (Sname =:= "sched_yield") of
-                                            true -> "rt_pal_sched_yield";
-                                            false -> case (Sname =:= "gettid") of
-                                                true -> "rt_pal_tid";
-                                                false -> case (Sname =:= "getrandom") of
-                                                    true -> "rt_pal_sys_getrandom";
-                                                    false -> case (Sname =:= "clock_gettime") of
-                                                        true -> "rt_pal_sys_clock_gettime";
-                                                        false -> case (Sname =:= "nanosleep") of
-                                                            true -> "rt_pal_sys_nanosleep";
-                                                            false -> case (Sname =:= "futex") of
-                                                                true -> "rt_pal_sys_futex";
-                                                                false -> case (Sname =:= "fcntl") of
-                                                                    true -> "rt_pal_sys_fcntl";
-                                                                    false -> case (Sname =:= "socket") of
-                                                                        true -> "rt_pal_socket";
-                                                                        false -> case (Sname =:= "bind") of
-                                                                            true -> "rt_pal_bind";
-                                                                            false -> case (Sname =:= "listen") of
-                                                                                true -> "rt_pal_listen";
-                                                                                false -> case (Sname =:= "accept4") of
-                                                                                    true -> "rt_pal_sys_accept4";
-                                                                                    false -> case (Sname =:= "connect") of
-                                                                                        true -> "rt_pal_connect";
-                                                                                        false -> case (Sname =:= "sendto") of
-                                                                                            true -> "rt_pal_sendto";
-                                                                                            false -> case (Sname =:= "recvfrom") of
-                                                                                                true -> "rt_pal_recvfrom";
-                                                                                                false -> case (Sname =:= "setsockopt") of
-                                                                                                    true -> "rt_pal_setsockopt";
-                                                                                                    false -> case (Sname =:= "shutdown") of
-                                                                                                        true -> "rt_pal_shutdown";
-                                                                                                        false -> case (Sname =:= "ppoll") of
-                                                                                                            true -> "rt_pal_sys_ppoll";
-                                                                                                            false -> case (Sname =:= "pipe2") of
-                                                                                                                true -> "rt_pal_sys_pipe2";
-                                                                                                                false -> case (Sname =:= "mkdirat") of
-                                                                                                                    true -> "rt_pal_sys_mkdirat";
-                                                                                                                    false -> case (Sname =:= "unlinkat") of
-                                                                                                                        true -> "rt_pal_sys_unlinkat";
-                                                                                                                        false -> case (Sname =:= "renameat") of
-                                                                                                                            true -> "rt_pal_sys_renameat";
-                                                                                                                            false -> case (Sname =:= "readlinkat") of
-                                                                                                                                true -> "rt_pal_sys_readlinkat";
-                                                                                                                                false -> case (Sname =:= "getcwd") of
-                                                                                                                                    true -> "rt_pal_getcwd";
-                                                                                                                                    false -> case (Sname =:= "fchmod") of
-                                                                                                                                        true -> "rt_pal_sys_fchmod";
-                                                                                                                                        false -> case (Sname =:= "fchmodat") of
-                                                                                                                                            true -> "rt_pal_sys_fchmodat";
-                                                                                                                                            false -> case (Sname =:= "wait4") of
-                                                                                                                                                true -> "rt_pal_sys_wait4";
-                                                                                                                                                false -> case (Sname =:= "kill") of
-                                                                                                                                                    true -> "rt_pal_sys_kill";
-                                                                                                                                                    false -> case (Sname =:= "dup3") of
-                                                                                                                                                        true -> "rt_pal_sys_dup3";
-                                                                                                                                                        false -> case (Sname =:= "ioctl") of
-                                                                                                                                                            true -> "rt_pal_sys_ioctl";
-                                                                                                                                                            false -> case (Sname =:= "rt_sigaction") of
-                                                                                                                                                                true -> "rt_pal_sys_sigaction";
-                                                                                                                                                                false -> case (Sname =:= "prlimit64") of
-                                                                                                                                                                    true -> "rt_pal_sys_prlimit64";
-                                                                                                                                                                    false -> case (Sname =:= "getrlimit") of
-                                                                                                                                                                        true -> "rt_pal_sys_getrlimit";
-                                                                                                                                                                        false -> case (Sname =:= "prctl") of
-                                                                                                                                                                            true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                            false -> case (Sname =:= "seccomp") of
-                                                                                                                                                                                true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                false -> case (Sname =:= "close_range") of
-                                                                                                                                                                                    true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                    false -> case (Sname =:= "clone") of
-                                                                                                                                                                                        true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                                        false -> case (Sname =:= "execve") of
-                                                                                                                                                                                            true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                            false -> case (Sname =:= "statx") of
-                                                                                                                                                                                                true -> "rt_pal_sys_statx";
-                                                                                                                                                                                                false -> case (Sname =:= "newfstatat") of
-                                                                                                                                                                                                    true -> "rt_pal_sys_fstatat";
-                                                                                                                                                                                                    false -> case (Sname =:= "getdents64") of
-                                                                                                                                                                                                        true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                                        false -> case (Sname =:= "pread64") of
-                                                                                                                                                                                                            true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                                                            false -> case (Sname =:= "pwrite64") of
-                                                                                                                                                                                                                true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                                                                false -> case (Sname =:= "fdatasync") of
-                                                                                                                                                                                                                    true -> "rt_pal_sys_enosys1";
-                                                                                                                                                                                                                    false -> case (Sname =:= "ftruncate") of
-                                                                                                                                                                                                                        true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                                                                        false -> case (Sname =:= "fallocate") of
-                                                                                                                                                                                                                            true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                                                                            false -> case (Sname =:= "fsync") of
-                                                                                                                                                                                                                                true -> "rt_pal_sys_enosys1";
-                                                                                                                                                                                                                                false -> case (Sname =:= "flock") of
-                                                                                                                                                                                                                                    true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                                                                                    false -> case (Sname =:= "io_uring_setup") of
-                                                                                                                                                                                                                                        true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                                                                                        false -> case (Sname =:= "io_uring_enter") of
-                                                                                                                                                                                                                                            true -> "rt_pal_sys_enosys6";
-                                                                                                                                                                                                                                            false -> "rt_pal_sys_enosys0"
-                                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                        end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                        end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                                end
-                                                                                                                                                                                            end
-                                                                                                                                                                                        end
-                                                                                                                                                                                    end
-                                                                                                                                                                                end
-                                                                                                                                                                            end
-                                                                                                                                                                        end
-                                                                                                                                                                    end
-                                                                                                                                                                end
-                                                                                                                                                            end
-                                                                                                                                                        end
-                                                                                                                                                    end
-                                                                                                                                                end
-                                                                                                                                            end
-                                                                                                                                        end
-                                                                                                                                    end
-                                                                                                                                end
-                                                                                                                            end
-                                                                                                                        end
-                                                                                                                    end
-                                                                                                                end
-                                                                                                            end
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    case xa_kv_code(
+    Sname,
+    " mmap:s munmap:p mprotect:p madvise:p close:p read:p write:p openat:s exit_group:e sched_yield:p gettid:t getrandom:s clock_gettime:s nanosleep:s futex:s fcntl:s socket:p bind:p listen:p accept4:s connect:p sendto:p recvfrom:p setsockopt:p shutdown:p ppoll:s pipe2:s mkdirat:s unlinkat:s renameat:s readlinkat:s getcwd:p fchmod:s fchmodat:s wait4:s kill:s dup3:s ioctl:s rt_sigaction:a prlimit64:s getrlimit:s prctl:5 seccomp:3 close_range:3 clone:5 execve:3 statx:s newfstatat:f getdents64:3 pread64:4 pwrite64:4 fdatasync:1 ftruncate:2 fallocate:4 fsync:1 flock:2 io_uring_setup:2 io_uring_enter:6 "
+) of
+        112 -> ("rt_pal_" ++ Sname);
+        115 -> ("rt_pal_sys_" ++ Sname);
+        49 -> "rt_pal_sys_enosys1";
+        50 -> "rt_pal_sys_enosys2";
+        51 -> "rt_pal_sys_enosys3";
+        52 -> "rt_pal_sys_enosys4";
+        53 -> "rt_pal_sys_enosys5";
+        54 -> "rt_pal_sys_enosys6";
+        101 -> "rt_pal_exit";
+        116 -> "rt_pal_tid";
+        97 -> "rt_pal_sys_sigaction";
+        102 -> "rt_pal_sys_fstatat";
+        _ -> "rt_pal_sys_enosys0"
     end.
 
 %% Searches (impl ...) arms for the exact key string and returns its body list or nil.
