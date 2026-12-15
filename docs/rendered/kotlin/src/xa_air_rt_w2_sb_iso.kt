@@ -963,6 +963,16 @@ private fun xaAirRtW2sGuardPart05(): Any? {
         listOf("u>", "nbytes", 536870912L),
         listOf("progn", listOf("call-void", "rt_prim_oob"), listOf("ret", 0L))
     ), listOf(
+        "impl",
+        listOf(
+            "apple",
+            listOf(
+                "if",
+                listOf("!=", listOf("call", "rt_pal_darwin_reuse_nur"), 0L),
+                listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret", 0L))
+            )
+        )
+    ), listOf(
         "let*",
         listOf(
             listOf(

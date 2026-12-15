@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4184,23 +4184,9 @@ def xa_be_a64_tramp_rest_tc_x9(specs, acc):
         __th_3 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, tc_off, 17, __th_2)
         return xa_be_a64_tramp_rest_tc_x9(tail(specs), __th_3)
 
-# Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
-def xa_be_a64_tramp_shared_helpers():
-    specs = xa_be_a64_tramp_tc_specs()
-    __th_1 = cons([sym("ret")], xa_be_a64_tramp_save_tc_x9_body(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]]))
-    __th_2 = cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], __th_1)
-    __th_3 = xa_be_a64_tramp_rest_tc_x9(specs, __th_2)
-    return reverse(__th_3)
-
-# Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+# Emit inline AArch64 15-slot TC save onto `acc` (non-outlined `out-p=nil` callback/inline paths).
 def xa_be_a64_tramp_save_tc_opt(tc_specs, base, out_p, acc):
-    if al_truthy(out_p):
-        return cons(
-            [sym("bl"), "__xa_a64_tramp_tc_save"],
-            xa_be_a64_emit_add_off_onto(9, 31, al_wrap((base + 288)), 17, acc)
-        )
-    else:
-        return xa_be_a64_tramp_save_tc_loop(tc_specs, base, acc)
+    return xa_be_a64_tramp_save_tc_loop(tc_specs, base, acc)
 
 # Emit inline or outlined AArch64 15-slot TC restore onto `acc`.
 def xa_be_a64_tramp_rest_tc_opt(tc_specs, base, out_p, acc):

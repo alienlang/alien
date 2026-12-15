@@ -132,6 +132,7 @@
                       (t nil)))
          (mode-roots (if lib-p
                        (list "rt_lib_init" "rt_lib_attach_tc" "rt_lib_thread_detach"
+                             "rt_lib_thread_trim" "rt_lib_exit_maybe_trim"
                              "rt_lib_shutdown" "rt_lib_last_error"
                              "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy"
                              "rt_ffi_cleanup_unwind" "rt_ffi_set_last_err_val")
@@ -425,8 +426,8 @@
       (cond
         ((and (eq out-p 'size) (xa-obj-a64-ir-uses-bl-p base "__xa_a64_tramp_enter_os"))
          (xa-append-fast base (xa-be-a64-tramp-shared-helpers-os lib-p tgt-desc lse-p)))
-        ((and out-p (not (eq out-p 'size)) (xa-obj-a64-ir-uses-bl-p base "__xa_a64_tramp_tc_save"))
-         (xa-append-fast base (xa-be-a64-tramp-shared-helpers)))
+        ((and out-p (not (eq out-p 'size)) (xa-obj-a64-ir-uses-bl-p base "__xa_a64_tramp_entry"))
+         (xa-append-fast base (xa-be-a64-tramp-shared-helpers-o2 lib-p tgt-desc lse-p)))
         (t base)))
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
@@ -435,12 +436,14 @@
         (cons (xa-be-a64-leaf-tramp-td d flbl idx tir tgt-desc) acc)))))
 
 ;; Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
+;; Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 (def xa-obj-a64-emit-tramps-indexed (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p acc)
-  (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p (pairp exps) acc))
+  (let ((out-p (and (pairp exps) (not (xa-obj-leaf-short-catch-p tgt-desc)))))
+    (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p acc)))
 
 ;; Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
 (def xa-obj-a64-emit-tramps-indexed-size (exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p size-p acc)
-  (let ((out-p (cond ((not (pairp exps)) nil) (size-p 'size) (t t))))
+  (let ((out-p (cond ((or (not (pairp exps)) (xa-obj-leaf-short-catch-p tgt-desc)) nil) (size-p 'size) (t t))))
     (xa-obj-a64-emit-tramps-indexed-loop exps lib-pfx tgt-desc fn-lbl-map lib-p idx lse-p out-p acc)))
 
 ;; Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline

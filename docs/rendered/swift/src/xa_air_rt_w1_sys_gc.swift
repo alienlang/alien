@@ -1170,12 +1170,20 @@ private func xaAirRtW1sGcArenaRoutinesPart03() -> Any? {
                 ],
                 [
                     "if",
-                    ["and", ["u<", "se", "ne"], ["u<=", ["hp-get"], "se"], ["==", ["hl-get"], "ne"]],
+                    ["and", ["u<", "se", "ne"], ["u<=", ["hp-get"], "se"]],
                     [
                         "progn",
-                        ["tc-store", "nursery-end", "se"],
-                        ["hl-set", "se"],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, 0]
+                        ["impl", ["apple", ["if", ["!=", ["call", "rt_pal_darwin_reuse_nur"], 0], ["ret"]]]],
+                        [
+                            "if",
+                            ["==", ["hl-get"], "ne"],
+                            [
+                                "progn",
+                                ["tc-store", "nursery-end", "se"],
+                                ["hl-set", "se"],
+                                ["store", "i64", ["i64->ptr", ["+", "tc", 73768]], 0, 0]
+                            ]
+                        ]
                     ],
                     [
                         "if",
@@ -1338,6 +1346,7 @@ private func xaAirRtW1sGcArenaRoutinesPart04() -> Any? {
                     [
                         "let*",
                         [["alt_s", "i64", ["tc-load", "old-alt-start"]], ["alt_e", "i64", ["tc-load", "old-alt-end"]]],
+                        ["impl", ["apple", ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73792]], 0, 0]]],
                         [
                             "if",
                             ["!=", ["and", "alt_s", 1], 0],
@@ -1442,6 +1451,17 @@ private func xaAirRtW1sGcArenaRoutinesPart04() -> Any? {
                             ["set!", "ob", ["tc-load", "old-bump"]],
                             ["set!", "oe", ["tc-load", "old-end"]],
                             ["if", ["u>", ["+", "ob", "sz"], "oe"], ["progn", ["call-void", "rt_gc_oom"], ["ret", 0]]]
+                        ]
+                    ],
+                    [
+                        "impl",
+                        [
+                            "apple",
+                            [
+                                "if",
+                                ["!=", ["call", "rt_pal_darwin_reuse_old"], 0],
+                                ["progn", ["call-void", "rt_gc_oom"], ["ret", 0]]
+                            ]
                         ]
                     ],
                     ["tc-store", "old-bump", ["+", "ob", "sz"]],
@@ -1559,6 +1579,16 @@ private func xaAirRtW1sGcArenaRoutinesPart04() -> Any? {
 /// Part 5 of the xa-air-rt-w1s-gc-arena-routines Alien-S routine bundle: 2 routines.
 private func xaAirRtW1sGcArenaRoutinesPart05() -> Any? {
     return [["routine", "rt_w1s_arena_evac_val", [["v_i", "i64"], ["a_s", "i64"], ["a_e", "i64"]], "->", ["i64"], ["attrs", "noguard"], [
+        "impl",
+        [
+            "apple",
+            [
+                "if",
+                ["!=", ["call", "rt_pal_darwin_reuse_old"], 0],
+                ["progn", ["call-void", "rt_gc_oom"], ["ret", "v_i"]]
+            ]
+        ]
+    ], [
         "let*",
         [
             ["tc", "i64", ["tc-load", "base"]],
@@ -2058,6 +2088,7 @@ private func xaAirRtW1sGcArenaRoutinesPart07() -> Any? {
                     [
                         "let*",
                         [["alt_s", "i64", ["tc-load", "old-alt-start"]], ["alt_e", "i64", ["tc-load", "old-alt-end"]]],
+                        ["impl", ["apple", ["store", "i64", ["i64->ptr", ["+", "tc", 73792]], 0, 0]]],
                         [
                             "if",
                             ["!=", ["and", "alt_s", 1], 0],
@@ -4378,14 +4409,21 @@ func xaAirRtW1sNurseryRoutines() -> Any? {
                         ["!=", "rb", 0],
                         ["==", "ns", "rb"],
                         ["!=", ["tc-load", "sandbox"], 2],
-                        ["==", ["hl-get"], "ne"],
                         ["u<", "ne", "full"]
                     ],
                     [
                         "progn",
-                        ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73768]], 0, 0],
-                        ["tc-store", "nursery-end", "full"],
-                        ["hl-set", "full"]
+                        ["impl", ["apple", ["if", ["!=", ["call", "rt_pal_darwin_reuse_nur"], 0], ["ret", ["hl-get"]]]]],
+                        [
+                            "if",
+                            ["==", ["hl-get"], "ne"],
+                            [
+                                "progn",
+                                ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 73768]], 0, 0],
+                                ["tc-store", "nursery-end", "full"],
+                                ["hl-set", "full"]
+                            ]
+                        ]
                     ]
                 ],
                 ["ret", ["hl-get"]]

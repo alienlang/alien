@@ -822,6 +822,16 @@ private func xaAirRtW2sGuardPart04() -> Any? {
 /// Part 05 of the guard routine bundle assembled by xa-air-rt-w2s-guard-routines: rt_alloc_slow.
 private func xaAirRtW2sGuardPart05() -> Any? {
     return [["routine", "rt_alloc_slow", [["nbytes", "i64"]], "->", ["i64"], ["attrs", "noguard"], ["if", ["u>", "nbytes", 536870912], ["progn", ["call-void", "rt_prim_oob"], ["ret", 0]]], [
+        "impl",
+        [
+            "apple",
+            [
+                "if",
+                ["!=", ["call", "rt_pal_darwin_reuse_nur"], 0],
+                ["progn", ["call-void", "rt_gc_oom"], ["ret", 0]]
+            ]
+        ]
+    ], [
         "let*",
         [
             ["sz", "i64", ["if", ["<=", "nbytes", 0], 8, ["and", ["+", "nbytes", 7], -8]]],

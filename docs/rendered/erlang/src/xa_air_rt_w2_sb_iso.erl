@@ -688,6 +688,13 @@ xa_air_rt_w2s_guard_part_05() ->
         [attrs, noguard],
         ['if', ['u>', nbytes, 536870912], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]],
         [
+            impl,
+            [
+                apple,
+                ['if', ['!=', [call, "rt_pal_darwin_reuse_nur"], 0], [progn, ['call-void', "rt_gc_oom"], [ret, 0]]]
+            ]
+        ],
+        [
             'let*',
             [
                 [sz, i64, ['if', ['<=', nbytes, 0], 8, ['and', ['+', nbytes, 7], -8]]],

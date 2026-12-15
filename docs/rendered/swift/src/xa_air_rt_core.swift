@@ -1385,6 +1385,17 @@ private func xaAirRtCoreGcPart1() -> Any? {
             ["attrs", "noguard"],
             ["if", ["u>", "nbytes", 536870912], ["progn", ["call-void", "rt_prim_oob"], ["ret", 0]]],
             [
+                "impl",
+                [
+                    "apple",
+                    [
+                        "if",
+                        ["!=", ["call", "rt_pal_darwin_reuse_nur"], 0],
+                        ["progn", ["call-void", "rt_gc_oom"], ["ret", 0]]
+                    ]
+                ]
+            ],
+            [
                 "let*",
                 [
                     ["sz", "i64", ["if", ["==", "nbytes", 0], 8, ["and", ["+", "nbytes", 7], -8]]],
@@ -1665,6 +1676,17 @@ private func xaAirRtCoreGcPart2() -> Any? {
         nil,
         ["attrs", "noguard"],
         [
+            "impl",
+            [
+                "apple",
+                [
+                    "if",
+                    ["!=", ["call", "rt_pal_darwin_reuse_all"], 0],
+                    ["progn", ["call-void", "rt_gc_oom"], ["ret"]]
+                ]
+            ]
+        ],
+        [
             "let*",
             [
                 ["tc", "i64", ["tc-load", "base"]],
@@ -1856,6 +1878,17 @@ private func xaAirRtCoreGcPart2() -> Any? {
         "->",
         nil,
         ["attrs", "noguard"],
+        [
+            "impl",
+            [
+                "apple",
+                [
+                    "if",
+                    ["!=", ["call", "rt_pal_darwin_reuse_all"], 0],
+                    ["progn", ["call-void", "rt_gc_oom"], ["ret"]]
+                ]
+            ]
+        ],
         [
             "let*",
             [
