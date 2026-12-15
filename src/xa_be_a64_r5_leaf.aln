@@ -301,21 +301,19 @@
     (cons (xa-r4a-r2 1308888064 vd 14) a0)))
 
 ;; Fancy 4:2:0 chroma upsample (8+2 bytes at [r0] & [r1] -> 16 u16 pixels in v_lo.8h & v_hi.8h; optional -128 if sub128).
-;; Clobbers v0, v1, v2, v3, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h).
+;; Clobbers v0, v1, v28, v29, v30, v31; uses hoisted v27 = 8 (8h), v26 = 128 (8h). Preserves v2!
 (def- xa-r5a-fancy-ch (r0 r1 v-lo v-hi sub128 acc)
   (let* ((a0 (->> acc
-               ;; Load d_L = 3*c0[0..7]+c1[0..7] -> v28, d_M = 3*c0[1..8]+c1[1..8] -> v29, d_R = 3*c0[2..9]+c1[2..9] -> v30.
+               ;; Load d_L = 3*c0[0..7]+c1[0..7] -> v28 and d_R = 3*c0[2..9]+c1[2..9] -> v30, then derive
+               ;; d_M = 3*c0[1..8]+c1[1..8] -> v29 in 2 NEON ops (`ext #2` + `mov v29.h[7], v30.h[6]`)!
                (cons (list 'ldr-d 0 r0 0)) (cons (list 'ldr-d 1 r1 0))
                (cons (xa-r4a-r2 789095424 0 0)) (cons (xa-r4a-r2 789095424 1 1))
                (cons '(v-add h8 28 0 0)) (cons '(v-add h8 28 28 0)) (cons '(v-add h8 28 28 1))
-               (cons (list 'add-i 14 r0 1)) (cons (list 'add-i 15 r1 1))
-               (cons '(ldr-d 0 14 0)) (cons '(ldr-d 1 15 0))
-               (cons (xa-r4a-r2 789095424 0 0)) (cons (xa-r4a-r2 789095424 1 1))
-               (cons '(v-add h8 29 0 0)) (cons '(v-add h8 29 29 0)) (cons '(v-add h8 29 29 1))
                (cons (list 'add-i 14 r0 2)) (cons (list 'add-i 15 r1 2))
                (cons '(ldr-d 0 14 0)) (cons '(ldr-d 1 15 0))
                (cons (xa-r4a-r2 789095424 0 0)) (cons (xa-r4a-r2 789095424 1 1))
                (cons '(v-add h8 30 0 0)) (cons '(v-add h8 30 30 0)) (cons '(v-add h8 30 30 1))
+               (cons '(v-ext 29 28 30 2)) (cons '(raw-u32 1847486429))
                ;; v31 = 3*d_M + 8; even = (v31 + d_L) >> 4 -> v28; odd = (v31 + d_R - (sub128?1:0)) >> 4 -> v30!
                ;; (JPEG IJG h2v2_fancy_upsample uses bias 8 for even, 7 for odd; VP8 uses bias 8 for both!)
                (cons '(v-add h8 31 29 29)) (cons '(v-add h8 31 31 29)) (cons '(v-add h8 31 31 27))
@@ -377,6 +375,26 @@
                      (cons '(v-add s4 16 16 2)) (cons '(v-add s4 16 16 18))
                      (cons (xa-r4a-r2 1329202176 16 16)) (cons (xa-r4a-r2 nop 30 16)))))))
     (funcall half (funcall half acc nil) t)))
+
+;; Convert 8 pixels (vy/vu/vv in 8h) -> R/G/B u8 directly into v16/v17/v18 (lo8 if !is-hi, hi8 if is-hi) via 8-wide 16-bit sqdmulh.8h!
+;; Bit-exact across all 256^3 (Y,U,V) triples. Hoisted 8h: v20=19077, v21=26149, v22=6419, v23=13320, v24=282, v25=-14234, v26=8708, v2=-17685.
+(def- xa-r5a-vp8-yuv8-h8 (vy vu vv is-hi acc)
+  (let ((qop (if is-hi 1847666688 773924864)))
+    (->> acc
+      (cons (xa-r4a-r2 1326928896 28 vy)) (cons (xa-r4a-r2 1326928896 29 vu)) (cons (xa-r4a-r2 1326928896 30 vv))
+      (cons (xa-r4a-r3 1314960384 28 28 20))
+      ;; R = ((ym - 14234) + ((26149*v)>>8)) >> 6 (order avoids s16 wrap; exact in [-14234..30814]!)
+      (cons (xa-r4a-r3 1314960384 31 30 21))
+      (cons '(v-add h8 3 28 25)) (cons '(v-add h8 31 3 31))
+      (cons (xa-r4a-r2 1327105024 31 31)) (cons (xa-r4a-r2 qop 16 31))
+      ;; G = (ym - ((6419*u)>>8) - ((13320*v)>>8) + 8708) >> 6 (exact in [-19660..27710]!)
+      (cons (xa-r4a-r3 1314960384 31 29 22)) (cons (xa-r4a-r3 1314960384 3 30 23))
+      (cons '(v-sub h8 31 28 31)) (cons '(v-sub h8 31 31 3)) (cons '(v-add h8 31 31 26))
+      (cons (xa-r4a-r2 1327105024 31 31)) (cons (xa-r4a-r2 qop 17 31))
+      ;; B = sat16((ym - 17685 + ((282*u)>>8)) + (u<<7)) >> 6 (sqadd saturation >= 32767 -> >>6 >= 511 -> sqxtun 255!)
+      (cons (xa-r4a-r3 1314960384 31 29 24))
+      (cons '(v-add h8 3 28 2)) (cons '(v-add h8 31 3 31)) (cons (xa-r4a-r3 1314917376 31 31 29))
+      (cons (xa-r4a-r2 1327105024 31 31)) (cons (xa-r4a-r2 qop 18 31)))))
 
 ;; Emit AArch64 NEON `flt 10` color kernels: bpp=11/12 (JPEG 4:2:0 RGB24 st3.16b) & bpp=14/15 (VP8 fancy RGBA32 st4.16b)!
 ;; bpp=12/14 accept a 32B pointer descriptor pp={u0p, u1p, v0p, v1p} for direct zero-copy planar I420 conversion!
@@ -443,11 +461,16 @@
     (cons '(add-r 10 3 14)) (cons '(add-r 11 9 14))
     (cons '(lbl ".Lr5a_vfpgo"))
     (cons '(add-i 1 1 8)) (cons '(add-i 2 2 2)) (cons '(mov-rr 12 6))
-    ;; Hoist VP8 BT.601 constants: v20=19077, v21=26149, v22=6419, v23=13320, v24=33050, v25=-14234, v26=8708, v27=8(8h), v19=255(16b).
-    (xa-r5a-dup-s4-full 20 19077) (xa-r5a-dup-s4-full 21 26149) (xa-r5a-dup-s4-full 22 6419)
-    (xa-r5a-dup-s4-full 23 13320) (xa-r5a-dup-s4-full 24 33050) (xa-r5a-dup-s4-full 25 -14234)
-    (xa-r5a-dup-s4-full 26 8708)
-    (cons '(movz 14 8 0)) (cons (xa-r4a-r2 1308756992 27 14))
+    ;; Hoist 16-bit VP8 BT.601 constants in 8h: v20=19077, v21=26149, v22=6419, v23=13320, v24=282, v25=-14234, v26=8708, v2=-17685, v27=8, v19=255(16b).
+    (cons '(movz 14 19077 0)) (cons '(v-dup-gpr h8 20 14))
+    (cons '(movz 14 26149 0)) (cons '(v-dup-gpr h8 21 14))
+    (cons '(movz 14 6419 0)) (cons '(v-dup-gpr h8 22 14))
+    (cons '(movz 14 13320 0)) (cons '(v-dup-gpr h8 23 14))
+    (cons '(movz 14 282 0)) (cons '(v-dup-gpr h8 24 14))
+    (cons '(movz 14 51302 0)) (cons '(v-dup-gpr h8 25 14))
+    (cons '(movz 14 8708 0)) (cons '(v-dup-gpr h8 26 14))
+    (cons '(movz 14 47851 0)) (cons '(v-dup-gpr h8 2 14))
+    (cons '(movz 14 8 0)) (cons '(v-dup-gpr h8 27 14))
     (cons '(raw-u32 1325918195))
     (cons '(lbl ".Lr5a_vflp"))
     (cons '(cmp-i 7 3)) (cons '(bcond "eq" ".Lr5a_vfnr"))
@@ -460,14 +483,8 @@
     (cons (xa-r4a-r2 1862837248 7 6)) (cons (xa-r4a-r2 789095424 6 6))
     (cons '(lbl ".Lr5a_vfcv"))
     (cons (xa-r4a-r2 1019282432 0 2)) (cons (xa-r4a-r2 1862837248 1 0)) (cons (xa-r4a-r2 789095424 0 0))
-    ;; Note: v18 temporarily holds -17685 during vp8-yuv8, then receives B.16b before st4!
-    (xa-r5a-dup-s4-full 18 -17685)
-    (xa-r5a-vp8-yuv8 0 4 6)
-    ;; Save lo8 R/G/B into dead v0/v4/v6 (preserving live hi8 inputs v1=Y, v5=U, v7=V!).
-    (cons '(v-mov 0 28)) (cons '(v-mov 4 29)) (cons '(v-mov 6 30))
-    (xa-r5a-vp8-yuv8 1 5 7)
-    (cons (xa-r4a-r2 773924864 16 0)) (cons (xa-r4a-r2 773924864 17 4)) (cons (xa-r4a-r2 773924864 18 6))
-    (cons (xa-r4a-r2 1847666688 16 28)) (cons (xa-r4a-r2 1847666688 17 29)) (cons (xa-r4a-r2 1847666688 18 30))
+    (xa-r5a-vp8-yuv8-h8 0 4 6 nil)
+    (xa-r5a-vp8-yuv8-h8 1 5 7 t)
     ;; Store 16 interleaved RGBA32 pixels (64B, post-inc x1 by 64!) in ONE instruction!
     (cons '(raw-u32 1285488688))
     (cons '(add-i 3 3 8)) (cons '(add-i 9 9 8)) (cons '(add-i 10 10 8)) (cons '(add-i 11 11 8))
