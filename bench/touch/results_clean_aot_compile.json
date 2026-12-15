@@ -2,25 +2,26 @@
   "schema": "alien.touch.clean_aot_compile_bench.v1",
   "benchmark_script": "bench/touch/bench_clean_aot_compile.aln",
   "methodology": {
-    "cold_process": "Every trial runs via a fresh process (execve) after deleting all output objects, binaries, jars, dex files, and Gradle app/build + .gradle directories. Zero hot reload, zero compiler daemon, zero incremental build cache.",
+    "cold_process": "Archived snapshot. Commands launch new compiler processes with build outputs deleted before each trial. OS and dependency caches remain warm. The archived Gradle runs did not explicitly disable the Kotlin daemon.",
     "linux_perf_stat": "Hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u) are measured in a dedicated pass directly around each compiler argv (summed across pipeline steps with zero shell wrapper) so wall-time runs incur zero perf overhead.",
-    "stripped_sizes_no_demo_assets": "All real-app and workload binary sizes exclude bundled demo assets (photos/avatars). Linux ELF executables are stripped with strip -s and .text sums all ELF .text sections via /usr/bin/size -A; Apple Silicon iphoneos ARM64 Mach-O release executables are built with production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (0 VM/reload symbols verified pre-strip via xcrun nm -U), stripped with strip -x, and measured for raw bytes, __TEXT/__text (xcrun size -m), and gzip -9 on the exact same stripped artifact.",
+    "stripped_sizes_no_demo_assets": "Real-app and workload sizes exclude bundled demo assets. Linux ELF executables use strip -s and sum all .text sections via /usr/bin/size -A. The archived iOS release executables use strip -x and xcrun size -m for __TEXT,__text. The archived iOS zero-VM test checked a separate ARM64 -Os link, not the measured artifacts, so it is not a verified result in this dataset. New runs use gzip -9 -n; archived file-based measurements include filename metadata.",
     "comparator_scope_notes": {
-      "pulse_feed": "Scope-matched across Alien Direct ARM64 AOT, C11 lowered, generated SwiftUI/Compose, handwritten PulseFeedApp.swift (SwiftUI), and handwritten PulseFeedComposeActivity.kt (Jetpack Compose under identical AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, R8, JDK 21).",
-      "alienpic": "examples/alienpic/alienpic.aln is a full 42-function multi-screen app (feed, search, comments sheet, profile, dark/light theme, 10K lazy list, zero demo assets); handwritten AlienPicComposeActivity.kt is a compact single-screen 112-LOC Compose feed+zoom+filter comparator compiled under the exact same Gradle/BOM/minSdk 26/R8 config.",
+      "pulse_feed": "Same public app source for generated backends. Handwritten SwiftUI and Compose comparators implement the same 10K feed scenario. Object-only rows are not linked executable or APK builds.",
+      "alienpic": "examples/alienpic/alienpic.aln is the full multi-screen app. The handwritten AlienPicComposeActivity.kt is a compact single-screen feed with zoom and filtering under matching Gradle, BOM, minSdk and R8 settings, not a full feature-parity port.",
       "ios_runtime_boundary": "Alien Direct ARM64 AOT and C11 iOS executables statically bundle the self-contained cross-platform C11 layout/reconciler/animation engine and UIKit host bridge inside the Mach-O binary, whereas handwritten SwiftUI dynamically links OS-resident SwiftUI.framework."
     },
-    "reproduce_commands": {
-      "linux_wall": "./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode linux --skip-gradle --out /tmp/clean_linux.json",
-      "linux_perf_and_elf_sizes": "./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode linux-perf --out /tmp/clean_linux_perf.json",
-      "linux_android_gradle_r8": "./build/alien-run --lib-dir lib bench/touch/bench_clean_aot_compile.aln --mode linux-gradle --out /tmp/clean_linux_gradle.json",
-      "macos_ios_arm64": "./bench_clean_aot_compile --mode macos-ios --bin-dir <arm64-bins> --out /tmp/clean_macos.json"
-    },
+    "reproduce_current_runner": "See bench/touch/README.md for tool preflight, JDK 21 setup, and commands. The current runner measures an updated configuration, not an exact reproduction of these archived rows.",
     "notes": [
-      "Linux x86-64 wall-time runs were captured during a quiet-load window against the full 9-file C11 oracle engine; load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c).",
-      "Android Gradle Compose wall and perf stat runs all use identical AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, JDK 21, and R8 flags (--no-daemon --no-build-cache --offline, purging app/build and .gradle before every trial).",
-      "Apple Silicon macOS iphoneos ARM64 runs measure wall time, pre-strip zero-VM symbol audit (xcrun nm -U), raw bytes, __TEXT/__text (xcrun size -m), and gzip -9 on the exact same stripped Mach-O artifact. Identical 65,817 B AlienPic ios-arm64.o files differ by ~62 B in gzip9_bytes between GNU gzip on Linux (27,353 B) and zlib-based BSD gzip on macOS (27,291 B)."
+      "Linux x86-64 wall-time runs were captured during a quiet-load window against the full 9-file C11 oracle engine. Separately measured hardware retired instructions and stripped ELF release sizes used production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c).",
+      "Archived Gradle Compose runs use matching AGP 8.7.3, Kotlin 2.1.21, Compose BOM 2025.02.00, minSdk 26, JDK 21, and R8 flags. Kotlin compilation was not forced in-process, so complete cold counter coverage is not established. The current runner uses in-process Kotlin and disables incrementality.",
+      "Archived iOS release timings include strip -x. The current runner verifies the exact final AOT-only release links and strips after timing. The archived Apple and Linux measurements used different gzip implementations; even identical input files may compress differently.",
+      "Sample-statistic bounds: with n <= 15, nearest-rank p95 equals the observed maximum; for archived n=3 Gradle wall rows, iqr_us equals the full sample range; for archived n=2 Gradle perf rows, insns_u_median is the arithmetic mean of 2 runs."
     ]
+  },
+  "source_line_counts": {
+    "method": "Physical lines including comments and blank lines. Includes generated runtime and entry point sources; excludes build manifests and assets. Counts generated source volume, not code a developer has to write.",
+    "alienpic": {"alien": 737, "swiftui": 10095, "compose": 10703, "swiftui_plus_compose": 20798},
+    "pulse_feed": {"alien": 16, "swiftui": 6563, "compose": 6920, "swiftui_plus_compose": 13483}
   },
   "linux_x86_64": {
     "platform": "linux-x86_64",
@@ -2254,12 +2255,11 @@
       "swiftc": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)",
       "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)"
     },
-    "methodology": "Cold-process clean AOT compilation on Apple Silicon macOS targeting arm64-apple-ios17.0 (iphoneos SDK). Every trial deletes all output objects and binaries before timing; zero hot reload, zero compiler daemon, zero incremental cache. Release Alien and C11 builds use production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (omitting am_reload.c, verified 0 VM/reload symbols pre-strip via xcrun nm) and strip -x; raw, __TEXT/__text (xcrun size -m), and gzip -9 sizes are measured on the exact same stripped Mach-O executable (excluding demo assets).",
+    "methodology": "Archived cold-process iOS device build on Apple Silicon. Alien and C11 release configurations use -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY and -Wl,-dead_strip. The release timing includes strip -x; the exact sized binaries were not verified by a fail-closed symbol audit.",
     "workloads": [
       {
         "workload": "alienpic",
         "source": "examples/alienpic/alienpic.aln",
-        "zero_vm_symbols_audit": "PASS",
         "compile_wall_us": {
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
@@ -2408,7 +2408,6 @@
       {
         "workload": "pulse_feed",
         "source": "examples/touch/pulse_feed.aln",
-        "zero_vm_symbols_audit": "PASS",
         "compile_wall_us": {
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
@@ -2557,7 +2556,6 @@
       {
         "workload": "w1_flex500",
         "source": "bench/touch/workloads/w1_flex500.aln",
-        "zero_vm_symbols_audit": "PASS",
         "compile_wall_us": {
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
@@ -2674,7 +2672,6 @@
       {
         "workload": "w2_diff1k",
         "source": "bench/touch/workloads/w2_diff1k.aln",
-        "zero_vm_symbols_audit": "PASS",
         "compile_wall_us": {
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
@@ -2791,7 +2788,6 @@
       {
         "workload": "w3_lazy10k",
         "source": "bench/touch/workloads/w3_lazy10k.aln",
-        "zero_vm_symbols_audit": "PASS",
         "compile_wall_us": {
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
@@ -2908,7 +2904,6 @@
       {
         "workload": "w4_bump10k",
         "source": "bench/touch/workloads/w4_bump10k.aln",
-        "zero_vm_symbols_audit": "PASS",
         "compile_wall_us": {
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
@@ -3025,7 +3020,6 @@
       {
         "workload": "w5_chat60",
         "source": "bench/touch/workloads/w5_chat60.aln",
-        "zero_vm_symbols_audit": "PASS",
         "compile_wall_us": {
           "alien_direct_arm64_ios_obj": {
             "runs": 15,
