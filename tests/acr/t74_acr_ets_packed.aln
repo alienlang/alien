@@ -1035,6 +1035,24 @@
       (fx< (fx/ (fx- (sys-time-ns) s0) 1000000) 1500))
     1))
 
+;; Regression: wheel-cancel/schedule/accessors ignore unallocated and OOB nids without freelist corruption or crash.
+(def- test-wheel-unalloc-and-oob-guard () -> i64
+  (let* (((w0 !i64-vec) (wh/wheel-new 0 16))
+         ((w1 !i64-vec) (wh/wheel-cancel w0 0))
+         ((w2 !i64-vec) (wh/wheel-schedule w1 -1 10 5))
+         (n1 (wh/wheel-ret0 w2))
+         ((w3 !i64-vec) (wh/wheel-schedule w2 -1 20 6))
+         (n2 (wh/wheel-ret0 w3))
+         ((w4 !i64-vec) (wh/wheel-schedule w3 999 30 7))
+         (n3 (wh/wheel-ret0 w4))
+         (e999 (wh/wheel-node-exp w4 999))
+         (h999 (wh/wheel-node-ht w4 999))
+         ((w5 !i64-vec) (wh/wheel-set-ht w4 999 1))
+         ((w6 !i64-vec) (wh/wheel-cancel w5 999)))
+    (check "wheel-cancel(0) on empty wheel does not double-alloc nid 0" (and (fx= n1 0) (fx= n2 1) (fx= n3 2)))
+    (check "wheel OOB nid accessors and mutators fail safe" (and (fx= e999 0) (fx= h999 -1) (fx= (wh/wheel-live w6) 3)))
+    2))
+
 ;; Run all phases (pure StrTab, I64Tab, Wheel oracle, live ACR, and audit regressions) and print PASS.
 (def xa-cli-main () -> i64 (!io !actors)
   (let* ((p1a (test-str-wrap-collisions))
@@ -1046,7 +1064,9 @@
          (p3b (test-simultaneous-colliding-expiry))
          (p3c (fuzz-wheel-oracle (wh/wheel-new 0 16) (map) (map) 0 0 4000 555123456))
          (p4 (test-live-acr))
-         (p5 (fx+ (test-audit-regressions) (fx+ (test-wheel-edge-regressions) (test-ets-concurrent-drop-fast-fail)))))
+         (p5 (fx+ (test-audit-regressions)
+                  (fx+ (test-wheel-edge-regressions)
+                       (fx+ (test-ets-concurrent-drop-fast-fail) (test-wheel-unalloc-and-oob-guard))))))
     (print (cat "PASS t74_acr_ets_packed: str_fuzz=" (str p1b)
                 " i64_fuzz=" (str p2b)
                 " wheel_oracle=" (str p3c)

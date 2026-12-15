@@ -776,6 +776,25 @@
                    (and (not (has-p out "SECRET-QUEUED-BEFORE-REVOKE")) (not (has-p out "event: mvc-op"))))
                  (chk "a3-m2: generic SSE writer exited cleanly" (equal done t)))))))))
 
+;; Regression: 61-bit wraparound guards on stream-grant-make, stream-broker-start caps, and max-seq watermark sweep.
+(def- test-wrap-bounds () -> bool (!io !actors !try)
+  (let* ((g-ov (ms/stream-grant-make "0123456789abcdef" 1 1 "sid1" "ch1" 0 1152921504606846975 30))
+         (g-neg (ms/stream-grant-make "0123456789abcdef" 1 1 "sid1" "ch1" 0 -1 30))
+         (brk (ms/stream-broker-start 10 288230376151711744))
+         (mint-ok (match (ms/stream-grant-make "0123456789abcdef" 1 1 "sid1" "ch1" 0 100 30)
+                    ((res/Ok g) (ms/stream-grant-mint brk g 100))
+                    ((res/Err _) nil)))
+         (_sw (ms/stream-broker-sweep-watermark brk "ch1" 1152921504606846975))
+         (inf (ms/stream-broker-info brk "ch1" 0))
+         (_st (ms/stream-broker-stop brk)))
+    (and (chk "wrap: stream-grant-make rejects 61-bit overflow and negative now-u"
+           (and (match g-ov ((res/Err _) t) (_ nil)) (match g-neg ((res/Err _) t) (_ nil))))
+         (chk "wrap: stream-broker-start clamps max-global=2^58 so mint succeeds" mint-ok)
+         (chk "wrap: sweep at 2^60-1 preserves empty-ring oldest > newest"
+           (and (not (null inf))
+                (fx= (ms/streaminfo-broker-seq inf) 1152921504606846975)
+                (fx> (ms/streaminfo-ring-oldest inf) (ms/streaminfo-ring-newest inf)))))))
+
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-headers)
            (test-query)
@@ -788,6 +807,7 @@
            (test-revoke)
            (test-grants-caps)
            (test-live-sse)
-           (test-revoke-priority-ack))
+           (test-revoke-priority-ack)
+           (test-wrap-bounds))
     (progn (print "ALL MVC STREAM TESTS PASSED!") 42)
     1))
