@@ -1,24 +1,25 @@
-# Perf & compile-time guard CI (bench/perf_guard/README.md, `make check-perf-guard`).
+# Perf & compile-time guard v3.0 CI (bench/perf_guard/README.md, `make check-perf-guard`).
 #
 # Ready-to-copy GitHub Actions workflow. It lives under tools/ci/ because the repository automation token lacks the
 # `workflow` scope; to enable it, copy this file to .github/workflows/perf-guard.yml and push it with a token (or a
 # maintainer account) that has the `workflow` scope.
 #
-# Hosted runners usually expose no hardware counters to the guest, so `perf stat -e instructions:u` is unavailable
-# there and the runner CPU has no budget profile: the job then enforces every host-independent size budget (compiler
-# binary, hand-written src/ lines, fixed compiler outputs), fails on any compile or program error, and reports the
-# instruction and wall metrics as NEW without failing on shared-runner noise. A self-hosted runner with working perf
-# counters and a budget profile in bench/perf_guard/budgets.json enforces every budget when run with
-# PERF_GUARD_ARGS="--require-profile" (which also fails on a missing profile, a skipped measurement or lost counters).
-# The JSON report is uploaded as a build artifact.
+# Hosted runners usually expose no hardware PMU counters to the guest, so `perf stat` counters are unavailable there
+# and the runner CPU has no budget profile: the jobs still enforce every host-independent size budget (ELF64,
+# Mach-O64, COFF/PE64, Wasm32 sections, isolated single-codec tree-shaking, compiler binary, source line caps),
+# Valgrind Cachegrind copy-volume checks when valgrind is installed, real /proc/self RSS scenarios, and all zero-budget
+# invariants. Self-hosted runners with working hardware PMU counters and a profile in bench/perf_guard/budgets.json
+# enforce every metric with `--strict-profile`.
 
-name: Perf Guard
+name: Perf Guard v3
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '0 7 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -29,8 +30,69 @@ permissions:
   contents: read
 
 jobs:
-  perf-guard:
-    name: Perf & compile-time guard (full)
+  perf-guard-quick:
+    name: Perf Guard v3 (quick PR gate)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential util-linux valgrind
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common || true
+          command -v perf && perf stat -e instructions:u true || echo "perf counters unavailable on this runner"
+
+      - name: Cold bootstrap (Stage-0 C VM to Stage-2 == Stage-3)
+        run: make bootstrap
+
+      - name: Build tools
+        run: NO_RENDER=1 make tools
+
+      - name: Perf guard quick
+        run: make check-perf-guard-quick PERF_GUARD_ARGS="--allow-unbudgeted --json-out perf-guard-quick.json"
+
+      - name: Upload quick report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: perf-guard-quick-report
+          path: perf-guard-quick.json
+          if-no-files-found: ignore
+
+  perf-guard-budget-diff:
+    name: Perf Guard v3 (budget tamper check)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout with main history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential
+
+      - name: Cold bootstrap and build runner
+        run: |
+          make bootstrap
+          NO_RENDER=1 make build/alien-run
+
+      - name: Verify budgets.json did not silently weaken against origin/main
+        run: ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --check-budget-diff origin/main
+
+  perf-guard-full:
+    name: Perf Guard v3 (full + heavy main/nightly gate)
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -39,12 +101,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install host tools (C compiler for bootstrap and the leaf C-ABI driver, perf when the kernel allows it)
+      - name: Install host tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential util-linux
+          sudo apt-get install -y -qq build-essential util-linux valgrind
           sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common || true
-          command -v perf && perf stat -e instructions:u true || echo "perf instructions:u unavailable on this runner"
+          command -v perf && perf stat -e instructions:u true || echo "perf counters unavailable on this runner"
 
       - name: Cold bootstrap (Stage-0 C VM to Stage-2 == Stage-3)
         run: make bootstrap
@@ -52,13 +114,13 @@ jobs:
       - name: Build tools
         run: NO_RENDER=1 make tools
 
-      - name: Perf guard (full)
-        run: make check-perf-guard PERF_GUARD_ARGS="--json-out perf-guard-report.json"
+      - name: Perf guard full + heavy
+        run: make check-perf-guard PERF_GUARD_ARGS="--allow-unbudgeted --json-out perf-guard-full.json"
 
-      - name: Upload report
+      - name: Upload full report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: perf-guard-report
-          path: perf-guard-report.json
+          name: perf-guard-full-report
+          path: perf-guard-full.json
           if-no-files-found: ignore

@@ -1,0 +1,80 @@
+#!/usr/bin/env alien-run
+;;; bench/perf_guard/scicomp.aln -- Fixed SciComp runtime workload for the perf guard (tools/scripts/check_perf_guard.aln).
+;;; Exercises lib/sparse.aln (CSR 2D Poisson assembly, Jacobi-preconditioned CG, and reusable-buffer CSR SpMV).
+;;; Usage: scicomp [outer] [grid]
+;;; Runs 2 warmup rounds plus `outer` measured rounds, checks every round against an exact known checksum,
+;;; and prints `RESULT scicomp median_us=<us> min_us=<us> check=<n> verify=OK|FAIL`.
+
+(import result :as r)
+(import sparse :as sp)
+
+;; Unwraps an Ok result or raises an error.
+(def- (unwrap a) ((res (r/Result a str))) -> a
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Runs k CSR SpMVs into a reusable unique output buffer, accumulating a lane checksum.
+(def- spmv-loop ((a sp/CsrMatrix) (x f64-vec) (y !f64-vec) (n i64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0)
+    acc
+    (let* (((y1 !f64-vec) (sp/csr-spmv-into a x y))
+           (v (if (fx= (f64-vec-len y1) n) (f64-vec-ref y1 (fxmod (fx* k 7919) n)) (error "spmv failed"))))
+      (spmv-loop a x y1 n (fx- k 1) (f64+ acc v)))))
+
+;; One SciComp round: Jacobi PCG on a grid x grid 2D Poisson matrix plus 20 CSR SpMVs; returns integer check or -1.
+(def- run-round ((a sp/CsrMatrix) (b f64-vec) (n i64)) -> i64
+  (let* ((sr (unwrap (sp/sparse-pcg a b (f64-vec-make 0 0.0) 'jacobi (sp/solve-opts 1.0e-10 0.0 5000 30))))
+         (iters (sp/solveresult-iterations sr))
+         (res (sp/solveresult-residual sr))
+         (x (sp/solveresult-x sr))
+         (xsum (f64-vec-sum x))
+         (sp-acc (spmv-loop a x (f64-vec-make n 0.0) n 20 0.0)))
+    (if (and (fx> iters 0) (f64< res 1.0e-7))
+      (fx+ (fx* iters 1000000) (int (f64+ (f64* (f64+ xsum sp-acc) 10.0) 0.5)))
+      -1)))
+
+;; Default Poisson grid side length (80x80 = 6,400 unknowns, ~5 ms per round).
+(def- default-grid () -> i64 80)
+
+;; Known checksum at the default grid size (-1 for non-default grids).
+(def- expected-check ((grid i64)) -> i64
+  (if (fx= grid 80) 181121156 -1))
+
+;; Times `outer` rounds in microseconds; returns timings and whether every check matched.
+(def- measure ((a sp/CsrMatrix) (b f64-vec) (n i64) (i i64) (outer i64) (ts i64-vec) (want i64) (ok bool))
+  -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (c (run-round a b n))
+           (t1 (sys-time-ns)))
+      (measure a b n (fx+ i 1) outer (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) want (and ok (fx= c want))))))
+
+;; Insertion sort of an i64-vec prefix for computing median and min.
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (sort-vec (insert-at v (fx- i 1) (i64-vec-ref v i)) (fx+ i 1) n)))
+
+;; Shifts larger elements right and places key in one insertion step.
+(def- insert-at ((v i64-vec) (j i64) (key i64)) -> i64-vec
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (insert-at (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (i64-vec-set v (fx+ j 1) key)))
+
+;; Entry point: builds the fixed Poisson matrix, runs warmups and measured rounds, and prints one RESULT line.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 5))
+         (grid (if (fx> (len args) 2) (int (at args 2)) (default-grid)))
+         (n (fx* grid grid))
+         (a (unwrap (sp/csr-poisson-2d grid grid)))
+         (b (f64-vec-make n 1.0))
+         (w1 (run-round a b n))
+         (w2 (run-round a b n))
+         (exp (expected-check grid))
+         (init-ok (and (fx>= w1 0) (fx= w1 w2) (or (fx< exp 0) (fx= w1 exp)))))
+    (bind (ts ok) (measure a b n 0 outer (i64-vec-make outer 0) w1 init-ok)
+      (let* ((sv (sort-vec ts 1 outer))
+             (med (i64-vec-ref sv (fx/ outer 2)))
+             (mn (i64-vec-ref sv 0)))
+        (print (cat "RESULT scicomp median_us=" (str med) " min_us=" (str mn) " check=" (str w1)
+                    " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))
