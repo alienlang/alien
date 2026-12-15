@@ -1636,7 +1636,7 @@
          (xav-a64-blk-reg-src imap (fx- i 1) (xav-i2 ins) (fx- rem 1) want-lbl))
         ((and want-lbl (eq op 'adr-lbl) (stringp (xav-i2 ins))) (xav-i2 ins))
         ((and (not want-lbl) (eq op 'movz) (fixnump (xav-i2 ins)) (fixnump (xav-i3 ins)))
-         (fxshl (xav-i2 ins) (fx* 16 (xav-i3 ins))))
+         (xav-a64-movw-k48 'movz (xav-i2 ins) (xav-i3 ins)))
         (t nil)))))
 
 ;; ---- AArch64 argument liveness (x0..x7 read on entry), for the declared arity of rt_alloc_clo ----
