@@ -552,8 +552,11 @@ def xa_air_r2us_b0_const_map(insts: list[Any], i: int, n: int, sm):
             (
                 al_bool((tail(ds) is None)) and
                 (
-                    al_bool(al_num_eq(xa_list_len(as_), 2)) and
-                    (al_bool((xa_air_inst_facts(ins) is None)) and al_bool((xa_air_inst_attrs(ins) is None)))
+                    al_equal(str(xa_air_v_param_type(head(ds))), "i64") and
+                    (
+                        al_bool(al_num_eq(xa_list_len(as_), 2)) and
+                        (al_bool((xa_air_inst_facts(ins) is None)) and al_bool((xa_air_inst_attrs(ins) is None)))
+                    )
                 )
             )
         )

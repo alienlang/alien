@@ -546,6 +546,7 @@ private fun xaAirR2usB0ConstMap(insts: List<Any?>, i: Long, n: Long, sm: Any?): 
         val `as` = xaAirInstArgs(ins)
         val one = (pairp(ds) &&
             ds.second == null &&
+            xaAirVParamType(ds.first).toString() == "i64" &&
             xaListLen(`as`) == 2L &&
             xaAirInstFacts(ins) == null &&
             xaAirInstAttrs(ins) == null)

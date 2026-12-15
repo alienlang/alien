@@ -2343,7 +2343,7 @@ function xaBeWasmTreeRecUses(vs, bi, ep, st) {
 
 /** True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing). */
 // local
-function xaBeWasmTreeMultievalP(op) {
+function xaBeWasmTreeMultievalP(op, dty) {
   return (
     al_equal(op, "v.fma") ||
     (
@@ -2352,7 +2352,22 @@ function xaBeWasmTreeMultievalP(op) {
         al_equal(op, "v.f16.narrow") ||
         (
           al_equal(op, "v.sdot") ||
-          (al_equal(op, "v.reduce") || (al_equal(op, "l.fmin") || al_equal(op, "l.fmax")))
+          (
+            al_equal(op, "v.reduce") ||
+            (
+              al_equal(op, "l.fmin") ||
+              (
+                al_equal(op, "l.fmax") ||
+                (
+                  (al_equal(op, "v.mul") && (pairp(dty) && al_equal(al_str(nth(1n, dty)), "i8"))) ||
+                  (
+                    (al_equal(op, "v.min") || al_equal(op, "v.max")) &&
+                    (pairp(dty) && al_equal(al_str(nth(1n, dty)), "i64"))
+                  )
+                )
+              )
+            )
+          )
         )
       )
     )
@@ -2367,16 +2382,17 @@ function xaBeWasmTreeScanInsts(insts, i, n, bi, ep, ust, dst) {
   } else {
     const ins = xaAirVInstAt(insts, i);
     const op = al_str(xaAirInstOp(ins));
+    const ds = xaAirInstDsts(ins);
+    const dty = (pairp(ds) ? xaAirVParamType(head(ds)) : null);
     const ep0 = (al_truthy(xaBeWasmTreePreBarrierP(op)) ? al_wrap((ep + 1n)) : ep);
     const avs = xaBeWasmOpsVars(xaAirInstArgs(ins), null);
     const ust0 = xaBeWasmTreeRecUses(avs, bi, ep0, ust);
-    const ust1 = (al_truthy(xaBeWasmTreeMultievalP(op)) ? xaBeWasmTreeRecUses(avs, bi, ep0, ust0) : ust0);
+    const ust1 = (al_truthy(xaBeWasmTreeMultievalP(op, dty)) ? xaBeWasmTreeRecUses(avs, bi, ep0, ust0) : ust0);
     const ep1 = (al_truthy(xaBeWasmTreeBarrierP(op)) ? al_wrap((ep0 + 1n)) : ep0);
-    const ds = xaAirInstDsts(ins);
     const dst1 = (
       (pairp(ds) &&
         (tail(ds) === null) &&
-        al_truthy(xaBeWasmTreeableInstP(op, xaAirVParamType(head(ds)))) &&
+        al_truthy(xaBeWasmTreeableInstP(op, dty)) &&
         (!(al_equal(op, "l.fix.word") &&
           (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") === null)) &&
           (!(al_truthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")))))))

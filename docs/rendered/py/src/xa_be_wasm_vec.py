@@ -2196,7 +2196,7 @@ def xa_be_wasm_tree_rec_uses(vs, bi, ep, st):
 
 # True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
 # local
-def xa_be_wasm_tree_multieval_p(op):
+def xa_be_wasm_tree_multieval_p(op, dty):
     return (
         al_equal(op, "v.fma") or
         (
@@ -2205,7 +2205,22 @@ def xa_be_wasm_tree_multieval_p(op):
                 al_equal(op, "v.f16.narrow") or
                 (
                     al_equal(op, "v.sdot") or
-                    (al_equal(op, "v.reduce") or (al_equal(op, "l.fmin") or al_equal(op, "l.fmax")))
+                    (
+                        al_equal(op, "v.reduce") or
+                        (
+                            al_equal(op, "l.fmin") or
+                            (
+                                al_equal(op, "l.fmax") or
+                                (
+                                    (al_equal(op, "v.mul") and (pairp(dty) and al_equal(str(nth(1, dty)), "i8"))) or
+                                    (
+                                        (al_equal(op, "v.min") or al_equal(op, "v.max")) and
+                                        (pairp(dty) and al_equal(str(nth(1, dty)), "i64"))
+                                    )
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -2219,16 +2234,17 @@ def xa_be_wasm_tree_scan_insts(insts, i, n, bi, ep, ust, dst):
     else:
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        dty = (xa_air_v_param_type(head(ds)) if pairp(ds) else None)
         ep0 = (al_wrap((ep + 1)) if al_truthy(xa_be_wasm_tree_pre_barrier_p(op)) else ep)
         avs = xa_be_wasm_ops_vars(xa_air_inst_args(ins), None)
         ust0 = xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust)
         ust1 = (
             xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust0)
-            if al_truthy(xa_be_wasm_tree_multieval_p(op))
+            if al_truthy(xa_be_wasm_tree_multieval_p(op, dty))
             else ust0
         )
         ep1 = (al_wrap((ep0 + 1)) if al_truthy(xa_be_wasm_tree_barrier_p(op)) else ep0)
-        ds = xa_air_inst_dsts(ins)
         dst1 = (
             (
                 lambda nm:
@@ -2236,7 +2252,7 @@ def xa_be_wasm_tree_scan_insts(insts, i, n, bi, ep, ust, dst):
             )(xa_air_v_dst_name(head(ds)))
             if (pairp(ds) and
                 (tail(ds) is None) and
-                al_truthy(xa_be_wasm_treeable_inst_p(op, xa_air_v_param_type(head(ds)))) and
+                al_truthy(xa_be_wasm_treeable_inst_p(op, dty)) and
                 (not (al_equal(op, "l.fix.word") and
                     (not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0") is None)) and
                     (not al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))))))
