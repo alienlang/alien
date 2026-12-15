@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 199 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 201 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -225,6 +225,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -1384,6 +1390,31 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return int64_t{0};
   } else {
     return al_at(tbl, p0);
+  }
+}
+
+/// Parses unsigned decimal digits starting at `i` in `tbl` until space; zero-alloc helper for `xa-kv-uint`.
+// local
+[[nodiscard]] int64_t xa_kv_uint_loop(auto tbl, int64_t i, int64_t acc) {
+  const auto c = al_at(tbl, i);
+  if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+    return xa_kv_uint_loop(
+      tbl,
+      al_fx_add(i, int64_t{1}),
+      al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48}))
+    );
+  } else {
+    return acc;
+  }
+}
+
+/// Zero-allocation flat-table unsigned-integer lookup (`" k:N "` entries); returns `-1` if absent.
+[[nodiscard]] int64_t xa_kv_uint(auto k, auto tbl) {
+  const auto p0 = xa_kv_pos(k, tbl);
+  if (p0 < int64_t{0}) {
+    return int64_t{-1};
+  } else {
+    return xa_kv_uint_loop(tbl, p0, int64_t{0});
   }
 }
 

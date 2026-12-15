@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 199 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1064,6 +1064,27 @@ func xaKvCode(k any, tbl any) int64 {
 		return 0
 	} else {
 		return alAt(tbl, p0)
+	}
+}
+
+// Parses unsigned decimal digits starting at `i` in `tbl` until space; zero-alloc helper for `xa-kv-uint`.
+// local
+func xaKvUintLoop(tbl any, i int64, acc int64) int64 {
+	c := alAt(tbl, i)
+	if ((c >= 48) && (c <= 57)) {
+		return xaKvUintLoop(tbl, alWrap((i + 1)), alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+	} else {
+		return acc
+	}
+}
+
+// Zero-allocation flat-table unsigned-integer lookup (`" k:N "` entries); returns `-1` if absent.
+func xaKvUint(k any, tbl any) int64 {
+	p0 := xaKvPos(k, tbl)
+	if (p0 < 0) {
+		return -1
+	} else {
+		return xaKvUintLoop(tbl, p0, 0)
 	}
 }
 
