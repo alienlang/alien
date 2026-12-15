@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 103 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1518,6 +1518,134 @@ def xa_be_a64_simd_lane_loop(opstr, idx, lanes, tmp0, tmp1, tmp2, t0, st):
     else:
         return xa_be_a64_simd_lane_loop(opstr, al_wrap((idx + 1)), lanes, tmp0, tmp1, tmp2, t0, xa_be_a64_simd_lane_step(opstr, al_wrap((idx * 8)), tmp0, tmp1, tmp2, t0, st))
 
+# Unroll 8-byte paired-lane emulation for `v.umulhs` and `v.shl` (`k > 0`) across `i32` lanes `idx..lanes-1`.
+# local
+def xa_be_a64_v_i32_ext_loop(um_p, k, idx, lanes, tmp0, tmp1, t0, t1, st):
+    if (idx >= lanes):
+        return st
+    else:
+        off = al_wrap((idx * 4))
+        d_a = al_wrap((tmp0 + off))
+        s1 = (
+            (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    (
+                                                        lambda __th_6:
+                                                            (
+                                                                lambda __th_7:
+                                                                    (
+                                                                        lambda __th_8:
+                                                                            (
+                                                                                lambda __th_9:
+                                                                                    (
+                                                                                        lambda __th_10:
+                                                                                            (
+                                                                                                lambda __th_11:
+                                                                                                    xa_be_a64_emit([sym("orr-r-lsl"), 16, 16, t0, 32], __th_11)
+                                                                                            )(xa_be_a64_emit([sym("ubfm"), t0, t0, al_wrap((32 + k)), 63], __th_10))
+                                                                                    )(xa_be_a64_emit([sym("mul"), t0, t0, t1], __th_9))
+                                                                            )(xa_be_a64_emit([sym("ubfm"), t1, t1, 32, 63], __th_8))
+                                                                    )(xa_be_a64_emit([sym("ubfm"), t0, t0, 32, 63], __th_7))
+                                                            )(xa_be_a64_emit([sym("ubfm"), 16, 16, al_wrap((32 + k)), 63], __th_6))
+                                                    )(xa_be_a64_emit([sym("mul"), 16, 16, 17], __th_5))
+                                            )(xa_be_a64_emit([sym("ubfm"), 17, t1, 0, 31], __th_4))
+                                    )(xa_be_a64_emit([sym("ubfm"), 16, t0, 0, 31], __th_3))
+                            )(xa_be_a64_emit_load_off(sym("x"), t1, 29, al_wrap((tmp1 + off)), 17, __th_2))
+                    )(xa_be_a64_emit_load_off(sym("x"), t0, 29, d_a, 17, __th_1))
+            )(st)
+            if al_truthy(um_p)
+            else (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    xa_be_a64_emit([sym("orr-r-lsl"), 16, 16, t0, 32], __th_5)
+                                            )(xa_be_a64_emit([sym("ubfm"), 16, 16, al_wrap((64 - k)), al_wrap((31 - k))], __th_4))
+                                    )(xa_be_a64_emit([sym("ubfm"), t0, t0, al_wrap((64 - k)), al_wrap((63 - k))], __th_3))
+                            )(xa_be_a64_emit([sym("ubfm"), t0, 16, 32, 63], __th_2))
+                    )(xa_be_a64_emit_load_off(sym("x"), 16, 29, d_a, 17, __th_1))
+            )(st)
+        )
+        return xa_be_a64_v_i32_ext_loop(um_p, k, al_wrap((idx + 2)), lanes, tmp0, tmp1, t0, t1, xa_be_a64_emit_store_off(sym("x"), 16, 29, d_a, 17, s1))
+
+# Lower `v.shr` (native NEON `ushr.4s`), `v.shl`, and `v.umulhs` on `(vec i32 4)`.
+# local
+def xa_be_a64_emit_v_i32_ext(opstr, d0_xloc, d0_ty, args, loc_map, vmap, fr, data_map, st):
+    um_p = al_equal(opstr, "v.umulhs")
+    op_a = nth(0, args)
+    k = xa_air_v_op_arg1(nth((2 if al_truthy(um_p) else 1), args))
+    if (al_equal(opstr, "v.shr") or (al_equal(opstr, "v.shl") and al_num_eq(k, 0))):
+        rd = xa_be_a64_v_dst_reg(d0_xloc, 30)
+        pa = xa_be_a64_v_src(op_a, 30, loc_map, vmap, fr, data_map, st)
+        s1 = (
+            (
+                tail(pa)
+                if al_num_eq(rd, head(pa))
+                else xa_be_a64_emit([sym("v-mov"), rd, head(pa)], tail(pa))
+            )
+            if al_num_eq(k, 0)
+            else xa_be_a64_emit([sym("v-ushr"), xa_be_a64_v_arr_of(d0_ty), rd, head(pa), k], tail(pa))
+        )
+        return xa_be_a64_v_put(d0_xloc, rd, fr, s1)
+    else:
+        lanes = nth(1, xa_be_x64_vec_info(d0_ty))
+        tmp0 = xa_be_a64_fr_tmp0(fr)
+        tmp1 = xa_be_a64_fr_tmp1(fr)
+        tmp2 = xa_be_a64_fr_tmp2(fr)
+        tmp3 = xa_be_a64_fr_tmp3(fr)
+        t0 = xa_be_a64_pick_gpr_temp(None)
+        t1 = xa_be_a64_pick_gpr_temp([t0])
+        s0 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp0, 17, __th_2)
+                )(xa_be_a64_load_op_fpr(op_a, 30, loc_map, vmap, fr, data_map, __th_1))
+        )(st)
+        s1 = (
+            s0
+            if (not al_truthy(um_p))
+            else (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    xa_be_a64_emit_store_off(sym("x"), t1, 29, tmp2, 17, __th_3)
+                            )(xa_be_a64_emit_store_off(sym("q"), 30, 29, tmp1, 17, __th_2))
+                    )(xa_be_a64_load_op_fpr(nth(1, args), 30, loc_map, vmap, fr, data_map, __th_1))
+            )(s0)
+        )
+        s2 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp3, 17, __th_3)
+                        )(xa_be_a64_v_i32_ext_loop(um_p, k, 0, lanes, tmp0, tmp1, t0, t1, __th_2))
+                )(xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp3, 17, __th_1))
+        )(s1)
+        s3 = (s2 if (not al_truthy(um_p)) else xa_be_a64_emit_load_off(sym("x"), t1, 29, tmp2, 17, s2))
+        dx = xa_be_a64_op_fpr_id(d0_xloc)
+        if (dx >= 0):
+            return xa_be_a64_emit_load_off(sym("q"), dx, 29, tmp0, 17, s3)
+        else:
+            return xa_be_a64_mov_xloc(d0_xloc, cons(sym("mem-simd"), tmp0), fr, s3)
+
 # Lower `v.mul`/`v.fma` on i64 lanes via staged scalar emulation in `tmp0..tmp2` (NEON lacks 64x64->64 `mul.2d`),
 # keeping every emitted instruction inside the post-emission A64 mnemonic whitelist.
 def xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, op_c, loc_map, vmap, fr, data_map, st):
@@ -2873,6 +3001,8 @@ def xa_be_a64_lower_inst_portable(ins, ipos, air_fn, ctx, st, opstr, c0):
             return xa_be_a64_emit_v_neon_un(sym("v-fsqrt"), xa_be_a64_v_arr_of(d0_ty), d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.sdot"):
             return xa_be_a64_emit_vsdot(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+        elif (al_equal(opstr, "v.umulhs") or al_equal(opstr, "v.shr") or al_equal(opstr, "v.shl")):
+            return xa_be_a64_emit_v_i32_ext(opstr, d0_xloc, d0_ty, args, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.f16.widen"):
             return xa_be_a64_emit_vf16_widen(d0_xloc, args, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.f16.narrow"):

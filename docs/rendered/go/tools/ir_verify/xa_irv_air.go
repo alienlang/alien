@@ -1731,6 +1731,9 @@ func xavAirOpRows() []any {
 		[]any{"v.and", 2, 2, nil},
 		[]any{"v.xor", 2, 2, nil},
 		[]any{"v.fma", 3, 3, nil},
+		[]any{"v.umulhs", 3, 3, nil},
+		[]any{"v.shr", 2, 2, nil},
+		[]any{"v.shl", 2, 2, nil},
 		[]any{"v.broadcast", 1, 2, nil},
 		[]any{"v.pack", 3, 3, nil},
 		[]any{"v.packh", 3, 3, nil},
@@ -3708,6 +3711,31 @@ func xavAirVTypingErr(dsts XaiStrPairList, op string, args any, valTy XaiStrStrM
 				return xavAirOpndInErr(xavAirNthOpnd(rem, 0), "vec", valTy, "v.widen operand")
 			},
 		)
+	} else if alEqual(op, "v.umulhs") {
+		k := xavAirNthOpnd(args, 2)
+		t0 := xavAirOpndTy(xavAirNthOpnd(args, 0), valTy)
+		t1 := xavAirOpndTy(xavAirNthOpnd(args, 1), valTy)
+		if (!(pairp(dsts) && (alTail(dsts) == nil) && (alEqual(d0, "vec:i32:4") || alEqual(d0, "vec:i32:8")))) {
+			return "v.umulhs requires one (vec i32 4|8) destination"
+		} else if (!(alEqual(t0, d0) && alEqual(t1, d0))) {
+			return "v.umulhs requires two operands matching its destination type"
+		} else if (!(alTruthy(xavAirIntImmP(k)) && (nth(1, k) >= 0) && (nth(1, k) <= 31))) {
+			return "v.umulhs expects immediate shift 0..31"
+		} else {
+			return nil
+		}
+	} else if (alEqual(op, "v.shr") || alEqual(op, "v.shl")) {
+		k := xavAirNthOpnd(args, 1)
+		t0 := xavAirOpndTy(xavAirNthOpnd(args, 0), valTy)
+		if (!(pairp(dsts) && (alTail(dsts) == nil) && (alEqual(d0, "vec:i32:4") || alEqual(d0, "vec:i32:8")))) {
+			return alCat(op, " requires one (vec i32 4|8) destination")
+		} else if (!(alEqual(t0, d0))) {
+			return alCat(op, " requires an operand matching its destination type")
+		} else if (!(alTruthy(xavAirIntImmP(k)) && (nth(1, k) >= 0) && (nth(1, k) <= 31))) {
+			return alCat(op, " expects immediate shift 0..31")
+		} else {
+			return nil
+		}
 	} else if alEqual(op, "v.movemask") {
 		return alOr(
 			xavAirDst1Err(dsts, "i64", op),

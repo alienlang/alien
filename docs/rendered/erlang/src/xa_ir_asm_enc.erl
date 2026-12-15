@@ -160,7 +160,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
         AlCase_27 when AlCase_27 =:= 106; AlCase_27 =:= 111; AlCase_27 =:= 121; AlCase_27 =:= 126; AlCase_27 =:= 127; AlCase_27 =:= 134 -> al_wrap((4 + xa_mem_tail_len(al_nth(2, Ins), al_nth(3, Ins))));
         AlCase_28 when AlCase_28 =:= 107; AlCase_28 =:= 122; AlCase_28 =:= 128 -> al_wrap((4 + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
         AlCase_29 when AlCase_29 =:= 108; AlCase_29 =:= 109; AlCase_29 =:= 110; AlCase_29 =:= 113; AlCase_29 =:= 123; AlCase_29 =:= 124; AlCase_29 =:= 125; AlCase_29 =:= 129; AlCase_29 =:= 130; AlCase_29 =:= 131; AlCase_29 =:= 132; AlCase_29 =:= 133; AlCase_29 =:= 161; AlCase_29 =:= 162 -> 5;
-        AlCase_30 when AlCase_30 =:= 112; AlCase_30 =:= 253; AlCase_30 =:= 254; AlCase_30 =:= 255; AlCase_30 =:= 257; AlCase_30 =:= 258; AlCase_30 =:= 264; AlCase_30 =:= 270 -> 6;
+        AlCase_30 when AlCase_30 =:= 112; AlCase_30 =:= 253; AlCase_30 =:= 254; AlCase_30 =:= 255; AlCase_30 =:= 257; AlCase_30 =:= 258; AlCase_30 =:= 264; AlCase_30 =:= 270; AlCase_30 =:= 274; AlCase_30 =:= 275; AlCase_30 =:= 276 -> 6;
         265 -> 7;
         120 -> al_wrap((2 + xa_idx_disp_tail_len(al_nth(2, Ins), xa_idx_disp(Ins))));
         140 -> case (al_nth(2, Ins) >= 4) of
@@ -190,7 +190,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 9;
             false -> 8
         end;
-        AlCase_32 when AlCase_32 =:= 164; AlCase_32 =:= 165; AlCase_32 =:= 166; AlCase_32 =:= 167; AlCase_32 =:= 172; AlCase_32 =:= 173; AlCase_32 =:= 174; AlCase_32 =:= 175; AlCase_32 =:= 176; AlCase_32 =:= 177; AlCase_32 =:= 178; AlCase_32 =:= 212; AlCase_32 =:= 213; AlCase_32 =:= 214; AlCase_32 =:= 249; AlCase_32 =:= 250; AlCase_32 =:= 251; AlCase_32 =:= 252; AlCase_32 =:= 256; AlCase_32 =:= 259; AlCase_32 =:= 260; AlCase_32 =:= 268; AlCase_32 =:= 269; AlCase_32 =:= 271; AlCase_32 =:= 272 -> 5;
+        AlCase_32 when AlCase_32 =:= 164; AlCase_32 =:= 165; AlCase_32 =:= 166; AlCase_32 =:= 167; AlCase_32 =:= 172; AlCase_32 =:= 173; AlCase_32 =:= 174; AlCase_32 =:= 175; AlCase_32 =:= 176; AlCase_32 =:= 177; AlCase_32 =:= 178; AlCase_32 =:= 212; AlCase_32 =:= 213; AlCase_32 =:= 214; AlCase_32 =:= 249; AlCase_32 =:= 250; AlCase_32 =:= 251; AlCase_32 =:= 252; AlCase_32 =:= 256; AlCase_32 =:= 259; AlCase_32 =:= 260; AlCase_32 =:= 268; AlCase_32 =:= 269; AlCase_32 =:= 271; AlCase_32 =:= 272; AlCase_32 =:= 273 -> 5;
         AlCase_33 when AlCase_33 =:= 169; AlCase_33 =:= 170; AlCase_33 =:= 198; AlCase_33 =:= 200; AlCase_33 =:= 202 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 4;
             false -> 3
@@ -895,7 +895,7 @@ xa_enc_inst_raw(Ins, Vaddr, Lbls, Acc) ->
             false -> case (((Op >= 249) andalso (Op =< 260)) orelse
                 (Op =:= 264) orelse
                 (Op =:= 265) orelse
-                ((Op >= 268) andalso (Op =< 272))) of
+                ((Op >= 268) andalso (Op =< 276))) of
                 true -> xa_enc_avx2_int_raw(Op, Ins, Acc);
                 false -> xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc)
             end
@@ -910,12 +910,12 @@ xa_chk_u1(N, What) ->
         false -> error(("Invalid 0..1 lane immediate in " ++ What ++ ": " ++ al_str(N)))
     end.
 
-%% Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272.
+%% Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276.
 xa_enc_avx2_int_raw(Op, Ins, Acc) ->
     D = xa_chk_reg16(al_nth(1, Ins), "avx2-int"),
     S = xa_chk_reg16(al_nth(2, Ins), "avx2-int"),
     case Op of
-        AlCase_1 when AlCase_1 =:= 249; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 252; AlCase_1 =:= 268; AlCase_1 =:= 269 -> xa_enc_vex_yyy_pp_raw(
+        AlCase_1 when AlCase_1 =:= 249; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 252; AlCase_1 =:= 268; AlCase_1 =:= 269; AlCase_1 =:= 273 -> xa_enc_vex_yyy_pp_raw(
             1,
             1,
             0,
@@ -925,6 +925,7 @@ xa_enc_avx2_int_raw(Op, Ins, Acc) ->
                 251 -> 244;
                 268 -> 100;
                 269 -> 102;
+                273 -> 250;
                 _ -> 108
             end,
             D,
@@ -932,60 +933,75 @@ xa_enc_avx2_int_raw(Op, Ins, Acc) ->
             xa_chk_reg16(al_nth(3, Ins), "avx2-int"),
             Acc
         );
-        AlCase_2 when AlCase_2 =:= 253; AlCase_2 =:= 254 -> B1 = xa_vex_b1(0, xa_reg_hi(S), 1),
-        B2 = xa_vex_b2_pp(0, D, 1, 1),
-        Mrm = xa_modrm(
-            3,
-            case (Op =:= 253) of
-                true -> 2;
-                false -> 6
-            end,
-            xa_reg_lo(S)
-        ),
-        Ib = xa_chk_u8(al_nth(3, Ins), "vpsrlq/vpsllq"),
-        al_cons(xa_pk6(196, B1, B2, 115, Mrm, Ib), Acc);
-        255 -> B1_1 = xa_vex_b1(xa_reg_hi(D), xa_reg_hi(S), 1),
-        B2_1 = xa_vex_b2_pp(0, 0, 1, 1),
-        Mrm_1 = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
-        Ib_1 = xa_chk_u8(al_nth(3, Ins), "vpshufd"),
-        al_cons(xa_pk6(196, B1_1, B2_1, 112, Mrm_1, Ib_1), Acc);
+        AlCase_2 when AlCase_2 =:= 253; AlCase_2 =:= 254; AlCase_2 =:= 274; AlCase_2 =:= 275 -> al_cons(xa_pk6(
+    196,
+    xa_vex_b1(0, xa_reg_hi(S), 1),
+    xa_vex_b2_pp(0, D, 1, 1),
+    case ((Op =:= 253) orelse (Op =:= 254)) of
+        true -> 115;
+        false -> 114
+    end,
+    xa_modrm(
+        3,
+        case ((Op =:= 253) orelse (Op =:= 274)) of
+            true -> 2;
+            false -> 6
+        end,
+        xa_reg_lo(S)
+    ),
+    xa_chk_u8(al_nth(3, Ins), "vpsrld/vpslld/vpsrlq/vpsllq")
+), Acc);
+        255 -> al_cons(xa_pk6(
+    196,
+    xa_vex_b1(xa_reg_hi(D), xa_reg_hi(S), 1),
+    xa_vex_b2_pp(0, 0, 1, 1),
+    112,
+    xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S)),
+    xa_chk_u8(al_nth(3, Ins), "vpshufd")
+), Acc);
         256 -> xa_enc_vex_yy_pp_raw(2, 1, 89, D, S, Acc);
         257 -> S2 = xa_chk_reg16(al_nth(3, Ins), "vinserti128"),
-        Ib_2 = xa_chk_u1(al_nth(4, Ins), "vinserti128"),
-        B1_2 = xa_vex_b1(xa_reg_hi(D), xa_reg_hi(S2), 3),
-        B2_2 = xa_vex_b2_pp(0, S, 1, 1),
-        Mrm_2 = xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S2)),
-        al_cons(xa_pk6(196, B1_2, B2_2, 56, Mrm_2, Ib_2), Acc);
-        258 -> Ib_3 = xa_chk_u1(al_nth(3, Ins), "vextracti128"),
-        B1_3 = xa_vex_b1(xa_reg_hi(S), xa_reg_hi(D), 3),
-        B2_3 = xa_vex_b2_pp(0, 0, 1, 1),
-        Mrm_3 = xa_modrm(3, xa_reg_lo(S), xa_reg_lo(D)),
-        al_cons(xa_pk6(196, B1_3, B2_3, 57, Mrm_3, Ib_3), Acc);
+        al_cons(xa_pk6(
+    196,
+    xa_vex_b1(xa_reg_hi(D), xa_reg_hi(S2), 3),
+    xa_vex_b2_pp(0, S, 1, 1),
+    56,
+    xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S2)),
+    xa_chk_u1(al_nth(4, Ins), "vinserti128")
+), Acc);
+        258 -> al_cons(xa_pk6(
+    196,
+    xa_vex_b1(xa_reg_hi(S), xa_reg_hi(D), 3),
+    xa_vex_b2_pp(0, 0, 1, 1),
+    57,
+    xa_modrm(3, xa_reg_lo(S), xa_reg_lo(D)),
+    xa_chk_u1(al_nth(3, Ins), "vextracti128")
+), Acc);
         259 -> xa_enc_vex_rrr_pp_raw(1, 1, 1, 0, 110, D, 0, S, Acc);
         260 -> xa_enc_vex_rrr_pp_raw(1, 1, 1, 0, 126, S, 0, D, Acc);
         264 -> S2_1 = xa_chk_reg16(al_nth(3, Ins), "vpmullq"),
-        B1_4 = (82 bor (al_wrap((al_wrap((1 - xa_reg_hi(D))) bsl 7)) bor al_wrap((al_wrap((1 - xa_reg_hi(S2_1))) bsl 5)))),
+        B1 = (82 bor (al_wrap((al_wrap((1 - xa_reg_hi(D))) bsl 7)) bor al_wrap((al_wrap((1 - xa_reg_hi(S2_1))) bsl 5)))),
         al_cons(xa_pk6(
     98,
-    B1_4,
+    B1,
     (133 bor al_wrap((al_wrap((15 - S)) bsl 3))),
     40,
     64,
     xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S2_1))
 ), Acc);
-        265 -> Ib_4 = xa_chk_u8(al_nth(3, Ins), "vprolq"),
-        B1_5 = (209 bor al_wrap((al_wrap((1 - xa_reg_hi(S))) bsl 5))),
-        [xa_pk1(Ib_4) | al_cons(xa_pk6(
+        265 -> Ib = xa_chk_u8(al_nth(3, Ins), "vprolq"),
+        B1_1 = (209 bor al_wrap((al_wrap((1 - xa_reg_hi(S))) bsl 5))),
+        [xa_pk1(Ib) | al_cons(xa_pk6(
     98,
-    B1_5,
+    B1_1,
     (133 bor al_wrap((al_wrap((15 - D)) bsl 3))),
     40,
     114,
     xa_modrm(3, 1, xa_reg_lo(S))
 ), Acc)];
         270 -> S2_2 = xa_chk_reg16(al_nth(3, Ins), "vcmppd"),
-        Ib_5 = al_nth(4, Ins),
-        case (is_number(Ib_5) andalso (not is_float(Ib_5)) andalso (Ib_5 >= 0) andalso (Ib_5 =< 31)) of
+        Ib_1 = al_nth(4, Ins),
+        case (is_number(Ib_1) andalso (not is_float(Ib_1)) andalso (Ib_1 >= 0) andalso (Ib_1 =< 31)) of
             true ->
                 al_cons(xa_pk6(
     196,
@@ -993,9 +1009,9 @@ xa_enc_avx2_int_raw(Op, Ins, Acc) ->
     xa_vex_b2_pp(0, S, 1, 1),
     194,
     xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S2_2)),
-    Ib_5
+    Ib_1
 ), Acc);
-            false -> error(("vcmppd: predicate imm8 out of range 0..31: " ++ al_str(Ib_5)))
+            false -> error(("vcmppd: predicate imm8 out of range 0..31: " ++ al_str(Ib_1)))
         end;
         AlCase_3 when AlCase_3 =:= 271; AlCase_3 =:= 272 -> xa_enc_vex_yy_pp_raw(
             1,
@@ -1008,15 +1024,25 @@ xa_enc_avx2_int_raw(Op, Ins, Acc) ->
             S,
             Acc
         );
+        276 -> S2_3 = xa_chk_reg16(al_nth(3, Ins), "vpblendd"),
+        Ib_2 = xa_chk_u8(al_nth(4, Ins), "vpblendd"),
+        al_cons(xa_pk6(
+    196,
+    xa_vex_b1(xa_reg_hi(D), xa_reg_hi(S2_3), 3),
+    xa_vex_b2_pp(0, S, 1, 1),
+    2,
+    xa_modrm(3, xa_reg_lo(D), xa_reg_lo(S2_3)),
+    Ib_2
+), Acc);
         _ -> xa_x64_mir_unknown_err(Op)
     end.
 
-%% Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272 in Intel-syntax GAS.
+%% Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS.
 xa_gas_avx2_int(Op, Ins) ->
     D = xa_chk_reg16(al_nth(1, Ins), "avx2-int"),
     S = xa_chk_reg16(al_nth(2, Ins), "avx2-int"),
     case Op of
-        AlCase_1 when AlCase_1 =:= 249; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 252; AlCase_1 =:= 264; AlCase_1 =:= 268; AlCase_1 =:= 269 -> xa_gas_yyy(
+        AlCase_1 when AlCase_1 =:= 249; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 252; AlCase_1 =:= 264; AlCase_1 =:= 268; AlCase_1 =:= 269; AlCase_1 =:= 273 -> xa_gas_yyy(
             case Op of
                 249 -> "  vpsubq ";
                 250 -> "  vpand ";
@@ -1024,17 +1050,20 @@ xa_gas_avx2_int(Op, Ins) ->
                 264 -> "  vpmullq ";
                 268 -> "  vpcmpgtb ";
                 269 -> "  vpcmpgtd ";
+                273 -> "  vpsubd ";
                 _ -> "  vpunpcklqdq "
             end,
             D,
             S,
             xa_chk_reg16(al_nth(3, Ins), "avx2-int")
         );
-        AlCase_2 when AlCase_2 =:= 253; AlCase_2 =:= 254; AlCase_2 =:= 255; AlCase_2 =:= 265 -> xa_cat5(
+        AlCase_2 when AlCase_2 =:= 253; AlCase_2 =:= 254; AlCase_2 =:= 255; AlCase_2 =:= 265; AlCase_2 =:= 274; AlCase_2 =:= 275 -> xa_cat5(
             case Op of
                 253 -> "  vpsrlq ";
                 254 -> "  vpsllq ";
                 265 -> "  vprolq ";
+                274 -> "  vpsrld ";
+                275 -> "  vpslld ";
                 _ -> "  vpshufd "
             end,
             xa_ymm_name(D),
@@ -1086,6 +1115,19 @@ xa_gas_avx2_int(Op, Ins) ->
             ", ",
             xa_ymm_name(S),
             "\n"
+        );
+        276 -> xa_cat5(
+            "  vpblendd ",
+            xa_ymm_name(D),
+            ", ",
+            xa_ymm_name(S),
+            xa_cat5(
+                ", ",
+                xa_ymm_name(xa_chk_reg16(al_nth(3, Ins), "vpblendd")),
+                ", ",
+                al_str(xa_chk_u8(al_nth(4, Ins), "vpblendd")),
+                "\n"
+            )
         );
         _ -> xa_x64_mir_unknown_err(Op)
     end.

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 187 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_idx_ok_p/5, xa_air_opt_lv_loadx_base/8, xa_air_opt_lv_loadx_op/8, xa_air_opt_lv_byte_op/6, xa_air_opt_lv_other_inv_p/6, xa_air_opt_lv_mem_i64_p/2, xa_air_opt_lv_cmp_op_p/1, xa_air_opt_lv_pure_blk_p/1, xa_air_opt_lv_pure_insts_p/3, xa_air_opt_lv_noncold_pure_p/2, xa_air_opt_lv_mem_counts/5, xa_air_opt_lv_mk_vhdr/8, xa_air_opt_lv_pre_range/5, xa_air_opt_lv_chk_len/5, xa_air_opt_lv_step_iv/5, xa_air_opt_lv_byte_off/6, xa_air_opt_lv_follow_1pred/3, xa_air_opt_lv_find_bparam/4, xa_air_opt_lv_uniq_edge_arg/5, xa_air_opt_lv_uniq_refs_arg/4, xa_air_opt_lv_i32_load/5, xa_air_opt_lv_f32_load/4, xa_air_opt_lv_ext_i32/4, xa_air_opt_lv_red4_i32/4, xa_air_opt_lv_avx2_sel/5, xa_air_opt_lv_avx2_vz/3, xa_air_opt_lv_avx2_hexit/2, xa_air_opt_lv_avx2_eff/1, xa_air_opt_lv_avx2_p/1, xa_air_opt_lv_avx2_unsel/4, xa_air_opt_lv_avx2_strip_fn/1, xa_air_opt_lv_avx2_names/4, xa_air_opt_lv_beq_inc_p/5, xa_air_opt_lv_match_beq/3, xa_air_opt_lv_emit_beq/5, xa_air_opt_lv_beq_body/10, xa_air_opt_lv_red_vop/1, xa_air_opt_lv_match_red_direct/3, xa_air_opt_lv_find_red_param/6, xa_air_opt_lv_fix_tag_cond_p/3, xa_air_opt_lv_chk61_branch/4, xa_air_opt_lv_match_red_chk61/3, xa_air_opt_lv_trap_blk_p/2, xa_air_opt_lv_find_val_bits/4, xa_air_opt_lv_emit_i64_red/5, xa_air_opt_lv_i64_red_body/11, xa_air_opt_lv_i64_red_exit/9, xa_air_opt_lv_map_vop/2, xa_air_opt_lv_map_leaf/8, xa_air_opt_lv_cvt_arg/4, xa_air_opt_lv_f32_fused_root/3, xa_air_opt_lv_map_expr/7, xa_air_opt_lv_map_fused/8, xa_air_opt_lv_f32_fused_load/6, xa_air_opt_lv_f32_fused_leaf/6, xa_air_opt_lv_map_fused_leaves/8, xa_air_opt_lv_fused_bases/2, xa_air_opt_lv_match_i32_mul/5, xa_air_opt_lv_match_axpy/9, xa_air_opt_lv_find_storex/3, xa_air_opt_lv_find_storex_insts/5, xa_air_opt_lv_match_map/3, xa_air_opt_lv_find_pwf_idx/3, xa_air_opt_lv_pwf_store_ok_p/6, xa_air_opt_lv_store_each_iter_p/4, xa_air_opt_lv_no_bypass_p/5, xa_air_opt_lv_succ_ids/2, xa_air_opt_lv_ref_ids/3, xa_air_opt_lv_body_safe_map_p/3, xa_air_opt_lv_slow_blks/5, xa_air_opt_lv_slow_path_p/4, xa_air_opt_lv_setter_rt_p/1, xa_air_opt_lv_box_insts_p/3, xa_air_opt_lv_guarded_preds_p/5, xa_air_opt_lv_slow_guard_p/3, xa_air_opt_lv_probe_of_p/3, xa_air_opt_lv_safe_map_insts_p/3, xa_air_opt_lv_expr_vecs/1, xa_air_opt_lv_mat_srcs/9, xa_air_opt_lv_map_wr_chks/5, xa_air_opt_lv_emit_map/5, xa_air_opt_lv_map_prep_sc/8, xa_air_opt_lv_map_sc_val/7, xa_air_opt_lv_map_ovf_kind/2, xa_air_opt_lv_map_ovf_exit/6, xa_air_opt_lv_emit_map_build/11, xa_air_opt_lv_map_wide/1, xa_air_opt_lv_map_arm/14, xa_air_opt_lv_emit_map_dual/11, xa_air_opt_lv_emit_map_w2/11, xa_air_opt_lv_fused_broadcasts/8, xa_air_opt_lv_fused_loads/8, xa_air_opt_lv_fmsub_stores/7, xa_air_opt_lv_fused_map_store/7, xa_air_opt_lv_map_ovf_step/9, xa_air_opt_lv_map_body/15, xa_air_opt_lv_match_i32_sumdot/3, xa_air_opt_lv_find_i32_sd_param/6, xa_air_opt_lv_emit_i32_sumdot/5, xa_air_opt_lv_i32_sd_body/12, xa_air_opt_lv_add_acc/5, xa_air_opt_lv_i32_sd_exit/6, xa_air_opt_lv_mm_dir/6, xa_air_opt_lv_int_mm_br/4, xa_air_opt_lv_find_latch_param/4, xa_air_opt_lv_match_int_mm/3, xa_air_opt_lv_match_i64_mm_chk61/4, xa_air_opt_lv_emit_int_mm/5, xa_air_opt_lv_int_mm_body/13, xa_air_opt_lv_sc_imm/5, xa_air_opt_lv_int_mm_exit/7, xa_air_opt_lv_match_flt_mm/3, xa_air_opt_lv_match_flt_mm_3b/4, xa_air_opt_lv_fmm_cache_p/8, xa_air_opt_lv_fmm_rebox_p/4, xa_air_opt_lv_ret_blk_p/3, xa_air_opt_lv_box_blk_p/3, xa_air_opt_lv_var_uses/5, xa_air_opt_lv_inst_uses/5, xa_air_opt_lv_term_uses/3, xa_air_opt_lv_flat_uses/3, xa_air_opt_lv_fmm_eps/5, xa_air_opt_lv_emit_flt_mm/5, xa_air_opt_lv_flt_mm_body/12, xa_air_opt_lv_flt_mm_lane/7, xa_air_opt_lv_flt_mm_exit/7, xa_air_opt_lv_mmt_same_p/3, xa_air_opt_lv_mmt_corr/4, xa_air_opt_lv_mmt_preds/4, xa_air_opt_lv_mmt_ref_p/2, xa_air_opt_lv_mmt_edge_arg/3, xa_air_opt_lv_mmt_cmp/2, xa_air_opt_lv_mmt_dmd/3, xa_air_opt_lv_mmt_fwd_ok_p/4, xa_air_opt_lv_mmt_flt/8, xa_air_opt_lv_mmt_flt_node/9, xa_air_opt_lv_mmt_leaves/3, xa_air_opt_lv_mmt_leaves_stk/3, xa_air_opt_lv_mmt_expr/7, xa_air_opt_lv_mmt_bcast/9, xa_air_opt_lv_mmt_emit/7, xa_air_opt_lv_mmt_emit_mm/7, xa_air_opt_lv_mmt_body/12, xa_air_opt_lv_emit_mmt_build/11, xa_air_opt_lv_closed_or_trap_p/5, xa_air_opt_lv_refs_in_or_trap_p/4, xa_air_opt_lv_try_loop/4, xa_air_opt_lv_try_hdrs/4, xa_air_opt_lv_done_vhs/2, xa_air_opt_loop_vec_phase/4, xa_air_opt_loop_idx_sar_u/3, xa_air_opt_loop_lin_sar_u/3, xa_air_s3_collect_defs/4, xa_air_s3_prop_uw/4, xa_air_s3_cmp_op_p/1, xa_air_s3_shl3_fit/4, xa_air_s3_and_shl3/2, xa_air_opt_lv_fr_peel_idx/7, xa_air_opt_lv_fr_ld/4, xa_air_opt_lv_fr_tree/6, xa_air_opt_lv_fr_tree_op/6, xa_air_opt_lv_fr_scan/5, xa_air_opt_lv_fr_cache_la_ok_p/3, xa_air_opt_lv_fr_params/8, xa_air_opt_lv_fr_upd_a/6, xa_air_opt_lv_fr_split_a/7, xa_air_opt_lv_fr_pair_a/4, xa_air_opt_lv_fr_find_a/3, xa_air_opt_lv_fr_match_b/6]).
+-export([xa_air_opt_lv_idx_ok_p/5, xa_air_opt_lv_loadx_base/8, xa_air_opt_lv_loadx_op/8, xa_air_opt_lv_byte_op/6, xa_air_opt_lv_other_inv_p/6, xa_air_opt_lv_mem_i64_p/2, xa_air_opt_lv_cmp_op_p/1, xa_air_opt_lv_pure_blk_p/1, xa_air_opt_lv_pure_insts_p/3, xa_air_opt_lv_noncold_pure_p/2, xa_air_opt_lv_mem_counts/5, xa_air_opt_lv_mk_vhdr/8, xa_air_opt_lv_pre_range/5, xa_air_opt_lv_chk_len/5, xa_air_opt_lv_step_iv/5, xa_air_opt_lv_byte_off/6, xa_air_opt_lv_follow_1pred/3, xa_air_opt_lv_find_bparam/4, xa_air_opt_lv_uniq_edge_arg/5, xa_air_opt_lv_uniq_refs_arg/4, xa_air_opt_lv_i32_load/5, xa_air_opt_lv_f32_load/4, xa_air_opt_lv_ext_i32/4, xa_air_opt_lv_red4_i32/4, xa_air_opt_lv_avx2_sel/5, xa_air_opt_lv_avx2_vz/3, xa_air_opt_lv_avx2_hexit/2, xa_air_opt_lv_avx2_eff/1, xa_air_opt_lv_avx2_p/1, xa_air_opt_lv_avx2_unsel/4, xa_air_opt_lv_avx2_strip_fn/1, xa_air_opt_lv_avx2_names/4, xa_air_opt_lv_beq_inc_p/5, xa_air_opt_lv_match_beq/3, xa_air_opt_lv_emit_beq/5, xa_air_opt_lv_beq_body/10, xa_air_opt_lv_red_vop/1, xa_air_opt_lv_match_red_direct/3, xa_air_opt_lv_find_red_param/6, xa_air_opt_lv_fix_tag_cond_p/3, xa_air_opt_lv_chk61_branch/4, xa_air_opt_lv_match_red_chk61/3, xa_air_opt_lv_trap_blk_p/2, xa_air_opt_lv_find_val_bits/4, xa_air_opt_lv_emit_i64_red/5, xa_air_opt_lv_i64_red_body/11, xa_air_opt_lv_i64_red_exit/9, xa_air_opt_lv_map_vop/2, xa_air_opt_lv_map_leaf/8, xa_air_opt_lv_cvt_arg/4, xa_air_opt_lv_f32_fused_root/3, xa_air_opt_lv_map_expr/7, xa_air_opt_lv_map_fused/8, xa_air_opt_lv_f32_fused_load/6, xa_air_opt_lv_f32_fused_leaf/6, xa_air_opt_lv_map_fused_leaves/8, xa_air_opt_lv_fused_bases/2, xa_air_opt_lv_match_i32_mul/5, xa_air_opt_lv_match_axpy/9, xa_air_opt_lv_find_storex/3, xa_air_opt_lv_find_storex_insts/5, xa_air_opt_lv_match_map/3, xa_air_opt_lv_find_pwf_idx/3, xa_air_opt_lv_pwf_store_ok_p/6, xa_air_opt_lv_store_each_iter_p/4, xa_air_opt_lv_no_bypass_p/5, xa_air_opt_lv_succ_ids/2, xa_air_opt_lv_ref_ids/3, xa_air_opt_lv_body_safe_map_p/3, xa_air_opt_lv_slow_blks/5, xa_air_opt_lv_slow_path_p/4, xa_air_opt_lv_setter_rt_p/1, xa_air_opt_lv_box_insts_p/3, xa_air_opt_lv_guarded_preds_p/5, xa_air_opt_lv_slow_guard_p/3, xa_air_opt_lv_probe_of_p/3, xa_air_opt_lv_safe_map_insts_p/3, xa_air_opt_lv_expr_vecs/1, xa_air_opt_lv_mat_srcs/9, xa_air_opt_lv_map_wr_chks/5, xa_air_opt_lv_emit_map/5, xa_air_opt_lv_map_prep_sc/8, xa_air_opt_lv_map_sc_val/7, xa_air_opt_lv_map_ovf_kind/2, xa_air_opt_lv_map_ovf_exit/6, xa_air_opt_lv_emit_map_build/11, xa_air_opt_lv_map_wide/1, xa_air_opt_lv_map_arm/14, xa_air_opt_lv_emit_map_dual/11, xa_air_opt_lv_emit_map_w2/11, xa_air_opt_lv_fused_broadcasts/8, xa_air_opt_lv_fused_loads/8, xa_air_opt_lv_fmsub_stores/7, xa_air_opt_lv_fused_map_store/7, xa_air_opt_lv_map_ovf_step/9, xa_air_opt_lv_map_body/15, xa_air_opt_lv_match_i32_sumdot/3, xa_air_opt_lv_find_i32_sd_param/6, xa_air_opt_lv_emit_i32_sumdot/5, xa_air_opt_lv_i32_sd_body/12, xa_air_opt_lv_add_acc/5, xa_air_opt_lv_i32_sd_exit/6, xa_air_opt_lv_mm_dir/6, xa_air_opt_lv_int_mm_br/4, xa_air_opt_lv_find_latch_param/4, xa_air_opt_lv_match_int_mm/3, xa_air_opt_lv_match_i64_mm_chk61/4, xa_air_opt_lv_emit_int_mm/5, xa_air_opt_lv_int_mm_body/13, xa_air_opt_lv_sc_imm/5, xa_air_opt_lv_int_mm_exit/7, xa_air_opt_lv_match_flt_mm/3, xa_air_opt_lv_match_flt_mm_3b/4, xa_air_opt_lv_fmm_cache_p/8, xa_air_opt_lv_fmm_rebox_p/4, xa_air_opt_lv_ret_blk_p/3, xa_air_opt_lv_box_blk_p/3, xa_air_opt_lv_var_uses/5, xa_air_opt_lv_inst_uses/5, xa_air_opt_lv_term_uses/3, xa_air_opt_lv_flat_uses/3, xa_air_opt_lv_fmm_eps/5, xa_air_opt_lv_emit_flt_mm/5, xa_air_opt_lv_flt_mm_body/12, xa_air_opt_lv_flt_mm_lane/7, xa_air_opt_lv_flt_mm_exit/7, xa_air_opt_lv_mmt_same_p/3, xa_air_opt_lv_mmt_corr/4, xa_air_opt_lv_mmt_preds/4, xa_air_opt_lv_mmt_ref_p/2, xa_air_opt_lv_mmt_edge_arg/3, xa_air_opt_lv_mmt_cmp/2, xa_air_opt_lv_mmt_dmd/3, xa_air_opt_lv_mmt_fwd_ok_p/4, xa_air_opt_lv_mmt_flt/8, xa_air_opt_lv_mmt_flt_node/9, xa_air_opt_lv_mmt_leaves/3, xa_air_opt_lv_mmt_leaves_stk/3, xa_air_opt_lv_mmt_expr/7, xa_air_opt_lv_mmt_bcast/9, xa_air_opt_lv_mmt_emit/7, xa_air_opt_lv_mmt_emit_mm/7, xa_air_opt_lv_mmt_body/12, xa_air_opt_lv_emit_mmt_build/11, xa_air_opt_lv_closed_or_trap_p/5, xa_air_opt_lv_refs_in_or_trap_p/4, xa_air_opt_lv_try_loop/4, xa_air_opt_lv_try_hdrs/4, xa_air_opt_lv_done_vhs/2, xa_air_opt_loop_vec_phase/4, xa_air_opt_loop_idx_sar_u/3, xa_air_opt_loop_lin_sar_u/3, xa_air_s3_collect_defs/4, xa_air_s3_prop_uw/4, xa_air_s3_cmp_op_p/1, xa_air_s3_shl3_fit/4, xa_air_s3_and_shl3/2, xa_air_opt_lv_fr_peel_idx/7, xa_air_opt_lv_fr_ld/4, xa_air_opt_lv_fr_tree/6, xa_air_opt_lv_fr_tree_op/6, xa_air_opt_lv_fr_scan/5, xa_air_opt_lv_fr_cache_la_ok_p/3, xa_air_opt_lv_fr_params/8, xa_air_opt_lv_fr_upd_a/6, xa_air_opt_lv_fr_split_a/7, xa_air_opt_lv_fr_pair_a/4, xa_air_opt_lv_fr_find_a/3, xa_air_opt_lv_fr_match_b/6, xa_air_opt_lv_i32_wrap/1, xa_air_opt_lv_i32_p2/2, xa_air_opt_lv_ilog2/2]).
 
 %% True when indexed memory op scale `isc` and index `idx` access unit-strided lane `u` of stride `sc`: either
 %% untagged IV `u` with scale `sc`, or (for 8-byte lanes on a tagged IV) raw tagged bits `X` with scale 1.
@@ -431,7 +431,7 @@ xa_air_opt_lv_avx2_sel(SelNm, TNm, FNm, Taken, Fx) ->
 ), al_at(al_cdr(E), 1)).
 
 %% Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
-%% header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+%% header `href-nm` with the vector header's own parameters `hvars` (in scope: dominated by the vector header), so
 %% any edge copies run after the upper halves are clean.
 xa_air_opt_lv_avx2_vz(VzNm, HrefNm, Hvars) ->
     xa_air_mk_blk(
@@ -5995,7 +5995,7 @@ xa_air_opt_lv_try_hdrs(Hdrs, Fn, Fx, Done) ->
                 maps:is_key((Hn ++ "_vec0"), Bi)),
             Lp = case al_truthy(Skip) of
                 true -> nil;
-                false -> xa_air_opt_loop_rec(H, Fx)
+                false -> xa_air_opt_loop_rec_n(H, Fx, 48)
             end,
             Iv = case (Lp =:= nil orelse Lp =:= []) of
                 true -> nil;
@@ -6717,11 +6717,84 @@ xa_air_opt_lv_fr_match_b(Accs, Hps, Lp, Iv, Fx, Out) ->
             end
     end.
 
+%% Wrap integer `x` modulo 2^32 into signed `i32` range `[-2^31, 2^31 - 1]` for compact `imm-i` materialization.
+xa_air_opt_lv_i32_wrap(X) ->
+    U = al_mod(X, 4294967296),
+    case (U >= 2147483648) of
+        true -> (U - 4294967296);
+        false -> U
+    end.
+
+%% Exact exponent `k >= 1` when `d = 2^k` (`1 <= k <= 30`), else -1.
+% -spec xa_air_opt_lv_i32_p2(any(), integer()) -> any().
+xa_air_opt_lv_i32_p2(D, K) ->
+    case ((D < 2) orelse (K > 30)) of
+        true -> -1;
+        false -> case (D == 2) of
+            true -> al_wrap((K + 1));
+            false -> case (not (al_mod(D, 2) == 0)) of
+                true -> -1;
+                false -> xa_air_opt_lv_i32_p2(al_div(D, 2), al_wrap((K + 1)))
+            end
+        end
+    end.
+
+%% Integer floor of `log2(d)` for `d >= 2`.
+% -spec xa_air_opt_lv_ilog2(any(), integer()) -> any().
+xa_air_opt_lv_ilog2(D, K) ->
+    case (D < 2) of
+        true -> K;
+        false -> xa_air_opt_lv_ilog2(al_div(D, 2), al_wrap((K + 1)))
+    end.
+
+%% Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil.
+% local
+xa_air_opt_lv_match_srem(Rem, Cx) ->
+    Fx = al_at(Cx, 1),
+    Pb = al_at(Cx, 3),
+    As = case (al_truthy(xa_air_opt_licm_var_p(Rem)) andalso (xa_air_opt_loop_def_op(Rem, Fx) =:= "l.sub")) of
+        true -> xa_air_opt_loop_def_args(Rem, Fx);
+        false -> nil
+    end,
+    case (not (xa_list_len(As) =:= 2)) of
+        true -> nil;
+        false ->
+            X = xa_air_opt_lv_u_res(al_nth(0, As), Pb, 0),
+            Pr = xa_air_opt_lv_u_res(al_nth(1, As), Pb, 0),
+            Qv = xa_air_opt_lv_lin_mul_root(Pr, Cx, 0),
+            Sd = case (Qv =:= nil orelse Qv =:= []) of
+                true -> nil;
+                false -> xa_air_opt_lv_match_sdiv(Qv, Cx)
+            end,
+            case ((is_list(Sd) andalso Sd =/= []) andalso
+                (al_car(Sd) =:= X) andalso
+                (xa_air_opt_lv_lin_mul(Pr, Qv, Cx, 0) =:= al_cdr(Sd))) of
+                true -> [X, al_cdr(Sd), Qv];
+                false -> nil
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

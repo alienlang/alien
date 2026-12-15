@@ -103,11 +103,11 @@
          (rb (xa-be-wasm-op b 123 nil fx (cdr ra) (xa-obj-wasm-simd extend (car ra)))))
     (cons (xa-obj-wasm-simd 186 (xa-obj-wasm-simd extend (car rb))) (cdr rb))))
 
-;; True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
+;; True when any instruction in block `insts` is `v.sdot` or `v.umulhs` (needs `tv0`/`tv1` v128 scratch locals).
 (def- xa-be-wasm-insts-has-sdot-p (insts i n)
   (cond
     ((fx>= i n) nil)
-    ((equal (str (xa-air-inst-op (xa-air-v-inst-at insts i))) "v.sdot") t)
+    ((let ((op (str (xa-air-inst-op (xa-air-v-inst-at insts i))))) (or (equal op "v.sdot") (equal op "v.umulhs"))) t)
     (t (xa-be-wasm-insts-has-sdot-p insts (fx+ i 1) n))))
 
 ;; True when any block in `blks` contains a `v.sdot` instruction.
@@ -139,6 +139,24 @@
              (ev (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) (car r0)))
              (od (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(4 5 6 7 12 13 14 15 20 21 22 23 28 29 30 31) ev)))
         (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd 174 (xa-obj-wasm-simd 174 od))) (cdr r0))))))
+
+;; Lower `v.umulhs` (`i64x2.extmul_{low,high}_i32x4_u` + `i64x2.shr_u` + shuffle), `v.shr`, and `v.shl` on i32x4.
+(def xa-be-wasm-emit-vi32ext (ins op fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins)))))
+    (if (equal op "v.umulhs")
+      (let* ((a (nth 0 args)) (b (nth 1 args)) (sh (fx+ 32 (xa-air-v-op-arg1 (nth 2 args))))
+             (tv0 (get fx "tv0")) (tv1 (get fx "tv1"))
+             (r0 (xa-be-wasm-vpush2 a b 222 fx mc acc))
+             (c0 (xa-obj-wasm-local-set tv0 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r0)))))
+             (r1 (xa-be-wasm-vpush2 a b 223 fx (cdr r0) c0))
+             (c1 (xa-obj-wasm-local-set tv1 (xa-obj-wasm-simd 205 (xa-obj-wasm-i32-const sh (car r1)))))
+             (shuf (xa-be-wasm-sdot-shuf-locals tv0 tv1 '(0 1 2 3 8 9 10 11 16 17 18 19 24 25 26 27) c1)))
+        (cons (xa-be-wasm-set d0 123 fx shuf) (cdr r1)))
+      (let* ((r (xa-be-wasm-op (nth 0 args) 123 nil fx mc acc))
+             (k (xa-air-v-op-arg1 (nth 1 args)))
+             (code (if (equal op "v.shr") 173 171)))
+        (cons (xa-be-wasm-set d0 123 fx (xa-obj-wasm-simd code (xa-obj-wasm-i32-const k (car r)))) (cdr r))))))
 
 ;; Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
 ;; The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 88 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 91 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cmath>
@@ -3512,6 +3512,85 @@ template <typename A = AlVal>
   }
 }
 
+/// Evaluate `v.umulhs` across paired `i32` lane lists `xs` and `ys` with right shift `32 + s`.
+// local
+[[nodiscard]] AlVal xaire_umulhs_lanes(auto xs, auto ys, int64_t sh, auto out) {
+  if (al_is_null(xs)) {
+    return al_reverse(out);
+  } else {
+    const auto a = al_mod(al_head(xs), int64_t{4294967296LL});
+    const auto b = al_mod(al_head(ys), int64_t{4294967296LL});
+    const auto q = al_div((a * b), (int64_t{4294967296LL} * al_shl(int64_t{1}, al_fx_sub(sh, int64_t{32}))));
+    return xaire_umulhs_lanes(
+      al_tail(xs),
+      al_tail(ys),
+      sh,
+      al_cons(xaire_int_wrap(q, int64_t{32}), out)
+    );
+  }
+}
+
+/// Evaluate `v.shr` (`shr-p = t`) or `v.shl` across `i32` lane list `xs` by shift `k` in `0..31`.
+// local
+[[nodiscard]] AlVal xaire_shift32_lanes(auto xs, int64_t k, auto shr_p, auto out) {
+  if (al_is_null(xs)) {
+    return al_reverse(out);
+  } else {
+    const auto u = al_mod(al_head(xs), int64_t{4294967296LL});
+    const auto r = al_if(al_truthy(shr_p), [&]() { return al_shr(u, k); }, [&]() { return (u * al_shl(int64_t{1}, k)); });
+    return xaire_shift32_lanes(al_tail(xs), k, shr_p, al_cons(xaire_int_wrap(r, int64_t{32}), out));
+  }
+}
+
+/// Validate and interpret `v.umulhs`, `v.shr`, and `v.shl` over `(vec i32 4|8)` with immediate shift `0..31`.
+// local
+[[nodiscard]] AlVal xaire_eval_v_i32_ext(std::string op, XaaeAnyList args, AlVal env, AlVal mdata, AlVal vt) {
+  const auto um_p = al_equal(op, "v.umulhs");
+  const auto need = (al_truthy(um_p) ? int64_t{3} : int64_t{2});
+  if (!(xaire_list_len(args) == need)) {
+    return xaire_trap("arity", al_cat(op, " expects ", al_str(need), " operands"));
+  } else {
+    const auto k_op = al_nth(al_fx_sub(need, int64_t{1}), args);
+    const auto k = al_if((al_is_pair(k_op) && al_eq(al_head(k_op), al_sym("imm-i"))), [&]() { return al_nth(int64_t{1}, k_op); }, [&]() { return int64_t{-1}; });
+    if (!(al_is_int(k) && (!al_is_f64(k)) && (k >= int64_t{0}) && (k <= int64_t{31}))) {
+      return xaire_trap("type", al_cat(op, " expects immediate shift 0..31"));
+    } else {
+      return xaire_ok_star_(
+        (xs(xaire_eval_ops(args, env, mdata, vt)))(),
+        [&]() -> AlVal {
+          const auto v0 = al_nth(int64_t{0}, xs);
+          const auto v1 = al_if(al_truthy(um_p), [&]() { return al_nth(int64_t{1}, xs); }, [&]() { return v0; });
+          const auto n0 = al_if(al_truthy(xaire_tag_head_p(v0, al_sym("xaire-vec"))), [&]() { return xaire_list_len(al_nth(int64_t{2}, v0)); }, [&]() { return int64_t{0}; });
+          const auto n1 = al_if(al_truthy(xaire_tag_head_p(v1, al_sym("xaire-vec"))), [&]() { return xaire_list_len(al_nth(int64_t{2}, v1)); }, [&]() { return int64_t{0}; });
+          if ((!(al_truthy(xaire_tag_head_p(v0, al_sym("xaire-vec"))))) ||
+            (!(al_truthy(xaire_tag_head_p(v1, al_sym("xaire-vec"))))) ||
+            (!(al_equal(al_nth(int64_t{1}, v0), "i32"))) ||
+            (!(al_equal(al_nth(int64_t{1}, v1), "i32"))) ||
+            (!(n0 == n1)) ||
+            (!((n0 == int64_t{4}) || (n0 == int64_t{8})))) {
+            return xaire_trap("type", al_cat(op, " expects matching (vec i32 4|8) operands"));
+          } else if (al_truthy(um_p)) {
+            return al_values(true, xaire_mk_vec(
+              "i32",
+              xaire_umulhs_lanes(
+                al_nth(int64_t{2}, v0),
+                al_nth(int64_t{2}, v1),
+                al_fx_add(int64_t{32}, k),
+                nullptr
+              )
+            ));
+          } else {
+            return al_values(true, xaire_mk_vec(
+              "i32",
+              xaire_shift32_lanes(al_nth(int64_t{2}, v0), k, al_equal(op, "v.shr"), nullptr)
+            ));
+          }
+        }()
+      );
+    }
+  }
+}
+
 /// Check operand lane kinds and widths before interpreting the signed-dot groups.
 // local
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_sdot(auto cs, auto xs, auto ys) {
@@ -3759,6 +3838,11 @@ template <typename A = AlVal>
     } else if (al_equal(xar_case_k, "v.sdot")) {
       return xaire_ok_star_(
         (vs(xaire_eval_ops(args, env, mdata, vt)))(v(xaire_sdot(al_nth(int64_t{0}, vs), al_nth(int64_t{1}, vs), al_nth(int64_t{2}, vs)))),
+        xaire_finish1(st, dsts, v, facts)
+      );
+    } else if (al_equal(xar_case_k, "v.umulhs") || al_equal(xar_case_k, "v.shr") || al_equal(xar_case_k, "v.shl")) {
+      return xaire_ok_star_(
+        (v(xaire_eval_v_i32_ext(op, args, env, mdata, vt)))(),
         xaire_finish1(st, dsts, v, facts)
       );
     } else if (al_equal(xar_case_k, "v.fma")) {

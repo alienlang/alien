@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 88 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 91 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2089,6 +2089,62 @@ def xaire_sdot_lanes(cs, xs, ys, count, out):
     else:
         return xaire_sdot_lanes(tail(cs), xaire_simd_drop(xs, count), xaire_simd_drop(ys, count), count, cons(xaire_int_wrap(xaire_sdot_sum(xs, ys, count, head(cs)), 32), out))
 
+# Evaluate `v.umulhs` across paired `i32` lane lists `xs` and `ys` with right shift `32 + s`.
+# local
+def xaire_umulhs_lanes(xs, ys, sh: int, out):
+    if (xs is None):
+        return reverse(out)
+    else:
+        a = (head(xs) % 4294967296)
+        b = (head(ys) % 4294967296)
+        q = al_div((a * b), (4294967296 * al_wrap((1 << (al_wrap((sh - 32)) & 63)))))
+        return xaire_umulhs_lanes(tail(xs), tail(ys), sh, cons(xaire_int_wrap(q, 32), out))
+
+# Evaluate `v.shr` (`shr-p = t`) or `v.shl` across `i32` lane list `xs` by shift `k` in `0..31`.
+# local
+def xaire_shift32_lanes(xs, k: int, shr_p, out):
+    if (xs is None):
+        return reverse(out)
+    else:
+        u = (head(xs) % 4294967296)
+        r = ((u >> (k & 63)) if al_truthy(shr_p) else (u * al_wrap((1 << (k & 63)))))
+        return xaire_shift32_lanes(tail(xs), k, shr_p, cons(xaire_int_wrap(r, 32), out))
+
+# Validate and interpret `v.umulhs`, `v.shr`, and `v.shl` over `(vec i32 4|8)` with immediate shift `0..31`.
+# local
+def xaire_eval_v_i32_ext(op: str, args: XaaeAnyList, env: Any, mdata: Any, vt: Any):
+    um_p = al_equal(op, "v.umulhs")
+    need = (3 if al_truthy(um_p) else 2)
+    if (not al_num_eq(xaire_list_len(args), need)):
+        return xaire_trap("arity", (op + " expects " + str(need) + " operands"))
+    else:
+        k_op = nth(al_wrap((need - 1)), args)
+        k = (nth(1, k_op) if (pairp(k_op) and al_eq(head(k_op), sym("imm-i"))) else -1)
+        if (not (numberp(k) and (not f64p(k)) and (k >= 0) and (k <= 31))):
+            return xaire_trap("type", (op + " expects immediate shift 0..31"))
+        else:
+            return xaire_ok_star_(
+                (xs(xaire_eval_ops(args, env, mdata, vt)))(),
+                (
+                    lambda v0:
+                        (
+                            lambda v1:
+                                (
+                                    lambda n0:
+                                        (
+                                            lambda n1:
+                                                (xaire_trap("type", (op + " expects matching (vec i32 4|8) operands")) if ((not al_truthy(xaire_tag_head_p(v0, sym("xaire-vec")))) or
+                                                    (not al_truthy(xaire_tag_head_p(v1, sym("xaire-vec")))) or
+                                                    (not al_equal(nth(1, v0), "i32")) or
+                                                    (not al_equal(nth(1, v1), "i32")) or
+                                                    (not al_num_eq(n0, n1)) or
+                                                    (not (al_num_eq(n0, 4) or al_num_eq(n0, 8)))) else ((True, xaire_mk_vec("i32", xaire_umulhs_lanes(nth(2, v0), nth(2, v1), al_wrap((32 + k)), None))) if al_truthy(um_p) else (True, xaire_mk_vec("i32", xaire_shift32_lanes(nth(2, v0), k, al_equal(op, "v.shr"), None)))))
+                                        )((xaire_list_len(nth(2, v1)) if al_truthy(xaire_tag_head_p(v1, sym("xaire-vec"))) else 0))
+                                )((xaire_list_len(nth(2, v0)) if al_truthy(xaire_tag_head_p(v0, sym("xaire-vec"))) else 0))
+                        )((nth(1, xs) if al_truthy(um_p) else v0))
+                )(nth(0, xs))
+            )
+
 # Check operand lane kinds and widths before interpreting the signed-dot groups.
 # local
 def xaire_sdot(cs, xs, ys):
@@ -2265,7 +2321,10 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
     ) if al_equal(__xar_k, "v.add") or al_equal(__xar_k, "v.sub") or al_equal(__xar_k, "v.mul") or al_equal(__xar_k, "v.min") or al_equal(__xar_k, "v.max") or al_equal(__xar_k, "v.cmpeq") or al_equal(__xar_k, "v.cmpgt") or al_equal(__xar_k, "v.or") or al_equal(__xar_k, "v.and") or al_equal(__xar_k, "v.xor") else (xaire_ok_star_(
         (vs(xaire_eval_ops(args, env, mdata, vt)))(v(xaire_sdot(nth(0, vs), nth(1, vs), nth(2, vs)))),
         xaire_finish1(st, dsts, v, facts)
-    ) if al_equal(__xar_k, "v.sdot") else ((
+    ) if al_equal(__xar_k, "v.sdot") else (xaire_ok_star_(
+        (v(xaire_eval_v_i32_ext(op, args, env, mdata, vt)))(),
+        xaire_finish1(st, dsts, v, facts)
+    ) if al_equal(__xar_k, "v.umulhs") or al_equal(__xar_k, "v.shr") or al_equal(__xar_k, "v.shl") else ((
         xaire_trap("arity", "v.fma expects 3 vectors")
         if (xaire_list_len(args) < 3)
         else xaire_ok_star_(
@@ -2307,7 +2366,7 @@ def xaire_eval_simd(inst: XaaeAnyList, st: XaaeState):
                             )
                     )((tail(args) if al_truthy(has_ty) else args))
             )((nth(1, head(args)) if al_truthy(has_ty) else None))
-    )((pairp(args) and al_eq(head(head(args)), sym("imm-type")))) if al_equal(__xar_k, "v.movemask") else xaire_eval_simd_lanes(inst, st)))))))))(op))
+    )((pairp(args) and al_eq(head(head(args)), sym("imm-type")))) if al_equal(__xar_k, "v.movemask") else xaire_eval_simd_lanes(inst, st))))))))))(op))
 
 # Executes the lane-wise SIMD ops `v.div`, `v.sqrt` (f64 lanes only), `v.reduce`, `v.widen`, `v.extract` and the
 # no-op `v.zeroupper`, trapping on any other SIMD op.

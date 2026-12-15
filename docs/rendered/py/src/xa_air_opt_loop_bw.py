@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4148,4 +4148,403 @@ def xa_air_opt_lh_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allo
                     pv = bm1.get(pre)
                     npv = xa_air_opt_licm_vec_append(pv, 0, al_len(pv), pins, None)
                     return xa_air_opt_lh_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, allow_and, map_put(bm1, pre, npv), entry_ins, nth(2, pr), True)
+
+# Key string when `ins` is a constant `v.broadcast (type vty) (imm-i C)`, else nil.
+# local
+def xa_air_opt_lv_bc_key(ins):
+    as_ = xa_air_inst_args(ins)
+    if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "v.broadcast") and
+        al_num_eq(xa_list_len(as_), 2) and
+        pairp(nth(1, as_)) and
+        al_eq(head(nth(1, as_)), sym("imm-i")) and
+        pairp(xa_air_inst_dsts(ins))):
+        return str(nth(1, as_))
+    else:
+        return None
+
+# Scan `insts[i..n)` collecting constant `v.broadcast` counts in `cnt`, first instruction in `fst`, and order `ord`.
+# local
+def xa_air_opt_lv_bc_scan(insts, i: int, n: int, cnt, fst, ord):
+    if (i >= n):
+        return [cnt, fst, ord]
+    else:
+        ins = al_vec_ref(insts, i)
+        k = xa_air_opt_lv_bc_key(ins)
+        if (k is None):
+            return xa_air_opt_lv_bc_scan(insts, al_wrap((i + 1)), n, cnt, fst, ord)
+        else:
+            return xa_air_opt_lv_bc_scan(insts, al_wrap((i + 1)), n, map_put(cnt, k, al_wrap(((cnt.get(k) if (k in cnt) else 0) + 1))), (fst if (k in fst) else map_put(fst, k, ins)), (ord if (k in fst) else cons(k, ord)))
+
+# Pick up to `cap` keys from `ks` not already in `sub` (all if `all-p`, else `count >= 2` or `(imm-i 0)`).
+# Returns `(list hlist sub bm rem-cap)`.
+# local
+def xa_air_opt_lv_bc_pick(ks, cnt, fst, cap: int, all_p, hlist, sub, bm):
+    if ((ks is None) or (cap <= 0)):
+        return [hlist, sub, bm, cap]
+    else:
+        k = head(ks)
+        ins = fst.get(k)
+        nm = nth(0, head(xa_air_inst_dsts(ins)))
+        if ((not (k in sub)) and (al_truthy(all_p) or (cnt.get(k) >= 2) or al_equal(k, "(imm-i 0)"))):
+            return xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, al_wrap((cap - 1)), all_p, cons(ins, hlist), map_put(sub, k, [sym("var"), nm]), map_put(bm, ("bc:" + nm), True))
+        else:
+            return xa_air_opt_lv_bc_pick(tail(ks), cnt, fst, cap, all_p, hlist, sub, bm)
+
+# Rewrite block `blk` dropping hoisted constant `v.broadcast`s (`sub`: key -> var) threading rename map `env`: `(blk . env)`.
+# local
+def xa_air_opt_lv_bc_rw(blk, sub, env):
+    insts = xa_air_blk_insts(blk)
+    r = xa_air_opt_lv_bc_rw_go(insts, 0, al_len(insts), sub, env, None)
+    return cons(
+        xa_air_mk_blk(
+            xa_air_blk_id(blk),
+            xa_air_blk_name(blk),
+            xa_air_blk_params(blk),
+            xa_air_list_to_vec(reverse(head(r))),
+            xa_air_opt_subst_term(xa_air_blk_term(blk), tail(r)),
+            xa_air_blk_attrs(blk)
+        ),
+        tail(r)
+    )
+
+# Instruction loop for `xa-air-opt-lv-bc-rw`.
+# local
+def xa_air_opt_lv_bc_rw_go(insts, i: int, n: int, sub, env, acc):
+    if (i >= n):
+        return cons(acc, env)
+    else:
+        ins = al_vec_ref(insts, i)
+        k = xa_air_opt_lv_bc_key(ins)
+        if ((not (k is None)) and (k in sub)):
+            return xa_air_opt_lv_bc_rw_go(insts, al_wrap((i + 1)), n, sub, map_put(env, nth(0, head(xa_air_inst_dsts(ins))), sub.get(k)), acc)
+        else:
+            return xa_air_opt_lv_bc_rw_go(insts, al_wrap((i + 1)), n, sub, env, cons(xa_air_opt_subst_inst(ins, env), acc))
+
+# Hoist up to `cap` constant `v.broadcast` instructions from `vb` (and optional `vbst`) into preheader list `pre-rev`.
+# Repeated and zero constants are hoisted first; remaining capacity fills with single-use constants.
+def xa_air_opt_lv_hoist_bc(pre_rev, vb, vbst, cap: int, bm):
+    if (cap <= 0):
+        return [pre_rev, vb, vbst, bm]
+    else:
+        s1 = xa_air_opt_lv_bc_scan(xa_air_blk_insts(vb), 0, al_len(xa_air_blk_insts(vb)), {}, {}, None)
+        s2 = (
+            s1
+            if (vbst is None)
+            else xa_air_opt_lv_bc_scan(xa_air_blk_insts(vbst), 0, al_len(xa_air_blk_insts(vbst)), nth(0, s1), nth(1, s1), nth(2, s1))
+        )
+        ord = reverse(nth(2, s2))
+        if (ord is None):
+            return [pre_rev, vb, vbst, bm]
+        else:
+            p1 = xa_air_opt_lv_bc_pick(ord, nth(0, s2), nth(1, s2), cap, None, None, {}, bm)
+            pk = xa_air_opt_lv_bc_pick(ord, nth(0, s2), nth(1, s2), nth(3, p1), True, nth(0, p1), nth(1, p1), nth(2, p1))
+            if (nth(0, pk) is None):
+                return [pre_rev, vb, vbst, bm]
+            else:
+                r1 = xa_air_opt_lv_bc_rw(vb, nth(1, pk), {})
+                r2 = (None if (vbst is None) else xa_air_opt_lv_bc_rw(vbst, nth(1, pk), tail(r1)))
+                return [append(nth(0, pk), pre_rev), head(r1), (None if (r2 is None) else head(r2)), nth(2, pk)]
+
+# Try descending broadcast hoist capacities `caps` and return the first `(list pre-rev vb vbst bm)` that passes
+# `xa-air-opt-lv-press-ok-p`, or nil if none fits the register budget.
+def xa_air_opt_lv_hoist_fit(pre_rev, vb, vbst, vh, bm, fx, wide_p, multi, caps):
+    if (caps is None):
+        return None
+    else:
+        hb = xa_air_opt_lv_hoist_bc(pre_rev, vb, vbst, head(caps), bm)
+        vb1 = nth(1, hb)
+        vst1 = nth(2, hb)
+        bm1 = nth(3, hb)
+        if al_truthy(xa_air_opt_lv_press_ok_p(
+            (vb1 if (vst1 is None) else vst1),
+            vh,
+            bm1,
+            fx,
+            (wide_p if al_truthy(wide_p) else al_bool(("cm" in bm1))),
+            multi,
+            (None if (vst1 is None) else vb1)
+        )):
+            return hb
+        else:
+            return xa_air_opt_lv_hoist_fit(pre_rev, vb, vbst, vh, bm, fx, wide_p, multi, tail(caps))
+
+# Exact BigInt-safe interval `[lo . hi]` evaluator for an `i32` DAG node under load/invariant bound `B` (`[-B, B-1]`).
+# local
+def xa_air_opt_lv_i32_iv(nd, b, ivm):
+    tag = head(nd)
+    if (al_eq(tag, sym("l")) or al_eq(tag, sym("ii32"))):
+        return cons(cons((0 - b), (b - 1)), ivm)
+    elif al_eq(tag, sym("ic")):
+        return cons(cons(nth(1, nd), nth(1, nd)), ivm)
+    else:
+        return xa_air_opt_lv_i32_iv_op(nd, b, ivm)
+
+# Tightened interval for `v.sub` of non-negative `x` minus `fdiv(x, d)` (or `(x - fdiv(x, d1)) - fdiv(x, d2)`).
+# local
+def xa_air_opt_lv_i32_sub_iv(nx, ny, a0, a1, b0, b1, ivm):
+    uy = xa_air_opt_lv_i32_unwrap(ny)
+    ux = xa_air_opt_lv_i32_unwrap(nx)
+    if ((a0 >= 0) and
+        al_eq(head(uy), sym("idv")) and
+        al_eq(nth(1, uy), sym("fdiv")) and
+        (nth(3, uy) >= 2) and
+        al_truthy(xa_air_opt_lv_vt_eq([cons(nx, nth(2, uy))], 0, 4))):
+        return cons((a0 - al_div(a0, nth(3, uy))), (a1 - al_div(a1, nth(3, uy))))
+    elif ((a0 >= 0) and
+        al_eq(head(uy), sym("idv")) and
+        al_eq(nth(1, uy), sym("fdiv")) and
+        (nth(3, uy) >= 2) and
+        al_eq(head(ux), sym("o")) and
+        al_equal(nth(1, ux), "v.sub") and
+        al_truthy((
+            lambda uxy:
+                (
+                    (
+                        (
+                            (
+                                (
+                                    xa_air_opt_lv_vt_eq([cons(nth(2, ux), nth(2, uxy))], 0, 4)
+                                    if al_truthy(xa_air_opt_lv_vt_eq([cons(nth(2, ux), nth(2, uy))], 0, 4))
+                                    else None
+                                )
+                                if (head(xa_air_opt_lv_i32_get_iv(nth(2, ux), ivm)) >= 0)
+                                else None
+                            )
+                            if (nth(3, uxy) >= 2)
+                            else None
+                        )
+                        if al_eq(nth(1, uxy), sym("fdiv"))
+                        else None
+                    )
+                    if al_eq(head(uxy), sym("idv"))
+                    else None
+                )
+        )(xa_air_opt_lv_i32_unwrap(nth(3, ux))))):
+        return cons(0, a1)
+    else:
+        return cons((a0 - b1), (a1 - b0))
+
+# Mutual helper evaluating interval bounds of `'idg`, `'o`, `'ish`, `'idv`, `'isl` nodes.
+# local
+def xa_air_opt_lv_i32_iv_op(nd, b, ivm):
+    tag = head(nd)
+    if al_eq(tag, sym("idg")):
+        if (nth(1, nd) in ivm):
+            return cons(ivm.get(nth(1, nd)), ivm)
+        else:
+            r = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm)
+            if al_truthy(r):
+                return cons(head(r), map_put(tail(r), nth(1, nd), head(r)))
+            else:
+                return None
+    elif al_eq(tag, sym("idv")):
+        rx = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm)
+        d = nth(3, nd)
+        k = nth(1, nd)
+        if (rx is None):
+            return None
+        else:
+            lo = head(head(rx))
+            hi = tail(head(rx))
+            iv = (cons(0, (d - 1)) if al_eq(k, sym("fmod")) else (cons(al_div(lo, d), al_div(hi, d)) if al_eq(k, sym("fdiv")) else cons(
+                ((0 - al_div((0 - lo), d)) if (lo < 0) else al_div(lo, d)),
+                ((0 - al_div((0 - hi), d)) if (hi < 0) else al_div(hi, d))
+            )))
+            return cons(iv, map_put(tail(rx), ("iv:" + str(nd)), iv))
+    elif al_eq(tag, sym("ish")):
+        rx = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm)
+        sop = nth(1, nd)
+        k = nth(3, nd)
+        if (rx is None):
+            return None
+        else:
+            lo = head(head(rx))
+            hi = tail(head(rx))
+            p = al_wrap((1 << (k & 63)))
+            iv = (cons((lo * p), (hi * p)) if al_equal(sop, "v.shl") else (cons(al_div(lo, p), al_div(hi, p)) if al_equal(sop, "v.sar") else (cons(0, 1) if al_equal(sop, "v.shr63") else (cons(al_div(lo, p), al_div(hi, p)) if (lo >= 0) else None))))
+            if (pairp(iv) and (head(iv) >= -2147483648) and (tail(iv) <= 2147483647)):
+                return cons(iv, map_put(tail(rx), ("iv:" + str(nd)), iv))
+            else:
+                return None
+    elif al_eq(tag, sym("isl")):
+        ra = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm)
+        rb = (xa_air_opt_lv_i32_iv(nth(3, nd), b, tail(ra)) if al_truthy(ra) else None)
+        rt = (xa_air_opt_lv_i32_iv(nth(4, nd), b, tail(rb)) if al_truthy(rb) else None)
+        rf = (xa_air_opt_lv_i32_iv(nth(5, nd), b, tail(rt)) if al_truthy(rt) else None)
+        if (rf is None):
+            return None
+        else:
+            return cons(
+                cons(
+                    (head(head(rt)) if (head(head(rt)) < head(head(rf))) else head(head(rf))),
+                    (tail(head(rt)) if (tail(head(rt)) > tail(head(rf))) else tail(head(rf)))
+                ),
+                tail(rf)
+            )
+    elif al_eq(tag, sym("o")):
+        rx = xa_air_opt_lv_i32_iv(nth(2, nd), b, ivm)
+        ry = (xa_air_opt_lv_i32_iv(nth(3, nd), b, tail(rx)) if al_truthy(rx) else None)
+        vop = nth(1, nd)
+        if (ry is None):
+            return None
+        else:
+            a0 = head(head(rx))
+            a1 = tail(head(rx))
+            b0 = head(head(ry))
+            b1 = tail(head(ry))
+            iv = (cons((a0 + b0), (a1 + b1)) if al_equal(vop, "v.add") else (xa_air_opt_lv_i32_sub_iv(nth(2, nd), nth(3, nd), a0, a1, b0, b1, tail(ry)) if al_equal(vop, "v.sub") else ((
+                lambda p0:
+                    (
+                        lambda p1:
+                            (
+                                lambda p2:
+                                    (
+                                        lambda p3:
+                                            (
+                                                lambda lo0:
+                                                    (
+                                                        lambda lo1:
+                                                            (
+                                                                lambda hi0:
+                                                                    (
+                                                                        lambda hi1:
+                                                                            cons((lo0 if (lo0 < lo1) else lo1), (hi0 if (hi0 > hi1) else hi1))
+                                                                    )((p2 if (p2 > p3) else p3))
+                                                            )((p0 if (p0 > p1) else p1))
+                                                    )((p2 if (p2 < p3) else p3))
+                                            )((p0 if (p0 < p1) else p1))
+                                    )((a1 * b1))
+                            )((a1 * b0))
+                    )((a0 * b1))
+            )((a0 * b0)) if al_equal(vop, "v.mul") else (cons(0, nth(1, nth(3, nd))) if (al_equal(vop, "v.and") and al_eq(head(nth(3, nd)), sym("ic")) and (nth(1, nth(3, nd)) >= 0)) else (cons(0, nth(1, nth(2, nd))) if (al_equal(vop, "v.and") and al_eq(head(nth(2, nd)), sym("ic")) and (nth(1, nth(2, nd)) >= 0)) else cons(-2147483648, 2147483647))))))
+            if ((head(iv) >= -2147483648) and (tail(iv) <= 2147483647)):
+                return cons(iv, tail(ry))
+            else:
+                return None
+    else:
+        return None
+
+# Evaluate intervals of all trees `ts` under bound `b`: returns `ivm` if all fit in `i32`, else nil.
+# local
+def xa_air_opt_lv_i32_iv_all(ts, b, ivm):
+    if (ts is None):
+        return ivm
+    else:
+        r = xa_air_opt_lv_i32_iv(head(ts), b, ivm)
+        if (r is None):
+            return None
+        else:
+            return xa_air_opt_lv_i32_iv_all(tail(ts), b, tail(r))
+
+# Pick the largest safe symmetric input bound `B` from `(2^31, 2^30, 2^22, 2^15, 2^10)` where all trees `ts` never
+# overflow signed `i32`: returns `(list B ivm load-names)` or nil.
+def xa_air_opt_lv_i32_meta(ts, bs, lds_list):
+    if (bs is None):
+        return None
+    else:
+        ivm = xa_air_opt_lv_i32_iv_all(ts, head(bs), {})
+        if (not (ivm is None)):
+            return [head(bs), ivm, xa_air_opt_lv_i32_lnames(lds_list, None, {})]
+        else:
+            return xa_air_opt_lv_i32_meta(ts, tail(bs), lds_list)
+
+# Strip trailing power-of-2 factors from `d`: returns `(tz . d_odd)`.
+# local
+def xa_air_opt_lv_ctz_div(d, tz: int):
+    if ((d < 2) or (not al_num_eq((d % 2), 0))):
+        return cons(tz, d)
+    else:
+        return xa_air_opt_lv_ctz_div(al_div(d, 2), al_wrap((tz + 1)))
+
+# Check whether `(x * M) >>> k` is exact for all `x in [0, hi]` and divisor `d` over shifts `ks`: returns `(k . m)` or nil.
+# local
+def xa_air_opt_lv_find_sdiv(hi, d, ks):
+    if (ks is None):
+        return None
+    else:
+        k = head(ks)
+        p2 = al_wrap((1 << (k & 63)))
+        m = al_div((p2 + (d - 1)), d)
+        rem = ((m * d) - p2)
+        if (((hi * m) < 4294967296) and ((hi * rem) < p2)):
+            return cons(k, m)
+        else:
+            return xa_air_opt_lv_find_sdiv(hi, d, tail(ks))
+
+# Emit unsigned `floor(x / d)` via `(x * M) >>> k` (or `((x >>> tz) * M) >>> k` for even `d`) when exact on `[0, hi]`.
+def xa_air_opt_lv_sv_small_div_any(vx, hi, d, vty, ms, fx):
+    sm = xa_air_opt_lv_sv_small_div(vx, hi, d, [12, 16, 20, 24], vty, ms, fx)
+    if (not (sm is None)):
+        return sm
+    else:
+        cd = xa_air_opt_lv_ctz_div(d, 0)
+        tz = head(cd)
+        do = tail(cd)
+        hi2 = (al_div(hi, al_wrap((1 << (tz & 63)))) if (tz >= 1) else 0)
+        km = (xa_air_opt_lv_find_sdiv(hi2, do, [12, 16, 20, 24]) if ((tz >= 1) and (do >= 3)) else None)
+        if (km is None):
+            return None
+        else:
+            sh = xa_air_opt_loop_emit(ms, "lv_dt", vty, "v.shr", [vx, [sym("imm-i"), tz]], fx)
+            cm = xa_air_opt_lv_sv_ic(tail(km), vty, tail(sh), fx)
+            pr = xa_air_opt_loop_emit(tail(cm), "lv_dm", vty, "v.mul", [head(sh), head(cm)], fx)
+            return xa_air_opt_loop_emit(tail(pr), "lv_ds", vty, "v.shr", [head(pr), [sym("imm-i"), head(km)]], fx)
+
+# Extract `(base . c)` when `nd` unwraps to `(v.add base (ic c))` or `(v.add (ic c) base)`, else nil.
+# local
+def xa_air_opt_lv_i32_split_c(nd):
+    u = xa_air_opt_lv_i32_unwrap(nd)
+    if (not (pairp(u) and al_eq(head(u), sym("o")) and al_equal(nth(1, u), "v.add"))):
+        return None
+    else:
+        u2 = xa_air_opt_lv_i32_unwrap(nth(2, u))
+        u3 = xa_air_opt_lv_i32_unwrap(nth(3, u))
+        if al_eq(head(u3), sym("ic")):
+            return cons(nth(2, u), nth(1, u3))
+        elif al_eq(head(u2), sym("ic")):
+            return cons(nth(3, u), nth(1, u2))
+        else:
+            return None
+
+# Combine `base + c` (dropping `+ 0` and folding nested constant addends within signed `i32`).
+# local
+def xa_air_opt_lv_i32_add_c(base, c):
+    sp = xa_air_opt_lv_i32_split_c(base)
+    if al_num_eq(c, 0):
+        return base
+    elif (pairp(sp) and ((tail(sp) + c) >= -2147483648) and ((tail(sp) + c) <= 2147483647)):
+        s = (tail(sp) + c)
+        if al_num_eq(s, 0):
+            return head(sp)
+        else:
+            return [sym("o"), "v.add", head(sp), [sym("ic"), s]]
+    else:
+        return [sym("o"), "v.add", base, [sym("ic"), c]]
+
+# Normalize `v.sub x (ic c)` to `v.add x (ic -c)` and float/combine constant addends in `i32` add chains.
+def xa_air_opt_lv_i32_fold_add(vop, nx, ny):
+    ux = xa_air_opt_lv_i32_unwrap(nx)
+    uy = xa_air_opt_lv_i32_unwrap(ny)
+    if (al_equal(vop, "v.sub") and al_eq(head(uy), sym("ic")) and (nth(1, uy) > -2147483648)):
+        return xa_air_opt_lv_i32_add_c(nx, (0 - nth(1, uy)))
+    elif (not al_equal(vop, "v.add")):
+        return [sym("o"), vop, nx, ny]
+    elif al_eq(head(uy), sym("ic")):
+        return xa_air_opt_lv_i32_add_c(nx, nth(1, uy))
+    elif al_eq(head(ux), sym("ic")):
+        return xa_air_opt_lv_i32_add_c(ny, nth(1, ux))
+    else:
+        sx = xa_air_opt_lv_i32_split_c(nx)
+        sy = xa_air_opt_lv_i32_split_c(ny)
+        if (pairp(sx) and
+            pairp(sy) and
+            ((tail(sx) + tail(sy)) >= -2147483648) and
+            ((tail(sx) + tail(sy)) <= 2147483647)):
+            return xa_air_opt_lv_i32_add_c([sym("o"), "v.add", head(sx), head(sy)], (tail(sx) + tail(sy)))
+        elif pairp(sx):
+            return xa_air_opt_lv_i32_add_c([sym("o"), "v.add", head(sx), ny], tail(sx))
+        elif pairp(sy):
+            return xa_air_opt_lv_i32_add_c([sym("o"), "v.add", nx, head(sy)], tail(sy))
+        else:
+            return [sym("o"), vop, nx, ny]
 

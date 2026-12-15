@@ -1073,6 +1073,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{258}:
       case int64_t{264}:
       case int64_t{270}:
+      case int64_t{274}:
+      case int64_t{275}:
+      case int64_t{276}:
       {
         return int64_t{6};
       }
@@ -1192,6 +1195,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{269}:
       case int64_t{271}:
       case int64_t{272}:
+      case int64_t{273}:
       {
         return int64_t{5};
       }
@@ -3351,7 +3355,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else if (((op >= int64_t{249}) && (op <= int64_t{260})) ||
     (op == int64_t{264}) ||
     (op == int64_t{265}) ||
-    ((op >= int64_t{268}) && (op <= int64_t{272}))) {
+    ((op >= int64_t{268}) && (op <= int64_t{276}))) {
     return xa_enc_avx2_int_raw(op, ins, acc);
   } else {
     return xa_enc_inst_raw_high(ins, vaddr, lbls, acc);
@@ -3368,7 +3372,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272.
+/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276.
 [[nodiscard]] AlVal xa_enc_avx2_int_raw(auto op, auto ins, auto acc) {
   const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "avx2-int");
   const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "avx2-int");
@@ -3381,6 +3385,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{252}:
       case int64_t{268}:
       case int64_t{269}:
+      case int64_t{273}:
       {
         return xa_enc_vex_yyy_pp_raw(
           int64_t{1},
@@ -3410,6 +3415,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 {
                   return int64_t{102};
                 }
+                case int64_t{273}:
+                {
+                  return int64_t{250};
+                }
                 default: break;
               }
             }
@@ -3423,20 +3432,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
       case int64_t{253}:
       case int64_t{254}:
+      case int64_t{274}:
+      case int64_t{275}:
       {
-        const auto b1 = xa_vex_b1(int64_t{0}, xa_reg_hi(s), int64_t{1});
-        const auto b2 = xa_vex_b2_pp(int64_t{0}, d, int64_t{1}, int64_t{1});
-        const auto mrm = xa_modrm(int64_t{3}, ((op == int64_t{253}) ? int64_t{2} : int64_t{6}), xa_reg_lo(s));
-        const auto ib = xa_chk_u8(al_nth(int64_t{3}, ins), "vpsrlq/vpsllq");
-        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{115}, mrm, ib), acc);
+        return al_cons(xa_pk6(
+          int64_t{196},
+          xa_vex_b1(int64_t{0}, xa_reg_hi(s), int64_t{1}),
+          xa_vex_b2_pp(int64_t{0}, d, int64_t{1}, int64_t{1}),
+          (((op == int64_t{253}) || (op == int64_t{254})) ? int64_t{115} : int64_t{114}),
+          xa_modrm(
+            int64_t{3},
+            (((op == int64_t{253}) || (op == int64_t{274})) ? int64_t{2} : int64_t{6}),
+            xa_reg_lo(s)
+          ),
+          xa_chk_u8(al_nth(int64_t{3}, ins), "vpsrld/vpslld/vpsrlq/vpsllq")
+        ), acc);
       }
       case int64_t{255}:
       {
-        const auto b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s), int64_t{1});
-        const auto b2 = xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, int64_t{1});
-        const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s));
-        const auto ib = xa_chk_u8(al_nth(int64_t{3}, ins), "vpshufd");
-        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{112}, mrm, ib), acc);
+        return al_cons(xa_pk6(
+          int64_t{196},
+          xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s), int64_t{1}),
+          xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, int64_t{1}),
+          int64_t{112},
+          xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s)),
+          xa_chk_u8(al_nth(int64_t{3}, ins), "vpshufd")
+        ), acc);
       }
       case int64_t{256}:
       {
@@ -3445,19 +3466,25 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{257}:
       {
         const auto s2 = xa_chk_reg16(al_nth(int64_t{3}, ins), "vinserti128");
-        const auto ib = xa_chk_u1(al_nth(int64_t{4}, ins), "vinserti128");
-        const auto b1 = xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), int64_t{3});
-        const auto b2 = xa_vex_b2_pp(int64_t{0}, s, int64_t{1}, int64_t{1});
-        const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s2));
-        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{56}, mrm, ib), acc);
+        return al_cons(xa_pk6(
+          int64_t{196},
+          xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), int64_t{3}),
+          xa_vex_b2_pp(int64_t{0}, s, int64_t{1}, int64_t{1}),
+          int64_t{56},
+          xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s2)),
+          xa_chk_u1(al_nth(int64_t{4}, ins), "vinserti128")
+        ), acc);
       }
       case int64_t{258}:
       {
-        const auto ib = xa_chk_u1(al_nth(int64_t{3}, ins), "vextracti128");
-        const auto b1 = xa_vex_b1(xa_reg_hi(s), xa_reg_hi(d), int64_t{3});
-        const auto b2 = xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, int64_t{1});
-        const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(s), xa_reg_lo(d));
-        return al_cons(xa_pk6(int64_t{196}, b1, b2, int64_t{57}, mrm, ib), acc);
+        return al_cons(xa_pk6(
+          int64_t{196},
+          xa_vex_b1(xa_reg_hi(s), xa_reg_hi(d), int64_t{3}),
+          xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, int64_t{1}),
+          int64_t{57},
+          xa_modrm(int64_t{3}, xa_reg_lo(s), xa_reg_lo(d)),
+          xa_chk_u1(al_nth(int64_t{3}, ins), "vextracti128")
+        ), acc);
       }
       case int64_t{259}:
       {
@@ -3542,13 +3569,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           acc
         );
       }
+      case int64_t{276}:
+      {
+        const auto s2 = xa_chk_reg16(al_nth(int64_t{3}, ins), "vpblendd");
+        const auto ib = xa_chk_u8(al_nth(int64_t{4}, ins), "vpblendd");
+        return al_cons(xa_pk6(
+          int64_t{196},
+          xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), int64_t{3}),
+          xa_vex_b2_pp(int64_t{0}, s, int64_t{1}, int64_t{1}),
+          int64_t{2},
+          xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s2)),
+          ib
+        ), acc);
+      }
       default: break;
     }
   }
   return xa_x64_mir_unknown_err(op);
 }
 
-/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272 in Intel-syntax GAS.
+/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS.
 [[nodiscard]] AlVal xa_gas_avx2_int(auto op, auto ins) {
   const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "avx2-int");
   const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "avx2-int");
@@ -3562,6 +3602,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{264}:
       case int64_t{268}:
       case int64_t{269}:
+      case int64_t{273}:
       {
         return xa_gas_yyy(
           [&]() -> AlVal {
@@ -3592,6 +3633,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 {
                   return "  vpcmpgtd ";
                 }
+                case int64_t{273}:
+                {
+                  return "  vpsubd ";
+                }
                 default: break;
               }
             }
@@ -3606,6 +3651,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{254}:
       case int64_t{255}:
       case int64_t{265}:
+      case int64_t{274}:
+      case int64_t{275}:
       {
         return xa_cat5(
           [&]() -> AlVal {
@@ -3623,6 +3670,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                 case int64_t{265}:
                 {
                   return "  vprolq ";
+                }
+                case int64_t{274}:
+                {
+                  return "  vpsrld ";
+                }
+                case int64_t{275}:
+                {
+                  return "  vpslld ";
                 }
                 default: break;
               }
@@ -3703,6 +3758,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           ", ",
           xa_ymm_name(s),
           "\n"
+        );
+      }
+      case int64_t{276}:
+      {
+        return xa_cat5(
+          "  vpblendd ",
+          xa_ymm_name(d),
+          ", ",
+          xa_ymm_name(s),
+          xa_cat5(
+            ", ",
+            xa_ymm_name(xa_chk_reg16(al_nth(int64_t{3}, ins), "vpblendd")),
+            ", ",
+            al_str(xa_chk_u8(al_nth(int64_t{4}, ins), "vpblendd")),
+            "\n"
+          )
         );
       }
       default: break;

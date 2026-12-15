@@ -1707,11 +1707,21 @@ func xaBeX64WideInstBadP(_ ins: Any?, _ valtbl: Any?, _ vmap: Any?, _ locMap: An
         opstr == "v.cmpeq" ||
         opstr == "v.cmpgt" ||
         opstr == "v.xor" ||
-        opstr == "v.or") {
+        opstr == "v.or" ||
+        opstr == "v.and") {
         return (!pairp(args.1) ||
             xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0 ||
             xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0 ||
             (xaBeX64VBinopOpc(opstr, nth(0, xaBeX64VecInfo(d0Ty)), 32)) == nil)
+    } else if opstr == "v.umulhs" {
+        return (!(xaListLen(args) == 3) ||
+            xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0 ||
+            xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0 ||
+            !(nth(0, xaBeX64VecInfo(d0Ty)) == "i32"))
+    } else if (opstr == "v.shr" || opstr == "v.shl") {
+        return (!(xaListLen(args) == 2) ||
+            xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0 ||
+            !(nth(0, xaBeX64VecInfo(d0Ty)) == "i32"))
     } else if opstr == "v.fma" {
         return (!pairp(args.1.1) ||
             xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0 ||

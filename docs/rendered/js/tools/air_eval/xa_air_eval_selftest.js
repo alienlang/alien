@@ -552,6 +552,11 @@ function xaireTests25Harden(acc) {
   const mCln = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_length c)) (ret r))))";
   const mCrv = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_reverse c)) (ret r))))";
   const mCnt = "(air-module m (func main () -> (val) (block entry () (= k (h.const 999999)) (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_nth k c)) (ret r))))";
+  const mUm = "(air-module m (func main () -> (i64 i64) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1000))) (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 1374389535))) (= (c (v i32 4)) (v.umulhs a b (i 5))) (= (d (v i32 4)) (v.shr c (i 1))) (= (e (v i32 4)) (v.shl d (i 1))) (= (r0 i32) (v.extract (type i32) c (i 0))) (= (r1 i32) (v.extract (type i32) e (i 0))) (= (w0 i64) (l.sext i64 r0)) (= (w1 i64) (l.sext i64 r1)) (ret w0 w1))))";
+  const mUb1 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 32))) (ret r))))";
+  const mUb2 = "(air-module m (func main () -> ((v f64 2)) (block entry () (= (a (v f64 2)) (v.broadcast (type (v f64 2)) (f 1.0))) (= (r (v f64 2)) (v.shl a (i 1))) (ret r))))";
+  const mUb3 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 18446744073709551647))) (ret r))))";
+  const mUb4 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i -18446744073709551615))) (ret r))))";
   const __th_1 = acc;
   const __th_2 = xaireStCheck("70a.reify_cdr_cycle", mCdr, "main", null, 500n, null, sym("done"), "(#<href 0x10000001> . #<href 0x10000001>)", __th_1);
   const __th_3 = xaireStCheck("70b.reify_car_cycle", mCar, "main", null, 500n, null, sym("done"), "(#<href 0x10000001>)", __th_2);
@@ -563,7 +568,12 @@ function xaireTests25Harden(acc) {
   const __th_9 = xaireStCheck("70h.cyclic_equal_trap", mCeq, "main", null, 500n, null, sym("trap"), "fuel", __th_8);
   const __th_10 = xaireStCheck("70i.cyclic_length_trap", mCln, "main", null, 500n, null, sym("trap"), "fuel", __th_9);
   const __th_11 = xaireStCheck("70j.cyclic_reverse_trap", mCrv, "main", null, 500n, null, sym("trap"), "fuel", __th_10);
-  return xaireStCheck("70k.cyclic_nth_trap", mCnt, "main", null, 500n, null, sym("trap"), "fuel", __th_11);
+  const __th_12 = xaireStCheck("70k.cyclic_nth_trap", mCnt, "main", null, 500n, null, sym("trap"), "fuel", __th_11);
+  const __th_13 = xaireStCheck("70l.simd_umulhs_shr_shl", mUm, "main", null, 500n, null, sym("done"), "(values 10 10)", __th_12);
+  const __th_14 = xaireStCheck("70m.simd_shr_oob_trap", mUb1, "main", null, 500n, null, sym("trap"), "type", __th_13);
+  const __th_15 = xaireStCheck("70n.simd_shl_f64_trap", mUb2, "main", null, 500n, null, sym("trap"), "type", __th_14);
+  const __th_16 = xaireStCheck("70o.simd_shr_bigpos_trap", mUb3, "main", null, 500n, null, sym("trap"), "type", __th_15);
+  return xaireStCheck("70p.simd_shr_bigneg_trap", mUb4, "main", null, 500n, null, sym("trap"), "type", __th_16);
 }
 
 /**

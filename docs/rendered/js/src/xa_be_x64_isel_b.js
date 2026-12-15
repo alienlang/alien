@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 95 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2588,6 +2588,8 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
     } else if (al_equal(opstr, "v.sub")) {
       if (al_equal(ety, "f64")) {
         return 212n;
+      } else if (al_equal(ety, "i32")) {
+        return 273n;
       } else {
         return null;
       }
@@ -2627,6 +2629,8 @@ function xaBeX64VBinopOpc(opstr, ety, tb) {
       }
     } else if (al_equal(opstr, "v.or")) {
       return 174n;
+    } else if (al_equal(opstr, "v.and")) {
+      return 250n;
     } else if (al_equal(opstr, "v.xor")) {
       if (al_truthy(xaBeX64VFloatP(ety))) {
         return null;
@@ -2783,7 +2787,7 @@ function xaBeX64VFastBroadcast(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, st) {
       return null;
     } else {
       const __th_1 = st;
-      const __th_2 = xaBeX64Emit([79n, dx, sg], __th_1);
+      const __th_2 = xaBeX64Emit([259n, dx, sg], __th_1);
       return xaBeX64Emit([133n, dx, dx], __th_2);
     }
   } else if (((tb === 32n) && (al_equal(ety, "i32") || al_equal(ety, "i64")))) {
@@ -2791,12 +2795,12 @@ function xaBeX64VFastBroadcast(srcOp, d0Xloc, d0Ty, locMap, vmap, fr, st) {
     const bop = (al_equal(ety, "i32") ? 166n : 165n);
     if ((sg >= 0n)) {
       const __th_1 = st;
-      const __th_2 = xaBeX64Emit([79n, dx, sg], __th_1);
+      const __th_2 = xaBeX64Emit([259n, dx, sg], __th_1);
       return xaBeX64Emit([bop, dx, dx], __th_2);
     } else if ((al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i")))) {
       const __th_1 = st;
       const __th_2 = xaBeX64LoadOpGpr(srcOp, 11n, locMap, vmap, fr, null, null, __th_1);
-      const __th_3 = xaBeX64Emit([79n, dx, 11n], __th_2);
+      const __th_3 = xaBeX64Emit([259n, dx, 11n], __th_2);
       return xaBeX64Emit([bop, dx, dx], __th_3);
     } else {
       return null;
@@ -2858,6 +2862,8 @@ function xaBeX64EmitVFast(opstr, args, d0Xloc, d0Ty, valtbl, locMap, vmap, fr, s
     return xaBeX64VFastSqrt(head(rem), d0Xloc, d0Ty, locMap, vmap, fr, st);
   } else if (al_equal(opstr, "v.fma")) {
     return xaBeX64VFastFma(args, d0Xloc, d0Ty, locMap, vmap, fr, st);
+  } else if ((al_equal(opstr, "v.umulhs") || al_equal(opstr, "v.shr") || al_equal(opstr, "v.shl"))) {
+    return xaBeX64VFastI32Ext(opstr, args, d0Xloc, d0Ty, locMap, vmap, fr, st);
   } else if (al_equal(opstr, "v.broadcast")) {
     return xaBeX64VFastBroadcast(head(rem), d0Xloc, d0Ty, locMap, vmap, fr, st);
   } else if (al_equal(opstr, "v.movemask")) {
@@ -3057,6 +3063,138 @@ function xaBeX64EmitVWidenLanes(k, lanes, flP, tmp0, tmp1, tx, st) {
           return xaBeX64Emit([3n, 5n, al_wrap((tmp1 + al_wrap((8n * k)))), 11n], __th_4);
         })()
     ));
+  }
+}
+
+/**
+ * Register-resident 32-byte AVX2 lowering for `v.umulhs` (u32*u32 >> (32+s)), `v.shr` (`vpsrld`), and `v.shl` (`vpslld`).
+ * Uses native AVX2 ops (`251`/`255`/`274`/`275`/`276`), scratch `t0` (spilled only if live), and a saved `t1` when `ax != bx` and `dx` aliases `ax`/`bx`.
+ */
+function xaBeX64VFastI32Ext(opstr, args, d0Xloc, d0Ty, locMap, vmap, fr, st) {
+  const vi = xaBeX64VecInfo(d0Ty);
+  const ety = nth(0n, vi);
+  const tb = nth(3n, vi);
+  const umP = al_equal(opstr, "v.umulhs");
+  const dx = xaBeX64OpXmmId(d0Xloc);
+  const ax = xaBeX64VOpXid(nth(0n, args), locMap, vmap, fr);
+  const bx = (al_truthy(umP) ? xaBeX64VOpXid(nth(1n, args), locMap, vmap, fr) : 0n);
+  const k = xaAirVOpArg1(nth((al_truthy(umP) ? 2n : 1n), args));
+  if (((!(tb === 32n)) ||
+    (!(al_equal(ety, "i32"))) ||
+    (dx < 0n) ||
+    (ax < 0n) ||
+    (al_truthy(umP) && (bx < 0n)))) {
+    return null;
+  } else if (((!al_truthy(umP)) && (k === 0n))) {
+    if ((dx === ax)) {
+      return st;
+    } else {
+      return xaBeX64Emit([164n, dx, ax], st);
+    }
+  } else if ((!al_truthy(umP))) {
+    return xaBeX64Emit([(al_equal(opstr, "v.shr") ? 274n : 275n), dx, ax, k], st);
+  } else {
+    const sameAb = al_bool((ax === bx));
+    const reuseDx = (al_bool((!(dx === ax))) && al_bool((!(dx === bx))));
+    const needT1 = (al_bool((!al_truthy(sameAb))) && al_bool((!al_truthy(reuseDx))));
+    const t0 = xaBeX64PickXmmTemp(fr, [dx, ax, bx]);
+    const t1 = (al_truthy(needT1) ? xaBeX64PickXmmTemp(fr, [dx, ax, bx, t0]) : dx);
+    const f0 = xaBeX64XmmFreeP(fr, t0);
+    const f1 = ((!al_truthy(needT1)) ? true : xaBeX64XmmFreeP(fr, t1));
+    const tmp3 = xaBeX64FrTmp3(fr);
+    const tmp1 = xaBeX64FrTmp1(fr);
+    const s0 = (al_truthy(f0) ? st : xaBeX64Emit([128n, 5n, tmp3, t0], st));
+    const s1 = (al_truthy(f1) ? s0 : xaBeX64Emit([128n, 5n, tmp1, t1], s0));
+    const s2 = (
+      al_truthy(sameAb)
+        ? (() => {
+          const __th_1 = s1;
+          const __th_2 = xaBeX64Emit([255n, t0, ax, 245n], __th_1);
+          return xaBeX64Emit([251n, t0, t0, t0], __th_2);
+        })()
+        : (() => {
+          const __th_1 = s1;
+          const __th_2 = xaBeX64Emit([255n, t0, ax, 245n], __th_1);
+          const __th_3 = xaBeX64Emit([255n, t1, bx, 245n], __th_2);
+          return xaBeX64Emit([251n, t0, t0, t1], __th_3);
+        })()
+    );
+    const s3 = (() => {
+      const __th_1 = s2;
+      const __th_2 = xaBeX64Emit([251n, dx, ax, bx], __th_1);
+      const __th_3 = xaBeX64Emit([255n, dx, dx, 245n], __th_2);
+      return xaBeX64Emit([276n, dx, dx, t0, 170n], __th_3);
+    })();
+    const s4 = ((k > 0n) ? xaBeX64Emit([274n, dx, dx, k], s3) : s3);
+    const s5 = (al_truthy(f1) ? s4 : xaBeX64Emit([127n, t1, 5n, tmp1], s4));
+    if (al_truthy(f0)) {
+      return s5;
+    } else {
+      return xaBeX64Emit([127n, t0, 5n, tmp3], s5);
+    }
+  }
+}
+
+/** Lane loop for 128-bit staged fallback of `v.umulhs`, `v.shr`, and `v.shl` over `i32` lanes. */
+function xaBeX64VI32ExtLoop(opstr, k, idx, lanes, tmp0, tmp1, st) {
+  if ((idx >= lanes)) {
+    return st;
+  } else {
+    const dA = al_wrap((tmp0 + al_wrap((idx * 4n))));
+    const s1 = xaBeX64Emit([135n, 0n, 5n, dA], st);
+    const s2 = (al_equal(opstr, "v.umulhs") ? (() => {
+      const __th_1 = s1;
+      const __th_2 = xaBeX64Emit([135n, 11n, 5n, al_wrap((tmp1 + al_wrap((idx * 4n))))], __th_1);
+      const __th_3 = xaBeX64Emit([37n, 0n, 11n], __th_2);
+      return xaBeX64Emit([35n, 0n, al_wrap((32n + k))], __th_3);
+    })() : ((al_equal(opstr, "v.shr") && (k > 0n)) ? xaBeX64Emit([35n, 0n, k], s1) : ((al_equal(opstr, "v.shl") && (k > 0n)) ? xaBeX64Emit([34n, 0n, k], s1) : s1)));
+    return xaBeX64VI32ExtLoop(opstr, k, al_wrap((idx + 1n)), lanes, tmp0, tmp1, xaBeX64Emit([136n, 5n, dA, 0n], s2));
+  }
+}
+
+/** 128-bit staged scalar fallback for `v.umulhs`, `v.shr`, and `v.shl` on `(vec i32 4)` (baseline SSE2, zero SSE4.1). */
+function xaBeX64EmitVI32Ext(opstr, d0Xloc, d0Ty, args, locMap, vmap, fr, dataMap, st) {
+  const umP = al_equal(opstr, "v.umulhs");
+  const lanes = nth(1n, xaBeX64VecInfo(d0Ty));
+  const opA = nth(0n, args);
+  const opB = (al_truthy(umP) ? nth(1n, args) : null);
+  const k = xaAirVOpArg1(nth((al_truthy(umP) ? 2n : 1n), args));
+  const tmp0 = xaBeX64FrTmp0(fr);
+  const tmp1 = xaBeX64FrTmp1(fr);
+  const tmp2 = xaBeX64FrTmp2(fr);
+  const ax = xaBeX64VOpXid(opA, locMap, vmap, fr);
+  const bx = (al_truthy(umP) ? xaBeX64VOpXid(opB, locMap, vmap, fr) : -1n);
+  const tx = xaBeX64PickXmmTemp(fr, [ax, bx]);
+  const s0 = (() => {
+    const __th_1 = st;
+    const __th_2 = xaBeX64EmitXmmTmpSave(fr, 5n, tmp2, tx, __th_1);
+    return xaBeX64Emit([18n, 0n], __th_2);
+  })();
+  const s1 = (() => {
+    const __th_1 = s0;
+    const __th_2 = xaBeX64LoadOpXmm(opA, tx, locMap, vmap, fr, dataMap, __th_1);
+    return xaBeX64Emit([98n, 5n, tmp0, tx], __th_2);
+  })();
+  const s2 = (
+    (!al_truthy(umP))
+      ? s1
+      : (() => {
+        const __th_1 = s1;
+        const __th_2 = xaBeX64LoadOpXmm(opB, tx, locMap, vmap, fr, dataMap, __th_1);
+        return xaBeX64Emit([98n, 5n, tmp1, tx], __th_2);
+      })()
+  );
+  const s3 = (() => {
+    const __th_1 = s2;
+    const __th_2 = xaBeX64VI32ExtLoop(opstr, k, 0n, lanes, tmp0, tmp1, __th_1);
+    const __th_3 = xaBeX64Emit([19n, 0n], __th_2);
+    return xaBeX64EmitXmmTmpRest(fr, tx, 5n, tmp2, __th_3);
+  })();
+  const dx = xaBeX64OpXmmId(d0Xloc);
+  if ((dx >= 0n)) {
+    return xaBeX64Emit([97n, dx, 5n, tmp0], s3);
+  } else {
+    return xaBeX64MovXloc(d0Xloc, cons(sym("mem-simd"), tmp0), fr, s3);
   }
 }
 

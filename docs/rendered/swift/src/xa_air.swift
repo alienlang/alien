@@ -1917,6 +1917,12 @@ func xaAirOpInfoV(_ op: Any?) -> Any? {
         return ["l", "op", 2, 2, 0, 0]
     } else if op == "v.fma" {
         return ["l", "op", 3, 3, 0, 0]
+    } else if op == "v.umulhs" {
+        return ["l", "op", 3, 3, 0, 0]
+    } else if op == "v.shr" {
+        return ["l", "op", 2, 2, 0, 0]
+    } else if op == "v.shl" {
+        return ["l", "op", 2, 2, 0, 0]
     } else if op == "v.sdot" {
         return ["l", "op", 3, 3, 0, 0]
     } else if op == "v.f16.widen" {

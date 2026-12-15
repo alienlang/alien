@@ -2846,7 +2846,16 @@ def xa_air_v_typing_vec_a_op_p(opstr) -> bool:
                                                                 al_equal(opstr, "v.pack") or
                                                                 (
                                                                     al_equal(opstr, "v.packh") or
-                                                                    (al_equal(opstr, "v.widen") or (al_equal(opstr, "v.div") or al_equal(opstr, "v.sqrt")))
+                                                                    (
+                                                                        al_equal(opstr, "v.widen") or
+                                                                        (
+                                                                            al_equal(opstr, "v.div") or
+                                                                            (
+                                                                                al_equal(opstr, "v.sqrt") or
+                                                                                (al_equal(opstr, "v.umulhs") or (al_equal(opstr, "v.shr") or al_equal(opstr, "v.shl")))
+                                                                            )
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -2989,6 +2998,80 @@ def xa_air_v_check_inst_typing_vec_a(inst, valtbl, blocks, data_map, fn_map, pri
             return e1
         else:
             return xa_air_v_push_err(e1, fn_name, blk_name, src, "v.broadcast arg must match vec element type")
+    elif al_equal(opstr, "v.umulhs"):
+        k = (nth(2, args) if al_num_eq(xa_list_len(args), 3) else None)
+        kv = (xa_air_v_op_arg1(k) if al_eq(xa_air_v_op_tag(k), sym("imm-i")) else None)
+        ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (numberp(kv) and (al_bool((not f64p(kv))) and (al_bool((kv >= 0)) and al_bool((kv <= 31)))))
+                                    if al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(1, args), valtbl), d0ty))
+                                    else None
+                                )
+                                if al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(0, args), valtbl), d0ty))
+                                else None
+                            )
+                            if al_num_eq(xa_list_len(args), 3)
+                            else None
+                        )
+                        if (al_equal(nth(2, d0ty), 4) or al_equal(nth(2, d0ty), 8))
+                        else None
+                    )
+                    if al_equal(str(nth(1, d0ty)), "i32")
+                    else None
+                )
+                if al_truthy(xa_air_v_vec_type_p(d0ty))
+                else None
+            )
+            if al_num_eq(ndsts, 1)
+            else None
+        )
+        if al_truthy(ok):
+            return errs
+        else:
+            return xa_air_v_push_err(
+                errs,
+                fn_name,
+                blk_name,
+                src,
+                "v.umulhs expects (vec i32 4|8), (vec i32 4|8), imm 0..31"
+            )
+    elif (al_equal(opstr, "v.shr") or al_equal(opstr, "v.shl")):
+        k = (nth(1, args) if al_num_eq(xa_list_len(args), 2) else None)
+        kv = (xa_air_v_op_arg1(k) if al_eq(xa_air_v_op_tag(k), sym("imm-i")) else None)
+        ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (numberp(kv) and (al_bool((not f64p(kv))) and (al_bool((kv >= 0)) and al_bool((kv <= 31)))))
+                                if al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(0, args), valtbl), d0ty))
+                                else None
+                            )
+                            if al_num_eq(xa_list_len(args), 2)
+                            else None
+                        )
+                        if (al_equal(nth(2, d0ty), 4) or al_equal(nth(2, d0ty), 8))
+                        else None
+                    )
+                    if al_equal(str(nth(1, d0ty)), "i32")
+                    else None
+                )
+                if al_truthy(xa_air_v_vec_type_p(d0ty))
+                else None
+            )
+            if al_num_eq(ndsts, 1)
+            else None
+        )
+        if al_truthy(ok):
+            return errs
+        else:
+            return xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " expects (vec i32 4|8), imm 0..31"))
     elif al_equal(opstr, "v.widen"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         mty = (xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else None)

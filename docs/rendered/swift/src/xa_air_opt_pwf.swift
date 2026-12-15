@@ -166,6 +166,9 @@ func xaAirPwfRoOpP(_ op: Any?) -> Any? {
                 op == "v.and" ||
                 op == "v.xor" ||
                 op == "v.fma" ||
+                op == "v.umulhs" ||
+                op == "v.shr" ||
+                op == "v.shl" ||
                 op == "v.sdot" ||
                 op == "v.f16.widen" ||
                 op == "v.f16.narrow" ||

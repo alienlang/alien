@@ -4072,8 +4072,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 272) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..272 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 276) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..276 at #", alStr(idx)), errs)
 		} else if ((op == 191) || (op == 267)) {
 			if ((alTail(ins) == nil) ||
 				((alTail(alTail(ins)) == nil) &&
@@ -4447,7 +4447,7 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		} else {
 			return alCons(alCat("invalid 3-reg AVX operand at #", alStr(idx)), errs)
 		}
-	case 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 264, 265, 268, 269, 270, 271, 272:
+	case 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 264, 265, 268, 269, 270, 271, 272, 273, 274, 275, 276:
 		if alTruthy(xaBeX64ChkAvx2IntOk(op, ins)) {
 			return errs
 		} else {

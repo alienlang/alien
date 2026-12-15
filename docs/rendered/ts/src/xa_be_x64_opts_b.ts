@@ -1091,6 +1091,10 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return 0n;
     }
@@ -1427,6 +1431,10 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return ins;
     }

@@ -1458,6 +1458,9 @@ func xavAirOpRows() -> [Any] {
         ["v.and", 2, 2, nil],
         ["v.xor", 2, 2, nil],
         ["v.fma", 3, 3, nil],
+        ["v.umulhs", 3, 3, nil],
+        ["v.shr", 2, 2, nil],
+        ["v.shl", 2, 2, nil],
         ["v.broadcast", 1, 2, nil],
         ["v.pack", 3, 3, nil],
         ["v.packh", 3, 3, nil],
@@ -3132,6 +3135,31 @@ func xavAirVTypingErr(_ dsts: XaiStrPairList, _ op: String, _ args: Any?, _ valT
     } else if op == "v.widen" {
         return ((xavAirDst1Err(dsts, "vec", op)) != nil ||
             (xavAirOpndInErr(xavAirNthOpnd(rem, 0), "vec", valTy, "v.widen operand")) != nil)
+    } else if op == "v.umulhs" {
+        let k = xavAirNthOpnd(args, 2)
+        let t0 = xavAirOpndTy(xavAirNthOpnd(args, 0), valTy)
+        let t1 = xavAirOpndTy(xavAirNthOpnd(args, 1), valTy)
+        if !(pairp(dsts) && dsts.1 == nil && (d0 == "vec:i32:4" || d0 == "vec:i32:8")) {
+            return "v.umulhs requires one (vec i32 4|8) destination"
+        } else if !(t0 == d0 && t1 == d0) {
+            return "v.umulhs requires two operands matching its destination type"
+        } else if !(xavAirIntImmP(k) && nth(1, k) >= 0 && nth(1, k) <= 31) {
+            return "v.umulhs expects immediate shift 0..31"
+        } else {
+            return nil
+        }
+    } else if (op == "v.shr" || op == "v.shl") {
+        let k = xavAirNthOpnd(args, 1)
+        let t0 = xavAirOpndTy(xavAirNthOpnd(args, 0), valTy)
+        if !(pairp(dsts) && dsts.1 == nil && (d0 == "vec:i32:4" || d0 == "vec:i32:8")) {
+            return op + " requires one (vec i32 4|8) destination"
+        } else if !(t0 == d0) {
+            return op + " requires an operand matching its destination type"
+        } else if !(xavAirIntImmP(k) && nth(1, k) >= 0 && nth(1, k) <= 31) {
+            return op + " expects immediate shift 0..31"
+        } else {
+            return nil
+        }
     } else if op == "v.movemask" {
         return ((xavAirDst1Err(dsts, "i64", op)) != nil ||
             (xavAirOpndInErr(xavAirNthOpnd(rem, 0), "vec", valTy, "v.movemask operand")) != nil)

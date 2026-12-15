@@ -1854,6 +1854,8 @@ def xa_be_x64_lower_inst_op_v(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, d
         return xa_be_x64_emit_f16(ins, d0_xloc, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "v.fma"):
         return xa_be_x64_emit_v_fma(ins, d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+    elif (al_equal(opstr, "v.umulhs") or al_equal(opstr, "v.shr") or al_equal(opstr, "v.shl")):
+        return xa_be_x64_emit_v_i32_ext(opstr, d0_xloc, d0_ty, args, loc_map, vmap, fr, data_map, st)
     elif al_equal(opstr, "v.movemask"):
         has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
         src_op = (nth(1, args) if al_truthy(has_ty) else head(args))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 191 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -214,6 +214,28 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) / static_cast<double>(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("division by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
+    const int64_t q = x / y, r = x % y;
+    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("modulo by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
+    const int64_t m = x % y;
+    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -1201,7 +1223,7 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
-/// header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+/// header `href-nm` with the vector header's own parameters `hvars` (in scope: dominated by the vector header), so
 /// any edge copies run after the upper halves are clean.
 [[nodiscard]] AlVal xa_air_opt_lv_avx2_vz(auto vz_nm, auto href_nm, auto hvars) {
   return xa_air_mk_blk(
@@ -7945,7 +7967,7 @@ inline std::string al_string_downcase(std::string s) {
       al_has(bi, al_cat(hn, "_lvd0")) ||
       al_has(bi, al_cat(hn, "_lve0")) ||
       al_has(bi, al_cat(hn, "_vec0")));
-    const auto lp = al_if(al_truthy(skip), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_rec(h, fx); });
+    const auto lp = al_if(al_truthy(skip), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_rec_n(h, fx, int64_t{48}); });
     const auto iv = al_if(al_is_null(lp), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_iv(lp, fx); });
     if (al_truthy(skip)) {
       return xa_air_opt_lv_try_hdrs(al_tail(hdrs), fn, fx, al_put(done, key, true));
@@ -8783,6 +8805,68 @@ inline std::string al_string_downcase(std::string s) {
         fx,
         al_cons(al_list(k, op, af, t0), out)
       );
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Wrap integer `x` modulo 2^32 into signed `i32` range `[-2^31, 2^31 - 1]` for compact `imm-i` materialization.
+[[nodiscard]] AlVal xa_air_opt_lv_i32_wrap(auto x) {
+  const auto u = al_mod(x, int64_t{4294967296LL});
+  if (u >= int64_t{2147483648LL}) {
+    return (u - int64_t{4294967296LL});
+  } else {
+    return u;
+  }
+}
+
+/// Exact exponent `k >= 1` when `d = 2^k` (`1 <= k <= 30`), else -1.
+[[nodiscard]] AlVal xa_air_opt_lv_i32_p2(auto d, int64_t k) {
+  if ((d < int64_t{2}) || (k > int64_t{30})) {
+    return int64_t{-1};
+  } else if (d == int64_t{2}) {
+    return al_fx_add(k, int64_t{1});
+  } else if (!(al_mod(d, int64_t{2}) == int64_t{0})) {
+    return int64_t{-1};
+  } else {
+    return xa_air_opt_lv_i32_p2(al_div(d, int64_t{2}), al_fx_add(k, int64_t{1}));
+  }
+}
+
+/// Integer floor of `log2(d)` for `d >= 2`.
+[[nodiscard]] AlVal xa_air_opt_lv_ilog2(auto d, int64_t k) {
+  if (d < int64_t{2}) {
+    return k;
+  } else {
+    return xa_air_opt_lv_ilog2(al_div(d, int64_t{2}), al_fx_add(k, int64_t{1}));
+  }
+}
+
+/// Match `(l.sub x prod)` where `prod = q_t * d` and `q_t = trunc_sdiv(x, d)`: returns `(list x d q_t)` or nil.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_match_srem(auto rem, auto cx) {
+  const auto fx = al_at_c<1>(cx);
+  const auto pb = al_at_c<3>(cx);
+  const auto as = [&]() -> AlVal {
+    if (al_truthy(xa_air_opt_licm_var_p(rem)) &&
+      al_equal(xa_air_opt_loop_def_op(rem, fx), "l.sub")) {
+      return xa_air_opt_loop_def_args(rem, fx);
+    } else {
+      return nullptr;
+    }
+  }();
+  if (!(xa_list_len(as) == int64_t{2})) {
+    return nullptr;
+  } else {
+    const auto x = xa_air_opt_lv_u_res(al_nth(int64_t{0}, as), pb, int64_t{0});
+    const auto pr = xa_air_opt_lv_u_res(al_nth(int64_t{1}, as), pb, int64_t{0});
+    const auto qv = xa_air_opt_lv_lin_mul_root(pr, cx, int64_t{0});
+    const auto sd = al_if(al_is_null(qv), [&]() { return nullptr; }, [&]() { return xa_air_opt_lv_match_sdiv(qv, cx); });
+    if (al_is_pair(sd) &&
+      al_equal(al_head(sd), x) &&
+      al_equal(xa_air_opt_lv_lin_mul(pr, qv, cx, int64_t{0}), al_tail(sd))) {
+      return al_list(x, al_tail(sd), qv);
     } else {
       return nullptr;
     }
