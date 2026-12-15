@@ -4117,132 +4117,168 @@ func xaBeX64LvMarkBadLoop(cur any, hi any, badM any) any {
 // unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
 // without poisoning GPR emergency-scratch elimination on that slot.
 // local
-func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM any, readM any, badM any) any {
+// !unique: defdM: !map, readM: !map
+func xaBeX64LvLsScan(xs any, gcLo any, safeMin any, defdM map[any]any, readM map[any]any, badM any) any {
 	if (xs == nil) {
 		return xaBeX64LvLsFilter(mapKeys(readM), badM, map[any]any{})
 	} else {
 		ins := alHead(xs)
 		op := alHead(ins)
 		r1 := alTail(xs)
-		if ((op == 0) ||
-			(op == 5) ||
-			(op == 6) ||
-			(op == 7) ||
-			(op == 8) ||
-			(op == 9) ||
-			(op == 21) ||
-			(op == 59) ||
-			(op == 60)) {
+		__xar_case_k := op
+		switch __xar_case_k {
+		case 0, 5, 6, 7, 8, 9, 21, 59, 60:
 			return xaBeX64LvLsScan(r1, gcLo, safeMin, map[any]any{}, readM, badM)
-		} else if ((op == 3) && (nth(1, ins) == 5)) {
-			off := nth(2, ins)
-			if ((off <= -1) && (off >= -15)) {
-				return nil
-			} else if ((off < gcLo) && (off >= safeMin) && ((off & 7) == 0) && (!(alHas(badM, off)))) {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, alPut(defdM, off, alSym("gpr")), readM, badM)
-			} else {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
-			}
-		} else if ((op == 2) && (nth(2, ins) == 5)) {
-			off := nth(3, ins)
-			if ((off < gcLo) &&
-				(off >= safeMin) &&
-				((off & 7) == 0) &&
-				alEq(alGet(defdM, off), alSym("gpr")) &&
-				(!(alHas(badM, off)))) {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), alPut(readM, off, true), badM)
-			} else {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8, badM))
-			}
-		} else if ((op == 96) && (nth(1, ins) == 5)) {
-			off := nth(2, ins)
-			if ((off <= -1) && (off >= -15)) {
-				return nil
-			} else if ((off < gcLo) && (off >= safeMin) && ((off & 7) == 0) && (!(alHas(badM, off)))) {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, alPut(defdM, off, alSym("xmm")), readM, badM)
-			} else {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
-			}
-		} else if ((op == 95) && (nth(2, ins) == 5)) {
-			off := nth(3, ins)
-			if ((off < gcLo) &&
-				(off >= safeMin) &&
-				((off & 7) == 0) &&
-				alEq(alGet(defdM, off), alSym("xmm")) &&
-				(!(alHas(badM, off)))) {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), readM, badM)
-			} else {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8, badM))
-			}
-		} else if ((op == 14) && (nth(2, ins) == 5)) {
-			off := nth(3, ins)
-			if ((off >= gcLo) || (off < safeMin)) {
+		case 18, 19, 20, 51, 52, 54, 55, 75, 186, 191, 243, 244, 267:
+			return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+		case 1:
+			d := nth(1, ins)
+			s := nth(2, ins)
+			if (((!(d == 5)) && (!(s == 5))) || ((d == 5) && (s == 4)) || ((d == 4) && (s == 5))) {
 				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
 			} else {
 				return nil
 			}
-		} else if ((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))) {
-			return nil
-		} else if (alEqual(ins, []any{18, 5}) ||
-			alEqual(ins, []any{19, 5}) ||
-			alEqual(ins, []any{1, 5, 4}) ||
-			alEqual(ins, []any{1, 4, 5})) {
-			return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
-		} else if (((op == 38) || (op == 135) || (op == 143) || (op == 245) || (op == 261)) && (nth(2, ins) == 5)) {
-			return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3, ins), 8, badM))
-		} else if (((op == 39) || (op == 136) || (op == 142) || (op == 144)) && (nth(1, ins) == 5)) {
-			off := nth(2, ins)
-			if ((off <= -1) && (off >= -15)) {
+		case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 80, 84, 93, 132, 137, 138, 141, 183, 207, 266, 271, 272:
+			if (nth(1, ins) == 5) {
 				return nil
 			} else {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
 			}
-		} else if (((op == 81) ||
-				(op == 97) ||
-				(op == 106) ||
-				(op == 111) ||
-				(op == 114) ||
-				(op == 121) ||
-				(op == 126) ||
-				(op == 127) ||
-				(op == 134) ||
-				(op == 171)) &&
-			(nth(2, ins) == 5)) {
-			return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3, ins), 32, badM))
-		} else if (((op == 98) || (op == 107) || (op == 115) || (op == 122) || (op == 128) || (op == 151)) &&
-			(nth(1, ins) == 5)) {
-			off := nth(2, ins)
-			if ((off <= -1) && (off >= -39)) {
+		case 17, 71, 79, 92:
+			if (nth(2, ins) == 5) {
 				return nil
 			} else {
-				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 32, badM))
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
 			}
-		} else if (((op == 40) ||
-				(op == 42) ||
-				(op == 44) ||
-				(op == 120) ||
-				(op == 187) ||
-				(op == 246) ||
-				(op == 247) ||
-				(op == 196) ||
-				(op == 197) ||
-				(op == 210)) &&
-			((nth(2, ins) == 5) || (nth(3, ins) == 5))) {
-			return nil
-		} else if (((op == 41) ||
-				(op == 43) ||
-				(op == 45) ||
-				(op == 188) ||
-				(op == 190) ||
-				(op == 211) ||
-				(op == 248)) &&
-			((nth(1, ins) == 5) || (nth(2, ins) == 5))) {
-			return nil
-		} else if ((!((xaBeX64LvStep(ins, 0, nil, nil, nil, 0) & 32) == 0)) ||
-			((xaBeX64LvStep(ins, 131071, nil, nil, nil, 65535) & 32) == 0)) {
-			return nil
-		} else {
-			return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+		case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 77, 78, 139, 163, 189, 263:
+			if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 3, 96:
+			if (nth(1, ins) == 5) {
+				off := nth(2, ins)
+				if ((off <= -1) && (off >= -15)) {
+					return nil
+				} else if ((off < gcLo) && (off >= safeMin) && ((off & 7) == 0) && (!(alHas(badM, off)))) {
+					return xaBeX64LvLsScan(
+						r1,
+						gcLo,
+						safeMin,
+						alPut(defdM, off, func() any { if (op == 3) { return alSym("gpr") }; return alSym("xmm") }()),
+						readM,
+						badM,
+					)
+				} else {
+					return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
+				}
+			} else if ((op == 3) && (nth(3, ins) == 5)) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 2, 95:
+			if (nth(2, ins) == 5) {
+				off := nth(3, ins)
+				want := func() any { if (op == 2) { return alSym("gpr") }; return alSym("xmm") }()
+				if ((off < gcLo) &&
+					(off >= safeMin) &&
+					((off & 7) == 0) &&
+					alEq(alGet(defdM, off), want) &&
+					(!(alHas(badM, off)))) {
+					return xaBeX64LvLsScan(
+						r1,
+						gcLo,
+						safeMin,
+						alDel(defdM, off),
+						func() any { if (op == 2) { return alPut(readM, off, true) }; return readM }(),
+						badM,
+					)
+				} else {
+					return xaBeX64LvLsScan(r1, gcLo, safeMin, alDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8, badM))
+				}
+			} else if ((op == 2) && (nth(1, ins) == 5)) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 14:
+			if (nth(2, ins) == 5) {
+				off := nth(3, ins)
+				if ((off >= gcLo) || (off < safeMin)) {
+					return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+				} else {
+					return nil
+				}
+			} else if (nth(1, ins) == 5) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 38, 135, 143, 245, 261:
+			if (nth(2, ins) == 5) {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3, ins), 8, badM))
+			} else if (nth(1, ins) == 5) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 39, 136, 142, 144:
+			if (nth(1, ins) == 5) {
+				off := nth(2, ins)
+				if ((off <= -1) && (off >= -15)) {
+					return nil
+				} else {
+					return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8, badM))
+				}
+			} else if ((!(op == 142)) && (nth(3, ins) == 5)) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 81, 97, 106, 111, 114, 121, 126, 127, 134, 171:
+			return xaBeX64LvLsScan(
+				r1,
+				gcLo,
+				safeMin,
+				defdM,
+				readM,
+				func() any { if (nth(2, ins) == 5) { return xaBeX64LvMarkBadSpan(nth(3, ins), 32, badM) }; return badM }(),
+			)
+		case 98, 107, 115, 122, 128, 151:
+			if (nth(1, ins) == 5) {
+				off := nth(2, ins)
+				if ((off <= -1) && (off >= -39)) {
+					return nil
+				} else {
+					return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 32, badM))
+				}
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 40, 42, 44, 120, 148, 187, 196, 197, 210, 246, 247:
+			if ((nth(2, ins) == 5) ||
+				(nth(3, ins) == 5) ||
+				((!((op == 196) || (op == 197) || (op == 210))) && (nth(1, ins) == 5))) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		case 41, 43, 45, 188, 190, 211, 248:
+			if ((nth(1, ins) == 5) || (nth(2, ins) == 5) || ((!(op == 211)) && (nth(3, ins) == 5))) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
+		default:
+			if ((!((xaBeX64LvStep(ins, 0, nil, nil, nil, 0) & 32) == 0)) ||
+				((xaBeX64LvStep(ins, 131071, nil, nil, nil, 65535) & 32) == 0)) {
+				return nil
+			} else {
+				return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM)
+			}
 		}
 	}
 }

@@ -4215,41 +4215,42 @@ func xaBeX64FpxUserTable() -> Any? {
     }
 }
 
-/// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
-private func xaBeX64FpxArgsPrivP(_ args: Any?, _ rem: Any?) -> Bool {
+/// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol or `p` key.
+private func xaBeX64FpxArgsPrivP(_ args: Any?, _ rem: Any?, _ p: Any?) -> Bool {
     if !pairp(args) {
         if rem == nil {
             return nil
         } else {
-            return xaBeX64FpxArgsPrivP(rem.0, rem.1)
+            return xaBeX64FpxArgsPrivP(rem.0, rem.1, p)
         }
     } else {
         let o = args.0
         let tag = (pairp(o) ? o.0 : nil)
         if (tag == "imm-sym" || tag == "imm-data") {
             let nm = xaAirVOpArg1(o)
-            if (xaBeX64FpxPrivateLabelP((stringp(nm) ? nm : String(nm)))) != nil {
+            let s = (stringp(nm) ? nm : String(nm))
+            if (xaBeX64FpxPrivateLabelP(s) != nil || (p != nil && (xaSbGetVal(s, p)) != nil)) {
                 return true
             } else {
-                return xaBeX64FpxArgsPrivP(args.1, rem)
+                return xaBeX64FpxArgsPrivP(args.1, rem, p)
             }
         } else if tag == "blk-ref" {
             let a2 = xaAirVOpArg2(o)
             if pairp(a2) {
-                return xaBeX64FpxArgsPrivP(a2, (pairp(args.1) ? (args.1, rem) : rem))
+                return xaBeX64FpxArgsPrivP(a2, (pairp(args.1) ? (args.1, rem) : rem), p)
             } else {
-                return xaBeX64FpxArgsPrivP(args.1, rem)
+                return xaBeX64FpxArgsPrivP(args.1, rem, p)
             }
         } else if tag == "sw-arm" {
             let br = xaAirVOpArg2(o)
             let a2 = ((pairp(br) && br.0 == "blk-ref") ? xaAirVOpArg2(br) : nil)
             if pairp(a2) {
-                return xaBeX64FpxArgsPrivP(a2, (pairp(args.1) ? (args.1, rem) : rem))
+                return xaBeX64FpxArgsPrivP(a2, (pairp(args.1) ? (args.1, rem) : rem), p)
             } else {
-                return xaBeX64FpxArgsPrivP(args.1, rem)
+                return xaBeX64FpxArgsPrivP(args.1, rem, p)
             }
         } else {
-            return xaBeX64FpxArgsPrivP(args.1, rem)
+            return xaBeX64FpxArgsPrivP(args.1, rem, p)
         }
     }
 }
@@ -4276,26 +4277,26 @@ private func xaBeX64FpxOpInterestingP(_ op0: Any?) -> Any? {
         }()))
 }
 
-/// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
-private func xaBeX64FpxUserNeedsP(_ bs: Any?, _ b: Int64, _ nb: Int64, _ `is`: Any?, _ i: Int64, _ ni: Int64) -> Bool {
+/// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+private func xaBeX64FpxUserNeedsP(_ bs: Any?, _ b: Int64, _ nb: Int64, _ `is`: Any?, _ i: Int64, _ ni: Int64, _ p: Any?) -> Bool {
     if i < ni {
         let `in` = `is`[Int(i)]
         let op = xaAirInstOp(`in`)
-        if (xaBeX64FpxOpInterestingP(op) != nil || xaBeX64FpxArgsPrivP(xaAirInstArgs(`in`), nil)) {
+        if (xaBeX64FpxOpInterestingP(op) != nil || xaBeX64FpxArgsPrivP(xaAirInstArgs(`in`), nil, p)) {
             return true
         } else {
-            return xaBeX64FpxUserNeedsP(bs, b, nb, `is`, i + 1, ni)
+            return xaBeX64FpxUserNeedsP(bs, b, nb, `is`, i + 1, ni, p)
         }
     } else if b >= nb {
         return nil
     } else {
         let blk = bs[Int(b)]
         let tm = xaAirBlkTerm(blk)
-        if (tm != nil && xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), nil)) {
+        if (tm != nil && xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), nil, p)) {
             return true
         } else {
             let nis = xaAirBlkInsts(blk)
-            return xaBeX64FpxUserNeedsP(bs, b + 1, nb, nis, 0, Int64(nis.count))
+            return xaBeX64FpxUserNeedsP(bs, b + 1, nb, nis, 0, Int64(nis.count), p)
         }
     }
 }
@@ -4303,7 +4304,7 @@ private func xaBeX64FpxUserNeedsP(_ bs: Any?, _ b: Int64, _ nb: Int64, _ `is`: A
 /// Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 func xaBeX64LegalizeFpx(_ orig: Any?, _ p: Any?, _ runtime: Any?) -> Any? {
     let bs0 = xaAirFnBlocks(orig)
-    if (runtime == nil && p == nil && !(xaBeX64FpxUserNeedsP(bs0, 0, xaAirVNblks(bs0), nil, 0, 0))) {
+    if (runtime == nil && !(xaBeX64FpxUserNeedsP(bs0, 0, xaAirVNblks(bs0), nil, 0, 0, p))) {
         return orig
     } else {
         let fn = xaBeX64FpxFold(orig)

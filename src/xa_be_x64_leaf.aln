@@ -2504,31 +2504,32 @@
   (let ((p (xa-air-m4b-tmpl-fpre-only (xa-air-m4b-tmpl-texts) (map))))
     (if (fx= (map-len p) 0) (xa-air-rt-fpre-table) p)))
 
-;; Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
-(def- xa-be-x64-fpx-args-priv-p (args rem) -> bool
+;; Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol or `p` key.
+(def- xa-be-x64-fpx-args-priv-p (args rem p) -> bool
   (cond
-    ((not (pairp args)) (if (null rem) nil (xa-be-x64-fpx-args-priv-p (car rem) (cdr rem))))
+    ((not (pairp args)) (if (null rem) nil (xa-be-x64-fpx-args-priv-p (car rem) (cdr rem) p)))
     (t
      (let* ((o (car args))
             (tag (if (pairp o) (car o) nil)))
        (cond
          ((or (eq tag 'imm-sym) (eq tag 'imm-data))
-          (let ((nm (xa-air-v-op-arg1 o)))
-            (if (xa-be-x64-fpx-private-label-p (if (stringp nm) nm (str nm)))
+          (let* ((nm (xa-air-v-op-arg1 o))
+                 (s (if (stringp nm) nm (str nm))))
+            (if (or (xa-be-x64-fpx-private-label-p s) (and p (xa-sb-get-val s p)))
               t
-              (xa-be-x64-fpx-args-priv-p (cdr args) rem))))
+              (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
          ((eq tag 'blk-ref)
           (let ((a2 (xa-air-v-op-arg2 o)))
             (if (pairp a2)
-              (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem))
-              (xa-be-x64-fpx-args-priv-p (cdr args) rem))))
+              (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem) p)
+              (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
          ((eq tag 'sw-arm)
           (let* ((br (xa-air-v-op-arg2 o))
                  (a2 (if (and (pairp br) (eq (car br) 'blk-ref)) (xa-air-v-op-arg2 br) nil)))
             (if (pairp a2)
-              (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem))
-              (xa-be-x64-fpx-args-priv-p (cdr args) rem))))
-         (t (xa-be-x64-fpx-args-priv-p (cdr args) rem)))))))
+              (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem) p)
+              (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))
+         (t (xa-be-x64-fpx-args-priv-p (cdr args) rem p)))))))
 
 ;; True when `op` can trigger FP feature legalization or cached-flag folding.
 (def- xa-be-x64-fpx-op-interesting-p (op0)
@@ -2544,28 +2545,28 @@
                         (and (fx= c2 99) (equal op "l.cpu.has"))
                         (and (fx= c2 115) (equal op "l.sym.addr")))))))))
 
-;; One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
-(def- xa-be-x64-fpx-user-needs-p (bs (b i64) (nb i64) is (i i64) (ni i64)) -> bool
+;; One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
+(def- xa-be-x64-fpx-user-needs-p (bs (b i64) (nb i64) is (i i64) (ni i64) p) -> bool
   (cond
     ((fx< i ni)
      (let* ((in (vec-ref is i))
             (op (xa-air-inst-op in)))
-       (if (or (xa-be-x64-fpx-op-interesting-p op) (xa-be-x64-fpx-args-priv-p (xa-air-inst-args in) nil))
+       (if (or (xa-be-x64-fpx-op-interesting-p op) (xa-be-x64-fpx-args-priv-p (xa-air-inst-args in) nil p))
          t
-         (xa-be-x64-fpx-user-needs-p bs b nb is (fx+ i 1) ni))))
+         (xa-be-x64-fpx-user-needs-p bs b nb is (fx+ i 1) ni p))))
     ((fx>= b nb) nil)
     (t
      (let* ((blk (vec-ref bs b))
             (tm (xa-air-blk-term blk)))
-       (if (and (not (null tm)) (xa-be-x64-fpx-args-priv-p (xa-air-term-args tm) nil))
+       (if (and (not (null tm)) (xa-be-x64-fpx-args-priv-p (xa-air-term-args tm) nil p))
          t
          (let ((nis (xa-air-blk-insts blk)))
-           (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis))))))))
+           (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis) p)))))))
 
 ;; Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 (def xa-be-x64-legalize-fpx (orig p runtime)
   (let ((bs0 (xa-air-fn-blocks orig)))
-    (if (and (null runtime) (null p) (not (xa-be-x64-fpx-user-needs-p bs0 0 (xa-air-v-nblks bs0) nil 0 0)))
+    (if (and (null runtime) (not (xa-be-x64-fpx-user-needs-p bs0 0 (xa-air-v-nblks bs0) nil 0 0 p)))
       orig
       (let* ((fn (xa-be-x64-fpx-fold orig))
              (bs (xa-air-fn-blocks fn))

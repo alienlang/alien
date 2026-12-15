@@ -4273,42 +4273,44 @@ pub fn xa_be_x64_fpx_user_table() -> Val {
     }
 }
 
-/// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
+/// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol or `p` key.
 // local
-fn xa_be_x64_fpx_args_priv_p(args: Val, rem: Val) -> bool {
+fn xa_be_x64_fpx_args_priv_p(args: Val, rem: Val, p: Val) -> bool {
     if (!pairp(args)) {
         if rem.is_none() {
             None
         } else {
-            xa_be_x64_fpx_args_priv_p(head(rem), tail(rem))
+            xa_be_x64_fpx_args_priv_p(head(rem), tail(rem), p)
         }
     } else {
         let o = head(args);
         let tag = (if pairp(o) { head(o) } else { None });
         if (al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-data"))) {
             let nm = xa_air_v_op_arg1(o);
-            if al_truthy(&(xa_be_x64_fpx_private_label_p((if stringp(nm) { nm } else { nm.to_string() })))) {
+            let s = (if stringp(nm) { nm } else { nm.to_string() });
+            if (al_truthy(&(xa_be_x64_fpx_private_label_p(s))) ||
+                (al_truthy(&(p)) && al_truthy(&(xa_sb_get_val(s, p))))) {
                 true
             } else {
-                xa_be_x64_fpx_args_priv_p(tail(args), rem)
+                xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
             }
         } else if al_eq(tag, sym("blk-ref")) {
             let a2 = xa_air_v_op_arg2(o);
             if pairp(a2) {
-                xa_be_x64_fpx_args_priv_p(a2, (if pairp(tail(args)) { cons(tail(args), rem) } else { rem }))
+                xa_be_x64_fpx_args_priv_p(a2, (if pairp(tail(args)) { cons(tail(args), rem) } else { rem }), p)
             } else {
-                xa_be_x64_fpx_args_priv_p(tail(args), rem)
+                xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
             }
         } else if al_eq(tag, sym("sw-arm")) {
             let br = xa_air_v_op_arg2(o);
             let a2 = (if (pairp(br) && al_eq(head(br), sym("blk-ref"))) { xa_air_v_op_arg2(br) } else { None });
             if pairp(a2) {
-                xa_be_x64_fpx_args_priv_p(a2, (if pairp(tail(args)) { cons(tail(args), rem) } else { rem }))
+                xa_be_x64_fpx_args_priv_p(a2, (if pairp(tail(args)) { cons(tail(args), rem) } else { rem }), p)
             } else {
-                xa_be_x64_fpx_args_priv_p(tail(args), rem)
+                xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
             }
         } else {
-            xa_be_x64_fpx_args_priv_p(tail(args), rem)
+            xa_be_x64_fpx_args_priv_p(tail(args), rem, p)
         }
     }
 }
@@ -4352,28 +4354,28 @@ fn xa_be_x64_fpx_op_interesting_p(op0: Val) -> Val {
     }
 }
 
-/// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
+/// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op, private `rt_*`, or `p` key exists.
 // local
-fn xa_be_x64_fpx_user_needs_p(bs: Val, b: i64, nb: i64, is: Val, i: i64, ni: i64) -> bool {
+fn xa_be_x64_fpx_user_needs_p(bs: Val, b: i64, nb: i64, is: Val, i: i64, ni: i64, p: Val) -> bool {
     if (i < ni) {
         let in_ = al_vec_ref(is, i);
         let op = xa_air_inst_op(in_);
         if (al_truthy(&(xa_be_x64_fpx_op_interesting_p(op))) ||
-            al_truthy(&(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(in_), None)))) {
+            al_truthy(&(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(in_), None, p)))) {
             true
         } else {
-            xa_be_x64_fpx_user_needs_p(bs, b, nb, is, al_wrap((i + 1)), ni)
+            xa_be_x64_fpx_user_needs_p(bs, b, nb, is, al_wrap((i + 1)), ni, p)
         }
     } else if (b >= nb) {
         None
     } else {
         let blk = al_vec_ref(bs, b);
         let tm = xa_air_blk_term(blk);
-        if ((!tm.is_none()) && al_truthy(&(xa_be_x64_fpx_args_priv_p(xa_air_term_args(tm), None)))) {
+        if ((!tm.is_none()) && al_truthy(&(xa_be_x64_fpx_args_priv_p(xa_air_term_args(tm), None, p)))) {
             true
         } else {
             let nis = xa_air_blk_insts(blk);
-            xa_be_x64_fpx_user_needs_p(bs, al_wrap((b + 1)), nb, nis, 0, nis.len())
+            xa_be_x64_fpx_user_needs_p(bs, al_wrap((b + 1)), nb, nis, 0, nis.len(), p)
         }
     }
 }
@@ -4382,8 +4384,7 @@ fn xa_be_x64_fpx_user_needs_p(bs: Val, b: i64, nb: i64, is: Val, i: i64, ni: i64
 pub fn xa_be_x64_legalize_fpx(orig: Val, p: Val, runtime: Val) -> Val {
     let bs0 = xa_air_fn_blocks(orig);
     if (runtime.is_none() &&
-        p.is_none() &&
-        (!(al_truthy(&(xa_be_x64_fpx_user_needs_p(bs0, 0, xa_air_v_nblks(bs0), None, 0, 0)))))) {
+        (!(al_truthy(&(xa_be_x64_fpx_user_needs_p(bs0, 0, xa_air_v_nblks(bs0), None, 0, 0, p)))))) {
         orig
     } else {
         let fn_ = xa_be_x64_fpx_fold(orig);

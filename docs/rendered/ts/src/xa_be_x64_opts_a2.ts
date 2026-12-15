@@ -4815,138 +4815,283 @@ function xaBeX64LvMarkBadLoop(cur: unknown, hi: unknown, badM: unknown): unknown
  * without poisoning GPR emergency-scratch elimination on that slot.
  */
 // local
-function xaBeX64LvLsScan(xs: unknown, gcLo: unknown, safeMin: unknown, defdM: unknown, readM: unknown, badM: unknown): unknown {
+/** @unique defdM: !map, readM: !map */
+function xaBeX64LvLsScan(xs: unknown, gcLo: unknown, safeMin: unknown, defdM: ReadonlyMap<unknown, unknown>, readM: ReadonlyMap<unknown, unknown>, badM: unknown): unknown {
   if ((xs === null)) {
     return xaBeX64LvLsFilter(mapKeys(readM), badM, new Map());
   } else {
     const ins = head(xs);
     const op = head(ins);
     const r1 = tail(xs);
-    if (((op === 0n) ||
-      (op === 5n) ||
-      (op === 6n) ||
-      (op === 7n) ||
-      (op === 8n) ||
-      (op === 9n) ||
-      (op === 21n) ||
-      (op === 59n) ||
-      (op === 60n))) {
-      return xaBeX64LvLsScan(r1, gcLo, safeMin, new Map(), readM, badM);
-    } else if (((op === 3n) && (nth(1n, ins) === 5n))) {
-      const off = nth(2n, ins);
-      if (((off <= -1n) && (off >= -15n))) {
-        return null;
-      } else if (((off < gcLo) && (off >= safeMin) && ((off & 7n) === 0n) && (!badM.has(off)))) {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapPut(defdM, off, sym("gpr")), readM, badM);
-      } else {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
+    switch (op) {
+      case 0n:
+      case 5n:
+      case 6n:
+      case 7n:
+      case 8n:
+      case 9n:
+      case 21n:
+      case 59n:
+      case 60n:
+      {
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, new Map(), readM, badM);
       }
-    } else if (((op === 2n) && (nth(2n, ins) === 5n))) {
-      const off = nth(3n, ins);
-      if (((off < gcLo) &&
-        (off >= safeMin) &&
-        ((off & 7n) === 0n) &&
-        al_eq((defdM.get(off) ?? null), sym("gpr")) &&
-        (!badM.has(off)))) {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), mapPut(readM, off, true), badM);
-      } else {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
-      }
-    } else if (((op === 96n) && (nth(1n, ins) === 5n))) {
-      const off = nth(2n, ins);
-      if (((off <= -1n) && (off >= -15n))) {
-        return null;
-      } else if (((off < gcLo) && (off >= safeMin) && ((off & 7n) === 0n) && (!badM.has(off)))) {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapPut(defdM, off, sym("xmm")), readM, badM);
-      } else {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
-      }
-    } else if (((op === 95n) && (nth(2n, ins) === 5n))) {
-      const off = nth(3n, ins);
-      if (((off < gcLo) &&
-        (off >= safeMin) &&
-        ((off & 7n) === 0n) &&
-        al_eq((defdM.get(off) ?? null), sym("xmm")) &&
-        (!badM.has(off)))) {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), readM, badM);
-      } else {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
-      }
-    } else if (((op === 14n) && (nth(2n, ins) === 5n))) {
-      const off = nth(3n, ins);
-      if (((off >= gcLo) || (off < safeMin))) {
+      case 18n:
+      case 19n:
+      case 20n:
+      case 51n:
+      case 52n:
+      case 54n:
+      case 55n:
+      case 75n:
+      case 186n:
+      case 191n:
+      case 243n:
+      case 244n:
+      case 267n:
+      {
         return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
-      } else {
-        return null;
       }
-    } else if (((op === 148n) && ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)))) {
-      return null;
-    } else if ((al_equal(ins, [18n, 5n]) ||
-      al_equal(ins, [19n, 5n]) ||
-      al_equal(ins, [1n, 5n, 4n]) ||
-      al_equal(ins, [1n, 4n, 5n]))) {
-      return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
-    } else if ((((op === 38n) || (op === 135n) || (op === 143n) || (op === 245n) || (op === 261n)) &&
-      (nth(2n, ins) === 5n))) {
-      return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3n, ins), 8n, badM));
-    } else if ((((op === 39n) || (op === 136n) || (op === 142n) || (op === 144n)) && (nth(1n, ins) === 5n))) {
-      const off = nth(2n, ins);
-      if (((off <= -1n) && (off >= -15n))) {
-        return null;
-      } else {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
+      case 1n:
+      {
+        const d = nth(1n, ins);
+        const s = nth(2n, ins);
+        if ((((!(d === 5n)) && (!(s === 5n))) || ((d === 5n) && (s === 4n)) || ((d === 4n) && (s === 5n)))) {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        } else {
+          return null;
+        }
       }
-    } else if ((((op === 81n) ||
-        (op === 97n) ||
-        (op === 106n) ||
-        (op === 111n) ||
-        (op === 114n) ||
-        (op === 121n) ||
-        (op === 126n) ||
-        (op === 127n) ||
-        (op === 134n) ||
-        (op === 171n)) &&
-      (nth(2n, ins) === 5n))) {
-      return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3n, ins), 32n, badM));
-    } else if ((((op === 98n) ||
-        (op === 107n) ||
-        (op === 115n) ||
-        (op === 122n) ||
-        (op === 128n) ||
-        (op === 151n)) &&
-      (nth(1n, ins) === 5n))) {
-      const off = nth(2n, ins);
-      if (((off <= -1n) && (off >= -39n))) {
-        return null;
-      } else {
-        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 32n, badM));
+      case 4n:
+      case 10n:
+      case 11n:
+      case 12n:
+      case 13n:
+      case 15n:
+      case 16n:
+      case 31n:
+      case 32n:
+      case 33n:
+      case 34n:
+      case 35n:
+      case 36n:
+      case 61n:
+      case 62n:
+      case 70n:
+      case 80n:
+      case 84n:
+      case 93n:
+      case 132n:
+      case 137n:
+      case 138n:
+      case 141n:
+      case 183n:
+      case 207n:
+      case 266n:
+      case 271n:
+      case 272n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
       }
-    } else if ((((op === 40n) ||
-        (op === 42n) ||
-        (op === 44n) ||
-        (op === 120n) ||
-        (op === 187n) ||
-        (op === 246n) ||
-        (op === 247n) ||
-        (op === 196n) ||
-        (op === 197n) ||
-        (op === 210n)) &&
-      ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)))) {
-      return null;
-    } else if ((((op === 41n) ||
-        (op === 43n) ||
-        (op === 45n) ||
-        (op === 188n) ||
-        (op === 190n) ||
-        (op === 211n) ||
-        (op === 248n)) &&
-      ((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n)))) {
-      return null;
-    } else if (((!((xaBeX64LvStep(ins, 0n, null, null, null, 0n) & 32n) === 0n)) ||
-      ((xaBeX64LvStep(ins, 131071n, null, null, null, 65535n) & 32n) === 0n))) {
-      return null;
-    } else {
-      return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+      case 17n:
+      case 71n:
+      case 79n:
+      case 92n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 22n:
+      case 23n:
+      case 24n:
+      case 25n:
+      case 26n:
+      case 27n:
+      case 28n:
+      case 29n:
+      case 30n:
+      case 37n:
+      case 56n:
+      case 77n:
+      case 78n:
+      case 139n:
+      case 163n:
+      case 189n:
+      case 263n:
+      {
+        if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 3n:
+      case 96n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          const off = nth(2n, ins);
+          if (((off <= -1n) && (off >= -15n))) {
+            return null;
+          } else if (((off < gcLo) && (off >= safeMin) && ((off & 7n) === 0n) && (!badM.has(off)))) {
+            return xaBeX64LvLsScan(r1, gcLo, safeMin, mapPut(defdM, off, ((op === 3n) ? sym("gpr") : sym("xmm"))), readM, badM);
+          } else {
+            return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
+          }
+        } else if (((op === 3n) && (nth(3n, ins) === 5n))) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 2n:
+      case 95n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          const off = nth(3n, ins);
+          const want = ((op === 2n) ? sym("gpr") : sym("xmm"));
+          if (((off < gcLo) &&
+            (off >= safeMin) &&
+            ((off & 7n) === 0n) &&
+            al_eq((defdM.get(off) ?? null), want) &&
+            (!badM.has(off)))) {
+            return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), ((op === 2n) ? mapPut(readM, off, true) : readM), badM);
+          } else {
+            return xaBeX64LvLsScan(r1, gcLo, safeMin, mapDel(defdM, off), readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
+          }
+        } else if (((op === 2n) && (nth(1n, ins) === 5n))) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 14n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          const off = nth(3n, ins);
+          if (((off >= gcLo) || (off < safeMin))) {
+            return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+          } else {
+            return null;
+          }
+        } else if ((nth(1n, ins) === 5n)) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 38n:
+      case 135n:
+      case 143n:
+      case 245n:
+      case 261n:
+      {
+        if ((nth(2n, ins) === 5n)) {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(nth(3n, ins), 8n, badM));
+        } else if ((nth(1n, ins) === 5n)) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 39n:
+      case 136n:
+      case 142n:
+      case 144n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          const off = nth(2n, ins);
+          if (((off <= -1n) && (off >= -15n))) {
+            return null;
+          } else {
+            return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 8n, badM));
+          }
+        } else if (((!(op === 142n)) && (nth(3n, ins) === 5n))) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 81n:
+      case 97n:
+      case 106n:
+      case 111n:
+      case 114n:
+      case 121n:
+      case 126n:
+      case 127n:
+      case 134n:
+      case 171n:
+      {
+        return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, ((nth(2n, ins) === 5n) ? xaBeX64LvMarkBadSpan(nth(3n, ins), 32n, badM) : badM));
+      }
+      case 98n:
+      case 107n:
+      case 115n:
+      case 122n:
+      case 128n:
+      case 151n:
+      {
+        if ((nth(1n, ins) === 5n)) {
+          const off = nth(2n, ins);
+          if (((off <= -1n) && (off >= -39n))) {
+            return null;
+          } else {
+            return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, xaBeX64LvMarkBadSpan(off, 32n, badM));
+          }
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 40n:
+      case 42n:
+      case 44n:
+      case 120n:
+      case 148n:
+      case 187n:
+      case 196n:
+      case 197n:
+      case 210n:
+      case 246n:
+      case 247n:
+      {
+        if (((nth(2n, ins) === 5n) ||
+          (nth(3n, ins) === 5n) ||
+          ((!((op === 196n) || (op === 197n) || (op === 210n))) && (nth(1n, ins) === 5n)))) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      case 41n:
+      case 43n:
+      case 45n:
+      case 188n:
+      case 190n:
+      case 211n:
+      case 248n:
+      {
+        if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n) || ((!(op === 211n)) && (nth(3n, ins) === 5n)))) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
+      default:
+      {
+        if (((!((xaBeX64LvStep(ins, 0n, null, null, null, 0n) & 32n) === 0n)) ||
+          ((xaBeX64LvStep(ins, 131071n, null, null, null, 65535n) & 32n) === 0n))) {
+          return null;
+        } else {
+          return xaBeX64LvLsScan(r1, gcLo, safeMin, defdM, readM, badM);
+        }
+      }
     }
   }
 }

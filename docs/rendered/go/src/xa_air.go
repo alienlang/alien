@@ -705,7 +705,7 @@ func xaAirBlkInsts(b any) any {
 	if vecp(b) {
 		return alVecRef(b, 4)
 	} else {
-		return nth(3, func() any { if pairp(b) { return alTail(b) }; return nil }())
+		return nth(4, b)
 	}
 }
 
@@ -714,9 +714,7 @@ func xaAirBlkTerm(b any) any {
 	if vecp(b) {
 		return alVecRef(b, 5)
 	} else {
-		t1 := func() any { if pairp(b) { return alTail(b) }; return nil }()
-		t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
-		return nth(3, t2)
+		return nth(5, b)
 	}
 }
 
@@ -725,10 +723,7 @@ func xaAirBlkAttrs(b any) any {
 	if vecp(b) {
 		return alVecRef(b, 6)
 	} else {
-		t1 := func() any { if pairp(b) { return alTail(b) }; return nil }()
-		t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
-		t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
-		return nth(3, t3)
+		return nth(6, b)
 	}
 }
 
@@ -769,7 +764,7 @@ func xaAirInstFacts(ins any) any {
 	if vecp(ins) {
 		return alVecRef(ins, 4)
 	} else {
-		return nth(3, func() any { if pairp(ins) { return alTail(ins) }; return nil }())
+		return nth(4, ins)
 	}
 }
 
@@ -778,9 +773,7 @@ func xaAirInstSrc(ins any) any {
 	if vecp(ins) {
 		return alVecRef(ins, 5)
 	} else {
-		t1 := func() any { if pairp(ins) { return alTail(ins) }; return nil }()
-		t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
-		return nth(3, t2)
+		return nth(5, ins)
 	}
 }
 
@@ -789,10 +782,7 @@ func xaAirInstAttrs(ins any) any {
 	if vecp(ins) {
 		return alVecRef(ins, 6)
 	} else {
-		t1 := func() any { if pairp(ins) { return alTail(ins) }; return nil }()
-		t2 := func() any { if pairp(t1) { return alTail(t1) }; return nil }()
-		t3 := func() any { if pairp(t2) { return alTail(t2) }; return nil }()
-		return nth(3, t3)
+		return nth(6, ins)
 	}
 }
 
