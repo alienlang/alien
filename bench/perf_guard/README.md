@@ -125,7 +125,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
   - A runtime, domain, actor or startup program fails above `+3%`.
 - **Sizes** fail above `+2%`. **Memory** fails above `+5%`. **Invariants** fail on any violation.
 - **Wall time** is recorded for every metric.
-  - It fails above `+10%` only when perf instruction counts are unavailable and the pinned cores were quiet, and then only on a median of 3 or more samples. A quick run re-measures just the regressed jobs twice before deciding. Startup walls never fail (see Startup), and a time under 50 µs is never recorded.
+  - It fails above `+10%` only when perf instruction counts are unavailable and the pinned cores were quiet, and then only on a median of 3 or more samples. A quick run re-measures just the regressed jobs twice before deciding. Startup walls and the AlienPic emit walls never fail (see Startup and the real-world section), and a time under 50 µs is never recorded.
   - Otherwise a wall regression prints `[WARN]`.
   - Every task runs with `LC_ALL=C`, so perf output parses the same under any host locale.
 - **Host profiles:** instruction, wall and memory budgets are stored per host profile.
