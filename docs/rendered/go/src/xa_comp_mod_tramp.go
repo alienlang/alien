@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 92 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2766,12 +2766,17 @@ func xaAirM4bTrampDetectF16c(acc any) any {
 	return xaAsm(b, movRi(0, 1), movRipr("rt_has_f16c", 0), label(".Lm4b_cpu_chk_avx2"))
 }
 
-// Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str` leaf entry (`gs:` only).
+// Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf entry (`gs:` and `--lib-tc=r15`).
 func xaFfiCstrLeafTargetP(td any) any {
 	return alOr(
 		(td == nil),
 		func() any {
-			return alAnd(xaTgtX64P(td), func() any { return (!alTruthy(xaTgtTcR15P(td))) })
+			return alAnd(
+				xaTgtX64P(td),
+				func() any {
+					return ((!alTruthy(xaTgtWin64AbiP(td))) && (!alTruthy(xaTgtAndroidP(td))))
+				},
+			)
 		},
 	)
 }
@@ -2786,13 +2791,20 @@ func xaFfiCstrRetFixP(retTy any) any {
 	return xaBeX64LeafInP(retTy, []any{"i64", "int", "u64", "c-ptr", "i32", "u32"})
 }
 
-// Check `export-c` signature eligibility: 1..6 SysV GPR params with at least one `c-str` and a supported scalar return.
+// Check `export-c` signature eligibility: 0..6 SysV GPR slots (`c-str`, `c-bytes` [2 GPRs], scalar ints, `bool`) and scalar/void return.
 func xaFfiCstrSigOkP(params any, retTy any, n any, hasCstr any) any {
 	if (params == nil) {
-		return alAnd(hasCstr, func() any { return xaFfiCstrRetOkP(retTy) })
+		return xaFfiCstrRetOkP(retTy)
 	} else {
 		fty := xaBeX64ParamFty(alHead(params))
-		if (n >= 6) {
+		if alEqual(fty, "c-bytes") {
+			return alAnd(
+				(alWrap((n + 2)) <= 6),
+				func() any {
+					return xaFfiCstrSigOkP(alTail(params), retTy, alWrap((n + 2)), true)
+				},
+			)
+		} else if (n >= 6) {
 			return nil
 		} else if alEqual(fty, "c-str") {
 			return xaFfiCstrSigOkP(alTail(params), retTy, alWrap((n + 1)), true)
@@ -2804,77 +2816,158 @@ func xaFfiCstrSigOkP(params any, retTy any, n any, hasCstr any) any {
 	}
 }
 
-// Return SysV GPR numbers holding `c-str` parameters at root entry.
+// Return Alien parameter GPR numbers holding `c-str`/`c-bytes` parameters at root entry (indexed by Alien param position).
 // local
-func xaFfiCstrCstrRegs(params any, gi any, acc any) any {
+func xaFfiCstrCstrRegs(params any, pi any, acc any) any {
 	if (params == nil) {
 		return acc
 	} else {
+		fty := xaBeX64ParamFty(alHead(params))
 		return xaFfiCstrCstrRegs(
 			alTail(params),
-			alWrap((gi + 1)),
-			func() any { if alEqual(xaBeX64ParamFty(alHead(params)), "c-str") { return alCons(nth(gi, []any{7, 6, 2, 1, 8, 9}), acc) }; return acc }(),
+			alWrap((pi + 1)),
+			func() any { if (alEqual(fty, "c-str") || alEqual(fty, "c-bytes")) { return alCons(nth(pi, []any{7, 6, 2, 1, 8, 9}), acc) }; return acc }(),
 		)
 	}
 }
 
-// Count `c-str` parameters in `params`.
+// Count `c-str`/`c-bytes` borrowed parameters in `params`.
 // local
 func xaFfiCstrCntCstr(params any, n any) any {
 	if (params == nil) {
 		return n
 	} else {
+		fty := xaBeX64ParamFty(alHead(params))
 		return xaFfiCstrCntCstr(
 			alTail(params),
-			func() any { if alEqual(xaBeX64ParamFty(alHead(params)), "c-str") { return alWrap((n + 1)) }; return n }(),
+			func() any { if (alEqual(fty, "c-str") || alEqual(fty, "c-bytes")) { return alWrap((n + 1)) }; return n }(),
 		)
 	}
 }
 
+// Count total incoming C SysV GPR registers consumed by `params` (`c-bytes` consumes 2 GPRs).
+// local
+func xaFfiCstrCntGprs(params any, n any) any {
+	if (params == nil) {
+		return n
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		return xaFfiCstrCntGprs(
+			alTail(params),
+			alWrap((n + func() any { if alEqual(fty, "c-bytes") { return 2 }; return 1 }())),
+		)
+	}
+}
+
+// Check whether `params` has strictly one `c-str` parameter and no other parameters.
+// local
+func xaFfiCstrOneCstrP(params any) any {
+	return (pairp(params) && (alTail(params) == nil) && alEqual(xaBeX64ParamFty(alHead(params)), "c-str"))
+}
+
 // Compute wrapper stack frame size `W >= raw` with `W % 16 == 8` (24 bytes for single `c-str` arg).
 // local
-func xaFfiCstrFrameSize(ng any, nc any) any {
-	if ((ng == 1) && (nc == 1)) {
+func xaFfiCstrFrameSize(ng any, nc any, oneCstr any) any {
+	if alTruthy(oneCstr) {
 		return 24
 	} else {
 		raw := alWrap((alWrap((ng * 8)) + alWrap((nc * 24))))
-		rem := (raw & 15)
+		raw1 := func() any { if (raw == 0) { return 8 }; return raw }()
+		rem := (raw1 & 15)
 		if (rem <= 8) {
-			return alWrap((alWrap((raw - rem)) + 8))
+			return alWrap((alWrap((raw1 - rem)) + 8))
 		} else {
-			return alWrap((alWrap((raw - rem)) + 24))
+			return alWrap((alWrap((raw1 - rem)) + 24))
 		}
 	}
 }
 
-// Emit NULL checks (`test r, r; je l-slow`) for every `c-str` parameter register onto reversed `acc`.
+// Emit NULL checks (`test r, r; je l-slow`) for `c-str` and bounds checks for `c-bytes` / fixnum scalars onto reversed `acc`.
 // local
-func xaFfiCstrNullChks(params any, gi any, lSlow any, acc any) any {
+func xaFfiCstrArgChks(params any, gi any, lSlow any, cSym any, acc any) any {
 	if (params == nil) {
 		return acc
 	} else {
 		fty := xaBeX64ParamFty(alHead(params))
 		reg := nth(gi, []any{7, 6, 2, 1, 8, 9})
-		return xaFfiCstrNullChks(
-			alTail(params),
-			alWrap((gi + 1)),
-			lSlow,
-			func() any { if alEqual(fty, "c-str") { return alCons([]any{5, "e", lSlow}, alCons([]any{28, reg, reg}, acc)) }; return acc }(),
-		)
+		if alEqual(fty, "c-str") {
+			return xaFfiCstrArgChks(
+				alTail(params),
+				alWrap((gi + 1)),
+				lSlow,
+				cSym,
+				alCons([]any{5, "e", lSlow}, alCons([]any{28, reg, reg}, acc)),
+			)
+		} else if alEqual(fty, "c-bytes") {
+			nreg := nth(alWrap((gi + 1)), []any{7, 6, 2, 1, 8, 9})
+			lOk := alCat(".Lcz_cbok_", alCat(cSym, alCat("_", alStr(gi))))
+			return xaFfiCstrArgChks(
+				alTail(params),
+				alWrap((gi + 2)),
+				lSlow,
+				cSym,
+				func() any {
+					__th_1 := acc
+					__th_2 := alCons([]any{28, nreg, nreg}, __th_1)
+					__th_3 := alCons([]any{5, "e", lOk}, __th_2)
+					__th_4 := alCons([]any{28, reg, reg}, __th_3)
+					__th_5 := alCons([]any{5, "e", lSlow}, __th_4)
+					__th_6 := alCons([]any{14, 11, nreg, -1}, __th_5)
+					__th_7 := alCons([]any{10, 11, 67108863}, __th_6)
+					__th_8 := alCons([]any{5, "a", lSlow}, __th_7)
+					__th_9 := alCons([]any{1, 11, reg}, __th_8)
+					__th_10 := alCons([]any{23, 11, nreg}, __th_9)
+					__th_11 := alCons([]any{22, 11, reg}, __th_10)
+					__th_12 := alCons([]any{5, "b", lSlow}, __th_11)
+					return alCons([]any{0, lOk}, __th_12)
+				}(),
+			)
+		} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
+			return xaFfiCstrArgChks(
+				alTail(params),
+				alWrap((gi + 1)),
+				lSlow,
+				cSym,
+				func() any {
+					__th_1 := acc
+					__th_2 := alCons([]any{1, 11, reg}, __th_1)
+					__th_3 := alCons([]any{35, 11, 60}, __th_2)
+					__th_4 := alCons([]any{28, 11, 11}, __th_3)
+					return alCons([]any{5, "ne", lSlow}, __th_4)
+				}(),
+			)
+		} else if (alEqual(fty, "i64") || alEqual(fty, "int")) {
+			return xaFfiCstrArgChks(
+				alTail(params),
+				alWrap((gi + 1)),
+				lSlow,
+				cSym,
+				func() any {
+					__th_1 := acc
+					__th_2 := alCons([]any{1, 11, reg}, __th_1)
+					__th_3 := alCons([]any{34, 11, 3}, __th_2)
+					__th_4 := alCons([]any{36, 11, 3}, __th_3)
+					__th_5 := alCons([]any{22, reg, 11}, __th_4)
+					return alCons([]any{5, "ne", lSlow}, __th_5)
+				}(),
+			)
+		} else {
+			return xaFfiCstrArgChks(alTail(params), alWrap((gi + 1)), lSlow, cSym, acc)
+		}
 	}
 }
 
 // Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame).
 // local
-func xaFfiCstrSaveArgs(ng any, nc any, i any, acc any) any {
-	if ((ng == 1) && (nc == 1)) {
+func xaFfiCstrSaveArgs(ng any, oneCstr any, i any, acc any) any {
+	if alTruthy(oneCstr) {
 		return alCons([]any{3, 4, 16, 7}, acc)
 	} else if (i >= ng) {
 		return acc
 	} else {
 		return xaFfiCstrSaveArgs(
 			ng,
-			nc,
+			nil,
 			alWrap((i + 1)),
 			alCons([]any{3, 4, alWrap((i * 8)), nth(i, []any{7, 6, 2, 1, 8, 9})}, acc),
 		)
@@ -2883,30 +2976,27 @@ func xaFfiCstrSaveArgs(ng any, nc any, i any, acc any) any {
 
 // Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`.
 // local
-func xaFfiCstrRestoreArgs(ng any, nc any, i any, acc any) any {
-	if ((ng == 1) && (nc == 1)) {
+func xaFfiCstrRestoreArgs(ng any, oneCstr any, i any, acc any) any {
+	if alTruthy(oneCstr) {
 		return alCons([]any{2, 7, 4, 16}, acc)
 	} else if (i >= ng) {
 		return acc
 	} else {
 		return xaFfiCstrRestoreArgs(
 			ng,
-			nc,
+			nil,
 			alWrap((i + 1)),
 			alCons([]any{2, nth(i, []any{7, 6, 2, 1, 8, 9}), 4, alWrap((i * 8))}, acc),
 		)
 	}
 }
 
-// Emit `rt_lib_cstr_len` + 24-byte stack descriptor stores for each `c-str` parameter onto reversed `acc`.
+// Emit borrowed 24-byte stack descriptor stores for each `c-str` (via `rt_lib_cstr_len`) and `c-bytes` (direct `(ptr, len)`) onto reversed `acc`.
 // local
-func xaFfiCstrEmitDescs(params any, gi any, ng any, nc any, doff any, lBail any, firstP any, acc any) any {
+func xaFfiCstrEmitDescs(params any, gi any, ng any, oneCstr any, doff any, lBail any, firstP any, acc any) any {
 	if (params == nil) {
 		return acc
-	} else if (!(alEqual(xaBeX64ParamFty(alHead(params)), "c-str"))) {
-		return xaFfiCstrEmitDescs(alTail(params), alWrap((gi + 1)), ng, nc, doff, lBail, firstP, acc)
-	} else {
-		oneCstr := ((ng == 1) && (nc == 1))
+	} else if alEqual(xaBeX64ParamFty(alHead(params)), "c-str") {
 		a0 := func() any { if (alTruthy(firstP) && (gi == 0)) { return acc }; return alCons([]any{2, 7, 4, alWrap((gi * 8))}, acc) }()
 		a1 := func() any {
 			__th_1 := a0
@@ -2921,65 +3011,89 @@ func xaFfiCstrEmitDescs(params any, gi any, ng any, nc any, doff any, lBail any,
 			alTail(params),
 			alWrap((gi + 1)),
 			ng,
-			nc,
+			oneCstr,
 			alWrap((doff + 24)),
 			lBail,
 			nil,
 			a2,
 		)
+	} else if alEqual(xaBeX64ParamFty(alHead(params)), "c-bytes") {
+		a1 := func() any {
+			__th_1 := acc
+			__th_2 := alCons([]any{142, 4, doff, -1}, __th_1)
+			__th_3 := alCons([]any{2, 11, 4, alWrap((alWrap((gi + 1)) * 8))}, __th_2)
+			__th_4 := alCons([]any{3, 4, alWrap((doff + 8)), 11}, __th_3)
+			__th_5 := alCons([]any{2, 11, 4, alWrap((gi * 8))}, __th_4)
+			return alCons([]any{3, 4, alWrap((doff + 16)), 11}, __th_5)
+		}()
+		return xaFfiCstrEmitDescs(
+			alTail(params),
+			alWrap((gi + 2)),
+			ng,
+			oneCstr,
+			alWrap((doff + 24)),
+			lBail,
+			firstP,
+			a1,
+		)
+	} else {
+		return xaFfiCstrEmitDescs(alTail(params), alWrap((gi + 1)), ng, oneCstr, doff, lBail, firstP, acc)
 	}
 }
 
-// Load Alien argument registers `rdi..r9` from saved C args and stack borrowed descriptors onto reversed `acc`.
+// Load Alien argument registers `rdi..r9` (indexed by Alien param position `pi`, reading C GPR save slot `gi`) onto reversed `acc`.
 // local
-func xaFfiCstrLoadArgs(params any, gi any, ng any, nc any, doff any, acc any) any {
+func xaFfiCstrLoadArgs(params any, pi any, gi any, doff any, acc any) any {
 	if (params == nil) {
 		return acc
 	} else {
 		fty := xaBeX64ParamFty(alHead(params))
-		reg := nth(gi, []any{7, 6, 2, 1, 8, 9})
+		reg := nth(pi, []any{7, 6, 2, 1, 8, 9})
 		if alEqual(fty, "c-str") {
 			return xaFfiCstrLoadArgs(
 				alTail(params),
+				alWrap((pi + 1)),
 				alWrap((gi + 1)),
-				ng,
-				nc,
+				alWrap((doff + 24)),
+				alCons([]any{14, reg, 4, alWrap((doff + 2))}, acc),
+			)
+		} else if alEqual(fty, "c-bytes") {
+			return xaFfiCstrLoadArgs(
+				alTail(params),
+				alWrap((pi + 1)),
+				alWrap((gi + 2)),
 				alWrap((doff + 24)),
 				alCons([]any{14, reg, 4, alWrap((doff + 2))}, acc),
 			)
 		} else if (alEqual(fty, "i64") || alEqual(fty, "int") || alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
 			return xaFfiCstrLoadArgs(
 				alTail(params),
+				alWrap((pi + 1)),
 				alWrap((gi + 1)),
-				ng,
-				nc,
 				doff,
 				alCons([]any{34, reg, 3}, alCons([]any{2, reg, 4, alWrap((gi * 8))}, acc)),
 			)
 		} else if alEqual(fty, "i32") {
 			return xaFfiCstrLoadArgs(
 				alTail(params),
+				alWrap((pi + 1)),
 				alWrap((gi + 1)),
-				ng,
-				nc,
 				doff,
 				alCons([]any{34, reg, 3}, alCons([]any{145, 32, reg, reg}, alCons([]any{2, reg, 4, alWrap((gi * 8))}, acc))),
 			)
 		} else if alEqual(fty, "u32") {
 			return xaFfiCstrLoadArgs(
 				alTail(params),
+				alWrap((pi + 1)),
 				alWrap((gi + 1)),
-				ng,
-				nc,
 				doff,
 				alCons([]any{34, reg, 3}, alCons([]any{56, reg, reg}, alCons([]any{2, reg, 4, alWrap((gi * 8))}, acc))),
 			)
 		} else if alEqual(fty, "bool") {
 			return xaFfiCstrLoadArgs(
 				alTail(params),
+				alWrap((pi + 1)),
 				alWrap((gi + 1)),
-				ng,
-				nc,
 				doff,
 				func() any {
 					__th_1 := acc
@@ -2993,7 +3107,7 @@ func xaFfiCstrLoadArgs(params any, gi any, ng any, nc any, doff any, acc any) an
 				}(),
 			)
 		} else {
-			return xaFfiCstrLoadArgs(alTail(params), alWrap((gi + 1)), ng, nc, doff, acc)
+			return xaFfiCstrLoadArgs(alTail(params), alWrap((pi + 1)), alWrap((gi + 1)), doff, acc)
 		}
 	}
 }
@@ -3130,16 +3244,16 @@ func xaFfiCstrEmitLenTails(lLen0 any, lLen1 any, lLens any, lDn any, lBail any, 
 	)
 }
 
-// Assemble the zero-copy `c-str` leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
+// Assemble the zero-copy `c-str`/`c-bytes`/shallow Tier-0 leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
 // local
-func xaFfiCstrEmitTramp(cSym any, flbl any, params any, retTy any, onErr any, lCl0 any, clones any) any {
+func xaFfiCstrEmitTramp(cSym any, flbl any, params any, retTy any, tcR15P any, onErr any, lCl0 any, clones any) any {
 	lSlow := alCat(".Ltramp_slow_", cSym)
 	lBail := alCat(".Lcz_bail_", cSym)
-	slow0 := xaBeX64EmitExportCTrampSysvV2Opt(cSym, flbl, params, retTy, nil, onErr, true)
-	ng := xaListLen(params)
+	slow0 := xaBeX64EmitExportCTrampSysvV2Opt(cSym, flbl, params, retTy, tcR15P, onErr, true)
+	ng := xaFfiCstrCntGprs(params, 0)
 	nc := xaFfiCstrCntCstr(params, 0)
-	oneCstr := ((ng == 1) && (nc == 1))
-	w := xaFfiCstrFrameSize(ng, nc)
+	oneCstr := xaFfiCstrOneCstrP(params)
+	w := xaFfiCstrFrameSize(ng, nc, oneCstr)
 	doff0 := func() any { if alTruthy(oneCstr) { return 0 }; return alWrap((ng * 8)) }()
 	lLen0 := alCat(".Lcz_l0_", cSym)
 	lLen1 := alCat(".Lcz_l1_", cSym)
@@ -3158,17 +3272,20 @@ func xaFfiCstrEmitTramp(cSym any, flbl any, params any, retTy any, onErr any, lC
 		},
 		nil,
 	)
-	g1 := xaFfiCstrNullChks(
-		params,
-		0,
-		lSlow,
-		alCons([]any{5, "ne", lSlow}, xaBeX64LeafChkArgsTd(params, nil, g0)),
-	)
-	g1b := xaFfiCstrSaveArgs(ng, nc, 0, alCons([]any{12, 4, w}, g1))
-	g1c := func() any { if alTruthy(oneCstr) { return xaFfiCstrEmitLenFast(lLen0, lLen1, lLens, lDn, g1b) }; return xaFfiCstrEmitDescs(params, 0, ng, nc, doff0, lBail, true, g1b) }()
+	g1 := xaFfiCstrArgChks(params, 0, lSlow, cSym, alCons([]any{5, "ne", lSlow}, g0))
+	g1b := xaFfiCstrSaveArgs(ng, oneCstr, 0, alCons([]any{12, 4, w}, g1))
+	g1c := func() any {
+		if alTruthy(oneCstr) {
+			return xaFfiCstrEmitLenFast(lLen0, lLen1, lLens, lDn, g1b)
+		} else if (nc > 0) {
+			return xaFfiCstrEmitDescs(params, 0, ng, nil, doff0, lBail, true, g1b)
+		} else {
+			return g1b
+		}
+	}()
 	g2a := func() any {
 		__th_1 := g1c
-		__th_2 := xaFfiCstrLoadArgs(params, 0, ng, nc, doff0, __th_1)
+		__th_2 := xaFfiCstrLoadArgs(params, 0, 0, doff0, __th_1)
 		__th_3 := alCons([]any{9, lCl0}, __th_2)
 		__th_4 := alCons([]any{10, 0, 15}, __th_3)
 		__th_5 := alCons([]any{5, "e", lBail}, __th_4)
@@ -3179,7 +3296,7 @@ func xaFfiCstrEmitTramp(cSym any, flbl any, params any, retTy any, onErr any, lC
 	g2b := func() any { if alTruthy(oneCstr) { return xaFfiCstrEmitLenTails(lLen0, lLen1, lLens, lDn, lBail, g2a) }; return g2a }()
 	g2 := func() any {
 		__th_1 := alCons([]any{0, lBail}, g2b)
-		__th_2 := xaFfiCstrRestoreArgs(ng, nc, 0, __th_1)
+		__th_2 := xaFfiCstrRestoreArgs(ng, oneCstr, 0, __th_1)
 		__th_3 := alCons([]any{11, 4, w}, __th_2)
 		return alCons([]any{7, lSlow}, __th_3)
 	}()
@@ -3190,7 +3307,7 @@ func xaFfiCstrEmitTramp(cSym any, flbl any, params any, retTy any, onErr any, lC
 	}
 }
 
-// Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str` leaf.
+// Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str`/`c-bytes`/shallow Tier-0 leaf.
 func xaFfiCstrLeafOrScalar(d any, flbl any, fnLblMap any, idx any, td any) any {
 	s := xaBeX64LeafTrampTry(d, flbl, idx, td)
 	if (!(s == nil)) {
@@ -3200,11 +3317,12 @@ func xaFfiCstrLeafOrScalar(d any, flbl any, fnLblMap any, idx any, td any) any {
 	}
 }
 
-// Try to build a TC-free zero-copy borrowed `c-str` leaf trampoline for export `d`, returning MIR or nil when declined.
+// Try to build a TC-free zero-copy borrowed `c-str`/`c-bytes` or shallow non-allocating Tier-0 leaf trampoline for export `d`, returning MIR or nil when declined.
 func xaFfiCstrLeafTrampTry(d any, flbl any, fnLblMap any, idx any, td any) any {
 	params := xaFfiExpParams(d)
 	retTy := alStr(xaFfiExpRet(d))
 	cSym := xaFfiExpCSym(d)
+	tcR15P := alAnd((!(td == nil)), func() any { return xaTgtTcR15P(td) })
 	hit := alGet(idx, flbl)
 	if (!(alTruthy(xaFfiCstrLeafTargetP(td)) &&
 		pairp(hit) &&
@@ -3217,15 +3335,33 @@ func xaFfiCstrLeafTrampTry(d any, flbl any, fnLblMap any, idx any, td any) any {
 			return nil
 		} else {
 			order := nth(0, ar)
-			onlyBor := (!(alTruthy(nth(1, ar))))
+			hasBor := (xaFfiCstrCntCstr(params, 0) > 0)
+			onlyBor := func() any {
+				if (!alTruthy(hasBor)) {
+					return alSym("raw")
+				} else if (!(alTruthy(nth(1, ar)))) {
+					return true
+				} else {
+					return nil
+				}
+			}()
 			rcalled := nth(2, ar)
 			clMap := xaFfiCstrClMap(order, cSym, 0, map[any]any{})
-			cregs := func() any { if alTruthy(rcalled) { return nil }; return xaFfiCstrCstrRegs(params, 0, nil) }()
+			cregs := func() any { if (alTruthy(rcalled) || (!alTruthy(hasBor))) { return nil }; return xaFfiCstrCstrRegs(params, 0, nil) }()
 			clones := xaFfiCstrCloneAll(order, idx, clMap, onlyBor, flbl, cregs, cSym, 0, nil)
 			if (clones == nil) {
 				return nil
 			} else {
-				return xaFfiCstrEmitTramp(cSym, flbl, params, retTy, xaFfiExpOnError(d), alGet(clMap, flbl), clones)
+				return xaFfiCstrEmitTramp(
+					cSym,
+					flbl,
+					params,
+					retTy,
+					tcR15P,
+					xaFfiExpOnError(d),
+					alGet(clMap, flbl),
+					clones,
+				)
 			}
 		}
 	}

@@ -1704,6 +1704,20 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
           sexp(
             al_sym("store"),
             al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73808})),
+            int64_t{0},
+            al_sym("slim")
+          ),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70136})),
+            int64_t{0},
+            int64_t{1}
+          ),
+          sexp(
+            al_sym("store"),
+            al_sym("i64"),
             sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70016})),
             int64_t{0},
             al_sym("nur")

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 199 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2542,7 +2542,7 @@ def xa_ffi_emit_modulemap(mod_name, hdr_file):
 def xa_ffi_collect_callbacks(cmod):
     return xa_ffi_cb_descs_frozen(head(xa_ffi_collect_callbacks_full(cmod)), None)
 
-# Map a whitelisted read-only string runtime builtin to its `no-tc` borrowed-descriptor-aware helper, or nil.
+# Map a whitelisted read-only string or shallow borrowed-pointer FFI runtime builtin to its `no-tc` helper, or nil.
 def xa_ffi_cstr_rt_map(nm):
     if al_equal(nm, "rt_b_string_find"):
         return "rt_lib_cstr_find"
@@ -2558,10 +2558,25 @@ def xa_ffi_cstr_rt_map(nm):
         return "rt_lib_cstr_find_json_special"
     elif al_equal(nm, "rt_b_bytes_find_html_special"):
         return "rt_lib_cstr_find_html_special"
+    elif al_equal(nm, "rt_ffi_find_byte"):
+        return "rt_lib_ffi_find_byte"
+    elif al_equal(nm, "rt_ffi_crc32c"):
+        return "rt_lib_ffi_crc32c"
+    elif al_equal(nm, "rt_ffi_memeq"):
+        return "rt_lib_ffi_memeq"
+    elif al_equal(nm, "rt_ffi_memcpy"):
+        return "rt_lib_ffi_memcpy"
+    elif al_equal(nm, "rt_ffi_memset"):
+        return "rt_lib_ffi_memset"
     else:
         return None
 
-# Report whether a whitelisted `rt_b_*` string builtin always returns a tagged fixnum (not a boolean).
+# Report whether runtime routine `nm` mutates foreign memory (admitted only when no bailout can follow it).
+# local
+def xa_ffi_cstr_rt_mut_p(nm):
+    return (al_equal(nm, "rt_ffi_memcpy") or al_equal(nm, "rt_ffi_memset"))
+
+# Report whether a whitelisted `rt_*` builtin always returns a tagged fixnum (not a boolean).
 def xa_ffi_cstr_rt_fix_p(nm):
     return xa_be_x64_leaf_in_p(
         nm,
@@ -2571,7 +2586,11 @@ def xa_ffi_cstr_rt_fix_p(nm):
             "rt_b_bytes_find_byte_in",
             "rt_b_bytes_skip_ws",
             "rt_b_bytes_find_json_special",
-            "rt_b_bytes_find_html_special"
+            "rt_b_bytes_find_html_special",
+            "rt_ffi_find_byte",
+            "rt_ffi_crc32c",
+            "rt_ffi_memcpy",
+            "rt_ffi_memset"
         ]
     )
 
@@ -2592,6 +2611,8 @@ def xa_ffi_cstr_rt_bail_p(nm):
                         "rt_sb_stack_err",
                         "rt_b_char_code_at",
                         "rt_b_string_length",
+                        "rt_ffi_read_u8",
+                        "rt_ffi_sb_cap_val",
                         "rt_add2",
                         "rt_sub2",
                         "rt_mul2",
@@ -2654,9 +2675,9 @@ def xa_ffi_cstr_air_op_ok_p(op):
         lambda: xa_be_x64_leaf_in_p(op, ["l.add.ovf", "l.sub.ovf", "l.mul.ovf"])
     )
 
-# Classify a string `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil if disallowed.
+# Classify a string or raw borrowed-pointer `l.load` / `l.loadx` instruction: returns `(cons kind base-op)` or nil.
 # local
-def xa_ffi_cstr_load_check(op, args):
+def xa_ffi_cstr_load_check(op, args, raw_ok_p):
     has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
     mty = (str(xa_air_v_op_arg1(head(args))) if al_truthy(has_ty) else "")
     rem = (tail(args) if al_truthy(has_ty) else args)
@@ -2671,6 +2692,11 @@ def xa_ffi_cstr_load_check(op, args):
             return cons(sym("len"), b)
         elif (al_equal(mty, "i8") and numberp(d) and (d >= 14) and (not (xa_ffi_cstr_op_var(b) is None))):
             return cons(sym("byte"), b)
+        elif (al_truthy(raw_ok_p) and
+            al_equal(mty, "i8") and
+            al_equal(d, 0) and
+            (not (xa_ffi_cstr_op_var(b) is None))):
+            return cons(sym("raw-byte"), None)
         else:
             return None
     elif ((al_equal(op, "l.loadx") or al_equal(op, "l.loadx.zext")) and al_num_eq(nrem, 4)):
@@ -2683,15 +2709,30 @@ def xa_ffi_cstr_load_check(op, args):
             (d >= 14) and
             (not (xa_ffi_cstr_op_var(b) is None))):
             return cons(sym("bytex"), b)
+        elif (al_truthy(raw_ok_p) and
+            al_equal(mty, "i8") and
+            al_equal(sc, 1) and
+            al_equal(d, 0) and
+            (not (xa_ffi_cstr_op_var(b) is None))):
+            return cons(sym("raw-bytex"), None)
         else:
             return None
     else:
         return None
 
-# Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
-# `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail)`.
+# Report whether `op` is a pure non-bailing, non-overflow, non-memory scalar op safe after a mutating FFI helper.
 # local
-def xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, st):
+def xa_ffi_cstr_post_mut_op_p(op):
+    return (
+        al_bool((not al_truthy(xa_be_x64_leaf_in_p(op, ["l.add.ovf", "l.sub.ovf", "l.mul.ovf"]))))
+        if al_truthy(xa_be_x64_leaf_air_op_ok_p(op))
+        else None
+    )
+
+# Record fixnum, string, and borrowed-propagation rules for one pure instruction onto `st`.
+# `st` is `(defs fix-rules str-rules bs-rules lit-p load-bases ucalls has-bail saw-mut)`.
+# local
+def xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, raw_ok_p, mut_ok_p, st):
     defs = nth(0, st)
     fr = nth(1, st)
     sr = nth(2, st)
@@ -2700,47 +2741,61 @@ def xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, st):
     lbs = nth(5, st)
     ucs = nth(6, st)
     hb = nth(7, st)
+    smut = nth(8, st)
     a0 = (head(args) if pairp(args) else None)
-    if al_equal(op, "h.const"):
+    if (al_truthy(smut) and
+        (not (al_equal(op, "h.const") or al_truthy(xa_ffi_cstr_post_mut_op_p(op))))):
+        return sym("fail")
+    elif al_equal(op, "h.const"):
         if (pairp(a0) and
             (al_eq(head(a0), sym("imm-i")) or
                 al_eq(head(a0), sym("imm-nil")) or
                 al_eq(head(a0), sym("imm-t")))):
-            return [defs, xa_be_x64_leaf_inst_rule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb]
+            return [defs, xa_be_x64_leaf_inst_rule(op, args, d0, fr), sr, br, lit, lbs, ucs, hb, smut]
         elif (pairp(a0) and
             al_eq(head(a0), sym("imm-data")) and
             al_truthy(xa_ffi_cstr_facts_str_p(facts)) and
             (not (d0 is None))):
-            return [defs, fr, cons(cons(d0, None), sr), br, True, lbs, ucs, hb]
+            return [defs, fr, cons(cons(d0, None), sr), br, True, lbs, ucs, hb, smut]
         else:
             return sym("fail")
-    elif al_truthy(xa_ffi_cstr_air_op_ok_p(op)):
+    elif (al_equal(op, "l.tc.load") and
+        pairp(args) and
+        pairp(tail(args)) and
+        al_equal(xa_ffi_cstr_op_sym(nth(1, args)), "sandbox")):
+        return [defs, fr, sr, br, lit, lbs, ucs, hb, smut]
+    elif (al_truthy(xa_ffi_cstr_air_op_ok_p(op)) or
+        (al_truthy(raw_ok_p) and al_equal(op, "l.i64.to.ptr"))):
         fr1 = xa_be_x64_leaf_inst_rule(op, args, d0, fr)
         sr1 = (sr if (d0 is None) else (cons(cons(d0, [a0]), sr) if (al_equal(op, "h.refine") and pairp(a0)) else (cons(cons(d0, tail(args)), sr) if (al_equal(op, "l.select") and al_num_eq(xa_list_len(args), 3)) else sr)))
         br1 = (br if (d0 is None) else (cons(cons(d0, [a0]), br) if (al_equal(op, "h.refine") and pairp(a0)) else (cons(cons(d0, tail(args)), br) if (al_equal(op, "l.select") and al_num_eq(xa_list_len(args), 3)) else br)))
-        return [defs, fr1, sr1, br1, lit, lbs, ucs, hb]
+        return [defs, fr1, sr1, br1, lit, lbs, ucs, hb, smut]
     elif (al_equal(op, "l.load") or
         al_equal(op, "l.load.zext") or
         al_equal(op, "l.loadx") or
         al_equal(op, "l.loadx.zext")):
-        lc = xa_ffi_cstr_load_check(op, args)
+        lc = xa_ffi_cstr_load_check(op, args, raw_ok_p)
         if (lc is None):
             return sym("fail")
         else:
-            return [defs, fr, sr, br, lit, cons(tail(lc), lbs), ucs, hb]
+            return [defs, fr, sr, br, lit, (lbs if (tail(lc) is None) else cons(tail(lc), lbs)), ucs, hb, smut]
     elif al_equal(op, "call.rt"):
         rt = xa_ffi_cstr_op_sym(a0)
         if (rt is None):
             return sym("fail")
         elif (not (xa_ffi_cstr_rt_map(rt) is None)):
-            fr1 = (
-                cons(cons(d0, None), fr)
-                if ((not (d0 is None)) and al_truthy(xa_ffi_cstr_rt_fix_p(rt)))
-                else fr
-            )
-            return [defs, fr1, sr, br, lit, lbs, ucs, hb]
+            is_mut = xa_ffi_cstr_rt_mut_p(rt)
+            if (al_truthy(is_mut) and ((not al_truthy(mut_ok_p)) or al_truthy(smut))):
+                return sym("fail")
+            else:
+                fr1 = (
+                    cons(cons(d0, None), fr)
+                    if ((not (d0 is None)) and al_truthy(xa_ffi_cstr_rt_fix_p(rt)))
+                    else fr
+                )
+                return [defs, fr1, sr, br, lit, lbs, ucs, hb, (smut if al_truthy(smut) else is_mut)]
         elif al_truthy(xa_ffi_cstr_rt_bail_p(rt)):
-            return [defs, fr, sr, br, lit, lbs, ucs, True]
+            return [defs, fr, sr, br, lit, lbs, ucs, True, smut]
         else:
             return sym("fail")
     elif al_equal(op, "call"):
@@ -2752,13 +2807,13 @@ def xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, st):
             return sym("fail")
         else:
             fr1 = (fr if (d0 is None) else cons(cons(d0, [[sym("fn-ret"), clbl]]), fr))
-            return [defs, fr1, sr, br, lit, lbs, cons([clbl, cargs, d0, None], ucs), hb]
+            return [defs, fr1, sr, br, lit, lbs, cons([clbl, cargs, d0, None], ucs), hb, smut]
     else:
         return sym("fail")
 
 # Scan instructions `i..n-1` of one AIR-L block, returning updated block state or `'fail`.
 # local
-def xa_ffi_cstr_scan_insts(insts, i, n, fn_lbl_map, idx, st):
+def xa_ffi_cstr_scan_insts(insts, i, n, fn_lbl_map, idx, raw_ok_p, mut_ok_p, st):
     if (i >= n):
         return st
     else:
@@ -2772,17 +2827,27 @@ def xa_ffi_cstr_scan_insts(insts, i, n, fn_lbl_map, idx, st):
             return sym("fail")
         else:
             d0 = (xa_air_v_dst_name(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
-            st1 = [ndefs, nth(1, st), nth(2, st), nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st)]
-            st2 = xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, st1)
+            st1 = [
+                ndefs,
+                nth(1, st),
+                nth(2, st),
+                nth(3, st),
+                nth(4, st),
+                nth(5, st),
+                nth(6, st),
+                nth(7, st),
+                nth(8, st)
+            ]
+            st2 = xa_ffi_cstr_add_inst_rules(op, args, facts, d0, fn_lbl_map, idx, raw_ok_p, mut_ok_p, st1)
             if al_eq(st2, sym("fail")):
                 return sym("fail")
             else:
-                return xa_ffi_cstr_scan_insts(insts, al_wrap((i + 1)), n, fn_lbl_map, idx, st2)
+                return xa_ffi_cstr_scan_insts(insts, al_wrap((i + 1)), n, fn_lbl_map, idx, raw_ok_p, mut_ok_p, st2)
 
 # Scan all blocks of an AIR-L function into a summary record, omitting outgoing edges from unconditional bailout blocks.
-# `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks)`.
+# `acc` is `(defs fr sr br lit lbs ucalls edges rets bpm pns bail-blks has-mut)`.
 # local
-def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
+def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, acc):
     if (b >= nb):
         return acc
     else:
@@ -2797,7 +2862,7 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
         bst = (
             sym("fail")
             if (al_truthy(dup) or al_eq(defs1, sym("fail")))
-            else xa_ffi_cstr_scan_insts(insts, 0, xa_air_v_ninsts(insts), fn_lbl_map, idx, [defs1, nth(1, acc), nth(2, acc), nth(3, acc), nth(4, acc), None, None, None])
+            else xa_ffi_cstr_scan_insts(insts, 0, xa_air_v_ninsts(insts), fn_lbl_map, idx, raw_ok_p, mut_ok_p, [defs1, nth(1, acc), nth(2, acc), nth(3, acc), nth(4, acc), None, None, None, None])
         )
         tm = xa_air_blk_term(blk)
         top = xa_air_term_op(tm)
@@ -2806,6 +2871,8 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
             return sym("fail")
         else:
             hb = nth(7, bst)
+            smut = nth(8, bst)
+            hmut = al_or(nth(12, acc), lambda: smut)
             is_trap = (al_equal(top, "trap") or al_equal(top, "unreachable"))
             is_bail = (hb if al_truthy(hb) else is_trap)
             bpm = (bpm0 if al_num_eq(b, 0) else map_put(bpm0, bname, bnames))
@@ -2817,8 +2884,10 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
             rets = nth(8, acc)
             if (al_num_eq(b, 0) and al_truthy(is_bail)):
                 return sym("fail")
+            elif (al_truthy(smut) and (al_truthy(is_bail) or (not al_equal(top, "ret")))):
+                return sym("fail")
             elif al_truthy(is_bail):
-                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, [
+                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -2830,10 +2899,11 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                     rets,
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             elif (al_equal(top, "ret") and al_num_eq(xa_list_len(targs), 1)):
-                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, [
+                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -2845,13 +2915,14 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                     cons(head(targs), rets),
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             elif (al_equal(top, "jump") and
                 al_num_eq(xa_list_len(targs), 1) and
                 al_truthy(xa_be_x64_leaf_bref_p(head(targs))) and
                 (not al_equal(nth(1, head(targs)), entry))):
-                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, [
+                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -2863,7 +2934,8 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                     rets,
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             elif (al_equal(top, "br") and
                 al_num_eq(xa_list_len(targs), 3) and
@@ -2871,7 +2943,7 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                 al_truthy(xa_be_x64_leaf_bref_p(nth(2, targs))) and
                 (not al_equal(nth(1, nth(1, targs)), entry)) and
                 (not al_equal(nth(1, nth(2, targs)), entry))):
-                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, [
+                return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
                     nth(0, bst),
                     nth(1, bst),
                     nth(2, bst),
@@ -2886,33 +2958,39 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                     rets,
                     bpm,
                     pns,
-                    bblks
+                    bblks,
+                    hmut
                 ])
             elif (al_equal(top, "tailcall.rt") and pairp(targs)):
                 rt = xa_ffi_cstr_op_sym(head(targs))
                 if (rt is None):
                     return sym("fail")
                 elif (not (xa_ffi_cstr_rt_map(rt) is None)):
-                    rets1 = (rets if al_truthy(xa_ffi_cstr_rt_fix_p(rt)) else cons([sym("non-fix")], rets))
-                    return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, [
-                        nth(0, bst),
-                        nth(1, bst),
-                        nth(2, bst),
-                        nth(3, bst),
-                        nth(4, bst),
-                        lbs,
-                        ucs,
-                        edges,
-                        rets1,
-                        bpm,
-                        pns,
-                        bblks
-                    ])
+                    is_mut = xa_ffi_cstr_rt_mut_p(rt)
+                    if (al_truthy(is_mut) and (not al_truthy(mut_ok_p))):
+                        return sym("fail")
+                    else:
+                        rets1 = (rets if al_truthy(xa_ffi_cstr_rt_fix_p(rt)) else cons([sym("non-fix")], rets))
+                        return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
+                            nth(0, bst),
+                            nth(1, bst),
+                            nth(2, bst),
+                            nth(3, bst),
+                            nth(4, bst),
+                            lbs,
+                            ucs,
+                            edges,
+                            rets1,
+                            bpm,
+                            pns,
+                            bblks,
+                            (hmut if al_truthy(hmut) else is_mut)
+                        ])
                 elif al_truthy(xa_ffi_cstr_rt_bail_p(rt)):
                     if al_num_eq(b, 0):
                         return sym("fail")
                     else:
-                        return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, [
+                        return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
                             nth(0, bst),
                             nth(1, bst),
                             nth(2, bst),
@@ -2924,7 +3002,8 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                             rets,
                             bpm,
                             pns,
-                            map_put(nth(11, acc), bname, True)
+                            map_put(nth(11, acc), bname, True),
+                            hmut
                         ])
                 else:
                     return sym("fail")
@@ -2936,7 +3015,7 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                 if ((hit is None) or (not al_num_eq(xa_list_len(cargs), xa_list_len(xa_air_fn_params(head(hit)))))):
                     return sym("fail")
                 else:
-                    return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, [
+                    return xa_ffi_cstr_scan_blks(blks, al_wrap((b + 1)), nb, entry, fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
                         nth(0, bst),
                         nth(1, bst),
                         nth(2, bst),
@@ -2948,7 +3027,8 @@ def xa_ffi_cstr_scan_blks(blks, b, nb, entry, fn_lbl_map, idx, acc):
                         cons([sym("fn-ret"), clbl], rets),
                         bpm,
                         pns,
-                        bblks
+                        bblks,
+                        hmut
                     ])
             else:
                 return sym("fail")
@@ -3157,7 +3237,7 @@ def xa_ffi_cstr_args_mask(args, m, acc):
         v = xa_ffi_cstr_op_var(head(args))
         return xa_ffi_cstr_args_mask(tail(args), m, cons((al_bool((not (v is None))) and al_bool((not (m.get(v) is None)))), acc))
 
-# Build initial `(list bs-mask str-mask fix-mask)` for root export `params`.
+# Build initial `(list bs-mask str-mask fix-mask)` for root export `params` (both `c-str` and `c-bytes` are borrowed).
 # local
 def xa_ffi_cstr_root_masks(params, bacc, facc):
     if (params is None):
@@ -3165,7 +3245,7 @@ def xa_ffi_cstr_root_masks(params, bacc, facc):
         return [bm, bm, reverse(facc)]
     else:
         fty = xa_be_x64_param_fty(head(params))
-        return xa_ffi_cstr_root_masks(tail(params), cons(al_equal(fty, "c-str"), bacc), cons(xa_be_x64_leaf_int_fty_p(fty), facc))
+        return xa_ffi_cstr_root_masks(tail(params), cons((al_equal(fty, "c-str") or al_equal(fty, "c-bytes")), bacc), cons(xa_be_x64_leaf_int_fty_p(fty), facc))
 
 # Merge two boolean masks componentwise: logical OR when `or-p` is true, logical AND otherwise.
 # local
@@ -3182,9 +3262,9 @@ def xa_ffi_cstr_merge_mask(a, b, or_p, acc):
             acc
         ))
 
-# Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc)` or `'fail`.
+# Verify one AIR-L function under `(bs-mask str-mask fix-mask)`, returning `(fr rets has-lit ucalls bsm sm fm-loc has-mut)` or `'fail`.
 # local
-def xa_ffi_cstr_verify_one(fn, bs_mask, str_mask, fix_mask, fn_lbl_map, idx):
+def xa_ffi_cstr_verify_one(fn, bs_mask, str_mask, fix_mask, fn_lbl_map, idx, raw_ok_p, mut_ok_p):
     fps = xa_air_fn_params(fn)
     rets = xa_air_fn_rets(fn)
     blks = xa_air_fn_blocks(fn)
@@ -3199,7 +3279,7 @@ def xa_ffi_cstr_verify_one(fn, bs_mask, str_mask, fix_mask, fn_lbl_map, idx):
             (not (pairp(rets) and (tail(rets) is None) and al_truthy(xa_air_v_type_is_p(head(rets), "val")))) or
             (not al_num_eq(xa_list_len(fps), xa_list_len(bs_mask))) or
             (not al_equal(xa_be_x64_leaf_names(xa_air_blk_params(b0), None), xa_be_x64_leaf_names(fps, None))))
-        else xa_ffi_cstr_scan_blks(blks, 0, nb, xa_air_blk_name(b0), fn_lbl_map, idx, [
+        else xa_ffi_cstr_scan_blks(blks, 0, nb, xa_air_blk_name(b0), fn_lbl_map, idx, raw_ok_p, mut_ok_p, [
             defs0,
             xa_ffi_cstr_mask_rules(fps, fix_mask, None),
             xa_ffi_cstr_mask_rules(fps, str_mask, None),
@@ -3211,7 +3291,8 @@ def xa_ffi_cstr_verify_one(fn, bs_mask, str_mask, fix_mask, fn_lbl_map, idx):
             None,
             {},
             None,
-            {}
+            {},
+            None
         ])
     )
     srcs = (
@@ -3261,7 +3342,7 @@ def xa_ffi_cstr_verify_one(fn, bs_mask, str_mask, fix_mask, fn_lbl_map, idx):
         if (not al_truthy(xa_ffi_cstr_check_blks_uses(blks, 0, nb, bblks, bsm, head(p2), tail(p2)))):
             return sym("fail")
         else:
-            return [fr, nth(8, st), nth(4, st), nth(6, st), bsm, sm, fm_local]
+            return [fr, nth(8, st), nth(4, st), nth(6, st), bsm, sm, fm_local, nth(12, st)]
 
 # Enqueue call-site targets from `ucalls` onto `wl`, merging `(bs-mask str-mask fix-mask)` when a callee is revisited.
 # local
@@ -3401,11 +3482,11 @@ def xa_ffi_cstr_cg_acyclic_p(order, cg):
     else:
         return None
 
-# Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg)` or nil.
+# Verify transitive closure of pure user functions from `flbl`; returns `(order summaries has-lit cg has-mut)` or nil.
 # local
-def xa_ffi_cstr_verify_closure_wl(wl, fn_lbl_map, idx, masks, summaries, order, has_lit, cg, fuel):
+def xa_ffi_cstr_verify_closure_wl(wl, fn_lbl_map, idx, masks, summaries, order, has_lit, cg, raw_ok_p, mut_ok_p, has_mut, fuel):
     if (wl is None):
-        return [reverse(order), summaries, has_lit, cg]
+        return [reverse(order), summaries, has_lit, cg, has_mut]
     elif ((fuel <= 0) or (xa_list_len(order) > 16)):
         return None
     else:
@@ -3415,19 +3496,31 @@ def xa_ffi_cstr_verify_closure_wl(wl, fn_lbl_map, idx, masks, summaries, order, 
         res = (
             sym("fail")
             if (hit is None)
-            else xa_ffi_cstr_verify_one(head(hit), nth(0, ms), nth(1, ms), nth(2, ms), fn_lbl_map, idx)
+            else xa_ffi_cstr_verify_one(head(hit), nth(0, ms), nth(1, ms), nth(2, ms), fn_lbl_map, idx, raw_ok_p, mut_ok_p)
         )
         if al_eq(res, sym("fail")):
             return None
         else:
             enq = xa_ffi_cstr_enq_calls(nth(3, res), nth(4, res), nth(5, res), nth(6, res), masks, tail(wl), order)
             lit1 = (has_lit if al_truthy(has_lit) else nth(2, res))
-            return xa_ffi_cstr_verify_closure_wl(nth(1, enq), fn_lbl_map, idx, nth(0, enq), map_put(summaries, lbl, [nth(0, res), nth(1, res)]), nth(2, enq), lit1, map_put(cg, lbl, nth(3, res)), al_wrap((fuel - 1)))
+            mut1 = (has_mut if al_truthy(has_mut) else nth(7, res))
+            return xa_ffi_cstr_verify_closure_wl(nth(1, enq), fn_lbl_map, idx, nth(0, enq), map_put(summaries, lbl, [nth(0, res), nth(1, res)]), nth(2, enq), lit1, map_put(cg, lbl, nth(3, res)), raw_ok_p, None, mut1, al_wrap((fuel - 1)))
+
+# Report whether `ret-ty` never bails on return conversion (required for mutating FFI helpers like `ffi-memcpy`).
+# local
+def xa_ffi_cstr_ret_nobail_p(ret_ty):
+    return (
+        al_equal(ret_ty, "void") or
+        (al_equal(ret_ty, "i64") or (al_equal(ret_ty, "int") or al_equal(ret_ty, "bool")))
+    )
 
 # Run full AIR-L closure verification for export root `(flbl, params, ret-ty)`; returns `(order has-lit root-called)` or nil.
 def xa_ffi_cstr_air_closure_ok(flbl, params, ret_ty, fn_lbl_map, idx):
     rm = xa_ffi_cstr_root_masks(params, None, None)
-    r = xa_ffi_cstr_verify_closure_wl([flbl], fn_lbl_map, idx, map_put({}, flbl, rm), {}, [flbl], None, {}, 64)
+    has_bor = xa_be_x64_leaf_in_p(True, nth(0, rm))
+    raw_ok_p = al_bool((not al_truthy(has_bor)))
+    mut_ok_p = (xa_ffi_cstr_ret_nobail_p(ret_ty) if al_truthy(raw_ok_p) else None)
+    r = xa_ffi_cstr_verify_closure_wl([flbl], fn_lbl_map, idx, map_put({}, flbl, rm), {}, [flbl], None, {}, raw_ok_p, mut_ok_p, None, 64)
     if (r is None):
         return None
     else:
@@ -3435,8 +3528,11 @@ def xa_ffi_cstr_air_closure_ok(flbl, params, ret_ty, fn_lbl_map, idx):
         sums = nth(1, r)
         has_lit = nth(2, r)
         cg = nth(3, r)
+        has_mut = nth(4, r)
         rcalled = xa_ffi_cstr_cg_reaches_p(xa_ffi_cstr_uc_lbls(cg.get(flbl), None), flbl, cg, {})
-        if (not al_truthy(xa_ffi_cstr_cg_acyclic_p(order, cg))):
+        if (al_truthy(has_mut) and ((not al_num_eq(xa_list_len(order), 1)) or al_truthy(rcalled))):
+            return None
+        elif (not al_truthy(xa_ffi_cstr_cg_acyclic_p(order, cg))):
             return None
         elif (not al_truthy(xa_ffi_cstr_ret_fix_p(ret_ty))):
             return [order, has_lit, rcalled]

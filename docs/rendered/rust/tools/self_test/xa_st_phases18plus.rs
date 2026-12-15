@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 68 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1575,6 +1575,41 @@ pub fn xat_p19_run_calls(comp: Val, bp1: Val, bp2: Val, lp: Val, calls: Val) -> 
 /// ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 /// since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 /// must all accept it: a builtin that is missing from one of them fails this test.
+/// Extract non-internal builtin names from one space-delimited `xa-bi-tbl` string `tbl`.
+// local
+fn xat_p19_tbl_entries(tbl: Val, pos: Val, acc: Val) -> Val {
+    let sp = string_find(tbl, " ", pos);
+    if ((sp < 0) || (al_wrap((sp + 1)) >= tbl.len())) {
+        acc
+    } else {
+        let c = string_find(tbl, ":", al_wrap((sp + 1)));
+        if (c < 0) {
+            acc
+        } else {
+            let nm = (&tbl[al_wrap((sp + 1))..c] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            xat_p19_tbl_entries(tbl, c, if ((nm.len() >= 2) &&
+                    ((&nm[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__")) {
+                acc
+            } else {
+                cons(nm, acc)
+            })
+        }
+    }
+}
+
+/// Scan `(xa-bi-tbl name "...")` flat tables in `txt[pos..lim)` for non-internal builtin names.
+// local
+fn xat_p19_collect_tbls(txt: Val, pos: Val, lim: Val, acc: Val) -> Val {
+    let p = string_find(txt, "(xa-bi-tbl name \"", pos);
+    if ((p < 0) || (p >= lim)) {
+        reverse(acc)
+    } else {
+        let s = al_wrap((p + 17));
+        let q = string_find(txt, "\"", s);
+        xat_p19_collect_tbls(txt, al_wrap((q + 1)), lim, xat_p19_tbl_entries((&txt[s..q] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, acc))
+    }
+}
+
 /// Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 pub fn xat_p19_collect_names(txt: Val, pos: Val, lim: Val, acc: Val) -> Val {
     let p = string_find(txt, "(equal name \"", pos);
@@ -1695,7 +1730,10 @@ pub fn xat_p19_builtin_parity(cfg: Val, cli_bin: Val, comp: Val, td: Val) -> Val
     let emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"));
     let a = string_find(anal, "(def xa-builtin-info-a", 0);
     let z = string_find(anal, "(def xa-builtin-arity-range", 0);
-    let names = xat_p19_drop_ffi(append(xat_p19_collect_names(anal, a, z, None), xat_p19_collect_std(emb, 0, None)), None);
+    let names = xat_p19_drop_ffi(append(
+        xat_p19_collect_names(anal, a, z, None),
+        append(xat_p19_collect_tbls(anal, a, z, None), xat_p19_collect_std(emb, 0, None))
+    ), None);
     let n = names.len();
     let sbnames = xat_p19_drop_jit(names, None);
     let nsb = sbnames.len();

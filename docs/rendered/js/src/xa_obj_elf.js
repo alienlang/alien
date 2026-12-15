@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 136 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2345,15 +2345,59 @@ function xaFfiCstrMirReach(wl, bm, nxt, lm, clMap, bailBm, seen) {
   }
 }
 
-/** Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine. */
+/** Check whether a non-entry MIR block unconditionally jumps to a label already marked in `bm` (after optional cold stack-chk/frame setup). */
 // local
-function xaFfiCstrMarkBailBlks(blks, entry, bm) {
+function xaFfiCstrMirJmpBailP(xs, bm) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaBeX64LeafStackChkP(xs))) {
+    return xaFfiCstrMirJmpBailP(tail(tail(tail(xs))), bm);
+  } else if ((!pairp(head(xs)))) {
+    return null;
+  } else {
+    const op = head(head(xs));
+    if ((al_equal(op, 7n) || al_equal(op, 8n))) {
+      return al_bool((!((bm.get(nth(1n, head(xs))) ?? null) === null)));
+    } else if ((al_equal(op, 5n) || al_equal(op, 6n) || al_equal(op, 9n) || al_equal(op, 21n))) {
+      return null;
+    } else {
+      return xaFfiCstrMirJmpBailP(tail(xs), bm);
+    }
+  }
+}
+
+/** Mark every non-entry MIR block that unconditionally executes or jumps to a cold bailout block (2-pass). */
+// local
+function xaFfiCstrMarkBailBlksPass2(blks, entry, bm) {
   if ((blks === null)) {
     return bm;
   } else {
     const b = head(blks);
     const lbl = head(b);
-    return xaFfiCstrMarkBailBlks(tail(blks), entry, (
+    return xaFfiCstrMarkBailBlksPass2(tail(blks), entry, (
+      ((!(al_equal(lbl, entry))) &&
+        (!(al_truthy((bm.get(lbl) ?? null)))) &&
+        al_truthy(xaFfiCstrMirJmpBailP(tail(b), bm)))
+        ? mapPut(bm, lbl, true)
+        : bm
+    ));
+  }
+}
+
+/** Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine. */
+// local
+function xaFfiCstrMarkBailBlks(blks, entry, bm) {
+  return xaFfiCstrMarkBailBlksPass2(blks, entry, xaFfiCstrMarkBailBlksP1(blks, entry, bm));
+}
+
+// local
+function xaFfiCstrMarkBailBlksP1(blks, entry, bm) {
+  if ((blks === null)) {
+    return bm;
+  } else {
+    const b = head(blks);
+    const lbl = head(b);
+    return xaFfiCstrMarkBailBlksP1(tail(blks), entry, (
       ((!(al_equal(lbl, entry))) && al_truthy(xaFfiCstrMirBailBlkP(tail(b))))
         ? mapPut(bm, lbl, true)
         : bm
@@ -2373,7 +2417,7 @@ function xaFfiCstrEmitByteLd(dst, base, idx, disp, onlyBor, hreg, pfx, cnt, rest
     const r11Ok = (al_equal(dst, 11n) ? true : xaFfiCstrRegDeadWl([rest], 11n, tails, new Map()));
     if ((!al_truthy(r11Ok))) {
       return sym("fail");
-    } else if (al_truthy(onlyBor)) {
+    } else if (al_eq(onlyBor, true)) {
       return cons(al_wrap((cnt + 1n)), cons(ld, cons([2n, 11n, base, 14n], acc)));
     } else if ((!(al_truthy(xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, new Map()))))) {
       return sym("fail");
@@ -2521,11 +2565,22 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
       } else {
         return sym("fail");
       }
+    } else if ((al_equal(op, 70n) &&
+      al_equal(nth(2n, ins), 320n) &&
+      al_truthy(xaFfiCstrRegOkP(nth(1n, ins), allowed)))) {
+      return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons([4n, nth(1n, ins), 3n], acc));
     } else if (al_equal(op, 38n)) {
       const d = nth(1n, ins);
       const b = nth(2n, ins);
       const disp = nth(3n, ins);
-      if ((al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
+      if ((al_eq(onlyBor, sym("raw")) &&
+        al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
+        al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
+        numberp(disp) &&
+        (al_equal(disp, 0n) || (disp >= 14n)))) {
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
+      } else if (((!(al_eq(onlyBor, sym("raw")))) &&
+        al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
         al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
         (!(al_equal(b, 11n))) &&
         numberp(disp) &&
@@ -2544,7 +2599,15 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
       const b = nth(2n, ins);
       const ix = nth(3n, ins);
       const disp = (pairp(tail(tail(tail(tail(ins))))) ? nth(4n, ins) : 0n);
-      if ((al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
+      if ((al_eq(onlyBor, sym("raw")) &&
+        al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
+        al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
+        al_truthy(xaFfiCstrRegOkP(ix, allowed)) &&
+        numberp(disp) &&
+        (al_equal(disp, 0n) || (disp >= 14n)))) {
+        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
+      } else if (((!(al_eq(onlyBor, sym("raw")))) &&
+        al_truthy(xaFfiCstrRegOkP(d, allowed)) &&
         al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
         al_truthy(xaFfiCstrRegOkP(ix, allowed)) &&
         (!(al_equal(b, 11n))) &&
@@ -2668,7 +2731,7 @@ function xaFfiCstrCloneOne(hlbl, uIr, clMap, onlyBor, cregs, lCl, pfx) {
     );
     const proIr = (al_truthy(dropFr) ? null : proIr0);
     const hoist = (
-      (al_truthy(onlyBor) && (!(al_eq(seen, sym("fail")))))
+      (al_eq(onlyBor, true) && (!(al_eq(seen, sym("fail")))))
         ? xaFfiCstrFindHoist([7n, 6n, 2n, 1n, 8n, 9n], tail(head(blks0)), blks0, seen, bailBm, hlbl, lm)
         : null
     );

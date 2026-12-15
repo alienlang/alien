@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 68 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 package alien
 
@@ -1922,6 +1922,40 @@ func xatP19RunCalls(comp any, bp1 any, bp2 any, lp any, calls any) any {
 // ship embedded in every program (pvec-*), as a program that references each one as a value (and calls pmap directly,
 // since pure-by-default forbids first-class pmap). AOT, --jit-aln and the Tier-1 sandbox (every capability granted)
 // must all accept it: a builtin that is missing from one of them fails this test.
+// Extract non-internal builtin names from one space-delimited `xa-bi-tbl` string `tbl`.
+// local
+func xatP19TblEntries(tbl any, pos any, acc any) any {
+	sp := stringFind(tbl, " ", pos)
+	if ((sp < 0) || (alWrap((sp + 1)) >= alLen(tbl))) {
+		return acc
+	} else {
+		c := stringFind(tbl, ":", alWrap((sp + 1)))
+		if (c < 0) {
+			return acc
+		} else {
+			nm := alSub(tbl, alWrap((sp + 1)), c)
+			return xatP19TblEntries(
+				tbl,
+				c,
+				func() any { if ((alLen(nm) >= 2) && alEqual(alSub(nm, 0, 2), "__")) { return acc }; return alCons(nm, acc) }(),
+			)
+		}
+	}
+}
+
+// Scan `(xa-bi-tbl name "...")` flat tables in `txt[pos..lim)` for non-internal builtin names.
+// local
+func xatP19CollectTbls(txt any, pos any, lim any, acc any) any {
+	p := stringFind(txt, "(xa-bi-tbl name \"", pos)
+	if ((p < 0) || (p >= lim)) {
+		return reverse(acc)
+	} else {
+		s := alWrap((p + 17))
+		q := stringFind(txt, "\"", s)
+		return xatP19CollectTbls(txt, alWrap((q + 1)), lim, xatP19TblEntries(alSub(txt, s, q), 0, acc))
+	}
+}
+
 // Scan `xa_comp_mac.aln` for every non-internal builtin name in `xa-builtin-info*`.
 func xatP19CollectNames(txt any, pos any, lim any, acc any) any {
 	p := stringFind(txt, "(equal name \"", pos)
@@ -2049,7 +2083,13 @@ func xatP19BuiltinParity(cfg any, cliBin any, comp any, td any) any {
 	emb := readFile(xatPathJoin(dir, "xa_stdlib_embed.aln"))
 	a := stringFind(anal, "(def xa-builtin-info-a", 0)
 	z := stringFind(anal, "(def xa-builtin-arity-range", 0)
-	names := xatP19DropFfi(append(xatP19CollectNames(anal, a, z, nil), xatP19CollectStd(emb, 0, nil)), nil)
+	names := xatP19DropFfi(
+		append(
+			xatP19CollectNames(anal, a, z, nil),
+			append(xatP19CollectTbls(anal, a, z, nil), xatP19CollectStd(emb, 0, nil)),
+		),
+		nil,
+	)
 	n := alLen(names)
 	sbnames := xatP19DropJit(names, nil)
 	nsb := alLen(sbnames)
