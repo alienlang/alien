@@ -1026,12 +1026,40 @@
                        (fx= (h/page-base wrap-pg 35184372088833) -1)
                        (fx= (h/page-base wrap-pg 17592186044417) -1)))))))
 
+;; Regression: sqlite_ddl/text-to-number handles oversized (> 4 KiB and near-64-MiB) digit strings without raising.
+(def- test-long-text-to-number () -> bool
+  (let* ((z8k (rep 48 8192 (strbuf-new 8192)))
+         (z5k (rep 48 5000 (strbuf-new 5000)))
+         (mid "1.00000000000000011102230246251565404236316680908203125")
+         (s-mid-even (cat mid z5k))
+         (s-mid-up (cat mid z5k "1"))
+         (s-huge-exp (cat "1" z8k "e-8192"))
+         (s-frac-exp (cat "0." z8k "5e8193"))
+         (s-zeros-ov (cat z8k "9999999999999999999"))
+         (s-zeros-all (cat "0." z8k))
+         (s-inf (cat "1" z8k))
+         (z16m (let* ((a (rep 48 16384 (strbuf-new 16384)))
+                      (b (cat a a a a a a a a))
+                      (c (cat b b b b b b b b))
+                      (d (cat c c c c c c c c)))
+                 (cat d d)))
+         (s-64m (cat "1" z16m z16m z16m (sub z16m 0 16777214))))
+    (check "sqlite_ddl text-to-number handles >4KiB and near-64MiB strings cleanly"
+           (and (match (ddl/text-to-number s-huge-exp) ((sv/SqlInt 1) t) (_ nil))
+                (match (ddl/text-to-number s-frac-exp) ((sv/SqlInt 5) t) (_ nil))
+                (match (ddl/text-to-number s-mid-even) ((sv/SqlInt 1) t) (_ nil))
+                (match (ddl/text-to-number s-mid-up) ((sv/SqlReal x) (f64= x 1.0000000000000002)) (_ nil))
+                (match (ddl/text-to-number s-zeros-ov) ((sv/SqlReal x) (f64> x 9.0e18)) (_ nil))
+                (match (ddl/text-to-number s-zeros-all) ((sv/SqlInt 0) t) (_ nil))
+                (match (ddl/text-to-number s-inf) ((sv/SqlReal x) (not (f64= (f64- x x) 0.0))) (_ nil))
+                (match (ddl/text-to-number s-64m) ((sv/SqlReal x) (not (f64= (f64- x x) 0.0))) (_ nil))))))
+
 ;; Runs every group; prints nothing (the result marker is the return value).
 (def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
            (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-r58-generated-type fx)
            (test-leaf-5k-stack fx) (test-bounds-wrap-guards) (test-eof-overlong-varint)
-           (test-record-near-end-of-buf) (test-forged-struct-guards))
+           (test-record-near-end-of-buf) (test-forged-struct-guards) (test-long-text-to-number))
     "ALL_TESTS_PASSED sqlite"
     "FAIL sqlite"))

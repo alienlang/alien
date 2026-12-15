@@ -1825,9 +1825,8 @@
           (esc-end-swar x (fx+ i 7) e lut cls)
           (fx+ i (fxshr (i64-ctz hit) 3))))))
 
-  ;; Finds the next byte of x[i..e) needing escape for cls (1 text, 2 attr, 4 san-text, 8 san-attr), or e.
-  ;; Checks the first two bytes inline so escape-dense runs (e.g. &lt; or <pre><code>) return immediately without SWAR setup.
-  (def html-esc-end ((x str) (i i64) (e i64) (cls i64)) -> i64
+  ;; Unclamped fast path for internal callers with validated 0 <= i <= e <= len x.
+  (def- esc-end-in ((x str) (i i64) (e i64) (cls i64)) -> i64
     (let ((lut (esc-lut)))
       (cond
         ((fx>= i e) e)
@@ -1836,6 +1835,11 @@
         ((fx= (fxand (byte lut (byte x (fx+ i 1))) cls) cls) (fx+ i 1))
         ((fx< (fx- e i) 9) (esc-end-tail x (fx+ i 2) e lut cls))
         (t (esc-end-swar x (fx+ i 2) e lut cls)))))
+
+  ;; Finds the next byte of x[i..e) needing escape for cls (1 text, 2 attr, 4 san-text, 8 san-attr), clamping to [0, len x].
+  (def html-esc-end ((x str) (i i64) (e i64) (cls i64)) -> i64
+    (let* ((n (len x)) (e1 (if (fx< e 0) 0 e)) (e0 (if (fx> e1 n) n e1)) (i0 (if (fx< i 0) 0 i)))
+      (esc-end-in x i0 e0 cls)))
 
   ;; Appends x[a..b) into sb without exceeding cap + 1 bytes so oversized nodes fail fast without large allocations.
   (def- push-slice-cap ((sb !strbuf) (x str) (a i64) (b i64) (cap i64)) -> !strbuf
@@ -1857,7 +1861,7 @@
   ;; stopping as soon as the builder passes cap bytes (callers then report the output limit).
   (def- push-escaped ((sb !strbuf) (x str) (i i64) (e i64) (cls i64) (cap i64)) -> !strbuf
     (if (or (fx>= i e) (fx> (strbuf-len sb) cap)) sb
-      (let* ((j (html-esc-end x i e cls))
+      (let* ((j (esc-end-in x i e cls))
              ((sb1 !strbuf) (if (fx> j i) (push-slice-cap sb x i j cap) sb)))
         (if (or (fx>= j e) (fx> (strbuf-len sb1) cap)) sb1
           (let ((c (byte x j)))

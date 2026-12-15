@@ -63,7 +63,14 @@
 
   ;; Computes a deterministic 60-bit FNV-1a hash of ASCII-lowercased bytes s[lo..hi) with zero allocation.
   (def hash-ascii-slice ((s str) (lo i64) (hi i64)) -> i64
-    (hash-ascii-loop s lo hi 146959810393466560))
+    (let* ((n (len s))
+           (a
+             (cond
+               ((fx< lo 0) 0)
+               ((fx> lo n) n)
+               (t lo)))
+           (b (if (fx> hi n) n hi)))
+      (hash-ascii-loop s a b 146959810393466560)))
 
   ;; Inner loop for FNV-1a hash of raw bytes in s[i..hi) (masked to 60 bits at exit).
   (def- hash-bytes-loop ((s str) (i i64) (hi i64) (h i64)) -> i64
@@ -74,7 +81,14 @@
 
   ;; Computes a deterministic 60-bit FNV-1a hash of exact bytes s[lo..hi) with zero allocation.
   (def hash-bytes-str ((s str) (lo i64) (hi i64)) -> i64
-    (hash-bytes-loop s lo hi 146959810393466560))
+    (let* ((n (len s))
+           (a
+             (cond
+               ((fx< lo 0) 0)
+               ((fx> lo n) n)
+               (t lo)))
+           (b (if (fx> hi n) n hi)))
+      (hash-bytes-loop s a b 146959810393466560)))
 
   ;; Inner loop comparing ASCII-lowercased s[lo+k..hi) against u8-vec buf[boff+k..).
   (def- eq-ascii-u8-loop ((s str) (lo i64) (buf u8-vec) (boff i64) (k i64) (n i64)) -> bool
@@ -85,8 +99,10 @@
 
   ;; True iff ASCII-lowercased s[lo..hi) equals the blen bytes at buf[boff..boff+blen).
   (def eq-ascii-lower-u8? ((s str) (lo i64) (hi i64) (buf u8-vec) (boff i64) (blen i64)) -> bool
-    (let ((n (fx- hi lo)))
-      (and (fx= n blen) (eq-ascii-u8-loop s lo buf boff 0 n))))
+    (let ((n (fx- hi lo)) (bn (u8-vec-len buf)))
+      (and (fx>= lo 0) (fx<= hi (len s)) (fx>= boff 0) (fx>= blen 0)
+           (fx<= boff bn) (fx<= blen (fx- bn boff))
+           (fx= n blen) (eq-ascii-u8-loop s lo buf boff 0 n))))
 
   ;; Inner loop comparing ASCII-lowercased s[lo+k..) against already-folded b[blo+k..).
   (def- eq-ascii-str-loop ((s str) (lo i64) (b str) (blo i64) (k i64) (n i64)) -> bool
@@ -98,7 +114,8 @@
   ;; True iff ASCII-lowercased s[lo..hi) equals exact bytes b[blo..bhi).
   (def eq-ascii-lower-str? ((s str) (lo i64) (hi i64) (b str) (blo i64) (bhi i64)) -> bool
     (let ((n (fx- hi lo)))
-      (and (fx= n (fx- bhi blo)) (eq-ascii-str-loop s lo b blo 0 n))))
+      (and (fx>= lo 0) (fx<= hi (len s)) (fx>= blo 0) (fx<= bhi (len b))
+           (fx>= n 0) (fx= n (fx- bhi blo)) (eq-ascii-str-loop s lo b blo 0 n))))
 
   ;; Inner loop comparing raw bytes a[alo+k..) and b[blo+k..).
   (def- eq-str-loop ((a str) (alo i64) (b str) (blo i64) (k i64) (n i64)) -> bool
@@ -110,7 +127,8 @@
   ;; True iff raw string slices a[alo..ahi) and b[blo..bhi) are byte-identical.
   (def eq-str-slice? ((a str) (alo i64) (ahi i64) (b str) (blo i64) (bhi i64)) -> bool
     (let ((n (fx- ahi alo)))
-      (and (fx= n (fx- bhi blo)) (eq-str-loop a alo b blo 0 n))))
+      (and (fx>= alo 0) (fx<= ahi (len a)) (fx>= blo 0) (fx<= bhi (len b))
+           (fx>= n 0) (fx= n (fx- bhi blo)) (eq-str-loop a alo b blo 0 n))))
 
   ;; Lexicographic byte comparison loop over two spans inside a u8-vec.
   (def- cmp-u8-loop ((buf u8-vec) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i64
@@ -128,7 +146,20 @@
 
   ;; Compares buf[a0..a1) vs buf[b0..b1) lexicographically, returning -1, 0, or 1.
   (def cmp-u8-slices ((buf u8-vec) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i64
-    (cmp-u8-loop buf a0 a1 b0 b1))
+    (let* ((n (u8-vec-len buf))
+           (s0
+             (cond
+               ((fx< a0 0) 0)
+               ((fx> a0 n) n)
+               (t a0)))
+           (e0 (if (fx> a1 n) n a1))
+           (s1
+             (cond
+               ((fx< b0 0) 0)
+               ((fx> b0 n) n)
+               (t b0)))
+           (e1 (if (fx> b1 n) n b1)))
+      (cmp-u8-loop buf s0 e0 s1 e1)))
 
   ;; Lexicographic byte comparison loop of slice s[a0..a1) against string q[qi..qn).
   (def- cmp-str-loop ((s str) (a0 i64) (a1 i64) (q str) (qi i64) (qn i64)) -> i64
@@ -146,7 +177,14 @@
 
   ;; Compares slice s[a0..a1) vs string q lexicographically, returning -1, 0, or 1.
   (def cmp-str-slice ((s str) (a0 i64) (a1 i64) (q str)) -> i64
-    (cmp-str-loop s a0 a1 q 0 (len q)))
+    (let* ((n (len s))
+           (s0
+             (cond
+               ((fx< a0 0) 0)
+               ((fx> a0 n) n)
+               (t a0)))
+           (e0 (if (fx> a1 n) n a1)))
+      (cmp-str-loop s s0 e0 q 0 (len q))))
 
   ;; Scans s[i..hi) for any uppercase ASCII byte (65..90).
   (def- has-ascii-upper? ((s str) (i i64) (hi i64)) -> bool
@@ -163,9 +201,21 @@
 
   ;; Extracts s[lo..hi) lowercased; avoids strbuf allocation when the slice is already lowercase.
   (def slice-lower-ascii ((s str) (lo i64) (hi i64)) -> str
-    (if (not (has-ascii-upper? s lo hi))
-      (sub s lo hi)
-      (strbuf-to-str (lower-ascii-into s lo hi (strbuf-new (fx- hi lo))))))
+    (let* ((n (len s))
+           (a
+             (cond
+               ((fx< lo 0) 0)
+               ((fx> lo n) n)
+               (t lo)))
+           (b
+             (cond
+               ((fx< hi a) a)
+               ((fx> hi n) n)
+               (t hi))))
+      (cond
+        ((fx= a b) "")
+        ((not (has-ascii-upper? s a b)) (sub s a b))
+        (t (strbuf-to-str (lower-ascii-into s a b (strbuf-new (fx- b a))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Compact O(1) English stopword filter
