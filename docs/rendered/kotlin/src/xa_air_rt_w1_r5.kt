@@ -4737,8 +4737,8 @@ private fun xaAirRtW1r5JpegEncRowExtRoutine(): Any? {
 }
 
 // Checked fused Baseline JPEG Huffman + AVX2/NEON IDCT MCU-row decoder (flt 16).
-// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4, 5 = 4:2:2, 6 = Gray. Writes mode-dependent Y/Cb/Cr planes into
-// dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
+// Modes 0..3 = 4:2:0 (1/1..1/8), 4 = 4:4:4 (1/1), 5 = 4:2:2, 6 = Gray, 7..9 = 4:4:4 (1/2..1/8). Writes mode-dependent
+// Y/Cb/Cr planes into dst[0..min_st) (e.g. mode 0: Y(16*pw) | Cb(8*cw) | Cr(8*cw)) and updates 64B state at dst[st_off..st_off+64)
 // (+0 pos, +8 bb, +16 bc, +24..+40 dc0..dc2, +48 completed MCU count, +56 status; send passed in +56 temporarily).
 // On markers, EOF, invalid codes, or dequantized AC (or full-IDCT DC) outside [-1024, 1023] (1x1 skips AC; DC-only clamps),
 // HW rolls back entropy/DC state to the failing MCU boundary and reports progress in +48 (partial pixel stores for
@@ -4782,7 +4782,7 @@ private fun xaAirRtW1r5JpegDecExtRoutine(): Any? {
             ),
             listOf("sb", "i64", listOf("tc-load", "sandbox"))
         ),
-        listOf("if", listOf("u>", "mode", 6L), listOf("tailcall", "rt_prim_oob_val")),
+        listOf("if", listOf("u>", "mode", 9L), listOf("tailcall", "rt_prim_oob_val")),
         listOf(
             "let*",
             listOf(
@@ -4793,7 +4793,12 @@ private fun xaAirRtW1r5JpegDecExtRoutine(): Any? {
                         "if",
                         listOf("u<=", "mode", 3L),
                         listOf("-", 4L, "mode"),
-                        listOf("if", listOf("==", "mode", 5L), 4L, 3L)
+                        listOf(
+                            "if",
+                            listOf(">=", "mode", 7L),
+                            listOf("-", 9L, "mode"),
+                            listOf("if", listOf("==", "mode", 5L), 4L, 3L)
+                        )
                     )
                 ),
                 listOf("ms", "i64", listOf("shl", 1L, "sh")),
@@ -4806,13 +4811,13 @@ private fun xaAirRtW1r5JpegDecExtRoutine(): Any? {
                         listOf("*", "pw", 24L),
                         listOf(
                             "if",
-                            listOf("u<=", "mode", 3L),
-                            listOf("*", "pw", listOf("*", 3L, "ms")),
+                            listOf("==", "mode", 5L),
+                            listOf("*", "pw", 16L),
                             listOf(
                                 "if",
-                                listOf("==", "mode", 4L),
-                                listOf("*", "pw", 24L),
-                                listOf("if", listOf("==", "mode", 5L), listOf("*", "pw", 16L), listOf("*", "pw", 8L))
+                                listOf("==", "mode", 6L),
+                                listOf("*", "pw", 8L),
+                                listOf("*", "pw", listOf("*", 3L, "ms"))
                             )
                         )
                     )

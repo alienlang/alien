@@ -3446,7 +3446,7 @@ function xaR5xJdecBlkHuff(acc) {
   return a9;
 }
 
-/** Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray). */
+/** Helper: emit block address & table selection for flt=16 modes 0..3 (4:2:0 1/1..1/8), 4 (4:4:4), 5 (4:2:2), 6 (Gray), 7..9 (4:4:4 1/2..1/8). */
 // local
 function xaR5xJdecBlkAddr(acc) {
   return xaAsm(
@@ -3492,16 +3492,23 @@ function xaR5xJdecBlkAddr(acc) {
     movMr(4n, 560n, 2n),
     jmp("Lr5j_db_go"),
     label("Lr5j_db_ext"),
-    movRi(2n, 8n),
-    movMr(4n, 368n, 2n),
+    movRi(1n, 3n),
     cmpRi(9n, 5n),
     jcc("e", "Lr5j_db_m5"),
-    shlRi(0n, 3n),
+    cmpRi(9n, 7n),
+    jcc("b", "Lr5j_db_m4"),
+    movRi(1n, 9n),
+    subRr(1n, 9n),
+    label("Lr5j_db_m4"),
+    movRi(2n, 1n),
+    shlRcl(2n),
+    movMr(4n, 368n, 2n),
+    shlRcl(0n),
     addRr(6n, 0n),
     cmpRi(7n, 0n),
     jcc("e", "Lr5j_db_y0"),
     movRr(2n, 11n),
-    shlRi(2n, 3n),
+    shlRcl(2n),
     addRr(6n, 2n),
     cmpRi(7n, 1n),
     jcc("e", "Lr5j_db_m41"),
@@ -3511,6 +3518,8 @@ function xaR5xJdecBlkAddr(acc) {
     addRi(7n, 3n),
     jmp("Lr5j_db_c2"),
     label("Lr5j_db_m5"),
+    movRi(2n, 8n),
+    movMr(4n, 368n, 2n),
     cmpRi(7n, 2n),
     jcc("ae", "Lr5j_db_m5c"),
     shlRi(0n, 4n),
@@ -3586,7 +3595,7 @@ function xaR5xJdecBlkAddr(acc) {
   );
 }
 
-/** Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray). */
+/** Emit flt 15 mode=2 (Baseline JPEG MCU-row decoder: modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray, 7..9=4:4:4 scaled). */
 // local
 function xaR5xJpegDecRowOnto(acc) {
   const a0 = xaR5xSt32s(xaR5xSt32s(xaAsm(
