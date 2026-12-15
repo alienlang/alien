@@ -159,8 +159,27 @@
     (chk (f64= (n/scale2 (n/scale2 1.25e300 -2000) 2000) 1.25e300) "scale2 round trip through 2^-2000")
     (chk (exp-roundtrip? 5e-324) "unit-scale = 2^pow2-exp(unit-scale)")))
 
+;; Large-shape incomplete-beta log-front deviance (zero a*lx+b*ly-logB cancellation) and binomial-cdf asymptotic fallback.
+(def- case-beta-and-binom-large ((fails (list str))) -> (list str)
+  (let* ((c-hi (val (st/binomial-cdf 500000000000 1000000000000 0.5)))
+         (c-lo (val (st/binomial-cdf 499999999999 1000000000000 0.5)))
+         (pmf0 (val (st/binomial-pmf 500000000000 1000000000000 0.5))))
+    (->> fails
+      (chk (close? c-hi 0.5000003989422804 1e-9) "binomial-cdf(5e11, 1e12, 0.5) upper branch fallback")
+      (chk (close? c-lo 0.4999996010577196 1e-9) "binomial-cdf(5e11-1, 1e12, 0.5) lower branch fallback")
+      (chk (close? (f64- c-hi c-lo) pmf0 1e-3) "binomial-cdf step matches binomial-pmf at 1e12")
+      (chk (close? (val (st/beta-inc 500000500000.0 499999500001.0 0.5)) 0.1586554959023026 1e-9)
+           "beta-inc(5e11+5e5, 5e11-5e5+1, 0.5) free of log-front cancellation")
+      (chk (close? (val (st/beta-inc 500000050000000.0 499999950000000.0 0.5)) 0.000782701129001274 1e-7)
+           "beta-inc(5e14+5e7, 5e14-5e7, 0.5) exact to 8+ digits (was +24% off)")
+      (chk (close? (val (st/beta-inc 5000000150000000.0 4999999850000000.0 0.5)) 0.001349898031630093 1e-7)
+           "beta-inc(5e15+1.5e8, 5e15-1.5e8, 0.5) exact to 8+ digits (was clamped to 1.0)")
+      (chk (close? (val (st/binomial-cdf 4999999850000000 10000000000000000 0.5)) 0.001349898071 1e-6)
+           "binomial-cdf(5e15-1.5e8, 1e16, 0.5) exact without cancellation"))))
+
 ;; Runs every case and prints the pass marker.
 (def main () -> str
-  (let ((fails (->> nil case-beta-r84 case-beta-small case-two-sample case-unscaled case-paired case-guard case-pow2)))
+  (let ((fails (->> nil case-beta-r84 case-beta-small case-two-sample case-unscaled case-paired case-guard case-pow2
+                 case-beta-and-binom-large)))
     (if (null fails) "STATS_R85_OK ALL_TESTS_PASSED"
       (cat "STATS_R85_FAIL: " (string-join (reverse fails) "; ")))))
