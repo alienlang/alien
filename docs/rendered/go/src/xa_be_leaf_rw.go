@@ -2246,20 +2246,39 @@ func xaBeLeafRwR10s(ref any, bn any) any {
 		pbn := nth(0, alHead(rs))
 		as := nth(2, alHead(rs))
 		r1 := xaBeLeafRwR10sSubst(ref, ps, as)
-		r2 := xaBeLeafRwR10sDrop(r1, pbn, bn, alWrap((xaListLen(ps) - 1)))
-		return xaBeLeafRwDirty(xaBeLeafRwLog(r2, []any{alSym("r10s"), bn}))
+		r2 := func() any { if alEq(r1, alSym("fail")) { return alSym("fail") }; return xaBeLeafRwR10sDrop(r1, pbn, bn, alWrap((xaListLen(ps) - 1))) }()
+		if alEq(r2, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafRwDirty(xaBeLeafRwLog(r2, []any{alSym("r10s"), bn}))
+		}
 	}
 }
 
+// Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+// as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+// a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+// different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+// `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 func xaBeLeafRwR10sSubst(ref any, ps any, as any) any {
 	if ((ps == nil) || (as == nil)) {
 		return ref
 	} else {
-		return xaBeLeafRwR10sSubst(
-			xaBeLeafRwSubst(ref, xaAirVParamName(alHead(ps)), alHead(as)),
-			alTail(ps),
-			alTail(as),
-		)
+		pn := xaAirVParamName(alHead(ps))
+		an := xaBeLeafRwVname(alHead(as))
+		rp := func() any { if mapp(alGet(ref, "rp")) { return alGet(ref, "rp") }; return map[any]any{} }()
+		vb := func() any { if (alGet(ref, "vb") == nil) { return map[any]any{} }; return alGet(ref, "vb") }()
+		prp := func() any { if alHas(rp, pn) { return alGet(rp, pn) }; return nil }()
+		arp := func() any { if (alTruthy(an) && alHas(rp, an)) { return alGet(rp, an) }; return nil }()
+		if ((alTruthy(prp) && (an == nil)) || (alTruthy(prp) && alTruthy(arp) && (!(alEq(prp, arp))))) {
+			return alSym("fail")
+		} else {
+			r1 := xaBeLeafRwSubst(ref, pn, alHead(as))
+			m1 := func() any { if alTruthy(prp) { return alDel(func() any { if (arp == nil) { return alPut(rp, an, prp) }; return rp }(), pn) }; return rp }()
+			r2 := alPut(r1, "rp", m1)
+			r3 := func() any { if (alTruthy(an) && alHas(vb, pn)) { return alPut(r2, "vb", alPut(vb, an, true)) }; return r2 }()
+			return xaBeLeafRwR10sSubst(r3, alTail(ps), alTail(as))
+		}
 	}
 }
 
@@ -2465,7 +2484,7 @@ func xaBeLeafRwR10mSubst(ref any, tps any, jargs any) any {
 			return alSym("fail")
 		} else {
 			r1 := xaBeLeafRwSubst(ref, pnm, alHead(jargs))
-			r2 := func() any { if (alTruthy(prp) && (arp == nil)) { return alPut(r1, "rp", alPut(alGet(r1, "rp"), anm, prp)) }; return r1 }()
+			r2 := func() any { if alTruthy(prp) { return alPut(r1, "rp", alDel(alPut(alGet(r1, "rp"), anm, prp), pnm)) }; return r1 }()
 			r3 := func() any { if alHas(vb, pnm) { return alPut(r2, "vb", alPut(vb, anm, true)) }; return r2 }()
 			return xaBeLeafRwR10mSubst(r3, alTail(tps), alTail(jargs))
 		}

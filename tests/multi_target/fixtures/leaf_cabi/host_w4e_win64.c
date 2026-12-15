@@ -313,6 +313,34 @@ int main(int argc, char **argv) {
   CHECK(r7sib(0) == 0 && r7sib(1) == 1 && r7sib(2) == 1 && r7sib(99) == 0);
   CHECK(__atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED) == c1);
 
+  /* R3 under C u64: the Tier-1 w4e_u64_rd_phi fast path returns the low 64 bits of the read (or of k) with zero
+   * TlsGetValue calls. w4e_u64_rd is Tier 2, so without --win64-leaf-tier2 it runs the general trampoline and is
+   * checked outside that bracket; k >= 2^60 and the Tier-0 negative pin keep exact semantics. */
+  typedef MS uint64_t (*fnpu_t)(void *, uint64_t);
+  typedef MS uint64_t (*fnp1u_t)(void *);
+  fnpu_t rdphi = (fnpu_t)coff_find(&img, "w4e_u64_rd_phi");
+  fnp1u_t rd = (fnp1u_t)coff_find(&img, "w4e_u64_rd");
+  fnpu_t rdneg = (fnpu_t)coff_find(&img, "w4e_u64_rd_neg");
+  fnp1u_t rds = (fnp1u_t)coff_find(&img, "w4e_u64_rd_s");
+  CHECK(rdphi && rd && rdneg && rds);
+  MS const char *(*lasterr)(void) = (MS const char *(*)(void))coff_find(&img, "alien_last_error");
+  CHECK(lasterr);
+  int64_t vs[] = {0, 5, -5, -1, (-9223372036854775807LL - 1LL), 9223372036854775807LL, (1LL << 60) - 1, -(1LL << 60),
+                  -(1LL << 60) - 1, 1LL << 60};
+  int64_t c2 = __atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED);
+  for (unsigned i = 0; i < sizeof vs / sizeof vs[0]; i++) CHECK(rdphi(&vs[i], 3) == (uint64_t)vs[i]);
+  CHECK(rdphi(NULL, 7) == 7 && rdphi(NULL, (1ULL << 60) - 1) == (1ULL << 60) - 1);
+  CHECK(__atomic_load_n(&g_tlsget_calls, __ATOMIC_RELAXED) == c2);
+  for (unsigned i = 0; i < sizeof vs / sizeof vs[0]; i++) CHECK(rd(&vs[i]) == (uint64_t)vs[i] && lasterr() == NULL);
+  CHECK(rd(NULL) == 0 && lasterr() != NULL);
+  CHECK(rdphi(NULL, 1ULL << 60) == 1ULL << 60 && rdphi(NULL, ~0ULL) == ~0ULL && lasterr() == NULL);
+  int64_t pos = 77, neg = -77;
+  CHECK(rdneg(&pos, 3) == 77 && lasterr() == NULL && rdneg(NULL, 9) == 9);
+  CHECK(rdneg(&neg, 3) == 0 && lasterr() != NULL);
+  CHECK(rdneg(&pos, 3) == 77 && lasterr() == NULL);
+  CHECK(rds(&neg) == 0 && lasterr() != NULL);
+  CHECK(rds(&pos) == 77 && lasterr() == NULL && rds(NULL) == 0);
+
   printf("W4E_WIN64_OK\n");
   return 0;
 }

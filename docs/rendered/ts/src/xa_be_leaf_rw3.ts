@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 192 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -918,7 +918,16 @@ export function xaBeLeafRwR3(ref: unknown, jn: unknown): unknown {
       const w = nth(4n, m);
       const r0 = xaBeLeafRwR3eqApplyAll(ref1, nth(3n, cl), w);
       const r1 = xaBeLeafRwFoldGuards(r0, nth(0n, cl));
-      const r2 = xaBeLeafRwCollapseQ(r1, r, xaBeLeafRwDiamondHeads(r1, r, (r1.get("order") ?? null), null, null));
+      const kp = xaBeLeafRwR3KeepP(nth(3n, m), (r1.get("cret") ?? null));
+      const r2k = (
+        al_truthy(kp)
+          ? xaBeLeafRwCollapseQKeep(r1, r, xaBeLeafRwDiamondHeads(r1, r, (r1.get("order") ?? null), null, null), null)
+          : cons(
+            xaBeLeafRwCollapseQ(r1, r, xaBeLeafRwDiamondHeads(r1, r, (r1.get("order") ?? null), null, null)),
+            null
+          )
+      );
+      const r2 = head(r2k);
       const sw = xaAppendFast(xaBeLeafRwTagEqs(ref1, nth(2n, cl), null), xaAppendFast(nth(2n, cl), nth(1n, cl)));
       const r3 = (al_eq(r2, sym("fail")) ? sym("fail") : xaBeLeafRwSweep(xaBeLeafRwR3Apply(r2, jn, m, r, w), sw));
       if ((al_eq(r3, sym("fail")) ||
@@ -927,11 +936,46 @@ export function xaBeLeafRwR3(ref: unknown, jn: unknown): unknown {
       } else {
         return xaBeLeafRwDirty(
           xaBeLeafRwLog(
-            mapPut(xaBeLeafRwRetypeAll(r3, xaBeLeafRwListRm(pset, r), "i64"), "rp", xaBeLeafRwRpAll((r3.get("rp") ?? null), cons(w, xaBeLeafRwListRm(pset, r)), (al_truthy(signedP) ? sym("signed") : sym("unsigned")))),
+            mapPut(xaBeLeafRwRetypeAll(r3, xaBeLeafRwListRm(pset, r), "i64"), "rp", xaBeLeafRwRpAll(xaBeLeafRwRpAll((r3.get("rp") ?? null), cons(w, xaBeLeafRwListRm(pset, r)), (al_truthy(signedP) ? sym("signed") : sym("unsigned"))), tail(r2k), sym("unsigned"))),
             [sym("r3"), jn, nth(3n, m)]
           )
         );
       }
+    }
+  }
+}
+
+/** True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only. */
+export function xaBeLeafRwR3KeepP(rsym: unknown, cret: unknown): unknown {
+  return (al_equal(rsym, "rt_ffi_read_i64") && al_equal(cret, "u64"));
+}
+
+/**
+ * R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
+ * the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
+ * result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
+ * `ret` consumer reads a raw word, and only R5/R5u64 (unsigned boxes) put a kept parameter under a `ret`. Returns
+ * `(ref . kept-params)`, or `('fail)` (also when a join would be the entry block).
+ */
+export function xaBeLeafRwCollapseQKeep(ref: unknown, q: unknown, heads: unknown, acc: unknown): unknown {
+  if ((heads === null)) {
+    return cons(ref, acc);
+  } else {
+    const m = xaBeLeafRwR4Match(ref, head(heads), q);
+    if (((m === null) || al_equal(nth(2n, m), head((ref.get("order") ?? null))))) {
+      return cons(sym("fail"), null);
+    } else {
+      const hn = head(heads);
+      const jn = nth(2n, m);
+      const pn = head(head(xaBeLeafRbParams(xaBeLeafRwBlk(ref, jn))));
+      const r1 = xaBeLeafRwRetypeParam(ref, pn, "i64");
+      const r2 = xaBeLeafRwSetTerm(
+        r1,
+        hn,
+        xaAirMkTerm("jump", [[sym("blk-ref"), jn, [[sym("var"), q]]]], null, null)
+      );
+      const r3 = xaBeLeafRwRmBlks(r2, [nth(0n, m), nth(1n, m)]);
+      return xaBeLeafRwCollapseQKeep(xaBeLeafRwLog(r3, [sym("r4k"), hn, jn]), q, tail(heads), cons(pn, acc));
     }
   }
 }

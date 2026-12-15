@@ -243757,12 +243757,27 @@ aI U2 ^ !aI0 xA8w
       (let* ((pbn (nth 0 (car rs)))
              (as (nth 2 (car rs)))
              (r1 (xa-be-leaf-rw-r10s-subst ref ps as))
-             (r2 (xa-be-leaf-rw-r10s-drop r1 pbn bn (fx- (xa-list-len ps) 1))))
-        (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r2 (list 'R10s bn)))))))
+             (r2 (if (eq r1 'fail) 'fail (xa-be-leaf-rw-r10s-drop r1 pbn bn (fx- (xa-list-len ps) 1)))))
+        (if (eq r2 'fail) 'fail (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log r2 (list 'R10s bn))))))))
+;; Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+;; as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+;; a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+;; different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+;; `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 (def xa-be-leaf-rw-r10s-subst (ref ps as)
   (if (or (null ps) (null as))
     ref
-    (xa-be-leaf-rw-r10s-subst (xa-be-leaf-rw-subst ref (xa-air-v-param-name (car ps)) (car as)) (cdr ps) (cdr as))))
+    (let* ((pn (xa-air-v-param-name (car ps))) (an (xa-be-leaf-rw-vname (car as)))
+           (rp (if (mapp (get ref "rp")) (get ref "rp") (map))) (vb (if (null (get ref "vb")) (map) (get ref "vb")))
+           (prp (if (has rp pn) (get rp pn) nil))
+           (arp (if (and an (has rp an)) (get rp an) nil)))
+      (if (or (and prp (null an)) (and prp arp (not (eq prp arp))))
+        'fail
+        (let* ((r1 (xa-be-leaf-rw-subst ref pn (car as)))
+               (m1 (if prp (del (if (null arp) (put rp an prp) rp) pn) rp))
+               (r2 (put r1 "rp" m1))
+               (r3 (if (and an (has vb pn)) (put r2 "vb" (put vb an t)) r2)))
+          (xa-be-leaf-rw-r10s-subst r3 (cdr ps) (cdr as)))))))
 (def xa-be-leaf-rw-r10s-drop (ref pbn bn j)
   (if (fx< j 0)
     ref
@@ -243859,7 +243874,7 @@ aI U2 ^ !aI0 xA8w
       (if (and prp arp (not (eq prp arp)))
         'fail
         (let* ((r1 (xa-be-leaf-rw-subst ref pnm (car jargs)))
-               (r2 (if (and prp (null arp)) (put r1 "rp" (put (get r1 "rp") anm prp)) r1))
+               (r2 (if prp (put r1 "rp" (del (put (get r1 "rp") anm prp) pnm)) r1))
                (r3 (if (has vb pnm) (put r2 "vb" (put vb anm t)) r2)))
           (xa-be-leaf-rw-r10m-subst r3 (cdr tps) (cdr jargs)))))))
 
@@ -247201,7 +247216,10 @@ aI U2 ^ !aI0 xA8w
           (let* ((w (nth 4 m))
                  (r0 (xa-be-leaf-rw-r3eq-apply-all ref1 (nth 3 cl) w))
                  (r1 (xa-be-leaf-rw-fold-guards r0 (nth 0 cl)))
-                 (r2 (xa-be-leaf-rw-collapse-q r1 r (xa-be-leaf-rw-diamond-heads r1 r (get r1 "order") nil nil)))
+                 (kp (xa-be-leaf-rw-r3-keep-p (nth 3 m) (get r1 "cret")))
+                 (r2k (if kp (xa-be-leaf-rw-collapse-q-keep r1 r (xa-be-leaf-rw-diamond-heads r1 r (get r1 "order") nil nil) nil)
+                        (cons (xa-be-leaf-rw-collapse-q r1 r (xa-be-leaf-rw-diamond-heads r1 r (get r1 "order") nil nil)) nil)))
+                 (r2 (car r2k))
                  (sw (xa-append-fast (xa-be-leaf-rw-tag-eqs ref1 (nth 2 cl) nil) (xa-append-fast (nth 2 cl) (nth 1 cl))))
                  (r3 (if (eq r2 'fail) 'fail (xa-be-leaf-rw-sweep (xa-be-leaf-rw-r3-apply r2 jn m r w) sw))))
             (if (or (eq r3 'fail) (not (xa-be-leaf-rw-closure-empty-p r3 (cons w (xa-be-leaf-rw-list-rm pset r)))))
@@ -247209,8 +247227,27 @@ aI U2 ^ !aI0 xA8w
               (xa-be-leaf-rw-dirty
                 (xa-be-leaf-rw-log
                   (put (xa-be-leaf-rw-retype-all r3 (xa-be-leaf-rw-list-rm pset r) "i64") "rp"
-                    (xa-be-leaf-rw-rp-all (get r3 "rp") (cons w (xa-be-leaf-rw-list-rm pset r)) (if signed-p 'signed 'unsigned)))
+                    (xa-be-leaf-rw-rp-all (xa-be-leaf-rw-rp-all (get r3 "rp") (cons w (xa-be-leaf-rw-list-rm pset r)) (if signed-p 'signed 'unsigned))
+                      (cdr r2k) 'unsigned))
                   (list 'R3 jn (nth 3 m)))))))))))
+;; True when R3 keeps the R4 joins on its read word: a signed `rt_ffi_read_i64` read under C `-> u64` only.
+(def xa-be-leaf-rw-r3-keep-p (rsym cret) (and (equal rsym "rt_ffi_read_i64") (equal cret "u64")))
+;; R3 under C `-> u64` on a signed `rt_ffi_read_i64` word: collapse each R4 diamond on q as `collapse-q` does, but keep
+;; the join parameter J (retyped `i64`, fed by the raw word on the head's new `(jump J q)`) so the `val_to_low_u64`
+;; result keeps its own `'unsigned` provenance (the low 64 bits of the signed word, the same bits). `rp` records how a
+;; `ret` consumer reads a raw word, and only R5/R5u64 (unsigned boxes) put a kept parameter under a `ret`. Returns
+;; `(ref . kept-params)`, or `('fail)` (also when a join would be the entry block).
+(def xa-be-leaf-rw-collapse-q-keep (ref q heads acc)
+  (if (null heads)
+    (cons ref acc)
+    (let ((m (xa-be-leaf-rw-r4-match ref (car heads) q)))
+      (if (or (null m) (equal (nth 2 m) (car (get ref "order"))))
+        (cons 'fail nil)
+        (let* ((hn (car heads)) (jn (nth 2 m)) (pn (car (car (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref jn)))))
+               (r1 (xa-be-leaf-rw-retype-param ref pn "i64"))
+               (r2 (xa-be-leaf-rw-set-term r1 hn (xa-air-mk-term "jump" (list (list 'blk-ref jn (list (list 'var q)))) nil nil)))
+               (r3 (xa-be-leaf-rw-rm-blks r2 (list (nth 0 m) (nth 1 m)))))
+          (xa-be-leaf-rw-collapse-q-keep (xa-be-leaf-rw-log r3 (list 'R4k hn jn)) q (cdr heads) (cons pn acc)))))))
 (def xa-be-leaf-rw-rp-all (m ns v) (if (null ns) m (xa-be-leaf-rw-rp-all (put m (car ns) v) (cdr ns) v)))
 (def xa-be-leaf-rw-fold-guards (ref gs)
   (if (null gs)

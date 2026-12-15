@@ -2104,20 +2104,39 @@ fun xaBeLeafRwR10s(ref: Any?, bn: Any?): Any? {
         val pbn = nth(0L, rs.first)
         val `as` = nth(2L, rs.first)
         val r1 = xaBeLeafRwR10sSubst(ref, ps, `as`)
-        val r2 = xaBeLeafRwR10sDrop(r1, pbn, bn, xaListLen(ps) - 1L)
-        return xaBeLeafRwDirty(xaBeLeafRwLog(r2, listOf("r10s", bn)))
+        val r2 = if (r1 == "fail") "fail" else xaBeLeafRwR10sDrop(r1, pbn, bn, xaListLen(ps) - 1L)
+        if (r2 == "fail") {
+            return "fail"
+        } else {
+            return xaBeLeafRwDirty(xaBeLeafRwLog(r2, listOf("r10s", bn)))
+        }
     }
 }
 
+// Substitute each parameter of ps by its argument in as, checking and threading return provenance (`rp`) step by step
+// as `xa-be-leaf-rw-r10m-subst` does: 'fail when a parameter's `rp` differs from its `var` argument's current one (so
+// a kept unsigned `u64` join of R3 is never merged into its signed word, and one argument feeding two parameters of
+// different `rp` fails at the second) or when a parameter with `rp` receives an immediate; otherwise the parameter's
+// `rp` and `vb` marks carry over to the argument and the parameter's own `rp` entry is dropped.
 fun xaBeLeafRwR10sSubst(ref: Any?, ps: Any?, `as`: Any?): Any? {
     if (ps == null || `as` == null) {
         return ref
     } else {
-        return xaBeLeafRwR10sSubst(
-            xaBeLeafRwSubst(ref, xaAirVParamName(ps.first), `as`.first),
-            ps.second,
-            `as`.second
-        )
+        val pn = xaAirVParamName(ps.first)
+        val an = xaBeLeafRwVname(`as`.first)
+        val rp = if (mapp(ref["rp"])) ref["rp"] else emptyMap()
+        val vb = if (ref["vb"] == null) emptyMap() else ref["vb"]
+        val prp = if (rp.containsKey(pn)) rp[pn] else null
+        val arp = if (an != null && rp.containsKey(an)) rp[an] else null
+        if ((prp != null && an == null) || (prp != null && arp != null && !(prp == arp))) {
+            return "fail"
+        } else {
+            val r1 = xaBeLeafRwSubst(ref, pn, `as`.first)
+            val m1 = if (prp != null) ((if (arp == null) (rp + (an to prp)) else rp) - pn) else rp
+            val r2 = (r1 + ("rp" to m1))
+            val r3 = if (an != null && vb.containsKey(pn)) (r2 + ("vb" to (vb + (an to true)))) else r2
+            return xaBeLeafRwR10sSubst(r3, ps.second, `as`.second)
+        }
     }
 }
 
@@ -2334,7 +2353,7 @@ fun xaBeLeafRwR10mSubst(ref: Any?, tps: Any?, jargs: Any?): Any? {
             return "fail"
         } else {
             val r1 = xaBeLeafRwSubst(ref, pnm, jargs.first)
-            val r2 = if (prp != null && arp == null) (r1 + ("rp" to (r1["rp"] + (anm to prp)))) else r1
+            val r2 = if (prp != null) (r1 + ("rp" to ((r1["rp"] + (anm to prp)) - pnm))) else r1
             val r3 = if (vb.containsKey(pnm)) (r2 + ("vb" to (vb + (anm to true)))) else r2
             return xaBeLeafRwR10mSubst(r3, tps.second, jargs.second)
         }
