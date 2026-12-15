@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 41 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3891,6 +3891,122 @@ function xaAirRtW1fBlit2dFillAvxRoutines() {
   ]];
 }
 
+/** Baseline 16-byte SIMD (SSE2 on x86-64, NEON on AArch64) inline fill for 16 <= n <= 128 bytes. */
+// local
+function xaAirRtW1fU8FillV16Body() {
+  return [
+    sym("let"),
+    [[sym("v"), [sym("vec"), sym("i64"), 2n], [sym("vbcast"), [sym("vec"), sym("i64"), 2n], sym("w64")]]],
+    [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), 0n, sym("v")],
+    [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), [sym("-"), sym("n"), 16n], sym("v")],
+    [
+      sym("if"),
+      [sym("u>"), sym("n"), 32n],
+      [
+        sym("progn"),
+        [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), 16n, sym("v")],
+        [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), [sym("-"), sym("n"), 32n], sym("v")],
+        [
+          sym("if"),
+          [sym("u>"), sym("n"), 64n],
+          [
+            sym("progn"),
+            [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), 32n, sym("v")],
+            [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), 48n, sym("v")],
+            [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), [sym("-"), sym("n"), 64n], sym("v")],
+            [sym("vstore"), [sym("vec"), sym("i64"), 2n], sym("dp"), [sym("-"), sym("n"), 48n], sym("v")]
+          ]
+        ]
+      ]
+    ],
+    [sym("ret"), sym("retv")]
+  ];
+}
+
+/** Value-returning AVX2/NEON fill wrapper and frameless 1..128B short-fill routine. */
+// local
+function xaAirRtW1fU8FillShortRoutines() {
+  const v16 = xaAirRtW1fU8FillV16Body();
+  return [
+    [
+      sym("routine"),
+      "rt_w1f_u8_fill_avx_ret",
+      [[sym("retv"), sym("val")], [sym("d"), sym("i64")], [sym("bv"), sym("i64")], [sym("n"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard"), sym("noinline")],
+      [sym("call-void"), "rt_w1f_u8_fill_avx", sym("d"), sym("bv"), sym("n")],
+      [sym("ret"), sym("retv")]
+    ],
+    [
+      sym("routine"),
+      "rt_w1f_u8_fill_short",
+      [[sym("retv"), sym("val")], [sym("d"), sym("i64")], [sym("bv"), sym("i64")], [sym("n"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
+          [sym("w64"), sym("i64"), [sym("*"), [sym("and"), sym("bv"), 255n], 72340172838076673n]]
+        ],
+        [
+          sym("if"),
+          [sym("u>="), sym("n"), 16n],
+          [
+            sym("impl"),
+            [sym("x86-64"), v16],
+            [sym("aarch64"), v16],
+            [
+              sym("portable"),
+              [
+                sym("progn"),
+                [sym("memset"), sym("dp"), [sym("trunc"), sym("i8"), sym("bv")], sym("n")],
+                [sym("ret"), sym("retv")]
+              ]
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("u>="), sym("n"), 8n],
+          [
+            sym("progn"),
+            [sym("store"), sym("i64"), sym("dp"), 0n, sym("w64")],
+            [sym("store"), sym("i64"), sym("dp"), [sym("-"), sym("n"), 8n], sym("w64")],
+            [sym("ret"), sym("retv")]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("u>="), sym("n"), 4n],
+          [
+            sym("let"),
+            [[sym("w32"), sym("i32"), [sym("trunc"), sym("i32"), sym("w64")]]],
+            [sym("store"), sym("i32"), sym("dp"), 0n, sym("w32")],
+            [sym("store"), sym("i32"), sym("dp"), [sym("-"), sym("n"), 4n], sym("w32")],
+            [sym("ret"), sym("retv")]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("u>="), sym("n"), 2n],
+          [
+            sym("let"),
+            [[sym("w16"), sym("i16"), [sym("trunc"), sym("i16"), sym("w64")]]],
+            [sym("store"), sym("i16"), sym("dp"), 0n, sym("w16")],
+            [sym("store"), sym("i16"), sym("dp"), [sym("-"), sym("n"), 2n], sym("w16")],
+            [sym("ret"), sym("retv")]
+          ]
+        ],
+        [sym("store"), sym("i8"), sym("dp"), 0n, [sym("trunc"), sym("i8"), sym("bv")]],
+        [sym("ret"), sym("retv")]
+      ]
+    ]
+  ];
+}
+
 /**
  * Baseline 16-byte SIMD (SSE2 on x86-64, NEON on AArch64) inline copy for 16 <= cnt <= 192 bytes.
  * Zero CPUID checks, zero vzeroupper, and zero nested call overhead.
@@ -4726,21 +4842,31 @@ function xaAirRtW1fU8FillEqRoutines() {
             ],
             [
               sym("let"),
-              [[sym("dp"), sym("i64"), [sym("+"), [sym("+"), sym("obj"), 16n], sym("off")]]],
+              [
+                [sym("dp"), sym("i64"), [sym("+"), [sym("+"), sym("obj"), 16n], sym("off")]],
+                [sym("res"), sym("val"), [sym("i64->val"), [sym("or"), sym("obj"), 5n]]]
+              ],
               [
                 sym("if"),
-                [sym("u>="), sym("cnt"), 128n],
+                [sym("u>"), sym("cnt"), 128n],
                 [
-                  sym("call-void"),
-                  "rt_w1f_u8_fill_avx",
+                  sym("tailcall"),
+                  "rt_w1f_u8_fill_avx_ret",
+                  sym("res"),
                   sym("dp"),
                   [sym("zext"), sym("i64"), sym("bv")],
                   sym("cnt")
                 ],
-                [sym("memset"), [sym("i64->ptr"), sym("dp")], sym("bv"), sym("cnt")]
+                [
+                  sym("tailcall"),
+                  "rt_w1f_u8_fill_short",
+                  sym("res"),
+                  sym("dp"),
+                  [sym("zext"), sym("i64"), sym("bv")],
+                  sym("cnt")
+                ]
               ]
-            ],
-            [sym("ret"), [sym("i64->val"), [sym("or"), sym("obj"), 5n]]]
+            ]
           ]
         ]
       ]
@@ -4764,14 +4890,78 @@ function xaAirRtW1fU8FillEqRoutines() {
       "rt_fbip_u8_vec_fill",
       [
         [sym("dst"), sym("val")],
-        [sym("off"), sym("val")],
-        [sym("cnt"), sym("val")],
-        [sym("b"), sym("val")]
+        [sym("off_v"), sym("val")],
+        [sym("cnt_v"), sym("val")],
+        [sym("byte_v"), sym("val")]
       ],
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_w1f_u8_fill", sym("dst"), sym("off"), sym("cnt"), sym("b"), 1n]
+      [
+        sym("let"),
+        [
+          [sym("dw"), sym("i64"), [sym("val->i64"), sym("dst")]],
+          [sym("wo"), sym("i64"), [sym("val->i64"), sym("off_v")]],
+          [sym("wc"), sym("i64"), [sym("val->i64"), sym("cnt_v")]],
+          [sym("wb"), sym("i64"), [sym("val->i64"), sym("byte_v")]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("!="), [sym("and"), sym("dw"), 7n], 5n],
+            [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dw")], -5n], 248n], 248n],
+            [sym("!="), [sym("and"), [sym("or"), [sym("or"), sym("wo"), sym("wc")], sym("wb")], 7n], 0n]
+          ],
+          [sym("tailcall"), "rt_w1f_u8_fill", sym("dst"), sym("off_v"), sym("cnt_v"), sym("byte_v"), 1n]
+        ],
+        [
+          sym("let"),
+          [
+            [sym("off"), sym("i64"), [sym("sar"), sym("wo"), 3n]],
+            [sym("cnt"), sym("i64"), [sym("sar"), sym("wc"), 3n]],
+            [sym("dlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("dw")], 3n]]
+          ],
+          [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("u>"), sym("off"), sym("dlen")],
+              [sym("u>"), sym("cnt"), [sym("-"), sym("dlen"), sym("off")]]
+            ],
+            [sym("tailcall"), "rt_w1f_u8_fill", sym("dst"), sym("off_v"), sym("cnt_v"), sym("byte_v"), 1n]
+          ],
+          [sym("if"), [sym("=="), sym("cnt"), 0n], [sym("ret"), sym("dst")]],
+          [
+            sym("let"),
+            [[sym("obj0"), sym("i64"), [sym("-"), sym("dw"), 5n]]],
+            [
+              sym("if"),
+              [
+                sym("or"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+                [sym("u<"), sym("obj0"), [sym("tc-load"), sym("nursery-start")]],
+                [sym("u<"), sym("obj0"), [sym("tc-load"), sym("arena-base")]],
+                [sym("u>="), sym("obj0"), [sym("tc-load"), sym("nursery-end")]]
+              ],
+              [sym("tailcall"), "rt_w1f_u8_fill", sym("dst"), sym("off_v"), sym("cnt_v"), sym("byte_v"), 1n]
+            ]
+          ],
+          [
+            sym("let"),
+            [
+              [sym("dp"), sym("i64"), [sym("+"), [sym("+"), sym("dw"), 11n], sym("off")]],
+              [sym("bv"), sym("i64"), [sym("and"), [sym("sar"), sym("wb"), 3n], 255n]]
+            ],
+            [
+              sym("if"),
+              [sym("u>"), sym("cnt"), 128n],
+              [sym("tailcall"), "rt_w1f_u8_fill_avx_ret", sym("dst"), sym("dp"), sym("bv"), sym("cnt")],
+              [sym("tailcall"), "rt_w1f_u8_fill_short", sym("dst"), sym("dp"), sym("bv"), sym("cnt")]
+            ]
+          ]
+        ]
+      ]
     ],
     [
       sym("routine"),
@@ -11550,15 +11740,16 @@ function xaAirRtW1fRoutines() {
   const __th_15 = xaAppendFast(xaAirRtW1fU8ByteLutRoutines(), __th_14);
   const __th_16 = xaAppendFast(xaAirRtW1fU8FillEqRoutines(), __th_15);
   const __th_17 = xaAppendFast(xaAirRtW1fU8CopyRoutines(), __th_16);
-  const __th_18 = xaAppendFast(xaAirRtW1fBlit2dFillAvxRoutines(), __th_17);
-  const __th_19 = xaAppendFast(xaAirRtW1fU8CopyAvxRoutines(), __th_18);
-  const __th_20 = xaAppendFast(xaAirRtW1fU8WordRoutines(), __th_19);
-  const __th_21 = xaAppendFast(xaAirRtW1fAdler32Routines(), __th_20);
-  const __th_22 = xaAppendFast(xaAirRtW1fCrc32IeeeRoutines(), __th_21);
-  const __th_23 = xaAppendFast(xaAirRtW1fMediaHwRoutines(), __th_22);
-  const __th_24 = xaAppendFast(xaAirRtW1fCrc32cRoutines(), __th_23);
-  const __th_25 = xaAppendFast(xaAirRtW1fFdPart3(), __th_24);
-  const __th_26 = xaAppendFast(xaAirRtW1fFdPart2(), __th_25);
-  return xaAppendFast(xaAirRtW1fFdPart1(), __th_26);
+  const __th_18 = xaAppendFast(xaAirRtW1fU8FillShortRoutines(), __th_17);
+  const __th_19 = xaAppendFast(xaAirRtW1fBlit2dFillAvxRoutines(), __th_18);
+  const __th_20 = xaAppendFast(xaAirRtW1fU8CopyAvxRoutines(), __th_19);
+  const __th_21 = xaAppendFast(xaAirRtW1fU8WordRoutines(), __th_20);
+  const __th_22 = xaAppendFast(xaAirRtW1fAdler32Routines(), __th_21);
+  const __th_23 = xaAppendFast(xaAirRtW1fCrc32IeeeRoutines(), __th_22);
+  const __th_24 = xaAppendFast(xaAirRtW1fMediaHwRoutines(), __th_23);
+  const __th_25 = xaAppendFast(xaAirRtW1fCrc32cRoutines(), __th_24);
+  const __th_26 = xaAppendFast(xaAirRtW1fFdPart3(), __th_25);
+  const __th_27 = xaAppendFast(xaAirRtW1fFdPart2(), __th_26);
+  return xaAppendFast(xaAirRtW1fFdPart1(), __th_27);
 }
 
