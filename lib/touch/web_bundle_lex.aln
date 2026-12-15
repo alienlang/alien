@@ -73,41 +73,67 @@
 
   ;; Advance past a full JS identifier token (ASCII, \uXXXX / \u{HEX} escapes, and non-ASCII ident bytes) starting at i.
   (def scan-ident-escape-end ((src str) (i i64) (n i64)) -> i64
-    (let ((j (if (= (byte src i) 92) (scan-one-escape-end src i n) (fx+ i 1))))
-      (scan-esc-ident-tail src j n)))
+    (let* ((sn (len src))
+           (lim (if (fx< n sn) n sn)))
+      (if (or (fx< i 0) (fx>= i lim))
+        (cond
+          ((fx< i 0) 0)
+          ((fx< lim 0) 0)
+          (t lim))
+        (let ((j (if (= (byte src i) 92) (scan-one-escape-end src i lim) (fx+ i 1))))
+          (scan-esc-ident-tail src j lim)))))
 
   ;; Return end byte offset of a JS numeric literal starting at i (digit or '.' followed by digit).
   ;; Consumes at most one decimal dot so `1. in /re/` keeps `in` as keyword while `1..return` / `1.0.return` keep `.` as member dot.
   (def scan-num-end ((src str) (i i64) (n i64)) -> i64
-    (let ((c0 (byte src i)))
-      (cond
-        ((and (= c0 48) (< (fx+ i 1) n)
-              (let ((c1 (byte src (fx+ i 1))))
-                (or (= c1 120) (= c1 88) (= c1 98) (= c1 66) (= c1 111) (= c1 79))))
-         (let ((j (scan-hex-digits src (fx+ i 2) n)))
-           (if (and (< j n) (= (byte src j) 110)) (fx+ j 1) j)))
-        (t
-         (let* ((j1 (if (= c0 46) (scan-dec-digits src (fx+ i 1) n) (scan-dec-digits src i n)))
-                (j2 (if (and (not (= c0 46)) (< j1 n) (= (byte src j1) 46))
-                      (scan-dec-digits src (fx+ j1 1) n)
-                      j1))
-                (j3 (if (and (< j2 n) (let ((ce (byte src j2))) (or (= ce 101) (= ce 69))))
-                      (let* ((k (fx+ j2 1))
-                             (k2 (if (and (< k n) (let ((cs (byte src k))) (or (= cs 43) (= cs 45)))) (fx+ k 1) k)))
-                        (scan-dec-digits src k2 n))
-                      j2)))
-           (if (and (< j3 n) (= (byte src j3) 110)) (fx+ j3 1) j3))))))
+    (let* ((sn (len src))
+           (lim (if (fx< n sn) n sn)))
+      (if (or (fx< i 0) (fx>= i lim))
+        (cond
+          ((fx< i 0) 0)
+          ((fx< lim 0) 0)
+          (t lim))
+        (let ((c0 (byte src i)))
+          (cond
+            ((and (= c0 48) (< (fx+ i 1) lim)
+                  (let ((c1 (byte src (fx+ i 1))))
+                    (or (= c1 120) (= c1 88) (= c1 98) (= c1 66) (= c1 111) (= c1 79))))
+             (let ((j (scan-hex-digits src (fx+ i 2) lim)))
+               (if (and (< j lim) (= (byte src j) 110)) (fx+ j 1) j)))
+            (t
+             (let* ((j1 (if (= c0 46) (scan-dec-digits src (fx+ i 1) lim) (scan-dec-digits src i lim)))
+                    (j2 (if (and (not (= c0 46)) (< j1 lim) (= (byte src j1) 46))
+                          (scan-dec-digits src (fx+ j1 1) lim)
+                          j1))
+                    (j3 (if (and (< j2 lim) (let ((ce (byte src j2))) (or (= ce 101) (= ce 69))))
+                          (let* ((k (fx+ j2 1))
+                                 (k2 (if (and (< k lim) (let ((cs (byte src k))) (or (= cs 43) (= cs 45)))) (fx+ k 1) k)))
+                            (scan-dec-digits src k2 lim))
+                          j2)))
+               (if (and (< j3 lim) (= (byte src j3) 110)) (fx+ j3 1) j3))))))))
 
-  ;; Return end byte offset of identifier bytes starting at index i in src[0..n).
-  (def scan-ident-end ((src str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (ident-byte? (byte src i)))
-      (scan-ident-end src (fx+ i 1) n)
+  ;; Inner loop scanning identifier bytes over validated [i, lim) inside src.
+  (def- scan-ident-end-loop ((src str) (i i64) (lim i64)) -> i64
+    (if (and (< i lim) (ident-byte? (byte src i)))
+      (scan-ident-end-loop src (fx+ i 1) lim)
       i))
 
-  ;; Extract identifier prefix starting at byte 0 of src.
+  ;; Return end byte offset of identifier bytes starting at index i in src[0..min(n, len src)).
+  (def scan-ident-end ((src str) (i i64) (n i64)) -> i64
+    (let* ((sn (len src))
+           (lim (if (fx< n sn) n sn)))
+      (if (or (fx< i 0) (fx>= i lim))
+        (cond
+          ((fx< i 0) 0)
+          ((fx< lim 0) 0)
+          (t lim))
+        (scan-ident-end-loop src i lim))))
+
+  ;; Extract identifier prefix starting at byte 0 of src (clamping start cursor i to [0, len src]).
   (def first-ident ((src str) (i i64)) -> str
     (let* ((n (len src))
-           (j (scan-ident-end src i n)))
+           (i0 (cond ((fx< i 0) 0) ((fx> i n) n) (t i)))
+           (j (scan-ident-end-loop src i0 n)))
       (if (= j n) src (sub src 0 j))))
 
   ;; True when a "/" after previous non-whitespace byte prev-c can begin a regex literal.
@@ -128,7 +154,8 @@
 
   ;; Return index just past a regex literal starting after the opening "/" at index i.
   (def scan-regex-end ((src str) (i i64) (in-cls bool)) -> i64
-    (if (>= i (len src)) i
+    (if (or (fx< i 0) (>= i (len src)))
+      (if (fx< i 0) 0 i)
       (let ((c (byte src i)))
         (cond
           ((and (= c 92) (< (fx+ i 1) (len src))) (scan-regex-end src (fx+ i 2) in-cls))
@@ -139,7 +166,8 @@
 
   ;; Return index just past quoted string ("..." or '...') starting after opening quote q at index i.
   (def scan-quoted-end ((src str) (i i64) (q i64)) -> i64
-    (if (>= i (len src)) i
+    (if (or (fx< i 0) (>= i (len src)))
+      (if (fx< i 0) 0 i)
       (let ((c (byte src i)))
         (cond
           ((and (= c 92) (< (fx+ i 1) (len src))) (scan-quoted-end src (fx+ i 2) q))
@@ -296,15 +324,17 @@
 
   ;; Return index just past template literal (`...`) starting after opening "`" at index i (respecting ${...} nesting).
   (def scan-template-end ((src str) (i i64) (expr-depth i64)) -> i64
-    (let ((n (len src)))
+    (let ((n (len src))
+          (i0 (if (fx< i 0) 0 i)))
       (if (> expr-depth 0)
-        (scan-template-loop src i n expr-depth 40 "" nil nil nil 0 0 nil nil)
-        (scan-template-loop src i n 0 0 "" nil nil nil 0 0 nil nil))))
+        (scan-template-loop src i0 n expr-depth 40 "" nil nil nil 0 0 nil nil)
+        (scan-template-loop src i0 n 0 0 "" nil nil nil 0 0 nil nil))))
 
   ;; Advance past a line comment // ... up to (not consuming) LF, CR, or UTF-8 U+2028/U+2029.
   (def skip-line-cmt ((src str) (i i64)) -> i64
     (let ((n (len src)))
       (cond
+        ((fx< i 0) 0)
         ((>= i n) i)
         ((or (= (byte src i) 10) (= (byte src i) 13)) i)
         ((and (= (byte src i) 226) (< (fx+ i 2) n) (= (byte src (fx+ i 1)) 128)
@@ -315,6 +345,7 @@
   ;; Recognizes LF (10), CR (13), and UTF-8 U+2028/U+2029 (E2 80 A8/A9) line terminators per ECMAScript ASI.
   (def skip-blk-cmt-info ((src str) (i i64) (had-nl bool)) -> (pair i64 bool)
     (cond
+      ((fx< i 0) (cons 0 had-nl))
       ((>= (fx+ i 1) (len src)) (cons (len src) had-nl))
       ((and (= (byte src i) 42) (= (byte src (fx+ i 1)) 47)) (cons (fx+ i 2) had-nl))
       ((or (= (byte src i) 10) (= (byte src i) 13)) (skip-blk-cmt-info src (fx+ i 1) t))
@@ -353,9 +384,11 @@
 
   ;; Advance past horizontal spaces/tabs only (CR=13 is a JS line terminator, NOT horizontal whitespace!).
   (def skip-hws ((src str) (i i64)) -> i64
-    (if (and (< i (len src)) (let ((c (byte src i))) (or (= c 32) (= c 9))))
-      (skip-hws src (fx+ i 1))
-      i))
+    (cond
+      ((fx< i 0) 0)
+      ((and (< i (len src)) (let ((c (byte src i))) (or (= c 32) (= c 9))))
+       (skip-hws src (fx+ i 1)))
+      (t i)))
 
   ;; True iff a '{' at (prev-c, prev-kw, after-ctrl, in-obj-or-tern, expr-fn?) opens a value-producing
   ;; brace (object literal, or function/class expression body) whose closing '}' can precede binary '/'.
@@ -419,15 +452,18 @@
   ;; Fails closed (-1) on /* block comments, backslash escapes, or control/non-ASCII bytes (e.g. \x0B, \x0C, U+00A0, U+2028/2029).
   (def skip-ws-nl-cmt ((src str) (i i64)) -> i64
     (let ((n (len src)))
-      (if (>= i n) i
-        (let ((c (byte src i)))
-          (cond
-            ((or (= c 32) (= c 9) (= c 10) (= c 13)) (skip-ws-nl-cmt src (fx+ i 1)))
-            ((and (= c 47) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 47))
-             (skip-ws-nl-cmt src (skip-line-cmt src (fx+ i 2))))
-            ((and (= c 47) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 42)) -1)
-            ((or (< c 32) (>= c 127) (= c 92)) -1)
-            (t i))))))
+      (cond
+        ((fx< i 0) -1)
+        ((>= i n) i)
+        (t
+         (let ((c (byte src i)))
+           (cond
+             ((or (= c 32) (= c 9) (= c 10) (= c 13)) (skip-ws-nl-cmt src (fx+ i 1)))
+             ((and (= c 47) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 47))
+              (skip-ws-nl-cmt src (skip-line-cmt src (fx+ i 2))))
+             ((and (= c 47) (< (fx+ i 1) n) (= (byte src (fx+ i 1)) 42)) -1)
+             ((or (< c 32) (>= c 127) (= c 92)) -1)
+             (t i)))))))
 
   ;; True if bytes in s[i..end) contain a JS line terminator (\n or \r).
   (def- has-nl-in-range? ((s str) (i i64) (end i64)) -> bool
@@ -437,10 +473,14 @@
 
   ;; Regex-literal scanner starting right after opening '/'; returns -1 (fail-closed) if unterminated or newline-broken.
   (def safe-scan-regex-end ((s str) (i i64) (end i64)) -> i64
-    (let ((j (scan-regex-end s i nil)))
-      (if (and (> j i) (<= j end) (= (byte s (fx- j 1)) 47) (not (has-nl-in-range? s i (fx- j 1))))
-        j
-        -1)))
+    (let* ((sn (len s))
+           (lim (if (fx< end sn) end sn)))
+      (if (or (fx< i 0) (fx>= i lim))
+        -1
+        (let ((j (scan-regex-end s i nil)))
+          (if (and (> j i) (<= j lim) (= (byte s (fx- j 1)) 47) (not (has-nl-in-range? s i (fx- j 1))))
+            j
+            -1)))))
 
   ;; True if a byte prevents ASI when ending a line in a depth-0 declaration initializer.
   (def asi-prev-continues? ((c i64)) -> bool
@@ -457,17 +497,20 @@
   ;; True if the first non-trivia token at src[k..end) can continue a depth-0 declaration initializer across a newline
   ;; (including leading operators, '{' Allman/class bodies, tagged templates '`', '!=', and infix 'in'/'instanceof'/'extends').
   (def asi-next-continues-at? ((src str) (k i64) (end i64)) -> bool
-    (if (>= k end) nil
-      (let ((c (byte src k)))
-        (cond
-          ((or (= c 44) (= c 46) (= c 63) (= c 40) (= c 91) (= c 123) (= c 96)
-               (= c 43) (= c 45) (= c 42) (= c 47) (= c 37) (= c 38)
-               (= c 124) (= c 94) (= c 60) (= c 62) (= c 61) (= c 58)) t)
-          ((and (= c 33) (< (fx+ k 1) end) (= (byte src (fx+ k 1)) 61)) t)
-          ((ident-byte? c)
-           (let ((id (sub src k (scan-ident-end src k end))))
-             (or (equal id "in") (equal id "instanceof") (equal id "extends"))))
-          (t nil)))))
+    (let* ((sn (len src))
+           (lim (if (fx< end sn) end sn)))
+      (if (or (fx< k 0) (>= k lim))
+        nil
+        (let ((c (byte src k)))
+          (cond
+            ((or (= c 44) (= c 46) (= c 63) (= c 40) (= c 91) (= c 123) (= c 96)
+                 (= c 43) (= c 45) (= c 42) (= c 47) (= c 37) (= c 38)
+                 (= c 124) (= c 94) (= c 60) (= c 62) (= c 61) (= c 58)) t)
+            ((and (= c 33) (< (fx+ k 1) lim) (= (byte src (fx+ k 1)) 61)) t)
+            ((ident-byte? c)
+             (let ((id (sub src k (scan-ident-end-loop src k lim))))
+               (or (equal id "in") (equal id "instanceof") (equal id "extends"))))
+            (t nil))))))
 
   ;; Drop a leading pending 'async' marker (-1) from the expr-fn stack.
   (def efn-drop-async ((efn (list i64))) -> (list i64)
