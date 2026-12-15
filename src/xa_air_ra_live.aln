@@ -346,7 +346,7 @@
              (xa-air-ra-pa-set live-in bid new-in) live-out1 (fx+ iters 1) max-iters)))))))
 
 ;; Accumulates upward-exposed uses into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
-(def xa-air-ra-liv-bm-scan-uses (opnds def-bm use-bm)
+(def xa-air-ra-liv-bm-scan-uses (opnds (def-bm i64) (use-bm i64)) -> i64
   (cond
     ((null opnds) use-bm)
     ((fx< use-bm 0) -1)
@@ -360,7 +360,7 @@
              (xa-air-ra-liv-bm-scan-uses (cdr opnds) def-bm use-bm))))))))
 
 ;; Accumulates block definitions into a 60-bit bitmask, returning `-1` on out-of-range vreg IDs.
-(def xa-air-ra-liv-bm-scan-defs (opnds def-bm)
+(def xa-air-ra-liv-bm-scan-defs (opnds (def-bm i64)) -> i64
   (if (null opnds)
     def-bm
     (let ((v (vec-ref (car opnds) 1)))
@@ -369,7 +369,7 @@
         (xa-air-ra-liv-bm-scan-defs (cdr opnds) (fxor def-bm (fxshl 1 v)))))))
 
 ;; Scans one block's instructions into `(use-bm def-bm has-arena)` bitmasks, returning `nil` if any vreg ID >= 60.
-(def xa-air-ra-liv-bm-blk-ud-insts (minsts i n use-bm def-bm has-a)
+(def xa-air-ra-liv-bm-blk-ud-insts ((minsts vec) (i i64) (n i64) (use-bm i64) (def-bm i64) has-a)
   (if (fx>= i n)
     (list use-bm def-bm has-a)
     (let* ((mi (vec-ref minsts i))
@@ -383,7 +383,7 @@
             (xa-air-ra-liv-bm-blk-ud-insts minsts (fx+ i 1) n ubm dbm ha)))))))
 
 ;; Encodes outgoing edge-copy source vregs into a 60-bit bitmask for the fast liveness path.
-(def xa-air-ra-liv-bm-ec-srcs (pairs acc)
+(def xa-air-ra-liv-bm-ec-srcs (pairs (acc i64)) -> i64
   (if (null pairs)
     acc
     (let ((v (cdr (car pairs))))
@@ -461,7 +461,7 @@
 
 ;; 60-bit live-out of a block: ORs `(live-in(S) & ~params(S)) | ec-srcs(B->S)` over its successors `succs` into the
 ;; scratch slot `st[3n]`.
-(def- xa-air-ra-liv-bm-out (succs n param-vec ec-map acc (st !i64-vec)) -> !i64-vec
+(def- xa-air-ra-liv-bm-out (succs (n i64) (param-vec vec) ec-map (acc i64) (st !i64-vec)) -> !i64-vec
   (if (null succs)
     (i64-vec-set st (fx* 3 n) acc)
     (let ((s (car succs)))
@@ -547,7 +547,7 @@
 
 ;; 2-word (120-bit) bitmask liveness helpers for functions with 61..120 vregs.
 ;; Scans instruction use operands into a 2-word `(lo . hi)` use bitmask, skipping vregs already defined in the block.
-(def xa-air-ra-liv-bm2-scan-uses (opnds d0 d1 u0 u1)
+(def xa-air-ra-liv-bm2-scan-uses (opnds (d0 i64) (d1 i64) (u0 i64) (u1 i64))
   (if (null opnds)
     (cons u0 u1)
     (let ((v (vec-ref (car opnds) 1)))
@@ -561,7 +561,7 @@
            (xa-air-ra-liv-bm2-scan-uses (cdr opnds) d0 d1 u0 (if (fx= (fxand d1 bit) 0) (fxor u1 bit) u1))))))))
 
 ;; Scans instruction def operands into a 2-word `(lo . hi)` def bitmask.
-(def xa-air-ra-liv-bm2-scan-defs (opnds d0 d1)
+(def xa-air-ra-liv-bm2-scan-defs (opnds (d0 i64) (d1 i64))
   (if (null opnds)
     (cons d0 d1)
     (let ((v (vec-ref (car opnds) 1)))
@@ -571,7 +571,7 @@
         (t (xa-air-ra-liv-bm2-scan-defs (cdr opnds) d0 (fxor d1 (fxshl 1 (fx- v 60)))))))))
 
 ;; Computes 2-word `(use-pair def-pair has-arena)` for one block's instructions.
-(def xa-air-ra-liv-bm2-blk-ud (minsts i n u0 u1 d0 d1 has-a)
+(def xa-air-ra-liv-bm2-blk-ud ((minsts vec) (i i64) (n i64) (u0 i64) (u1 i64) (d0 i64) (d1 i64) has-a)
   (if (fx>= i n)
     (list (cons u0 u1) (cons d0 d1) has-a)
     (let* ((mi (vec-ref minsts i))
@@ -585,7 +585,7 @@
             (xa-air-ra-liv-bm2-blk-ud minsts (fx+ i 1) n (car ur) (cdr ur) (car dr) (cdr dr) ha)))))))
 
 ;; Encodes a list of vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
-(def xa-air-ra-bm2-from-list (xs w0 w1)
+(def xa-air-ra-bm2-from-list (xs (w0 i64) (w1 i64))
   (if (null xs)
     (cons w0 w1)
     (let ((v (car xs)))
@@ -595,7 +595,7 @@
         (t (xa-air-ra-bm2-from-list (cdr xs) w0 (fxor w1 (fxshl 1 (fx- v 60)))))))))
 
 ;; Encodes edge-copy source vreg IDs in `0..119` into a 2-word `(lo . hi)` bitmask, or nil on out-of-range.
-(def xa-air-ra-liv-bm2-ec-srcs (pairs w0 w1)
+(def xa-air-ra-liv-bm2-ec-srcs (pairs (w0 i64) (w1 i64))
   (if (null pairs)
     (cons w0 w1)
     (let ((v (cdr (car pairs))))
@@ -642,7 +642,7 @@
 
 ;; 120-bit live-out of a block over its successors `succs` (live-in words `st[2s]`, `st[2s+1]`) into the scratch
 ;; slots `st[5n]`, `st[5n+1]`.
-(def- xa-air-ra-liv-bm2-out (succs n param-vec ec-map a0 a1 (st !i64-vec)) -> !i64-vec
+(def- xa-air-ra-liv-bm2-out (succs (n i64) (param-vec vec) ec-map (a0 i64) (a1 i64) (st !i64-vec)) -> !i64-vec
   (if (null succs)
     (i64-vec-set (i64-vec-set st (fx* 5 n) a0) (fx+ (fx* 5 n) 1) a1)
     (let ((s (car succs)))
@@ -709,7 +709,7 @@
 
 ;; 4-word (240-bit) bitmask liveness helpers for functions with 121..240 vregs (zero inner loops).
 ;; Scans use operands into a 4-word `(vec u0 u1 u2 u3)` bitmask, skipping vregs already defined in the block.
-(def xa-air-ra-liv-bm4-scan-uses (opnds d0 d1 d2 d3 u0 u1 u2 u3)
+(def xa-air-ra-liv-bm4-scan-uses (opnds (d0 i64) (d1 i64) (d2 i64) (d3 i64) (u0 i64) (u1 i64) (u2 i64) (u3 i64))
   (if (null opnds)
     (vec u0 u1 u2 u3)
     (let ((v (vec-ref (car opnds) 1)))
@@ -729,7 +729,7 @@
            (xa-air-ra-liv-bm4-scan-uses (cdr opnds) d0 d1 d2 d3 u0 u1 u2 (if (fx= (fxand d3 bit) 0) (fxor u3 bit) u3))))))))
 
 ;; Scans def operands into a 4-word `(vec d0 d1 d2 d3)` bitmask.
-(def xa-air-ra-liv-bm4-scan-defs (opnds d0 d1 d2 d3)
+(def xa-air-ra-liv-bm4-scan-defs (opnds (d0 i64) (d1 i64) (d2 i64) (d3 i64))
   (if (null opnds)
     (vec d0 d1 d2 d3)
     (let ((v (vec-ref (car opnds) 1)))
@@ -745,7 +745,7 @@
          (xa-air-ra-liv-bm4-scan-defs (cdr opnds) d0 d1 d2 (fxor d3 (fxshl 1 (fx- v 180)))))))))
 
 ;; Computes 4-word `(use-vec def-vec has-arena)` for one block's instructions.
-(def xa-air-ra-liv-bm4-blk-ud (minsts i n u0 u1 u2 u3 d0 d1 d2 d3 has-a)
+(def xa-air-ra-liv-bm4-blk-ud ((minsts vec) (i i64) (n i64) (u0 i64) (u1 i64) (u2 i64) (u3 i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64) has-a)
   (if (fx>= i n)
     (list (vec u0 u1 u2 u3) (vec d0 d1 d2 d3) has-a)
     (let* ((mi (vec-ref minsts i))
@@ -761,7 +761,7 @@
               (vec-ref dr 0) (vec-ref dr 1) (vec-ref dr 2) (vec-ref dr 3) ha)))))))
 
 ;; Encodes integer IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
-(def xa-air-ra-bm4-from-list (xs w0 w1 w2 w3)
+(def xa-air-ra-bm4-from-list (xs (w0 i64) (w1 i64) (w2 i64) (w3 i64))
   (if (null xs)
     (vec w0 w1 w2 w3)
     (let ((v (car xs)))
@@ -777,7 +777,7 @@
          (xa-air-ra-bm4-from-list (cdr xs) w0 w1 w2 (fxor w3 (fxshl 1 (fx- v 180)))))))))
 
 ;; Encodes edge-copy source vreg IDs in `0..239` into a 4-word vector bitmask, or nil on out-of-range.
-(def xa-air-ra-liv-bm4-ec-srcs (pairs w0 w1 w2 w3)
+(def xa-air-ra-liv-bm4-ec-srcs (pairs (w0 i64) (w1 i64) (w2 i64) (w3 i64))
   (if (null pairs)
     (vec w0 w1 w2 w3)
     (let ((v (cdr (car pairs))))
@@ -835,7 +835,7 @@
 
 ;; 240-bit live-out of a block over its successors `succs` (live-in words `st[4s..4s+3]`) into the scratch slots
 ;; `st[9n..9n+3]`.
-(def- xa-air-ra-liv-bm4-out (succs n param-vec ec-map a0 a1 a2 a3 (st !i64-vec)) -> !i64-vec
+(def- xa-air-ra-liv-bm4-out (succs (n i64) (param-vec vec) ec-map (a0 i64) (a1 i64) (a2 i64) (a3 i64) (st !i64-vec)) -> !i64-vec
   (if (null succs)
     (let ((x (fx* 9 n)))
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st x a0) (fx+ x 1) a1) (fx+ x 2) a2) (fx+ x 3) a3))
