@@ -3,6 +3,8 @@
 (module webp_pixels
   (export Pixels pixels-data pixels-next decode-pixels decode-pixels-lim decode-pixels-owned
           decode-pixels-owned-budget decode-pixels-u8-r5 decode-pixels-u8-r5-budget vp8l-r5-hw-ok?
+          PixMeta pixmeta-st pixmeta-count pixmeta-rw read-pixel-meta
+          decode-pixels-from-meta-i32 decode-pixels-from-meta-u8
           code-err-msg ceil-shift pack-argb red green blue alpha
           add-components subtract-components signed32-pixel)
   (import result :as res)
@@ -1261,39 +1263,43 @@
   (def- fb-u8-sentinel ((rl i64) (rw i64)) -> !u8-vec
     (put-i64-u8! (put-i64-u8! (u8-vec-make 16 0) 0 rl) 8 rw))
 
-  ;; Core R5 flt=17 !u8-vec pixel-stream decoder with optional dual (rem-lut, rem-work) budget tracking.
-  ;; Returns len-1 sentinel on VP8L error, len-16 sentinel carrying (rem-lut, rem-work) on fallback,
-  ;; else pixel buffer with remaining (rem-lut, rem-work) stored at [len-24, len-16].
-  (def- decode-pixels-u8-r5-core ((in h/BitInput) (p i64) (w i64) (height i64)
-                                  (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)
-                                  (budgeted bool)) -> !u8-vec
-    (let* ((end (h/bitinput-end in))
-           (send (fxshr end 3))
-           (n (fx* w height)))
+  ;; Parsed Phase-1 VP8L main-image header and optional entropy meta-image (shared by R5 u8 and portable i32 paths).
+  (struct PixMeta
+    (st i64) (gp i64) (bits i64) (meta i32-vec) (count i64) (mlen i64) (cache i64) (rl i64) (rw i64))
+
+  ;; Builds an error PixMeta carrying negative VP8L error code and remaining budgets.
+  (def- err-pix-meta ((code i64) (rl i64) (rw i64)) -> PixMeta
+    (make-pixmeta code 0 0 (i32-vec-make 0 0) 0 0 0 rl rw))
+
+  ;; Parses main-image color-cache header and optional entropy meta-image once under dual (rem-lut, rem-work) budgets.
+  (def read-pixel-meta ((in h/BitInput) (p i64) (w i64) (height i64)
+                        (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)
+                        (budgeted bool)) -> PixMeta
+    (let ((end (h/bitinput-end in)))
       (cond
-        ((and budgeted (fx< rem-work 0)) (err-u8-sentinel -22))
-        ((or (fx< n 4096) (fx< send 32) (fx> send 134217728)
-             (fx< rem-lut 0) (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0)
-             (fx> max-pixels 33554432) (fx> n 16777216) (fx> w (fx/ max-pixels height))
-             (fx> end 2147483647) (fx< p 0) (fx> p end) (fx> rem-lut 8388608))
-         (fb-u8-sentinel rem-lut rem-work))
+        ((fx< rem-lut 0) (err-pix-meta -6 0 rem-work))
+        ((and budgeted (fx< rem-work 0)) (err-pix-meta -22 rem-lut 0))
+        ((or (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0) (fx> max-pixels 33554432)
+             (fx> w (fx/ max-pixels height)) (fx> end 2147483647) (fx< p 0) (fx> p end)
+             (fx> rem-lut 8388608))
+         (err-pix-meta -1 rem-lut rem-work))
         (t
          (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))
            (if (fx< flag 0)
-             (err-u8-sentinel -1)
+             (err-pix-meta -1 rem-lut rem-work)
              (let* ((cache (if (fx= flag 0) 0 (h/read-bits in q 4)))
                     (q1 (if (fx= flag 0) q (fx+ q 4))))
                (if (and (not (fx= flag 0)) (or (fx< cache 1) (fx> cache 11)))
-                 (err-u8-sentinel -2)
+                 (err-pix-meta -2 rem-lut rem-work)
                  (let ((mflag (h/read-bits in q1 1)) (q2 (fx+ q1 1)))
                    (if (fx< mflag 0)
-                     (err-u8-sentinel -3)
-                     (let* ((meta-res
+                     (err-pix-meta -3 rem-lut rem-work)
+                     (let ((pm0
                              (if (fx= mflag 0)
-                               (res/Ok (vec 0 (i32-vec-make 0 0) 1 q2 rem-lut 0 rem-work))
+                               (make-pixmeta 0 q2 0 (i32-vec-make 0 0) 1 0 cache rem-lut rem-work)
                                (let ((sh (h/read-bits in q2 3)))
                                  (if (fx< sh 0)
-                                   (res/Err -4)
+                                   (err-pix-meta -4 rem-lut rem-work)
                                    (let* ((bits (fx+ sh 2)) (ew (ceil-shift w bits)) (eh (ceil-shift height bits))
                                           (epix (decode-pixels-core in (fx+ q2 3) ew eh nil limit 4096 max-pixels rem-lut rem-work budgeted))
                                           (elen (i32-vec-len epix))
@@ -1305,53 +1311,100 @@
                                                  (fxor (i32-vec-ref epix (fx- elen 2)) (fxshl (i32-vec-ref epix (fx- elen 1)) 31))
                                                  rem-work)))
                                      (if (fx< est 0)
-                                       (res/Err est)
-                                       (res/Ok (vec bits epix (fx+ 1 (max-id epix 0 (fx* ew eh) 0))
-                                                    enext erem (fx* ew eh) erw)))))))))
-                       (match meta-res
-                         ((res/Err ec) (err-u8-sentinel ec))
-                         ((res/Ok mv)
-                          (let* ((bits (at mv 0)) (meta (at mv 1)) (count (at mv 2))
-                                 (gp (at mv 3)) (rl (at mv 4)) (mlen (at mv 5)) (rw0 (at mv 6))
-                                 (cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
-                                 (stage1 (if budgeted (fx* count (fx+ (fx* 40 (fx+ 1088 cache-size)) 4096)) 0)))
-                            (cond
-                              ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in gp)))
-                               (err-u8-sentinel -5))
-                              ((and budgeted (fx> stage1 rw0)) (err-u8-sentinel -22))
-                              ((or (fx> count 512) (and (fx< n 16384) (fx> count 4))) (fb-u8-sentinel rl rw0))
-                              (t
-                               (let ((rw1 (if budgeted (fx- rw0 stage1) 1125899906842624)))
-                                 (match (read-groups-budget in gp count (fx+ 280 cache-size) rl rw1 nil)
-                                   ((res/Err e) (err-u8-sentinel (err-msg-code e)))
-                                   ((res/Ok grw)
-                                    (let* ((gr (car grw))
-                                           (rw2 (cdr grw))
-                                           (gs (groupsres-groups gr))
-                                           (gnext (groupsres-next gr)))
-                                      (if (not (vp8l-min-bits-ok? gs n cache (h/span-bits in gnext)))
-                                        (err-u8-sentinel -7)
-                                        (let* ((dmap (distance-map))
-                                               (all-vt (build-all-vtabs gs meta dmap count mlen))
-                                               (voff (fx+ (fx+ 128 (fxshl count 3)) (fxshl mlen 2)))
-                                               (tbase (fx+ n cache-size))
-                                               (st-off (fxshl tbase 2))
-                                               (stride (ceil-shift w bits))
-                                               (m (make-model in (h/bitinput-data in) (fx- end 128) w n tbase bits
-                                                              stride meta gs cache dmap (groupsres-rem gr)))
-                                               ((b0 !u8-vec) (u8-vec-make (fx+ st-off 80) 0))
-                                               ((b1 !u8-vec) (put-i64-u8! b0 (fx+ st-off 32) n))
-                                               ((b2 !u8-vec) (put-i64-u8! b1 (fx+ st-off 40) cache))
-                                               ((b3 !u8-vec) (put-i64-u8! b2 (fx+ st-off 48) w))
-                                               ((b4 !u8-vec) (put-i64-u8! b3 (fx+ st-off 56) bits))
-                                               ((b5 !u8-vec) (put-i64-u8! b4 (fx+ st-off 64) stride))
-                                               ((bf !u8-vec) (dispatch-tile-u8 m all-vt voff send st-off gnext 0 0 0 b5))
-                                               (st (get-i64-u8 bf (fx+ st-off 72))))
-                                          (cond
-                                            ((fx= st 0) (fb-u8-sentinel (groupsres-rem gr) rw2))
-                                            ((fx< st 0) (err-u8-sentinel st))
-                                            (t (put-i64-u8! (put-i64-u8! bf (fx+ st-off 56) (groupsres-rem gr))
-                                                            (fx+ st-off 64) rw2)))))))))))))))))))))))))
+                                       (err-pix-meta est erem erw)
+                                       (make-pixmeta 0 enext bits epix (fx+ 1 (max-id epix 0 (fx* ew eh) 0))
+                                                     (fx* ew eh) cache erem erw))))))))
+                       (if (fx< (pixmeta-st pm0) 0)
+                         pm0
+                         (let* ((count (pixmeta-count pm0))
+                                (gp (pixmeta-gp pm0))
+                                (rl (pixmeta-rl pm0))
+                                (rw0 (pixmeta-rw pm0))
+                                (cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
+                                (stage1 (if budgeted (fx* count (fx+ (fx* 40 (fx+ 1088 cache-size)) 4096)) 0)))
+                           (cond
+                             ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in gp)))
+                              (err-pix-meta -5 rl rw0))
+                             ((and budgeted (fx> stage1 rw0)) (err-pix-meta -22 rl 0))
+                             (t pm0)))))))))))))))
+
+  ;; Continues pixel decoding onto portable !i32-vec from already-parsed PixMeta without re-decoding meta or double-charging.
+  (def decode-pixels-from-meta-i32 ((in h/BitInput) (pm PixMeta) (w i64) (height i64)
+                                    (limit i64) (budgeted bool)) -> !i32-vec
+    (with-meta-core in (pixmeta-gp pm) w height (pixmeta-bits pm) (pixmeta-meta pm)
+                    (pixmeta-count pm) (pixmeta-cache pm) limit 4096 (pixmeta-rl pm) (pixmeta-rw pm) budgeted))
+
+  ;; Continues R5 flt=17 !u8-vec pixel decoding from already-parsed PixMeta without re-decoding meta.
+  (def decode-pixels-from-meta-u8 ((in h/BitInput) (pm PixMeta) (w i64) (height i64) (budgeted bool)) -> !u8-vec
+    (let* ((end (h/bitinput-end in))
+           (send (fxshr end 3))
+           (n (fx* w height))
+           (bits (pixmeta-bits pm))
+           (meta (pixmeta-meta pm))
+           (count (pixmeta-count pm))
+           (gp (pixmeta-gp pm))
+           (rl (pixmeta-rl pm))
+           (mlen (pixmeta-mlen pm))
+           (cache (pixmeta-cache pm))
+           (rw0 (pixmeta-rw pm))
+           (cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
+           (stage1 (if budgeted (fx* count (fx+ (fx* 40 (fx+ 1088 cache-size)) 4096)) 0))
+           (rw1 (if budgeted (fx- rw0 stage1) 1125899906842624)))
+      (match (read-groups-budget in gp count (fx+ 280 cache-size) rl rw1 nil)
+        ((res/Err e) (err-u8-sentinel (err-msg-code e)))
+        ((res/Ok grw)
+         (let* ((gr (car grw))
+                (rw2 (cdr grw))
+                (gs (groupsres-groups gr))
+                (gnext (groupsres-next gr)))
+           (if (not (vp8l-min-bits-ok? gs n cache (h/span-bits in gnext)))
+             (err-u8-sentinel -7)
+             (let* ((dmap (distance-map))
+                    (all-vt (build-all-vtabs gs meta dmap count mlen))
+                    (voff (fx+ (fx+ 128 (fxshl count 3)) (fxshl mlen 2)))
+                    (tbase (fx+ n cache-size))
+                    (st-off (fxshl tbase 2))
+                    (stride (ceil-shift w bits))
+                    (m (make-model in (h/bitinput-data in) (fx- end 128) w n tbase bits
+                                   stride meta gs cache dmap (groupsres-rem gr)))
+                    ((b0 !u8-vec) (u8-vec-make (fx+ st-off 80) 0))
+                    ((b1 !u8-vec) (put-i64-u8! b0 (fx+ st-off 32) n))
+                    ((b2 !u8-vec) (put-i64-u8! b1 (fx+ st-off 40) cache))
+                    ((b3 !u8-vec) (put-i64-u8! b2 (fx+ st-off 48) w))
+                    ((b4 !u8-vec) (put-i64-u8! b3 (fx+ st-off 56) bits))
+                    ((b5 !u8-vec) (put-i64-u8! b4 (fx+ st-off 64) stride))
+                    ((bf !u8-vec) (dispatch-tile-u8 m all-vt voff send st-off gnext 0 0 0 b5))
+                    (st (get-i64-u8 bf (fx+ st-off 72))))
+               (cond
+                 ((fx= st 0) (fb-u8-sentinel (groupsres-rem gr) rw2))
+                 ((fx< st 0) (err-u8-sentinel st))
+                 (t (put-i64-u8! (put-i64-u8! bf (fx+ st-off 56) (groupsres-rem gr))
+                                 (fx+ st-off 64) rw2))))))))))
+
+  ;; Core R5 flt=17 !u8-vec pixel-stream decoder with optional dual (rem-lut, rem-work) budget tracking.
+  (def- decode-pixels-u8-r5-core ((in h/BitInput) (p i64) (w i64) (height i64)
+                                  (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)
+                                  (budgeted bool)) -> !u8-vec
+    (let* ((end (h/bitinput-end in))
+           (send (fxshr end 3))
+           (n (fx* w height)))
+      (cond
+        ((fx< rem-lut 0) (err-u8-sentinel -6))
+        ((and budgeted (fx< rem-work 0)) (err-u8-sentinel -22))
+        ((or (fx< n 4096) (fx> n 16777216) (fx> w 16384) (fx< send 32) (fx> send 134217728)
+             (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0)
+             (fx> max-pixels 33554432) (fx> w (fx/ max-pixels height))
+             (fx> end 2147483647) (fx< p 0) (fx> p end) (fx> rem-lut 8388608))
+         (fb-u8-sentinel rem-lut rem-work))
+        (t
+         (let* ((pm (read-pixel-meta in p w height limit max-pixels rem-lut rem-work budgeted))
+                (pst (pixmeta-st pm))
+                (count (pixmeta-count pm)))
+           (cond
+             ((fx< pst 0) (err-u8-sentinel pst))
+             ((or (fx> count 512) (and (fx< n 16384) (fx> count 4)))
+              (fb-u8-sentinel (pixmeta-rl pm) (pixmeta-rw pm)))
+             (t (decode-pixels-from-meta-u8 in pm w height budgeted))))))))
 
   ;; Decodes main VP8L image directly into affine !u8-vec via whole-image R5 flt=17 leaf.
   (def decode-pixels-u8-r5 ((in h/BitInput) (p i64) (w i64) (height i64)
