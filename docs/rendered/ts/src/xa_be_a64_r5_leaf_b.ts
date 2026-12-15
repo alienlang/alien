@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 19 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 20 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1147,7 +1147,133 @@ function xaR5aColorIr(lbl: unknown): unknown {
   );
 }
 
-/** Top-level AArch64 NEON baseline/scaled JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..6). */
+/**
+ * Emit AArch64 NEON `flt 19 mode=2` (bpp=8 on rt_r5_jdec_hw) 8x8 Progressive Strip IDCT reusing Wave M1A NEON IDCT!
+ * Entry: x1=dp, x2=rp(coef s16[64]/blk), x3=pp(qzz 192B: s16 q[64] + u8 zz[64]), x4=nrows, x15=bw.
+ */
+// local
+function xaR5aJprogIdctOnto(acc: unknown): unknown {
+  const a0 = (() => {
+    const __th_1 = acc;
+    const __th_2 = cons([sym("lbl"), ".Lr5a_jprog_idct"], __th_1);
+    const __th_3 = cons([sym("sub-i"), 31n, 31n, 640n], __th_2);
+    const __th_4 = cons([sym("str-x"), 19n, 31n, 512n], __th_3);
+    const __th_5 = cons([sym("str-x"), 20n, 31n, 520n], __th_4);
+    const __th_6 = cons([sym("str-x"), 21n, 31n, 528n], __th_5);
+    const __th_7 = cons([sym("str-x"), 22n, 31n, 536n], __th_6);
+    const __th_8 = cons([sym("str-x"), 23n, 31n, 544n], __th_7);
+    const __th_9 = cons([sym("str-x"), 24n, 31n, 552n], __th_8);
+    const __th_10 = cons([sym("str-x"), 25n, 31n, 560n], __th_9);
+    const __th_11 = cons([sym("str-x"), 26n, 31n, 568n], __th_10);
+    const __th_12 = cons([sym("str-x"), 27n, 31n, 576n], __th_11);
+    const __th_13 = cons([sym("mov-rr"), 19n, 1n], __th_12);
+    const __th_14 = cons([sym("mov-rr"), 20n, 2n], __th_13);
+    const __th_15 = cons([sym("mov-rr"), 21n, 3n], __th_14);
+    const __th_16 = cons([sym("mov-rr"), 22n, 15n], __th_15);
+    const __th_17 = cons([sym("mov-rr"), 23n, 4n], __th_16);
+    const __th_18 = cons([sym("ubfm"), 24n, 15n, 61n, 60n], __th_17);
+    const __th_19 = cons([sym("movz"), 25n, 0n, 0n], __th_18);
+    const __th_20 = cons([sym("lbl"), ".Lr5a_jpi_by"], __th_19);
+    const __th_21 = cons([sym("cmp-r"), 25n, 23n], __th_20);
+    const __th_22 = cons([sym("bcond"), "hs", ".Lr5a_jpi_dn"], __th_21);
+    const __th_23 = cons([sym("movz"), 26n, 0n, 0n], __th_22);
+    const __th_24 = cons([sym("lbl"), ".Lr5a_jpi_bx"], __th_23);
+    const __th_25 = cons([sym("cmp-r"), 26n, 22n], __th_24);
+    const __th_26 = cons([sym("bcond"), "hs", ".Lr5a_jpi_byn"], __th_25);
+    const __th_27 = cons([sym("mul"), 6n, 25n, 22n], __th_26);
+    const __th_28 = cons([sym("add-r"), 6n, 6n, 26n], __th_27);
+    const __th_29 = cons([sym("add-r-lsl"), 6n, 20n, 6n, 7n], __th_28);
+    const __th_30 = cons([sym("ubfm"), 0n, 25n, 61n, 60n], __th_29);
+    const __th_31 = cons([sym("mul"), 27n, 0n, 24n], __th_30);
+    const __th_32 = cons([sym("add-r-lsl"), 27n, 27n, 26n, 3n], __th_31);
+    const __th_33 = cons([sym("add-r"), 27n, 27n, 19n], __th_32);
+    const __th_34 = cons([sym("ldr-x"), 0n, 6n, 0n], __th_33);
+    const __th_35 = cons([sym("ubfm"), 0n, 0n, 16n, 63n], __th_34);
+    const __th_36 = cons([sym("movz"), 7n, 8n, 0n], __th_35);
+    const __th_37 = cons([sym("lbl"), ".Lr5a_jpi_dck"], __th_36);
+    const __th_38 = cons([sym("add-r"), 1n, 6n, 7n], __th_37);
+    const __th_39 = cons([sym("ldr-x"), 1n, 1n, 0n], __th_38);
+    const __th_40 = cons([sym("orr-r"), 0n, 0n, 1n], __th_39);
+    const __th_41 = cons([sym("add-i"), 7n, 7n, 8n], __th_40);
+    const __th_42 = cons([sym("cmp-i"), 7n, 128n], __th_41);
+    const __th_43 = cons([sym("bcond"), "lo", ".Lr5a_jpi_dck"], __th_42);
+    const __th_44 = cons([sym("cbnz"), 0n, ".Lr5a_jpi_fl"], __th_43);
+    const __th_45 = cons([sym("ldr-h"), 0n, 6n, 0n], __th_44);
+    const __th_46 = cons([sym("sbfm"), 0n, 0n, 0n, 15n], __th_45);
+    const __th_47 = cons([sym("ldr-h"), 1n, 21n, 0n], __th_46);
+    const __th_48 = cons([sym("sbfm"), 1n, 1n, 0n, 15n], __th_47);
+    const __th_49 = cons([sym("mul"), 0n, 0n, 1n], __th_48);
+    const __th_50 = cons([sym("add-i"), 0n, 0n, 4n], __th_49);
+    const __th_51 = cons([sym("sbfm"), 0n, 0n, 3n, 63n], __th_50);
+    const __th_52 = cons([sym("add-i"), 0n, 0n, 128n], __th_51);
+    const __th_53 = cons([sym("cmp-i"), 0n, 0n], __th_52);
+    const __th_54 = cons([sym("bcond"), "ge", ".Lr5a_jpi_dc1"], __th_53);
+    const __th_55 = cons([sym("movz"), 0n, 0n, 0n], __th_54);
+    const __th_56 = cons([sym("lbl"), ".Lr5a_jpi_dc1"], __th_55);
+    const __th_57 = cons([sym("cmp-i"), 0n, 255n], __th_56);
+    const __th_58 = cons([sym("bcond"), "le", ".Lr5a_jpi_dc2"], __th_57);
+    const __th_59 = cons([sym("movz"), 0n, 255n, 0n], __th_58);
+    const __th_60 = cons([sym("lbl"), ".Lr5a_jpi_dc2"], __th_59);
+    const __th_61 = cons(xaR4aR2(1308691456n, 0n, 0n), __th_60);
+    const __th_62 = cons([sym("mov-rr"), 1n, 27n], __th_61);
+    const __th_63 = cons([sym("movz"), 2n, 8n, 0n], __th_62);
+    const __th_64 = cons([sym("lbl"), ".Lr5a_jpi_dcl"], __th_63);
+    const __th_65 = cons([sym("str-d"), 0n, 1n, 0n], __th_64);
+    const __th_66 = cons([sym("add-r"), 1n, 1n, 24n], __th_65);
+    const __th_67 = cons([sym("sub-i"), 2n, 2n, 1n], __th_66);
+    const __th_68 = cons([sym("cbnz"), 2n, ".Lr5a_jpi_dcl"], __th_67);
+    const __th_69 = cons([sym("b"), ".Lr5a_jpi_bxn"], __th_68);
+    const __th_70 = cons([sym("lbl"), ".Lr5a_jpi_fl"], __th_69);
+    const __th_71 = cons([sym("movz"), 7n, 0n, 0n], __th_70);
+    const __th_72 = cons([sym("add-i"), 8n, 21n, 128n], __th_71);
+    const __th_73 = cons([sym("lbl"), ".Lr5a_jpi_sc"], __th_72);
+    const __th_74 = cons([sym("add-r-lsl"), 9n, 6n, 7n, 1n], __th_73);
+    const __th_75 = cons([sym("ldr-h"), 0n, 9n, 0n], __th_74);
+    const __th_76 = cons([sym("sbfm"), 0n, 0n, 0n, 15n], __th_75);
+    const __th_77 = cons([sym("add-r-lsl"), 10n, 21n, 7n, 1n], __th_76);
+    const __th_78 = cons([sym("ldr-h"), 1n, 10n, 0n], __th_77);
+    const __th_79 = cons([sym("sbfm"), 1n, 1n, 0n, 15n], __th_78);
+    const __th_80 = cons([sym("mul"), 0n, 0n, 1n], __th_79);
+    const __th_81 = cons([sym("add-r"), 11n, 8n, 7n], __th_80);
+    const __th_82 = cons([sym("ldr-b"), 2n, 11n, 0n], __th_81);
+    const __th_83 = cons([sym("add-i"), 12n, 31n, 0n], __th_82);
+    const __th_84 = cons([sym("add-r-lsl"), 12n, 12n, 2n, 2n], __th_83);
+    const __th_85 = cons([sym("str-w"), 0n, 12n, 0n], __th_84);
+    const __th_86 = cons([sym("add-i"), 7n, 7n, 1n], __th_85);
+    const __th_87 = cons([sym("cmp-i"), 7n, 64n], __th_86);
+    return cons([sym("bcond"), "lo", ".Lr5a_jpi_sc"], __th_87);
+  })();
+  const a1 = xaR5aIdctPassOnto(a0, ".Lr5a_jpip1", 0n, 0n, 1024n, 11n);
+  const a2 = xaR5aTrnQuad(xaR5aTrnQuad(xaR5aTrnQuad(xaR5aTrnQuad(a1, 0n, 256n), 16n, 384n), 128n, 272n), 144n, 400n);
+  const a3 = xaR5aIdctPassOnto(a2, ".Lr5a_jpip2", 256n, 0n, 131072n, 18n);
+  const __th_1 = xaR5aIdctSt8Half(xaR5aIdctSt8Half((() => {
+    const __th_1 = a3;
+    const __th_2 = xaR5aDupS4(27n, 128n, __th_1);
+    const __th_3 = cons([sym("mov-rr"), 0n, 27n], __th_2);
+    return cons([sym("mov-rr"), 1n, 24n], __th_3);
+  })(), 0n), 16n);
+  const __th_2 = cons([sym("lbl"), ".Lr5a_jpi_bxn"], __th_1);
+  const __th_3 = cons([sym("add-i"), 26n, 26n, 1n], __th_2);
+  const __th_4 = cons([sym("b"), ".Lr5a_jpi_bx"], __th_3);
+  const __th_5 = cons([sym("lbl"), ".Lr5a_jpi_byn"], __th_4);
+  const __th_6 = cons([sym("add-i"), 25n, 25n, 1n], __th_5);
+  const __th_7 = cons([sym("b"), ".Lr5a_jpi_by"], __th_6);
+  const __th_8 = cons([sym("lbl"), ".Lr5a_jpi_dn"], __th_7);
+  const __th_9 = cons([sym("ldr-x"), 19n, 31n, 512n], __th_8);
+  const __th_10 = cons([sym("ldr-x"), 20n, 31n, 520n], __th_9);
+  const __th_11 = cons([sym("ldr-x"), 21n, 31n, 528n], __th_10);
+  const __th_12 = cons([sym("ldr-x"), 22n, 31n, 536n], __th_11);
+  const __th_13 = cons([sym("ldr-x"), 23n, 31n, 544n], __th_12);
+  const __th_14 = cons([sym("ldr-x"), 24n, 31n, 552n], __th_13);
+  const __th_15 = cons([sym("ldr-x"), 25n, 31n, 560n], __th_14);
+  const __th_16 = cons([sym("ldr-x"), 26n, 31n, 568n], __th_15);
+  const __th_17 = cons([sym("ldr-x"), 27n, 31n, 576n], __th_16);
+  const __th_18 = cons([sym("add-i"), 31n, 31n, 640n], __th_17);
+  const __th_19 = cons([sym("movz"), 0n, 1n, 0n], __th_18);
+  return cons([sym("b"), ".Lr5a_jd_r"], __th_19);
+}
+
+/** Top-level AArch64 NEON fused JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..6 & flt 19 bpp=8 8x8 prog IDCT). */
 // local
 function xaR5aJdecIr(lbl: unknown): unknown {
   return reverse(
@@ -1156,14 +1282,17 @@ function xaR5aJdecIr(lbl: unknown): unknown {
       const __th_2 = cons([sym("ubfm"), 15n, 0n, 12n, 63n], __th_1);
       const __th_3 = cons([sym("ubfm"), 5n, 0n, 4n, 7n], __th_2);
       const __th_4 = cons([sym("ubfm"), 0n, 0n, 0n, 3n], __th_3);
-      const __th_5 = cons([sym("cmp-i"), 5n, 2n], __th_4);
-      const __th_6 = cons([sym("bcond"), "ne", ".Lr5a_jd_z"], __th_5);
-      const __th_7 = xaR5aJdecRowOnto(__th_6);
-      const __th_8 = cons([sym("lbl"), ".Lr5a_jd_z"], __th_7);
-      const __th_9 = cons([sym("movz"), 0n, 0n, 0n], __th_8);
-      const __th_10 = cons([sym("lbl"), ".Lr5a_jd_r"], __th_9);
-      const __th_11 = cons([sym("str-x"), 31n, 28n, 224n], __th_10);
-      return cons([sym("ret")], __th_11);
+      const __th_5 = cons([sym("cmp-i"), 5n, 8n], __th_4);
+      const __th_6 = cons([sym("bcond"), "eq", ".Lr5a_jprog_idct"], __th_5);
+      const __th_7 = cons([sym("cmp-i"), 5n, 2n], __th_6);
+      const __th_8 = cons([sym("bcond"), "ne", ".Lr5a_jd_z"], __th_7);
+      const __th_9 = xaR5aJdecRowOnto(__th_8);
+      const __th_10 = xaR5aJprogIdctOnto(__th_9);
+      const __th_11 = cons([sym("lbl"), ".Lr5a_jd_z"], __th_10);
+      const __th_12 = cons([sym("movz"), 0n, 0n, 0n], __th_11);
+      const __th_13 = cons([sym("lbl"), ".Lr5a_jd_r"], __th_12);
+      const __th_14 = cons([sym("str-x"), 31n, 28n, 224n], __th_13);
+      return cons([sym("ret")], __th_14);
     })()
   );
 }
