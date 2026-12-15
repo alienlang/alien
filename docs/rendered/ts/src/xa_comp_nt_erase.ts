@@ -255,7 +255,10 @@ export function xaNteKindOf(e: unknown, cx: unknown): unknown {
   }
 }
 
-/** Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code. */
+/**
+ * Call arm of `xa-nte-kind-of`: a guard identity, a user function or builtin result code.
+ * `ffi-read-i64` and `ffi-ptr-add` may return a 64-bit BigInt outside fixnum range, so keep `i64` guards on them.
+ */
 export function xaNteCallKind(hn: unknown, e: unknown, cx: unknown): unknown {
   const fe = xaSbGetVal(hn, nth(1n, cx));
   if (al_equal(hn, "__xa_ntguard")) {
@@ -271,7 +274,12 @@ export function xaNteCallKind(hn: unknown, e: unknown, cx: unknown): unknown {
   } else if ((!(xaSbGetVal(hn, nth(0n, cx)) === null))) {
     return null;
   } else {
-    const bt = xaTypBuiltinRet(xaBiName(hn), xaListLen(tail(e)));
+    const bn = xaBiName(hn);
+    const bt = (
+      (al_equal(bn, "ffi-read-i64") || al_equal(bn, "ffi-ptr-add"))
+        ? "int"
+        : xaTypBuiltinRet(bn, xaListLen(tail(e)))
+    );
     if ((al_equal(bt, 0n) || pairp(bt))) {
       return null;
     } else {

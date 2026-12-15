@@ -734,12 +734,13 @@ def xa_be_wasm_diet_sym_core():
             [
                 sym("let*"),
                 [
-                    [sym("sz"), sym("i64"), [sym("and"), [sym("+"), [sym("+"), sym("n"), 16], 7], -8]],
+                    [sym("sz"), sym("i64"), [sym("and"), [sym("+"), sym("n"), 24], -8]],
                     [sym("p"), sym("i64"), [sym("call"), "rt_old_alloc", sym("sz")]],
                     [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
                 ],
                 [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("sz"), 8], 16]],
                 [sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
+                [sym("store"), sym("i64"), sym("pp"), [sym("-"), sym("sz"), 8], 0],
                 [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 2]]]
             ]
         ],
