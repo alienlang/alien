@@ -1,0 +1,420 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_w4h.aln
+;;; Wave 4H generic OSS 15-pattern Leaf C-ABI promotion & 3-arch parity fixture:
+;;;   1. w4h_bloom_probe:           borrowed-slice Bloom probe with dynamic positive-divisor u64 mod (Tier 1)
+;;;   2. w4h_crc32c_small:          borrowed-slice bounded CRC32C via ffi-crc32c + static rodata LUT (Tier 1)
+;;;   3. w4h_crc32c_dyn:            borrowed-slice dynamic CRC32C (inline LUT <=256 B, Tier-2 HW bail >256 B) (Tier 2)
+;;;   4. w4h_ascii_lower:           SWAR 8-byte + range-fused byte-tail ASCII lowercase to out c-ptr (Tier 1)
+;;;   5. w4h_hdr_u16_le_be:         unaligned u16/u32/u64 packet header parse & write via ffi-ptr-add (Tier 1)
+;;;   6. w4h_find_byte:             borrowed-slice SWAR byte scan via ffi-find-byte (Tier 1)
+;;;   7. w4h_memeq_copy:            borrowed-slice ffi-memeq + ffi-memcpy + ffi-memset (Tier 1)
+;;;   8. w4h_hex_encode_lut:        borrowed-slice hex encode via static rodata string LUT (Tier 1)
+;;;   9. w4h_ipv4_parse_lut:        borrowed-slice IPv4 dotted-quad parser via static rodata vec LUT (Tier 1)
+;;;  10. w4h_b64_decode_lut:        borrowed-slice Base64 decoder via 128-entry static rodata vec LUT (Tier 1)
+;;;  11. w4h_ipv6_parse_lut:        borrowed-slice IPv6 hex-group parser via rodata LUT + 16B stack scratch (Tier 1)
+;;;  12. w4h_path_confine:          POSIX path confinement/normalization via 128B i32-vec stack scratch (Tier 1)
+;;;  13. w4h_hdr_scratch:           masked frame unwrap staged via 64B u8-vec stack scratch (Tier 1)
+;;;  14. w4h_nibble_hist:           16-bin nibble frequency histogram via 64B i32-vec stack scratch (Tier 1)
+;;;  15. w4h_multiarg_compact_skip: 10-arg stack+FPR+c-ptr binary wire-format skip with rodata LUT & Tier-2 bail (Tier 2)
+;;;  Negative controls (must stay Tier 0):
+;;;  16. w4h_neg_escape_scratch:    local u8-vec escaping to a runtime call (Tier 0)
+;;;  17. w4h_neg_big_scratch:       512B local u8-vec exceeding 256B stack-scratch cap (Tier 0)
+
+;; 1. Borrowed-slice Bloom probe (R5u64 dynamic positive-divisor mod).
+(def- w4h-bloom-loop ((p int) (n-bits i64) (h1 int) (h2 int) (k i64) (i i64)) -> i64 (!ffi)
+  (if (fx>= i k)
+    1
+    (let* ((hi (u64+ h1 (u64* i h2)))
+           (bit (mod hi n-bits))
+           (b (ffi-read-u8 p (fxshr bit 3))))
+      (if (fx= (fxand b (fxshl 1 (fxand bit 7))) 0)
+        0
+        (w4h-bloom-loop p n-bits h1 h2 k (fx+ i 1))))))
+
+(def w4h-bloom-probe ((p int) (n-bytes int) (h1 int) (h2 int) (k int)) -> i64 (!ffi)
+  (if (or (<= p 0) (not (fixnump n-bytes)) (fx<= n-bytes 0) (fx> n-bytes 1048576)
+          (not (fixnump k)) (fx<= k 0) (fx> k 16))
+    -1
+    (w4h-bloom-loop p (fxshl n-bytes 3) h1 h2 k 0)))
+(export-c "w4h_bloom_probe" w4h-bloom-probe ((p c-ptr) (n_bytes i64) (h1 u64) (h2 u64) (k i32)) -> i64 :on-error -77)
+
+;; 2. Bounded CRC32C checksum (<= 256 B, Tier 1).
+(def w4h-crc32c-small ((p int) (n int)) -> i64 (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 0) (fx> n 256))
+    -1
+    (ffi-crc32c p n)))
+(export-c "w4h_crc32c_small" w4h-crc32c-small ((p c-ptr) (n i64)) -> i64 :on-error -77)
+
+;; 3. Dynamic CRC32C checksum (<= 65536 B: inline LUT <= 256 B, Tier-2 bail to HW rt_crc32c_hw > 256 B).
+(def w4h-crc32c-dyn ((p int) (n int)) -> i64 (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 0) (fx> n 65536))
+    -1
+    (ffi-crc32c p n)))
+(export-c "w4h_crc32c_dyn" w4h-crc32c-dyn ((p c-ptr) (n i64)) -> i64 :on-error -77)
+
+;; 4. SWAR 8-byte + range-fused byte-tail ASCII lowercase straight to output c-ptr.
+(def- w4h-lower-swar ((src int) (dst int) (off i64) (lim i64)) -> i64 (!ffi)
+  (if (fx> off lim)
+    off
+    (let* ((w (ffi-read-i64 src off))
+           (hi (u64-and w 9259542123273814144))
+           (lo (u64-and w 9187201950435737471))
+           (ge-a (u64-and (u64+ lo 4557430888798830399) 9259542123273814144))
+           (le-z (u64-and (u64+ lo 2676586395008836901) 9259542123273814144))
+           (is-up (u64-and (u64-and (u64-not hi) ge-a) (u64-not le-z)))
+           (out-w (u64-or w (u64-shr is-up 2))))
+      (progn
+        (ffi-write-i64 dst off (u64->i64 out-w))
+        (w4h-lower-swar src dst (fx+ off 8) lim)))))
+
+(def- w4h-lower-tail ((src int) (dst int) (off i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= off n)
+    n
+    (let* ((b (ffi-read-u8 src off))
+           (b2 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+      (progn
+        (ffi-write-u8 dst off b2)
+        (w4h-lower-tail src dst (fx+ off 1) n)))))
+
+(def w4h-ascii-lower ((src int) (dst int) (n int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= dst 0) (not (fixnump n)) (fx< n 0) (fx> n 65536))
+    -1
+    (let ((done (if (fx>= n 8) (w4h-lower-swar src dst 0 (fx- n 8)) 0)))
+      (w4h-lower-tail src dst done n))))
+(export-c "w4h_ascii_lower" w4h-ascii-lower ((src c-ptr) (dst c-ptr) (n i64)) -> i64 :on-error -77)
+
+;; 5. Unaligned u16/u32/u64 packet header parse & write via ffi-ptr-add.
+(def- w4h-read-u16-be ((p int) (off i64)) -> i64 (!ffi)
+  (fxor (fxshl (ffi-read-u8 p off) 8) (ffi-read-u8 p (fx+ off 1))))
+
+(def- w4h-write-u16-le ((p int) (off i64) (v i64)) -> i64 (!ffi)
+  (progn
+    (ffi-write-u8 p off (fxand v 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+    0))
+
+(def w4h-hdr-u16-le-be ((src int) (n int) (dst int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= dst 0) (not (fixnump n)) (fx< n 16) (fx> n 65536))
+    -1
+    (let* ((p2 (ffi-ptr-add src 2))
+           (ver-flags (w4h-read-u16-be src 0))
+           (plen (w4h-read-u16-be p2 0))
+           (seq (ffi-read-u32-be p2 2))
+           (ts (ffi-read-i64 src 8)))
+      (progn
+        (w4h-write-u16-le dst 0 ver-flags)
+        (w4h-write-u16-le dst 2 plen)
+        (ffi-write-i32 dst 4 (if (fx>= seq 2147483648) (fx- seq 4294967296) seq))
+        (ffi-write-i64 dst 8 (u64->i64 (u64-xor ts 11400714819323198485)))
+        (fx+ ver-flags plen)))))
+(export-c "w4h_hdr_u16_le_be" w4h-hdr-u16-le-be ((src c-ptr) (n i64) (dst c-ptr)) -> i64 :on-error -77)
+
+;; 6. Borrowed-slice SWAR byte scan via ffi-find-byte.
+(def w4h-find-byte ((p int) (n int) (needle int)) -> i64 (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 0) (fx> n 65536)
+          (not (fixnump needle)) (fx< needle 0) (fx> needle 255))
+    -1
+    (ffi-find-byte p 0 n needle)))
+(export-c "w4h_find_byte" w4h-find-byte ((p c-ptr) (n i64) (needle i32)) -> i64 :on-error -77)
+
+;; 7. Borrowed-slice ffi-memeq + ffi-memcpy + ffi-memset.
+(def w4h-memeq-copy ((a int) (b int) (out int) (n int)) -> i64 (!ffi)
+  (cond
+    ((or (<= a 0) (<= b 0) (<= out 0) (not (fixnump n)) (fx< n 0) (fx> n 4096))
+     -1)
+    ((ffi-memeq a 0 b 0 n) (progn (ffi-memcpy out a n) n))
+    (t (progn (ffi-memset out 0 n) 0))))
+(export-c "w4h_memeq_copy" w4h-memeq-copy ((a c-ptr) (b c-ptr) (out c-ptr) (n i64)) -> i64 :on-error -77)
+
+;; 8. Hex encode via static rodata string LUT.
+(def- w4h-hex-loop ((src int) (dst int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    (fxshl n 1)
+    (let* ((b (ffi-read-u8 src i))
+           (hi (byte "0123456789abcdef" (fxshr b 4)))
+           (lo (byte "0123456789abcdef" (fxand b 15))))
+      (progn
+        (ffi-write-u8 dst (fxshl i 1) hi)
+        (ffi-write-u8 dst (fx+ (fxshl i 1) 1) lo)
+        (w4h-hex-loop src dst (fx+ i 1) n)))))
+
+(def w4h-hex-encode-lut ((src int) (dst int) (n int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= dst 0) (not (fixnump n)) (fx< n 0) (fx> n 4096))
+    -1
+    (w4h-hex-loop src dst 0 n)))
+(export-c "w4h_hex_encode_lut" w4h-hex-encode-lut ((src c-ptr) (dst c-ptr) (n i64)) -> i64 :on-error -77)
+
+;; 9. IPv4 dotted-quad parser via static rodata vec LUT (128-entry ASCII digit table).
+(def- w4h-ipv4-loop ((src int) (i i64) (n i64) (oct i64) (cur i64) (dlen i64) (acc i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    (if (and (fx= oct 3) (fx> dlen 0) (fx<= cur 255))
+      (fxand (fxor (fxshl acc 8) cur) 4294967295)
+      -1)
+    (let ((b (ffi-read-u8 src i)))
+      (cond
+        ((fx= b 46)
+         (if (and (fx< oct 3) (fx> dlen 0) (fx<= cur 255))
+           (w4h-ipv4-loop src (fx+ i 1) n (fx+ oct 1) 0 0 (fxand (fxor (fxshl acc 8) cur) 16777215))
+           -1))
+        ((fx>= b 64) -1)
+        (t
+         (let ((d (vec-ref #(-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+                             -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+                             -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+                              0  1  2  3  4  5  6  7  8  9 -1 -1 -1 -1 -1 -1) b)))
+           (if (or (fx< d 0) (fx>= dlen 3) (and (fx= dlen 1) (fx= cur 0)))
+             -1
+             (let ((nv (fx+ (fx* cur 10) d)))
+               (if (fx> nv 255) -1 (w4h-ipv4-loop src (fx+ i 1) n oct nv (fx+ dlen 1) acc))))))))))
+
+(def w4h-ipv4-parse-lut ((src int) (n int) (out int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= out 0) (not (fixnump n)) (fx< n 7) (fx> n 15))
+    -1
+    (let ((ip (w4h-ipv4-loop src 0 n 0 0 0 0)))
+      (if (fx< ip 0)
+        -1
+        (progn
+          (ffi-write-i32 out 0 (if (fx>= ip 2147483648) (fx- ip 4294967296) ip))
+          1)))))
+(export-c "w4h_ipv4_parse_lut" w4h-ipv4-parse-lut ((src c-ptr) (n i64) (out c-ptr)) -> i64 :on-error -77)
+
+;; 10. Base64 decode via 128-entry static rodata vec LUT.
+(def- w4h-b64-val ((b i64)) -> i64
+  (if (fx>= b 128)
+    -1
+    (vec-ref #(-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+               -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+               -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 62 -1 -1 -1 63
+               52 53 54 55 56 57 58 59 60 61 -1 -1 -1 -1 -1 -1
+               -1  0  1  2  3  4  5  6  7  8  9 10 11 12 13 14
+               15 16 17 18 19 20 21 22 23 24 25 -1 -1 -1 -1 -1
+               -1 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40
+               41 42 43 44 45 46 47 48 49 50 51 -1 -1 -1 -1 -1) b)))
+
+(def- w4h-b64-loop ((src int) (dst int) (i i64) (n i64) (o i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    o
+    (let* ((c0 (ffi-read-u8 src i))
+           (c1 (ffi-read-u8 src (fx+ i 1)))
+           (c2 (ffi-read-u8 src (fx+ i 2)))
+           (c3 (ffi-read-u8 src (fx+ i 3)))
+           (v0 (w4h-b64-val c0))
+           (v1 (w4h-b64-val c1)))
+      (cond
+        ((or (fx< v0 0) (fx< v1 0)) -1)
+        ((and (fx= c2 61) (fx= c3 61))
+         (if (fx= (fx+ i 4) n)
+           (progn (ffi-write-u8 dst o (fxor (fxshl v0 2) (fxshr v1 4))) (fx+ o 1))
+           -1))
+        ((fx= c3 61)
+         (let ((v2 (w4h-b64-val c2)))
+           (if (and (fx>= v2 0) (fx= (fx+ i 4) n))
+             (progn
+               (ffi-write-u8 dst o (fxor (fxshl v0 2) (fxshr v1 4)))
+               (ffi-write-u8 dst (fx+ o 1) (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255))
+               (fx+ o 2))
+             -1)))
+        (t
+         (let ((v2 (w4h-b64-val c2))
+               (v3 (w4h-b64-val c3)))
+           (if (or (fx< v2 0) (fx< v3 0))
+             -1
+             (progn
+               (ffi-write-u8 dst o (fxor (fxshl v0 2) (fxshr v1 4)))
+               (ffi-write-u8 dst (fx+ o 1) (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255))
+               (ffi-write-u8 dst (fx+ o 2) (fxand (fxor (fxshl v2 6) v3) 255))
+               (w4h-b64-loop src dst (fx+ i 4) n (fx+ o 3))))))))))
+
+(def w4h-b64-decode-lut ((src int) (n int) (dst int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= dst 0) (not (fixnump n)) (fx< n 0) (fx> n 4096) (not (fx= (fxand n 3) 0)))
+    -1
+    (w4h-b64-loop src dst 0 n 0)))
+(export-c "w4h_b64_decode_lut" w4h-b64-decode-lut ((src c-ptr) (n i64) (dst c-ptr)) -> i64 :on-error -77)
+
+;; 11. IPv6 8-group hex parser via rodata LUT + 16-byte u8-vec stack scratch.
+(def- w4h-hex-digit ((b i64)) -> i64
+  (if (fx>= b 128)
+    -1
+    (vec-ref #(-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+               -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+               -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+                0  1  2  3  4  5  6  7  8  9 -1 -1 -1 -1 -1 -1
+               -1 10 11 12 13 14 15 -1 -1 -1 -1 -1 -1 -1 -1 -1
+               -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+               -1 10 11 12 13 14 15 -1 -1 -1 -1 -1 -1 -1 -1 -1
+               -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1) b)))
+
+(def- w4h-ipv6-drain ((buf !u8-vec) (out int) (i i64)) -> i64 (!ffi)
+  (if (fx>= i 16)
+    1
+    (progn
+      (ffi-write-u8 out i (u8-vec-ref buf i))
+      (w4h-ipv6-drain buf out (fx+ i 1)))))
+
+(def- w4h-ipv6-loop ((src int) (i i64) (n i64) (grp i64) (cur i64) (dlen i64) (buf !u8-vec) (out int)) -> i64 (!ffi)
+  (if (fx>= i n)
+    (if (and (fx= grp 7) (fx> dlen 0))
+      (let* (((b1 !u8-vec) (u8-vec-set buf 14 (fxand (fxshr cur 8) 255)))
+             ((b2 !u8-vec) (u8-vec-set b1 15 (fxand cur 255))))
+        (w4h-ipv6-drain b2 out 0))
+      -1)
+    (let ((b (ffi-read-u8 src i)))
+      (if (fx= b 58)
+        (if (and (fx< grp 7) (fx> dlen 0))
+          (let* ((o (fxshl grp 1))
+                 ((b1 !u8-vec) (u8-vec-set buf o (fxand (fxshr cur 8) 255)))
+                 ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) (fxand cur 255))))
+            (w4h-ipv6-loop src (fx+ i 1) n (fx+ grp 1) 0 0 b2 out))
+          -1)
+        (let ((d (w4h-hex-digit b)))
+          (if (or (fx< d 0) (fx>= dlen 4))
+            -1
+            (w4h-ipv6-loop src (fx+ i 1) n grp (fxor (fxshl cur 4) d) (fx+ dlen 1) buf out)))))))
+
+(def w4h-ipv6-parse-lut ((src int) (n int) (out int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= out 0) (not (fixnump n)) (fx< n 15) (fx> n 39))
+    -1
+    (let (((buf !u8-vec) (u8-vec-make 16 0)))
+      (w4h-ipv6-loop src 0 n 0 0 0 buf out))))
+(export-c "w4h_ipv6_parse_lut" w4h-ipv6-parse-lut ((src c-ptr) (n i64) (out c-ptr)) -> i64 :on-error -77)
+
+;; 12. POSIX path confinement/normalization via 128B i32-vec stack scratch + SWAR ffi-find-byte + ffi-copy-at.
+(def- w4h-path-loop ((src int) (i i64) (n i64) (dst int) (di i64) (cap i64) (stk !i32-vec) (sp i64)) -> i64 (!ffi)
+  (cond
+    ((or (fx< i 0) (fx> i n) (fx< di 0) (fx> di cap) (fx< sp 0) (fx> sp 32)) -1)
+    ((fx>= i n)
+     (if (fx= di 0)
+       (if (fx< cap 1) -2 (progn (ffi-write-u8 dst 0 47) 1))
+       di))
+    (t
+     (let ((b0 (ffi-read-u8 src i)))
+       (cond
+         ((fx= b0 47) (w4h-path-loop src (fx+ i 1) n dst di cap stk sp))
+         ((and (fx= b0 46) (or (fx= (fx+ i 1) n) (fx= (ffi-read-u8 src (fx+ i 1)) 47)))
+          (w4h-path-loop src (fx+ i 1) n dst di cap stk sp))
+         ((and (fx< (fx+ i 1) n) (fx= b0 46) (fx= (ffi-read-u8 src (fx+ i 1)) 46)
+               (or (fx= (fx+ i 2) n) (fx= (ffi-read-u8 src (fx+ i 2)) 47)))
+          (if (fx<= sp 0)
+            -1
+            (let ((prev (i32-vec-ref stk (fx- sp 1))))
+              (if (or (fx< prev 0) (fx> prev cap))
+                -1
+                (w4h-path-loop src (fx+ i 2) n dst prev cap stk (fx- sp 1))))))
+         ((or (fx>= sp 32) (fx>= di cap)) -2)
+         (t
+          (let* ((sep0 (ffi-find-byte src i n 47))
+                 (ie (if (fx< sep0 0) n sep0))
+                 (slen (fx- ie i)))
+            (if (or (fx< slen 1) (fx> slen 1024) (fx> (fx+ (fx+ di 1) slen) cap))
+              -2
+              (let (((stk1 !i32-vec) (i32-vec-set stk sp di)))
+                (progn
+                  (ffi-write-u8 dst di 47)
+                  (ffi-copy-at dst (fx+ di 1) src i slen)
+                  (w4h-path-loop src ie n dst (fx+ (fx+ di 1) slen) cap stk1 (fx+ sp 1))))))))))))
+
+(def w4h-path-confine ((src int) (n int) (dst int) (cap int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= dst 0) (not (fixnump n)) (not (fixnump cap))
+          (fx< n 0) (fx> n 1024) (fx< cap 1) (fx> cap 1024))
+    -1
+    (let (((stk !i32-vec) (i32-vec-make 32 0)))
+      (w4h-path-loop src 0 n dst 0 cap stk 0))))
+(export-c "w4h_path_confine" w4h-path-confine ((src c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64 :on-error -77)
+
+;; 13. Masked frame unwrap staged via 64B u8-vec stack scratch.
+(def- w4h-hdr-stage ((src int) (buf !u8-vec) (i i64) (n i64) (key i64)) -> !u8-vec (!ffi)
+  (if (fx>= i n)
+    buf
+    (let ((b (fxxor (ffi-read-u8 src i) (fxand (fx+ key i) 255))))
+      (w4h-hdr-stage src (u8-vec-set buf i b) (fx+ i 1) n key))))
+
+(def- w4h-hdr-emit ((buf !u8-vec) (dst int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    n
+    (let ((ri (fx- (fx- n 1) i)))
+      (if (or (fx< ri 0) (fx>= ri 64))
+        -1
+        (progn
+          (ffi-write-u8 dst i (u8-vec-ref buf ri))
+          (w4h-hdr-emit buf dst (fx+ i 1) n))))))
+
+(def w4h-hdr-scratch ((src int) (dst int) (n int) (key int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= dst 0) (not (fixnump n)) (not (fixnump key))
+          (fx< n 0) (fx> n 64) (fx< key 0) (fx> key 255))
+    -1
+    (let* (((b0 !u8-vec) (u8-vec-make 64 0))
+           ((b1 !u8-vec) (w4h-hdr-stage src b0 0 n key)))
+      (w4h-hdr-emit b1 dst 0 n))))
+(export-c "w4h_hdr_scratch" w4h-hdr-scratch ((src c-ptr) (dst c-ptr) (n i64) (key i32)) -> i64 :on-error -77)
+
+;; 14. 16-bin nibble frequency histogram via 64B i32-vec stack scratch.
+(def- w4h-hist-acc ((src int) (h !i32-vec) (i i64) (n i64)) -> !i32-vec (!ffi)
+  (if (fx>= i n)
+    h
+    (let* ((b (ffi-read-u8 src i))
+           (lo (fxand b 15))
+           (hi (fxshr b 4))
+           ((h1 !i32-vec) (i32-vec-set h lo (fxand (fx+ (i32-vec-ref h lo) 1) 1073741823)))
+           ((h2 !i32-vec) (i32-vec-set h1 hi (fxand (fx+ (i32-vec-ref h1 hi) 1) 1073741823))))
+      (w4h-hist-acc src h2 (fx+ i 1) n))))
+
+(def- w4h-hist-out ((h !i32-vec) (out int) (i i64)) -> i64 (!ffi)
+  (if (fx>= i 16)
+    16
+    (progn
+      (ffi-write-i32 out (fxshl i 2) (i32-vec-ref h i))
+      (w4h-hist-out h out (fx+ i 1)))))
+
+(def w4h-nibble-hist ((src int) (n int) (out int)) -> i64 (!ffi)
+  (if (or (<= src 0) (<= out 0) (not (fixnump n)) (fx< n 0) (fx> n 4096))
+    -1
+    (let* (((h0 !i32-vec) (i32-vec-make 16 0))
+           ((h1 !i32-vec) (w4h-hist-acc src h0 0 n)))
+      (w4h-hist-out h1 out 0))))
+(export-c "w4h_nibble_hist" w4h-nibble-hist ((src c-ptr) (n i64) (out c-ptr)) -> i64 :on-error -77)
+
+;; 15. 10-arg (stack + FPR + c-ptr) compact binary wire-format validate-and-skip with rodata LUT & Tier-2 bailout.
+(def- w4h-wire-loop ((p int) (off i64) (n i64) (cnt i64) (max-f i64)) -> i64 (!ffi)
+  (cond
+    ((fx= off n) cnt)
+    ((or (fx> off n) (fx>= cnt max-f)) -1)
+    (t
+     (let* ((tag (fxand (ffi-read-u8 p off) 7))
+            (step (vec-ref #(2 3 5 9 1 4 0 0) tag)))
+       (if (fx<= step 0)
+         -1
+         (let ((nxt (fx+ off step)))
+           (if (fx> nxt n) -1 (w4h-wire-loop p nxt n (fx+ cnt 1) max-f))))))))
+
+(def w4h-multiarg-compact-skip ((p int) (n int) (max-f int) (bias int) (a4 int) (a5 int)
+                                (a6 int) (a7 int) (f0 f64) (f1 f64)) -> int (!ffi)
+  (let* ((b1 (+ (+ bias a4) (+ a5 (+ a6 a7)))))
+    (if (or (<= p 0) (not (fixnump n)) (fx< n 0) (fx> n 4096)
+            (not (fixnump max-f)) (fx<= max-f 0) (fx> max-f 512) (not (fixnump b1)))
+      -1
+      (let ((cnt (w4h-wire-loop p 0 n 0 max-f)))
+        (cond
+          ((fx< cnt 0) -1)
+          ((f64> (f64+ f0 f1) 0.0) (fx+ cnt b1))
+          (t cnt))))))
+(export-c "w4h_multiarg_compact_skip" w4h-multiarg-compact-skip
+  ((p c-ptr) (n i64) (max_f i64) (bias i64) (a4 i64) (a5 i64)
+   (a6 i64) (a7 i64) (f0 f64) (f1 f64)) -> i64 :on-error -77)
+
+;; 16. Negative control: local u8-vec escaping to a runtime call (must stay Tier 0).
+(def w4h-neg-escape-scratch ((x i64)) -> i64
+  (let (((b !u8-vec) (u8-vec-make 64 0)))
+    (if (fx= (u8-vec-sum (u8-vec-set b 0 (fxand x 255))) 0) 0 1)))
+(export-c "w4h_neg_escape_scratch" w4h-neg-escape-scratch ((x i32)) -> i64 :on-error -77)
+
+;; 17. Negative control: 512B local u8-vec exceeding 256B stack-scratch cap (must stay Tier 0).
+(def w4h-neg-big-scratch ((x i64)) -> i64
+  (let* (((b !u8-vec) (u8-vec-make 512 0))
+         ((b1 !u8-vec) (u8-vec-set b 0 (fxand x 255))))
+    (u8-vec-ref b1 0)))
+(export-c "w4h_neg_big_scratch" w4h-neg-big-scratch ((x i32)) -> i64 :on-error -77)
+
+;; 18. Negative control: wrapping length (2^58 + 1) i64-vec-make must decline cleanly to Tier 0 without throwing.
+(def w4h-neg-wrap-scratch ((x i64)) -> i64
+  (let (((b !i64-vec) (i64-vec-make 288230376151711745 0)))
+    (i64-vec-ref b (fxand x 1))))
+(export-c "w4h_neg_wrap_scratch" w4h-neg-wrap-scratch ((x i32)) -> i64 :on-error -77)

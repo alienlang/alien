@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1036,28 +1036,13 @@ func xaBeX64RtFixedArityB(rtName any) any {
 func xaBeX64RtFixedArity1(rtName any) any {
 	if (alLen(rtName) < 6) {
 		return -1
-	} else if alTruthy(xaWordRtArity2P(rtName)) {
-		return 2
-	} else if alTruthy(xaWordRtArity1P(rtName)) {
-		return 1
-	} else if alTruthy(xaWordRtArity4P(rtName)) {
-		return 4
-	} else if alTruthy(xaWordRtArity3P(rtName)) {
-		return 3
-	} else if alTruthy(xaWordRtArity5P(rtName)) {
-		return 5
-	} else if alTruthy(xaWordRtArity6P(rtName)) {
-		return 6
-	} else if alTruthy(xaWordRtArity7P(rtName)) {
-		return 7
-	} else if alTruthy(xaWordRtArity8P(rtName)) {
-		return 8
-	} else if alTruthy(xaWordRtArity9P(rtName)) {
-		return 9
-	} else if ((alAt(rtName, 3) == 98) && (alAt(rtName, 4) == 95)) {
-		return xaBeX64RtFixedArityB(rtName)
 	} else {
-		return xaBeX64RtFixedArity2(rtName)
+		a := func() any { if ((alAt(rtName, 3) == 98) && (alAt(rtName, 4) == 95)) { return xaBeX64RtFixedArityB(rtName) }; return xaBeX64RtFixedArity2(rtName) }()
+		if (a >= 0) {
+			return a
+		} else {
+			return xaWordRtArity(rtName)
+		}
 	}
 }
 
@@ -2940,6 +2925,53 @@ func xaBeX64VecToList(v any) any {
 	}
 }
 
+// Emit a typed vector constant (`u8-vec`/`i32-vec`/`i64-vec`) into `cmod` data and load its tagged address into `reg`.
+func xaBeX64LoadConstTvec(kind any, payload any, reg any, st any) any {
+	lp := xaBeX64NewDataLbl("xbx_dtv_", st)
+	lbl := alHead(lp)
+	st1 := alTail(lp)
+	xs := func() any { if (payload == nil) { return nil }; return xaBeX64VecToList(payload) }()
+	n := xaListLen(xs)
+	knum := func() any {
+		if alEqual(kind, "u8-vec") {
+			return 248
+		} else if alEqual(kind, "i32-vec") {
+			return 184
+		} else {
+			return 136
+		}
+	}()
+	eb := func() any {
+		if alEqual(kind, "u8-vec") {
+			return 1
+		} else if alEqual(kind, "i32-vec") {
+			return 4
+		} else {
+			return 8
+		}
+	}()
+	hdr := (knum + (xaBeX64AlignUp((16 + (n * eb)), 8) * 256))
+	cm1 := func() any {
+		__th_1 := nth(2, st1)
+		__th_2 := xaCmodEmitData([]any{50}, __th_1)
+		__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
+		__th_4 := xaCmodEmitData([]any{46, hdr}, __th_3)
+		return xaCmodEmitData([]any{46, n}, __th_4)
+	}()
+	__th_1 := func() any {
+		if alEqual(kind, "u8-vec") {
+			return xaBeX64EmitByteListData(xs, cm1)
+		} else if alEqual(kind, "i32-vec") {
+			return xaBeX64EmitI32ListData(xs, cm1)
+		} else {
+			return xaBeX64EmitI64ListData(xs, cm1)
+		}
+	}()
+	__th_2 := []any{nth(0, st1), nth(1, st1), __th_1}
+	__th_3 := xaBeX64Emit([]any{15, reg, lbl}, __th_2)
+	return xaBeX64Emit([]any{11, reg, 5}, __th_3)
+}
+
 // Load constant operand into GPR `reg`, updating `cmod` in `st`
 func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any {
 	tag := xaAirVOpTag(op)
@@ -3017,7 +3049,13 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 		} else {
 			kind := nth(0, entry)
 			payload := nth(1, entry)
-			if alEqual(kind, "string") {
+			if alEqual(kind, "leaf-ro") {
+				dlbl := payload
+				tag_2 := func() any { if alEq(alHead(nth(2, entry)), alSym("str")) { return 2 }; return 5 }()
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{15, reg, dlbl}, __th_1)
+				return xaBeX64Emit([]any{11, reg, tag_2}, __th_2)
+			} else if alEqual(kind, "string") {
 				return xaBeX64LoadConstReg([]any{alSym("imm-str"), payload}, reg, boxIntP, dataMap, st)
 			} else if alEqual(kind, "bytes") {
 				if stringp(payload) {
@@ -3090,50 +3128,7 @@ func xaBeX64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 					return xaBeX64LoadConstReg([]any{alSym("imm-f"), s}, reg, boxIntP, dataMap, st)
 				}
 			} else if (alEqual(kind, "u8-vec") || alEqual(kind, "i32-vec") || alEqual(kind, "i64-vec")) {
-				lp := xaBeX64NewDataLbl("xbx_dtv_", st)
-				lbl := alHead(lp)
-				st1 := alTail(lp)
-				xs := func() any { if (payload == nil) { return nil }; return xaBeX64VecToList(payload) }()
-				n := xaListLen(xs)
-				knum := func() any {
-					if alEqual(kind, "u8-vec") {
-						return 248
-					} else if alEqual(kind, "i32-vec") {
-						return 184
-					} else {
-						return 136
-					}
-				}()
-				eb := func() any {
-					if alEqual(kind, "u8-vec") {
-						return 1
-					} else if alEqual(kind, "i32-vec") {
-						return 4
-					} else {
-						return 8
-					}
-				}()
-				aligned := xaBeX64AlignUp((16 + (n * eb)), 8)
-				hdr := (knum + (aligned * 256))
-				cm1 := func() any {
-					__th_1 := nth(2, st1)
-					__th_2 := xaCmodEmitData([]any{50}, __th_1)
-					__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
-					__th_4 := xaCmodEmitData([]any{46, hdr}, __th_3)
-					return xaCmodEmitData([]any{46, n}, __th_4)
-				}()
-				__th_1 := func() any {
-					if alEqual(kind, "u8-vec") {
-						return xaBeX64EmitByteListData(xs, cm1)
-					} else if alEqual(kind, "i32-vec") {
-						return xaBeX64EmitI32ListData(xs, cm1)
-					} else {
-						return xaBeX64EmitI64ListData(xs, cm1)
-					}
-				}()
-				__th_2 := []any{nth(0, st1), nth(1, st1), __th_1}
-				__th_3 := xaBeX64Emit([]any{15, reg, lbl}, __th_2)
-				return xaBeX64Emit([]any{11, reg, 5}, __th_3)
+				return xaBeX64LoadConstTvec(kind, payload, reg, st)
 			} else if (alEqual(kind, "pair") || alEqual(kind, "vec") || alEqual(kind, "map")) {
 				cm := nth(2, st)
 				pair := xaBeX64DataQuote(kind, a1, payload, cm)
