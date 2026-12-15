@@ -637,6 +637,75 @@
         "s1_parse_lisp_sb_fuel: parse-lisp charges exact sandbox fuel for non-empty and empty string tokens"
         (cat (at rsb 1) (at rsb 2))))))
 
+;; Verify Wave S1 `rt_b_str_eq` backend ABI registration, air-eval parity, and minimal native-diet binary-size allowlist.
+(def- run-s1-str-eq-regressions ((alien str) (irv str) (aireval str) (qemu (? str)) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((src-p (sh/path-join wd "s1_str_eq.aln"))
+         (air-p (sh/path-join wd "s1_str_eq.air"))
+         (diet-p (sh/path-join wd "s1_str_eq_diet.aln"))
+         (diet-air (sh/path-join wd "s1_str_eq_diet.air"))
+         (diet-x (sh/path-join wd "s1_str_eq_diet_x64"))
+         (diet-a (sh/path-join wd "s1_str_eq_diet_a64"))
+         (_w (write-file src-p
+               (cat "(def cmp2 (x y)\n"
+                    "  (if (stringp x)\n"
+                    "    (if (stringp y)\n"
+                    "      (list (str (str x)) (equal x y))\n"
+                    "      (str x))\n"
+                    "    (str y)))\n"
+                    "(def main ((a str) (b str)) -> str\n"
+                    "  (cat (str (equal (cat a \"!\") (cat b \"!\"))) \":\" (str (cmp2 a b)) \":\" (str (cmp2 1 b))))\n")))
+         (_wd (write-file diet-p
+                (cat "(def- cmp-str ((a str) (b str)) -> i64\n"
+                     "  (if (equal a b) 1 0))\n"
+                     "(def main () -> i64\n"
+                     "  (let* ((a (if (fx= (len \"ab\") 2) \"alpha\" \"beta\"))\n"
+                     "         (b (if (fx= (len \"xy\") 2) \"alpha\" \"gamma\"))\n"
+                     "         (c (if (fx= (len \"xy\") 2) \"delta\" \"alpha\")))\n"
+                     "    (fx+ (fx* (cmp-str a b) 10) (cmp-str a c))))\n")))
+         (v64 (sh/exec-cmd (list irv "--arch" "x86-64" "--file" src-p) ""))
+         (va64 (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src-p) ""))
+         (em (sh/exec-cmd (list alien "--file" src-p "--emit-air-l" "--out" air-p) ""))
+         (ev1 (if (and (fx= (at em 0) 0) (sh/exec-p aireval))
+                (sh/exec-cmd (list aireval "--file" air-p "--call" "main" "--args" "(\"hi\" \"hi\")") "")
+                (vec 1 "" "missing air-eval")))
+         (ev2 (if (and (fx= (at em 0) 0) (sh/exec-p aireval))
+                (sh/exec-cmd (list aireval "--file" air-p "--call" "main" "--args" "(\"hi\" \"no\")") "")
+                (vec 1 "" "missing air-eval")))
+         (dem (sh/exec-cmd (list alien "-O1" "--file" diet-p "--emit-air-l" "--out" diet-air) ""))
+         (dtxt (if (and (fx= (at dem 0) 0) (sh/file-p diet-air)) (read-file diet-air) ""))
+         (f1 (->> fail
+               (chk (fx= (at v64 0) 0)
+                 "s1_str_eq_irv_x64: rt_b_str_eq passes x86-64 alien-ir-verify across direct and transitive callers"
+                 (cat (at v64 1) (at v64 2)))
+               (chk (fx= (at va64 0) 0)
+                 "s1_str_eq_irv_a64: rt_b_str_eq passes AArch64 alien-ir-verify without dead arg-reg faults"
+                 (cat (at va64 1) (at va64 2)))
+               (chk (and (fx= (at em 0) 0) (fx= (at ev1 0) 0) (equal (s/trim (at ev1 1)) "\"t:(\\\"hi\\\" t):hi\"")
+                         (fx= (at ev2 0) 0) (equal (s/trim (at ev2 1)) "\"nil:(\\\"hi\\\" nil):no\""))
+                 "s1_str_eq_air_eval: emitted AIR-L with rt_b_str_eq executes accurately in alien-air-eval"
+                 (cat (at em 2) (at ev1 1) (at ev1 2) (at ev2 1) (at ev2 2)))
+               (chk (and (fx= (at dem 0) 0) (s/contains dtxt "(call.rt (sym rt_b_str_eq)"))
+                 "s1_str_eq_diet_emits_rt: diet fixture lowers proven string equal to rt_b_str_eq"
+                 (at dem 2))
+               (check-bin-sz alien diet-p diet-x '("-O1") 32768 "s1_str_eq_diet_x64 -O1")
+               (check-bin-sz alien diet-p diet-a '("-O1" "--target" "aarch64-linux") 28672 "s1_str_eq_diet_a64 -O1")))
+         (rx (if (sh/file-p diet-x)
+               (sh/exec-cmd (list diet-x "--call" "main") "")
+               (vec 1 "" "missing diet_x64")))
+         (f2 (chk (and (fx= (at rx 0) 0) (equal (s/trim (at rx 1)) "10"))
+               "s1_str_eq_diet_x64_run: minimal x86-64 binary with rt_b_str_eq returns 10"
+               (cat (at rx 1) (at rx 2))
+               f1)))
+    (if (stringp qemu)
+      (let ((ra (if (sh/file-p diet-a)
+                  (sh/exec-cmd (list qemu diet-a "--call" "main") "")
+                  (vec 1 "" "missing diet_a64"))))
+        (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "10"))
+          "s1_str_eq_diet_a64_run: minimal AArch64 binary with rt_b_str_eq returns 10"
+          (cat (at ra 1) (at ra 2))
+          f2))
+      (progn (print "  [SKIP] s1_str_eq_diet_a64_run: qemu-aarch64 not found") f2))))
+
 ;; Entrypoint: run all P2B native binary-size diet ratchets and soundness checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cwd (sh/cwd))
@@ -644,6 +713,7 @@
          (alien (sh/path-join repo "build/alien"))
          (comp (sh/path-join repo "build/alien-compiler"))
          (irv (sh/path-join repo "build/alien-ir-verify"))
+         (aireval (sh/path-join repo "build/alien-air-eval"))
          (qemu (find-qemu)))
     (if (not (and (sh/exec-p alien) (sh/exec-p comp) (sh/exec-p irv)))
       (progn (print "FAIL: missing build/alien, build/alien-compiler, or build/alien-ir-verify") 1)
@@ -653,6 +723,7 @@
           (let* ((f1 (run-ratchets repo alien comp irv qemu wd 0))
                  (f2 (run-soundness alien qemu wd f1))
                  (f3 (run-tramp-and-u8-regressions alien qemu wd f2))
-                 (f4 (run-s1-guard-and-cli-regressions alien comp qemu wd f3)))
-            (print (cat "=== p2b_native_diet_test: FAIL=" (str f4) " ==="))
-            (if (fx= f4 0) 0 1)))))))
+                 (f4 (run-s1-guard-and-cli-regressions alien comp qemu wd f3))
+                 (f5 (run-s1-str-eq-regressions alien irv aireval qemu wd f4)))
+            (print (cat "=== p2b_native_diet_test: FAIL=" (str f5) " ==="))
+            (if (fx= f5 0) 0 1)))))))
