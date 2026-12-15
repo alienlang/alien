@@ -358,7 +358,7 @@
 (def- xa-air-rt-w1f-crc32c-routines ()
   '(
   (routine "rt_crc32c_sw" ((seed i64) (base i64) (len i64)) -> (i64)
-     (attrs noguard)
+     (attrs noguard no-tc)
      (let* ((crc i64 (xor (and seed 4294967295) 4294967295))
             (tab i64 (val->i64 (data "rt_d_w1f_crc32c_tab")))
             (pos i64 0))
@@ -375,7 +375,7 @@
            (set! pos (+ pos 1))))
        (ret (xor (and crc 4294967295) 4294967295))))
   (routine "rt_crc32c_raw" ((seed i64) (base i64) (len i64)) -> (i64)
-     (attrs noguard)
+     (attrs noguard no-tc)
      (impl
        (static
          (let ((f i64 (load i64 (i64->ptr (sym-addr "rt_has_sse42")) 0)))
