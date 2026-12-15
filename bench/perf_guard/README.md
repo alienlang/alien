@@ -39,7 +39,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
   - `--full`, every repetition: `mini_o1_a64`, `mini_o2_a64`, `deltablue_o2_a64`, `deltablue_o2_wasm32`, `pc_lib_o1` and `pc_lib_os`.
   - `--full`, first repetition only (exact counts, no need to repeat): `pc_lib_o1_a64`, `pc_lib_o2_a64`, `pc_lib_os_a64`, `mini_os_a64`, `deltablue_o1_a64`, `deltablue_os_a64`, `media_os_a64` (the `lib/media_ffi_decode_native.aln` JPEG/PNG/WebP/YUV decode bundle) and `browser_web_wasm32` (`examples/alien_browser/browser_wasm_web.aln` with its release flags).
   - `--heavy`: `stage2_self` (the built compiler compiling `src/xa_compiler_all.aln`).
-- **Real-world applications and libraries** (`app_*`; the report lists them first, before the microbenchmarks). Each one gets compile instructions and wall time (`compile.<id>.*`), output size (`size.<id>.bytes`), plus `.text/.data/.bss` for x86-64 ELFs and `gz9` for Wasm32:
+- **Real-world applications and libraries** (`app_*`; the report lists them first, before the microbenchmarks). Each one gets compile instructions and wall time (`compile.<id>.*`), output size (`size.<id>.bytes`), plus `.text/.data/.bss` for the x86-64 and AArch64 ELFs and the media library objects, and `gz9` for Wasm32. Every sized output must be well formed (ELF program headers or section table in bounds with code; a Wasm module whose sections tile the file and include code); a truncated or corrupt output is a harness error, never a size win:
   - Self-hosted compiler: `stage2_self` and the compiler binary (`size.compiler.*`).
   - AlienBrowser: `browser_web_wasm32`, the lean live-web Wasm32 bundle with its 1 MiB ceiling.
   - AlienPic (AlienTouch):
