@@ -1049,14 +1049,48 @@
                         (bn i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64)) -> bool
   (chk-batches-lp! lbl q k v go gl 0 bn hq hkv d tkv sc cap tol))
 
+;; Fill Q[B, Hq, D] with positive-biased deterministic values that vary per batch and query head.
+(def- det-q-lp ((v !f32-vec) (i i64) (n i64) (hq i64) (d i64) (seed i64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((bh (fx/ i d))
+           (bi (fx/ bh hq))
+           (qi (fxmod bh hq))
+           (bias (f64+ 0.35 (f64* 0.05 (f64 (fxmod (fx+ bi qi) 3)))))
+           (val (f64+ bias (det-val i (fx+ seed (fx+ (fx* bi 31) (fx* qi 7))) 0.25))))
+      (det-q-lp (f32-vec-set v i val) (fx+ i 1) n hq d seed))))
+
+;; Construct batch- and head-distinct Q[B, Hq, D] fixture so batch/head routing bugs perturb both output and LSE.
+(def- det-q-f32 ((b i64) (hq i64) (d i64) (seed i64)) -> f32-vec
+  (let ((n (fx* (fx* b hq) d)))
+    (det-q-lp (f32-vec-make n 0.0) 0 n hq d seed)))
+
+;; Fill K or V [B, Hkv, Tkv, D] with strongly batch- and kv-head-distinct non-periodic values.
+(def- det-kv-lp ((v !f32-vec) (i i64) (n i64) (hkv i64) (td i64) (seed i64) (is-v bool)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((bh (fx/ i td))
+           (bi (fx/ bh hkv))
+           (hi (fxmod bh hkv))
+           (bsgn (if (fx= (fxmod bi 2) 0) 1.0 -1.0))
+           (hsft (if (fx= (fxmod hi 2) 0) 0.2 -0.2))
+           (noise (det-val i (fx+ seed (fx+ (fx* bi 37) (fx* hi 13))) (if is-v 0.25 0.35)))
+           (val (if is-v
+                  (f64+ (f64* bsgn (f64+ 0.75 noise)) hsft)
+                  (f64+ (f64* bsgn 0.25) (f64+ (f64* 0.08 hsft) noise)))))
+      (det-kv-lp (f32-vec-set v i val) (fx+ i 1) n hkv td seed is-v))))
+
+;; Construct strongly batch- and kv-head-distinct K or V [B, Hkv, Tkv, D] fixture (breaks 65536-element periodicity).
+(def- det-kv-f32 ((b i64) (hkv i64) (tkv i64) (d i64) (seed i64) (is-v bool)) -> f32-vec
+  (let ((n (fx* (fx* b hkv) (fx* tkv d))))
+    (det-kv-lp (f32-vec-make n 0.0) 0 n hkv (fx* tkv d) seed is-v)))
+
 (def- check-live-case! ((sess rt/RtSession) (lbl str) (c ffd/FlashDecodeCfg)) -> bool (!io !fs !net !try)
   (let* ((dt (ffd/flashdecodecfg-dt c)) (b (ffd/flashdecodecfg-batch c))
          (hq (ffd/flashdecodecfg-n-q-heads c)) (hkv (ffd/flashdecodecfg-n-kv-heads c))
          (d (ffd/flashdecodecfg-head-dim c)) (tkv (ffd/flashdecodecfg-kv-len c))
          (tol (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 8e-3) (t 3e-2)))
-         (hq-h (upload-dt! sess dt (det-f32 (fx* (fx* b hq) d) 17 0.5)))
-         (hk-h (upload-dt! sess dt (det-f32 (fx* (fx* b hkv) (fx* tkv d)) 29 0.5)))
-         (hv-h (upload-dt! sess dt (det-f32 (fx* (fx* b hkv) (fx* tkv d)) 41 0.5)))
+         (hq-h (upload-dt! sess dt (det-q-f32 b hq d 17)))
+         (hk-h (upload-dt! sess dt (det-kv-f32 b hkv tkv d 29 nil)))
+         (hv-h (upload-dt! sess dt (det-kv-f32 b hkv tkv d 41 t)))
          (hbt (unwrap "bt" (rt/rt-upload-i32 sess (i32-vec-make 1 0))))
          (qr (dl-dt! sess dt hq-h)) (kr (dl-dt! sess dt hk-h)) (vr (dl-dt! sess dt hv-h))
          (iks (ffd/ffd-input-keys))
@@ -1106,9 +1140,9 @@
          (d (ffd/flashdecodecfg-head-dim c)) (tkv (ffd/flashdecodecfg-kv-len c))
          (ps (ffd/flashdecodecfg-page-size c)) (mb (fx/ (fx+ tkv (fx- ps 1)) ps))
          (tol (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 8e-3) (t 3e-2)))
-         (q0 (det-f32 (fx* (fx* b hq) d) 17 0.5))
-         (k0 (det-f32 (fx* (fx* b hkv) (fx* tkv d)) 29 0.5))
-         (v0 (det-f32 (fx* (fx* b hkv) (fx* tkv d)) 41 0.5))
+         (q0 (det-q-f32 b hq d 17))
+         (k0 (det-kv-f32 b hkv tkv d 29 nil))
+         (v0 (det-kv-f32 b hkv tkv d 41 t))
          (hq-h (upload-dt! sess dt q0))
          (hk-h (upload-dt! sess dt (pack-paged-kv k0 b hkv tkv d ps mb)))
          (hv-h (upload-dt! sess dt (pack-paged-kv v0 b hkv tkv d ps mb)))
