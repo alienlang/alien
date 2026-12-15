@@ -520,7 +520,14 @@ xa_air_m4b_stage1_user_mt_fpc(Forms, CapsStr, Shk, Pure, O2, MtOpts, PreemptP, F
     BcloRefs0 = xa_air_rt_collect_bclo_refs(Lmod0, Cmod0b_2),
     UsesJitP = xa_air_m4b_mod_uses_jit_p(Lmod0, BcloRefs0),
     Lmod_2 = case ((not al_truthy(UsesJitP)) andalso al_null(xa_cmod_sandbox_p(Cmod0b_2))) of
-        true -> xa_air_opt_no_sb2_mod(Lmod0);
+        true ->
+            xa_air_opt_no_sb2_mod(
+                case ((not al_truthy(xa_cmod_out_obj_p(Cmod0b_2))) andalso
+                    (not al_truthy(xa_cmod_lib_mode_p(Cmod0b_2)))) of
+                    true -> xa_air_ptw_collapse_cw_mod(Lmod0, xa_host_export_names_for(Cmod0b_2), TopFn);
+                    false -> Lmod0
+                end
+            );
         false -> Lmod0
     end,
     _Verify = case al_truthy(VerifyP) of
@@ -2879,7 +2886,15 @@ xa_air_m4b_finish_hmod_chk(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr, C
     BcloRefs0 = xa_air_m4b_collect_bclo_refs_tbl(Lmod0b, Cmod0b, BcloTbl),
     UsesJitP = xa_air_m4b_mod_uses_jit_p(Lmod0b, BcloRefs0),
     Lmod = case ((not al_truthy(UsesJitP)) andalso al_null(xa_cmod_sandbox_p(Cmod0b))) of
-        true -> xa_air_opt_no_sb2_mod(Lmod0b);
+        true ->
+            xa_air_opt_no_sb2_mod(
+                case ((Prof =:= nil orelse Prof =:= []) andalso
+                    (not al_truthy(xa_cmod_out_obj_p(Cmod0b))) andalso
+                    (not al_truthy(xa_cmod_lib_mode_p(Cmod0b)))) of
+                    true -> xa_air_ptw_collapse_cw_mod(Lmod0b, xa_host_export_names_for(Cmod0b), TopFn);
+                    false -> Lmod0b
+                end
+            );
         false -> Lmod0b
     end,
     _Verify = case al_truthy(VerifyIr) of

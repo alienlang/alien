@@ -489,7 +489,13 @@ def xa_air_m4b_stage1_user_mt_fpc(forms, caps_str, shk, pure, o2, mt_opts, preem
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod0, cmod0b)
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod0, bclo_refs0)
     lmod = (
-        xa_air_opt_no_sb2_mod(lmod0)
+        xa_air_opt_no_sb2_mod(
+            (
+                xa_air_ptw_collapse_cw_mod(lmod0, xa_host_export_names_for(cmod0b), top_fn)
+                if ((not al_truthy(xa_cmod_out_obj_p(cmod0b))) and (not al_truthy(xa_cmod_lib_mode_p(cmod0b))))
+                else lmod0
+            )
+        )
         if ((not al_truthy(uses_jit_p)) and (xa_cmod_sandbox_p(cmod0b) is None))
         else lmod0
     )
@@ -2380,7 +2386,15 @@ def xa_air_m4b_finish_hmod_chk(cmod0, top_fn, prof, inline_p, no_inl, hmod, veri
     bclo_refs0 = xa_air_m4b_collect_bclo_refs_tbl(lmod0b, cmod0b, bclo_tbl)
     uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod0b, bclo_refs0)
     lmod = (
-        xa_air_opt_no_sb2_mod(lmod0b)
+        xa_air_opt_no_sb2_mod(
+            (
+                xa_air_ptw_collapse_cw_mod(lmod0b, xa_host_export_names_for(cmod0b), top_fn)
+                if ((prof is None) and
+                    (not al_truthy(xa_cmod_out_obj_p(cmod0b))) and
+                    (not al_truthy(xa_cmod_lib_mode_p(cmod0b))))
+                else lmod0b
+            )
+        )
         if ((not al_truthy(uses_jit_p)) and (xa_cmod_sandbox_p(cmod0b) is None))
         else lmod0b
     )
