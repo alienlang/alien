@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 91 fns, 0 structs | 5 effectful]
 -module(alien_mod).
 -export([xaire_call_rt/3, xaire_all_strs_p/1, xaire_deref_list/3, xaire_resolve_idx/3, xaire_eval_h_num_op/4, xaire_eval_h_fx_op/3, xaire_eval_h_cmp/5, xaire_eval_l_int2/4, xaire_host_tag5_subtag/1, xaire_host_load_shortcut/5, xaire_host_loadx_shortcut/6, xaire_eval_l_ovf/3, xaire_eval_l_cmp/3, xaire_eval_l_float/3, xaire_simd_lane_to_f64/2, xaire_simd_f64_to_lane/2, xaire_simd_lane_add/3, xaire_simd_lane_sub/3, xaire_simd_lane_mul/3, xaire_simd_lane_fma/4, xaire_simd_lane_cmpeq/3, xaire_simd_lane_cmpgt/3, xaire_simd_lane_minmax/4, xaire_simd_map2/5, xaire_simd_fdiv_sqrt_loop/4, xaire_simd_bit_loop/5, xaire_simd_widen_loop/5, xaire_simd_drop/2, xaire_simd_take/3, xaire_simd_map3/5, xaire_simd_bcast_loop/3, xaire_simd_load_loop/7, xaire_simd_store_loop/6, xaire_simd_movemask_loop/4, xaire_simd_vec_matches_mty_p/2, xaire_simd_reduce_op_ok_p/2, xaire_simd_reduce_loop/4, xaire_cpu_has_p/1, xaire_extract_mty_and_rest/2, xaire_cas_eq_p/3, xaire_eval_l_mem/2, xaire_alloc_fill_loop/5, xaire_eval_simd/2, xaire_new_regs_mut/2, xaire_new_regs/2, xaire_clear_regs/2, xaire_thaw_regs/1, xaire_compile_fn/7, xaire_ensure_fn/2]).
 
@@ -2749,6 +2749,87 @@ xaire_sdot_lanes(Cs, Xs, Ys, Count, Out) ->
             )
     end.
 
+%% Evaluate `v.umulhs` across paired `i32` lane lists `xs` and `ys` with right shift `32 + s`.
+% local
+% -spec xaire_umulhs_lanes(any(), any(), integer(), any()) -> any().
+xaire_umulhs_lanes(Xs, Ys, Sh, Out) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Out);
+        false ->
+            A = al_mod(al_car(Xs), 4294967296),
+            B = al_mod(al_car(Ys), 4294967296),
+            Q = al_div((A * B), (4294967296 * al_wrap((1 bsl (al_wrap((Sh - 32)) band 63))))),
+            xaire_umulhs_lanes(al_cdr(Xs), al_cdr(Ys), Sh, al_cons(xaire_int_wrap(Q, 32), Out))
+    end.
+
+%% Evaluate `v.shr` (`shr-p = t`) or `v.shl` across `i32` lane list `xs` by shift `k` in `0..31`.
+% local
+% -spec xaire_shift32_lanes(any(), integer(), any(), any()) -> any().
+xaire_shift32_lanes(Xs, K, ShrP, Out) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Out);
+        false ->
+            U = al_mod(al_car(Xs), 4294967296),
+            R = case al_truthy(ShrP) of
+                true -> (U bsr (K band 63));
+                false -> (U * al_wrap((1 bsl (K band 63))))
+            end,
+            xaire_shift32_lanes(al_cdr(Xs), K, ShrP, al_cons(xaire_int_wrap(R, 32), Out))
+    end.
+
+%% Validate and interpret `v.umulhs`, `v.shr`, and `v.shl` over `(vec i32 4|8)` with immediate shift `0..31`.
+% local
+% -spec xaire_eval_v_i32_ext(string(), xaae_any_list(), any(), any(), any()) -> any().
+xaire_eval_v_i32_ext(Op, Args, Env, Mdata, Vt) ->
+    UmP = (Op =:= "v.umulhs"),
+    Need = case al_truthy(UmP) of
+        true -> 3;
+        false -> 2
+    end,
+    case (not (xaire_list_len(Args) == Need)) of
+        true -> xaire_trap("arity", (Op ++ " expects " ++ al_str(Need) ++ " operands"));
+        false ->
+            KOp = al_nth(al_wrap((Need - 1)), Args),
+            K = case ((is_list(KOp) andalso KOp =/= []) andalso (al_car(KOp) =:= 'imm-i')) of
+                true -> al_nth(1, KOp);
+                false -> -1
+            end,
+            case (not (is_number(K) andalso (not is_float(K)) andalso (K >= 0) andalso (K =< 31))) of
+                true -> xaire_trap("type", (Op ++ " expects immediate shift 0..31"));
+                false ->
+                    xaire_ok_star_(
+                        (xs(xaire_eval_ops(Args, Env, Mdata, Vt)))(),
+                        begin
+                            V0 = al_nth(0, xs),
+                            V1 = case al_truthy(UmP) of
+                                true -> al_nth(1, xs);
+                                false -> V0
+                            end,
+                            N0 = case al_truthy(xaire_tag_head_p(V0, 'xaire-vec')) of
+                                true -> xaire_list_len(al_nth(2, V0));
+                                false -> 0
+                            end,
+                            N1 = case al_truthy(xaire_tag_head_p(V1, 'xaire-vec')) of
+                                true -> xaire_list_len(al_nth(2, V1));
+                                false -> 0
+                            end,
+                            case ((not al_truthy(xaire_tag_head_p(V0, 'xaire-vec'))) orelse
+                                (not al_truthy(xaire_tag_head_p(V1, 'xaire-vec'))) orelse
+                                (not (al_nth(1, V0) =:= "i32")) orelse
+                                (not (al_nth(1, V1) =:= "i32")) orelse
+                                (not (N0 == N1)) orelse
+                                (not ((N0 == 4) orelse (N0 == 8)))) of
+                                true -> xaire_trap("type", (Op ++ " expects matching (vec i32 4|8) operands"));
+                                false -> case al_truthy(UmP) of
+                                    true -> {values, true, xaire_mk_vec("i32", xaire_umulhs_lanes(al_nth(2, V0), al_nth(2, V1), al_wrap((32 + K)), nil))};
+                                    false -> {values, true, xaire_mk_vec("i32", xaire_shift32_lanes(al_nth(2, V0), K, (Op =:= "v.shr"), nil))}
+                                end
+                            end
+                        end
+                    )
+            end
+    end.
+
 %% Check operand lane kinds and widths before interpreting the signed-dot groups.
 % local
 xaire_sdot(Cs, Xs, Ys) ->
@@ -2939,6 +3020,10 @@ xaire_eval_simd(Inst, St) ->
         end;
         "v.sdot" -> xaire_ok_star_(
             (vs(xaire_eval_ops(args, env, mdata, vt)))(v(xaire_sdot(al_nth(0, vs), al_nth(1, vs), al_nth(2, vs)))),
+            xaire_finish1(St, dsts, v, facts)
+        );
+        AlCase_2 when AlCase_2 =:= "v.umulhs"; AlCase_2 =:= "v.shr"; AlCase_2 =:= "v.shl" -> xaire_ok_star_(
+            (v(xaire_eval_v_i32_ext(op, args, env, mdata, vt)))(),
             xaire_finish1(St, dsts, v, facts)
         );
         "v.fma" -> case (xaire_list_len(args) < 3) of

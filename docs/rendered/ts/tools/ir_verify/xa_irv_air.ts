@@ -1585,6 +1585,9 @@ export function xavAirOpRows(): readonly unknown[] {
     ["v.and", 2n, 2n, null],
     ["v.xor", 2n, 2n, null],
     ["v.fma", 3n, 3n, null],
+    ["v.umulhs", 3n, 3n, null],
+    ["v.shr", 2n, 2n, null],
+    ["v.shl", 2n, 2n, null],
     ["v.broadcast", 1n, 2n, null],
     ["v.pack", 3n, 3n, null],
     ["v.packh", 3n, 3n, null],
@@ -3654,6 +3657,35 @@ export function xavAirVTypingErr(dsts: XaiStrPairList, op: string, args: unknown
       xavAirDst1Err(dsts, "vec", op),
       () => xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "vec", valTy, "v.widen operand")
     );
+  } else if (al_equal(op, "v.umulhs")) {
+    const k = xavAirNthOpnd(args, 2n);
+    const t0 = xavAirOpndTy(xavAirNthOpnd(args, 0n), valTy);
+    const t1 = xavAirOpndTy(xavAirNthOpnd(args, 1n), valTy);
+    if ((!(pairp(dsts) &&
+      (tail(dsts) === null) &&
+      (al_equal(d0, "vec:i32:4") || al_equal(d0, "vec:i32:8"))))) {
+      return "v.umulhs requires one (vec i32 4|8) destination";
+    } else if ((!(al_equal(t0, d0) && al_equal(t1, d0)))) {
+      return "v.umulhs requires two operands matching its destination type";
+    } else if ((!(al_truthy(xavAirIntImmP(k)) && (nth(1n, k) >= 0n) && (nth(1n, k) <= 31n)))) {
+      return "v.umulhs expects immediate shift 0..31";
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "v.shr") || al_equal(op, "v.shl"))) {
+    const k = xavAirNthOpnd(args, 1n);
+    const t0 = xavAirOpndTy(xavAirNthOpnd(args, 0n), valTy);
+    if ((!(pairp(dsts) &&
+      (tail(dsts) === null) &&
+      (al_equal(d0, "vec:i32:4") || al_equal(d0, "vec:i32:8"))))) {
+      return (op + " requires one (vec i32 4|8) destination");
+    } else if ((!(al_equal(t0, d0)))) {
+      return (op + " requires an operand matching its destination type");
+    } else if ((!(al_truthy(xavAirIntImmP(k)) && (nth(1n, k) >= 0n) && (nth(1n, k) <= 31n)))) {
+      return (op + " expects immediate shift 0..31");
+    } else {
+      return null;
+    }
   } else if (al_equal(op, "v.movemask")) {
     return al_or(
       xavAirDst1Err(dsts, "i64", op),

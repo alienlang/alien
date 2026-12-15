@@ -501,6 +501,9 @@ func xaAirPwfRoOpP(op any) any {
 																																																																																																																																																																alEqual(op, "v.and") ||
 																																																																																																																																																																alEqual(op, "v.xor") ||
 																																																																																																																																																																alEqual(op, "v.fma") ||
+																																																																																																																																																																alEqual(op, "v.umulhs") ||
+																																																																																																																																																																alEqual(op, "v.shr") ||
+																																																																																																																																																																alEqual(op, "v.shl") ||
 																																																																																																																																																																alEqual(op, "v.sdot") ||
 																																																																																																																																																																alEqual(op, "v.f16.widen") ||
 																																																																																																																																																																alEqual(op, "v.f16.narrow") ||

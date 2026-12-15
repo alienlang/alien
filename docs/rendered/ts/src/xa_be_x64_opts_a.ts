@@ -570,6 +570,10 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return live;
     }
@@ -698,6 +702,10 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 268n:
       case 269n:
       case 270n:
+      case 273n:
+      case 274n:
+      case 275n:
+      case 276n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -2471,6 +2479,10 @@ export function xaBeX64LvStraightRwMask(ins: unknown): unknown {
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return 0n;
     }

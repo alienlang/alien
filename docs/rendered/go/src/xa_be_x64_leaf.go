@@ -2077,11 +2077,21 @@ func xaBeX64WideInstBadP(ins any, valtbl any, vmap any, locMap any) any {
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.xor") ||
-		alEqual(opstr, "v.or")) {
+		alEqual(opstr, "v.or") ||
+		alEqual(opstr, "v.and")) {
 		return ((!pairp(alTail(args))) ||
 			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||
 			(xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0) ||
 			(xaBeX64VBinopOpc(opstr, nth(0, xaBeX64VecInfo(d0Ty)), 32) == nil))
+	} else if alEqual(opstr, "v.umulhs") {
+		return ((!(xaListLen(args) == 3)) ||
+			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||
+			(xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0) ||
+			(!(alEqual(nth(0, xaBeX64VecInfo(d0Ty)), "i32"))))
+	} else if (alEqual(opstr, "v.shr") || alEqual(opstr, "v.shl")) {
+		return ((!(xaListLen(args) == 2)) ||
+			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||
+			(!(alEqual(nth(0, xaBeX64VecInfo(d0Ty)), "i32"))))
 	} else if alEqual(opstr, "v.fma") {
 		return ((!pairp(alTail(alTail(args)))) ||
 			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||

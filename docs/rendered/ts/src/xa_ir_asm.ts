@@ -625,6 +625,14 @@ export function xaOpIdV2(op: string): bigint {
     return 271n;
   } else if (al_equal(op, "vmovmskpd-ry")) {
     return 272n;
+  } else if (al_equal(op, "vpsubd-yyy")) {
+    return 273n;
+  } else if (al_equal(op, "vpsrld-yyi")) {
+    return 274n;
+  } else if (al_equal(op, "vpslld-yyi")) {
+    return 275n;
+  } else if (al_equal(op, "vpblendd-yyyi")) {
+    return 276n;
   } else {
     return xaOpIdBad(op);
   }
@@ -2834,6 +2842,10 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return null;
     }
@@ -4328,6 +4340,10 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 268n:
     case 269n:
     case 270n:
+    case 273n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return null;
     }
@@ -6444,7 +6460,7 @@ export function xaGasInst(ins: unknown): unknown {
   } else if ((((op >= 249n) && (op <= 260n)) ||
     (op === 264n) ||
     (op === 265n) ||
-    ((op >= 268n) && (op <= 272n)))) {
+    ((op >= 268n) && (op <= 276n)))) {
     return xaGasAvx2Int(op, ins);
   } else {
     return xaGasInstHigh(op, ins);

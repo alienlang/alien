@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,7 +57,9 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -160,6 +162,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Seed `s61-m` with every `i64` param whose `(range lo hi)` fact lies inside signed 61-bit `[-2^60, 2^60-1]`.
 // local
@@ -1741,6 +1744,459 @@ func xaAirR1DomS3aList(es any, k int64, b int64, idx int64, selfDn any, ctx any)
 			return []any{alSym("bin"), "l.add", []any{alSym("var"), s1}, []any{alSym("imm"), dk}}
 		} else {
 			return xaAirR1DomS3aList(alTail(es), k, b, idx, selfDn, ctx)
+		}
+	}
+}
+
+// Coefficient `k` when `op` is a linear constant multiple `qv * k` (`l.mul`, `l.shl`, or `l.add`/`l.sub`).
+func xaAirOptLvLinMul(op any, qv any, cx any, d int64) any {
+	r := xaAirOptLvURes(op, alVecRef(cx, 3), 0)
+	fx_2 := alVecRef(cx, 1)
+	if (d > 4) {
+		return nil
+	} else if alEqual(r, qv) {
+		return 1
+	} else if (!alTruthy(xaAirOptLicmVarP(r))) {
+		return nil
+	} else {
+		return xaAirOptLvLinMulOp(xaAirOptLoopDefOp(r, fx_2), xaAirOptLoopDefArgs(r, fx_2), qv, cx, d)
+	}
+}
+
+// Mutual helper for `xa-air-opt-lv-lin-mul` over binary arithmetic/shift ops.
+// local
+func xaAirOptLvLinMulOp(iop any, as any, qv any, cx any, d int64) any {
+	if (!(xaListLen(as) == 2)) {
+		return nil
+	} else {
+		a0 := xaAirOptLvURes(nth(0, as), alVecRef(cx, 3), 0)
+		a1 := xaAirOptLvURes(nth(1, as), alVecRef(cx, 3), 0)
+		c0 := xaAirOptLvI64Const(nth(0, as), cx)
+		c1 := xaAirOptLvI64Const(nth(1, as), cx)
+		if alEqual(iop, "l.mul") {
+			if (alEqual(a0, qv) && numberp(c1)) {
+				return c1
+			} else if (alEqual(a1, qv) && numberp(c0)) {
+				return c0
+			} else {
+				return nil
+			}
+		} else if alEqual(iop, "l.shl") {
+			if (alEqual(a0, qv) && numberp(c1) && (c1 >= 0) && (c1 <= 30)) {
+				return alWrap(alShl(1, c1))
+			} else {
+				return nil
+			}
+		} else if (alEqual(iop, "l.add") || alEqual(iop, "l.sub")) {
+			k0 := xaAirOptLvLinMul(nth(0, as), qv, cx, alWrap((d + 1)))
+			k1 := xaAirOptLvLinMul(nth(1, as), qv, cx, alWrap((d + 1)))
+			if (numberp(k0) && numberp(k1)) {
+				if alEqual(iop, "l.add") {
+					return (k0 + k1)
+				} else {
+					return (k0 - k1)
+				}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Candidate variable leaf inside a `lin-mul` expression `pr`.
+func xaAirOptLvLinMulRoot(pr any, cx any, d int64) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	if ((d > 4) || (!alTruthy(xaAirOptLicmVarP(pr)))) {
+		return nil
+	} else {
+		iop := xaAirOptLoopDefOp(pr, fx_2)
+		as := xaAirOptLoopDefArgs(pr, fx_2)
+		if (alEqual(iop, "l.mul") && (xaListLen(as) == 2)) {
+			return xaAirOptLvURes(
+				nth(func() any { if numberp(xaAirOptLvI64Const(nth(1, as), cx)) { return 0 }; return 1 }(), as),
+				pb,
+				0,
+			)
+		} else if (alEqual(iop, "l.shl") && (xaListLen(as) == 2)) {
+			return xaAirOptLvURes(nth(0, as), pb, 0)
+		} else if ((alEqual(iop, "l.add") || alEqual(iop, "l.sub")) && (xaListLen(as) == 2)) {
+			return xaAirOptLvLinMulRoot(xaAirOptLvURes(nth(0, as), pb, 0), cx, alWrap((d + 1)))
+		} else {
+			return pr
+		}
+	}
+}
+
+// Match 64-bit `trunc_sdiv(x, d)` (`l.sdiv`, `l.mulh` magic multiply, or pow2 shift): returns `(x . d)` or nil.
+func xaAirOptLvMatchSdiv(r any, cx any) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	iop := func() any { if alTruthy(xaAirOptLicmVarP(r)) { return xaAirOptLoopDefOp(r, fx_2) }; return "" }()
+	as := func() any { if alTruthy(xaAirOptLicmVarP(r)) { return xaAirOptLoopDefArgs(r, fx_2) }; return nil }()
+	if (alEqual(iop, "l.sdiv") && (xaListLen(as) == 2)) {
+		d := xaAirOptLvI64Const(nth(1, as), cx)
+		if (numberp(d) && (d >= 2) && (d <= 2147483647)) {
+			return alCons(xaAirOptLvURes(nth(0, as), pb, 0), d)
+		} else {
+			return nil
+		}
+	} else if (alEqual(iop, "l.add") && (xaListLen(as) == 2)) {
+		a0 := xaAirOptLvURes(nth(0, as), pb, 0)
+		a1 := xaAirOptLvURes(nth(1, as), pb, 0)
+		s0 := alAnd(
+			xaAirOptLicmVarP(a0),
+			func() any {
+				return (alEqual(xaAirOptLoopDefOp(a0, fx_2), "l.shr") &&
+					alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(a0, fx_2)), cx), 63))
+			},
+		)
+		s1 := alAnd(
+			xaAirOptLicmVarP(a1),
+			func() any {
+				return (alEqual(xaAirOptLoopDefOp(a1, fx_2), "l.shr") &&
+					alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(a1, fx_2)), cx), 63))
+			},
+		)
+		if alTruthy(s1) {
+			return xaAirOptLvMatchSdivMulh(a0, xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(a1, fx_2)), pb, 0), cx)
+		} else if alTruthy(s0) {
+			return xaAirOptLvMatchSdivMulh(a1, xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(a0, fx_2)), pb, 0), cx)
+		} else {
+			return nil
+		}
+	} else if (alEqual(iop, "l.sar") && (xaListLen(as) == 2)) {
+		k := xaAirOptLvI64Const(nth(1, as), cx)
+		sum := xaAirOptLvURes(nth(0, as), pb, 0)
+		if (numberp(k) &&
+			(k >= 1) &&
+			(k <= 30) &&
+			alTruthy(xaAirOptLicmVarP(sum)) &&
+			alEqual(xaAirOptLoopDefOp(sum, fx_2), "l.add")) {
+			return xaAirOptLvMatchSdivP2(xaAirOptLoopDefArgs(sum, fx_2), k, cx)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Recover and verify constant divisor `d` from the `l.mulh` + opt `l.add x` + opt `l.sar s` half of `trunc_sdiv(x, d)`.
+// local
+func xaAirOptLvMatchSdivMulh(sh any, x any, cx any) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	sop := func() any { if alTruthy(xaAirOptLicmVarP(sh)) { return xaAirOptLoopDefOp(sh, fx_2) }; return "" }()
+	sas := func() any { if alTruthy(xaAirOptLicmVarP(sh)) { return xaAirOptLoopDefArgs(sh, fx_2) }; return nil }()
+	hasS := (alEqual(sop, "l.sar") && (xaListLen(sas) == 2) && numberp(xaAirOptLvI64Const(nth(1, sas), cx)))
+	s := func() any { if alTruthy(hasS) { return xaAirOptLvI64Const(nth(1, sas), cx) }; return 0 }()
+	mid := func() any { if alTruthy(hasS) { return xaAirOptLvURes(nth(0, sas), pb, 0) }; return sh }()
+	mas := func() any { if (alTruthy(xaAirOptLicmVarP(mid)) && alEqual(xaAirOptLoopDefOp(mid, fx_2), "l.add")) { return xaAirOptLoopDefArgs(mid, fx_2) }; return nil }()
+	addX := ((xaListLen(mas) == 2) &&
+		(alEqual(xaAirOptLvURes(nth(0, mas), pb, 0), x) ||
+			alEqual(xaAirOptLvURes(nth(1, mas), pb, 0), x)))
+	mh := func() any {
+		if (!alTruthy(addX)) {
+			return mid
+		} else if alEqual(xaAirOptLvURes(nth(0, mas), pb, 0), x) {
+			return xaAirOptLvURes(nth(1, mas), pb, 0)
+		} else {
+			return xaAirOptLvURes(nth(0, mas), pb, 0)
+		}
+	}()
+	if (!((s >= 0) &&
+		(s <= 62) &&
+		alTruthy(xaAirOptLicmVarP(mh)) &&
+		alEqual(xaAirOptLoopDefOp(mh, fx_2), "l.mulh"))) {
+		return nil
+	} else {
+		ha := xaAirOptLoopDefArgs(mh, fx_2)
+		h0 := xaAirOptLvURes(nth(0, ha), pb, 0)
+		h1 := xaAirOptLvURes(nth(1, ha), pb, 0)
+		ms := func() any {
+			if alEqual(h0, x) {
+				return xaAirOptLvI64Const(h1, cx)
+			} else if alEqual(h1, x) {
+				return xaAirOptLvI64Const(h0, cx)
+			} else {
+				return nil
+			}
+		}()
+		if ((!numberp(ms)) || (!(alEq((ms < 0), addX)))) {
+			return nil
+		} else {
+			mu := func() any { if (ms < 0) { return (ms + alBigInt("18446744073709551616")) }; return ms }()
+			d := func() any { if (mu > 0) { return alDiv((xaAirOptLvPow2(alWrap((64 + s)), 1) + (mu - 1)), mu) }; return 0 }()
+			mg := func() any { if ((d >= 3) && (d <= 2147483647)) { return xaAirOptSdivMagic(d) }; return nil }()
+			if (pairp(mg) && (alHead(mg) == s) && (xaAirOptI64Wrap(alTail(mg)) == ms)) {
+				return alCons(x, d)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Match power-of-2 `trunc_sdiv(x, 2^k)` sign-rounding addend.
+// local
+func xaAirOptLvMatchSdivP2(as any, k int64, cx any) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	a0 := xaAirOptLvURes(nth(0, as), pb, 0)
+	a1 := xaAirOptLvURes(nth(1, as), pb, 0)
+	if alTruthy(xaAirOptLvSdivP2Adj(a1, a0, k, fx_2, pb, cx)) {
+		return alCons(a0, alWrap(alShl(1, k)))
+	} else if alTruthy(xaAirOptLvSdivP2Adj(a0, a1, k, fx_2, pb, cx)) {
+		return alCons(a1, alWrap(alShl(1, k)))
+	} else {
+		return nil
+	}
+}
+
+// True when `adj` is the sign-rounding bias of `trunc_sdiv(x, 2^k)`.
+// local
+func xaAirOptLvSdivP2Adj(adj any, x any, k int64, fx_2 any, pb any, cx any) any {
+	if (!(alTruthy(xaAirOptLicmVarP(adj)) && alEqual(xaAirOptLoopDefOp(adj, fx_2), "l.shr"))) {
+		return nil
+	} else {
+		as := xaAirOptLoopDefArgs(adj, fx_2)
+		sh := xaAirOptLvI64Const(nth(1, as), cx)
+		in := xaAirOptLvURes(nth(0, as), pb, 0)
+		return alOr(
+			((k == 1) && alEqual(sh, 63) && alEqual(in, x)),
+			func() any {
+				return alAnd(
+					(k >= 2),
+					func() any {
+						return alAnd(
+							alEqual(sh, alWrap((64 - k))),
+							func() any {
+								return alAnd(
+									xaAirOptLicmVarP(in),
+									func() any {
+										return (alEqual(xaAirOptLoopDefOp(in, fx_2), "l.sar") &&
+											alEqual(xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(in, fx_2)), pb, 0), x) &&
+											alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(in, fx_2)), cx), 63))
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Match untagged `floor_div(x, d)` = `q_t + ((x - q_t * d) >>s 63)`: returns `(x . d)` or nil.
+func xaAirOptLvMatchFdiv(r any, cx any) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	if (!(alTruthy(xaAirOptLicmVarP(r)) && alEqual(xaAirOptLoopDefOp(r, fx_2), "l.add"))) {
+		return nil
+	} else {
+		as := xaAirOptLoopDefArgs(r, fx_2)
+		a0 := xaAirOptLvURes(nth(0, as), pb, 0)
+		a1 := xaAirOptLvURes(nth(1, as), pb, 0)
+		r1 := xaAirOptLvMatchFdivPair(a0, a1, cx)
+		if alTruthy(r1) {
+			return r1
+		} else {
+			return xaAirOptLvMatchFdivPair(a1, a0, cx)
+		}
+	}
+}
+
+// Helper for `xa-air-opt-lv-match-fdiv` testing `(q_t, adj)` in one order.
+// local
+func xaAirOptLvMatchFdivPair(qt any, adj any, cx any) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	if (!(alTruthy(xaAirOptLicmVarP(adj)) &&
+		alEqual(xaAirOptLoopDefOp(adj, fx_2), "l.sar") &&
+		alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(adj, fx_2)), cx), 63))) {
+		return nil
+	} else {
+		sr := xaAirOptLvMatchSrem(xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(adj, fx_2)), pb, 0), cx)
+		if (pairp(sr) && alEqual(nth(2, sr), qt)) {
+			return alCons(nth(0, sr), nth(1, sr))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Match `floor_mod(x, d)` = `rem + ((rem >>s 63) & d)` or `x - fdiv(x, d) * d`: returns `(x . d)` or nil.
+func xaAirOptLvMatchFmod(r any, tagP any, cx any) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	iop := func() any { if alTruthy(xaAirOptLicmVarP(r)) { return xaAirOptLoopDefOp(r, fx_2) }; return "" }()
+	as := func() any { if alTruthy(xaAirOptLicmVarP(r)) { return xaAirOptLoopDefArgs(r, fx_2) }; return nil }()
+	if ((!alTruthy(tagP)) && alEqual(iop, "l.add") && (xaListLen(as) == 2)) {
+		a0 := xaAirOptLvURes(nth(0, as), pb, 0)
+		a1 := xaAirOptLvURes(nth(1, as), pb, 0)
+		m1 := xaAirOptLvMatchFmodPair(a0, a1, cx)
+		if alTruthy(m1) {
+			return m1
+		} else {
+			return xaAirOptLvMatchFmodPair(a1, a0, cx)
+		}
+	} else if (alEqual(iop, "l.sub") && (xaListLen(as) == 2)) {
+		x := xaAirOptLvURes(nth(0, as), pb, 0)
+		pr := xaAirOptLvURes(nth(1, as), pb, 0)
+		qv0 := xaAirOptLvLinMulRoot(pr, cx, 0)
+		sh3 := alAnd(
+			tagP,
+			func() any {
+				return alAnd(
+					xaAirOptLicmVarP(qv0),
+					func() any {
+						return (alEqual(xaAirOptLoopDefOp(qv0, fx_2), "l.shl") &&
+							alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(qv0, fx_2)), cx), 3))
+					},
+				)
+			},
+		)
+		qv := func() any { if alTruthy(sh3) { return xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(qv0, fx_2)), pb, 0) }; return qv0 }()
+		fd := func() any { if (qv == nil) { return nil }; return xaAirOptLvMatchFdiv(qv, cx) }()
+		xm := alAnd(
+			pairp(fd),
+			func() any {
+				return func() any {
+					if (!alTruthy(tagP)) {
+						return alEqual(alHead(fd), x)
+					} else {
+						return alOr(
+							alAnd(
+								xaAirOptLicmVarP(alHead(fd)),
+								func() any {
+									return (alEqual(xaAirOptLoopDefOp(alHead(fd), fx_2), "l.sar") &&
+										alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(alHead(fd), fx_2)), cx), 3) &&
+										alEqual(xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(alHead(fd), fx_2)), pb, 0), x))
+								},
+							),
+							func() any {
+								return alAnd(
+									xaAirOptLicmVarP(x),
+									func() any {
+										return (alEqual(xaAirOptLoopDefOp(x, fx_2), "l.shl") &&
+											alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(x, fx_2)), cx), 3) &&
+											alEqual(xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(x, fx_2)), pb, 0), alHead(fd)))
+									},
+								)
+							},
+						)
+					}
+				}()
+			},
+		)
+		want := func() any { if pairp(fd) { return func() any { if (alTruthy(tagP) && (!alTruthy(sh3))) { return (8 * alTail(fd)) }; return alTail(fd) }() }; return nil }()
+		if (alTruthy(xm) && alEqual(xaAirOptLvLinMul(pr, qv0, cx, 0), want)) {
+			return alCons(x, alTail(fd))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Helper for `xa-air-opt-lv-match-fmod` testing `(rem, (rem >>s 63) & d)` in one order.
+// local
+func xaAirOptLvMatchFmodPair(rem any, adj any, cx any) any {
+	fx_2 := alVecRef(cx, 1)
+	pb := alVecRef(cx, 3)
+	if (!(alTruthy(xaAirOptLicmVarP(adj)) && alEqual(xaAirOptLoopDefOp(adj, fx_2), "l.and"))) {
+		return nil
+	} else {
+		aa := xaAirOptLoopDefArgs(adj, fx_2)
+		sr := xaAirOptLvMatchSrem(rem, cx)
+		d := func() any { if pairp(sr) { return nth(1, sr) }; return nil }()
+		a0 := xaAirOptLvURes(nth(0, aa), pb, 0)
+		a1 := xaAirOptLvURes(nth(1, aa), pb, 0)
+		sgn := func() any {
+			if (numberp(d) && alEqual(xaAirOptLvI64Const(a1, cx), d)) {
+				return a0
+			} else if (numberp(d) && alEqual(xaAirOptLvI64Const(a0, cx), d)) {
+				return a1
+			} else {
+				return nil
+			}
+		}()
+		if ((!(sgn == nil)) &&
+			alTruthy(xaAirOptLicmVarP(sgn)) &&
+			alEqual(xaAirOptLoopDefOp(sgn, fx_2), "l.sar") &&
+			alEqual(xaAirOptLvURes(nth(0, xaAirOptLoopDefArgs(sgn, fx_2)), pb, 0), rem) &&
+			alEqual(xaAirOptLvI64Const(nth(1, xaAirOptLoopDefArgs(sgn, fx_2)), cx), 63)) {
+			return alCons(nth(0, sr), d)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Unwrap any nested `'idg` wrappers to get the inner node.
+func xaAirOptLvI32Unwrap(nd any) any {
+	if (pairp(nd) && alEq(alHead(nd), alSym("idg"))) {
+		return xaAirOptLvI32Unwrap(nth(2, nd))
+	} else {
+		return nd
+	}
+}
+
+// Interval `(lo . hi)` of `nd` from `ivmap` (falling back to `[-2^31, 2^31-1]`).
+func xaAirOptLvI32GetIv(nd any, ivmap any) any {
+	if (pairp(nd) && alEq(alHead(nd), alSym("ic"))) {
+		return alCons(nth(1, nd), nth(1, nd))
+	} else if (pairp(nd) && alEq(alHead(nd), alSym("idg")) && (!(ivmap == nil)) && alHas(ivmap, nth(1, nd))) {
+		return alGet(ivmap, nth(1, nd))
+	} else if ((!(ivmap == nil)) && alHas(ivmap, alCat("iv:", alStr(nd)))) {
+		return alGet(ivmap, alCat("iv:", alStr(nd)))
+	} else {
+		return alCons(-2147483648, 2147483647)
+	}
+}
+
+// Deduplicated trace load names in order from load leaves `ls`.
+func xaAirOptLvI32Lnames(ls any, acc any, seen any) any {
+	if (ls == nil) {
+		return reverse(acc)
+	} else if alHas(seen, nth(8, alHead(ls))) {
+		return xaAirOptLvI32Lnames(alTail(ls), acc, seen)
+	} else {
+		return xaAirOptLvI32Lnames(
+			alTail(ls),
+			alCons(nth(8, alHead(ls)), acc),
+			alPut(seen, nth(8, alHead(ls)), true),
+		)
+	}
+}
+
+// Emit small-range unsigned `floor(x / d)` via `(x * M) >>> k` when exact for `[0, hi]`, else nil.
+func xaAirOptLvSvSmallDiv(vx any, hi any, d any, ks any, vty any, ms any, fx_2 any) any {
+	if (ks == nil) {
+		return nil
+	} else {
+		k := alHead(ks)
+		p2 := alWrap(alShl(1, k))
+		m := alDiv((p2 + (d - 1)), d)
+		rem := ((m * d) - p2)
+		if (((hi * m) < 4294967296) && ((hi * rem) < p2)) {
+			cm := xaAirOptLvSvIc(m, vty, ms, fx_2)
+			pr := xaAirOptLoopEmit(alTail(cm), "lv_dm", vty, "v.mul", []any{vx, alHead(cm)}, fx_2)
+			return xaAirOptLoopEmit(
+				alTail(pr),
+				"lv_ds",
+				vty,
+				"v.shr",
+				[]any{alHead(pr), []any{alSym("imm-i"), k}},
+				fx_2,
+			)
+		} else {
+			return xaAirOptLvSvSmallDiv(vx, hi, d, alTail(ks), vty, ms, fx_2)
 		}
 	}
 }

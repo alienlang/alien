@@ -629,7 +629,7 @@ private fun xaBeX64ExtU16PairLoop(xs: Any?, ltM: Any?, acc: Any?): Any? {
 private fun xaBeX64ExtDefMask(ins: Any?): Any? {
     val op = ins.first
     when (op) {
-        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 18L, 20L, 21L, 22L, 28L, 263L, 39L, 41L, 43L, 45L, 50L, 51L, 71L, 75L, 136L, 142L, 144L, 186L, 188L, 190L, 191L, 267L, 210L, 211L, 248L, 268L, 269L, 270L -> {
+        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 18L, 20L, 21L, 22L, 28L, 263L, 39L, 41L, 43L, 45L, 50L, 51L, 71L, 75L, 136L, 142L, 144L, 186L, 188L, 190L, 191L, 267L, 210L, 211L, 248L, 268L, 269L, 270L, 273L, 274L, 275L, 276L -> {
             return 0L
         }
         17L -> {
@@ -5527,7 +5527,7 @@ fun xaBeX64ChkAvx2IntOk(op: Any?, ins: Any?): Any? {
                 256L, 259L, 260L, 271L, 272L -> {
                     3L
                 }
-                257L, 270L -> {
+                257L, 270L, 276L -> {
                     5L
                 }
                 else -> {
@@ -5539,10 +5539,10 @@ fun xaBeX64ChkAvx2IntOk(op: Any?, ins: Any?): Any? {
         (xaBeX64ChkRegP(nth(2L, ins))) != null &&
         (run {
             when (op) {
-                249L, 250L, 251L, 252L, 264L, 268L, 269L -> {
+                249L, 250L, 251L, 252L, 264L, 268L, 269L, 273L -> {
                     xaBeX64ChkRegP(nth(3L, ins))
                 }
-                253L, 254L, 255L, 265L -> {
+                253L, 254L, 255L, 265L, 274L, 275L -> {
                     (numberp(nth(3L, ins)) && !(f64p(nth(3L, ins))) && nth(3L, ins) >= 0L && nth(3L, ins) <= 255L)
                 }
                 257L -> {
@@ -5560,6 +5560,13 @@ fun xaBeX64ChkAvx2IntOk(op: Any?, ins: Any?): Any? {
                         !(f64p(nth(4L, ins))) &&
                         nth(4L, ins) >= 0L &&
                         nth(4L, ins) <= 31L)
+                }
+                276L -> {
+                    ((xaBeX64ChkRegP(nth(3L, ins))) != null &&
+                        numberp(nth(4L, ins)) &&
+                        !(f64p(nth(4L, ins))) &&
+                        nth(4L, ins) >= 0L &&
+                        nth(4L, ins) <= 255L)
                 }
                 else -> {
                     true

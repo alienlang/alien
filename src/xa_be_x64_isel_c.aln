@@ -1104,6 +1104,8 @@
        (xa-be-x64-emit-f16 ins d0-xloc loc-map vmap fr data-map st))
       ((equal opstr "v.fma")
        (xa-be-x64-emit-v-fma ins d0-xloc args valtbl loc-map vmap fr data-map st))
+      ((or (equal opstr "v.umulhs") (equal opstr "v.shr") (equal opstr "v.shl"))
+       (xa-be-x64-emit-v-i32-ext opstr d0-xloc d0-ty args loc-map vmap fr data-map st))
       ((equal opstr "v.movemask")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (src-op (if has-ty (nth 1 args) (car args))))

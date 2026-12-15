@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -605,6 +605,21 @@ function xaAirOptLvUChk(c, pb, fx) {
     return [sym("r32-hi"), xaAirOptLvURes(nth(0n, ca), pb, 0n)];
   } else if ((al_equal(cop, "l.ule") && al_equal(nth(1n, ca), [sym("imm-i"), 255n]))) {
     return [sym("r8"), xaAirOptLvURes(nth(0n, ca), pb, 0n)];
+  } else if ((al_equal(cop, "l.eq") &&
+    al_equal(wop, "l.sext") &&
+    (xaListLen(wa) === 2n) &&
+    al_equal(xaAirOptLoopDefOp(nth(1n, wa), fx), "l.trunc") &&
+    al_truthy((() => {
+      const ta = xaAirOptLoopDefArgs(nth(1n, wa), fx);
+      return (
+        al_bool((xaListLen(ta) === 2n)) &&
+        (
+          al_equal(nth(0n, ta), [sym("imm-type"), "i32"]) &&
+          al_equal(xaAirOptLvURes(nth(1n, ta), pb, 0n), xaAirOptLvURes(nth(1n, ca), pb, 0n))
+        )
+      );
+    })()))) {
+    return [sym("r32-eq"), xaAirOptLvURes(nth(1n, ca), pb, 0n)];
   } else if ((!(al_equal(cop, "l.ne")))) {
     return null;
   } else if ((al_equal(nth(1n, ca), [sym("imm-i"), 0n]) &&
@@ -1326,20 +1341,28 @@ function xaAirOptLvURscChks(scs, isU8, cx, ms, conds, seen) {
   }
 }
 
-/**
- * Hoist or statically discharge every `'r32-lo`/`'r32-hi`/`'r8` value-range check in `chks` (SLP plans only): returns
- * `(conds . ms)` or nil.
- */
+/** Hoist or statically discharge every `'r32-lo`/`'r32-hi`/`'r32-eq`/`'r8` value-range check in `chks` (SLP plans only). */
 // local
-function xaAirOptLvURchks(chks, cx, lds, slpP, ms, conds, seen) {
+function xaAirOptLvURchks(chks, cx, lds, plan, ms, conds, seen) {
   if ((chks === null)) {
     return cons(conds, ms);
   } else {
     const ck = head(chks);
     const k = head(ck);
-    if ((!(al_eq(k, sym("r32-lo")) || al_eq(k, sym("r32-hi")) || al_eq(k, sym("r8"))))) {
-      return xaAirOptLvURchks(tail(chks), cx, lds, slpP, ms, conds, seen);
-    } else if ((!al_truthy(slpP))) {
+    if ((!(al_eq(k, sym("r32-lo")) ||
+      al_eq(k, sym("r32-hi")) ||
+      al_eq(k, sym("r32-eq")) ||
+      al_eq(k, sym("r8"))))) {
+      return xaAirOptLvURchks(tail(chks), cx, lds, plan, ms, conds, seen);
+    } else if ((plan === null)) {
+      return null;
+    } else if (((!(al_eq(k, sym("r8")))) &&
+      vecp(plan) &&
+      al_equal(al_vec_ref(plan, 0n), "i32") &&
+      (!(al_vec_ref(plan, 7n) === null)) &&
+      al_truthy(xaAirOptLvI32StValP(nth(1n, ck), al_vec_ref(plan, 2n), cx)))) {
+      return xaAirOptLvURchks(tail(chks), cx, lds, plan, ms, conds, seen);
+    } else if (al_eq(k, sym("r32-eq"))) {
       return null;
     } else {
       const isU8 = al_eq(k, sym("r8"));
@@ -1351,7 +1374,7 @@ function xaAirOptLvURchks(chks, cx, lds, slpP, ms, conds, seen) {
         if ((rc === null)) {
           return null;
         } else {
-          return xaAirOptLvURchks(tail(chks), cx, lds, slpP, tail(rc), head(rc), seen);
+          return xaAirOptLvURchks(tail(chks), cx, lds, plan, tail(rc), head(rc), seen);
         }
       }
     }
@@ -1359,9 +1382,9 @@ function xaAirOptLvURchks(chks, cx, lds, slpP, ms, conds, seen) {
 }
 
 /** Hoists every recorded check of a trace into dispatch conditions. */
-function xaAirOptLvUHoist(chks, cx, x0, xl, ms, lds, slpP) {
+function xaAirOptLvUHoist(chks, cx, x0, xl, ms, lds, plan) {
   const hw = xaAirOptLvUWchks(chks, cx, ms, null, new Map());
-  const hr = ((hw === null) ? null : xaAirOptLvURchks(chks, cx, lds, slpP, tail(hw), head(hw), new Map()));
+  const hr = ((hw === null) ? null : xaAirOptLvURchks(chks, cx, lds, plan, tail(hw), head(hw), new Map()));
   const gk = ((hr === null) ? null : xaAirOptLvUBgroups(chks, cx, new Map(), null));
   const hb = (
     (hr === null)
@@ -1786,7 +1809,16 @@ function xaAirOptLvVtInt(a, cx, ety, lds) {
         : null
     );
     const v0 = (al_truthy(sarP) ? nth(0n, xaAirOptLoopDefArgs(ta, fx)) : ta);
-    return xaAirOptLvVtSubint(v0, isU8, sarP, null, cx, lds, 0n);
+    if (al_truthy(isU8)) {
+      return xaAirOptLvVtSubint(v0, true, sarP, null, cx, lds, 0n);
+    } else {
+      const ri = xaAirOptLvVtI32(v0, sarP, cx, lds, new Map(), 0n);
+      if (al_truthy(ri)) {
+        return head(ri);
+      } else {
+        return null;
+      }
+    }
   } else if (al_truthy(xaAirOptLvVtInvP(r, cx))) {
     return [sym("i"), r];
   } else {
@@ -1907,11 +1939,11 @@ function xaAirOptLvVtEq(wl, l, eb) {
   if ((wl === null)) {
     return true;
   } else {
-    const x = head(head(wl));
-    const y = tail(head(wl));
+    const x = xaAirOptLvI32Unwrap(head(head(wl)));
+    const y = xaAirOptLvI32Unwrap(tail(head(wl)));
     if (((x === null) || (y === null) || (!(al_eq(head(x), head(y)))))) {
       return null;
-    } else if (al_truthy(xaAirOptLvVtInvNodeP(x))) {
+    } else if ((al_truthy(xaAirOptLvVtInvNodeP(x)) || al_eq(head(x), sym("ic")))) {
       if (al_equal(x, y)) {
         return xaAirOptLvVtEq(tail(wl), l, eb);
       } else {
@@ -1933,6 +1965,24 @@ function xaAirOptLvVtEq(wl, l, eb) {
       } else {
         return null;
       }
+    } else if ((al_eq(head(x), sym("ish")) || al_eq(head(x), sym("idv")))) {
+      if ((al_equal(nth(1n, x), nth(1n, y)) && al_equal(nth(3n, x), nth(3n, y)))) {
+        return xaAirOptLvVtEq(cons(cons(nth(2n, x), nth(2n, y)), tail(wl)), l, eb);
+      } else {
+        return null;
+      }
+    } else if (al_eq(head(x), sym("isl"))) {
+      if (al_eq(nth(1n, x), nth(1n, y))) {
+        return xaAirOptLvVtEq(cons(
+          cons(nth(2n, x), nth(2n, y)),
+          cons(
+            cons(nth(3n, x), nth(3n, y)),
+            cons(cons(nth(4n, x), nth(4n, y)), cons(cons(nth(5n, x), nth(5n, y)), tail(wl)))
+          )
+        ), l, eb);
+      } else {
+        return null;
+      }
     } else if (al_eq(head(x), sym("u"))) {
       if (al_equal(nth(1n, x), nth(1n, y))) {
         return xaAirOptLvVtEq(cons(cons(nth(2n, x), nth(2n, y)), tail(wl)), l, eb);
@@ -1945,23 +1995,41 @@ function xaAirOptLvVtEq(wl, l, eb) {
   }
 }
 
-/**
- * Load leaves ('l ...) and invariant leaves of the value trees in worklist `wl` (a unary node's missing second child
- * is nil and skipped): returns (loads . invs).
- */
+/** Load leaves ('l ...) and invariant leaves of the value trees/DAGs in worklist `wl`: returns (loads . invs). */
 function xaAirOptLvVtLeaves(wl, lds, invs) {
+  return xaAirOptLvVtLeavesGo(wl, lds, invs, new Map());
+}
+
+/** Worklist helper for `xa-air-opt-lv-vt-leaves` memoizing visited `'idg` DAG keys in `seen`. */
+// local
+function xaAirOptLvVtLeavesGo(wl, lds, invs, seen) {
   if ((wl === null)) {
     return cons(lds, invs);
   } else if ((head(wl) === null)) {
-    return xaAirOptLvVtLeaves(tail(wl), lds, invs);
-  } else if (al_eq(head(head(wl)), sym("l"))) {
-    return xaAirOptLvVtLeaves(tail(wl), cons(head(wl), lds), invs);
-  } else if (al_truthy(xaAirOptLvVtInvNodeP(head(wl)))) {
-    return xaAirOptLvVtLeaves(tail(wl), lds, cons(xaAirOptLvVtInvKey(head(wl)), invs));
-  } else if (al_eq(head(head(wl)), sym("f"))) {
-    return xaAirOptLvVtLeaves(append(tail(tail(head(wl))), tail(wl)), lds, invs);
+    return xaAirOptLvVtLeavesGo(tail(wl), lds, invs, seen);
   } else {
-    return xaAirOptLvVtLeaves(cons(nth(2n, head(wl)), cons(nth(3n, head(wl)), tail(wl))), lds, invs);
+    const x = head(wl);
+    if (al_eq(head(x), sym("ic"))) {
+      return xaAirOptLvVtLeavesGo(tail(wl), lds, invs, seen);
+    } else if (al_eq(head(x), sym("idg"))) {
+      if (seen.has(nth(1n, x))) {
+        return xaAirOptLvVtLeavesGo(tail(wl), lds, invs, seen);
+      } else {
+        return xaAirOptLvVtLeavesGo(cons(nth(2n, x), tail(wl)), lds, invs, mapPut(seen, nth(1n, x), true));
+      }
+    } else if (al_eq(head(x), sym("l"))) {
+      return xaAirOptLvVtLeavesGo(tail(wl), cons(x, lds), invs, seen);
+    } else if (al_truthy(xaAirOptLvVtInvNodeP(x))) {
+      return xaAirOptLvVtLeavesGo(tail(wl), lds, cons(xaAirOptLvVtInvKey(x), invs), seen);
+    } else if ((al_eq(head(x), sym("ish")) || al_eq(head(x), sym("idv")))) {
+      return xaAirOptLvVtLeavesGo(cons(nth(2n, x), tail(wl)), lds, invs, seen);
+    } else if (al_eq(head(x), sym("isl"))) {
+      return xaAirOptLvVtLeavesGo(append(tail(tail(x)), tail(wl)), lds, invs, seen);
+    } else if (al_eq(head(x), sym("f"))) {
+      return xaAirOptLvVtLeavesGo(append(tail(tail(x)), tail(wl)), lds, invs, seen);
+    } else {
+      return xaAirOptLvVtLeavesGo(cons(nth(2n, x), cons(nth(3n, x), tail(wl))), lds, invs, seen);
+    }
   }
 }
 
@@ -2221,7 +2289,7 @@ function xaAirOptLvNnScan(wl, acc) {
   }
 }
 
-/** Plan #(ety u groups pairs invs mode nn) of the lane groups `gs` (nil on failure) whose load leaves pass the alias. */
+/** Plan #(ety u groups pairs invs mode nn imeta) of the lane groups `gs` (nil on failure) whose load leaves pass alias. */
 /** @param {bigint} u @param {bigint} c */
 function xaAirOptLvMsPlan(gs, ety, u, mode, cx, c, chk, lds) {
   const eb = xaAirOptLvEb(ety);
@@ -2234,7 +2302,15 @@ function xaAirOptLvMsPlan(gs, ety, u, mode, cx, c, chk, lds) {
       ? null
       : xaAirOptLvMsAlias(head(lv), gs, mode, cx, c, u, eb, vf, chk, new Map(), gp)
   );
-  if (((al === null) || (!(al_len(head(al)) === al_len(lds))))) {
+  const imeta = (
+    ((!(al === null)) && al_equal(ety, "i32"))
+      ? xaAirOptLvI32Meta(ts, [2147483648n, 1073741824n, 4194304n, 32768n, 1024n], head(lv))
+      : null
+  );
+  if (((al === null) ||
+    (!(al_len(head(al)) === al_len(lds))) ||
+    (al_equal(ety, "i32") &&
+      ((imeta === null) || ((!(al_eq(mode, sym("s")))) && (nth(0n, imeta) < 2147483648n)))))) {
     return null;
   } else {
     return [
@@ -2244,7 +2320,8 @@ function xaAirOptLvMsPlan(gs, ety, u, mode, cx, c, chk, lds) {
       tail(al),
       tail(lv),
       mode,
-      ((al_equal(ety, "f64") || al_equal(ety, "f32")) ? xaAirOptLvNnScan(ts, null) : null)
+      ((al_equal(ety, "f64") || al_equal(ety, "f32")) ? xaAirOptLvNnScan(ts, null) : null),
+      imeta
     ];
   }
 }
@@ -2545,15 +2622,19 @@ function xaAirOptLvSvCommP(a, vop, cx, bm, vty) {
 }
 
 /**
- * Emit vector value directly from a parsed `f32`/`i32`/`i8` value tree `node`, memoizing trace loads by load name in
- * `ms[2]` so multi-store bodies share loads across stores. Returns `(opnd . ms)` or nil.
+ * Emit vector value directly from a parsed `f32`/`i32`/`i8` value tree/DAG `node`, memoizing loads and `'idg` nodes
+ * in `ms[2]` so multi-store bodies share subexpressions across stores. Returns `(opnd . ms)` or nil.
  */
 // local
 /** @param {bigint} d */
 function xaAirOptLvSvTree(node, cx, env, bm, lds, vty, ms, d) {
   const fx = al_vec_ref(cx, 1n);
-  if (((node === null) || (d > 12n))) {
+  if (((node === null) || (d > 48n))) {
     return null;
+  } else if (al_eq(head(node), sym("ic"))) {
+    return xaAirOptLvSvIc(nth(1n, node), vty, ms, fx);
+  } else if (al_eq(head(node), sym("idg"))) {
+    return xaAirOptLvSvTreeOp(node, cx, env, bm, lds, vty, ms, d);
   } else if (al_truthy(xaAirOptLvVtInvNodeP(node))) {
     const key = al_str(xaAirOptLvVtInvKey(node));
     if (bm.has(key)) {
@@ -2577,6 +2658,10 @@ function xaAirOptLvSvTree(node, cx, env, bm, lds, vty, ms, d) {
         [al_vec_ref(tail(e), 0n), al_vec_ref(tail(e), 1n), mapPut(al_vec_ref(tail(e), 2n), lnm, head(e))]
       );
     }
+  } else if ((al_eq(head(node), sym("idv")) ||
+    al_eq(head(node), sym("ish")) ||
+    al_eq(head(node), sym("isl")))) {
+    return xaAirOptLvSvI32Ext(node, cx, env, bm, lds, vty, ms, d);
   } else if ((al_eq(head(node), sym("f")) || al_eq(head(node), sym("o")))) {
     return xaAirOptLvSvTreeOp(node, cx, env, bm, lds, vty, ms, d);
   } else {
@@ -2584,12 +2669,27 @@ function xaAirOptLvSvTree(node, cx, env, bm, lds, vty, ms, d) {
   }
 }
 
-/** Mutual helper for `'f` and `'o` nodes of `xa-air-opt-lv-sv-tree` (keeps `sv-tree` free of non-tail self-recursion). */
+/** Mutual helper for `'idg`, `'f`, and `'o` nodes of `xa-air-opt-lv-sv-tree` (zero non-tail self-recursion). */
 // local
 /** @param {bigint} d */
 function xaAirOptLvSvTreeOp(node, cx, env, bm, lds, vty, ms, d) {
   const fx = al_vec_ref(cx, 1n);
-  if (al_eq(head(node), sym("f"))) {
+  if (al_eq(head(node), sym("idg"))) {
+    const k = nth(1n, node);
+    if ((al_vec_ref(ms, 2n)).has(k)) {
+      return cons(((al_vec_ref(ms, 2n)).get(k) ?? null), ms);
+    } else {
+      const r = xaAirOptLvSvTree(nth(2n, node), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+      if ((r === null)) {
+        return null;
+      } else {
+        return cons(
+          head(r),
+          [al_vec_ref(tail(r), 0n), al_vec_ref(tail(r), 1n), mapPut(al_vec_ref(tail(r), 2n), k, head(r))]
+        );
+      }
+    }
+  } else if (al_eq(head(node), sym("f"))) {
     const rx = xaAirOptLvSvTree(nth(2n, node), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
     const ry = (
       al_truthy(rx)
@@ -2606,6 +2706,9 @@ function xaAirOptLvSvTreeOp(node, cx, env, bm, lds, vty, ms, d) {
     } else {
       return null;
     }
+  } else if ((al_equal(nth(1n, vty), "i32") &&
+    (al_equal(nth(1n, node), "v.sub") || al_equal(nth(1n, node), "v.add")))) {
+    return xaAirOptLvSvI32Addsub(al_equal(nth(1n, node), "v.sub"), nth(2n, node), nth(3n, node), cx, env, bm, lds, vty, ms, d);
   } else {
     const vop = nth(1n, node);
     const nx = nth(2n, node);
@@ -2715,7 +2818,7 @@ function xaAirOptLvSlpKeep(items, dropped, acc) {
  * operand): returns `(list scalar-op conds ms nn-p)` or nil.
  */
 // local
-function xaAirOptLvSlpInvOne(inv, cx, ms, conds) {
+function xaAirOptLvSlpInvOne(inv, cx, ms, conds, bm) {
   const fx = al_vec_ref(cx, 1n);
   const tag = (pairp(inv) ? head(inv) : null);
   if (al_eq(tag, sym("if32-nz"))) {
@@ -2774,8 +2877,9 @@ function xaAirOptLvSlpInvOne(inv, cx, ms, conds) {
         const cu = xaAirOptLoopEmit(tail(su), "lv_s8", "b1", "l.ult", [head(su), [sym("imm-i"), 256n]], fx);
         return [head(su), cons(head(cu), cs0), tail(cu), null];
       } else {
-        const c1 = xaAirOptLoopEmit(tail(su), "lv_s1", "b1", "l.ge", [head(su), [sym("imm-i"), -2147483648n]], fx);
-        const c2 = xaAirOptLoopEmit(tail(c1), "lv_s2", "b1", "l.le", [head(su), [sym("imm-i"), 2147483647n]], fx);
+        const b = ((bm.has("i32b") && numberp((bm.get("i32b") ?? null))) ? (bm.get("i32b") ?? null) : 2147483648n);
+        const c1 = xaAirOptLoopEmit(tail(su), "lv_s1", "b1", "l.ge", [head(su), [sym("imm-i"), (0n - b)]], fx);
+        const c2 = xaAirOptLoopEmit(tail(c1), "lv_s2", "b1", "l.le", [head(su), [sym("imm-i"), (b - 1n)]], fx);
         return [head(su), cons(head(c2), cons(head(c1), cs0)), tail(c2), null];
       }
     }
@@ -2797,7 +2901,7 @@ function xaAirOptLvSlpInvPrep(invs, cx, ms, conds, scmap, bm) {
   } else if (scmap.has(al_str(head(invs)))) {
     return xaAirOptLvSlpInvPrep(tail(invs), cx, ms, conds, scmap, bm);
   } else {
-    const r = xaAirOptLvSlpInvOne(head(invs), cx, ms, conds);
+    const r = xaAirOptLvSlpInvOne(head(invs), cx, ms, conds, bm);
     if ((r === null)) {
       return null;
     } else {
@@ -2946,7 +3050,8 @@ function xaAirOptLvSlpPre(pairs, invs, nn, cx, vty, x0, ms, conds, bm) {
 /** Sub-group vector values (sub-group index k from 0, w = the lane count of `vty`) of every lane group of the plan. */
 /** @param {bigint} k */
 function xaAirOptLvSlpGroups(plan, k, cx, env, bm, lds, vty, ms, acc) {
-  const r = xaAirOptLvSlpGk(al_vec_ref(plan, 2n), k, cx, env, bm, lds, vty, [al_vec_ref(ms, 0n), al_vec_ref(ms, 1n), new Map()], acc, null);
+  const m0 = ((k === 0n) ? al_vec_ref(ms, 2n) : new Map());
+  const r = xaAirOptLvSlpGk(al_vec_ref(plan, 2n), k, cx, env, bm, lds, vty, [al_vec_ref(ms, 0n), al_vec_ref(ms, 1n), m0], acc, null);
   if ((r === null)) {
     return null;
   } else if (al_truthy(nth(2n, r))) {
@@ -3082,46 +3187,116 @@ function xaAirOptLvUFold(its, adds, acc) {
   }
 }
 
-/** Vector-loop body block. */
+/**
+ * Vector-loop body block (plus optional guarded store block `vb-st` when an `i32` DAG needs a per-chunk input bound).
+ * Returns `(list vb taken vb-st)` or nil.
+ */
 /** @param {bigint} w */
-function xaAirOptLvUBody(vbNm, vh, wc, plan, cx, bm, iv, w) {
+function xaAirOptLvUBody(vbNm, vh, wc, plan, cx, bm, iv, w, vzNm) {
   const fx = al_vec_ref(cx, 1n);
-  const ms = (
-    (plan === null)
-      ? null
-      : xaAirOptLvSlpGroups(plan, 0n, cx, al_vec_ref(wc, 0n), bm, al_vec_ref(wc, 3n), [sym("vec"), al_vec_ref(plan, 0n), w], [xaAirOptLvSlpKeep(reverse(al_vec_ref(wc, 2n)), new Map(), null), al_vec_ref(wc, 6n), new Map()], null)
+  const imeta = ((plan === null) ? null : al_vec_ref(plan, 7n));
+  const bm1 = ((imeta === null) ? bm : mapPut(bm, "ivmap", nth(1n, imeta)));
+  const vty = ((plan === null) ? null : [sym("vec"), al_vec_ref(plan, 0n), w]);
+  const needG = (
+    al_bool((!(imeta === null))) &&
+    (al_bool((nth(0n, imeta) < 2147483648n)) && pairp(nth(2n, imeta)))
   );
-  const sv = (
-    al_bool((!(ms === null))) &&
-    (al_eq(al_vec_ref(plan, 5n), sym("s")) || al_eq(al_vec_ref(plan, 5n), sym("s2")))
-  );
-  const in_ = (al_truthy(sv) ? xaAirOptLvStepIv(nth(4n, vh), iv, al_vec_ref(plan, 1n), ms, fx) : null);
-  const ms2 = (al_truthy(sv) ? tail(in_) : ms);
-  const args = (
-    al_truthy(sv)
-      ? xaAirOptLFmmPut(nth(2n, vh), al_vec_ref(iv, 0n), head(in_), 0n, null)
-      : al_vec_ref(wc, 9n)
-  );
-  const term = xaAirOptLoopJump([sym("blk-ref"), nth(1n, vh), args]);
+  const keep0 = ((plan === null) ? null : xaAirOptLvSlpKeep(reverse(al_vec_ref(wc, 2n)), new Map(), null));
   if ((plan === null)) {
-    return cons(
-      xaAirMkBlk(-1n, vbNm, null, xaAirListToVec(xaAirOptLvUItems(al_vec_ref(wc, 2n), null)), term, null),
-      al_vec_ref(wc, 6n)
-    );
-  } else if ((ms2 === null)) {
-    return null;
-  } else {
-    return cons(
+    return [
       xaAirMkBlk(
         -1n,
         vbNm,
         null,
-        xaAirListToVec(xaAirOptLvUSink(reverse(al_vec_ref(ms2, 0n)), args)),
-        term,
+        xaAirListToVec(xaAirOptLvUItems(al_vec_ref(wc, 2n), null)),
+        xaAirOptLoopJump([sym("blk-ref"), nth(1n, vh), al_vec_ref(wc, 9n)]),
         null
       ),
-      al_vec_ref(ms2, 1n)
+      al_vec_ref(wc, 6n),
+      null
+    ];
+  } else if (al_truthy(needG)) {
+    const stNm = xaAirOptLoopFreshBlk(vbNm, "_st", 0n, al_vec_ref(fx, 1n), al_vec_ref(wc, 6n));
+    const gl = xaAirOptLvI32GuardLoads(
+      nth(2n, imeta),
+      nth(0n, imeta),
+      cx,
+      al_vec_ref(wc, 0n),
+      al_vec_ref(wc, 3n),
+      vty,
+      [keep0, mapPut(al_vec_ref(wc, 6n), stNm, true), new Map()],
+      null
     );
+    const mm = xaAirOptLoopEmit(
+      nth(1n, gl),
+      "lv_gm",
+      "i64",
+      "v.movemask",
+      [[sym("imm-type"), vty], nth(0n, gl)],
+      fx
+    );
+    const ok = xaAirOptLoopEmit(tail(mm), "lv_gk", "b1", "l.eq", [head(mm), [sym("imm-i"), 0n]], fx);
+    const fref = (
+      (vzNm === null)
+        ? [sym("blk-ref"), al_vec_ref(al_vec_ref(cx, 0n), 5n), nth(2n, vh)]
+        : [sym("blk-ref"), vzNm, null]
+    );
+    const vbChk = xaAirMkBlk(
+      -1n,
+      vbNm,
+      null,
+      xaAirListToVec(reverse(al_vec_ref(tail(ok), 0n))),
+      xaAirMkTerm("br", [head(ok), [sym("blk-ref"), stNm, null], fref], null, null),
+      null
+    );
+    const ms = xaAirOptLvSlpGroups(plan, 0n, cx, al_vec_ref(wc, 0n), bm1, al_vec_ref(wc, 3n), vty, [null, al_vec_ref(tail(ok), 1n), al_vec_ref(tail(ok), 2n)], null);
+    const in_ = ((ms === null) ? null : xaAirOptLvStepIv(nth(4n, vh), iv, al_vec_ref(plan, 1n), ms, fx));
+    const args = ((in_ === null) ? null : xaAirOptLFmmPut(nth(2n, vh), al_vec_ref(iv, 0n), head(in_), 0n, null));
+    if ((in_ === null)) {
+      return null;
+    } else {
+      return [
+        vbChk,
+        al_vec_ref(tail(in_), 1n),
+        xaAirMkBlk(
+          -1n,
+          stNm,
+          null,
+          xaAirListToVec(xaAirOptLvUSink(reverse(al_vec_ref(tail(in_), 0n)), args)),
+          xaAirOptLoopJump([sym("blk-ref"), nth(1n, vh), args]),
+          null
+        )
+      ];
+    }
+  } else {
+    const ms = xaAirOptLvSlpGroups(plan, 0n, cx, al_vec_ref(wc, 0n), bm1, al_vec_ref(wc, 3n), vty, [keep0, al_vec_ref(wc, 6n), new Map()], null);
+    const sv = (
+      al_bool((!(ms === null))) &&
+      (al_eq(al_vec_ref(plan, 5n), sym("s")) || al_eq(al_vec_ref(plan, 5n), sym("s2")))
+    );
+    const in_ = (al_truthy(sv) ? xaAirOptLvStepIv(nth(4n, vh), iv, al_vec_ref(plan, 1n), ms, fx) : null);
+    const ms2 = (al_truthy(sv) ? tail(in_) : ms);
+    const args = (
+      al_truthy(sv)
+        ? xaAirOptLFmmPut(nth(2n, vh), al_vec_ref(iv, 0n), head(in_), 0n, null)
+        : al_vec_ref(wc, 9n)
+    );
+    if ((ms2 === null)) {
+      return null;
+    } else {
+      return [
+        xaAirMkBlk(
+          -1n,
+          vbNm,
+          null,
+          xaAirListToVec(xaAirOptLvUSink(reverse(al_vec_ref(ms2, 0n)), args)),
+          xaAirOptLoopJump([sym("blk-ref"), nth(1n, vh), args]),
+          null
+        ),
+        al_vec_ref(ms2, 1n),
+        null
+      ];
+    }
   }
 }
 
@@ -3302,7 +3477,7 @@ function xaAirOptLvURsel(ns, rm, c, hps, ms, fx, env, args) {
  * the trace checks hoisted into D2 over IV bits [X0, XL + span]. Returns (list d1 hb), hb = (conds . ms), or nil.
  */
 /** @param {bigint} m */
-function xaAirOptLvUPfx(fx, iv, dk, cx, wa, slpP, m) {
+function xaAirOptLvUPfx(fx, iv, dk, cx, wa, plan, m) {
   const d1 = xaAirOptLvUD1(iv, dk, cx, fx, m);
   const ms1 = ((d1 === null) ? null : nth(3n, d1));
   const xs = ((d1 === null) ? null : ((al_vec_ref(iv, 13n) === 0n) ? cons(nth(1n, d1), [null, al_vec_ref(ms1, 1n), al_vec_ref(ms1, 2n)]) : xaAirOptLoopEmit(
@@ -3316,7 +3491,7 @@ function xaAirOptLvUPfx(fx, iv, dk, cx, wa, slpP, m) {
   const hb = (
     (xs === null)
       ? null
-      : xaAirOptLvUHoist(al_vec_ref(wa, 5n), cx, nth(0n, d1), head(xs), tail(xs), al_vec_ref(wa, 3n), slpP)
+      : xaAirOptLvUHoist(al_vec_ref(wa, 5n), cx, nth(0n, d1), head(xs), tail(xs), al_vec_ref(wa, 3n), plan)
   );
   if ((hb === null)) {
     return null;
@@ -3342,11 +3517,19 @@ function xaAirOptLvUD2(fx, lp, dk, cx, wa, conds, ms, c1) {
 /** Builds and assembles a trace or SLP rewrite. */
 function xaAirOptLvUBuild(fn, fx, lp, iv, dk, cx, plan, wa, cm) {
   const w128 = ((plan === null) ? 2n : xaAirOptLvVf(al_vec_ref(plan, 0n)));
-  const pf = xaAirOptLvUPfx(fx, iv, dk, cx, wa, al_bool((!(plan === null))), ((plan === null) ? 3n : ((w128 >= 16n) ? 1n : 2n)));
+  const pf = xaAirOptLvUPfx(fx, iv, dk, cx, wa, plan, ((plan === null) ? 3n : ((w128 >= 16n) ? 1n : 2n)));
   const d1 = head(pf);
   const hb = nth(1n, pf);
   const vty = ((plan === null) ? null : [sym("vec"), al_vec_ref(plan, 0n), w128]);
-  const sp = ((pf === null) ? null : ((plan === null) ? [head(hb), tail(hb), new Map()] : xaAirOptLvSlpPre(al_vec_ref(plan, 3n), al_vec_ref(plan, 4n), (al_truthy(cm) ? al_vec_ref(plan, 6n) : null), cx, vty, nth(0n, d1), tail(hb), head(hb), (al_truthy(cm) ? mapPut(new Map(), "cm", true) : ((al_equal(al_vec_ref(plan, 0n), "f64") && (xaListLen(al_vec_ref(plan, 4n)) > 6n)) ? mapPut(new Map(), "ibc", true) : new Map())))));
+  const bm0 = (al_truthy(cm) ? mapPut(new Map(), "cm", true) : (((!(plan === null)) &&
+    al_equal(al_vec_ref(plan, 0n), "f64") &&
+    (xaListLen(al_vec_ref(plan, 4n)) > 6n)) ? mapPut(new Map(), "ibc", true) : new Map()));
+  const bm1 = (
+    ((!(plan === null)) && (!(al_vec_ref(plan, 7n) === null)))
+      ? mapPut(bm0, "i32b", nth(0n, al_vec_ref(plan, 7n)))
+      : bm0
+  );
+  const sp = ((pf === null) ? null : ((plan === null) ? [head(hb), tail(hb), new Map()] : xaAirOptLvSlpPre(al_vec_ref(plan, 3n), al_vec_ref(plan, 4n), (al_truthy(cm) ? al_vec_ref(plan, 6n) : null), cx, vty, nth(0n, d1), tail(hb), head(hb), bm1)));
   if ((sp === null)) {
     return null;
   } else {
@@ -3375,12 +3558,13 @@ function xaAirOptLvUBuild(fn, fx, lp, iv, dk, cx, plan, wa, cm) {
       xaAirVsumBindMap(hps, nth(2n, vh), new Map())
     );
     const wc = xaAirOptLvURun(lp, iv, fx, env0, nth(5n, vh));
-    const vbr = ((wc === null) ? null : xaAirOptLvUBody(vbNm, vh, wc, plan, cx, nth(2n, sp), iv, w128));
-    const vb0 = ((vbr === null) ? null : head(vbr));
+    const vbr = ((wc === null) ? null : xaAirOptLvUBody(vbNm, vh, wc, plan, cx, nth(2n, sp), iv, w128, null));
+    const vb0 = ((vbr === null) ? null : nth(0n, vbr));
+    const vbst = ((vbr === null) ? null : nth(2n, vbr));
     const vb = (
       ((vb0 === null) ||
         (plan === null) ||
-        al_truthy(xaAirOptLvPressOkP(vb0, vh, nth(2n, sp), fx, cm, pairp(tail(al_vec_ref(plan, 2n))))))
+        al_truthy(xaAirOptLvPressOkP(((vbst === null) ? vb0 : vbst), vh, nth(2n, sp), fx, cm, pairp(tail(al_vec_ref(plan, 2n))), ((vbst === null) ? null : vb0))))
         ? vb0
         : null
     );
@@ -3404,10 +3588,8 @@ function xaAirOptLvUBuild(fn, fx, lp, iv, dk, cx, plan, wa, cm) {
         (al_truthy(wf) ? ["lv-wdisp"] : null)
       );
       const vhb = (al_truthy(wf) ? xaAirOptLvMarkWfh(nth(0n, vh)) : nth(0n, vh));
-      return cons(
-        xaAirOptLoopAssemble(fn, fx, lp, new Map(), [b1, b2, vhb, vb], al_vec_ref(dk, 0n)),
-        nth(1n, vh)
-      );
+      const bs = ((vbst === null) ? [b1, b2, vhb, vb] : [b1, b2, vhb, vb, vbst]);
+      return cons(xaAirOptLoopAssemble(fn, fx, lp, new Map(), bs, al_vec_ref(dk, 0n)), nth(1n, vh));
     }
   }
 }
@@ -3459,10 +3641,25 @@ function xaAirOptLvUArm(fx, lp, iv, cx, plan, w, lim, preNm, vbNm, vzNm, bm0, sc
     xaAirVsumBindMap(hps, nth(2n, vh), new Map())
   );
   const wc = xaAirOptLvURun(lp, iv, fx, env0, al_vec_ref(head(bc), 1n));
-  const vbr = ((wc === null) ? null : xaAirOptLvUBody(vbNm, vh, wc, plan, cx, bm, iv, w));
+  const vbr = ((wc === null) ? null : xaAirOptLvUBody(vbNm, vh, wc, plan, cx, bm, iv, w, vzNm));
+  const multi = pairp(tail(al_vec_ref(plan, 2n)));
   const wideP = al_bool((w > xaAirOptLvVf(al_vec_ref(plan, 0n))));
-  if (((vbr === null) ||
-    (!(al_truthy(xaAirOptLvPressOkP(head(vbr), vh, bm, fx, (al_truthy(wideP) ? wideP : al_bool(bm.has("cm"))), pairp(tail(al_vec_ref(plan, 2n))))))))) {
+  const hb = (
+    (vbr === null)
+      ? null
+      : xaAirOptLvHoistFit(
+        al_vec_ref(head(bc), 0n),
+        nth(0n, vbr),
+        nth(2n, vbr),
+        vh,
+        bm,
+        fx,
+        wideP,
+        multi,
+        [13n, 12n, 11n, 10n, 9n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n, 0n]
+      )
+  );
+  if ((hb === null)) {
     return null;
   } else {
     return [
@@ -3471,14 +3668,15 @@ function xaAirOptLvUArm(fx, lp, iv, cx, plan, w, lim, preNm, vbNm, vzNm, bm0, sc
         -1n,
         preNm,
         null,
-        xaAirListToVec(reverse(al_vec_ref(head(bc), 0n))),
+        xaAirListToVec(reverse(nth(0n, hb))),
         xaAirOptLoopJump([sym("blk-ref"), nth(1n, vh), nth(1n, rsel)]),
         null
       ),
-      head(vbr),
+      nth(1n, hb),
       nth(1n, vh),
-      tail(vbr),
-      nth(2n, vh)
+      nth(1n, vbr),
+      nth(2n, vh),
+      nth(2n, hb)
     ];
   }
 }
@@ -3506,13 +3704,15 @@ function xaAirOptLvUDualNames(lp, fx, taken) {
 /** Dual-width SLP rewrite of `plan` (128-bit, `w128` lanes) and `plan4` (256-bit, `2 * w128` lanes). */
 function xaAirOptLvUDual(fn, fx, lp, iv, dk, cx, plan, plan4, wa, cm) {
   const w128 = xaAirOptLvVf(al_vec_ref(plan, 0n));
-  const pf = xaAirOptLvUPfx(fx, iv, dk, cx, wa, true, 2n);
+  const pf = xaAirOptLvUPfx(fx, iv, dk, cx, wa, plan, 2n);
   const d1 = head(pf);
   const hb = nth(1n, pf);
+  const bm0 = (al_truthy(cm) ? mapPut(new Map(), "cm", true) : ((al_equal(al_vec_ref(plan, 0n), "f64") && (xaListLen(al_vec_ref(plan, 4n)) > 6n)) ? mapPut(new Map(), "ibc", true) : new Map()));
+  const bm1 = ((!(al_vec_ref(plan, 7n) === null)) ? mapPut(bm0, "i32b", nth(0n, al_vec_ref(plan, 7n))) : bm0);
   const sp = (
     (pf === null)
       ? null
-      : xaAirOptLvSlpPre(al_vec_ref(plan, 3n), al_vec_ref(plan, 4n), (al_truthy(cm) ? al_vec_ref(plan, 6n) : null), cx, null, nth(0n, d1), tail(hb), head(hb), (al_truthy(cm) ? mapPut(new Map(), "cm", true) : ((al_equal(al_vec_ref(plan, 0n), "f64") && (xaListLen(al_vec_ref(plan, 4n)) > 6n)) ? mapPut(new Map(), "ibc", true) : new Map())))
+      : xaAirOptLvSlpPre(al_vec_ref(plan, 3n), al_vec_ref(plan, 4n), (al_truthy(cm) ? al_vec_ref(plan, 6n) : null), cx, null, nth(0n, d1), tail(hb), head(hb), bm1)
   );
   if ((sp === null)) {
     return null;
@@ -3564,6 +3764,16 @@ function xaAirOptLvUDualAsm(fn, fx, lp, dk, wa, d1, d2, nm, arm2, arm4) {
   const vz = xaAirOptLvAvx2Vz(al_vec_ref(nm, 6n), al_vec_ref(lp, 5n), nth(5n, arm4));
   const h4 = (al_truthy(wf) ? xaAirOptLvMarkWfh(nth(0n, arm4)) : nth(0n, arm4));
   const h2 = (al_truthy(wf) ? xaAirOptLvMarkWfh(nth(0n, arm2)) : nth(0n, arm2));
+  const bl4 = (
+    (nth(6n, arm4) === null)
+      ? [nth(1n, arm4), h4, nth(2n, arm4), vz]
+      : [nth(1n, arm4), h4, nth(2n, arm4), nth(6n, arm4), vz]
+  );
+  const bl2 = (
+    (nth(6n, arm2) === null)
+      ? [nth(1n, arm2), h2, nth(2n, arm2)]
+      : [nth(1n, arm2), h2, nth(2n, arm2), nth(6n, arm2)]
+  );
   return cons(
     xaAirOptLvAvx2Eff(
       xaAirOptLoopAssemble(
@@ -3571,7 +3781,7 @@ function xaAirOptLvUDualAsm(fn, fx, lp, dk, wa, d1, d2, nm, arm2, arm4) {
         fx,
         lp,
         new Map(),
-        [b1, b2, head(sel), nth(1n, arm4), h4, nth(2n, arm4), vz, nth(1n, arm2), h2, nth(2n, arm2)],
+        append([b1, b2, head(sel)], append(bl4, bl2)),
         al_vec_ref(dk, 0n)
       )
     ),
@@ -3639,46 +3849,55 @@ function xaAirOptLvW4Plan(plan) {
   }
 }
 
-/**
- * True when lane groups `gs` of element type `ety` have a register-resident 256-bit form for every value-tree op: any
- * `f64` tree, `i64` add/xor/or, `f32` add/mul/fma, or `i32`/`i8` xor/or (copies and fills always qualify).
- */
+/** True when lane groups `gs` of element type `ety` have a register-resident 256-bit form for every value-tree op. */
 function xaAirOptLvW4EtyP(ety, gs) {
   if (al_equal(ety, "f64")) {
     return true;
   } else if (al_equal(ety, "i64")) {
-    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.xor", "v.or"]);
+    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.xor", "v.or"], new Map());
   } else if (al_equal(ety, "f32")) {
-    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.mul", "v.fma"]);
-  } else if ((al_equal(ety, "i32") || al_equal(ety, "i8"))) {
-    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.xor", "v.or"]);
+    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.mul", "v.fma"], new Map());
+  } else if (al_equal(ety, "i32")) {
+    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.add", "v.sub", "v.mul", "v.and", "v.or", "v.xor", "v.cmpgt", "v.cmpeq"], new Map());
+  } else if (al_equal(ety, "i8")) {
+    return xaAirOptLvW4OpsP(xaAirOptLvMsTrees(gs, null), ["v.xor", "v.or"], new Map());
   } else {
     return null;
   }
 }
 
-/** True when every op node of the value trees in worklist `wl` is in `allow` (no unary node). */
-function xaAirOptLvW4OpsP(wl, allow) {
+/** True when every op node of the value trees/DAGs in worklist `wl` is in `allow` (memoizing `'idg` in `seen`). */
+function xaAirOptLvW4OpsP(wl, allow, seen) {
   if ((wl === null)) {
     return true;
   } else if ((head(wl) === null)) {
-    return xaAirOptLvW4OpsP(tail(wl), allow);
+    return xaAirOptLvW4OpsP(tail(wl), allow, seen);
+  } else if (al_eq(head(head(wl)), sym("idg"))) {
+    if (seen.has(nth(1n, head(wl)))) {
+      return xaAirOptLvW4OpsP(tail(wl), allow, seen);
+    } else {
+      return xaAirOptLvW4OpsP(cons(nth(2n, head(wl)), tail(wl)), allow, mapPut(seen, nth(1n, head(wl)), true));
+    }
+  } else if ((al_eq(head(head(wl)), sym("ish")) || al_eq(head(head(wl)), sym("idv")))) {
+    return xaAirOptLvW4OpsP(cons(nth(2n, head(wl)), tail(wl)), allow, seen);
+  } else if (al_eq(head(head(wl)), sym("isl"))) {
+    return xaAirOptLvW4OpsP(append(tail(tail(head(wl))), tail(wl)), allow, seen);
   } else if (al_eq(head(head(wl)), sym("o"))) {
     return (
       al_truthy(xaAirDualStrMemP(nth(1n, head(wl)), allow))
-        ? xaAirOptLvW4OpsP(cons(nth(2n, head(wl)), cons(nth(3n, head(wl)), tail(wl))), allow)
+        ? xaAirOptLvW4OpsP(cons(nth(2n, head(wl)), cons(nth(3n, head(wl)), tail(wl))), allow, seen)
         : null
     );
   } else if (al_eq(head(head(wl)), sym("f"))) {
     return (
       al_truthy(xaAirDualStrMemP(nth(1n, head(wl)), allow))
-        ? xaAirOptLvW4OpsP(append(tail(tail(head(wl))), tail(wl)), allow)
+        ? xaAirOptLvW4OpsP(append(tail(tail(head(wl))), tail(wl)), allow, seen)
         : null
     );
   } else if (al_eq(head(head(wl)), sym("u"))) {
     return null;
   } else {
-    return xaAirOptLvW4OpsP(tail(wl), allow);
+    return xaAirOptLvW4OpsP(tail(wl), allow, seen);
   }
 }
 
@@ -3694,24 +3913,35 @@ function xaAirOptLvW4GsP(gs, w256) {
   }
 }
 
-/** True when the vector body `vb` under the vector header `vh` fits the register budget (xa-air-opt-lv-press). */
-function xaAirOptLvPressOkP(vb, vh, bm, fx, strict, multi) {
-  const p = xaAirOptLvPress(vb, vh, bm, fx);
+/** True when the vector body `vb` under `vh` (and optional dominating check block `chk-blk`) fits the register budget. */
+function xaAirOptLvPressOkP(vb, vh, bm, fx, strict, multi, chkBlk) {
+  const p = xaAirOptLvPress(vb, vh, bm, fx, chkBlk);
   return (
     (al_bool((!(al_truthy(strict) || al_truthy(multi)))) || al_bool((head(p) <= 14n))) &&
     (al_bool((!al_truthy(multi))) || al_bool((tail(p) <= 11n)))
   );
 }
 
-/** Peak register demand (xmm . gpr) of the vector body `vb` under the vector header `vh`, after the repeated pure. */
-function xaAirOptLvPress(vb, vh, bm, fx) {
+/** Peak register demand (xmm . gpr) of the vector body `vb` (plus optional dominating `chk-blk`) under `vh`. */
+function xaAirOptLvPress(vb, vh, bm, fx, chkBlk) {
   const hi = xaAirBlkInsts(nth(0n, vh));
   const hg = xaAirOptLvPressGvn(hi, 0n, al_len(hi), new Map(), new Map(), null);
+  const cg = (
+    (chkBlk === null)
+      ? null
+      : (() => {
+        const ci = xaAirBlkInsts(chkBlk);
+        return xaAirOptLvPressGvn(ci, 0n, al_len(ci), nth(1n, hg), nth(2n, hg), null);
+      })()
+  );
   const bi = xaAirBlkInsts(vb);
-  const g = xaAirOptLvPressGvn(bi, 0n, al_len(bi), nth(1n, hg), nth(2n, hg), null);
+  const g = xaAirOptLvPressGvn(bi, 0n, al_len(bi), nth(1n, ((cg === null) ? hg : cg)), nth(2n, ((cg === null) ? hg : cg)), null);
   const insts = xaAirListToVec(reverse(nth(0n, g)));
   const n = al_len(insts);
-  const bt = xaAirOptLvPressDefs(insts, 0n, n, new Map());
+  const cinsts = ((cg === null) ? null : xaAirListToVec(reverse(nth(0n, cg))));
+  const cn = ((cinsts === null) ? 0n : al_len(cinsts));
+  const bt0 = xaAirOptLvPressDefs(insts, 0n, n, new Map());
+  const bt = ((cinsts === null) ? bt0 : xaAirOptLvPressDefs(cinsts, 0n, cn, bt0));
   const pt = xaAirOptLvPressDs(xaAirBlkParams(nth(0n, vh)), new Map());
   const ta = xaAirTermArgs(xaAirBlkTerm(vb));
   const ja = (
@@ -3720,7 +3950,16 @@ function xaAirOptLvPress(vb, vh, bm, fx) {
       : null
   );
   const s0 = xaAirOptLvPressUse(ja, bt, pt, bm, fx, [new Map(), new Map(), new Map(), new Map(), 0n, 0n]);
-  const s = xaAirOptLvPressScan(insts, n, bt, pt, bm, fx, s0);
+  const s1 = xaAirOptLvPressScan(insts, n, bt, pt, bm, fx, s0);
+  const s = (
+    (cinsts === null)
+      ? s1
+      : (() => {
+        const cta = xaAirTermArgs(xaAirBlkTerm(chkBlk));
+        const cc = (pairp(cta) ? [xaAirOptSubstOp(head(cta), nth(1n, cg))] : null);
+        return xaAirOptLvPressScan(cinsts, cn, bt, pt, bm, fx, xaAirOptLvPressUse(cc, bt, pt, bm, fx, s1));
+      })()
+  );
   return cons(
     al_wrap((al_vec_ref(s, 4n) + al_len(al_vec_ref(s, 2n)))),
     al_wrap((al_wrap((al_vec_ref(s, 5n) + al_len(al_vec_ref(s, 3n)))) + 1n))
@@ -5275,5 +5514,689 @@ function xaAirOptLvFmmHasUidxP(uidx, items) {
       ? ((nth(2n, head(items)) === uidx) ? true : xaAirOptLvFmmHasUidxP(uidx, tail(items)))
       : null
   );
+}
+
+/**
+ * Memoized `i32` DAG builder: parses `a` (tagged by `<< 3` when `tag-p`) into an SLP value DAG, returning `(node . memo)`
+ * or nil. Supports loads, constants, invariants, `+`/`-`/`*`/`&`/`|`/`^`, shifts, `l.select`, and constant `fx/`/`fxmod`.
+ */
+// local
+/** @param {bigint} d */
+function xaAirOptLvVtI32(a, tagP, cx, lds, memo, d) {
+  const r = xaAirOptLvURes(a, al_vec_ref(cx, 3n), 0n);
+  const fx = al_vec_ref(cx, 1n);
+  const cv = xaAirOptLvI64Const(r, cx);
+  const mkey = (al_truthy(xaAirOptLicmVarP(r)) ? (nth(1n, r) + (al_truthy(tagP) ? ":t" : ":u")) : "");
+  if ((d > 48n)) {
+    return null;
+  } else if (((!(al_equal(mkey, ""))) && memo.has(mkey))) {
+    return cons((memo.get(mkey) ?? null), memo);
+  } else if (numberp(cv)) {
+    if (al_truthy(tagP)) {
+      if ((al_mod(cv, 8n) === 0n)) {
+        const u = al_div(cv, 8n);
+        if (((u >= -2147483648n) && (u <= 2147483647n))) {
+          return cons([sym("ic"), u], memo);
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if (((cv >= -2147483648n) && (cv <= 2147483647n))) {
+      return cons([sym("ic"), cv], memo);
+    } else {
+      return null;
+    }
+  } else if ((!al_truthy(xaAirOptLicmVarP(r)))) {
+    return null;
+  } else if ((al_equal(xaAirOptLicmTypeOf(nth(1n, r), al_vec_ref(fx, 2n)), "i64") &&
+    al_truthy(xaAirOptLvVtInvP(r, cx)))) {
+    return cons([sym("ii32"), r, tagP], memo);
+  } else {
+    const res = xaAirOptLvVtI32Op(r, tagP, cx, lds, memo, d);
+    if ((res === null)) {
+      return null;
+    } else {
+      const nd = head(res);
+      const w = (
+        (pairp(nd) &&
+          (!(al_eq(head(nd), sym("l")))) &&
+          (!(al_eq(head(nd), sym("ic")))) &&
+          (!(al_eq(head(nd), sym("ii32")))))
+          ? [sym("idg"), mkey, nd]
+          : nd
+      );
+      return cons(w, mapPut(tail(res), mkey, w));
+    }
+  }
+}
+
+/** Mutual helper dispatching one AIR-L instruction `r` for `xa-air-opt-lv-vt-i32`. */
+// local
+/** @param {bigint} d */
+function xaAirOptLvVtI32Op(r, tagP, cx, lds, memo, d) {
+  const fx = al_vec_ref(cx, 1n);
+  const pb = al_vec_ref(cx, 3n);
+  const op = xaAirOptLoopDefOp(r, fx);
+  const args = xaAirOptLoopDefArgs(r, fx);
+  const fm = xaAirOptLvMatchFmod(r, tagP, cx);
+  const fd = ((al_truthy(tagP) || (!(fm === null))) ? null : xaAirOptLvMatchFdiv(r, cx));
+  const sd = ((al_truthy(tagP) || (!(fm === null)) || (!(fd === null))) ? null : xaAirOptLvMatchSdiv(r, cx));
+  if (pairp(fm)) {
+    const rx = xaAirOptLvVtI32(head(fm), tagP, cx, lds, memo, al_wrap((d + 1n)));
+    if (al_truthy(rx)) {
+      return cons([sym("idv"), sym("fmod"), head(rx), tail(fm)], tail(rx));
+    } else {
+      return null;
+    }
+  } else if (pairp(fd)) {
+    const rx = xaAirOptLvVtI32(head(fd), null, cx, lds, memo, al_wrap((d + 1n)));
+    if (al_truthy(rx)) {
+      return cons([sym("idv"), sym("fdiv"), head(rx), tail(fd)], tail(rx));
+    } else {
+      return null;
+    }
+  } else if (pairp(sd)) {
+    const rx = xaAirOptLvVtI32(head(sd), null, cx, lds, memo, al_wrap((d + 1n)));
+    if (al_truthy(rx)) {
+      return cons([sym("idv"), sym("sdiv"), head(rx), tail(sd)], tail(rx));
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(tagP) && al_equal(op, "h.const") && (xaListLen(args) === 1n))) {
+    const c = xaAirOptLvI64Const(nth(0n, args), cx);
+    if ((numberp(c) && (c >= -2147483648n) && (c <= 2147483647n))) {
+      return cons([sym("ic"), c], memo);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(tagP) &&
+    (al_equal(op, "l.val.bits") || al_equal(op, "l.fix.word")) &&
+    (xaListLen(args) === 1n))) {
+    return xaAirOptLvVtI32(nth(0n, args), true, cx, lds, memo, al_wrap((d + 1n)));
+  } else if ((al_truthy(tagP) &&
+    al_equal(op, "l.shl") &&
+    (xaListLen(args) === 2n) &&
+    al_equal(xaAirOptLvI64Const(nth(1n, args), cx), 3n))) {
+    return xaAirOptLvVtI32(nth(0n, args), null, cx, lds, memo, al_wrap((d + 1n)));
+  } else if (((!al_truthy(tagP)) &&
+    al_equal(op, "l.sar") &&
+    (xaListLen(args) === 2n) &&
+    al_equal(xaAirOptLvI64Const(nth(1n, args), cx), 3n))) {
+    return xaAirOptLvVtI32(nth(0n, args), true, cx, lds, memo, al_wrap((d + 1n)));
+  } else if (((!al_truthy(tagP)) && al_equal(op, "l.sext") && (xaListLen(args) === 2n))) {
+    const la = xaAirOptLvURes(nth(1n, args), pb, 0n);
+    const ld = (al_truthy(xaAirOptLicmVarP(la)) ? xaAirOptLvVtLd(nth(1n, la), cx, "i32", lds) : null);
+    if (al_truthy(ld)) {
+      return cons(ld, memo);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(tagP) &&
+    al_equal(op, "l.and") &&
+    (xaListLen(args) === 2n) &&
+    (al_equal(xaAirOptLvI64Const(nth(1n, args), cx), -8n) ||
+      al_equal(xaAirOptLvI64Const(nth(0n, args), cx), -8n)))) {
+    const s = xaAirOptLvURes((al_equal(xaAirOptLvI64Const(nth(1n, args), cx), -8n) ? nth(0n, args) : nth(1n, args)), pb, 0n);
+    const k = (
+      (al_truthy(xaAirOptLicmVarP(s)) && al_equal(xaAirOptLoopDefOp(s, fx), "l.sar"))
+        ? xaAirOptLvI64Const(nth(1n, xaAirOptLoopDefArgs(s, fx)), cx)
+        : null
+    );
+    if ((numberp(k) && (k >= 1n) && (k <= 30n))) {
+      const rx = xaAirOptLvVtI32(nth(0n, xaAirOptLoopDefArgs(s, fx)), true, cx, lds, memo, al_wrap((d + 1n)));
+      if (al_truthy(rx)) {
+        return cons([sym("idv"), sym("fdiv"), head(rx), al_wrap((1n << (k & 63n)))], tail(rx));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.select") && (xaListLen(args) === 3n))) {
+    return xaAirOptLvVtI32Sel(args, tagP, cx, lds, memo, d);
+  } else if (((xaListLen(args) === 2n) &&
+    (al_equal(op, "l.shl") || al_equal(op, "l.sar") || al_equal(op, "l.shr")))) {
+    const k = xaAirOptLvI64Const(nth(1n, args), cx);
+    if ((!numberp(k))) {
+      return null;
+    } else if ((al_equal(op, "l.shl") && (k >= 0n) && (k <= 30n))) {
+      const rx = xaAirOptLvVtI32(nth(0n, args), tagP, cx, lds, memo, al_wrap((d + 1n)));
+      if (al_truthy(rx)) {
+        return cons([sym("ish"), "v.shl", head(rx), k], tail(rx));
+      } else {
+        return null;
+      }
+    } else if (((!al_truthy(tagP)) &&
+      (al_equal(op, "l.sar") || al_equal(op, "l.shr")) &&
+      (((k >= 0n) && (k <= 31n)) || (k === 63n)))) {
+      const rx = xaAirOptLvVtI32(nth(0n, args), null, cx, lds, memo, al_wrap((d + 1n)));
+      const sop = (al_equal(op, "l.sar") ? "v.sar" : ((k === 63n) ? "v.shr63" : "v.shr"));
+      if (al_truthy(rx)) {
+        return cons([sym("ish"), sop, head(rx), ((k === 63n) ? 31n : k)], tail(rx));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if (((xaListLen(args) === 2n) &&
+    (al_equal(op, "l.add") ||
+      al_equal(op, "l.sub") ||
+      al_equal(op, "l.mul") ||
+      al_equal(op, "l.and") ||
+      al_equal(op, "l.or") ||
+      al_equal(op, "l.xor")))) {
+    return xaAirOptLvVtI32Bin(op, args, tagP, cx, lds, memo, d);
+  } else {
+    return null;
+  }
+}
+
+/** Mutual helper for binary ops in `xa-air-opt-lv-vt-i32-op` (for tagged `l.mul`, one operand is tagged and one untagged). */
+// local
+/** @param {bigint} d */
+function xaAirOptLvVtI32Bin(op, args, tagP, cx, lds, memo, d) {
+  const vop = xaAirOptLvMapVop(op, "i32");
+  if ((al_truthy(tagP) && al_equal(op, "l.mul"))) {
+    const x0 = xaAirOptLvVtI32(nth(0n, args), true, cx, lds, memo, al_wrap((d + 1n)));
+    const y0 = (
+      al_truthy(x0)
+        ? xaAirOptLvVtI32(nth(1n, args), null, cx, lds, tail(x0), al_wrap((d + 1n)))
+        : null
+    );
+    if (al_truthy(y0)) {
+      return cons([sym("o"), vop, head(x0), head(y0)], tail(y0));
+    } else {
+      const x1 = xaAirOptLvVtI32(nth(0n, args), null, cx, lds, memo, al_wrap((d + 1n)));
+      const y1 = (
+        al_truthy(x1)
+          ? xaAirOptLvVtI32(nth(1n, args), true, cx, lds, tail(x1), al_wrap((d + 1n)))
+          : null
+      );
+      if (al_truthy(y1)) {
+        return cons([sym("o"), vop, head(x1), head(y1)], tail(y1));
+      } else {
+        return null;
+      }
+    }
+  } else {
+    const rx = xaAirOptLvVtI32(nth(0n, args), tagP, cx, lds, memo, al_wrap((d + 1n)));
+    const ry = (
+      al_truthy(rx)
+        ? xaAirOptLvVtI32(nth(1n, args), tagP, cx, lds, tail(rx), al_wrap((d + 1n)))
+        : null
+    );
+    if ((ry === null)) {
+      return null;
+    } else {
+      const nx = head(rx);
+      const ny = head(ry);
+      const uy = xaAirOptLvI32Unwrap(ny);
+      const fm = (
+        (al_equal(op, "l.sub") && al_eq(head(uy), sym("o")) && al_equal(nth(1n, uy), "v.mul"))
+          ? (() => {
+            const u2 = xaAirOptLvI32Unwrap(nth(2n, uy));
+            const u3 = xaAirOptLvI32Unwrap(nth(3n, uy));
+            const c = (al_eq(head(u3), sym("ic")) ? nth(1n, u3) : (al_eq(head(u2), sym("ic")) ? nth(1n, u2) : null));
+            const q = (al_eq(head(u3), sym("ic")) ? u2 : (al_eq(head(u2), sym("ic")) ? u3 : null));
+            if ((numberp(c) &&
+              pairp(q) &&
+              al_eq(head(q), sym("idv")) &&
+              al_eq(nth(1n, q), sym("fdiv")) &&
+              (nth(3n, q) === c) &&
+              al_truthy(xaAirOptLvVtEq([cons(nx, nth(2n, q))], 0n, 4n)))) {
+              return [sym("idv"), sym("fmod"), nth(2n, q), c];
+            } else {
+              return null;
+            }
+          })()
+          : null
+      );
+      return cons(
+        ((!(fm === null)) ? fm : ((al_equal(op, "l.add") || al_equal(op, "l.sub")) ? xaAirOptLvI32FoldAdd(vop, nx, ny) : [sym("o"), vop, nx, ny])),
+        tail(ry)
+      );
+    }
+  }
+}
+
+/** Mutual helper for `l.select` in `xa-air-opt-lv-vt-i32-op` (accepts `lt`/`le`/`gt`/`ge`/`eq`/`ne` on tagged or untagged). */
+// local
+/** @param {bigint} d */
+function xaAirOptLvVtI32Sel(args, tagP, cx, lds, memo, d) {
+  const fx = al_vec_ref(cx, 1n);
+  const c = xaAirOptLvURes(nth(0n, args), al_vec_ref(cx, 3n), 0n);
+  const cop = (al_truthy(xaAirOptLicmVarP(c)) ? xaAirOptLoopDefOp(c, fx) : "");
+  const cas = (al_truthy(xaAirOptLicmVarP(c)) ? xaAirOptLoopDefArgs(c, fx) : null);
+  const csym = (al_equal(cop, "l.lt") ? sym("lt") : (al_equal(cop, "l.le") ? sym("le") : (al_equal(cop, "l.gt") ? sym("gt") : (al_equal(cop, "l.ge") ? sym("ge") : (al_equal(cop, "l.eq") ? sym("eq") : (al_equal(cop, "l.ne") ? sym("ne") : null))))));
+  if (((csym === null) || (!(xaListLen(cas) === 2n)))) {
+    return null;
+  } else {
+    const rt = xaAirOptLvVtI32(nth(1n, args), tagP, cx, lds, memo, al_wrap((d + 1n)));
+    const rf = (
+      al_truthy(rt)
+        ? xaAirOptLvVtI32(nth(2n, args), tagP, cx, lds, tail(rt), al_wrap((d + 1n)))
+        : null
+    );
+    const r0 = (
+      al_truthy(rf)
+        ? xaAirOptLvVtI32(nth(0n, cas), tagP, cx, lds, tail(rf), al_wrap((d + 1n)))
+        : null
+    );
+    const r1 = (
+      al_truthy(r0)
+        ? xaAirOptLvVtI32(nth(1n, cas), tagP, cx, lds, tail(r0), al_wrap((d + 1n)))
+        : null
+    );
+    if (al_truthy(r1)) {
+      return cons([sym("isl"), csym, head(r0), head(r1), head(rt), head(rf)], tail(r1));
+    } else {
+      const q0 = (
+        al_truthy(rf)
+          ? xaAirOptLvVtI32(nth(0n, cas), al_bool((!al_truthy(tagP))), cx, lds, tail(rf), al_wrap((d + 1n)))
+          : null
+      );
+      const q1 = (
+        al_truthy(q0)
+          ? xaAirOptLvVtI32(nth(1n, cas), al_bool((!al_truthy(tagP))), cx, lds, tail(q0), al_wrap((d + 1n)))
+          : null
+      );
+      if (al_truthy(q1)) {
+        return cons([sym("isl"), csym, head(q0), head(q1), head(rt), head(rf)], tail(q1));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Emit `v.broadcast` of `i32` constant `c` at vector type `vty` (caching zero in `ms[2]` as `"ic:0"`). */
+function xaAirOptLvSvIc(c, vty, ms, fx) {
+  const w = xaAirOptLvI32Wrap(c);
+  if (((w === 0n) && (al_vec_ref(ms, 2n)).has("ic:0"))) {
+    return cons(((al_vec_ref(ms, 2n)).get("ic:0") ?? null), ms);
+  } else {
+    const e = xaAirOptLoopEmit(ms, "lv_kc", vty, "v.broadcast", [[sym("imm-type"), vty], [sym("imm-i"), w]], fx);
+    if ((w === 0n)) {
+      return cons(
+        head(e),
+        [al_vec_ref(tail(e), 0n), al_vec_ref(tail(e), 1n), mapPut(al_vec_ref(tail(e), 2n), "ic:0", head(e))]
+      );
+    } else {
+      return e;
+    }
+  }
+}
+
+/** Emit `floor(x / d)` (`d >= 2`) for vector `vx` with known interval `[lo, hi]`, cached in `ms[2]` by `(vx, d)`. */
+// local
+function xaAirOptLvSvFdiv(vx, lo, hi, d, vty, ms, fx) {
+  const ckey = ("fd:" + (nth(1n, vx) + (":" + al_str(d))));
+  if ((al_vec_ref(ms, 2n)).has(ckey)) {
+    return cons(((al_vec_ref(ms, 2n)).get(ckey) ?? null), ms);
+  } else {
+    const p2 = xaAirOptLvI32P2(d, 0n);
+    const nn = al_bool((lo >= 0n));
+    const res = ((al_truthy(nn) && (hi < d)) ? xaAirOptLvSvIc(0n, vty, ms, fx) : ((al_truthy(nn) && (hi < (2n * d))) ? (() => {
+      const cd = xaAirOptLvSvIc((d - 1n), vty, ms, fx);
+      const gt = xaAirOptLoopEmit(tail(cd), "lv_dg", vty, "v.cmpgt", [vx, head(cd)], fx);
+      const c1 = xaAirOptLvSvIc(1n, vty, tail(gt), fx);
+      return xaAirOptLoopEmit(tail(c1), "lv_d1", vty, "v.and", [head(gt), head(c1)], fx);
+    })() : ((al_truthy(nn) && (p2 >= 1n)) ? xaAirOptLoopEmit(ms, "lv_dp", vty, "v.shr", [vx, [sym("imm-i"), p2]], fx) : (al_truthy(nn) ? (() => {
+      const sm = xaAirOptLvSvSmallDivAny(vx, hi, d, vty, ms, fx);
+      if ((!(sm === null))) {
+        return sm;
+      } else {
+        const s = xaAirOptLvIlog2(d, 0n);
+        const m = al_div((xaAirOptLvPow2(al_wrap((32n + s)), 1n) + (d - 1n)), d);
+        const cm = xaAirOptLvSvIc(m, vty, ms, fx);
+        return xaAirOptLoopEmit(tail(cm), "lv_du", vty, "v.umulhs", [vx, head(cm), [sym("imm-i"), s]], fx);
+      }
+    })() : (() => {
+      const z = xaAirOptLvSvIc(0n, vty, ms, fx);
+      const mk = xaAirOptLoopEmit(tail(z), "lv_dk", vty, "v.cmpgt", [head(z), vx], fx);
+      const ax = xaAirOptLoopEmit(tail(mk), "lv_da", vty, "v.xor", [vx, head(mk)], fx);
+      const uq = (
+        (p2 >= 1n)
+          ? xaAirOptLoopEmit(tail(ax), "lv_dp", vty, "v.shr", [head(ax), [sym("imm-i"), p2]], fx)
+          : (() => {
+            const s = xaAirOptLvIlog2(d, 0n);
+            const m = al_div((xaAirOptLvPow2(al_wrap((32n + s)), 1n) + (d - 1n)), d);
+            const cm = xaAirOptLvSvIc(m, vty, tail(ax), fx);
+            return xaAirOptLoopEmit(tail(cm), "lv_du", vty, "v.umulhs", [head(ax), head(cm), [sym("imm-i"), s]], fx);
+          })()
+      );
+      return xaAirOptLoopEmit(tail(uq), "lv_dx", vty, "v.xor", [head(uq), head(mk)], fx);
+    })()))));
+    return cons(
+      head(res),
+      [
+        al_vec_ref(tail(res), 0n),
+        al_vec_ref(tail(res), 1n),
+        mapPut(al_vec_ref(tail(res), 2n), ckey, head(res))
+      ]
+    );
+  }
+}
+
+/** Emit vector code for `'idv` (`fdiv`/`fmod`/`sdiv`), `'ish` (`v.shl`/`v.shr`/`v.sar`), `'isl`, or `'o` (`v.sub` on 256b). */
+// local
+/** @param {bigint} d */
+function xaAirOptLvSvI32Ext(node, cx, env, bm, lds, vty, ms, d) {
+  const fx = al_vec_ref(cx, 1n);
+  const tag = head(node);
+  const ivmap = (bm.get("ivmap") ?? null);
+  if (al_eq(tag, sym("idv"))) {
+    const rx = xaAirOptLvSvTree(nth(2n, node), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+    if ((rx === null)) {
+      return null;
+    } else {
+      const iv = xaAirOptLvI32GetIv(nth(2n, node), ivmap);
+      const dv = nth(3n, node);
+      const kind = nth(1n, node);
+      const p2 = xaAirOptLvI32P2(dv, 0n);
+      if ((al_eq(kind, sym("fmod")) && (p2 >= 1n))) {
+        const cm = xaAirOptLvSvIc((dv - 1n), vty, tail(rx), fx);
+        return xaAirOptLoopEmit(tail(cm), "lv_dm", vty, "v.and", [head(rx), head(cm)], fx);
+      } else if (al_eq(kind, sym("fdiv"))) {
+        return xaAirOptLvSvFdiv(head(rx), head(iv), tail(iv), dv, vty, tail(rx), fx);
+      } else if (al_eq(kind, sym("fmod"))) {
+        const fq = xaAirOptLvSvFdiv(head(rx), head(iv), tail(iv), dv, vty, tail(rx), fx);
+        const cn = xaAirOptLvSvIc((0n - dv), vty, tail(fq), fx);
+        const pr = xaAirOptLoopEmit(tail(cn), "lv_dp", vty, "v.mul", [head(fq), head(cn)], fx);
+        return xaAirOptLoopEmit(tail(pr), "lv_dr", vty, "v.add", [head(rx), head(pr)], fx);
+      } else {
+        const fq = xaAirOptLvSvFdiv(head(rx), head(iv), tail(iv), dv, vty, tail(rx), fx);
+        if ((head(iv) >= 0n)) {
+          return fq;
+        } else {
+          const cn = xaAirOptLvSvIc((0n - dv), vty, tail(fq), fx);
+          const pr = xaAirOptLoopEmit(tail(cn), "lv_dp", vty, "v.mul", [head(fq), head(cn)], fx);
+          const rm = xaAirOptLoopEmit(tail(pr), "lv_dr", vty, "v.add", [head(rx), head(pr)], fx);
+          const z = xaAirOptLvSvIc(0n, vty, tail(rm), fx);
+          const ng = xaAirOptLoopEmit(tail(z), "lv_dn", vty, "v.cmpgt", [head(z), head(rx)], fx);
+          const nz = xaAirOptLoopEmit(tail(ng), "lv_dz", vty, "v.cmpgt", [head(rm), head(z)], fx);
+          const an = xaAirOptLoopEmit(tail(nz), "lv_da", vty, "v.and", [head(ng), head(nz)], fx);
+          const c1 = xaAirOptLvSvIc(1n, vty, tail(an), fx);
+          const ad = xaAirOptLoopEmit(tail(c1), "lv_d1", vty, "v.and", [head(an), head(c1)], fx);
+          return xaAirOptLoopEmit(tail(ad), "lv_dq", vty, "v.add", [head(fq), head(ad)], fx);
+        }
+      }
+    }
+  } else if (al_eq(tag, sym("ish"))) {
+    const rx = xaAirOptLvSvTree(nth(2n, node), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+    if ((rx === null)) {
+      return null;
+    } else {
+      const sop = nth(1n, node);
+      const k = nth(3n, node);
+      const iv = xaAirOptLvI32GetIv(nth(2n, node), ivmap);
+      if ((k === 0n)) {
+        return rx;
+      } else if ((!(al_equal(sop, "v.sar")))) {
+        return xaAirOptLoopEmit(
+          tail(rx),
+          "lv_sh",
+          vty,
+          (al_equal(sop, "v.shr63") ? "v.shr" : sop),
+          [head(rx), [sym("imm-i"), k]],
+          fx
+        );
+      } else if ((head(iv) >= 0n)) {
+        return xaAirOptLoopEmit(tail(rx), "lv_sh", vty, "v.shr", [head(rx), [sym("imm-i"), k]], fx);
+      } else if ((k === 31n)) {
+        const z = xaAirOptLvSvIc(0n, vty, tail(rx), fx);
+        return xaAirOptLoopEmit(tail(z), "lv_sg", vty, "v.cmpgt", [head(z), head(rx)], fx);
+      } else {
+        const sh = xaAirOptLoopEmit(tail(rx), "lv_sh", vty, "v.shr", [head(rx), [sym("imm-i"), k]], fx);
+        const sb = al_wrap((1n << (al_wrap((31n - k)) & 63n)));
+        const cp = xaAirOptLvSvIc(sb, vty, tail(sh), fx);
+        const xo = xaAirOptLoopEmit(tail(cp), "lv_sx", vty, "v.xor", [head(sh), head(cp)], fx);
+        const cn = xaAirOptLvSvIc((0n - sb), vty, tail(xo), fx);
+        return xaAirOptLoopEmit(tail(cn), "lv_sa", vty, "v.add", [head(xo), head(cn)], fx);
+      }
+    }
+  } else if (al_eq(tag, sym("isl"))) {
+    return xaAirOptLvSvI32Sel(node, cx, env, bm, lds, vty, ms, d);
+  } else {
+    return null;
+  }
+}
+
+/** Emit vector code for `'isl` (`select (a cmp b) tv fv`) using `v.cmpgt` + branchless blend. */
+// local
+/** @param {bigint} d */
+function xaAirOptLvSvI32Sel(node, cx, env, bm, lds, vty, ms, d) {
+  const fx = al_vec_ref(cx, 1n);
+  const cmp = nth(1n, node);
+  const swap = (al_eq(cmp, sym("le")) || (al_eq(cmp, sym("ge")) || al_eq(cmp, sym("eq"))));
+  const tn = (al_truthy(swap) ? nth(5n, node) : nth(4n, node));
+  const fn = (al_truthy(swap) ? nth(4n, node) : nth(5n, node));
+  const ra = xaAirOptLvSvTree(nth(2n, node), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+  const rb = (
+    al_truthy(ra)
+      ? xaAirOptLvSvTree(nth(3n, node), cx, env, bm, lds, vty, tail(ra), al_wrap((d + 1n)))
+      : null
+  );
+  if ((rb === null)) {
+    return null;
+  } else {
+    const mk = ((al_eq(cmp, sym("gt")) || al_eq(cmp, sym("le"))) ? xaAirOptLoopEmit(tail(rb), "lv_cg", vty, "v.cmpgt", [head(ra), head(rb)], fx) : ((al_eq(cmp, sym("lt")) || al_eq(cmp, sym("ge"))) ? xaAirOptLoopEmit(tail(rb), "lv_cg", vty, "v.cmpgt", [head(rb), head(ra)], fx) : (() => {
+      const g1 = xaAirOptLoopEmit(tail(rb), "lv_cg", vty, "v.cmpgt", [head(ra), head(rb)], fx);
+      const g2 = xaAirOptLoopEmit(tail(g1), "lv_cg", vty, "v.cmpgt", [head(rb), head(ra)], fx);
+      return xaAirOptLoopEmit(tail(g2), "lv_cn", vty, "v.or", [head(g1), head(g2)], fx);
+    })()));
+    const ut = xaAirOptLvI32Unwrap(tn);
+    const uf = xaAirOptLvI32Unwrap(fn);
+    if ((al_eq(head(uf), sym("ic")) &&
+      (nth(1n, uf) === 0n) &&
+      al_eq(head(ut), sym("ic")) &&
+      (nth(1n, ut) === -1n))) {
+      return mk;
+    } else if ((al_eq(head(uf), sym("ic")) && (nth(1n, uf) === 0n))) {
+      const rt = xaAirOptLvSvTree(tn, cx, env, bm, lds, vty, tail(mk), al_wrap((d + 1n)));
+      if (al_truthy(rt)) {
+        return xaAirOptLoopEmit(tail(rt), "lv_sa", vty, "v.and", [head(mk), head(rt)], fx);
+      } else {
+        return null;
+      }
+    } else if ((al_eq(head(ut), sym("ic")) && al_eq(head(uf), sym("ic")))) {
+      const cf = xaAirOptLvSvIc(nth(1n, uf), vty, tail(mk), fx);
+      const cd = xaAirOptLvSvIc((xaAirOptLvI32Wrap(nth(1n, ut)) ^ xaAirOptLvI32Wrap(nth(1n, uf))), vty, tail(cf), fx);
+      const an = xaAirOptLoopEmit(tail(cd), "lv_sa", vty, "v.and", [head(mk), head(cd)], fx);
+      return xaAirOptLoopEmit(tail(an), "lv_sx", vty, "v.xor", [head(cf), head(an)], fx);
+    } else {
+      const rt = xaAirOptLvSvTree(tn, cx, env, bm, lds, vty, tail(mk), al_wrap((d + 1n)));
+      const rf = (
+        al_truthy(rt)
+          ? xaAirOptLvSvTree(fn, cx, env, bm, lds, vty, tail(rt), al_wrap((d + 1n)))
+          : null
+      );
+      if ((rf === null)) {
+        return null;
+      } else {
+        const xo = xaAirOptLoopEmit(tail(rf), "lv_sx", vty, "v.xor", [head(rt), head(rf)], fx);
+        const an = xaAirOptLoopEmit(tail(xo), "lv_sa", vty, "v.and", [head(mk), head(xo)], fx);
+        return xaAirOptLoopEmit(tail(an), "lv_sb", vty, "v.xor", [head(rf), head(an)], fx);
+      }
+    }
+  }
+}
+
+/** Emit a single `v.cmpgt` mask (`-1` when true, `0` when false) for `(isl cmp a b (ic 1) (ic 0))` or nil. */
+// local
+/** @param {bigint} d */
+function xaAirOptLvSvI32Bmask(u, cx, env, bm, lds, vty, ms, d) {
+  const fx = al_vec_ref(cx, 1n);
+  const cmp = ((pairp(u) && al_eq(head(u), sym("isl"))) ? nth(1n, u) : null);
+  const ut = (al_truthy(cmp) ? xaAirOptLvI32Unwrap(nth(4n, u)) : null);
+  const uf = (al_truthy(cmp) ? xaAirOptLvI32Unwrap(nth(5n, u)) : null);
+  if ((!(al_truthy(cmp) &&
+    al_eq(head(ut), sym("ic")) &&
+    (nth(1n, ut) === 1n) &&
+    al_eq(head(uf), sym("ic")) &&
+    (nth(1n, uf) === 0n)))) {
+    return null;
+  } else {
+    const ua = xaAirOptLvI32Unwrap(nth(2n, u));
+    const ub = xaAirOptLvI32Unwrap(nth(3n, u));
+    if ((al_eq(cmp, sym("gt")) || al_eq(cmp, sym("lt")))) {
+      const ra = xaAirOptLvSvTree(nth(2n, u), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+      const rb = (
+        al_truthy(ra)
+          ? xaAirOptLvSvTree(nth(3n, u), cx, env, bm, lds, vty, tail(ra), al_wrap((d + 1n)))
+          : null
+      );
+      if (al_truthy(rb)) {
+        return xaAirOptLoopEmit(
+          tail(rb),
+          "lv_cg",
+          vty,
+          "v.cmpgt",
+          (al_eq(cmp, sym("gt")) ? [head(ra), head(rb)] : [head(rb), head(ra)]),
+          fx
+        );
+      } else {
+        return null;
+      }
+    } else if ((al_eq(cmp, sym("le")) && al_eq(head(ub), sym("ic")) && (nth(1n, ub) < 2147483647n))) {
+      const ra = xaAirOptLvSvTree(nth(2n, u), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+      const cp = (al_truthy(ra) ? xaAirOptLvSvIc((nth(1n, ub) + 1n), vty, tail(ra), fx) : null);
+      if (al_truthy(cp)) {
+        return xaAirOptLoopEmit(tail(cp), "lv_cg", vty, "v.cmpgt", [head(cp), head(ra)], fx);
+      } else {
+        return null;
+      }
+    } else if ((al_eq(cmp, sym("ge")) && al_eq(head(ub), sym("ic")) && (nth(1n, ub) > -2147483648n))) {
+      const ra = xaAirOptLvSvTree(nth(2n, u), cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+      const cm = (al_truthy(ra) ? xaAirOptLvSvIc((nth(1n, ub) - 1n), vty, tail(ra), fx) : null);
+      if (al_truthy(cm)) {
+        return xaAirOptLoopEmit(tail(cm), "lv_cg", vty, "v.cmpgt", [head(ra), head(cm)], fx);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Emit `i32` add (`sub-p = nil`) or subtract (`sub-p = t`) with 0/1 mask fusion, constant/mul folding, and native `v.sub`. */
+// local
+/** @param {bigint} d */
+function xaAirOptLvSvI32Addsub(subP, nx, ny, cx, env, bm, lds, vty, ms, d) {
+  const fx = al_vec_ref(cx, 1n);
+  const uy = xaAirOptLvI32Unwrap(ny);
+  const ivmap = (bm.get("ivmap") ?? null);
+  const bmY = xaAirOptLvSvI32Bmask(uy, cx, env, bm, lds, vty, ms, d);
+  const bmX = (
+    (al_truthy(subP) || (!(bmY === null)))
+      ? null
+      : xaAirOptLvSvI32Bmask(xaAirOptLvI32Unwrap(nx), cx, env, bm, lds, vty, ms, d)
+  );
+  if ((!(bmY === null))) {
+    const rx = xaAirOptLvSvTree(nx, cx, env, bm, lds, vty, tail(bmY), al_wrap((d + 1n)));
+    if (al_truthy(rx)) {
+      return xaAirOptLoopEmit(
+        tail(rx),
+        "lv_vo",
+        vty,
+        (al_truthy(subP) ? "v.add" : "v.sub"),
+        [head(rx), head(bmY)],
+        fx
+      );
+    } else {
+      return null;
+    }
+  } else if ((!(bmX === null))) {
+    const ry = xaAirOptLvSvTree(ny, cx, env, bm, lds, vty, tail(bmX), al_wrap((d + 1n)));
+    if (al_truthy(ry)) {
+      return xaAirOptLoopEmit(tail(ry), "lv_vo", vty, "v.sub", [head(ry), head(bmX)], fx);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(subP) &&
+    al_eq(head(uy), sym("idv")) &&
+    al_eq(nth(1n, uy), sym("fdiv")) &&
+    al_truthy((() => {
+      const iv = xaAirOptLvI32GetIv(nth(2n, uy), ivmap);
+      return (
+        al_bool((head(iv) >= 0n)) &&
+        (al_bool((tail(iv) < (2n * nth(3n, uy)))) && al_bool((tail(iv) >= nth(3n, uy))))
+      );
+    })()))) {
+    const rx = xaAirOptLvSvTree(nx, cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+    const ra = (
+      al_truthy(rx)
+        ? xaAirOptLvSvTree(nth(2n, uy), cx, env, bm, lds, vty, tail(rx), al_wrap((d + 1n)))
+        : null
+    );
+    const cd = (al_truthy(ra) ? xaAirOptLvSvIc((nth(3n, uy) - 1n), vty, tail(ra), fx) : null);
+    const gt = (
+      al_truthy(cd)
+        ? xaAirOptLoopEmit(tail(cd), "lv_dg", vty, "v.cmpgt", [head(ra), head(cd)], fx)
+        : null
+    );
+    if (al_truthy(gt)) {
+      return xaAirOptLoopEmit(tail(gt), "lv_vo", vty, "v.add", [head(rx), head(gt)], fx);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(subP) && al_eq(head(uy), sym("ic")))) {
+    const rx = xaAirOptLvSvTree(nx, cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+    const cn = (al_truthy(rx) ? xaAirOptLvSvIc((0n - nth(1n, uy)), vty, tail(rx), fx) : null);
+    if (al_truthy(cn)) {
+      return xaAirOptLoopEmit(tail(cn), "lv_vo", vty, "v.add", [head(rx), head(cn)], fx);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(subP) &&
+    al_eq(head(uy), sym("o")) &&
+    al_equal(nth(1n, uy), "v.mul") &&
+    (al_eq(head(xaAirOptLvI32Unwrap(nth(3n, uy))), sym("ic")) ||
+      al_eq(head(xaAirOptLvI32Unwrap(nth(2n, uy))), sym("ic"))))) {
+    const u2 = xaAirOptLvI32Unwrap(nth(2n, uy));
+    const u3 = xaAirOptLvI32Unwrap(nth(3n, uy));
+    const cval = (al_eq(head(u3), sym("ic")) ? nth(1n, u3) : nth(1n, u2));
+    const mn = (al_eq(head(u3), sym("ic")) ? nth(2n, uy) : nth(3n, uy));
+    const rx = xaAirOptLvSvTree(nx, cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+    const rm = (
+      al_truthy(rx)
+        ? xaAirOptLvSvTree(mn, cx, env, bm, lds, vty, tail(rx), al_wrap((d + 1n)))
+        : null
+    );
+    const cn = (al_truthy(rm) ? xaAirOptLvSvIc((0n - cval), vty, tail(rm), fx) : null);
+    const pr = (
+      al_truthy(cn)
+        ? xaAirOptLoopEmit(tail(cn), "lv_vo", vty, "v.mul", [head(rm), head(cn)], fx)
+        : null
+    );
+    if (al_truthy(pr)) {
+      return xaAirOptLoopEmit(tail(pr), "lv_vo", vty, "v.add", [head(rx), head(pr)], fx);
+    } else {
+      return null;
+    }
+  } else {
+    const rx = xaAirOptLvSvTree(nx, cx, env, bm, lds, vty, ms, al_wrap((d + 1n)));
+    const ry = (
+      al_truthy(rx)
+        ? xaAirOptLvSvTree(ny, cx, env, bm, lds, vty, tail(rx), al_wrap((d + 1n)))
+        : null
+    );
+    if ((ry === null)) {
+      return null;
+    } else {
+      return xaAirOptLoopEmit(
+        tail(ry),
+        "lv_vo",
+        vty,
+        (al_truthy(subP) ? "v.sub" : "v.add"),
+        [head(rx), head(ry)],
+        fx
+      );
+    }
+  }
 }
 

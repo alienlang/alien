@@ -517,6 +517,11 @@ fn xaire_tests_25_harden(acc: XaaeStList) -> XaaeStList {
     let m_cln = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_length c)) (ret r))))";
     let m_crv = "(air-module m (func main () -> (val) (block entry () (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_reverse c)) (ret r))))";
     let m_cnt = "(air-module m (func main () -> (val) (block entry () (= k (h.const 999999)) (= (p ptr) (l.alloc (i 24) (i 2056))) (= (c val) (l.tag p (i 1))) (l.store val p (i 8) c) (l.store val p (i 16) c) (= r (call.rt rt_b_nth k c)) (ret r))))";
+    let m_um = "(air-module m (func main () -> (i64 i64) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1000))) (= (b (v i32 4)) (v.broadcast (type (v i32 4)) (i 1374389535))) (= (c (v i32 4)) (v.umulhs a b (i 5))) (= (d (v i32 4)) (v.shr c (i 1))) (= (e (v i32 4)) (v.shl d (i 1))) (= (r0 i32) (v.extract (type i32) c (i 0))) (= (r1 i32) (v.extract (type i32) e (i 0))) (= (w0 i64) (l.sext i64 r0)) (= (w1 i64) (l.sext i64 r1)) (ret w0 w1))))";
+    let m_ub1 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 32))) (ret r))))";
+    let m_ub2 = "(air-module m (func main () -> ((v f64 2)) (block entry () (= (a (v f64 2)) (v.broadcast (type (v f64 2)) (f 1.0))) (= (r (v f64 2)) (v.shl a (i 1))) (ret r))))";
+    let m_ub3 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i 18446744073709551647))) (ret r))))";
+    let m_ub4 = "(air-module m (func main () -> ((v i32 4)) (block entry () (= (a (v i32 4)) (v.broadcast (type (v i32 4)) (i 1))) (= (r (v i32 4)) (v.shr a (i -18446744073709551615))) (ret r))))";
     let __th_1 = acc;
     let __th_2 = xaire_st_check("70a.reify_cdr_cycle", m_cdr, "main", None, 500, None, sym("done"), "(#<href 0x10000001> . #<href 0x10000001>)", __th_1);
     let __th_3 = xaire_st_check("70b.reify_car_cycle", m_car, "main", None, 500, None, sym("done"), "(#<href 0x10000001>)", __th_2);
@@ -528,7 +533,12 @@ fn xaire_tests_25_harden(acc: XaaeStList) -> XaaeStList {
     let __th_9 = xaire_st_check("70h.cyclic_equal_trap", m_ceq, "main", None, 500, None, sym("trap"), "fuel", __th_8);
     let __th_10 = xaire_st_check("70i.cyclic_length_trap", m_cln, "main", None, 500, None, sym("trap"), "fuel", __th_9);
     let __th_11 = xaire_st_check("70j.cyclic_reverse_trap", m_crv, "main", None, 500, None, sym("trap"), "fuel", __th_10);
-    xaire_st_check("70k.cyclic_nth_trap", m_cnt, "main", None, 500, None, sym("trap"), "fuel", __th_11)
+    let __th_12 = xaire_st_check("70k.cyclic_nth_trap", m_cnt, "main", None, 500, None, sym("trap"), "fuel", __th_11);
+    let __th_13 = xaire_st_check("70l.simd_umulhs_shr_shl", m_um, "main", None, 500, None, sym("done"), "(values 10 10)", __th_12);
+    let __th_14 = xaire_st_check("70m.simd_shr_oob_trap", m_ub1, "main", None, 500, None, sym("trap"), "type", __th_13);
+    let __th_15 = xaire_st_check("70n.simd_shl_f64_trap", m_ub2, "main", None, 500, None, sym("trap"), "type", __th_14);
+    let __th_16 = xaire_st_check("70o.simd_shr_bigpos_trap", m_ub3, "main", None, 500, None, sym("trap"), "type", __th_15);
+    xaire_st_check("70p.simd_shr_bigneg_trap", m_ub4, "main", None, 500, None, sym("trap"), "type", __th_16)
 }
 
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,

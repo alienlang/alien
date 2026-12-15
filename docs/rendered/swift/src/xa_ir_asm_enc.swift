@@ -211,7 +211,7 @@ func xaInstSize(_ ins: Any?, _ pos: Any?) -> Any? {
         return 4 + xaMemTailLen(nth(1, ins), nth(2, ins))
     case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 132, 133, 161, 162:
         return 5
-    case 112, 253, 254, 255, 257, 258, 264, 270:
+    case 112, 253, 254, 255, 257, 258, 264, 270, 274, 275, 276:
         return 6
     case 265:
         return 7
@@ -255,7 +255,7 @@ func xaInstSize(_ ins: Any?, _ pos: Any?) -> Any? {
         } else {
             return 8
         }
-    case 164, 165, 166, 167, 172, 173, 174, 175, 176, 177, 178, 212, 213, 214, 249, 250, 251, 252, 256, 259, 260, 268, 269, 271, 272:
+    case 164, 165, 166, 167, 172, 173, 174, 175, 176, 177, 178, 212, 213, 214, 249, 250, 251, 252, 256, 259, 260, 268, 269, 271, 272, 273:
         return 5
     case 169, 170, 198, 200, 202:
         if (nth(1, ins) >= 8 || nth(2, ins) >= 8) {
@@ -1134,7 +1134,7 @@ func xaEncInstRaw(_ ins: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any?
         return xaEncInstRawLow(ins, vaddr, lbls, acc)
     } else if op < 130 {
         return xaEncInstRawMid(ins, vaddr, lbls, acc)
-    } else if ((op >= 249 && op <= 260) || op == 264 || op == 265 || (op >= 268 && op <= 272)) {
+    } else if ((op >= 249 && op <= 260) || op == 264 || op == 265 || (op >= 268 && op <= 276)) {
         return xaEncAvx2IntRaw(op, ins, acc)
     } else {
         return xaEncInstRawHigh(ins, vaddr, lbls, acc)
@@ -1150,12 +1150,12 @@ private func xaChkU1(_ n: Any?, _ what: Any?) -> Any? {
     }
 }
 
-/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272.
+/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276.
 func xaEncAvx2IntRaw(_ op: Any?, _ ins: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(nth(1, ins), "avx2-int")
     let s = xaChkReg16(nth(2, ins), "avx2-int")
     switch op {
-    case 249, 250, 251, 252, 268, 269:
+    case 249, 250, 251, 252, 268, 269, 273:
         return xaEncVexYyyPpRaw(
             1,
             1,
@@ -1172,6 +1172,8 @@ func xaEncAvx2IntRaw(_ op: Any?, _ ins: Any?, _ acc: Any?) -> Any? {
                     return 100
                 case 269:
                     return 102
+                case 273:
+                    return 250
                 default:
                     return 108
                 }
@@ -1181,33 +1183,45 @@ func xaEncAvx2IntRaw(_ op: Any?, _ ins: Any?, _ acc: Any?) -> Any? {
             xaChkReg16(nth(3, ins), "avx2-int"),
             acc
         )
-    case 253, 254:
-        let b1 = xaVexB1(0, xaRegHi(s), 1)
-        let b2 = xaVexB2Pp(0, d, 1, 1)
-        let mrm = xaModrm(3, (op == 253 ? 2 : 6), xaRegLo(s))
-        let ib = xaChkU8(nth(3, ins), "vpsrlq/vpsllq")
-        return (xaPk6(196, b1, b2, 115, mrm, ib), acc)
+    case 253, 254, 274, 275:
+        return (xaPk6(
+            196,
+            xaVexB1(0, xaRegHi(s), 1),
+            xaVexB2Pp(0, d, 1, 1),
+            ((op == 253 || op == 254) ? 115 : 114),
+            xaModrm(3, ((op == 253 || op == 274) ? 2 : 6), xaRegLo(s)),
+            xaChkU8(nth(3, ins), "vpsrld/vpslld/vpsrlq/vpsllq")
+        ), acc)
     case 255:
-        let b1 = xaVexB1(xaRegHi(d), xaRegHi(s), 1)
-        let b2 = xaVexB2Pp(0, 0, 1, 1)
-        let mrm = xaModrm(3, xaRegLo(d), xaRegLo(s))
-        let ib = xaChkU8(nth(3, ins), "vpshufd")
-        return (xaPk6(196, b1, b2, 112, mrm, ib), acc)
+        return (xaPk6(
+            196,
+            xaVexB1(xaRegHi(d), xaRegHi(s), 1),
+            xaVexB2Pp(0, 0, 1, 1),
+            112,
+            xaModrm(3, xaRegLo(d), xaRegLo(s)),
+            xaChkU8(nth(3, ins), "vpshufd")
+        ), acc)
     case 256:
         return xaEncVexYyPpRaw(2, 1, 89, d, s, acc)
     case 257:
         let s2 = xaChkReg16(nth(3, ins), "vinserti128")
-        let ib = xaChkU1(nth(4, ins), "vinserti128")
-        let b1 = xaVexB1(xaRegHi(d), xaRegHi(s2), 3)
-        let b2 = xaVexB2Pp(0, s, 1, 1)
-        let mrm = xaModrm(3, xaRegLo(d), xaRegLo(s2))
-        return (xaPk6(196, b1, b2, 56, mrm, ib), acc)
+        return (xaPk6(
+            196,
+            xaVexB1(xaRegHi(d), xaRegHi(s2), 3),
+            xaVexB2Pp(0, s, 1, 1),
+            56,
+            xaModrm(3, xaRegLo(d), xaRegLo(s2)),
+            xaChkU1(nth(4, ins), "vinserti128")
+        ), acc)
     case 258:
-        let ib = xaChkU1(nth(3, ins), "vextracti128")
-        let b1 = xaVexB1(xaRegHi(s), xaRegHi(d), 3)
-        let b2 = xaVexB2Pp(0, 0, 1, 1)
-        let mrm = xaModrm(3, xaRegLo(s), xaRegLo(d))
-        return (xaPk6(196, b1, b2, 57, mrm, ib), acc)
+        return (xaPk6(
+            196,
+            xaVexB1(xaRegHi(s), xaRegHi(d), 3),
+            xaVexB2Pp(0, 0, 1, 1),
+            57,
+            xaModrm(3, xaRegLo(s), xaRegLo(d)),
+            xaChkU1(nth(3, ins), "vextracti128")
+        ), acc)
     case 259:
         return xaEncVexRrrPpRaw(1, 1, 1, 0, 110, d, 0, s, acc)
     case 260:
@@ -1237,17 +1251,28 @@ func xaEncAvx2IntRaw(_ op: Any?, _ ins: Any?, _ acc: Any?) -> Any? {
         }
     case 271, 272:
         return xaEncVexYyPpRaw(1, (op == 271 ? 0 : 1), 80, d, s, acc)
+    case 276:
+        let s2 = xaChkReg16(nth(3, ins), "vpblendd")
+        let ib = xaChkU8(nth(4, ins), "vpblendd")
+        return (xaPk6(
+            196,
+            xaVexB1(xaRegHi(d), xaRegHi(s2), 3),
+            xaVexB2Pp(0, s, 1, 1),
+            2,
+            xaModrm(3, xaRegLo(d), xaRegLo(s2)),
+            ib
+        ), acc)
     default:
         return xaX64MirUnknownErr(op)
     }
 }
 
-/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272 in Intel-syntax GAS.
+/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS.
 func xaGasAvx2Int(_ op: Any?, _ ins: Any?) -> Any? {
     let d = xaChkReg16(nth(1, ins), "avx2-int")
     let s = xaChkReg16(nth(2, ins), "avx2-int")
     switch op {
-    case 249, 250, 251, 252, 264, 268, 269:
+    case 249, 250, 251, 252, 264, 268, 269, 273:
         return xaGasYyy(
             ({
                 switch op {
@@ -1263,6 +1288,8 @@ func xaGasAvx2Int(_ op: Any?, _ ins: Any?) -> Any? {
                     return "  vpcmpgtb "
                 case 269:
                     return "  vpcmpgtd "
+                case 273:
+                    return "  vpsubd "
                 default:
                     return "  vpunpcklqdq "
                 }
@@ -1271,7 +1298,7 @@ func xaGasAvx2Int(_ op: Any?, _ ins: Any?) -> Any? {
             s,
             xaChkReg16(nth(3, ins), "avx2-int")
         )
-    case 253, 254, 255, 265:
+    case 253, 254, 255, 265, 274, 275:
         return xaCat5(
             ({
                 switch op {
@@ -1281,6 +1308,10 @@ func xaGasAvx2Int(_ op: Any?, _ ins: Any?) -> Any? {
                     return "  vpsllq "
                 case 265:
                     return "  vprolq "
+                case 274:
+                    return "  vpsrld "
+                case 275:
+                    return "  vpslld "
                 default:
                     return "  vpshufd "
                 }
@@ -1333,6 +1364,20 @@ func xaGasAvx2Int(_ op: Any?, _ ins: Any?) -> Any? {
         }
     case 271, 272:
         return xaCat5((op == 271 ? "  vmovmskps " : "  vmovmskpd "), xaReg32Name(d), ", ", xaYmmName(s), "\n")
+    case 276:
+        return xaCat5(
+            "  vpblendd ",
+            xaYmmName(d),
+            ", ",
+            xaYmmName(s),
+            xaCat5(
+                ", ",
+                xaYmmName(xaChkReg16(nth(3, ins), "vpblendd")),
+                ", ",
+                String(xaChkU8(nth(4, ins), "vpblendd")),
+                "\n"
+            )
+        )
     default:
         return xaX64MirUnknownErr(op)
     }

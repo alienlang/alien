@@ -503,6 +503,9 @@ function xaInstSize(ins, pos) {
     case 258n:
     case 264n:
     case 270n:
+    case 274n:
+    case 275n:
+    case 276n:
     {
       return 6n;
     }
@@ -619,6 +622,7 @@ function xaInstSize(ins, pos) {
     case 269n:
     case 271n:
     case 272n:
+    case 273n:
     {
       return 5n;
     }
@@ -2079,7 +2083,7 @@ function xaEncInstRaw(ins, vaddr, lbls, acc) {
   } else if ((((op >= 249n) && (op <= 260n)) ||
     (op === 264n) ||
     (op === 265n) ||
-    ((op >= 268n) && (op <= 272n)))) {
+    ((op >= 268n) && (op <= 276n)))) {
     return xaEncAvx2IntRaw(op, ins, acc);
   } else {
     return xaEncInstRawHigh(ins, vaddr, lbls, acc);
@@ -2096,7 +2100,7 @@ function xaChkU1(n, what) {
   }
 }
 
-/** Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272. */
+/** Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276. */
 function xaEncAvx2IntRaw(op, ins, acc) {
   const d = xaChkReg16(nth(1n, ins), "avx2-int");
   const s = xaChkReg16(nth(2n, ins), "avx2-int");
@@ -2107,6 +2111,7 @@ function xaEncAvx2IntRaw(op, ins, acc) {
     case 252n:
     case 268n:
     case 269n:
+    case 273n:
     {
       return xaEncVexYyyPpRaw(1n, 1n, 0n, (() => {
         switch (op) {
@@ -2130,6 +2135,10 @@ function xaEncAvx2IntRaw(op, ins, acc) {
           {
             return 102n;
           }
+          case 273n:
+          {
+            return 250n;
+          }
           default:
           {
             return 108n;
@@ -2139,20 +2148,34 @@ function xaEncAvx2IntRaw(op, ins, acc) {
     }
     case 253n:
     case 254n:
+    case 274n:
+    case 275n:
     {
-      const b1 = xaVexB1(0n, xaRegHi(s), 1n);
-      const b2 = xaVexB2Pp(0n, d, 1n, 1n);
-      const mrm = xaModrm(3n, ((op === 253n) ? 2n : 6n), xaRegLo(s));
-      const ib = xaChkU8(nth(3n, ins), "vpsrlq/vpsllq");
-      return cons(xaPk6(196n, b1, b2, 115n, mrm, ib), acc);
+      return cons(
+        xaPk6(
+          196n,
+          xaVexB1(0n, xaRegHi(s), 1n),
+          xaVexB2Pp(0n, d, 1n, 1n),
+          (((op === 253n) || (op === 254n)) ? 115n : 114n),
+          xaModrm(3n, (((op === 253n) || (op === 274n)) ? 2n : 6n), xaRegLo(s)),
+          xaChkU8(nth(3n, ins), "vpsrld/vpslld/vpsrlq/vpsllq")
+        ),
+        acc
+      );
     }
     case 255n:
     {
-      const b1 = xaVexB1(xaRegHi(d), xaRegHi(s), 1n);
-      const b2 = xaVexB2Pp(0n, 0n, 1n, 1n);
-      const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
-      const ib = xaChkU8(nth(3n, ins), "vpshufd");
-      return cons(xaPk6(196n, b1, b2, 112n, mrm, ib), acc);
+      return cons(
+        xaPk6(
+          196n,
+          xaVexB1(xaRegHi(d), xaRegHi(s), 1n),
+          xaVexB2Pp(0n, 0n, 1n, 1n),
+          112n,
+          xaModrm(3n, xaRegLo(d), xaRegLo(s)),
+          xaChkU8(nth(3n, ins), "vpshufd")
+        ),
+        acc
+      );
     }
     case 256n:
     {
@@ -2161,19 +2184,31 @@ function xaEncAvx2IntRaw(op, ins, acc) {
     case 257n:
     {
       const s2 = xaChkReg16(nth(3n, ins), "vinserti128");
-      const ib = xaChkU1(nth(4n, ins), "vinserti128");
-      const b1 = xaVexB1(xaRegHi(d), xaRegHi(s2), 3n);
-      const b2 = xaVexB2Pp(0n, s, 1n, 1n);
-      const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s2));
-      return cons(xaPk6(196n, b1, b2, 56n, mrm, ib), acc);
+      return cons(
+        xaPk6(
+          196n,
+          xaVexB1(xaRegHi(d), xaRegHi(s2), 3n),
+          xaVexB2Pp(0n, s, 1n, 1n),
+          56n,
+          xaModrm(3n, xaRegLo(d), xaRegLo(s2)),
+          xaChkU1(nth(4n, ins), "vinserti128")
+        ),
+        acc
+      );
     }
     case 258n:
     {
-      const ib = xaChkU1(nth(3n, ins), "vextracti128");
-      const b1 = xaVexB1(xaRegHi(s), xaRegHi(d), 3n);
-      const b2 = xaVexB2Pp(0n, 0n, 1n, 1n);
-      const mrm = xaModrm(3n, xaRegLo(s), xaRegLo(d));
-      return cons(xaPk6(196n, b1, b2, 57n, mrm, ib), acc);
+      return cons(
+        xaPk6(
+          196n,
+          xaVexB1(xaRegHi(s), xaRegHi(d), 3n),
+          xaVexB2Pp(0n, 0n, 1n, 1n),
+          57n,
+          xaModrm(3n, xaRegLo(s), xaRegLo(d)),
+          xaChkU1(nth(3n, ins), "vextracti128")
+        ),
+        acc
+      );
     }
     case 259n:
     {
@@ -2236,6 +2271,22 @@ function xaEncAvx2IntRaw(op, ins, acc) {
     {
       return xaEncVexYyPpRaw(1n, ((op === 271n) ? 0n : 1n), 80n, d, s, acc);
     }
+    case 276n:
+    {
+      const s2 = xaChkReg16(nth(3n, ins), "vpblendd");
+      const ib = xaChkU8(nth(4n, ins), "vpblendd");
+      return cons(
+        xaPk6(
+          196n,
+          xaVexB1(xaRegHi(d), xaRegHi(s2), 3n),
+          xaVexB2Pp(0n, s, 1n, 1n),
+          2n,
+          xaModrm(3n, xaRegLo(d), xaRegLo(s2)),
+          ib
+        ),
+        acc
+      );
+    }
     default:
     {
       return xaX64MirUnknownErr(op);
@@ -2243,7 +2294,7 @@ function xaEncAvx2IntRaw(op, ins, acc) {
   }
 }
 
-/** Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..272 in Intel-syntax GAS. */
+/** Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS. */
 function xaGasAvx2Int(op, ins) {
   const d = xaChkReg16(nth(1n, ins), "avx2-int");
   const s = xaChkReg16(nth(2n, ins), "avx2-int");
@@ -2255,6 +2306,7 @@ function xaGasAvx2Int(op, ins) {
     case 264n:
     case 268n:
     case 269n:
+    case 273n:
     {
       return xaGasYyy(
         (() => {
@@ -2283,6 +2335,10 @@ function xaGasAvx2Int(op, ins) {
             {
               return "  vpcmpgtd ";
             }
+            case 273n:
+            {
+              return "  vpsubd ";
+            }
             default:
             {
               return "  vpunpcklqdq ";
@@ -2298,6 +2354,8 @@ function xaGasAvx2Int(op, ins) {
     case 254n:
     case 255n:
     case 265n:
+    case 274n:
+    case 275n:
     {
       return xaCat5(
         (() => {
@@ -2313,6 +2371,14 @@ function xaGasAvx2Int(op, ins) {
             case 265n:
             {
               return "  vprolq ";
+            }
+            case 274n:
+            {
+              return "  vpsrld ";
+            }
+            case 275n:
+            {
+              return "  vpslld ";
             }
             default:
             {
@@ -2383,6 +2449,22 @@ function xaGasAvx2Int(op, ins) {
     case 272n:
     {
       return xaCat5(((op === 271n) ? "  vmovmskps " : "  vmovmskpd "), xaReg32Name(d), ", ", xaYmmName(s), "\n");
+    }
+    case 276n:
+    {
+      return xaCat5(
+        "  vpblendd ",
+        xaYmmName(d),
+        ", ",
+        xaYmmName(s),
+        xaCat5(
+          ", ",
+          xaYmmName(xaChkReg16(nth(3n, ins), "vpblendd")),
+          ", ",
+          al_str(xaChkU8(nth(4n, ins), "vpblendd")),
+          "\n"
+        )
+      );
     }
     default:
     {

@@ -358,12 +358,16 @@
       (xav-gen-cross 262 (list r r '(0 1 2 3 8 9 10 11)))
       (xav-gen-cross 264 rrr)
       (xav-gen-cross 265 (list r r '(0 1 7 31 63 128 255)))
-      ;; First-class 256-bit AVX/AVX2 compare & movemask opcodes 268..272 across low/high GPR+YMM regs & predicates
+      ;; First-class 256-bit AVX/AVX2 compare, movemask, and i32 shift/sub/blend opcodes 268..276
       (xav-gen-cross 268 rrr)
       (xav-gen-cross 269 rrr)
       (xav-gen-cross 270 (list r r r '(0 1 2 14 17 30 31)))
       (xav-gen-cross 271 (list '(0 4 5 7 8 12 13 15) r))
       (xav-gen-cross 272 (list '(0 4 5 7 8 12 13 15) r))
+      (xav-gen-cross 273 rrr)
+      (xav-gen-cross 274 (list r r '(0 1 2 7 12 16 24 31)))
+      (xav-gen-cross 275 (list r r '(0 1 2 7 12 16 24 31)))
+      (xav-gen-cross 276 (list r r r '(0 1 85 170 255)))
       (append '((227) (228) (229) (230) (231) (232) (233) (234) (237) (243) (244))))))
 
 ;; Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and

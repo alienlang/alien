@@ -602,7 +602,7 @@ fn xa_be_x64_ext_u16_pair_loop(xs: Val, lt_m: Val, acc: Val) -> Val {
 fn xa_be_x64_ext_def_mask(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 18 | 20 | 21 | 22 | 28 | 263 | 39 | 41 | 43 | 45 | 50 | 51 | 71 | 75 | 136 | 142 | 144 | 186 | 188 | 190 | 191 | 267 | 210 | 211 | 248 | 268 | 269 | 270 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 18 | 20 | 21 | 22 | 28 | 263 | 39 | 41 | 43 | 45 | 50 | 51 | 71 | 75 | 136 | 142 | 144 | 186 | 188 | 190 | 191 | 267 | 210 | 211 | 248 | 268 | 269 | 270 | 273 | 274 | 275 | 276 => {
             0
         }
         17 => {
@@ -5015,7 +5015,7 @@ pub fn xa_be_x64_chk_avx2_int_ok(op: Val, ins: Val) -> Val {
                     256 | 259 | 260 | 271 | 272 => {
                         3
                     }
-                    257 | 270 => {
+                    257 | 270 | 276 => {
                         5
                     }
                     _ => {
@@ -5027,10 +5027,10 @@ pub fn xa_be_x64_chk_avx2_int_ok(op: Val, ins: Val) -> Val {
                 if al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) {
                     {
                         match op {
-                            249 | 250 | 251 | 252 | 264 | 268 | 269 => {
+                            249 | 250 | 251 | 252 | 264 | 268 | 269 | 273 => {
                                 xa_be_x64_chk_reg_p(nth(3, ins))
                             }
-                            253 | 254 | 255 | 265 => {
+                            253 | 254 | 255 | 265 | 274 | 275 => {
                                 (
                                     numberp(nth(3, ins)) &&
                                     ((!(f64p(nth(3, ins)))) && ((nth(3, ins) >= 0) && (nth(3, ins) <= 255)))
@@ -5051,6 +5051,16 @@ pub fn xa_be_x64_chk_avx2_int_ok(op: Val, ins: Val) -> Val {
                                     (
                                         numberp(nth(4, ins)) &&
                                         ((!(f64p(nth(4, ins)))) && ((nth(4, ins) >= 0) && (nth(4, ins) <= 31)))
+                                    )
+                                } else {
+                                    None
+                                }
+                            }
+                            276 => {
+                                if al_truthy(&(xa_be_x64_chk_reg_p(nth(3, ins)))) {
+                                    (
+                                        numberp(nth(4, ins)) &&
+                                        ((!(f64p(nth(4, ins)))) && ((nth(4, ins) >= 0) && (nth(4, ins) <= 255)))
                                     )
                                 } else {
                                     None

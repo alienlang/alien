@@ -1622,6 +1622,9 @@ fun xavAirOpRows(): List<Any?> {
         listOf("v.and", 2L, 2L, null),
         listOf("v.xor", 2L, 2L, null),
         listOf("v.fma", 3L, 3L, null),
+        listOf("v.umulhs", 3L, 3L, null),
+        listOf("v.shr", 2L, 2L, null),
+        listOf("v.shl", 2L, 2L, null),
         listOf("v.broadcast", 1L, 2L, null),
         listOf("v.pack", 3L, 3L, null),
         listOf("v.packh", 3L, 3L, null),
@@ -3518,6 +3521,43 @@ fun xavAirVTypingErr(dsts: XaiStrPairList, op: String, args: Any?, valTy: XaiStr
         op == "v.widen" -> {
             return ((xavAirDst1Err(dsts, "vec", op)) != null ||
                 (xavAirOpndInErr(xavAirNthOpnd(rem, 0L), "vec", valTy, "v.widen operand")) != null)
+        }
+        op == "v.umulhs" -> {
+            val k = xavAirNthOpnd(args, 2L)
+            val t0 = xavAirOpndTy(xavAirNthOpnd(args, 0L), valTy)
+            val t1 = xavAirOpndTy(xavAirNthOpnd(args, 1L), valTy)
+            when {
+                !(pairp(dsts) && dsts.second == null && (d0 == "vec:i32:4" || d0 == "vec:i32:8")) -> {
+                    return "v.umulhs requires one (vec i32 4|8) destination"
+                }
+                !(t0 == d0 && t1 == d0) -> {
+                    return "v.umulhs requires two operands matching its destination type"
+                }
+                !(xavAirIntImmP(k) && nth(1L, k) >= 0L && nth(1L, k) <= 31L) -> {
+                    return "v.umulhs expects immediate shift 0..31"
+                }
+                else -> {
+                    return null
+                }
+            }
+        }
+        (op == "v.shr" || op == "v.shl") -> {
+            val k = xavAirNthOpnd(args, 1L)
+            val t0 = xavAirOpndTy(xavAirNthOpnd(args, 0L), valTy)
+            when {
+                !(pairp(dsts) && dsts.second == null && (d0 == "vec:i32:4" || d0 == "vec:i32:8")) -> {
+                    return op + " requires one (vec i32 4|8) destination"
+                }
+                !(t0 == d0) -> {
+                    return op + " requires an operand matching its destination type"
+                }
+                !(xavAirIntImmP(k) && nth(1L, k) >= 0L && nth(1L, k) <= 31L) -> {
+                    return op + " expects immediate shift 0..31"
+                }
+                else -> {
+                    return null
+                }
+            }
         }
         op == "v.movemask" -> {
             return ((xavAirDst1Err(dsts, "i64", op)) != null ||
