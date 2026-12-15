@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 90 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tramp_start_prefix_ir_opts/3, xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b_opts/3, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir_opts/3, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_shaken/6, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_core_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_catch_only_ir_td/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_only_ir/1, xa_air_m4b_tramp_clone_only_ir/1, xa_air_m4b_tramp_sblj_raw_ir/2, xa_air_m4b_tramp_par_sb_ir_shaken/6, xa_air_m4b_trampoline_ir_mask/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_x64_ir/0, xa_ffi_cstr_leaf_target_p/1, xa_ffi_cstr_ret_ok_p/1, xa_ffi_cstr_ret_fix_p/1, xa_ffi_cstr_sig_ok_p/4, xa_ffi_cstr_leaf_or_scalar/5, xa_ffi_cstr_leaf_tramp_try/5]).
+-export([xa_air_m4b_tramp_start_prefix_ir_opts/3, xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b_opts/3, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir_opts/3, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_clo_ir_shaken/6, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_core_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_catch_only_ir_td/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_shani_only_ir/1, xa_air_m4b_tramp_clone_only_ir/1, xa_air_m4b_tramp_sblj_raw_ir/2, xa_air_m4b_tramp_par_sb_ir_shaken/6, xa_air_m4b_trampoline_ir_mask/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_x64_ir/0, xa_ffi_cstr_leaf_target_p/1, xa_ffi_cstr_ret_ok_p/1, xa_ffi_cstr_ret_fix_p/1, xa_ffi_cstr_sig_ok_p/4, xa_ffi_cstr_leaf_or_scalar/5, xa_ffi_cstr_leaf_tramp_try/5]).
 
 %% Set up the native thread/heap and find xa-cli-main in the finished export table (optional `--` list build & SSE4.1 probe).
 xa_air_m4b_tramp_start_prefix_ir_opts(DdP, Sse41P, Acc) ->
@@ -198,6 +198,30 @@ xa_air_m4b_tramp_start_prefix_ir_b_opts(DdP, Sse41P, Acc) ->
         cmp_ri(0, 0)
     ).
 
+%% Shared profile + GC-stats epilogue for custom CLI and generic startup paths.
+% local
+xa_air_m4b_tramp_prof_gc_epi(GcLbl, ExitLbl, Acc) ->
+    xa_asm(
+        Acc,
+        mov_rrip(0, "m4b_opt_profile"),
+        mov_rrip(1, "m4b_opt_profjson"),
+        or_rr(0, 1),
+        cmp_ri(0, 0),
+        jcc("e", GcLbl),
+        mov_rr(7, 1),
+        call("rt_print_profile"),
+        label(GcLbl),
+        mov_rrip(0, "m4b_opt_gcstats"),
+        cmp_ri(0, 0),
+        jcc("e", ExitLbl),
+        call("m4b_print_gc_stats")
+    ).
+
+%% Emit a stderr string print (`rt_write_cstr(2, msg_lbl + 2)`).
+% local
+xa_air_m4b_write_cstr_fd2(MsgLbl, Acc) ->
+    xa_asm(Acc, mov_ri(7, 2), lea_rip(6, MsgLbl), add_ri(6, 2), call("rt_write_cstr")).
+
 %% Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
 xa_air_m4b_tramp_start_custom_ir(Acc) ->
     xa_asm(
@@ -207,18 +231,7 @@ xa_air_m4b_tramp_start_custom_ir(Acc) ->
         mov_rr(2, 4),
         call("rt_call_clo"),
         mov_rr(14, 0),
-        mov_rrip(0, "m4b_opt_profile"),
-        mov_rrip(1, "m4b_opt_profjson"),
-        or_rr(0, 1),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_climain_gc"),
-        mov_rr(7, 1),
-        call("rt_print_profile"),
-        label(".Lm4b_climain_gc"),
-        mov_rrip(0, "m4b_opt_gcstats"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_climain_exit"),
-        call("m4b_print_gc_stats"),
+        xa_air_m4b_tramp_prof_gc_epi(".Lm4b_climain_gc", ".Lm4b_climain_exit"),
         label(".Lm4b_climain_exit"),
         mov_ri(7, 0),
         test_ri(14, 7),
@@ -235,18 +248,7 @@ xa_air_m4b_tramp_start_generic_ir(Acc) ->
         label(".Lm4b_nocli"),
         call("rt_cli_validate_flags"),
         call("m4b_run_cli_call"),
-        mov_rrip(0, "m4b_opt_profile"),
-        mov_rrip(1, "m4b_opt_profjson"),
-        or_rr(0, 1),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_nocli_gc"),
-        mov_rr(7, 1),
-        call("rt_print_profile"),
-        label(".Lm4b_nocli_gc"),
-        mov_rrip(0, "m4b_opt_gcstats"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_exit0"),
-        call("m4b_print_gc_stats")
+        xa_air_m4b_tramp_prof_gc_epi(".Lm4b_nocli_gc", ".Lm4b_exit0")
     ).
 
 %% Terminate with the selected status, or report startup heap mapping failure.
@@ -439,26 +441,17 @@ xa_air_m4b_tramp_cli_helpers_ir_b(Acc) ->
         label("m4b_print_gc_stats"),
         push(5),
         mov_rr(5, 4),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_gc_pfx"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_gc_pfx"),
         mov_ri(7, 2),
         mov_rgs(6, 144),
         mov_rgs(0, 152),
         add_rr(6, 0),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_gc_peak"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_gc_peak"),
         mov_ri(7, 2),
         mov_rgs(6, 168),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_gc_alloc"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_gc_alloc"),
         mov_ri(7, 2),
         mov_rgs(6, 160),
         mov_rr(0, 12),
@@ -466,31 +459,19 @@ xa_air_m4b_tramp_cli_helpers_ir_b(Acc) ->
         sub_rr(0, 1),
         add_rr(6, 0),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_gc_minor"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_gc_minor"),
         mov_ri(7, 2),
         mov_rgs(6, 144),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_gc_major"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_gc_major"),
         mov_ri(7, 2),
         mov_rgs(6, 152),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_gc_wswept"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_gc_wswept"),
         mov_ri(7, 2),
         mov_rrip(6, "rt_weak_swept"),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_nl"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_nl"),
         pop(5),
         ret()
     ).
@@ -554,18 +535,90 @@ xa_air_m4b_tramp_cli_helpers_ir_c(Acc) ->
         ret()
     ).
 
+%% Compare `argv[rbp-40]` against `flag-lbl` via `m4b_cstr_eq` and branch on `jcc-kind` to `target`.
+% local
+xa_air_m4b_cli_cmp(FlagLbl, JccKind, Target, Acc) ->
+    xa_asm(
+        Acc,
+        mov_rm(1, 5, -40),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(7, 9, 1),
+        lea_rip(6, FlagLbl),
+        call("m4b_cstr_eq"),
+        cmp_ri(0, 0),
+        jcc(JccKind, Target)
+    ).
+
+%% Advance CLI loop index `[rbp-40]`, validate `< rt_cli_argc`, and load next `argv[i]` into `dst-reg`.
+% local
+xa_air_m4b_cli_next_arg(DstReg, Acc) ->
+    xa_asm(
+        Acc,
+        mov_rm(1, 5, -40),
+        add_ri(1, 1),
+        mov_rrip(8, "rt_cli_argc"),
+        cmp_rr(1, 8),
+        jcc("ge", ".Lm4b_cf_bad"),
+        mov_mr(5, -40, 1),
+        mov_rrip(9, "rt_cli_argv"),
+        mov_rx64(DstReg, 9, 1)
+    ).
+
+%% Store immediate `rax=1` into each global option label in `opts`.
+% local
+xa_air_m4b_cli_set_opts(Opts, Acc) ->
+    case (Opts =:= nil orelse Opts =:= []) of
+        true -> Acc;
+        false -> xa_air_m4b_cli_set_opts(al_cdr(Opts), xa_asm(Acc, mov_ripr(al_car(Opts), 0)))
+    end.
+
+%% Table-driven CLI flag matcher loop for `m4b_run_cli_call` (`str`, `cons`, and `bool` flag kinds).
+% local
+xa_air_m4b_cli_flags_loop(Specs, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> Acc;
+        false ->
+            Sp = al_car(Specs),
+            Kind = al_nth(0, Sp),
+            Lbl = al_nth(1, Sp),
+            Flag = al_nth(2, Sp),
+            Nxt = al_nth(3, Sp),
+            A0 = case (Lbl =:= nil orelse Lbl =:= []) of
+                true -> Acc;
+                false -> xa_asm(Acc, label(Lbl))
+            end,
+            A1 = xa_air_m4b_cli_cmp(Flag, "e", Nxt, A0),
+            A2 = case (Kind =:= str) of
+                true -> xa_asm(A1, xa_air_m4b_cli_next_arg(0), mov_ripr(al_nth(4, Sp), 0), jmp(".Lm4b_cf_nx"));
+                false -> case (Kind =:= cons) of
+                    true -> xa_asm(
+                        A1,
+                        xa_air_m4b_cli_next_arg(7),
+                        call(al_nth(4, Sp)),
+                        mov_rr(7, 0),
+                        mov_rm(6, 5, -16),
+                        call("rt_b_cons"),
+                        mov_mr(5, -16, 0),
+                        jmp(".Lm4b_cf_nx")
+                    );
+                    false -> xa_asm(xa_air_m4b_cli_set_opts(al_nth(4, Sp), xa_asm(A1, mov_ri(0, 1))), jmp(".Lm4b_cf_nx"))
+                end
+            end,
+            xa_air_m4b_cli_flags_loop(al_cdr(Specs), A2)
+    end.
+
 %% Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 xa_air_m4b_tramp_cli_call_ir(Acc) ->
     _Th1 = Acc,
     _Th2 = xa_air_m4b_tramp_cli_call_ir_a(_Th1),
     _Th3 = xa_air_m4b_tramp_cli_call_ir_b(_Th2),
     _Th4 = xa_air_m4b_tramp_cli_call_ir_c(_Th3),
-    _Th5 = xa_air_m4b_tramp_cli_call_ir_d(_Th4),
-    _Th6 = xa_air_m4b_tramp_cli_call_ir_e(_Th5),
-    _Th7 = xa_air_m4b_tramp_cli_call_ir_f(_Th6),
-    xa_air_m4b_tramp_cli_call_ir_g(_Th7).
+    xa_air_m4b_tramp_cli_call_ir_d(_Th4).
 
-%% Segment A of `xa-air-m4b-tramp-cli-call-ir`: emits `m4b_run_cli_call`.
+%% Segment A of `xa-air-m4b-tramp-cli-call-ir`: loop header and `--call` / `--arg` / `--int-arg` / `--args` / `--bench`.
+%% Stack slots off rbp: -16 acc args list, -24 tmp parsed list, -32 result, -40 loop idx,
+%% -48 bench iters, -56 bench rem, -64 clo, -72 bench ms, -80 bench frac.
+% local
 xa_air_m4b_tramp_cli_call_ir_a(Acc) ->
     xa_asm(
         Acc,
@@ -590,61 +643,15 @@ xa_air_m4b_tramp_cli_call_ir_a(Acc) ->
         call("m4b_cstr_eq"),
         cmp_ri(0, 0),
         jcc("ne", ".Lm4b_cf_dn"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_call"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_arg"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_call_cstr", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_arg"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_arg"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_intarg"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        call("rt_w1s_str_from_cstr"),
-        mov_rr(7, 0),
-        mov_rm(6, 5, -16),
-        call("rt_b_cons"),
-        mov_mr(5, -16, 0),
-        jmp(".Lm4b_cf_nx"),
+        xa_air_m4b_cli_flags_loop(
+            [
+                [str, nil, "m4b_fl_call", ".Lm4b_cf_arg", "m4b_opt_call_cstr"],
+                [cons, ".Lm4b_cf_arg", "m4b_fl_arg", ".Lm4b_cf_intarg", "rt_w1s_str_from_cstr"]
+            ]
+        ),
         label(".Lm4b_cf_intarg"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_intarg"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_args"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
+        xa_air_m4b_cli_cmp("m4b_fl_intarg", "e", ".Lm4b_cf_args"),
+        xa_air_m4b_cli_next_arg(7),
         mov_mr(5, -48, 7),
         call("m4b_cstr_len"),
         mov_rm(7, 5, -48),
@@ -654,29 +661,10 @@ xa_air_m4b_tramp_cli_call_ir_a(Acc) ->
         mov_rm(6, 5, -16),
         call("rt_b_cons"),
         mov_mr(5, -16, 0),
-        jmp(".Lm4b_cf_nx")
-    ).
-
-%% Segment B of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_args` .. `.Lm4b_cf_raw`).
-xa_air_m4b_tramp_cli_call_ir_b(Acc) ->
-    xa_asm(
-        Acc,
+        jmp(".Lm4b_cf_nx"),
         label(".Lm4b_cf_args"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_args"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_bench"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
+        xa_air_m4b_cli_cmp("m4b_fl_args", "e", ".Lm4b_cf_bench"),
+        xa_air_m4b_cli_next_arg(7),
         call("rt_w1s_str_from_cstr"),
         mov_rr(7, 0),
         call("rt_b_parse_lisp"),
@@ -697,21 +685,8 @@ xa_air_m4b_tramp_cli_call_ir_b(Acc) ->
         mov_mr(5, -16, 0),
         jmp(".Lm4b_cfa_lp"),
         label(".Lm4b_cf_bench"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_bench"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_gcs"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
+        xa_air_m4b_cli_cmp("m4b_fl_bench", "e", ".Lm4b_cf_gcs"),
+        xa_air_m4b_cli_next_arg(7),
         mov_ri(0, 0),
         mov_ri(1, 0),
         label(".Lm4b_bn_lp"),
@@ -733,356 +708,67 @@ xa_air_m4b_tramp_cli_call_ir_b(Acc) ->
         cmp_ri(1, 0),
         jcc("e", ".Lm4b_cf_bad"),
         mov_ripr("m4b_opt_bench", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_gcs"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_gcstats"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_raw"),
-        mov_ri(0, 1),
-        mov_ripr("m4b_opt_gcstats", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_raw"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_raw"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_skipgc"),
-        mov_ri(0, 1),
-        mov_ripr("m4b_opt_raw", 0),
         jmp(".Lm4b_cf_nx")
     ).
 
-%% Segment C of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skipgc` .. `.Lm4b_cf_out`).
-xa_air_m4b_tramp_cli_call_ir_c(Acc) ->
+%% Segment B of `xa-air-m4b-tramp-cli-call-ir`: table-driven boolean, file-arg, output, and REPL CLI flags.
+% local
+xa_air_m4b_tramp_cli_call_ir_b(Acc) ->
     xa_asm(
         Acc,
+        xa_air_m4b_cli_flags_loop(
+            [
+                [bool, ".Lm4b_cf_gcs", "m4b_fl_gcstats", ".Lm4b_cf_raw", ["m4b_opt_gcstats"]],
+                [bool, ".Lm4b_cf_raw", "m4b_fl_raw", ".Lm4b_cf_skipgc", ["m4b_opt_raw"]]
+            ]
+        ),
         label(".Lm4b_cf_skipgc"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_filearg"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("ne", ".Lm4b_cf_do_filearg"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_filearg2"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_alnfilearg"),
+        xa_air_m4b_cli_cmp("m4b_fl_filearg", "ne", ".Lm4b_cf_do_filearg"),
+        xa_air_m4b_cli_cmp("m4b_fl_filearg2", "e", ".Lm4b_cf_alnfilearg"),
         label(".Lm4b_cf_do_filearg"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
+        xa_air_m4b_cli_next_arg(7),
         call("rt_cli_file_arg"),
         mov_rr(7, 0),
         mov_rm(6, 5, -16),
         call("rt_b_cons"),
         mov_mr(5, -16, 0),
         jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_alnfilearg"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_alnfilearg"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_alnmanifest"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        call("rt_cli_aln_file_arg"),
-        mov_rr(7, 0),
-        mov_rm(6, 5, -16),
-        call("rt_b_cons"),
-        mov_mr(5, -16, 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_alnmanifest"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_alnmanifest"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_out"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        call("rt_cli_aln_manifest"),
-        mov_rr(7, 0),
-        mov_rm(6, 5, -16),
-        call("rt_b_cons"),
-        mov_mr(5, -16, 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_out"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_out"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_outelf"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_out_cstr", 0),
-        jmp(".Lm4b_cf_nx")
+        xa_air_m4b_cli_flags_loop(
+            [
+                [cons, ".Lm4b_cf_alnfilearg", "m4b_fl_alnfilearg", ".Lm4b_cf_alnmanifest", "rt_cli_aln_file_arg"],
+                [cons, ".Lm4b_cf_alnmanifest", "m4b_fl_alnmanifest", ".Lm4b_cf_out", "rt_cli_aln_manifest"],
+                [str, ".Lm4b_cf_out", "m4b_fl_out", ".Lm4b_cf_outelf", "m4b_opt_out_cstr"],
+                [str, ".Lm4b_cf_outelf", "m4b_fl_outelf", ".Lm4b_cf_outelfhex", "m4b_opt_outelf_cstr"],
+                [str, ".Lm4b_cf_outelfhex", "m4b_fl_outelfhex", ".Lm4b_cf_jitaln", "m4b_opt_outelfhex_cstr"],
+                [str, ".Lm4b_cf_jitaln", "m4b_fl_jitaln", ".Lm4b_cf_prof", "m4b_opt_jit_cstr"],
+                [bool, ".Lm4b_cf_prof", "m4b_fl_profile", ".Lm4b_cf_profj", ["m4b_opt_profile"]],
+                [
+                    bool,
+                    ".Lm4b_cf_profj",
+                    "m4b_fl_profjson",
+                    ".Lm4b_cf_fmtp",
+                    ["m4b_opt_profile", "m4b_opt_profjson"]
+                ],
+                [bool, ".Lm4b_cf_fmtp", "m4b_fl_fmtprog", ".Lm4b_cf_compd", ["m4b_opt_fmtprog"]],
+                [bool, ".Lm4b_cf_compd", "m4b_fl_compd", ".Lm4b_cf_rinit", ["m4b_opt_compd"]],
+                [str, ".Lm4b_cf_rinit", "m4b_fl_rinit", ".Lm4b_cf_rstep", "m4b_opt_rinit"],
+                [str, ".Lm4b_cf_rstep", "m4b_fl_rstep", ".Lm4b_cf_rreply", "m4b_opt_rstep"],
+                [str, ".Lm4b_cf_rreply", "m4b_fl_rreply", ".Lm4b_cf_tsep", "m4b_opt_rreply"],
+                [str, ".Lm4b_cf_tsep", "m4b_fl_tsep", ".Lm4b_cf_sfile", "m4b_opt_tsep"],
+                [str, ".Lm4b_cf_sfile", "m4b_fl_sfile", ".Lm4b_cf_skgc2", "m4b_opt_sfile"]
+            ]
+        )
     ).
 
-%% Segment D of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_outelf` .. `.Lm4b_cf_fmtp`).
-xa_air_m4b_tramp_cli_call_ir_d(Acc) ->
-    xa_asm(
-        Acc,
-        label(".Lm4b_cf_outelf"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_outelf"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_outelfhex"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_outelf_cstr", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_outelfhex"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_outelfhex"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_jitaln"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_outelfhex_cstr", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_jitaln"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_jitaln"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_prof"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_jit_cstr", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_prof"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_profile"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_profj"),
-        mov_ri(0, 1),
-        mov_ripr("m4b_opt_profile", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_profj"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_profjson"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_fmtp"),
-        mov_ri(0, 1),
-        mov_ripr("m4b_opt_profile", 0),
-        mov_ripr("m4b_opt_profjson", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_fmtp"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_fmtprog"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_compd"),
-        mov_ri(0, 1),
-        mov_ripr("m4b_opt_fmtprog", 0),
-        jmp(".Lm4b_cf_nx")
-    ).
-
-%% Segment E of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_compd` .. `.Lm4b_cf_sfile`).
-xa_air_m4b_tramp_cli_call_ir_e(Acc) ->
-    xa_asm(
-        Acc,
-        label(".Lm4b_cf_compd"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_compd"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_rinit"),
-        mov_ri(0, 1),
-        mov_ripr("m4b_opt_compd", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_rinit"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_rinit"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_rstep"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_rinit", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_rstep"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_rstep"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_rreply"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_rstep", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_rreply"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_rreply"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_tsep"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_rreply", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_tsep"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_tsep"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_sfile"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_tsep", 0),
-        jmp(".Lm4b_cf_nx"),
-        label(".Lm4b_cf_sfile"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_sfile"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_skgc2"),
-        mov_rm(1, 5, -40),
-        add_ri(1, 1),
-        mov_rrip(8, "rt_cli_argc"),
-        cmp_rr(1, 8),
-        jcc("ge", ".Lm4b_cf_bad"),
-        mov_mr(5, -40, 1),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(0, 9, 1),
-        mov_ripr("m4b_opt_sfile", 0),
-        jmp(".Lm4b_cf_nx")
-    ).
-
-%% Segment F of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skgc2` .. `.Lm4b_rc_found`).
-xa_air_m4b_tramp_cli_call_ir_f(Acc) ->
+%% Segment C of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skgc2` .. `.Lm4b_rc_found`).
+% local
+xa_air_m4b_tramp_cli_call_ir_c(Acc) ->
     xa_asm(
         Acc,
         label(".Lm4b_cf_skgc2"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_gcsize"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("ne", ".Lm4b_cf_sk1"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_gcthresh"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("ne", ".Lm4b_cf_sk1"),
-        mov_rm(1, 5, -40),
-        mov_rrip(9, "rt_cli_argv"),
-        mov_rx64(7, 9, 1),
-        lea_rip(6, "m4b_fl_gcs"),
-        call("m4b_cstr_eq"),
-        cmp_ri(0, 0),
-        jcc("e", ".Lm4b_cf_nx"),
+        xa_air_m4b_cli_cmp("m4b_fl_gcsize", "ne", ".Lm4b_cf_sk1"),
+        xa_air_m4b_cli_cmp("m4b_fl_gcthresh", "ne", ".Lm4b_cf_sk1"),
+        xa_air_m4b_cli_cmp("m4b_fl_gcs", "e", ".Lm4b_cf_nx"),
         label(".Lm4b_cf_sk1"),
         mov_rm(1, 5, -40),
         add_ri(1, 1),
@@ -1148,8 +834,9 @@ xa_air_m4b_tramp_cli_call_ir_f(Acc) ->
         mov_ri(1, 1)
     ).
 
-%% Segment G of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_rc_hi` .. `.Lm4b_cf_bad`).
-xa_air_m4b_tramp_cli_call_ir_g(Acc) ->
+%% Segment D of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_rc_hi` .. `.Lm4b_cf_bad`).
+% local
+xa_air_m4b_tramp_cli_call_ir_d(Acc) ->
     xa_asm(
         Acc,
         label(".Lm4b_rc_hi"),
@@ -1200,24 +887,15 @@ xa_air_m4b_tramp_cli_call_ir_g(Acc) ->
         div_r(1),
         mov_mr(5, -72, 0),
         mov_mr(5, -80, 2),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_bench_pfx"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_bench_pfx"),
         mov_rm(6, 5, -72),
         mov_ri(7, 2),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_dot"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_dot"),
         mov_rm(6, 5, -80),
         mov_ri(7, 2),
         call("m4b_write_u64"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_nl"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_nl"),
         label(".Lm4b_rc_out"),
         mov_rm(7, 5, -32),
         mov_rrip(6, "m4b_opt_fmtprog"),
@@ -1238,10 +916,7 @@ xa_air_m4b_tramp_cli_call_ir_g(Acc) ->
         pop(5),
         ret(),
         label(".Lm4b_cf_bad"),
-        mov_ri(7, 2),
-        lea_rip(6, "m4b_msg_bad_cli"),
-        add_ri(6, 2),
-        call("rt_write_cstr"),
+        xa_air_m4b_write_cstr_fd2("m4b_msg_bad_cli"),
         mov_ri(7, 2),
         mov_ri(0, 231),
         syscall()
@@ -1501,6 +1176,135 @@ xa_air_m4b_tramp_clo_ir_opts_b(Acc) ->
         ret()
     ).
 
+%% Save a list of `(tc-off . fp-off)` TC slots onto `[rbp + fp-off]` via scratch `reg`.
+% local
+xa_air_m4b_tc_save_loop(Reg, Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Pairs),
+            xa_air_m4b_tc_save_loop(
+                Reg,
+                al_cdr(Pairs),
+                xa_asm(Acc, mov_rgs(Reg, al_car(P)), mov_mr(5, al_cdr(P), Reg))
+            )
+    end.
+
+%% Restore a list of `(tc-off . fp-off)` TC slots from `[rbp + fp-off]` via scratch `reg`.
+% local
+xa_air_m4b_tc_restore_loop(Reg, Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Pairs),
+            xa_air_m4b_tc_restore_loop(
+                Reg,
+                al_cdr(Pairs),
+                xa_asm(Acc, mov_rm(Reg, 5, al_cdr(P)), mov_gsr(al_car(P), Reg))
+            )
+    end.
+
+%% TC-offset/frame-offset pairs saved and restored by `rt_b_xa_try` / `rt_try_catch`.
+% local
+xa_air_m4b_try_tc_pairs(WithAdepth) ->
+    append(
+        [
+            [320 | -56],
+            [344 | -64],
+            [352 | -72],
+            [360 | -80],
+            [376 | -88],
+            [384 | -96],
+            [392 | -104],
+            [208 | -112],
+            [224 | -120],
+            [504 | -128]
+        ],
+        case al_truthy(WithAdepth) of
+            true -> [[65496 | -136]];
+            false -> nil
+        end,
+        [
+            [496 | -144],
+            [63400 | -152],
+            [65528 | -160],
+            [69696 | -168],
+            [63408 | -176],
+            [69656 | -184],
+            [69664 | -192],
+            [69672 | -200],
+            [69680 | -208],
+            [69688 | -216]
+        ]
+    ).
+
+%% TC-offset/frame-offset pairs saved and restored by `rt_jit_invoke_tramp` / `rt_sb_catch`.
+% local
+xa_air_m4b_jit_tc_pairs(WithExtra) ->
+    append(
+        [
+            [320 | -112],
+            [344 | -120],
+            [352 | -128],
+            [360 | -136],
+            [376 | -144],
+            [384 | -152],
+            [392 | -160],
+            [208 | -168],
+            [224 | -176],
+            [496 | -184],
+            [504 | -192]
+        ],
+        case al_truthy(WithExtra) of
+            true -> [[65496 | -200], [408 | -208], [416 | -216], [424 | -224]];
+            false -> nil
+        end,
+        [[368 | -232]]
+    ).
+
+%% Emit `rt_m4b_ur_arena_r15(rdi=val, r9=catch_frame)`: rt_arena_unwind_to(frame rbp, frame) on a 16-aligned stack,
+%% preserving rdi and r9; rbp-framed so the Win64 unwinder never depends on the dynamic `and rsp, -16`.
+% local
+xa_air_m4b_ur_arena_r15_onto(Acc) ->
+    xa_asm(
+        Acc,
+        label("rt_m4b_ur_arena_r15"),
+        push(5),
+        mov_rr(5, 4),
+        push(7),
+        push(9),
+        and_ri(4, -16),
+        mov_rm(7, 9, 8),
+        mov_rr(6, 9),
+        call("rt_arena_unwind_to"),
+        lea_rm(4, 5, -16),
+        pop(9),
+        pop(7),
+        pop(5),
+        ret()
+    ).
+
+%% Emit `rt_sb_longjmp(rdi=msg)` honoring `tc-r15-p` (never clobbering r15 under tc-r15).
+% local
+xa_air_m4b_tramp_sblj_onto(TcR15P, Acc) ->
+    A1 = xa_asm(
+        Acc,
+        label("rt_sb_longjmp"),
+        mov_rr(0, 7),
+        mov_rgs(5, 344),
+        mov_rgs(4, 352),
+        mov_rgs(3, 376),
+        mov_rgs(14, 384)
+    ),
+    xa_asm(
+        case al_truthy(TcR15P) of
+            true -> A1;
+            false -> xa_asm(A1, mov_rgs(15, 392))
+        end,
+        mov_rgs(11, 360),
+        jmp_r(11)
+    ).
+
 %% Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 xa_air_m4b_tramp_try_unwind_ir(Acc) ->
     xa_air_m4b_tramp_try_unwind_ir_opts(Acc, nil).
@@ -1617,48 +1421,7 @@ xa_air_m4b_tramp_try_ir_a(Acc) ->
         push(7),
         push_i(7),
         sub_ri(4, 176),
-        mov_rgs(8, 320),
-        mov_mr(5, -56, 8),
-        mov_rgs(8, 344),
-        mov_mr(5, -64, 8),
-        mov_rgs(8, 352),
-        mov_mr(5, -72, 8),
-        mov_rgs(8, 360),
-        mov_mr(5, -80, 8),
-        mov_rgs(8, 376),
-        mov_mr(5, -88, 8),
-        mov_rgs(8, 384),
-        mov_mr(5, -96, 8),
-        mov_rgs(8, 392),
-        mov_mr(5, -104, 8),
-        mov_rgs(8, 208),
-        mov_mr(5, -112, 8),
-        mov_rgs(8, 224),
-        mov_mr(5, -120, 8),
-        mov_rgs(8, 504),
-        mov_mr(5, -128, 8),
-        mov_rgs(8, 65496),
-        mov_mr(5, -136, 8),
-        mov_rgs(8, 496),
-        mov_mr(5, -144, 8),
-        mov_rgs(8, 63400),
-        mov_mr(5, -152, 8),
-        mov_rgs(8, 65528),
-        mov_mr(5, -160, 8),
-        mov_rgs(8, 69696),
-        mov_mr(5, -168, 8),
-        mov_rgs(8, 63408),
-        mov_mr(5, -176, 8),
-        mov_rgs(8, 69656),
-        mov_mr(5, -184, 8),
-        mov_rgs(8, 69664),
-        mov_mr(5, -192, 8),
-        mov_rgs(8, 69672),
-        mov_mr(5, -200, 8),
-        mov_rgs(8, 69680),
-        mov_mr(5, -208, 8),
-        mov_rgs(8, 69688),
-        mov_mr(5, -216, 8)
+        xa_air_m4b_tc_save_loop(8, xa_air_m4b_try_tc_pairs(true))
     ).
 
 %% Save TC[70064] (ffi-cleanup-top) into the free try-frame slot [rbp-224] when ffi-p.
@@ -1671,6 +1434,7 @@ xa_air_m4b_tramp_try_ffi_save(FfiP, Acc) ->
 %% Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
 %% rt_try_catch TC restore.
 xa_air_m4b_tramp_try_ir_b(Acc) ->
+    Rpairs = xa_air_m4b_try_tc_pairs(nil),
     xa_asm(
         Acc,
         call("rt_catch_barrier"),
@@ -1711,46 +1475,7 @@ xa_air_m4b_tramp_try_ir_b(Acc) ->
         mov_rr(2, 4),
         call("rt_call_clo"),
         mov_mr(5, -40, 0),
-        mov_rm(8, 5, -56),
-        mov_gsr(320, 8),
-        mov_rm(8, 5, -64),
-        mov_gsr(344, 8),
-        mov_rm(8, 5, -72),
-        mov_gsr(352, 8),
-        mov_rm(8, 5, -80),
-        mov_gsr(360, 8),
-        mov_rm(8, 5, -88),
-        mov_gsr(376, 8),
-        mov_rm(8, 5, -96),
-        mov_gsr(384, 8),
-        mov_rm(8, 5, -104),
-        mov_gsr(392, 8),
-        mov_rm(8, 5, -112),
-        mov_gsr(208, 8),
-        mov_rm(8, 5, -120),
-        mov_gsr(224, 8),
-        mov_rm(8, 5, -128),
-        mov_gsr(504, 8),
-        mov_rm(8, 5, -144),
-        mov_gsr(496, 8),
-        mov_rm(8, 5, -152),
-        mov_gsr(63400, 8),
-        mov_rm(8, 5, -160),
-        mov_gsr(65528, 8),
-        mov_rm(8, 5, -168),
-        mov_gsr(69696, 8),
-        mov_rm(8, 5, -176),
-        mov_gsr(63408, 8),
-        mov_rm(8, 5, -184),
-        mov_gsr(69656, 8),
-        mov_rm(8, 5, -192),
-        mov_gsr(69664, 8),
-        mov_rm(8, 5, -200),
-        mov_gsr(69672, 8),
-        mov_rm(8, 5, -208),
-        mov_gsr(69680, 8),
-        mov_rm(8, 5, -216),
-        mov_gsr(69688, 8),
+        xa_air_m4b_tc_restore_loop(8, Rpairs),
         mov_ri(8, 0),
         mov_gsr(200, 8),
         lea_rip(7, "m4b_str_ok_raw"),
@@ -1763,46 +1488,7 @@ xa_air_m4b_tramp_try_ir_b(Acc) ->
         mov_rm(14, 5, -24),
         mov_rm(15, 5, -32),
         mov_mr(5, -40, 0),
-        mov_rm(8, 5, -56),
-        mov_gsr(320, 8),
-        mov_rm(8, 5, -64),
-        mov_gsr(344, 8),
-        mov_rm(8, 5, -72),
-        mov_gsr(352, 8),
-        mov_rm(8, 5, -80),
-        mov_gsr(360, 8),
-        mov_rm(8, 5, -88),
-        mov_gsr(376, 8),
-        mov_rm(8, 5, -96),
-        mov_gsr(384, 8),
-        mov_rm(8, 5, -104),
-        mov_gsr(392, 8),
-        mov_rm(8, 5, -112),
-        mov_gsr(208, 8),
-        mov_rm(8, 5, -120),
-        mov_gsr(224, 8),
-        mov_rm(8, 5, -128),
-        mov_gsr(504, 8),
-        mov_rm(8, 5, -144),
-        mov_gsr(496, 8),
-        mov_rm(8, 5, -152),
-        mov_gsr(63400, 8),
-        mov_rm(8, 5, -160),
-        mov_gsr(65528, 8),
-        mov_rm(8, 5, -168),
-        mov_gsr(69696, 8),
-        mov_rm(8, 5, -176),
-        mov_gsr(63408, 8),
-        mov_rm(8, 5, -184),
-        mov_gsr(69656, 8),
-        mov_rm(8, 5, -192),
-        mov_gsr(69664, 8),
-        mov_rm(8, 5, -200),
-        mov_gsr(69672, 8),
-        mov_rm(8, 5, -208),
-        mov_gsr(69680, 8),
-        mov_rm(8, 5, -216),
-        mov_gsr(69688, 8),
+        xa_air_m4b_tc_restore_loop(8, Rpairs),
         mov_ri(8, 0),
         mov_gsr(200, 8)
     ).
@@ -1900,51 +1586,20 @@ xa_air_m4b_take_until_lbl(Ir, StopLbl, Acc) ->
 xa_air_m4b_tramp_catch_only_ir_td(Acc, TcR15P) ->
     Fwd = lists:reverse(xa_air_m4b_take_until_lbl(lists:reverse(xa_air_m4b_tramp_try_ir_a(nil)), "rt_b_xa_try", nil)),
     case al_truthy(TcR15P) of
-        true ->
-            xa_asm(
-                xa_rev_prepend(xa_air_m4b_patch_r15_try_loop(Fwd, nil), Acc),
-                label("rt_m4b_ur_arena_r15"),
-                push(5),
-                mov_rr(5, 4),
-                push(7),
-                push(9),
-                and_ri(4, -16),
-                mov_rm(7, 9, 8),
-                mov_rr(6, 9),
-                call("rt_arena_unwind_to"),
-                lea_rm(4, 5, -16),
-                pop(9),
-                pop(7),
-                pop(5),
-                ret()
-            );
+        true -> xa_air_m4b_ur_arena_r15_onto(xa_rev_prepend(xa_air_m4b_patch_r15_try_loop(Fwd, nil), Acc));
         false -> xa_rev_prepend(Fwd, Acc)
     end.
 
-%% Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
-%% selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
+%% Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets);
+%% ffi-p selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
 xa_air_m4b_tramp_try_unwind_ir_td(Acc, TcR15P, FfiP) ->
     case al_truthy(TcR15P) of
         true ->
-            xa_asm(
+            xa_air_m4b_ur_arena_r15_onto(
                 xa_rev_prepend(
                     xa_air_m4b_patch_r15_try_loop(lists:reverse(xa_air_m4b_tramp_try_unwind_ir_opts(nil, FfiP)), nil),
                     Acc
-                ),
-                label("rt_m4b_ur_arena_r15"),
-                push(5),
-                mov_rr(5, 4),
-                push(7),
-                push(9),
-                and_ri(4, -16),
-                mov_rm(7, 9, 8),
-                mov_rr(6, 9),
-                call("rt_arena_unwind_to"),
-                lea_rm(4, 5, -16),
-                pop(9),
-                pop(7),
-                pop(5),
-                ret()
+                )
             );
         false -> xa_air_m4b_tramp_try_unwind_ir_opts(Acc, FfiP)
     end.
@@ -1961,14 +1616,7 @@ xa_air_m4b_tramp_par_sb_ir_td(Acc, TcR15P, AndroidP) ->
                 label("rt_clone_thread"),
                 mov_ri(0, -38),
                 ret(),
-                label("rt_sb_longjmp"),
-                mov_rr(0, 7),
-                mov_rgs(5, 344),
-                mov_rgs(4, 352),
-                mov_rgs(3, 376),
-                mov_rgs(14, 384),
-                mov_rgs(11, 360),
-                jmp_r(11),
+                xa_air_m4b_tramp_sblj_onto(true),
                 label("rt_jit_invoke_tramp"),
                 cmp_ri(1, 0),
                 jcc("ne", ".Lm4b_jit_r15_deny"),
@@ -1984,6 +1632,7 @@ xa_air_m4b_tramp_par_sb_ir_td(Acc, TcR15P, AndroidP) ->
     end.
 
 %% Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
+%% Under tc-r15 (Win64/Android), !jit is denied and r15 is never touched.
 xa_air_m4b_tramp_par_sb_ir_opts(Acc, TcR15P) ->
     case al_truthy(TcR15P) of
         true ->
@@ -1992,14 +1641,7 @@ xa_air_m4b_tramp_par_sb_ir_opts(Acc, TcR15P) ->
                 label("rt_clone_thread"),
                 mov_ri(0, -38),
                 ret(),
-                label("rt_sb_longjmp"),
-                mov_rr(0, 7),
-                mov_rgs(5, 344),
-                mov_rgs(4, 352),
-                mov_rgs(3, 376),
-                mov_rgs(14, 384),
-                mov_rgs(11, 360),
-                jmp_r(11),
+                xa_air_m4b_tramp_sblj_onto(true),
                 label("rt_jit_invoke_tramp"),
                 mov_ri(0, 7),
                 ret()
@@ -2010,76 +1652,17 @@ xa_air_m4b_tramp_par_sb_ir_opts(Acc, TcR15P) ->
 %% Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 xa_air_m4b_tramp_par_sb_ir(Acc) ->
     _Th1 = Acc,
-    _Th2 = xa_air_m4b_tramp_par_sb_ir_a(_Th1),
-    _Th3 = xa_air_m4b_tramp_par_sb_ir_b(_Th2),
-    xa_air_m4b_tramp_par_sb_ir_c(_Th3).
+    _Th2 = xa_air_m4b_tramp_clone_only_ir(_Th1),
+    _Th3 = xa_air_m4b_tramp_sblj_onto(nil, _Th2),
+    _Th4 = xa_air_m4b_tramp_par_sb_ir_a(_Th3),
+    xa_air_m4b_tramp_par_sb_ir_b(_Th4).
 
-%% Segment A of `xa-air-m4b-tramp-par-sb-ir`: emits `rt_clone_thread`, `rt_sb_longjmp`, `rt_jit_invoke_tramp`.
+%% Segment A of `xa-air-m4b-tramp-par-sb-ir`: emits `rt_jit_invoke_tramp` entry, TC saves, sandbox setup, and invocation.
+%% ABI: rt_jit_invoke_tramp(rdi=entry, rsi=argc, rdx=argv_i, rcx=sb_mode, r8=fuel, r9=mem, gs:[512]=caps).
+% local
 xa_air_m4b_tramp_par_sb_ir_a(Acc) ->
     xa_asm(
         Acc,
-        label("rt_clone_thread"),
-        and_ri(2, -16),
-        sub_ri(2, 32),
-        mov_mr(2, 0, 7),
-        mov_mr(2, 8, 6),
-        mov_mr(2, 16, 1),
-        mov_ri(0, 0),
-        mov_mr(2, 24, 0),
-        mov_ri(7, 331520),
-        mov_rr(6, 2),
-        mov_ri(2, 0),
-        mov_ri(10, 0),
-        mov_ri(8, 0),
-        mov_ri(0, 56),
-        syscall(),
-        cmp_ri(0, 0),
-        jcc("ne", ".Lm4b_ct_parent"),
-        mov_rm(14, 4, 0),
-        mov_rm(15, 4, 8),
-        mov_rm(3, 4, 16),
-        add_ri(4, 32),
-        mov_ri(7, 4097),
-        mov_rr(6, 3),
-        mov_ri(0, 158),
-        syscall(),
-        cmp_ri(0, 0),
-        jcc("l", ".Lm4b_ct_fail"),
-        mov_gsr(0, 3),
-        mov_ri(5, 0),
-        mov_rgs(12, 16),
-        mov_rgs(13, 24),
-        mov_rgs(0, 504),
-        cmp_ri(0, 0),
-        jcc("ne", ".Lm4b_ct_slok"),
-        mov_rr(0, 4),
-        sub_ri(0, 262144),
-        mov_gsr(504, 0),
-        label(".Lm4b_ct_slok"),
-        mov_rr(0, 14),
-        mov_rr(7, 15),
-        mov_ri(3, 7),
-        mov_ri(14, 7),
-        mov_ri(15, 7),
-        call_r(0),
-        xor_rr(7, 7),
-        mov_ri(0, 60),
-        syscall(),
-        label(".Lm4b_ct_fail"),
-        mov_ri(7, 1),
-        mov_ri(0, 60),
-        syscall(),
-        label(".Lm4b_ct_parent"),
-        ret(),
-        label("rt_sb_longjmp"),
-        mov_rr(0, 7),
-        mov_rgs(5, 344),
-        mov_rgs(4, 352),
-        mov_rgs(3, 376),
-        mov_rgs(14, 384),
-        mov_rgs(15, 392),
-        mov_rgs(11, 360),
-        jmp_r(11),
         label("rt_jit_invoke_tramp"),
         mov_rgs(10, 512),
         mov_ri(0, 0),
@@ -2108,44 +1691,7 @@ xa_air_m4b_tramp_par_sb_ir_a(Acc) ->
         mov_mr(5, -88, 8),
         mov_mr(5, -96, 9),
         mov_mr(5, -104, 10),
-        mov_rgs(11, 320),
-        mov_mr(5, -112, 11),
-        mov_rgs(11, 344),
-        mov_mr(5, -120, 11),
-        mov_rgs(11, 352)
-    ).
-
-%% Segment B of `xa-air-m4b-tramp-par-sb-ir`: continues `rt_jit_invoke_tramp` (`.Lm4b_jit_stk` .. `.Lm4b_jit_invoke`).
-xa_air_m4b_tramp_par_sb_ir_b(Acc) ->
-    xa_asm(
-        Acc,
-        mov_mr(5, -128, 11),
-        mov_rgs(11, 360),
-        mov_mr(5, -136, 11),
-        mov_rgs(11, 376),
-        mov_mr(5, -144, 11),
-        mov_rgs(11, 384),
-        mov_mr(5, -152, 11),
-        mov_rgs(11, 392),
-        mov_mr(5, -160, 11),
-        mov_rgs(11, 208),
-        mov_mr(5, -168, 11),
-        mov_rgs(11, 224),
-        mov_mr(5, -176, 11),
-        mov_rgs(11, 496),
-        mov_mr(5, -184, 11),
-        mov_rgs(11, 504),
-        mov_mr(5, -192, 11),
-        mov_rgs(11, 65496),
-        mov_mr(5, -200, 11),
-        mov_rgs(11, 408),
-        mov_mr(5, -208, 11),
-        mov_rgs(11, 416),
-        mov_mr(5, -216, 11),
-        mov_rgs(11, 424),
-        mov_mr(5, -224, 11),
-        mov_rgs(11, 368),
-        mov_mr(5, -232, 11),
+        xa_air_m4b_tc_save_loop(11, xa_air_m4b_jit_tc_pairs(true)),
         call("rt_catch_barrier"),
         mov_gsr(344, 5),
         mov_gsr(352, 4),
@@ -2214,35 +1760,14 @@ xa_air_m4b_tramp_par_sb_ir_b(Acc) ->
         mov_rr(13, 0)
     ).
 
-%% Segment C of `xa-air-m4b-tramp-par-sb-ir`: finishes `rt_jit_invoke_tramp`, then emits `rt_sb_catch`.
-xa_air_m4b_tramp_par_sb_ir_c(Acc) ->
+%% Segment B of `xa-air-m4b-tramp-par-sb-ir`: finishes `rt_jit_invoke_tramp`, then emits `rt_sb_catch`.
+% local
+xa_air_m4b_tramp_par_sb_ir_b(Acc) ->
+    Rpairs = xa_air_m4b_jit_tc_pairs(nil),
     xa_asm(
         Acc,
         label(".Lm4b_jit_rst"),
-        mov_rm(8, 5, -112),
-        mov_gsr(320, 8),
-        mov_rm(8, 5, -120),
-        mov_gsr(344, 8),
-        mov_rm(8, 5, -128),
-        mov_gsr(352, 8),
-        mov_rm(8, 5, -136),
-        mov_gsr(360, 8),
-        mov_rm(8, 5, -144),
-        mov_gsr(376, 8),
-        mov_rm(8, 5, -152),
-        mov_gsr(384, 8),
-        mov_rm(8, 5, -160),
-        mov_gsr(392, 8),
-        mov_rm(8, 5, -168),
-        mov_gsr(208, 8),
-        mov_rm(8, 5, -176),
-        mov_gsr(224, 8),
-        mov_rm(8, 5, -184),
-        mov_gsr(496, 8),
-        mov_rm(8, 5, -192),
-        mov_gsr(504, 8),
-        mov_rm(8, 5, -232),
-        mov_gsr(368, 8),
+        xa_air_m4b_tc_restore_loop(8, Rpairs),
         mov_ri(8, 0),
         mov_gsr(200, 8),
         mov_rgs(0, 65496),
@@ -2271,30 +1796,7 @@ xa_air_m4b_tramp_par_sb_ir_c(Acc) ->
         jcc("e", ".Lm4b_jcat_rst"),
         mov_rr(13, 0),
         label(".Lm4b_jcat_rst"),
-        mov_rm(8, 5, -112),
-        mov_gsr(320, 8),
-        mov_rm(8, 5, -120),
-        mov_gsr(344, 8),
-        mov_rm(8, 5, -128),
-        mov_gsr(352, 8),
-        mov_rm(8, 5, -136),
-        mov_gsr(360, 8),
-        mov_rm(8, 5, -144),
-        mov_gsr(376, 8),
-        mov_rm(8, 5, -152),
-        mov_gsr(384, 8),
-        mov_rm(8, 5, -160),
-        mov_gsr(392, 8),
-        mov_rm(8, 5, -168),
-        mov_gsr(208, 8),
-        mov_rm(8, 5, -176),
-        mov_gsr(224, 8),
-        mov_rm(8, 5, -184),
-        mov_gsr(496, 8),
-        mov_rm(8, 5, -192),
-        mov_gsr(504, 8),
-        mov_rm(8, 5, -232),
-        mov_gsr(368, 8),
+        xa_air_m4b_tc_restore_loop(8, Rpairs),
         mov_ri(8, 0),
         mov_gsr(200, 8),
         mov_rgs(0, 65496),
@@ -2378,7 +1880,7 @@ xa_air_m4b_tramp_shani_only_ir(Acc) ->
         ret()
     ).
 
-%% Emit only `rt_clone_thread` (Linux `clone`), omitting `rt_sb_longjmp` and `rt_jit_invoke_tramp`.
+%% Emit only `rt_clone_thread(rdi=entry, rsi=arg, rdx=child_stack_top, rcx=tc_ptr) -> rax=tid` (Linux `clone`).
 xa_air_m4b_tramp_clone_only_ir(Acc) ->
     xa_asm(
         Acc,
@@ -2439,35 +1941,8 @@ xa_air_m4b_tramp_clone_only_ir(Acc) ->
 
 %% Emit compact non-JIT `rt_sb_longjmp` and raw-mode `rt_jit_invoke_tramp` (24 B; denies sandbox modes != 0).
 xa_air_m4b_tramp_sblj_raw_ir(Acc, TcR15P) ->
-    A1 = case al_truthy(TcR15P) of
-        true ->
-            xa_asm(
-                Acc,
-                label("rt_sb_longjmp"),
-                mov_rr(0, 7),
-                mov_rgs(5, 344),
-                mov_rgs(4, 352),
-                mov_rgs(3, 376),
-                mov_rgs(14, 384),
-                mov_rgs(11, 360),
-                jmp_r(11)
-            );
-        false ->
-            xa_asm(
-                Acc,
-                label("rt_sb_longjmp"),
-                mov_rr(0, 7),
-                mov_rgs(5, 344),
-                mov_rgs(4, 352),
-                mov_rgs(3, 376),
-                mov_rgs(14, 384),
-                mov_rgs(15, 392),
-                mov_rgs(11, 360),
-                jmp_r(11)
-            )
-    end,
     xa_asm(
-        A1,
+        xa_air_m4b_tramp_sblj_onto(TcR15P, Acc),
         label("rt_jit_invoke_tramp"),
         cmp_ri(1, 0),
         jcc("ne", ".Lm4b_jit_raw_deny"),
@@ -2660,6 +2135,56 @@ xa_rt_ffi_bmi2_probe_onto(Acc) ->
         ret()
     ).
 
+%% Emit shared 9/10-byte PEXT continuation and bounded byte-by-byte LEB128 tail decoder.
+% local
+xa_rt_ffi_bmi2_dec_910_tail_onto(PextRbx, L910, L10, LTail, LTb, LTb9, LSt, LDone, Acc) ->
+    xa_asm(
+        Acc,
+        label(L910),
+        ascii(PextRbx),
+        movzx_rm8(10, 6, 8),
+        cmp_ri(10, 128),
+        jcc("ae", L10),
+        shl_ri(10, 56),
+        or_rr(0, 10),
+        add_ri(6, 9),
+        jmp(LSt),
+        label(L10),
+        and_ri(10, 127),
+        shl_ri(10, 56),
+        or_rr(0, 10),
+        movzx_rm8(11, 6, 9),
+        cmp_ri(11, 1),
+        jcc("a", ".Lbd_err"),
+        shl_ri(11, 63),
+        or_rr(0, 11),
+        add_ri(6, 10),
+        jmp(LSt),
+        label(LTail),
+        xor_rr(0, 0),
+        xor_rr(1, 1),
+        label(LTb),
+        cmp_rr(6, 2),
+        jcc("ae", ".Lbd_err"),
+        movzx_rm8(10, 6, 0),
+        add_ri(6, 1),
+        cmp_ri(1, 63),
+        jcc("e", LTb9),
+        mov_rr(11, 10),
+        and_ri(11, 127),
+        shl_rcl(11),
+        or_rr(0, 11),
+        cmp_ri(10, 128),
+        jcc("b", LDone),
+        add_ri(1, 7),
+        jmp(LTb),
+        label(LTb9),
+        cmp_ri(10, 1),
+        jcc("a", ".Lbd_err"),
+        shl_ri(10, 63),
+        or_rr(0, 10)
+    ).
+
 %% Emit `rt_ffi_leb128_dec_bmi2` part A: frameless 1-byte single fast path + bulk ZigZag array PEXT loop.
 % local
 xa_rt_ffi_bmi2_dec_arr_onto(Acc) ->
@@ -2731,49 +2256,16 @@ xa_rt_ffi_bmi2_dec_arr_onto(Acc) ->
         sub_ri(8, 1),
         jcc("ne", ".Lbd_arr_lp"),
         jmp(".Lbd_done"),
-        label(".Lbd_arr_910"),
-        ascii(PextRaxRbx),
-        movzx_rm8(10, 6, 8),
-        cmp_ri(10, 128),
-        jcc("ae", ".Lbd_arr_10"),
-        shl_ri(10, 56),
-        or_rr(0, 10),
-        add_ri(6, 9),
-        jmp(".Lbd_arr_zz"),
-        label(".Lbd_arr_10"),
-        and_ri(10, 127),
-        shl_ri(10, 56),
-        or_rr(0, 10),
-        movzx_rm8(11, 6, 9),
-        cmp_ri(11, 1),
-        jcc("a", ".Lbd_err"),
-        shl_ri(11, 63),
-        or_rr(0, 11),
-        add_ri(6, 10),
-        jmp(".Lbd_arr_zz"),
-        label(".Lbd_arr_tail"),
-        xor_rr(0, 0),
-        xor_rr(1, 1),
-        label(".Lbd_at_b"),
-        cmp_rr(6, 2),
-        jcc("ae", ".Lbd_err"),
-        movzx_rm8(10, 6, 0),
-        add_ri(6, 1),
-        cmp_ri(1, 63),
-        jcc("e", ".Lbd_at_b9"),
-        mov_rr(11, 10),
-        and_ri(11, 127),
-        shl_rcl(11),
-        or_rr(0, 11),
-        cmp_ri(10, 128),
-        jcc("b", ".Lbd_at_st"),
-        add_ri(1, 7),
-        jmp(".Lbd_at_b"),
-        label(".Lbd_at_b9"),
-        cmp_ri(10, 1),
-        jcc("a", ".Lbd_err"),
-        shl_ri(10, 63),
-        or_rr(0, 10),
+        xa_rt_ffi_bmi2_dec_910_tail_onto(
+            PextRaxRbx,
+            ".Lbd_arr_910",
+            ".Lbd_arr_10",
+            ".Lbd_arr_tail",
+            ".Lbd_at_b",
+            ".Lbd_at_b9",
+            ".Lbd_arr_zz",
+            ".Lbd_at_st"
+        ),
         label(".Lbd_at_st"),
         mov_rr(11, 0),
         shr_ri(0, 1),
@@ -2813,49 +2305,16 @@ xa_rt_ffi_bmi2_dec_one_onto(Acc) ->
         shr_ri(10, 3),
         add_rr(6, 10),
         jmp(".Lbd_one_st"),
-        label(".Lbd_one_910"),
-        ascii(PextRaxRbx),
-        movzx_rm8(10, 6, 8),
-        cmp_ri(10, 128),
-        jcc("ae", ".Lbd_one_10"),
-        shl_ri(10, 56),
-        or_rr(0, 10),
-        add_ri(6, 9),
-        jmp(".Lbd_one_st"),
-        label(".Lbd_one_10"),
-        and_ri(10, 127),
-        shl_ri(10, 56),
-        or_rr(0, 10),
-        movzx_rm8(11, 6, 9),
-        cmp_ri(11, 1),
-        jcc("a", ".Lbd_err"),
-        shl_ri(11, 63),
-        or_rr(0, 11),
-        add_ri(6, 10),
-        jmp(".Lbd_one_st"),
-        label(".Lbd_one_tail"),
-        xor_rr(0, 0),
-        xor_rr(1, 1),
-        label(".Lbd_ot_b"),
-        cmp_rr(6, 2),
-        jcc("ae", ".Lbd_err"),
-        movzx_rm8(10, 6, 0),
-        add_ri(6, 1),
-        cmp_ri(1, 63),
-        jcc("e", ".Lbd_ot_b9"),
-        mov_rr(11, 10),
-        and_ri(11, 127),
-        shl_rcl(11),
-        or_rr(0, 11),
-        cmp_ri(10, 128),
-        jcc("b", ".Lbd_one_st"),
-        add_ri(1, 7),
-        jmp(".Lbd_ot_b"),
-        label(".Lbd_ot_b9"),
-        cmp_ri(10, 1),
-        jcc("a", ".Lbd_err"),
-        shl_ri(10, 63),
-        or_rr(0, 10),
+        xa_rt_ffi_bmi2_dec_910_tail_onto(
+            PextRaxRbx,
+            ".Lbd_one_910",
+            ".Lbd_one_10",
+            ".Lbd_one_tail",
+            ".Lbd_ot_b",
+            ".Lbd_ot_b9",
+            ".Lbd_one_st",
+            ".Lbd_one_st"
+        ),
         label(".Lbd_one_st"),
         cmp_ri(8, -1),
         jcc("e", ".Lbd_one_raw"),

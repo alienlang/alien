@@ -1,12 +1,15 @@
-// [Alien pure view (go) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 90 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
+type AlSym string
+
 type AlPair struct {
 	Head any
 	Tail any
 }
 
+func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
@@ -320,6 +323,32 @@ func xaAirM4bTrampStartPrefixIrBOpts(ddP any, sse41P any, acc any) any {
 	)
 }
 
+// Shared profile + GC-stats epilogue for custom CLI and generic startup paths.
+// local
+func xaAirM4bTrampProfGcEpi(gcLbl any, exitLbl any, acc any) any {
+	return xaAsm(
+		acc,
+		movRrip(0, "m4b_opt_profile"),
+		movRrip(1, "m4b_opt_profjson"),
+		orRr(0, 1),
+		cmpRi(0, 0),
+		jcc("e", gcLbl),
+		movRr(7, 1),
+		call("rt_print_profile"),
+		label(gcLbl),
+		movRrip(0, "m4b_opt_gcstats"),
+		cmpRi(0, 0),
+		jcc("e", exitLbl),
+		call("m4b_print_gc_stats"),
+	)
+}
+
+// Emit a stderr string print (`rt_write_cstr(2, msg_lbl + 2)`).
+// local
+func xaAirM4bWriteCstrFd2(msgLbl any, acc any) any {
+	return xaAsm(acc, movRi(7, 2), leaRip(6, msgLbl), addRi(6, 2), call("rt_write_cstr"))
+}
+
 // Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
 func xaAirM4bTrampStartCustomIr(acc any) any {
 	return xaAsm(
@@ -329,18 +358,7 @@ func xaAirM4bTrampStartCustomIr(acc any) any {
 		movRr(2, 4),
 		call("rt_call_clo"),
 		movRr(14, 0),
-		movRrip(0, "m4b_opt_profile"),
-		movRrip(1, "m4b_opt_profjson"),
-		orRr(0, 1),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_climain_gc"),
-		movRr(7, 1),
-		call("rt_print_profile"),
-		label(".Lm4b_climain_gc"),
-		movRrip(0, "m4b_opt_gcstats"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_climain_exit"),
-		call("m4b_print_gc_stats"),
+		xaAirM4bTrampProfGcEpi(".Lm4b_climain_gc", ".Lm4b_climain_exit"),
 		label(".Lm4b_climain_exit"),
 		movRi(7, 0),
 		testRi(14, 7),
@@ -358,18 +376,7 @@ func xaAirM4bTrampStartGenericIr(acc any) any {
 		label(".Lm4b_nocli"),
 		call("rt_cli_validate_flags"),
 		call("m4b_run_cli_call"),
-		movRrip(0, "m4b_opt_profile"),
-		movRrip(1, "m4b_opt_profjson"),
-		orRr(0, 1),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_nocli_gc"),
-		movRr(7, 1),
-		call("rt_print_profile"),
-		label(".Lm4b_nocli_gc"),
-		movRrip(0, "m4b_opt_gcstats"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_exit0"),
-		call("m4b_print_gc_stats"),
+		xaAirM4bTrampProfGcEpi(".Lm4b_nocli_gc", ".Lm4b_exit0"),
 	)
 }
 
@@ -568,26 +575,17 @@ func xaAirM4bTrampCliHelpersIrB(acc any) any {
 		label("m4b_print_gc_stats"),
 		push(5),
 		movRr(5, 4),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_gc_pfx"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_gc_pfx"),
 		movRi(7, 2),
 		movRgs(6, 144),
 		movRgs(0, 152),
 		addRr(6, 0),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_gc_peak"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_gc_peak"),
 		movRi(7, 2),
 		movRgs(6, 168),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_gc_alloc"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_gc_alloc"),
 		movRi(7, 2),
 		movRgs(6, 160),
 		movRr(0, 12),
@@ -595,31 +593,19 @@ func xaAirM4bTrampCliHelpersIrB(acc any) any {
 		subRr(0, 1),
 		addRr(6, 0),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_gc_minor"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_gc_minor"),
 		movRi(7, 2),
 		movRgs(6, 144),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_gc_major"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_gc_major"),
 		movRi(7, 2),
 		movRgs(6, 152),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_gc_wswept"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_gc_wswept"),
 		movRi(7, 2),
 		movRrip(6, "rt_weak_swept"),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_nl"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_nl"),
 		pop(5),
 		ret(),
 	)
@@ -685,19 +671,95 @@ func xaAirM4bTrampCliHelpersIrC(acc any) any {
 	)
 }
 
+// Compare `argv[rbp-40]` against `flag-lbl` via `m4b_cstr_eq` and branch on `jcc-kind` to `target`.
+// local
+func xaAirM4bCliCmp(flagLbl any, jccKind any, target any, acc any) any {
+	return xaAsm(
+		acc,
+		movRm(1, 5, -40),
+		movRrip(9, "rt_cli_argv"),
+		movRx64(7, 9, 1),
+		leaRip(6, flagLbl),
+		call("m4b_cstr_eq"),
+		cmpRi(0, 0),
+		jcc(jccKind, target),
+	)
+}
+
+// Advance CLI loop index `[rbp-40]`, validate `< rt_cli_argc`, and load next `argv[i]` into `dst-reg`.
+// local
+func xaAirM4bCliNextArg(dstReg any, acc any) any {
+	return xaAsm(
+		acc,
+		movRm(1, 5, -40),
+		addRi(1, 1),
+		movRrip(8, "rt_cli_argc"),
+		cmpRr(1, 8),
+		jcc("ge", ".Lm4b_cf_bad"),
+		movMr(5, -40, 1),
+		movRrip(9, "rt_cli_argv"),
+		movRx64(dstReg, 9, 1),
+	)
+}
+
+// Store immediate `rax=1` into each global option label in `opts`.
+// local
+func xaAirM4bCliSetOpts(opts any, acc any) any {
+	if (opts == nil) {
+		return acc
+	} else {
+		return xaAirM4bCliSetOpts(alTail(opts), xaAsm(acc, movRipr(alHead(opts), 0)))
+	}
+}
+
+// Table-driven CLI flag matcher loop for `m4b_run_cli_call` (`str`, `cons`, and `bool` flag kinds).
+// local
+func xaAirM4bCliFlagsLoop(specs any, acc any) any {
+	if (specs == nil) {
+		return acc
+	} else {
+		sp := alHead(specs)
+		kind := nth(0, sp)
+		lbl := nth(1, sp)
+		flag := nth(2, sp)
+		nxt := nth(3, sp)
+		a0 := func() any { if (lbl == nil) { return acc }; return xaAsm(acc, label(lbl)) }()
+		a1 := xaAirM4bCliCmp(flag, "e", nxt, a0)
+		a2 := func() any {
+			if alEq(kind, alSym("str")) {
+				return xaAsm(a1, xaAirM4bCliNextArg(0), movRipr(nth(4, sp), 0), jmp(".Lm4b_cf_nx"))
+			} else if alEq(kind, alSym("cons")) {
+				return xaAsm(
+					a1,
+					xaAirM4bCliNextArg(7),
+					call(nth(4, sp)),
+					movRr(7, 0),
+					movRm(6, 5, -16),
+					call("rt_b_cons"),
+					movMr(5, -16, 0),
+					jmp(".Lm4b_cf_nx"),
+				)
+			} else {
+				return xaAsm(xaAirM4bCliSetOpts(nth(4, sp), xaAsm(a1, movRi(0, 1))), jmp(".Lm4b_cf_nx"))
+			}
+		}()
+		return xaAirM4bCliFlagsLoop(alTail(specs), a2)
+	}
+}
+
 // Emit `m4b_run_cli_call` parsing `--call`, `--arg`, `--int-arg`, `--args`, `--file-arg`, `--jit-aln`, `--bench`, `--out*`, and invoking exports.
 func xaAirM4bTrampCliCallIr(acc any) any {
 	__th_1 := acc
 	__th_2 := xaAirM4bTrampCliCallIrA(__th_1)
 	__th_3 := xaAirM4bTrampCliCallIrB(__th_2)
 	__th_4 := xaAirM4bTrampCliCallIrC(__th_3)
-	__th_5 := xaAirM4bTrampCliCallIrD(__th_4)
-	__th_6 := xaAirM4bTrampCliCallIrE(__th_5)
-	__th_7 := xaAirM4bTrampCliCallIrF(__th_6)
-	return xaAirM4bTrampCliCallIrG(__th_7)
+	return xaAirM4bTrampCliCallIrD(__th_4)
 }
 
-// Segment A of `xa-air-m4b-tramp-cli-call-ir`: emits `m4b_run_cli_call`.
+// Segment A of `xa-air-m4b-tramp-cli-call-ir`: loop header and `--call` / `--arg` / `--int-arg` / `--args` / `--bench`.
+// Stack slots off rbp: -16 acc args list, -24 tmp parsed list, -32 result, -40 loop idx,
+// -48 bench iters, -56 bench rem, -64 clo, -72 bench ms, -80 bench frac.
+// local
 func xaAirM4bTrampCliCallIrA(acc any) any {
 	return xaAsm(
 		acc,
@@ -722,61 +784,15 @@ func xaAirM4bTrampCliCallIrA(acc any) any {
 		call("m4b_cstr_eq"),
 		cmpRi(0, 0),
 		jcc("ne", ".Lm4b_cf_dn"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_call"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_arg"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_call_cstr", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_arg"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_arg"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_intarg"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		call("rt_w1s_str_from_cstr"),
-		movRr(7, 0),
-		movRm(6, 5, -16),
-		call("rt_b_cons"),
-		movMr(5, -16, 0),
-		jmp(".Lm4b_cf_nx"),
+		xaAirM4bCliFlagsLoop(
+			[]any{
+				[]any{alSym("str"), nil, "m4b_fl_call", ".Lm4b_cf_arg", "m4b_opt_call_cstr"},
+				[]any{alSym("cons"), ".Lm4b_cf_arg", "m4b_fl_arg", ".Lm4b_cf_intarg", "rt_w1s_str_from_cstr"},
+			},
+		),
 		label(".Lm4b_cf_intarg"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_intarg"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_args"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
+		xaAirM4bCliCmp("m4b_fl_intarg", "e", ".Lm4b_cf_args"),
+		xaAirM4bCliNextArg(7),
 		movMr(5, -48, 7),
 		call("m4b_cstr_len"),
 		movRm(7, 5, -48),
@@ -787,29 +803,9 @@ func xaAirM4bTrampCliCallIrA(acc any) any {
 		call("rt_b_cons"),
 		movMr(5, -16, 0),
 		jmp(".Lm4b_cf_nx"),
-	)
-}
-
-// Segment B of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_args` .. `.Lm4b_cf_raw`).
-func xaAirM4bTrampCliCallIrB(acc any) any {
-	return xaAsm(
-		acc,
 		label(".Lm4b_cf_args"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_args"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_bench"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
+		xaAirM4bCliCmp("m4b_fl_args", "e", ".Lm4b_cf_bench"),
+		xaAirM4bCliNextArg(7),
 		call("rt_w1s_str_from_cstr"),
 		movRr(7, 0),
 		call("rt_b_parse_lisp"),
@@ -830,21 +826,8 @@ func xaAirM4bTrampCliCallIrB(acc any) any {
 		movMr(5, -16, 0),
 		jmp(".Lm4b_cfa_lp"),
 		label(".Lm4b_cf_bench"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_bench"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_gcs"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
+		xaAirM4bCliCmp("m4b_fl_bench", "e", ".Lm4b_cf_gcs"),
+		xaAirM4bCliNextArg(7),
 		movRi(0, 0),
 		movRi(1, 0),
 		label(".Lm4b_bn_lp"),
@@ -867,359 +850,104 @@ func xaAirM4bTrampCliCallIrB(acc any) any {
 		jcc("e", ".Lm4b_cf_bad"),
 		movRipr("m4b_opt_bench", 0),
 		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_gcs"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_gcstats"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_raw"),
-		movRi(0, 1),
-		movRipr("m4b_opt_gcstats", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_raw"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_raw"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_skipgc"),
-		movRi(0, 1),
-		movRipr("m4b_opt_raw", 0),
-		jmp(".Lm4b_cf_nx"),
 	)
 }
 
-// Segment C of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skipgc` .. `.Lm4b_cf_out`).
-func xaAirM4bTrampCliCallIrC(acc any) any {
+// Segment B of `xa-air-m4b-tramp-cli-call-ir`: table-driven boolean, file-arg, output, and REPL CLI flags.
+// local
+func xaAirM4bTrampCliCallIrB(acc any) any {
 	return xaAsm(
 		acc,
+		xaAirM4bCliFlagsLoop(
+			[]any{
+				[]any{alSym("bool"), ".Lm4b_cf_gcs", "m4b_fl_gcstats", ".Lm4b_cf_raw", []any{"m4b_opt_gcstats"}},
+				[]any{alSym("bool"), ".Lm4b_cf_raw", "m4b_fl_raw", ".Lm4b_cf_skipgc", []any{"m4b_opt_raw"}},
+			},
+		),
 		label(".Lm4b_cf_skipgc"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_filearg"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("ne", ".Lm4b_cf_do_filearg"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_filearg2"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_alnfilearg"),
+		xaAirM4bCliCmp("m4b_fl_filearg", "ne", ".Lm4b_cf_do_filearg"),
+		xaAirM4bCliCmp("m4b_fl_filearg2", "e", ".Lm4b_cf_alnfilearg"),
 		label(".Lm4b_cf_do_filearg"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
+		xaAirM4bCliNextArg(7),
 		call("rt_cli_file_arg"),
 		movRr(7, 0),
 		movRm(6, 5, -16),
 		call("rt_b_cons"),
 		movMr(5, -16, 0),
 		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_alnfilearg"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_alnfilearg"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_alnmanifest"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		call("rt_cli_aln_file_arg"),
-		movRr(7, 0),
-		movRm(6, 5, -16),
-		call("rt_b_cons"),
-		movMr(5, -16, 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_alnmanifest"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_alnmanifest"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_out"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		call("rt_cli_aln_manifest"),
-		movRr(7, 0),
-		movRm(6, 5, -16),
-		call("rt_b_cons"),
-		movMr(5, -16, 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_out"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_out"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_outelf"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_out_cstr", 0),
-		jmp(".Lm4b_cf_nx"),
+		xaAirM4bCliFlagsLoop(
+			[]any{
+				[]any{
+					alSym("cons"),
+					".Lm4b_cf_alnfilearg",
+					"m4b_fl_alnfilearg",
+					".Lm4b_cf_alnmanifest",
+					"rt_cli_aln_file_arg",
+				},
+				[]any{
+					alSym("cons"),
+					".Lm4b_cf_alnmanifest",
+					"m4b_fl_alnmanifest",
+					".Lm4b_cf_out",
+					"rt_cli_aln_manifest",
+				},
+				[]any{alSym("str"), ".Lm4b_cf_out", "m4b_fl_out", ".Lm4b_cf_outelf", "m4b_opt_out_cstr"},
+				[]any{
+					alSym("str"),
+					".Lm4b_cf_outelf",
+					"m4b_fl_outelf",
+					".Lm4b_cf_outelfhex",
+					"m4b_opt_outelf_cstr",
+				},
+				[]any{
+					alSym("str"),
+					".Lm4b_cf_outelfhex",
+					"m4b_fl_outelfhex",
+					".Lm4b_cf_jitaln",
+					"m4b_opt_outelfhex_cstr",
+				},
+				[]any{alSym("str"), ".Lm4b_cf_jitaln", "m4b_fl_jitaln", ".Lm4b_cf_prof", "m4b_opt_jit_cstr"},
+				[]any{
+					alSym("bool"),
+					".Lm4b_cf_prof",
+					"m4b_fl_profile",
+					".Lm4b_cf_profj",
+					[]any{"m4b_opt_profile"},
+				},
+				[]any{
+					alSym("bool"),
+					".Lm4b_cf_profj",
+					"m4b_fl_profjson",
+					".Lm4b_cf_fmtp",
+					[]any{"m4b_opt_profile", "m4b_opt_profjson"},
+				},
+				[]any{
+					alSym("bool"),
+					".Lm4b_cf_fmtp",
+					"m4b_fl_fmtprog",
+					".Lm4b_cf_compd",
+					[]any{"m4b_opt_fmtprog"},
+				},
+				[]any{alSym("bool"), ".Lm4b_cf_compd", "m4b_fl_compd", ".Lm4b_cf_rinit", []any{"m4b_opt_compd"}},
+				[]any{alSym("str"), ".Lm4b_cf_rinit", "m4b_fl_rinit", ".Lm4b_cf_rstep", "m4b_opt_rinit"},
+				[]any{alSym("str"), ".Lm4b_cf_rstep", "m4b_fl_rstep", ".Lm4b_cf_rreply", "m4b_opt_rstep"},
+				[]any{alSym("str"), ".Lm4b_cf_rreply", "m4b_fl_rreply", ".Lm4b_cf_tsep", "m4b_opt_rreply"},
+				[]any{alSym("str"), ".Lm4b_cf_tsep", "m4b_fl_tsep", ".Lm4b_cf_sfile", "m4b_opt_tsep"},
+				[]any{alSym("str"), ".Lm4b_cf_sfile", "m4b_fl_sfile", ".Lm4b_cf_skgc2", "m4b_opt_sfile"},
+			},
+		),
 	)
 }
 
-// Segment D of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_outelf` .. `.Lm4b_cf_fmtp`).
-func xaAirM4bTrampCliCallIrD(acc any) any {
-	return xaAsm(
-		acc,
-		label(".Lm4b_cf_outelf"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_outelf"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_outelfhex"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_outelf_cstr", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_outelfhex"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_outelfhex"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_jitaln"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_outelfhex_cstr", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_jitaln"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_jitaln"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_prof"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_jit_cstr", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_prof"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_profile"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_profj"),
-		movRi(0, 1),
-		movRipr("m4b_opt_profile", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_profj"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_profjson"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_fmtp"),
-		movRi(0, 1),
-		movRipr("m4b_opt_profile", 0),
-		movRipr("m4b_opt_profjson", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_fmtp"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_fmtprog"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_compd"),
-		movRi(0, 1),
-		movRipr("m4b_opt_fmtprog", 0),
-		jmp(".Lm4b_cf_nx"),
-	)
-}
-
-// Segment E of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_compd` .. `.Lm4b_cf_sfile`).
-func xaAirM4bTrampCliCallIrE(acc any) any {
-	return xaAsm(
-		acc,
-		label(".Lm4b_cf_compd"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_compd"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_rinit"),
-		movRi(0, 1),
-		movRipr("m4b_opt_compd", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_rinit"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_rinit"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_rstep"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_rinit", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_rstep"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_rstep"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_rreply"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_rstep", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_rreply"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_rreply"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_tsep"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_rreply", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_tsep"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_tsep"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_sfile"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_tsep", 0),
-		jmp(".Lm4b_cf_nx"),
-		label(".Lm4b_cf_sfile"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_sfile"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_skgc2"),
-		movRm(1, 5, -40),
-		addRi(1, 1),
-		movRrip(8, "rt_cli_argc"),
-		cmpRr(1, 8),
-		jcc("ge", ".Lm4b_cf_bad"),
-		movMr(5, -40, 1),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(0, 9, 1),
-		movRipr("m4b_opt_sfile", 0),
-		jmp(".Lm4b_cf_nx"),
-	)
-}
-
-// Segment F of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skgc2` .. `.Lm4b_rc_found`).
-func xaAirM4bTrampCliCallIrF(acc any) any {
+// Segment C of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_cf_skgc2` .. `.Lm4b_rc_found`).
+// local
+func xaAirM4bTrampCliCallIrC(acc any) any {
 	return xaAsm(
 		acc,
 		label(".Lm4b_cf_skgc2"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_gcsize"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("ne", ".Lm4b_cf_sk1"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_gcthresh"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("ne", ".Lm4b_cf_sk1"),
-		movRm(1, 5, -40),
-		movRrip(9, "rt_cli_argv"),
-		movRx64(7, 9, 1),
-		leaRip(6, "m4b_fl_gcs"),
-		call("m4b_cstr_eq"),
-		cmpRi(0, 0),
-		jcc("e", ".Lm4b_cf_nx"),
+		xaAirM4bCliCmp("m4b_fl_gcsize", "ne", ".Lm4b_cf_sk1"),
+		xaAirM4bCliCmp("m4b_fl_gcthresh", "ne", ".Lm4b_cf_sk1"),
+		xaAirM4bCliCmp("m4b_fl_gcs", "e", ".Lm4b_cf_nx"),
 		label(".Lm4b_cf_sk1"),
 		movRm(1, 5, -40),
 		addRi(1, 1),
@@ -1286,8 +1014,9 @@ func xaAirM4bTrampCliCallIrF(acc any) any {
 	)
 }
 
-// Segment G of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_rc_hi` .. `.Lm4b_cf_bad`).
-func xaAirM4bTrampCliCallIrG(acc any) any {
+// Segment D of `xa-air-m4b-tramp-cli-call-ir`: continues `m4b_run_cli_call` (`.Lm4b_rc_hi` .. `.Lm4b_cf_bad`).
+// local
+func xaAirM4bTrampCliCallIrD(acc any) any {
 	return xaAsm(
 		acc,
 		label(".Lm4b_rc_hi"),
@@ -1338,24 +1067,15 @@ func xaAirM4bTrampCliCallIrG(acc any) any {
 		divR(1),
 		movMr(5, -72, 0),
 		movMr(5, -80, 2),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_bench_pfx"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_bench_pfx"),
 		movRm(6, 5, -72),
 		movRi(7, 2),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_dot"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_dot"),
 		movRm(6, 5, -80),
 		movRi(7, 2),
 		call("m4b_write_u64"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_nl"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_nl"),
 		label(".Lm4b_rc_out"),
 		movRm(7, 5, -32),
 		movRrip(6, "m4b_opt_fmtprog"),
@@ -1376,10 +1096,7 @@ func xaAirM4bTrampCliCallIrG(acc any) any {
 		pop(5),
 		ret(),
 		label(".Lm4b_cf_bad"),
-		movRi(7, 2),
-		leaRip(6, "m4b_msg_bad_cli"),
-		addRi(6, 2),
-		call("rt_write_cstr"),
+		xaAirM4bWriteCstrFd2("m4b_msg_bad_cli"),
 		movRi(7, 2),
 		movRi(0, 231),
 		syscall(),
@@ -1642,6 +1359,132 @@ func xaAirM4bTrampCloIrOptsB(acc any) any {
 	)
 }
 
+// Save a list of `(tc-off . fp-off)` TC slots onto `[rbp + fp-off]` via scratch `reg`.
+// local
+func xaAirM4bTcSaveLoop(reg any, pairs any, acc any) any {
+	if (pairs == nil) {
+		return acc
+	} else {
+		p := alHead(pairs)
+		return xaAirM4bTcSaveLoop(
+			reg,
+			alTail(pairs),
+			xaAsm(acc, movRgs(reg, alHead(p)), movMr(5, alTail(p), reg)),
+		)
+	}
+}
+
+// Restore a list of `(tc-off . fp-off)` TC slots from `[rbp + fp-off]` via scratch `reg`.
+// local
+func xaAirM4bTcRestoreLoop(reg any, pairs any, acc any) any {
+	if (pairs == nil) {
+		return acc
+	} else {
+		p := alHead(pairs)
+		return xaAirM4bTcRestoreLoop(
+			reg,
+			alTail(pairs),
+			xaAsm(acc, movRm(reg, 5, alTail(p)), movGsr(alHead(p), reg)),
+		)
+	}
+}
+
+// TC-offset/frame-offset pairs saved and restored by `rt_b_xa_try` / `rt_try_catch`.
+// local
+func xaAirM4bTryTcPairs(withAdepth any) any {
+	return append(
+		[]any{
+			alCons(320, -56),
+			alCons(344, -64),
+			alCons(352, -72),
+			alCons(360, -80),
+			alCons(376, -88),
+			alCons(384, -96),
+			alCons(392, -104),
+			alCons(208, -112),
+			alCons(224, -120),
+			alCons(504, -128),
+		},
+		func() any { if alTruthy(withAdepth) { return []any{alCons(65496, -136)} }; return nil }(),
+		[]any{
+			alCons(496, -144),
+			alCons(63400, -152),
+			alCons(65528, -160),
+			alCons(69696, -168),
+			alCons(63408, -176),
+			alCons(69656, -184),
+			alCons(69664, -192),
+			alCons(69672, -200),
+			alCons(69680, -208),
+			alCons(69688, -216),
+		},
+	)
+}
+
+// TC-offset/frame-offset pairs saved and restored by `rt_jit_invoke_tramp` / `rt_sb_catch`.
+// local
+func xaAirM4bJitTcPairs(withExtra any) any {
+	return append(
+		[]any{
+			alCons(320, -112),
+			alCons(344, -120),
+			alCons(352, -128),
+			alCons(360, -136),
+			alCons(376, -144),
+			alCons(384, -152),
+			alCons(392, -160),
+			alCons(208, -168),
+			alCons(224, -176),
+			alCons(496, -184),
+			alCons(504, -192),
+		},
+		func() any { if alTruthy(withExtra) { return []any{alCons(65496, -200), alCons(408, -208), alCons(416, -216), alCons(424, -224)} }; return nil }(),
+		[]any{alCons(368, -232)},
+	)
+}
+
+// Emit `rt_m4b_ur_arena_r15(rdi=val, r9=catch_frame)`: rt_arena_unwind_to(frame rbp, frame) on a 16-aligned stack,
+// preserving rdi and r9; rbp-framed so the Win64 unwinder never depends on the dynamic `and rsp, -16`.
+// local
+func xaAirM4bUrArenaR15Onto(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_m4b_ur_arena_r15"),
+		push(5),
+		movRr(5, 4),
+		push(7),
+		push(9),
+		andRi(4, -16),
+		movRm(7, 9, 8),
+		movRr(6, 9),
+		call("rt_arena_unwind_to"),
+		leaRm(4, 5, -16),
+		pop(9),
+		pop(7),
+		pop(5),
+		ret(),
+	)
+}
+
+// Emit `rt_sb_longjmp(rdi=msg)` honoring `tc-r15-p` (never clobbering r15 under tc-r15).
+// local
+func xaAirM4bTrampSbljOnto(tcR15P any, acc any) any {
+	a1 := xaAsm(
+		acc,
+		label("rt_sb_longjmp"),
+		movRr(0, 7),
+		movRgs(5, 344),
+		movRgs(4, 352),
+		movRgs(3, 376),
+		movRgs(14, 384),
+	)
+	return xaAsm(
+		func() any { if alTruthy(tcR15P) { return a1 }; return xaAsm(a1, movRgs(15, 392)) }(),
+		movRgs(11, 360),
+		jmpR(11),
+	)
+}
+
 // Emit M4b structured unwind and error-trapping trampolines: `rt_catch_barrier`, `rt_unwind_return`, and `rt_b_xa_try`.
 func xaAirM4bTrampTryUnwindIr(acc any) any {
 	return xaAirM4bTrampTryUnwindIrOpts(acc, nil)
@@ -1760,48 +1603,7 @@ func xaAirM4bTrampTryIrA(acc any) any {
 		push(7),
 		pushI(7),
 		subRi(4, 176),
-		movRgs(8, 320),
-		movMr(5, -56, 8),
-		movRgs(8, 344),
-		movMr(5, -64, 8),
-		movRgs(8, 352),
-		movMr(5, -72, 8),
-		movRgs(8, 360),
-		movMr(5, -80, 8),
-		movRgs(8, 376),
-		movMr(5, -88, 8),
-		movRgs(8, 384),
-		movMr(5, -96, 8),
-		movRgs(8, 392),
-		movMr(5, -104, 8),
-		movRgs(8, 208),
-		movMr(5, -112, 8),
-		movRgs(8, 224),
-		movMr(5, -120, 8),
-		movRgs(8, 504),
-		movMr(5, -128, 8),
-		movRgs(8, 65496),
-		movMr(5, -136, 8),
-		movRgs(8, 496),
-		movMr(5, -144, 8),
-		movRgs(8, 63400),
-		movMr(5, -152, 8),
-		movRgs(8, 65528),
-		movMr(5, -160, 8),
-		movRgs(8, 69696),
-		movMr(5, -168, 8),
-		movRgs(8, 63408),
-		movMr(5, -176, 8),
-		movRgs(8, 69656),
-		movMr(5, -184, 8),
-		movRgs(8, 69664),
-		movMr(5, -192, 8),
-		movRgs(8, 69672),
-		movMr(5, -200, 8),
-		movRgs(8, 69680),
-		movMr(5, -208, 8),
-		movRgs(8, 69688),
-		movMr(5, -216, 8),
+		xaAirM4bTcSaveLoop(8, xaAirM4bTryTcPairs(true)),
 	)
 }
 
@@ -1817,6 +1619,7 @@ func xaAirM4bTrampTryFfiSave(ffiP any, acc any) any {
 // Try trampoline segment B: catch barrier and handler install, thunk call, normal-return restore, and the
 // rt_try_catch TC restore.
 func xaAirM4bTrampTryIrB(acc any) any {
+	rpairs := xaAirM4bTryTcPairs(nil)
 	return xaAsm(
 		acc,
 		call("rt_catch_barrier"),
@@ -1857,46 +1660,7 @@ func xaAirM4bTrampTryIrB(acc any) any {
 		movRr(2, 4),
 		call("rt_call_clo"),
 		movMr(5, -40, 0),
-		movRm(8, 5, -56),
-		movGsr(320, 8),
-		movRm(8, 5, -64),
-		movGsr(344, 8),
-		movRm(8, 5, -72),
-		movGsr(352, 8),
-		movRm(8, 5, -80),
-		movGsr(360, 8),
-		movRm(8, 5, -88),
-		movGsr(376, 8),
-		movRm(8, 5, -96),
-		movGsr(384, 8),
-		movRm(8, 5, -104),
-		movGsr(392, 8),
-		movRm(8, 5, -112),
-		movGsr(208, 8),
-		movRm(8, 5, -120),
-		movGsr(224, 8),
-		movRm(8, 5, -128),
-		movGsr(504, 8),
-		movRm(8, 5, -144),
-		movGsr(496, 8),
-		movRm(8, 5, -152),
-		movGsr(63400, 8),
-		movRm(8, 5, -160),
-		movGsr(65528, 8),
-		movRm(8, 5, -168),
-		movGsr(69696, 8),
-		movRm(8, 5, -176),
-		movGsr(63408, 8),
-		movRm(8, 5, -184),
-		movGsr(69656, 8),
-		movRm(8, 5, -192),
-		movGsr(69664, 8),
-		movRm(8, 5, -200),
-		movGsr(69672, 8),
-		movRm(8, 5, -208),
-		movGsr(69680, 8),
-		movRm(8, 5, -216),
-		movGsr(69688, 8),
+		xaAirM4bTcRestoreLoop(8, rpairs),
 		movRi(8, 0),
 		movGsr(200, 8),
 		leaRip(7, "m4b_str_ok_raw"),
@@ -1909,46 +1673,7 @@ func xaAirM4bTrampTryIrB(acc any) any {
 		movRm(14, 5, -24),
 		movRm(15, 5, -32),
 		movMr(5, -40, 0),
-		movRm(8, 5, -56),
-		movGsr(320, 8),
-		movRm(8, 5, -64),
-		movGsr(344, 8),
-		movRm(8, 5, -72),
-		movGsr(352, 8),
-		movRm(8, 5, -80),
-		movGsr(360, 8),
-		movRm(8, 5, -88),
-		movGsr(376, 8),
-		movRm(8, 5, -96),
-		movGsr(384, 8),
-		movRm(8, 5, -104),
-		movGsr(392, 8),
-		movRm(8, 5, -112),
-		movGsr(208, 8),
-		movRm(8, 5, -120),
-		movGsr(224, 8),
-		movRm(8, 5, -128),
-		movGsr(504, 8),
-		movRm(8, 5, -144),
-		movGsr(496, 8),
-		movRm(8, 5, -152),
-		movGsr(63400, 8),
-		movRm(8, 5, -160),
-		movGsr(65528, 8),
-		movRm(8, 5, -168),
-		movGsr(69696, 8),
-		movRm(8, 5, -176),
-		movGsr(63408, 8),
-		movRm(8, 5, -184),
-		movGsr(69656, 8),
-		movRm(8, 5, -192),
-		movGsr(69664, 8),
-		movRm(8, 5, -200),
-		movGsr(69672, 8),
-		movRm(8, 5, -208),
-		movGsr(69680, 8),
-		movRm(8, 5, -216),
-		movGsr(69688, 8),
+		xaAirM4bTcRestoreLoop(8, rpairs),
 		movRi(8, 0),
 		movGsr(200, 8),
 	)
@@ -2048,51 +1773,21 @@ func xaAirM4bTakeUntilLbl(ir any, stopLbl any, acc any) any {
 func xaAirM4bTrampCatchOnlyIrTd(acc any, tcR15P any) any {
 	fwd := reverse(xaAirM4bTakeUntilLbl(reverse(xaAirM4bTrampTryIrA(nil)), "rt_b_xa_try", nil))
 	if alTruthy(tcR15P) {
-		return xaAsm(
-			xaRevPrepend(xaAirM4bPatchR15TryLoop(fwd, nil), acc),
-			label("rt_m4b_ur_arena_r15"),
-			push(5),
-			movRr(5, 4),
-			push(7),
-			push(9),
-			andRi(4, -16),
-			movRm(7, 9, 8),
-			movRr(6, 9),
-			call("rt_arena_unwind_to"),
-			leaRm(4, 5, -16),
-			pop(9),
-			pop(7),
-			pop(5),
-			ret(),
-		)
+		return xaAirM4bUrArenaR15Onto(xaRevPrepend(xaAirM4bPatchR15TryLoop(fwd, nil), acc))
 	} else {
 		return xaRevPrepend(fwd, acc)
 	}
 }
 
-// Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
-// selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
+// Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets);
+// ffi-p selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
 func xaAirM4bTrampTryUnwindIrTd(acc any, tcR15P any, ffiP any) any {
 	if alTruthy(tcR15P) {
-		return xaAsm(
+		return xaAirM4bUrArenaR15Onto(
 			xaRevPrepend(
 				xaAirM4bPatchR15TryLoop(reverse(xaAirM4bTrampTryUnwindIrOpts(nil, ffiP)), nil),
 				acc,
 			),
-			label("rt_m4b_ur_arena_r15"),
-			push(5),
-			movRr(5, 4),
-			push(7),
-			push(9),
-			andRi(4, -16),
-			movRm(7, 9, 8),
-			movRr(6, 9),
-			call("rt_arena_unwind_to"),
-			leaRm(4, 5, -16),
-			pop(9),
-			pop(7),
-			pop(5),
-			ret(),
 		)
 	} else {
 		return xaAirM4bTrampTryUnwindIrOpts(acc, ffiP)
@@ -2110,14 +1805,7 @@ func xaAirM4bTrampParSbIrTd(acc any, tcR15P any, androidP any) any {
 			label("rt_clone_thread"),
 			movRi(0, -38),
 			ret(),
-			label("rt_sb_longjmp"),
-			movRr(0, 7),
-			movRgs(5, 344),
-			movRgs(4, 352),
-			movRgs(3, 376),
-			movRgs(14, 384),
-			movRgs(11, 360),
-			jmpR(11),
+			xaAirM4bTrampSbljOnto(true),
 			label("rt_jit_invoke_tramp"),
 			cmpRi(1, 0),
 			jcc("ne", ".Lm4b_jit_r15_deny"),
@@ -2135,6 +1823,7 @@ func xaAirM4bTrampParSbIrTd(acc any, tcR15P any, androidP any) any {
 }
 
 // Emit M4b concurrency and sandbox trampolines with optional tc-r15 mode (no Linux syscall/arch_prctl or r15 clobber).
+// Under tc-r15 (Win64/Android), !jit is denied and r15 is never touched.
 func xaAirM4bTrampParSbIrOpts(acc any, tcR15P any) any {
 	if alTruthy(tcR15P) {
 		return xaAsm(
@@ -2142,14 +1831,7 @@ func xaAirM4bTrampParSbIrOpts(acc any, tcR15P any) any {
 			label("rt_clone_thread"),
 			movRi(0, -38),
 			ret(),
-			label("rt_sb_longjmp"),
-			movRr(0, 7),
-			movRgs(5, 344),
-			movRgs(4, 352),
-			movRgs(3, 376),
-			movRgs(14, 384),
-			movRgs(11, 360),
-			jmpR(11),
+			xaAirM4bTrampSbljOnto(true),
 			label("rt_jit_invoke_tramp"),
 			movRi(0, 7),
 			ret(),
@@ -2162,77 +1844,18 @@ func xaAirM4bTrampParSbIrOpts(acc any, tcR15P any) any {
 // Emit M4b concurrency and sandbox trampolines: `rt_clone_thread` (Linux `clone`), `rt_sb_longjmp`, and `rt_jit_invoke_tramp`.
 func xaAirM4bTrampParSbIr(acc any) any {
 	__th_1 := acc
-	__th_2 := xaAirM4bTrampParSbIrA(__th_1)
-	__th_3 := xaAirM4bTrampParSbIrB(__th_2)
-	return xaAirM4bTrampParSbIrC(__th_3)
+	__th_2 := xaAirM4bTrampCloneOnlyIr(__th_1)
+	__th_3 := xaAirM4bTrampSbljOnto(nil, __th_2)
+	__th_4 := xaAirM4bTrampParSbIrA(__th_3)
+	return xaAirM4bTrampParSbIrB(__th_4)
 }
 
-// Segment A of `xa-air-m4b-tramp-par-sb-ir`: emits `rt_clone_thread`, `rt_sb_longjmp`, `rt_jit_invoke_tramp`.
+// Segment A of `xa-air-m4b-tramp-par-sb-ir`: emits `rt_jit_invoke_tramp` entry, TC saves, sandbox setup, and invocation.
+// ABI: rt_jit_invoke_tramp(rdi=entry, rsi=argc, rdx=argv_i, rcx=sb_mode, r8=fuel, r9=mem, gs:[512]=caps).
+// local
 func xaAirM4bTrampParSbIrA(acc any) any {
 	return xaAsm(
 		acc,
-		label("rt_clone_thread"),
-		andRi(2, -16),
-		subRi(2, 32),
-		movMr(2, 0, 7),
-		movMr(2, 8, 6),
-		movMr(2, 16, 1),
-		movRi(0, 0),
-		movMr(2, 24, 0),
-		movRi(7, 331520),
-		movRr(6, 2),
-		movRi(2, 0),
-		movRi(10, 0),
-		movRi(8, 0),
-		movRi(0, 56),
-		syscall(),
-		cmpRi(0, 0),
-		jcc("ne", ".Lm4b_ct_parent"),
-		movRm(14, 4, 0),
-		movRm(15, 4, 8),
-		movRm(3, 4, 16),
-		addRi(4, 32),
-		movRi(7, 4097),
-		movRr(6, 3),
-		movRi(0, 158),
-		syscall(),
-		cmpRi(0, 0),
-		jcc("l", ".Lm4b_ct_fail"),
-		movGsr(0, 3),
-		movRi(5, 0),
-		movRgs(12, 16),
-		movRgs(13, 24),
-		movRgs(0, 504),
-		cmpRi(0, 0),
-		jcc("ne", ".Lm4b_ct_slok"),
-		movRr(0, 4),
-		subRi(0, 262144),
-		movGsr(504, 0),
-		label(".Lm4b_ct_slok"),
-		movRr(0, 14),
-		movRr(7, 15),
-		movRi(3, 7),
-		movRi(14, 7),
-		movRi(15, 7),
-		callR(0),
-		xorRr(7, 7),
-		movRi(0, 60),
-		syscall(),
-		label(".Lm4b_ct_fail"),
-		movRi(7, 1),
-		movRi(0, 60),
-		syscall(),
-		label(".Lm4b_ct_parent"),
-		ret(),
-		label("rt_sb_longjmp"),
-		movRr(0, 7),
-		movRgs(5, 344),
-		movRgs(4, 352),
-		movRgs(3, 376),
-		movRgs(14, 384),
-		movRgs(15, 392),
-		movRgs(11, 360),
-		jmpR(11),
 		label("rt_jit_invoke_tramp"),
 		movRgs(10, 512),
 		movRi(0, 0),
@@ -2261,45 +1884,7 @@ func xaAirM4bTrampParSbIrA(acc any) any {
 		movMr(5, -88, 8),
 		movMr(5, -96, 9),
 		movMr(5, -104, 10),
-		movRgs(11, 320),
-		movMr(5, -112, 11),
-		movRgs(11, 344),
-		movMr(5, -120, 11),
-		movRgs(11, 352),
-	)
-}
-
-// Segment B of `xa-air-m4b-tramp-par-sb-ir`: continues `rt_jit_invoke_tramp` (`.Lm4b_jit_stk` .. `.Lm4b_jit_invoke`).
-func xaAirM4bTrampParSbIrB(acc any) any {
-	return xaAsm(
-		acc,
-		movMr(5, -128, 11),
-		movRgs(11, 360),
-		movMr(5, -136, 11),
-		movRgs(11, 376),
-		movMr(5, -144, 11),
-		movRgs(11, 384),
-		movMr(5, -152, 11),
-		movRgs(11, 392),
-		movMr(5, -160, 11),
-		movRgs(11, 208),
-		movMr(5, -168, 11),
-		movRgs(11, 224),
-		movMr(5, -176, 11),
-		movRgs(11, 496),
-		movMr(5, -184, 11),
-		movRgs(11, 504),
-		movMr(5, -192, 11),
-		movRgs(11, 65496),
-		movMr(5, -200, 11),
-		movRgs(11, 408),
-		movMr(5, -208, 11),
-		movRgs(11, 416),
-		movMr(5, -216, 11),
-		movRgs(11, 424),
-		movMr(5, -224, 11),
-		movRgs(11, 368),
-		movMr(5, -232, 11),
+		xaAirM4bTcSaveLoop(11, xaAirM4bJitTcPairs(true)),
 		call("rt_catch_barrier"),
 		movGsr(344, 5),
 		movGsr(352, 4),
@@ -2369,35 +1954,14 @@ func xaAirM4bTrampParSbIrB(acc any) any {
 	)
 }
 
-// Segment C of `xa-air-m4b-tramp-par-sb-ir`: finishes `rt_jit_invoke_tramp`, then emits `rt_sb_catch`.
-func xaAirM4bTrampParSbIrC(acc any) any {
+// Segment B of `xa-air-m4b-tramp-par-sb-ir`: finishes `rt_jit_invoke_tramp`, then emits `rt_sb_catch`.
+// local
+func xaAirM4bTrampParSbIrB(acc any) any {
+	rpairs := xaAirM4bJitTcPairs(nil)
 	return xaAsm(
 		acc,
 		label(".Lm4b_jit_rst"),
-		movRm(8, 5, -112),
-		movGsr(320, 8),
-		movRm(8, 5, -120),
-		movGsr(344, 8),
-		movRm(8, 5, -128),
-		movGsr(352, 8),
-		movRm(8, 5, -136),
-		movGsr(360, 8),
-		movRm(8, 5, -144),
-		movGsr(376, 8),
-		movRm(8, 5, -152),
-		movGsr(384, 8),
-		movRm(8, 5, -160),
-		movGsr(392, 8),
-		movRm(8, 5, -168),
-		movGsr(208, 8),
-		movRm(8, 5, -176),
-		movGsr(224, 8),
-		movRm(8, 5, -184),
-		movGsr(496, 8),
-		movRm(8, 5, -192),
-		movGsr(504, 8),
-		movRm(8, 5, -232),
-		movGsr(368, 8),
+		xaAirM4bTcRestoreLoop(8, rpairs),
 		movRi(8, 0),
 		movGsr(200, 8),
 		movRgs(0, 65496),
@@ -2426,30 +1990,7 @@ func xaAirM4bTrampParSbIrC(acc any) any {
 		jcc("e", ".Lm4b_jcat_rst"),
 		movRr(13, 0),
 		label(".Lm4b_jcat_rst"),
-		movRm(8, 5, -112),
-		movGsr(320, 8),
-		movRm(8, 5, -120),
-		movGsr(344, 8),
-		movRm(8, 5, -128),
-		movGsr(352, 8),
-		movRm(8, 5, -136),
-		movGsr(360, 8),
-		movRm(8, 5, -144),
-		movGsr(376, 8),
-		movRm(8, 5, -152),
-		movGsr(384, 8),
-		movRm(8, 5, -160),
-		movGsr(392, 8),
-		movRm(8, 5, -168),
-		movGsr(208, 8),
-		movRm(8, 5, -176),
-		movGsr(224, 8),
-		movRm(8, 5, -184),
-		movGsr(496, 8),
-		movRm(8, 5, -192),
-		movGsr(504, 8),
-		movRm(8, 5, -232),
-		movGsr(368, 8),
+		xaAirM4bTcRestoreLoop(8, rpairs),
 		movRi(8, 0),
 		movGsr(200, 8),
 		movRgs(0, 65496),
@@ -2535,7 +2076,7 @@ func xaAirM4bTrampShaniOnlyIr(acc any) any {
 	)
 }
 
-// Emit only `rt_clone_thread` (Linux `clone`), omitting `rt_sb_longjmp` and `rt_jit_invoke_tramp`.
+// Emit only `rt_clone_thread(rdi=entry, rsi=arg, rdx=child_stack_top, rcx=tc_ptr) -> rax=tid` (Linux `clone`).
 func xaAirM4bTrampCloneOnlyIr(acc any) any {
 	return xaAsm(
 		acc,
@@ -2597,36 +2138,8 @@ func xaAirM4bTrampCloneOnlyIr(acc any) any {
 
 // Emit compact non-JIT `rt_sb_longjmp` and raw-mode `rt_jit_invoke_tramp` (24 B; denies sandbox modes != 0).
 func xaAirM4bTrampSbljRawIr(acc any, tcR15P any) any {
-	a1 := func() any {
-		if alTruthy(tcR15P) {
-			return xaAsm(
-				acc,
-				label("rt_sb_longjmp"),
-				movRr(0, 7),
-				movRgs(5, 344),
-				movRgs(4, 352),
-				movRgs(3, 376),
-				movRgs(14, 384),
-				movRgs(11, 360),
-				jmpR(11),
-			)
-		} else {
-			return xaAsm(
-				acc,
-				label("rt_sb_longjmp"),
-				movRr(0, 7),
-				movRgs(5, 344),
-				movRgs(4, 352),
-				movRgs(3, 376),
-				movRgs(14, 384),
-				movRgs(15, 392),
-				movRgs(11, 360),
-				jmpR(11),
-			)
-		}
-	}()
 	return xaAsm(
-		a1,
+		xaAirM4bTrampSbljOnto(tcR15P, acc),
 		label("rt_jit_invoke_tramp"),
 		cmpRi(1, 0),
 		jcc("ne", ".Lm4b_jit_raw_deny"),
@@ -2808,6 +2321,57 @@ func xaRtFfiBmi2ProbeOnto(acc any) any {
 	)
 }
 
+// Emit shared 9/10-byte PEXT continuation and bounded byte-by-byte LEB128 tail decoder.
+// local
+func xaRtFfiBmi2Dec910TailOnto(pextRbx any, l910 any, l10 any, lTail any, lTb any, lTb9 any, lSt any, lDone any, acc any) any {
+	return xaAsm(
+		acc,
+		label(l910),
+		ascii(pextRbx),
+		movzxRm8(10, 6, 8),
+		cmpRi(10, 128),
+		jcc("ae", l10),
+		shlRi(10, 56),
+		orRr(0, 10),
+		addRi(6, 9),
+		jmp(lSt),
+		label(l10),
+		andRi(10, 127),
+		shlRi(10, 56),
+		orRr(0, 10),
+		movzxRm8(11, 6, 9),
+		cmpRi(11, 1),
+		jcc("a", ".Lbd_err"),
+		shlRi(11, 63),
+		orRr(0, 11),
+		addRi(6, 10),
+		jmp(lSt),
+		label(lTail),
+		xorRr(0, 0),
+		xorRr(1, 1),
+		label(lTb),
+		cmpRr(6, 2),
+		jcc("ae", ".Lbd_err"),
+		movzxRm8(10, 6, 0),
+		addRi(6, 1),
+		cmpRi(1, 63),
+		jcc("e", lTb9),
+		movRr(11, 10),
+		andRi(11, 127),
+		shlRcl(11),
+		orRr(0, 11),
+		cmpRi(10, 128),
+		jcc("b", lDone),
+		addRi(1, 7),
+		jmp(lTb),
+		label(lTb9),
+		cmpRi(10, 1),
+		jcc("a", ".Lbd_err"),
+		shlRi(10, 63),
+		orRr(0, 10),
+	)
+}
+
 // Emit `rt_ffi_leb128_dec_bmi2` part A: frameless 1-byte single fast path + bulk ZigZag array PEXT loop.
 // local
 func xaRtFfiBmi2DecArrOnto(acc any) any {
@@ -2879,49 +2443,16 @@ func xaRtFfiBmi2DecArrOnto(acc any) any {
 		subRi(8, 1),
 		jcc("ne", ".Lbd_arr_lp"),
 		jmp(".Lbd_done"),
-		label(".Lbd_arr_910"),
-		ascii(pextRaxRbx),
-		movzxRm8(10, 6, 8),
-		cmpRi(10, 128),
-		jcc("ae", ".Lbd_arr_10"),
-		shlRi(10, 56),
-		orRr(0, 10),
-		addRi(6, 9),
-		jmp(".Lbd_arr_zz"),
-		label(".Lbd_arr_10"),
-		andRi(10, 127),
-		shlRi(10, 56),
-		orRr(0, 10),
-		movzxRm8(11, 6, 9),
-		cmpRi(11, 1),
-		jcc("a", ".Lbd_err"),
-		shlRi(11, 63),
-		orRr(0, 11),
-		addRi(6, 10),
-		jmp(".Lbd_arr_zz"),
-		label(".Lbd_arr_tail"),
-		xorRr(0, 0),
-		xorRr(1, 1),
-		label(".Lbd_at_b"),
-		cmpRr(6, 2),
-		jcc("ae", ".Lbd_err"),
-		movzxRm8(10, 6, 0),
-		addRi(6, 1),
-		cmpRi(1, 63),
-		jcc("e", ".Lbd_at_b9"),
-		movRr(11, 10),
-		andRi(11, 127),
-		shlRcl(11),
-		orRr(0, 11),
-		cmpRi(10, 128),
-		jcc("b", ".Lbd_at_st"),
-		addRi(1, 7),
-		jmp(".Lbd_at_b"),
-		label(".Lbd_at_b9"),
-		cmpRi(10, 1),
-		jcc("a", ".Lbd_err"),
-		shlRi(10, 63),
-		orRr(0, 10),
+		xaRtFfiBmi2Dec910TailOnto(
+			pextRaxRbx,
+			".Lbd_arr_910",
+			".Lbd_arr_10",
+			".Lbd_arr_tail",
+			".Lbd_at_b",
+			".Lbd_at_b9",
+			".Lbd_arr_zz",
+			".Lbd_at_st",
+		),
 		label(".Lbd_at_st"),
 		movRr(11, 0),
 		shrRi(0, 1),
@@ -2962,49 +2493,16 @@ func xaRtFfiBmi2DecOneOnto(acc any) any {
 		shrRi(10, 3),
 		addRr(6, 10),
 		jmp(".Lbd_one_st"),
-		label(".Lbd_one_910"),
-		ascii(pextRaxRbx),
-		movzxRm8(10, 6, 8),
-		cmpRi(10, 128),
-		jcc("ae", ".Lbd_one_10"),
-		shlRi(10, 56),
-		orRr(0, 10),
-		addRi(6, 9),
-		jmp(".Lbd_one_st"),
-		label(".Lbd_one_10"),
-		andRi(10, 127),
-		shlRi(10, 56),
-		orRr(0, 10),
-		movzxRm8(11, 6, 9),
-		cmpRi(11, 1),
-		jcc("a", ".Lbd_err"),
-		shlRi(11, 63),
-		orRr(0, 11),
-		addRi(6, 10),
-		jmp(".Lbd_one_st"),
-		label(".Lbd_one_tail"),
-		xorRr(0, 0),
-		xorRr(1, 1),
-		label(".Lbd_ot_b"),
-		cmpRr(6, 2),
-		jcc("ae", ".Lbd_err"),
-		movzxRm8(10, 6, 0),
-		addRi(6, 1),
-		cmpRi(1, 63),
-		jcc("e", ".Lbd_ot_b9"),
-		movRr(11, 10),
-		andRi(11, 127),
-		shlRcl(11),
-		orRr(0, 11),
-		cmpRi(10, 128),
-		jcc("b", ".Lbd_one_st"),
-		addRi(1, 7),
-		jmp(".Lbd_ot_b"),
-		label(".Lbd_ot_b9"),
-		cmpRi(10, 1),
-		jcc("a", ".Lbd_err"),
-		shlRi(10, 63),
-		orRr(0, 10),
+		xaRtFfiBmi2Dec910TailOnto(
+			pextRaxRbx,
+			".Lbd_one_910",
+			".Lbd_one_10",
+			".Lbd_one_tail",
+			".Lbd_ot_b",
+			".Lbd_ot_b9",
+			".Lbd_one_st",
+			".Lbd_one_st",
+		),
 		label(".Lbd_one_st"),
 		cmpRi(8, -1),
 		jcc("e", ".Lbd_one_raw"),
