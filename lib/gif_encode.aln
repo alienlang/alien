@@ -14,13 +14,36 @@
   ;; Validated stream geometry and palette policy shared by all frames.
   (struct Options (width i64) (height i64) (clear bool) (dither bool) (limits c/CodecLimits))
 
-  ;; Tests whether an alpha channel yields any transparent palette index after 8-bit conversion.
-  (def- transparent ((im img/Image) (ch i64) (x i64) (y i64)) -> bool
+  ;; Fast flat-buffer alpha scan for 8-bit images with stride ch (2=gray-alpha, 4=rgba), 4 pixels unrolled.
+  (def- transparent-flat8 ((b u8-vec) (ch i64) (p i64) (n i64)) -> bool
+    (let ((s4 (fxshl ch 2)))
+      (cond
+        ((fx<= (fx+ p s4) n)
+         (if (fx< (fxand (fxand (u8-vec-ref b p) (u8-vec-ref b (fx+ p ch)))
+                         (fxand (u8-vec-ref b (fx+ p (fxshl ch 1))) (u8-vec-ref b (fx+ p (fx* ch 3)))))
+                  128)
+           t
+           (transparent-flat8 b ch (fx+ p s4) n)))
+        ((fx< p n)
+         (if (fx< (u8-vec-ref b p) 128) t (transparent-flat8 b ch (fx+ p ch) n)))
+        (t nil))))
+
+  ;; Fallback per-sample alpha scan for chunked or 16-bit images.
+  (def- transparent-slow ((im img/Image) (ch i64) (thr i64) (x i64) (y i64)) -> bool
     (cond
       ((fx= y (img/image-height im)) nil)
-      ((fx= x (img/image-width im)) (transparent im ch 0 (fx+ y 1)))
-      ((fx< (img/image-sample-at im x y ch) (if (fx= (img/image-depth im) 8) 128 32768)) t)
-      (t (transparent im ch (fx+ x 1) y))))
+      ((fx= x (img/image-width im)) (transparent-slow im ch thr 0 (fx+ y 1)))
+      ((fx< (img/image-sample-at im x y ch) thr) t)
+      (t (transparent-slow im ch thr (fx+ x 1) y))))
+
+  ;; Tests whether an alpha channel yields any transparent palette index after 8-bit conversion.
+  (def- transparent ((im img/Image) (ch i64) (_x i64) (_y i64)) -> bool
+    (let ((d (img/image-depth im)) (nc (img/image-channels im)))
+      (if (and (fx= d 8) (fx= (img/image-chunk-rows im) 0))
+        (let* ((b (img/image-bytes im))
+               (n (fx* (fx* (img/image-width im) (img/image-height im)) nc)))
+          (transparent-flat8 b nc ch (if (fx< n (u8-vec-len b)) n (u8-vec-len b))))
+        (transparent-slow im ch (if (fx= d 8) 128 32768) 0 0))))
 
   ;; Validates all frame dimensions, delays and count before allocating encoder scratch buffers.
   (def- check-frames ((frames (list img/Image)) (delays (list i64)) (w i64) (h i64) (left i64) (clear bool))
@@ -35,26 +58,57 @@
                            (or clear (and (or (eq cs 'rgba) (eq cs 'gray-alpha))
                                           (transparent im (fx- (img/image-channels im) 1) 0 0)))))))))
 
-  ;; Gets the rendered RGB of an opaque quantized pixel, including local palette differences.
-  (def- rgb ((quant q/Quant) (i i64)) -> i64
-    (i64-vec-ref (q/quant-palette quant) (u8-vec-ref (q/quant-indices quant) i)))
+  ;; True iff two 256-entry RGB palettes are identical across all 256 slots.
+  (def- same-pal? ((a i64-vec) (b i64-vec) (i i64)) -> bool
+    (cond
+      ((fx= i 256) t)
+      ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+      (t (same-pal? a b (fx+ i 1)))))
 
-  ;; Computes the minimal delta bounding box. An unchanged frame still emits a 1x1 image for its delay.
-  (def- delta ((cur q/Quant) (prev q/Quant) (w i64) (h i64) (p i64) (x i64) (y i64)
-               (l i64) (t0 i64) (r i64) (b i64)) -> Box
+  ;; Scans one differing row y of identical-palette index buffers to tighten [l..r) bounds.
+  (def- delta-row-same ((ci u8-vec) (pi u8-vec) (off i64) (x i64) (w i64) (l i64) (r i64)) -> (values i64 i64)
+    (cond
+      ((fx>= x w) (values l r))
+      ((fx= (u8-vec-ref ci (fx+ off x)) (u8-vec-ref pi (fx+ off x)))
+       (delta-row-same ci pi off (fx+ x 1) w l r))
+      (t
+       (delta-row-same ci pi off (fx+ x 1) w (if (fx< x l) x l) (if (fx>= x r) (fx+ x 1) r)))))
+
+  ;; Fast delta bounding box when consecutive frames share the exact same palette (AVX2 u8-vec-eq-range skips unchanged rows).
+  (def- delta-same ((ci u8-vec) (pi u8-vec) (w i64) (h i64) (y i64) (l i64) (t0 i64) (r i64) (b i64)) -> Box
+    (if (fx= y h)
+      (if (fx= b 0) (make-box 0 0 1 1) (make-box l t0 r b))
+      (let ((off (fx* y w)))
+        (if (u8-vec-eq-range ci off pi off w)
+          (delta-same ci pi w h (fx+ y 1) l t0 r b)
+          (bind ((l1 i64) (r1 i64)) (delta-row-same ci pi off 0 w l r)
+            (delta-same ci pi w h (fx+ y 1) l1 (if (fx< y t0) y t0) r1 (fx+ y 1)))))))
+
+  ;; General delta bounding box with hoisted palette and index vectors for differing local palettes.
+  (def- delta-diff ((cp i64-vec) (ci u8-vec) (pp i64-vec) (pi u8-vec) (w i64) (h i64) (p i64) (x i64) (y i64)
+                    (l i64) (t0 i64) (r i64) (b i64)) -> Box
     (cond
       ((fx= y h) (if (fx= b 0) (make-box 0 0 1 1) (make-box l t0 r b)))
-      ((fx= x w) (delta cur prev w h p 0 (fx+ y 1) l t0 r b))
-      ((fx= (rgb cur p) (rgb prev p)) (delta cur prev w h (fx+ p 1) (fx+ x 1) y l t0 r b))
-      (t (delta cur prev w h (fx+ p 1) (fx+ x 1) y (if (fx< x l) x l) (if (fx< y t0) y t0)
-                (if (fx>= x r) (fx+ x 1) r) (fx+ y 1)))))
+      ((fx= x w) (delta-diff cp ci pp pi w h p 0 (fx+ y 1) l t0 r b))
+      ((fx= (i64-vec-ref cp (u8-vec-ref ci p)) (i64-vec-ref pp (u8-vec-ref pi p)))
+       (delta-diff cp ci pp pi w h (fx+ p 1) (fx+ x 1) y l t0 r b))
+      (t (delta-diff cp ci pp pi w h (fx+ p 1) (fx+ x 1) y (if (fx< x l) x l) (if (fx< y t0) y t0)
+                     (if (fx>= x r) (fx+ x 1) r) (fx+ y 1)))))
 
-  ;; Extracts row-major indices for the checked delta rectangle.
-  (def- crop ((src u8-vec) (w i64) (box Box) (x i64) (y i64) (i i64) (out !u8-vec)) -> u8-vec
-    (cond
-      ((fx= y (box-bottom box)) out)
-      ((fx= x (box-right box)) (crop src w box (box-left box) (fx+ y 1) i out))
-      (t (crop src w box (fx+ x 1) y (fx+ i 1) (u8-vec-set out i (u8-vec-ref src (fx+ (fx* y w) x)))))))
+  ;; Computes the minimal delta bounding box. An unchanged frame still emits a 1x1 image for its delay.
+  (def- delta ((cur q/Quant) (prev q/Quant) (w i64) (h i64)) -> Box
+    (let ((cp (q/quant-palette cur)) (ci (q/quant-indices cur))
+          (pp (q/quant-palette prev)) (pi (q/quant-indices prev)))
+      (if (same-pal? cp pp 0)
+        (delta-same ci pi w h 0 w h 0 0)
+        (delta-diff cp ci pp pi w h 0 0 0 w h 0 0))))
+
+  ;; Extracts row-major indices for the checked delta rectangle via bulk row copies.
+  (def- crop ((src u8-vec) (w i64) (box Box) (y i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= y (box-bottom box))
+      out
+      (let ((bw (fx- (box-right box) (box-left box))))
+        (crop src w box (fx+ y 1) (fx+ i bw) (u8-vec-copy out i src (fx+ (fx* y w) (box-left box)) bw)))))
 
   ;; Serializes the local 256-entry color table in GIF RGB order.
   (def- palette ((out !strbuf) (tab i64-vec) (i i64)) -> !strbuf
@@ -62,11 +116,11 @@
       (let ((v (i64-vec-ref tab i)))
         (palette (strbuf-push-byte! (c/push-u16le out v) (fxshr v 16)) tab (fx+ i 1)))))
 
-  ;; Splits LZW bytes into conventional 255-byte sub-blocks and appends a terminator.
+  ;; Splits LZW bytes into conventional 255-byte sub-blocks via zero-copy slices and appends a terminator.
   (def- sub-blocks ((out !strbuf) (s str) (p i64) (n i64)) -> str
     (if (fx= p n) (strbuf-to-str (strbuf-push-byte! out 0))
       (let* ((k (if (fx> (fx- n p) 255) 255 (fx- n p))) (q (fx+ p k)))
-        (sub-blocks (strbuf-push-str! (strbuf-push-byte! out k) (sub s p q)) s q n))))
+        (sub-blocks (strbuf-push-slice! (strbuf-push-byte! out k) s p q) s q n))))
 
   ;; Writes one graphic control extension, descriptor, local palette and framed LZW payload.
   (def- frame-bytes ((quant q/Quant) (box Box) (width i64) (height i64) (delay i64) (clear bool)
@@ -94,7 +148,7 @@
     (let* ((w (fx- (box-right box) (box-left box))) (h (fx- (box-bottom box) (box-top box)))
            (src (q/quant-indices quant))
            (indices (if (and (fx= w (options-width opt)) (fx= h (options-height opt))) src
-                       (crop src (options-width opt) box (box-left box) (box-top box) 0 (u8-vec-make (fx* w h) 0))))
+                       (crop src (options-width opt) box (box-top box) 0 (u8-vec-make (fx* w h) 0))))
            (raw (lzw/lzw-encode indices 8)) (nb (fx/ (fx+ (len raw) 254) 255))
            (size (fx+ 788 (fx+ (len raw) nb))) (total (fx+ used size)) (lim (options-limits opt)))
       (if (or (fx= (len raw) 0) (fx>= total (c/codeclimits-max-input lim)) (fx> (fx+ nb 3) blocks-left))
@@ -102,22 +156,31 @@
         (res/Ok (make-frameout (frame-bytes quant box w h delay (options-clear opt) raw size)
                                total (fx- blocks-left (fx+ nb 3)))))))
 
+  ;; Resolves a frame's flat RGBA8 bytes directly when already contiguous 8-bit RGBA, else converts via image_codec.
+  (def- frame-rgba-bytes ((im img/Image) (w i64) (h i64) (lim c/CodecLimits)) -> (res/Result u8-vec str)
+    (if (and (eq (img/image-colorspace im) 'rgba) (fx= (img/image-depth im) 8) (fx= (img/image-chunk-rows im) 0)
+             (fx= (u8-vec-len (img/image-bytes im)) (fxshl (fx* w h) 2)))
+      (res/Ok (img/image-bytes im))
+      (match (c/rgba8 im lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rgba) (res/Ok (img/image-bytes rgba))))))
+
   ;; Encodes successive frames in O(1) stack, retaining only the last quantized frame for bound computation.
   (def- frames-out ((images (list img/Image)) (delays (list i64)) (opt Options) (prev (res/Option q/Quant))
                      (parts (list str)) (used i64) (blocks-left i64)) -> (res/Result str str)
     (if (null images) (res/Ok (join (reverse parts) (strbuf-new (fx+ used 1))))
-      (match (c/rgba8 (car images) (options-limits opt))
-        ((res/Err e) (res/Err e))
-        ((res/Ok rgba)
-         (let* ((w (options-width opt)) (h (options-height opt))
-                (quant (q/quantize (img/image-bytes rgba) w (options-dither opt)))
-                (box (if (options-clear opt) (make-box 0 0 w h)
-                       (match prev ((res/None) (make-box 0 0 w h)) ((res/Some p) (delta quant p w h 0 0 0 w h 0 0))))))
-           (match (encode-frame-part opt quant box (car delays) used blocks-left)
-             ((res/Err e) (res/Err e))
-             ((res/Ok fo)
-              (frames-out (cdr images) (cdr delays) opt (res/Some quant) (cons (frameout-bytes fo) parts)
-                          (frameout-total fo) (frameout-blocks-left fo)))))))))
+      (let ((w (options-width opt)) (h (options-height opt)))
+        (match (frame-rgba-bytes (car images) w h (options-limits opt))
+          ((res/Err e) (res/Err e))
+          ((res/Ok rgba-bytes)
+           (let* ((quant (q/quantize rgba-bytes w (options-dither opt)))
+                  (box (if (options-clear opt) (make-box 0 0 w h)
+                         (match prev ((res/None) (make-box 0 0 w h)) ((res/Some p) (delta quant p w h))))))
+             (match (encode-frame-part opt quant box (car delays) used blocks-left)
+               ((res/Err e) (res/Err e))
+               ((res/Ok fo)
+                (frames-out (cdr images) (cdr delays) opt (res/Some quant) (cons (frameout-bytes fo) parts)
+                            (frameout-total fo) (frameout-blocks-left fo))))))))))
 
   ;; No global palette: the decoder sees transparent black after each restore-to-background disposal.
   (def- header ((w i64) (h i64) (loops i64) (size i64)) -> str
