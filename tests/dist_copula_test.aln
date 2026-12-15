@@ -388,10 +388,14 @@
          (p-nar (estimate-value (ok (d/dist-mvn-cdf (f64-vec-from-list (list 0.5 0.5 0.5))
                                       (f64-vec-from-list (list 0.5000001 1.5 1.5)) mu3 cov3 128 4 2304 lim))))
          (g1 (ok (e/dist-evt-fit-data (ok (e/dist-gev-fit (evt-grid (f64-vec-make 60 0.0) 0.0001 t 0 0.0 1.0) lim)))))
-         (g2 (ok (e/dist-evt-fit-data (ok (e/dist-gpd-fit (evt-grid (f64-vec-make 60 0.0) -0.0001 nil 0 0.0 1.0) 1.2 lim))))))
+         (g2 (ok (e/dist-evt-fit-data (ok (e/dist-gpd-fit (evt-grid (f64-vec-make 60 0.0) -0.0001 nil 0 0.0 1.0) 1.2 lim)))))
+         (gev-deep-lp (ok (e/dist-gev-logpdf -1e308 0.0 1.0 9e-309)))
+         (gev-deep-p (ok (e/dist-gev-pdf -1e308 0.0 1.0 9e-309)))
+         (gev-deep-c (ok (e/dist-gev-cdf -1e308 0.0 1.0 9e-309))))
     (if (and (f64> p9n 0.01) (f64< p9n 0.5) (f64> p9t 0.01) (f64< p9t 0.5)
              (f64> p-pos 0.0) (f64< p-pos 0.2) (f64> p-nar 0.0) (f64< p-nar 1e-6)
-             (f64< (q/abs-f (at g1 2)) 0.25) (f64< (q/abs-f (at g2 2)) 0.25))
+             (f64< (q/abs-f (at g1 2)) 0.25) (f64< (q/abs-f (at g2 2)) 0.25)
+             (f64= gev-deep-lp (f64- 0.0 (q/inf))) (f64= gev-deep-p 0.0) (f64= gev-deep-c 0.0))
       "EVT_MVN_PATHS_OK"
       (error "evt/mvn extended path check failed"))))
 
