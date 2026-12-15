@@ -474,10 +474,10 @@ pub fn xa_be_a64_peep_flag_sink_p(op: Val) -> Val {
     }
 }
 
-/// Identify instructions that read NZCV condition flags (including `mrs-sysreg` which can read `NZCV`).
+/// Identify instructions that read NZCV condition flags (including `adc`/`adcs`, `mrs-sysreg`, `hvc`/`smc`, and `raw-u32`).
 pub fn xa_be_a64_peep_flag_reader_p(op: Val) -> Val {
     let __xar_case_k = op;
-    if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") {
+    if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("adc") || __xar_case_k == sym("adcs") || __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("raw-u32") {
         true
     } else {
         None
@@ -638,7 +638,10 @@ fn xa_be_a64_peep_flag_jmp_resolve(fjmps: Val, flag_m: Val, iters: Val) -> Val {
 /// Prove NZCV flags are dead on both the fallthrough path and the branch target `tgt`.
 pub fn xa_be_a64_peep_flags_dead_both_p(rest: Val, tgt: Val, flag_m: Val) -> Val {
     if al_truthy(&(xa_be_a64_peep_flags_dead_next_p(rest, flag_m, 16))) {
-        ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) || flag_m.contains_key(tgt))
+        (
+            (!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+            ((!flag_m.is_none()) && flag_m.contains_key(tgt))
+        )
     } else {
         None
     }
@@ -3101,7 +3104,7 @@ fn xa_be_a64_peep_retblk_take(xs: Val, acc: Val, n: Val) -> Val {
             }
         } else if al_truthy(&({
             let __xar_case_k = op;
-            if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("br") || __xar_case_k == sym("brk") || __xar_case_k == sym("svc") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-ishst") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("wfi") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") || __xar_case_k == sym("bytes") || __xar_case_k == sym("zeros") || __xar_case_k == sym("u32") || __xar_case_k == sym("u64") || __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") || __xar_case_k == sym("air-mark") {
+            if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("br") || __xar_case_k == sym("brk") || __xar_case_k == sym("svc") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("nop") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-ishst") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("wfi") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") || __xar_case_k == sym("bytes") || __xar_case_k == sym("zeros") || __xar_case_k == sym("u32") || __xar_case_k == sym("u64") || __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") || __xar_case_k == sym("air-mark") || __xar_case_k == sym("raw-u32") {
                 true
             } else {
                 None

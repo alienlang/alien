@@ -5526,7 +5526,7 @@ private fun xaAirLR1wFxDefP(insts: Any?, j: Any?, fx_2: Any?): Any? {
                     (!((xaAirLR1wMulhNextP(insts, j)) != null) &&
                         ((xaAirLR1wFxArgP(a0, fx_2)) != null || (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null))
                 }
-                op == "l.add" -> {
+                (op == "l.add" || op == "l.or" || op == "l.xor") -> {
                     ((xaAirLR1wFxArgP(a0, fx_2)) != null && (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null)
                 }
                 op == "l.sub" -> {
@@ -5534,11 +5534,10 @@ private fun xaAirLR1wFxDefP(insts: Any?, j: Any?, fx_2: Any?): Any? {
                         (xaAirLR1wFxArgP(a0, fx_2)) != null &&
                         (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null)
                 }
-                (op == "l.or" || op == "l.xor") -> {
-                    (xaAirVOpTag(a0) == "var" &&
-                        fx_2.containsKey(xaAirVOpArg1(a0)) &&
-                        xaAirVOpTag(nth(1L, `as`)) == "var" &&
-                        fx_2.containsKey(xaAirVOpArg1(nth(1L, `as`))))
+                op == "l.select" -> {
+                    (pairp(cddr(`as`)) &&
+                        (xaAirLR1wFxArgP(nth(1L, `as`), fx_2)) != null &&
+                        (xaAirLR1wFxArgP(nth(2L, `as`), fx_2)) != null)
                 }
                 else -> {
                     null

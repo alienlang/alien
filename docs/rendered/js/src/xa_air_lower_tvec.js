@@ -5057,7 +5057,7 @@ function xaAirLR1wFxDefP(insts, j, fx_2) {
                       ? al_or(xaAirLR1wFxArgP(a0, fx_2), () => xaAirLR1wFxArgP(nth(1n, as), fx_2))
                       : null
                   );
-                } else if (al_equal(op, "l.add")) {
+                } else if ((al_equal(op, "l.add") || al_equal(op, "l.or") || al_equal(op, "l.xor"))) {
                   return (al_truthy(xaAirLR1wFxArgP(a0, fx_2)) ? xaAirLR1wFxArgP(nth(1n, as), fx_2) : null);
                 } else if (al_equal(op, "l.sub")) {
                   return (
@@ -5065,13 +5065,11 @@ function xaAirLR1wFxDefP(insts, j, fx_2) {
                       ? (al_truthy(xaAirLR1wFxArgP(a0, fx_2)) ? xaAirLR1wFxArgP(nth(1n, as), fx_2) : null)
                       : null
                   );
-                } else if ((al_equal(op, "l.or") || al_equal(op, "l.xor"))) {
+                } else if (al_equal(op, "l.select")) {
                   return (
-                    al_eq(xaAirVOpTag(a0), sym("var")) &&
-                    (
-                      al_bool(fx_2.has(xaAirVOpArg1(a0))) &&
-                      (al_eq(xaAirVOpTag(nth(1n, as)), sym("var")) && al_bool(fx_2.has(xaAirVOpArg1(nth(1n, as)))))
-                    )
+                    pairp(tail(tail(as)))
+                      ? (al_truthy(xaAirLR1wFxArgP(nth(1n, as), fx_2)) ? xaAirLR1wFxArgP(nth(2n, as), fx_2) : null)
+                      : null
                   );
                 } else {
                   return null;

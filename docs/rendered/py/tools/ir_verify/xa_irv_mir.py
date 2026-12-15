@@ -1950,9 +1950,11 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, st: XaiAmirSt, wm
         (al_truthy(xav_amir_fx_has_p(aux, xav_i1(ins))) or
             al_truthy(xav_amir_fx_has_p(aux, xav_i2(ins))))) else ((fx0 | xav_bitm(xav_i1(ins))) if ((al_num_eq(op, 23) or al_num_eq(op, 24) or al_num_eq(op, 25) or al_num_eq(op, 27)) and
         al_truthy(xav_amir_fx_has_p(aux, xav_i1(ins))) and
-        al_truthy(xav_amir_fx_has_p(aux, xav_i2(ins)))) else ((fx0 | xav_bitm(xav_i1(ins))) if ((al_num_eq(op, 11) or al_num_eq(op, 12)) and
+        al_truthy(xav_amir_fx_has_p(aux, xav_i2(ins)))) else ((fx0 | xav_bitm(xav_i1(ins))) if ((al_num_eq(op, 11) or al_num_eq(op, 12) or al_num_eq(op, 32) or al_num_eq(op, 33)) and
         al_num_eq((xav_i2(ins) & 7), 0) and
-        al_truthy(xav_amir_fx_has_p(aux, xav_i1(ins)))) else ((fx0 | xav_bitm(xav_i1(ins))) if (al_num_eq(op, 14) and
+        al_truthy(xav_amir_fx_has_p(aux, xav_i1(ins)))) else ((fx0 | xav_bitm(xav_i2(ins))) if (al_num_eq(op, 76) and
+        al_truthy(xav_amir_fx_has_p(aux, xav_i2(ins))) and
+        al_truthy(xav_amir_fx_has_p(aux, xav_i3(ins)))) else ((fx0 | xav_bitm(xav_i1(ins))) if (al_num_eq(op, 14) and
         al_num_eq((xav_i3(ins) & 7), 0) and
         al_truthy(xav_amir_fx_has_p(aux, xav_i2(ins)))) else ((fx0 | xav_bitm(xav_i1(ins))) if (al_num_eq(op, 148) and
         al_num_eq((xav_i5(ins) & 7), 0) and
@@ -1971,7 +1973,7 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, st: XaiAmirSt, wm
         al_num_eq(head(prev_ins), 35) and
         al_num_eq(xav_i1(prev_ins), xav_i2(ins)) and
         al_num_eq(xav_i2(prev_ins), 8) and
-        al_truthy(xav_amir_hdr_has_p(prev_aux, xav_i2(ins)))) else fx0))))))))))))))
+        al_truthy(xav_amir_hdr_has_p(prev_aux, xav_i2(ins)))) else fx0)))))))))))))))
     return (xav_amir_pack_aux(h1, fx1, u1) | al_wrap((xav_amir_step_dec(ins, aux, vk, nfx, notw) << 48)))
 
 # Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written

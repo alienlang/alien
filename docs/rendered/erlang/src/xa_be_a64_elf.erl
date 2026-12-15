@@ -1073,7 +1073,8 @@ xa_be_a64_peep_bwd_fuse_cset_cmp(Ins, Out, Lout, FlagM, FtFdead) ->
                     Tgt = al_nth(2, O1),
                     case (((LiveAft_1 band Rbit) =:= 0) andalso
                         al_truthy(xa_be_a64_peep_flags_dead_blk_ft_p(TailOut_1, FlagM, FtFdead, 16)) andalso
-                        ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse maps:is_key(Tgt, FlagM))) of
+                        ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse
+                            ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Tgt, FlagM)))) of
                         true ->
                             EffCc_1 = case (al_nth(1, O1) =:= "ne") of
                                 true -> Cc;
@@ -1213,7 +1214,8 @@ xa_be_a64_peep_bwd_fuse3(Ins, Out, Lout, FlagM, FtFdead) ->
                             true -> FtFdead;
                             false -> xa_be_a64_peep_flags_dead_blk_p(TailOut, FlagM, 16)
                         end) andalso
-                        ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse maps:is_key(Tgt, FlagM))) of
+                        ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse
+                            ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Tgt, FlagM)))) of
                         true ->
                             Cop = case al_car(Sk) of
                                 lsl -> 'cmp-r-lsl';
@@ -1355,7 +1357,8 @@ xa_be_a64_peep_bwd_fuse3(Ins, Out, Lout, FlagM, FtFdead) ->
                                                                                                                                 false -> xa_be_a64_peep_flags_dead_blk_p(AfterO3, FlagM, 16)
                                                                                                                             end) of
                                                                                                                                 true ->
-                                                                                                                                    ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt_1))) orelse maps:is_key(Tgt_1, FlagM));
+                                                                                                                                    ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt_1))) orelse
+                                                                                                                                        ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Tgt_1, FlagM)));
                                                                                                                                 false -> nil
                                                                                                                             end
                                                                                                                         end;
@@ -1422,7 +1425,8 @@ xa_be_a64_peep_bwd_fuse3(Ins, Out, Lout, FlagM, FtFdead) ->
                                                     Tgt_2 = al_nth(2, O1),
                                                     case al_truthy(xa_be_a64_peep_flags_dead_blk_ft_p(TailOut, FlagM, FtFdead, 16)) of
                                                         true ->
-                                                            ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt_2))) orelse maps:is_key(Tgt_2, FlagM));
+                                                            ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt_2))) orelse
+                                                                ((not (FlagM =:= nil orelse FlagM =:= [])) andalso maps:is_key(Tgt_2, FlagM)));
                                                         false -> nil
                                                     end
                                                 end)) of
@@ -3424,17 +3428,15 @@ xa_be_a64_bp_guard_strip(Xs, Tok, Acc) ->
 xa_be_a64_peep_pair_ldst_bp(Xs, FpOnly, BpLbls) ->
     case (al_truthy(FpOnly) orelse (BpLbls =:= nil orelse BpLbls =:= []) orelse (al_len(BpLbls) =:= 0)) of
         true -> xa_be_a64_peep_pair_ldst_ex_bp(Xs, nil, FpOnly, BpLbls);
-        false ->
-            case (not al_truthy(xa_be_a64_bp_guard_needed_p(Xs, BpLbls))) of
-                true -> xa_be_a64_peep_pair_ldst_ex_bp(Xs, nil, FpOnly, BpLbls);
-                false ->
-                    Tok = [nop],
-                    xa_be_a64_bp_guard_strip(
-                        xa_be_a64_peep_pair_ldst_ex_bp(xa_be_a64_bp_guard_insert(Xs, BpLbls, Tok, nil), nil, FpOnly, BpLbls),
-                        Tok,
-                        nil
-                    )
-            end
+        false -> case (not al_truthy(xa_be_a64_bp_guard_needed_p(Xs, BpLbls))) of
+            true -> xa_be_a64_peep_pair_ldst_ex_bp(Xs, nil, FpOnly, BpLbls);
+            false -> Tok = [nop],
+            xa_be_a64_bp_guard_strip(
+                xa_be_a64_peep_pair_ldst_ex_bp(xa_be_a64_bp_guard_insert(Xs, BpLbls, Tok, nil), nil, FpOnly, BpLbls),
+                Tok,
+                nil
+            )
+        end
     end.
 
 %% Keep only entries of `m` whose key and target label(s) are not in `drop-m` (tail-recursive helper over `ks`).

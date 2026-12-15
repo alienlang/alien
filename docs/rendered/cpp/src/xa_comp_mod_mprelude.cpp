@@ -4255,6 +4255,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
 /// `--no-shake` and `--jit-aln`; an explicit `(export ...)` list (`has-exp`) drops unexported defs in every mode, so
 /// it is skipped (while `export-c`/`ffi-callback` alone never suppress dead-code diagnostics).
+/// Seed `(extern-c ...)` bindings into a separate `pre-funs` map for `xa-o2-pre-check-defuns-with` (matching
+/// `xa-o2-precheck-mod-with`), keeping `funs` unseeded for `xa-air-shake-seed2-u` which expects real defun records.
 /// The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 /// results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 /// its error slot `any`, which no effect-annotated function type admits.
@@ -4272,7 +4274,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return true;
     } else {
       const auto funs = xa_cmod_xcmfuns(mod1u);
-      [[maybe_unused]] const auto _pre = xa_o2_pre_check_defuns_with(dead, funs, xa_cmod_xcmglobs(mod1u), nullptr, AlMap{});
+      const auto ffi = xa_cmod_ffi(mod1u);
+      const auto exts = al_if(al_is_pair(ffi), [&]() { return al_head(ffi); }, [&]() { return nullptr; });
+      const auto pre_funs = xa_o2_pre_seed_ffi_externs(exts, funs);
+      [[maybe_unused]] const auto _pre = xa_o2_pre_check_defuns_with(dead, pre_funs, xa_cmod_xcmglobs(mod1u), nullptr, AlMap{});
       const auto vis = xa_air_shake_seed2_u(dead, nullptr, nullptr, funs, {}, nullptr, al_len(funs));
       const auto reach = al_if(al_is_null(vis), [&]() { return names; }, [&]() { return xa_shake_filter_ord(names, vis, nullptr); });
       const auto v = al_tail(al_tail(al_tail(mod1u)));
