@@ -1200,6 +1200,247 @@
                         ((res/Err _) nil))))))
     (and (case-ok 10.0 0.05 1.0e-6) (case-ok 100.0 0.1 1.0e-12))))
 
+;; Clamped large-slope 3D RHS where Stage 4 (a52 = -11.596) overflows to -Inf while Stage 5/6 stay finite.
+(ode/define-rk45-3d reg-clamp-x4-3d (tt a b c)
+  ((if (and (f64> a -1.0e308) (f64< a 1.0e308)) 0.16e308 0.0) 0.0 0.0))
+
+;; Same clamped Stage-4 overflow RHS using ode_rk/define-rk45-3d directly.
+(ork/define-rk45-3d reg-clamp-x4-ork (tt a b c)
+  ((if (and (f64> a -1.0e308) (f64< a 1.0e308)) 0.16e308 0.0) 0.0 0.0))
+
+;; Verifies define-rk45-3d and ode_rk/define-rk45-3d reject steps whose intermediate stages x1..x4 overflow, matching ode-rk45.
+(def reg-ode-3d-stage-finiteness () -> bool
+  (let* ((y0 (f64-vec-from-list (list 0.0 0.0 0.0)))
+         (te (f64-vec-from-list (list 1.0)))
+         (opts (ode/ode-opts-full 1.0e-3 1.0e305 20 (inf) 1.0 0.0))
+         (rhs (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                (let ((a (f64-vec-ref y 0)))
+                  (f64-vec-from-list (list (if (and (f64> a -1.0e308) (f64< a 1.0e308)) 0.16e308 0.0) 0.0 0.0)))))
+         (rg (ode/ode-rk45 rhs 0.0 1.0 y0 te opts))
+         (rs (reg-clamp-x4-3d 0.0 1.0 y0 te opts))
+         (rk (reg-clamp-x4-ork 0.0 1.0 y0 te opts))
+         (same (lambda ((a (res/Result oc/OdeResult str)) (b (res/Result oc/OdeResult str))) -> bool
+                 (match a
+                   ((res/Ok oa)
+                    (match b
+                      ((res/Ok ob)
+                       (and (fx= (ode/oderesult-status oa) 1)
+                            (fx= (ode/oderesult-status oa) (ode/oderesult-status ob))
+                            (fx= (ode/oderesult-naccept oa) 0)
+                            (fx= (ode/oderesult-naccept oa) (ode/oderesult-naccept ob))
+                            (fx= (ode/oderesult-nreject oa) (ode/oderesult-nreject ob))
+                            (fx= (ode/oderesult-nfev oa) (ode/oderesult-nfev ob))))
+                      ((res/Err _) nil)))
+                   ((res/Err _) nil)))))
+    (and (same rs rg) (same rk rg))))
+
+;; Clamped 3D RHS at h = 1e290 exercising x4 overflow inside rk45-3d-ext-loop.
+(ode/define-rk45-3d reg-x4-ext-3d (tt a b c)
+  ((if (f64< (oc/absf a) 1.0e308) 1.6e18 0.0) 0.0 0.0))
+
+;; Piecewise band 3D RHS exercising x1 overflow on the hot path (h = 1e289, y0 = 5e307).
+(ode/define-rk45-3d reg-x1-hot-3d (tt a b c)
+  ((if (f64= (f64- a a) 0.0)
+     (if (f64< a -1.0e307) -7956829514446289.0
+       (if (f64< a 1.0e308) 7.428041063930395e19
+         (if (f64< a 1.5e308) -2.3444694137842905e19 -6.217063632330893e18)))
+     0.0)
+   0.0 0.0))
+
+;; Same x1 hot-path band RHS via ode_rk/define-rk45-3d directly.
+(ork/define-rk45-3d reg-x1-hot-ork (tt a b c)
+  ((if (f64= (f64- a a) 0.0)
+     (if (f64< a -1.0e307) -7956829514446289.0
+       (if (f64< a 1.0e308) 7.428041063930395e19
+         (if (f64< a 1.5e308) -2.3444694137842905e19 -6.217063632330893e18)))
+     0.0)
+   0.0 0.0))
+
+;; Rescaled x1 band 3D RHS exercising x1 overflow inside rk45-3d-ext-loop (h = 1e290, y0 = 5e307).
+(ode/define-rk45-3d reg-x1-ext-3d (tt a b c)
+  ((if (f64= (f64- a a) 0.0)
+     (if (f64< a -1.0e307) -795682951444629.0
+       (if (f64< a 1.0e308) 7.428041063930396e18
+         (if (f64< a 1.5e308) -2.344469413784291e18 -6.217063632330894e17)))
+     0.0)
+   0.0 0.0))
+
+;; Piecewise band 3D RHS exercising x3 overflow on the hot path (h = 9e289, y0 = 0).
+(ode/define-rk45-3d reg-x3-hot-3d (tt a b c)
+  ((if (f64= (f64- a a) 0.0)
+     (if (f64< a -1.0e307) -4.1828788394899697e18
+       (if (f64< a 1.0e307) -3.164212709433418e18
+         (if (f64< a 1.5e308) 4.032703000754764e16 -8.104423218293662e19)))
+     0.0)
+   0.0 0.0))
+
+;; Same x3 hot-path band RHS via ode_rk/define-rk45-3d directly.
+(ork/define-rk45-3d reg-x3-hot-ork (tt a b c)
+  ((if (f64= (f64- a a) 0.0)
+     (if (f64< a -1.0e307) -4.1828788394899697e18
+       (if (f64< a 1.0e307) -3.164212709433418e18
+         (if (f64< a 1.5e308) 4.032703000754764e16 -8.104423218293662e19)))
+     0.0)
+   0.0 0.0))
+
+;; Rescaled x3 band 3D RHS exercising x3 overflow inside rk45-3d-ext-loop (h = 1e290, y0 = 0).
+(ode/define-rk45-3d reg-x3-ext-3d (tt a b c)
+  ((if (f64= (f64- a a) 0.0)
+     (if (f64< a -1.0e307) -3.7645909555409725e18
+       (if (f64< a 1.0e307) -2.847791438490076e18
+         (if (f64< a 1.5e308) 3.629432700679287e16 -7.293980896464295e19)))
+     0.0)
+   0.0 0.0))
+
+;; Compares full RK45 status, naccept, nreject, and nfev parity between specialized and generic solver results.
+(def- ode-res-eq ((a (res/Result oc/OdeResult str)) (b (res/Result oc/OdeResult str))
+                  (st i64) (na i64) (nr i64) (nf i64)) -> bool
+  (match a
+    ((res/Ok oa)
+     (match b
+       ((res/Ok ob)
+        (and (fx= (ode/oderesult-status oa) st)
+             (fx= (ode/oderesult-status oa) (ode/oderesult-status ob))
+             (fx= (ode/oderesult-naccept oa) na)
+             (fx= (ode/oderesult-naccept oa) (ode/oderesult-naccept ob))
+             (fx= (ode/oderesult-nreject oa) nr)
+             (fx= (ode/oderesult-nreject oa) (ode/oderesult-nreject ob))
+             (fx= (ode/oderesult-nfev oa) nf)
+             (fx= (ode/oderesult-nfev oa) (ode/oderesult-nfev ob))))
+       ((res/Err _) nil)))
+    ((res/Err _) nil)))
+
+;; Compares status and nfev parity between ode_rk/define-rk45-3d and generic ode-rk45 on extreme step witnesses.
+(def- ode-res-st-nfev-eq ((a (res/Result oc/OdeResult str)) (b (res/Result oc/OdeResult str))
+                          (st i64) (nf i64)) -> bool
+  (match a
+    ((res/Ok oa)
+     (match b
+       ((res/Ok ob)
+        (and (fx= (ode/oderesult-status oa) st)
+             (fx= (ode/oderesult-status oa) (ode/oderesult-status ob))
+             (fx= (ode/oderesult-nfev oa) nf)
+             (fx= (ode/oderesult-nfev oa) (ode/oderesult-nfev ob))))
+       ((res/Err _) nil)))
+    ((res/Err _) nil)))
+
+;; Verifies x1, x3, and x4 stage-finiteness rejection across both hot-step and rk45-3d-ext-loop paths against ode-rk45.
+(def reg-ode-3d-stage-finiteness-all () -> bool
+  (let* ((z0 (f64-vec-from-list (list 0.0 0.0 0.0)))
+         (y5 (f64-vec-from-list (list 5.0e307 0.0 0.0)))
+         (t290 (f64-vec-from-list (list 1.0e290)))
+         (t1h (f64-vec-from-list (list 1.0e289)))
+         (t3h (f64-vec-from-list (list 9.0e289)))
+         (o290 (ode/ode-opts-full 1.0e-3 1.0e308 3 (inf) 1.0e290 0.0))
+         (o1h (ode/ode-opts-full 1.0e-3 1.0e308 3 (inf) 1.0e289 0.0))
+         (o3h (ode/ode-opts-full 1.0e-3 1.0e308 3 (inf) 9.0e289 0.0))
+         (fx4 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                (let ((a (f64-vec-ref y 0)))
+                  (f64-vec-from-list (list (if (f64< (oc/absf a) 1.0e308) 1.6e18 0.0) 0.0 0.0)))))
+         (fx1h (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                 (let ((a (f64-vec-ref y 0)))
+                   (f64-vec-from-list
+                     (list (if (f64= (f64- a a) 0.0)
+                             (if (f64< a -1.0e307) -7956829514446289.0
+                               (if (f64< a 1.0e308) 7.428041063930395e19
+                                 (if (f64< a 1.5e308) -2.3444694137842905e19 -6.217063632330893e18)))
+                             0.0)
+                           0.0 0.0)))))
+         (fx1e (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                 (let ((a (f64-vec-ref y 0)))
+                   (f64-vec-from-list
+                     (list (if (f64= (f64- a a) 0.0)
+                             (if (f64< a -1.0e307) -795682951444629.0
+                               (if (f64< a 1.0e308) 7.428041063930396e18
+                                 (if (f64< a 1.5e308) -2.344469413784291e18 -6.217063632330894e17)))
+                             0.0)
+                           0.0 0.0)))))
+         (fx3h (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                 (let ((a (f64-vec-ref y 0)))
+                   (f64-vec-from-list
+                     (list (if (f64= (f64- a a) 0.0)
+                             (if (f64< a -1.0e307) -4.1828788394899697e18
+                               (if (f64< a 1.0e307) -3.164212709433418e18
+                                 (if (f64< a 1.5e308) 4.032703000754764e16 -8.104423218293662e19)))
+                             0.0)
+                           0.0 0.0)))))
+         (fx3e (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                 (let ((a (f64-vec-ref y 0)))
+                   (f64-vec-from-list
+                     (list (if (f64= (f64- a a) 0.0)
+                             (if (f64< a -1.0e307) -3.7645909555409725e18
+                               (if (f64< a 1.0e307) -2.847791438490076e18
+                                 (if (f64< a 1.5e308) 3.629432700679287e16 -7.293980896464295e19)))
+                             0.0)
+                           0.0 0.0)))))
+         (g-x4e (ode/ode-rk45 fx4 0.0 1.0e290 z0 t290 o290))
+         (g-x1h (ode/ode-rk45 fx1h 0.0 1.0e289 y5 t1h o1h))
+         (g-x1e (ode/ode-rk45 fx1e 0.0 1.0e290 y5 t290 o290))
+         (g-x3h (ode/ode-rk45 fx3h 0.0 9.0e289 z0 t3h o3h))
+         (g-x3e (ode/ode-rk45 fx3e 0.0 1.0e290 z0 t290 o290)))
+    (and (ode-res-eq (reg-x4-ext-3d 0.0 1.0e290 z0 t290 o290) g-x4e 1 2 1 16)
+         (ode-res-eq (reg-x1-hot-3d 0.0 1.0e289 y5 t1h o1h) g-x1h 1 1 2 10)
+         (ode-res-st-nfev-eq (reg-x1-hot-ork 0.0 1.0e289 y5 t1h o1h) g-x1h 1 10)
+         (ode-res-eq (reg-x1-ext-3d 0.0 1.0e290 y5 t290 o290) g-x1e 1 1 2 10)
+         (ode-res-eq (reg-x3-hot-3d 0.0 9.0e289 z0 t3h o3h) g-x3h 1 2 1 15)
+         (ode-res-st-nfev-eq (reg-x3-hot-ork 0.0 9.0e289 z0 t3h o3h) g-x3h 1 15)
+         (ode-res-eq (reg-x3-ext-3d 0.0 1.0e290 z0 t290 o290) g-x3e 1 2 1 15))))
+
+;; Verifies rk45-3d-err2-safe and rk45-3d-err2-safe-g propagate NaN instead of swallowing it into 0.0 or +inf.
+(def reg-ode-err2-safe-nan () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (e0 (ode/rk45-3d-err2-safe-g 0 1.0 nan 0.0 0.0 1.0 1.0 1.0))
+         (e1 (ode/rk45-3d-err2-safe-g 0 1.0 0.0 nan 0.0 1.0 1.0 1.0))
+         (e2 (ode/rk45-3d-err2-safe-g 0 1.0 0.0 0.0 nan 1.0 1.0 1.0))
+         (ei (ode/rk45-3d-err2-safe 1.0 nan (inf) 0.0 1.0 1.0 1.0))
+         (eh (ode/rk45-3d-err2-safe nan 0.0 0.0 0.0 1.0 1.0 1.0))
+         (es (ode/rk45-3d-err2-safe 1.0 0.0 0.0 0.0 nan 1.0 1.0))
+         (eok (ode/rk45-3d-err2-safe-g 10 1.0 1.0 0.0 0.0 1.0 1.0 1.0)))
+    (and (not (f64= e0 e0)) (not (f64= e1 e1)) (not (f64= e2 e2))
+         (not (f64= ei ei)) (not (f64= eh eh)) (not (f64= es es))
+         (near eok 0.3333333333333333 1.0e-12))))
+
+;; Jump integrand exercising asymmetric odd-ULP bisection in define-quad-avx.
+(iq/define-quad-avx reg-q-jump reg-q-jump-into reg-q-jump-lo reg-q-jump-hi reg-q-jump-ad ctx x
+  (if (f64< x ctx) 1.0 1000.0))
+
+;; Singular 1/sqrt(x) integrand exercising subnormal bisection in define-quad-avx.
+(iq/define-quad-avx reg-q-sing reg-q-sing-into reg-q-sing-lo reg-q-sing-hi reg-q-sing-ad ctx x
+  (if (f64= x 0.0) 0.0 (f64/ 1.0 (f64sqrt (if (f64< x 0.0) (f64- 0.0 x) x)))))
+
+;; Verifies define-quad-avx computes distinct left/right half-widths on asymmetric odd-ULP and subnormal bisections.
+(def reg-quad-avx-asym-bisect () -> bool
+  (let* ((u2 (bits->f64 (u64+ (f64->bits 1.0) 2)))
+         (u3 (bits->f64 (u64+ (f64->bits 1.0) 3)))
+         (ra (reg-q-jump u2 1.0 u3 0.0 1.1102230246251565e-14 20))
+         (rb (iq/quad (lambda ((x f64)) -> f64 (if (f64< x u2) 1.0 1000.0)) 1.0 u3 0.0 1.1102230246251565e-14 20))
+         (sa (reg-q-sing 0.0 0.0 1.0e-300 0.0 1.1102230246251565e-14 200))
+         (sb (iq/quad (lambda ((x f64)) -> f64 (if (f64= x 0.0) 0.0 (f64/ 1.0 (f64sqrt (if (f64< x 0.0) (f64- 0.0 x) x)))))
+                      0.0 1.0e-300 0.0 1.1102230246251565e-14 200))
+         (ok1 (match ra
+                ((res/Ok qa)
+                 (match rb
+                   ((res/Ok qb)
+                    (and (fx= (iq/quadresult-status qa) 0)
+                         (fx= (iq/quadresult-status qa) (iq/quadresult-status qb))
+                         (fx= (iq/quadresult-nsub qa) (iq/quadresult-nsub qb))
+                         (f64= (iq/quadresult-value qa) (iq/quadresult-value qb))
+                         (f64= (iq/quadresult-abserr qa) (iq/quadresult-abserr qb))))
+                   ((res/Err _) nil)))
+                ((res/Err _) nil)))
+         (ok2 (match sa
+                ((res/Ok qa)
+                 (match sb
+                   ((res/Ok qb)
+                    (and (fx= (iq/quadresult-status qa) 2)
+                         (fx= (iq/quadresult-status qa) (iq/quadresult-status qb))
+                         (fx= (iq/quadresult-nsub qa) (iq/quadresult-nsub qb))
+                         (f64= (iq/quadresult-value qa) (iq/quadresult-value qb))
+                         (near (iq/quadresult-abserr qa) (iq/quadresult-abserr qb) 1.0e-12)))
+                   ((res/Err _) nil)))
+                ((res/Err _) nil))))
+    (and ok1 ok2)))
+
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -1257,5 +1498,9 @@
                     (tally "ode-fast-pow-extreme" (reg-ode-fast-pow-extreme))
                     (tally "ode-hermite-zero-width" (reg-ode-hermite-zero-width))
                     (tally "ode-large-finite-tiny-atol" (reg-ode-large-finite-tiny-atol))
-                    (tally "ode-3d-fac9-fidelity" (reg-ode-3d-fac9-fidelity)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=56 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "ode-3d-fac9-fidelity" (reg-ode-3d-fac9-fidelity))
+                    (tally "ode-3d-stage-finiteness" (reg-ode-3d-stage-finiteness))
+                    (tally "ode-3d-stage-finiteness-all" (reg-ode-3d-stage-finiteness-all))
+                    (tally "ode-err2-safe-nan" (reg-ode-err2-safe-nan))
+                    (tally "quad-avx-asym-bisect" (reg-quad-avx-asym-bisect)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=60 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
