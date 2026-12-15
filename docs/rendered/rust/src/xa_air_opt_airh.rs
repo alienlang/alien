@@ -331,7 +331,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
             vec!["kind", "f64"]
         } else if (xa_word_rt_kind(rtn) == "string") {
             vec!["kind", "string"]
-        } else if al_truthy(&(xa_word_rt_fixres_p(rtn))) {
+        } else if (al_truthy(&(xa_word_rt_fixres_p(rtn))) || al_truthy(&(xa_word_rt_zc_ffi_p(rtn)))) {
             "fix"
         } else if al_truthy(&(xa_word_ntt_rt_p(rtn))) {
             vec!["kind", "i64-vec"]

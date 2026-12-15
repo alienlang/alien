@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 21 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 22 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -394,6 +394,16 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   (out.append(al_str(args)), ...);
   return out;
 }
+template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);
+    return AlVal(d);
+  } else { (void)m; (void)k; return AlVal(d); }
+}
 template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -406,6 +416,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     if (idx >= 0 && idx < static_cast<int64_t>(r.size())) r[static_cast<std::size_t>(idx)] = static_cast<typename DM::value_type>(v);
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
+}
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
 }
 inline int64_t al_string_find(const std::string& s, const std::string& pat, int64_t start) {
   if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
@@ -521,6 +540,10 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
             return int64_t{3};
           } else if (cc == int64_t{8}) {
             return int64_t{4};
+          } else if (cc == int64_t{0}) {
+            return int64_t{5};
+          } else if (cc == int64_t{1}) {
+            return int64_t{6};
           } else {
             return int64_t{0};
           }
@@ -539,7 +562,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       "cbz/cbnz"
     ), int64_t{9}, al_fx_add(al_fx_add(int64_t{10}, xcl_ab(w, int64_t{24}, int64_t{1})), ((xcl_ab(w, int64_t{31}, int64_t{1}) == int64_t{1}) ? int64_t{0} : int64_t{2})));
   } else if (((w & int64_t{2113929216}) == int64_t{905969664}) && (!((w & int64_t{31}) == int64_t{31}))) {
-    return xcl_ins(
+    return al_vec_set(xcl_ins(
       int64_t{4},
       int64_t{4},
       nullptr,
@@ -547,9 +570,17 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       nullptr,
       al_fx_add(addr, al_fx_mul(int64_t{4}, xcl_asx(xcl_ab(w, int64_t{5}, int64_t{14}), int64_t{14}))),
       "tbz/tbnz"
-    );
+    ), int64_t{9}, al_fx_add(int64_t{14}, xcl_ab(w, int64_t{24}, int64_t{1})));
   } else if ((w & int64_t{4227858432LL}) == int64_t{2483027968LL}) {
-    return xcl_bad(int64_t{4}, "bl (leaves must not call out)");
+    return xcl_ins(
+      int64_t{4},
+      int64_t{18},
+      nullptr,
+      nullptr,
+      nullptr,
+      al_fx_add(addr, al_fx_mul(int64_t{4}, xcl_asx(xcl_ab(w, int64_t{0}, int64_t{26}), int64_t{26}))),
+      "bl"
+    );
   } else {
     return xcl_bad(int64_t{4}, al_cat("unmodeled branch/system word 0x", xcl_hex(w)));
   }
@@ -576,7 +607,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
         int64_t{1},
       },
       int64_t{-1},
-      "adr"
+      ((xcl_ab(w, int64_t{31}, int64_t{1}) == int64_t{1}) ? "adrp" : "adr")
     );
   } else if (k == int64_t{2}) {
     const auto imm = al_shl(xcl_ab(w, int64_t{10}, int64_t{12}), ((xcl_ab(w, int64_t{22}, int64_t{1}) == int64_t{1}) ? int64_t{12} : int64_t{0}));
@@ -846,6 +877,8 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     return xcl_ins(int64_t{4}, int64_t{0}, keys, nullptr, mem, int64_t{-1}, txt);
   } else if (ld) {
     return xcl_ins(int64_t{4}, int64_t{1}, keys, nullptr, mem, int64_t{-1}, txt);
+  } else if (al_is_null(keys)) {
+    return al_vec_set(xcl_ins(int64_t{4}, int64_t{2}, nullptr, nullptr, mem, int64_t{-1}, txt), int64_t{9}, int64_t{0});
   } else if (xav_list_len(keys) == int64_t{1}) {
     return xcl_ins(int64_t{4}, int64_t{1}, nullptr, keys, mem, int64_t{-1}, txt);
   } else {
@@ -877,8 +910,9 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   }
 }
 
-/// Loads and stores: unsigned offset, unscaled immediate and register offset single registers, and signed-offset
-/// pairs; literal loads, writeback forms, exclusives and structure loads fail closed.
+/// Loads and stores: unsigned offset, unscaled immediate, and register offset single registers, signed-offset
+/// pairs, plus shim-restricted `ldar`/`ldarb` (op 24), `ldaxr`/`stlxr` (op 23), and 64-bit `stp-pre`/`ldp-post`
+/// (op 22, enforced by `xcl-shim-step-op`); literal loads, unprivileged/other writebacks, and structure loads fail closed.
 [[nodiscard]] AlVal xcl_a64_ls(int64_t w) {
   const auto rt = (w & int64_t{31});
   const auto rn = xcl_ab(w, int64_t{5}, int64_t{5});
@@ -887,7 +921,37 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   const auto opc = xcl_ab(w, int64_t{22}, int64_t{2});
   const auto key = al_if((v == int64_t{1}), [&]() { return xcl_avk(rt); }, [&]() { return rt; });
   const auto keys = al_if(((v == int64_t{0}) && (rt == int64_t{31})), [&]() { return nullptr; }, [&]() { return al_list(key); });
-  if ((w & int64_t{989855744}) == int64_t{402653184}) {
+  if (((w & int64_t{1073740800}) == int64_t{148896768}) &&
+    ((size == int64_t{0}) || (size == int64_t{3}))) {
+    return xcl_ins(
+      int64_t{4},
+      int64_t{24},
+      keys,
+      nullptr,
+      std::vector<AlVal>{
+        rn,
+        int64_t{-1},
+        int64_t{0},
+        al_shl(int64_t{1}, size),
+        int64_t{1},
+        int64_t{1},
+      },
+      int64_t{-1},
+      "ldar"
+    );
+  } else if ((w & int64_t{4294966272LL}) == int64_t{3361733632LL}) {
+    return xcl_ins(int64_t{4}, int64_t{23}, keys, al_list(rn), nullptr, int64_t{-1}, "ldaxr");
+  } else if ((w & int64_t{4292934656LL}) == int64_t{3355507712LL}) {
+    return xcl_ins(
+      int64_t{4},
+      int64_t{23},
+      xcl_az(xcl_ab(w, int64_t{16}, int64_t{5})),
+      al_cons(rn, keys),
+      nullptr,
+      int64_t{-1},
+      "stlxr"
+    );
+  } else if ((w & int64_t{989855744}) == int64_t{402653184}) {
     return xcl_bad(int64_t{4}, "pc-relative literal load (inline data in .text)");
   } else if ((w & int64_t{989855744}) == int64_t{956301312}) {
     const auto wl = xcl_als_wl(size, v, opc);
@@ -971,13 +1035,33 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
       keys,
       al_if(((v == int64_t{0}) && (rt2 == int64_t{31})), [&]() { return nullptr; }, [&]() { return al_list(k2); })
     );
-    if ((m == int64_t{1}) ||
+    if ((v == int64_t{0}) &&
+      (o2 == int64_t{2}) &&
+      (((m == int64_t{3}) && (!al_truthy(ld))) || ((m == int64_t{1}) && al_truthy(ld))) &&
+      (rn == int64_t{31})) {
+      return al_vec_set(al_vec_set(xcl_ins(
+        int64_t{4},
+        int64_t{22},
+        al_if(al_truthy(ld), [&]() { return ks; }, [&]() { return nullptr; }),
+        al_if(al_truthy(ld), [&]() { return nullptr; }, [&]() { return ks; }),
+        std::vector<AlVal>{
+          rn,
+          int64_t{-1},
+          int64_t{0},
+          int64_t{16},
+          (al_truthy(ld) ? int64_t{1} : int64_t{2}),
+          int64_t{1},
+        },
+        int64_t{-1},
+        "ldp/stp-wb"
+      ), int64_t{9}, al_fx_mul(xcl_asx(xcl_ab(w, int64_t{15}, int64_t{7}), int64_t{7}), wd)), int64_t{10}, std::vector<AlVal>{rt, rt2});
+    } else if ((m == int64_t{1}) ||
       (m == int64_t{3}) ||
       (o2 == int64_t{3}) ||
       ((v == int64_t{0}) && (o2 == int64_t{1}))) {
       return xcl_bad(int64_t{4}, "unmodeled load/store pair (writeback)");
     } else {
-      return xcl_ins(
+      const auto ins = xcl_ins(
         int64_t{4},
         int64_t{0},
         al_if(al_truthy(ld), [&]() { return ks; }, [&]() { return nullptr; }),
@@ -993,6 +1077,14 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
         int64_t{-1},
         "ldp/stp"
       );
+      if (wd == int64_t{8}) {
+        return al_vec_set(ins, int64_t{10}, std::vector<AlVal>{
+          al_if(((v == int64_t{0}) && (rt == int64_t{31})), [&]() { return int64_t{-1}; }, [&]() { return key; }),
+          al_if(((v == int64_t{0}) && (rt2 == int64_t{31})), [&]() { return int64_t{-1}; }, [&]() { return k2; }),
+        });
+      } else {
+        return ins;
+      }
     }
   } else {
     return xcl_bad(int64_t{4}, al_cat("unmodeled load/store word 0x", xcl_hex(w)));
@@ -1638,6 +1730,37 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
   }
 }
 
+/// Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
+// local
+[[nodiscard]] bool xcl_shim_r3_selftest_ok_p() {
+  const auto st0 = xcl_cput(
+    xcl_init_st(
+      int64_t{31},
+      al_list(
+        al_cons(int64_t{28}, int64_t{11}),
+        al_cons(int64_t{9}, xcl_spv(int64_t{-256}, int64_t{-256})),
+        al_cons(int64_t{31}, xcl_spv(int64_t{-512}, int64_t{-512}))
+      )
+    ),
+    int64_t{-3},
+    xcl_spv(int64_t{-256}, int64_t{-256})
+  );
+  const auto st_no = xcl_cput(st0, int64_t{-3}, xcl_spv(int64_t{-448}, int64_t{-448}));
+  const auto cx = al_put(al_put(al_put(AlMap{}, "arch", "aarch64"), "pol", std::vector<AlVal>{int64_t{6}, int64_t{0}, nullptr}), "av", xcl_av("aarch64", int64_t{6}));
+  const auto ins_tc = al_vec_set(xcl_ins(int64_t{4}, int64_t{18}, nullptr, nullptr, nullptr, int64_t{0}, "bl"), int64_t{10}, al_sym("tc-save"));
+  const auto r_ov = xcl_shim_step_call(st0, ins_tc, cx);
+  const auto r_no = xcl_shim_step_call(st_no, ins_tc, cx);
+  return (al_is_null(al_tail(r_ov)) &&
+    (!(al_has(al_at_c<1>(al_head(r_ov)), int64_t{-3}))) &&
+    al_is_null(al_tail(r_no)) &&
+    (al_map_get_or(al_at_c<1>(al_head(r_no)), int64_t{-3}, int64_t{-1}) == xcl_spv(int64_t{-448}, int64_t{-448})) &&
+    (xcl_addi_v_ex(xcl_tcb_hi_with_off(int64_t{8192}), int64_t{512}, int64_t{8}) == int64_t{19}) &&
+    (xcl_addi_v_ex(xcl_tcb_hi_with_off(int64_t{65536}), int64_t{1088}, int64_t{8}) == int64_t{19}) &&
+    (!(xcl_addi_v_ex(xcl_tcb_hi_with_off(int64_t{4096}), int64_t{512}, int64_t{8}) == int64_t{19})) &&
+    (!(xcl_addi_v_ex(xcl_tcb_hi_with_off(int64_t{8192}), int64_t{1088}, int64_t{8}) == int64_t{19})) &&
+    (!(xcl_addi_v_ex(int64_t{51}, int64_t{512}, int64_t{8}) == int64_t{19})));
+}
+
 /// Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 [[nodiscard]] AlVal xcl_selftest() {
   const auto jtbl_ok = (al_equal(xcb_digits("1152921504606846975", int64_t{0}, int64_t{0}), int64_t{1152921504606846975LL}) &&
@@ -1648,6 +1771,8 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     return al_cons(nullptr, "xcb-digits 61-bit overflow wraparound regression");
   } else if (!al_truthy(xcb_coord_selftest_ok_p())) {
     return al_cons(nullptr, "xcb 61-bit checked stack-coordinate regression");
+  } else if (!xcl_shim_r3_selftest_ok_p()) {
+    return al_cons(nullptr, "xcl shim R3 tc-save token / CATCH_REC offset regression");
   } else {
     return xcl_selftest_loop(xcl_unit_cases(), int64_t{0});
   }

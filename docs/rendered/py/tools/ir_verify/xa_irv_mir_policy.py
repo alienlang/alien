@@ -881,7 +881,28 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
         elif al_equal(__xar_case_k, 120):
             return al_equal(lbl, "rt_ffi_xxh64")
         elif al_equal(__xar_case_k, 122):
-            return al_equal(lbl, "rt_ffi_zeroize")
+            return (
+                al_equal(lbl, "rt_ffi_zeroize") or
+                (
+                    al_equal(lbl, "rt_ffi_zc_aes128_gcm_seal") or
+                    (
+                        al_equal(lbl, "rt_ffi_zc_aes128_gcm_open") or
+                        (
+                            al_equal(lbl, "rt_ffi_zc_aes256_gcm_seal") or
+                            (
+                                al_equal(lbl, "rt_ffi_zc_aes256_gcm_open") or
+                                (
+                                    al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_seal") or
+                                    (
+                                        al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_open") or
+                                        (al_equal(lbl, "rt_ffi_zc_sha256") or al_equal(lbl, "rt_ffi_zc_hmac_sha256"))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
         else:
             return None
 
@@ -2032,6 +2053,16 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
         elif al_equal(__xar_case_k, 122):
             if al_equal(nm, "rt_ffi_zeroize"):
                 return 2
+            elif al_equal(nm, "rt_ffi_zc_sha256"):
+                return 4
+            elif (al_equal(nm, "rt_ffi_zc_hmac_sha256") or
+                al_equal(nm, "rt_ffi_zc_aes128_gcm_seal") or
+                al_equal(nm, "rt_ffi_zc_aes128_gcm_open") or
+                al_equal(nm, "rt_ffi_zc_aes256_gcm_seal") or
+                al_equal(nm, "rt_ffi_zc_aes256_gcm_open") or
+                al_equal(nm, "rt_ffi_zc_chacha20_poly1305_seal") or
+                al_equal(nm, "rt_ffi_zc_chacha20_poly1305_open")):
+                return 6
             else:
                 return -1
         else:
