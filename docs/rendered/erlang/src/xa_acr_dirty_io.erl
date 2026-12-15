@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 21 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_dio_data_ir/0, xa_acr_dio_data_labels/0, xa_acr_dio_reloc_targets/0, xa_acr_dio_forms/0, xa_acr_dio_expected_sigs/0, xa_acr_dio_bclo_fn_lbls/1]).
 
@@ -7,166 +7,43 @@
 xa_acr_dio_concat(Groups) ->
     lists:reverse(xa_air_rt_w2p_concat_rev(Groups, nil)).
 
-%% Emit forward normalized .data IR for dirty I/O pool state and first-class builtin closures.
-xa_acr_dio_data_ir() ->
-    lists:reverse(begin
-    _Th1 = xa_asm(
-        nil,
-        align8(),
-        label("acr_dio_inited"),
-        quad_data(0),
-        label("acr_dio_init_lock"),
-        quad_data(0),
-        label("acr_dio_nworkers"),
-        quad_data(0),
-        label("acr_dio_q_lock"),
-        quad_data(0),
-        label("acr_dio_q_head"),
-        quad_data(0),
-        label("acr_dio_q_tail"),
-        quad_data(0),
-        label("acr_dio_q_futex"),
-        quad_data(0),
-        label("acr_dio_d_head"),
-        quad_data(0),
-        label("acr_dio_d_tail"),
-        quad_data(0),
-        label("acr_dio_d_backoff_head"),
-        quad_data(0),
-        label("acr_dio_d_backoff_tail"),
-        quad_data(0),
-        label("acr_dio_deferred"),
-        quad_data(0),
-        label("acr_dio_retry_owner"),
-        quad_data(0),
-        label("acr_dio_base"),
-        quad_data(0),
-        label("acr_dio_queued"),
-        quad_data(0),
-        label("acr_dio_running"),
-        quad_data(0),
-        label("acr_dio_slow"),
-        quad_data(0),
-        label("acr_dio_readers"),
-        quad_data(0),
-        label("acr_dio_stdin_mode"),
-        quad_data(0),
-        label("acr_dio_proc_refs"),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        quad_data(0),
-        label("acr_dio_fast_inited"),
-        quad_data(0),
-        label("acr_dio_fast_init_lock"),
-        quad_data(0),
-        label("acr_dio_fast_nworkers"),
-        quad_data(0),
-        label("acr_dio_fast_q_lock"),
-        quad_data(0),
-        label("acr_dio_fast_q_head"),
-        quad_data(0),
-        label("acr_dio_fast_q_tail"),
-        quad_data(0),
-        label("acr_dio_fast_q_futex"),
-        quad_data(0),
-        label("acr_dio_fast_base"),
-        quad_data(0),
-        label("acr_dio_fast_queued"),
-        quad_data(0),
-        label("acr_dio_fast_running"),
-        quad_data(0),
-        label("acr_dio_fast_slow"),
-        quad_data(0),
-        label("acr_dio_fast_readers"),
-        quad_data(0)
-    ),
-    _Th2 = xa_rt_data_bclo("rt_acr_clo_io_read_file", "rt_acr_io_read_file", 1, _Th1),
-    _Th3 = xa_rt_data_bclo("rt_acr_clo_io_write_file", "rt_acr_io_write_file", 2, _Th2),
-    _Th4 = xa_rt_data_bclo("rt_acr_clo_io_append_file", "rt_acr_io_append_file", 2, _Th3),
-    _Th5 = xa_rt_data_bclo("rt_acr_clo_io_bytes_write_file", "rt_acr_io_bytes_write_file", 3, _Th4),
-    _Th6 = xa_rt_data_bclo("rt_acr_clo_io_sys_stat", "rt_acr_io_sys_stat", 1, _Th5),
-    _Th7 = xa_rt_data_bclo("rt_acr_clo_io_sys_mkdir", "rt_acr_io_sys_mkdir", 1, _Th6),
-    _Th8 = xa_rt_data_bclo("rt_acr_clo_io_sys_rename", "rt_acr_io_sys_rename", 2, _Th7),
-    _Th9 = xa_rt_data_bclo("rt_acr_clo_io_sys_unlink", "rt_acr_io_sys_unlink", 1, _Th8),
-    _Th10 = xa_rt_data_bclo("rt_acr_clo_io_read_line", "rt_acr_io_read_line", 0, _Th9),
-    _Th11 = xa_rt_data_bclo("rt_acr_clo_io_sys_exec", "rt_acr_io_sys_exec", 2, _Th10),
-    _Th12 = xa_rt_data_bclo("rt_acr_clo_io_proc_spawn", "rt_acr_io_proc_spawn", 1, _Th11),
-    _Th13 = xa_rt_data_bclo("rt_acr_clo_io_proc_write", "rt_acr_io_proc_write", 2, _Th12),
-    _Th14 = xa_rt_data_bclo("rt_acr_clo_io_proc_read_line", "rt_acr_io_proc_read_line", 1, _Th13),
-    _Th15 = xa_rt_data_bclo("rt_acr_clo_io_proc_wait", "rt_acr_io_proc_wait", 1, _Th14),
-    _Th16 = xa_rt_data_bclo("rt_acr_clo_io_sys_lstat", "rt_acr_io_sys_lstat", 1, _Th15),
-    _Th17 = xa_rt_data_bclo("rt_acr_clo_io_sys_readlink", "rt_acr_io_sys_readlink", 1, _Th16),
-    _Th18 = xa_rt_data_bclo("rt_acr_clo_io_sys_getcwd", "rt_acr_io_sys_getcwd", 0, _Th17),
-    _Th19 = xa_rt_data_bclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1, _Th18),
-    _Th20 = xa_rt_data_bclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, _Th19),
-    _Th21 = xa_rt_data_bclo("rt_acr_clo_io_fd_flock", "rt_acr_io_fd_flock", 2, _Th20),
-    _Th22 = xa_rt_data_bclo("rt_acr_clo_io_fd_fdatasync", "rt_acr_io_fd_fdatasync", 1, _Th21),
-    xa_rt_data_bclo("rt_acr_clo_io_fd_fsync_dir", "rt_acr_io_fd_fsync_dir", 1, _Th22)
-end).
+%% Single source of truth for the 22 dirty-I/O first-class builtin closures `(stem . arity)`.
+% local
+xa_acr_dio_bclo_specs() ->
+    [
+        ["read_file" | 1],
+        ["write_file" | 2],
+        ["append_file" | 2],
+        ["bytes_write_file" | 3],
+        ["sys_stat" | 1],
+        ["sys_mkdir" | 1],
+        ["sys_rename" | 2],
+        ["sys_unlink" | 1],
+        ["read_line" | 0],
+        ["sys_exec" | 2],
+        ["proc_spawn" | 1],
+        ["proc_write" | 2],
+        ["proc_read_line" | 1],
+        ["proc_wait" | 1],
+        ["sys_lstat" | 1],
+        ["sys_readlink" | 1],
+        ["sys_getcwd" | 0],
+        ["sys_readdir" | 1],
+        ["shm_ring_call" | 3],
+        ["fd_flock" | 2],
+        ["fd_fdatasync" | 1],
+        ["fd_fsync_dir" | 1]
+    ].
 
-%% Return the exact list of static .data labels defined by xa-acr-dio-data-ir.
-xa_acr_dio_data_labels() ->
+%% Slow-lane scalar `.data` globals emitted before the 64-quad `acr_dio_proc_refs` array:
+%% - `acr_dio_d_*` / `acr_dio_deferred` / `acr_dio_retry_owner`: deferred flock FIFOs (5 ms and 25 ms) under
+%%   `acr_dio_q_lock` (`retry_owner`: 0 = unowned, wid+1 drains due retries, -(wid+1) owns the timer).
+%% - `acr_dio_base/queued/running/slow`: elastic pool accounting and workers blocked in `rt_acr_dio_wait_fd`.
+%% - `acr_dio_readers`: running external-readiness jobs capped at 56 so 8 of 64 workers always stay free for
+%%   unblocking ops (`proc-write` and OP 22 stream writes).
+%% - `acr_dio_stdin_mode`: cached stdin read strategy (0 = unprobed, see `rt_acr_dio_stdin_mode`).
+% local
+xa_acr_dio_scalar_globals_a() ->
     [
         "acr_dio_inited",
         "acr_dio_init_lock",
@@ -186,8 +63,13 @@ xa_acr_dio_data_labels() ->
         "acr_dio_running",
         "acr_dio_slow",
         "acr_dio_readers",
-        "acr_dio_stdin_mode",
-        "acr_dio_proc_refs",
+        "acr_dio_stdin_mode"
+    ].
+
+%% Fast-lane scalar `.data` globals emitted after `acr_dio_proc_refs` (isolated FS + SHM OP 20 queue/pool).
+% local
+xa_acr_dio_scalar_globals_b() ->
+    [
         "acr_dio_fast_inited",
         "acr_dio_fast_init_lock",
         "acr_dio_fast_nworkers",
@@ -199,57 +81,68 @@ xa_acr_dio_data_labels() ->
         "acr_dio_fast_queued",
         "acr_dio_fast_running",
         "acr_dio_fast_slow",
-        "acr_dio_fast_readers",
-        "rt_acr_clo_io_read_file",
-        "rt_acr_clo_io_write_file",
-        "rt_acr_clo_io_append_file",
-        "rt_acr_clo_io_bytes_write_file",
-        "rt_acr_clo_io_sys_stat",
-        "rt_acr_clo_io_sys_mkdir",
-        "rt_acr_clo_io_sys_rename",
-        "rt_acr_clo_io_sys_unlink",
-        "rt_acr_clo_io_read_line",
-        "rt_acr_clo_io_sys_exec",
-        "rt_acr_clo_io_proc_spawn",
-        "rt_acr_clo_io_proc_write",
-        "rt_acr_clo_io_proc_read_line",
-        "rt_acr_clo_io_proc_wait",
-        "rt_acr_clo_io_sys_lstat",
-        "rt_acr_clo_io_sys_readlink",
-        "rt_acr_clo_io_sys_getcwd",
-        "rt_acr_clo_io_sys_readdir",
-        "rt_acr_clo_io_shm_ring_call",
-        "rt_acr_clo_io_fd_flock",
-        "rt_acr_clo_io_fd_fdatasync",
-        "rt_acr_clo_io_fd_fsync_dir"
+        "acr_dio_fast_readers"
     ].
+
+%% Emit `(label L) (quad-data 0)` for each label in `lbls` onto `acc`.
+% local
+xa_acr_dio_quad_zero_labels(Lbls, Acc) ->
+    case (Lbls =:= nil orelse Lbls =:= []) of
+        true -> Acc;
+        false -> xa_acr_dio_quad_zero_labels(al_cdr(Lbls), xa_asm(Acc, label(al_car(Lbls)), quad_data(0)))
+    end.
+
+%% Emit `n` consecutive `(quad-data 0)` words onto `acc`.
+% local
+xa_acr_dio_quad_zeros(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xa_acr_dio_quad_zeros(al_wrap((N - 1)), xa_asm(Acc, quad_data(0)))
+    end.
+
+%% Emit `xa-rt-data-bclo` for each `(stem . arity)` in `specs` onto `acc`.
+% local
+xa_acr_dio_emit_bclos(Specs, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> Acc;
+        false ->
+            Sp = al_car(Specs),
+            xa_acr_dio_emit_bclos(
+                al_cdr(Specs),
+                xa_rt_data_bclo(("rt_acr_clo_io_" ++ al_car(Sp)), ("rt_acr_io_" ++ al_car(Sp)), al_cdr(Sp), Acc)
+            )
+    end.
+
+%% Map `(stem . arity)` specs to strings with prefix `pfx`.
+% local
+xa_acr_dio_map_pfx(Specs, Pfx, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_acr_dio_map_pfx(al_cdr(Specs), Pfx, al_cons((Pfx ++ al_car(al_car(Specs))), Acc))
+    end.
+
+%% Emit forward normalized .data IR for dirty I/O pool state and first-class builtin closures.
+%% `acr_dio_proc_refs` holds 64 per-slot active dirty-I/O reference counts mirroring `rt_proc_tab[0..63]`:
+%% reaping (`wait4`) waits until slot refcount == 0 after `waitid(WNOWAIT)` so no concurrent
+%% proc-read-line/proc-write job can still advertise a reaped or reusable PID in `job+120`.
+xa_acr_dio_data_ir() ->
+    lists:reverse(xa_asm(
+    nil,
+    align8(),
+    xa_acr_dio_quad_zero_labels(xa_acr_dio_scalar_globals_a()),
+    label("acr_dio_proc_refs"),
+    xa_acr_dio_quad_zeros(64),
+    xa_acr_dio_quad_zero_labels(xa_acr_dio_scalar_globals_b()),
+    xa_acr_dio_emit_bclos(xa_acr_dio_bclo_specs())
+)).
+
+%% Return the exact list of static .data labels defined by xa-acr-dio-data-ir.
+xa_acr_dio_data_labels() ->
+    (xa_acr_dio_scalar_globals_a() ++ al_cons("acr_dio_proc_refs", (xa_acr_dio_scalar_globals_b() ++ xa_acr_dio_map_pfx(xa_acr_dio_bclo_specs(), "rt_acr_clo_io_", nil)))).
 
 %% Return the exact quad-label relocation targets referenced by xa-acr-dio-data-ir.
 xa_acr_dio_reloc_targets() ->
-    [
-        "rt_acr_io_read_file",
-        "rt_acr_io_write_file",
-        "rt_acr_io_append_file",
-        "rt_acr_io_bytes_write_file",
-        "rt_acr_io_sys_stat",
-        "rt_acr_io_sys_mkdir",
-        "rt_acr_io_sys_rename",
-        "rt_acr_io_sys_unlink",
-        "rt_acr_io_read_line",
-        "rt_acr_io_sys_exec",
-        "rt_acr_io_proc_spawn",
-        "rt_acr_io_proc_write",
-        "rt_acr_io_proc_read_line",
-        "rt_acr_io_proc_wait",
-        "rt_acr_io_sys_lstat",
-        "rt_acr_io_sys_readlink",
-        "rt_acr_io_sys_getcwd",
-        "rt_acr_io_sys_readdir",
-        "rt_acr_io_shm_ring_call",
-        "rt_acr_io_fd_flock",
-        "rt_acr_io_fd_fdatasync",
-        "rt_acr_io_fd_fsync_dir"
-    ].
+    xa_acr_dio_map_pfx(xa_acr_dio_bclo_specs(), "rt_acr_io_", nil).
 
 %% Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
 % local
@@ -392,210 +285,48 @@ xa_acr_dio_abi_read() ->
         ]
     ].
 
+%% Emit `(store i64 (i64->ptr job) off val)` statements for a list of `(off val)` pairs.
+% local
+xa_acr_dio_job_init(Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Pairs),
+            xa_acr_dio_job_init(
+                al_cdr(Pairs),
+                al_cons([store, i64, ['i64->ptr', job], al_car(P), al_car(al_cdr(P))], Acc)
+            )
+    end.
+
+%% Build `rt_acr_io_write_file` (op=2) or `rt_acr_io_append_file` (op=3).
+% local
+xa_acr_dio_mk_write_routine(Rname, Op) ->
+    [routine, Rname, [[path, val], [content, val]], '->', [val], ['call-void', "rt_w1s_chk_cap", 4], ['if', ['!=', ['and', ['val->i64', path], 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]], ['if', ['!=', ['and', ['val->i64', content], 7], 2], [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]], ['call-void', "rt_w1s_str_check_no_nul", path], ['let*', [[act, i64, [call, "rt_acr_current_actor"]], [po, i64, ['-', ['val->i64', path], 2]], [plen, i64, [load, i64, ['i64->ptr', po], 8]], [co, i64, ['-', ['val->i64', content], 2]], [clen, i64, [load, i64, ['i64->ptr', co], 8]], [sb, i64, ['tc-load', sandbox]], [pstack, i64, ['ptr->i64', [alloca, 4096]]], [dstack, i64, ['ptr->i64', [alloca, 4096]]], [job, i64, ['ptr->i64', [alloca, 128]]]], ['let-mv', [[pbuf, i64], [pcap, i64]], [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack], ['if', ['==', pbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]], (['let-mv'] ++ [[[dbuf, i64], [dcap, i64]]] ++ [[call, "rt_acr_dio_detach_bytes", ['+', co, 16], clen, dstack]] ++ [['if', ['==', dbuf, 0], [progn, ['call-void', "rt_acr_dio_free_buf", pbuf, pcap], ['call-void', "rt_w1s_io_err"], [ret, [nil]]]]] ++ xa_acr_dio_job_init(
+    [[16, Op], [24, pbuf], [32, dbuf], [40, clen], [48, sb], [56, 0], [64, 0], [88, 0]],
+    nil
+) ++ [['call-void', "rt_acr_dio_submit_and_wait", act, job]] ++ [['if', ['==', [load, i64, ['i64->ptr', job], 88], 7], ['call-void', "rt_acr_dio_finish_write_handoff", act, job, pbuf, dbuf, clen, 420]]] ++ [['call-void', "rt_acr_dio_free_buf", dbuf, dcap]] ++ [['call-void', "rt_acr_dio_free_buf", pbuf, pcap]] ++ [['if', ['!=', [load, i64, ['i64->ptr', job], 88], 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]]] ++ [[ret, ['$alien:sym:true']]])]]].
+
 %% Emit the shared slow-lane handoff and the write/append wrappers.
 % local
 xa_acr_dio_abi_write() ->
     [
-        [
-            routine,
-            "rt_acr_dio_finish_write_handoff",
-            [[act, i64], [job, i64], [pbuf, i64], [dbuf, i64], [dlen, i64], [mflags, i64]],
-            '->',
-            nil,
-            [attrs, noguard],
+        [routine, "rt_acr_dio_finish_write_handoff", [[act, i64], [job, i64], [pbuf, i64], [dbuf, i64], [dlen, i64], [mflags, i64]], '->', nil, [attrs, noguard], ['let', [[sfd, i64, [load, i64, ['i64->ptr', job], 56]], [soff, i64, [load, i64, ['i64->ptr', job], 64]], [oflags, i64, [load, i64, ['i64->ptr', job], 104]]], ([while] ++ [['==', 1, 1]] ++ [['if', ['!=', [call, "rt_acr_dio_cancelled", job], 0], [progn, ['if', ['>=', sfd, 0], ['sys-void', close, sfd]], [store, i64, ['i64->ptr', job], 88, 1], [ret]]]] ++ xa_acr_dio_job_init(
             [
-                'let',
-                [
-                    [sfd, i64, [load, i64, ['i64->ptr', job], 56]],
-                    [soff, i64, [load, i64, ['i64->ptr', job], 64]],
-                    [oflags, i64, [load, i64, ['i64->ptr', job], 104]]
-                ],
-                [
-                    while,
-                    ['==', 1, 1],
-                    [
-                        'if',
-                        ['!=', [call, "rt_acr_dio_cancelled", job], 0],
-                        [
-                            progn,
-                            ['if', ['>=', sfd, 0], ['sys-void', close, sfd]],
-                            [store, i64, ['i64->ptr', job], 88, 1],
-                            [ret]
-                        ]
-                    ],
-                    [store, i64, ['i64->ptr', job], 16, 22],
-                    [store, i64, ['i64->ptr', job], 24, sfd],
-                    [store, i64, ['i64->ptr', job], 32, ['+', dbuf, soff]],
-                    [store, i64, ['i64->ptr', job], 40, ['-', dlen, soff]],
-                    [store, i64, ['i64->ptr', job], 48, mflags],
-                    [store, i64, ['i64->ptr', job], 56, -1],
-                    [store, i64, ['i64->ptr', job], 64, 0],
-                    [store, i64, ['i64->ptr', job], 88, 0],
-                    [store, i64, ['i64->ptr', job], 96, pbuf],
-                    [store, i64, ['i64->ptr', job], 104, oflags],
-                    ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                    [
-                        'let',
-                        [[err, i64, [load, i64, ['i64->ptr', job], 88]]],
-                        ['if', ['!=', err, 8], [ret]],
-                        ['set!', sfd, [load, i64, ['i64->ptr', job], 56]],
-                        ['set!', soff, ['+', soff, [load, i64, ['i64->ptr', job], 64]]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_acr_io_write_file",
-            [[path, val], [content, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 4],
-            [
-                'if',
-                ['!=', ['and', ['val->i64', path], 7], 2],
-                [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+                [16, 22],
+                [24, sfd],
+                [32, ['+', dbuf, soff]],
+                [40, ['-', dlen, soff]],
+                [48, mflags],
+                [56, -1],
+                [64, 0],
+                [88, 0],
+                [96, pbuf],
+                [104, oflags]
             ],
-            [
-                'if',
-                ['!=', ['and', ['val->i64', content], 7], 2],
-                [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
-            ],
-            ['call-void', "rt_w1s_str_check_no_nul", path],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [co, i64, ['-', ['val->i64', content], 2]],
-                    [clen, i64, [load, i64, ['i64->ptr', co], 8]],
-                    [sb, i64, ['tc-load', sandbox]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [dstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[pbuf, i64], [pcap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [
-                        'let-mv',
-                        [[dbuf, i64], [dcap, i64]],
-                        [call, "rt_acr_dio_detach_bytes", ['+', co, 16], clen, dstack],
-                        [
-                            'if',
-                            ['==', dbuf, 0],
-                            [
-                                progn,
-                                ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                                ['call-void', "rt_w1s_io_err"],
-                                [ret, [nil]]
-                            ]
-                        ],
-                        [store, i64, ['i64->ptr', job], 16, 2],
-                        [store, i64, ['i64->ptr', job], 24, pbuf],
-                        [store, i64, ['i64->ptr', job], 32, dbuf],
-                        [store, i64, ['i64->ptr', job], 40, clen],
-                        [store, i64, ['i64->ptr', job], 48, sb],
-                        [store, i64, ['i64->ptr', job], 56, 0],
-                        [store, i64, ['i64->ptr', job], 64, 0],
-                        [store, i64, ['i64->ptr', job], 88, 0],
-                        ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                        [
-                            'if',
-                            ['==', [load, i64, ['i64->ptr', job], 88], 7],
-                            ['call-void', "rt_acr_dio_finish_write_handoff", act, job, pbuf, dbuf, clen, 420]
-                        ],
-                        ['call-void', "rt_acr_dio_free_buf", dbuf, dcap],
-                        ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                        [
-                            'if',
-                            ['!=', [load, i64, ['i64->ptr', job], 88], 0],
-                            [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                        ],
-                        [ret, ['$alien:sym:true']]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_acr_io_append_file",
-            [[path, val], [content, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 4],
-            [
-                'if',
-                ['!=', ['and', ['val->i64', path], 7], 2],
-                [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
-            ],
-            [
-                'if',
-                ['!=', ['and', ['val->i64', content], 7], 2],
-                [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
-            ],
-            ['call-void', "rt_w1s_str_check_no_nul", path],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [co, i64, ['-', ['val->i64', content], 2]],
-                    [clen, i64, [load, i64, ['i64->ptr', co], 8]],
-                    [sb, i64, ['tc-load', sandbox]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [dstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[pbuf, i64], [pcap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [
-                        'let-mv',
-                        [[dbuf, i64], [dcap, i64]],
-                        [call, "rt_acr_dio_detach_bytes", ['+', co, 16], clen, dstack],
-                        [
-                            'if',
-                            ['==', dbuf, 0],
-                            [
-                                progn,
-                                ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                                ['call-void', "rt_w1s_io_err"],
-                                [ret, [nil]]
-                            ]
-                        ],
-                        [store, i64, ['i64->ptr', job], 16, 3],
-                        [store, i64, ['i64->ptr', job], 24, pbuf],
-                        [store, i64, ['i64->ptr', job], 32, dbuf],
-                        [store, i64, ['i64->ptr', job], 40, clen],
-                        [store, i64, ['i64->ptr', job], 48, sb],
-                        [store, i64, ['i64->ptr', job], 56, 0],
-                        [store, i64, ['i64->ptr', job], 64, 0],
-                        [store, i64, ['i64->ptr', job], 88, 0],
-                        ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                        [
-                            'if',
-                            ['==', [load, i64, ['i64->ptr', job], 88], 7],
-                            ['call-void', "rt_acr_dio_finish_write_handoff", act, job, pbuf, dbuf, clen, 420]
-                        ],
-                        ['call-void', "rt_acr_dio_free_buf", dbuf, dcap],
-                        ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                        [
-                            'if',
-                            ['!=', [load, i64, ['i64->ptr', job], 88], 0],
-                            [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                        ],
-                        [ret, ['$alien:sym:true']]
-                    ]
-                ]
-            ]
-        ]
+            nil
+        ) ++ [['call-void', "rt_acr_dio_submit_and_wait", act, job]] ++ [['let', [[err, i64, [load, i64, ['i64->ptr', job], 88]]], ['if', ['!=', err, 8], [ret]], ['set!', sfd, [load, i64, ['i64->ptr', job], 56]], ['set!', soff, ['+', soff, [load, i64, ['i64->ptr', job], 64]]]]])]],
+        xa_acr_dio_mk_write_routine("rt_acr_io_write_file", 2),
+        xa_acr_dio_mk_write_routine("rt_acr_io_append_file", 3)
     ].
 
 %% Emit the bytes-write-file wrapper, which preserves the requested file mode.
@@ -691,323 +422,45 @@ xa_acr_dio_abi_bytes_write() ->
         ]
     ].
 
+%% Build `rt_acr_io_sys_stat` (op=5) or `rt_acr_io_sys_lstat` (op=10).
+% local
+xa_acr_dio_mk_stat_routine(Rname, Op) ->
+    [routine, Rname, [[path, val]], '->', [val], ['call-void', "rt_w1s_chk_cap", 2], ['call-void', "rt_w1s_str_check_no_nul", path], ['let*', [[act, i64, [call, "rt_acr_current_actor"]], [po, i64, ['-', ['val->i64', path], 2]], [plen, i64, [load, i64, ['i64->ptr', po], 8]], [pstack, i64, ['ptr->i64', [alloca, 4096]]], [job, i64, ['ptr->i64', [alloca, 128]]]], (['let-mv'] ++ [[[pbuf, i64], [pcap, i64]]] ++ [[call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack]] ++ [['if', ['==', pbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]]] ++ xa_acr_dio_job_init([[16, Op], [24, pbuf], [32, 0], [40, 0], [48, 0]], nil) ++ [['call-void', "rt_acr_dio_submit_and_wait", act, job]] ++ [['call-void', "rt_acr_dio_free_buf", pbuf, pcap]] ++ [['let', [[rc, i64, [load, i64, ['i64->ptr', job], 56]]], ['if', ['<', rc, 0], ['if', ['or', ['==', rc, -2], ['==', rc, -20], ['==', rc, -36]], [ret, [nil]], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]]], ['let*', [[mode, i64, [load, i64, ['i64->ptr', job], 64]], [fsize, i64, [load, i64, ['i64->ptr', job], 72]], [mtime, i64, [load, i64, ['i64->ptr', job], 80]], [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], ['$alien:sym:true'], [nil]]], [l1, val, [call, "rt_b_cons", dir_v, [nil]]], [l2, val, [call, "rt_b_cons", ['fix-word', [shl, mode, 3]], l1]], [mt_v, val, [call, "rt_i64_to_val", mtime]], [l3, val, [call, "rt_b_cons", mt_v, l2]], [sz_v, val, [call, "rt_i64_to_val", fsize]]], [tailcall, "rt_b_cons", sz_v, l3]]]])]].
+
+%% Build a 1-path bool-returning dirty-pool wrapper (`rt_acr_io_sys_mkdir`, `rt_acr_io_sys_unlink`).
+% local
+xa_acr_dio_mk_path_bool_routine(Rname, Op, ResForm) ->
+    [routine, Rname, [[path, val]], '->', [val], ['call-void', "rt_w1s_chk_cap", 4], ['call-void', "rt_w1s_str_check_no_nul", path], ['let*', [[act, i64, [call, "rt_acr_current_actor"]], [po, i64, ['-', ['val->i64', path], 2]], [plen, i64, [load, i64, ['i64->ptr', po], 8]], [pstack, i64, ['ptr->i64', [alloca, 4096]]], [job, i64, ['ptr->i64', [alloca, 128]]]], (['let-mv'] ++ [[[pbuf, i64], [pcap, i64]]] ++ [[call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack]] ++ [['if', ['==', pbuf, 0], [ret, [nil]]]] ++ xa_acr_dio_job_init([[16, Op], [24, pbuf], [32, 0], [40, 0], [48, 0]], nil) ++ [['call-void', "rt_acr_dio_submit_and_wait", act, job]] ++ [['call-void', "rt_acr_dio_free_buf", pbuf, pcap]] ++ [ResForm])]].
+
 %% Emit the stat, mkdir, rename, and unlink wrappers.
 % local
 xa_acr_dio_abi_metadata() ->
     [
-        [
-            routine,
-            "rt_acr_io_sys_stat",
-            [[path, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 2],
-            ['call-void', "rt_w1s_str_check_no_nul", path],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[pbuf, i64], [pcap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [store, i64, ['i64->ptr', job], 16, 5],
-                    [store, i64, ['i64->ptr', job], 24, pbuf],
-                    [store, i64, ['i64->ptr', job], 32, 0],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, 0],
-                    ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                    ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                    [
-                        'let',
-                        [[rc, i64, [load, i64, ['i64->ptr', job], 56]]],
-                        [
-                            'if',
-                            ['<', rc, 0],
-                            [
-                                'if',
-                                ['or', ['==', rc, -2], ['==', rc, -20], ['==', rc, -36]],
-                                [ret, [nil]],
-                                [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                            ]
-                        ],
-                        [
-                            'let*',
-                            [
-                                [mode, i64, [load, i64, ['i64->ptr', job], 64]],
-                                [fsize, i64, [load, i64, ['i64->ptr', job], 72]],
-                                [mtime, i64, [load, i64, ['i64->ptr', job], 80]],
-                                [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], ['$alien:sym:true'], [nil]]],
-                                [l1, val, [call, "rt_b_cons", dir_v, [nil]]],
-                                [l2, val, [call, "rt_b_cons", ['fix-word', [shl, mode, 3]], l1]],
-                                [mt_v, val, [call, "rt_i64_to_val", mtime]],
-                                [l3, val, [call, "rt_b_cons", mt_v, l2]],
-                                [sz_v, val, [call, "rt_i64_to_val", fsize]]
-                            ],
-                            [tailcall, "rt_b_cons", sz_v, l3]
-                        ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
+        xa_acr_dio_mk_stat_routine("rt_acr_io_sys_stat", 5),
+        xa_acr_dio_mk_path_bool_routine(
             "rt_acr_io_sys_mkdir",
-            [[path, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 4],
-            ['call-void', "rt_w1s_str_check_no_nul", path],
+            6,
             [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[pbuf, i64], [pcap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [ret, [nil]]],
-                    [store, i64, ['i64->ptr', job], 16, 6],
-                    [store, i64, ['i64->ptr', job], 24, pbuf],
-                    [store, i64, ['i64->ptr', job], 32, 0],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, 0],
-                    ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                    ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                    [
-                        'let',
-                        [[rc, i64, [load, i64, ['i64->ptr', job], 56]]],
-                        [ret, ['if', ['or', ['==', rc, 0], ['==', rc, -17]], ['$alien:sym:true'], [nil]]]
-                    ]
-                ]
+                'let',
+                [[rc, i64, [load, i64, ['i64->ptr', job], 56]]],
+                [ret, ['if', ['or', ['==', rc, 0], ['==', rc, -17]], ['$alien:sym:true'], [nil]]]
             ]
-        ],
-        [
-            routine,
-            "rt_acr_io_sys_rename",
-            [[src, val], [dst, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 4],
-            ['call-void', "rt_w1s_str_check_no_nul", src],
-            ['call-void', "rt_w1s_str_check_no_nul", dst],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [so, i64, ['-', ['val->i64', src], 2]],
-                    [slen, i64, [load, i64, ['i64->ptr', so], 8]],
-                    [do_, i64, ['-', ['val->i64', dst], 2]],
-                    [dlen, i64, [load, i64, ['i64->ptr', do_], 8]],
-                    [sstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [dstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[sbuf, i64], [scap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', so, 16], slen, sstack],
-                    ['if', ['==', sbuf, 0], [ret, [nil]]],
-                    [
-                        'let-mv',
-                        [[dbuf, i64], [dcap, i64]],
-                        [call, "rt_acr_dio_detach_cstr", ['+', do_, 16], dlen, dstack],
-                        ['if', ['==', dbuf, 0], [progn, ['call-void', "rt_acr_dio_free_buf", sbuf, scap], [ret, [nil]]]],
-                        [store, i64, ['i64->ptr', job], 16, 7],
-                        [store, i64, ['i64->ptr', job], 24, sbuf],
-                        [store, i64, ['i64->ptr', job], 32, dbuf],
-                        [store, i64, ['i64->ptr', job], 40, 0],
-                        [store, i64, ['i64->ptr', job], 48, 0],
-                        ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                        ['call-void', "rt_acr_dio_free_buf", dbuf, dcap],
-                        ['call-void', "rt_acr_dio_free_buf", sbuf, scap],
-                        [ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], ['$alien:sym:true'], [nil]]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
+        ),
+        [routine, "rt_acr_io_sys_rename", [[src, val], [dst, val]], '->', [val], ['call-void', "rt_w1s_chk_cap", 4], ['call-void', "rt_w1s_str_check_no_nul", src], ['call-void', "rt_w1s_str_check_no_nul", dst], ['let*', [[act, i64, [call, "rt_acr_current_actor"]], [so, i64, ['-', ['val->i64', src], 2]], [slen, i64, [load, i64, ['i64->ptr', so], 8]], [do_, i64, ['-', ['val->i64', dst], 2]], [dlen, i64, [load, i64, ['i64->ptr', do_], 8]], [sstack, i64, ['ptr->i64', [alloca, 4096]]], [dstack, i64, ['ptr->i64', [alloca, 4096]]], [job, i64, ['ptr->i64', [alloca, 128]]]], ['let-mv', [[sbuf, i64], [scap, i64]], [call, "rt_acr_dio_detach_cstr", ['+', so, 16], slen, sstack], ['if', ['==', sbuf, 0], [ret, [nil]]], (['let-mv'] ++ [[[dbuf, i64], [dcap, i64]]] ++ [[call, "rt_acr_dio_detach_cstr", ['+', do_, 16], dlen, dstack]] ++ [['if', ['==', dbuf, 0], [progn, ['call-void', "rt_acr_dio_free_buf", sbuf, scap], [ret, [nil]]]]] ++ xa_acr_dio_job_init([[16, 7], [24, sbuf], [32, dbuf], [40, 0], [48, 0]], nil) ++ [['call-void', "rt_acr_dio_submit_and_wait", act, job]] ++ [['call-void', "rt_acr_dio_free_buf", dbuf, dcap]] ++ [['call-void', "rt_acr_dio_free_buf", sbuf, scap]] ++ [[ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], ['$alien:sym:true'], [nil]]]])]]],
+        xa_acr_dio_mk_path_bool_routine(
             "rt_acr_io_sys_unlink",
-            [[path, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 4],
-            ['call-void', "rt_w1s_str_check_no_nul", path],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[pbuf, i64], [pcap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [ret, [nil]]],
-                    [store, i64, ['i64->ptr', job], 16, 8],
-                    [store, i64, ['i64->ptr', job], 24, pbuf],
-                    [store, i64, ['i64->ptr', job], 32, 0],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, 0],
-                    ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                    ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                    [ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], ['$alien:sym:true'], [nil]]]
-                ]
-            ]
-        ]
+            8,
+            [ret, ['if', ['==', [load, i64, ['i64->ptr', job], 56], 0], ['$alien:sym:true'], [nil]]]
+        )
     ].
 
 %% Emit the lstat, readlink, and getcwd wrappers.
 % local
 xa_acr_dio_abi_paths() ->
     [
-        [
-            routine,
-            "rt_acr_io_sys_lstat",
-            [[path, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 2],
-            ['call-void', "rt_w1s_str_check_no_nul", path],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[pbuf, i64], [pcap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                    [store, i64, ['i64->ptr', job], 16, 10],
-                    [store, i64, ['i64->ptr', job], 24, pbuf],
-                    [store, i64, ['i64->ptr', job], 32, 0],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, 0],
-                    ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                    ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                    [
-                        'let',
-                        [[rc, i64, [load, i64, ['i64->ptr', job], 56]]],
-                        [
-                            'if',
-                            ['<', rc, 0],
-                            [
-                                'if',
-                                ['or', ['==', rc, -2], ['==', rc, -20], ['==', rc, -36]],
-                                [ret, [nil]],
-                                [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                            ]
-                        ],
-                        [
-                            'let*',
-                            [
-                                [mode, i64, [load, i64, ['i64->ptr', job], 64]],
-                                [fsize, i64, [load, i64, ['i64->ptr', job], 72]],
-                                [mtime, i64, [load, i64, ['i64->ptr', job], 80]],
-                                [dir_v, val, ['if', ['==', ['and', mode, 61440], 16384], ['$alien:sym:true'], [nil]]],
-                                [l1, val, [call, "rt_b_cons", dir_v, [nil]]],
-                                [l2, val, [call, "rt_b_cons", ['fix-word', [shl, mode, 3]], l1]],
-                                [mt_v, val, [call, "rt_i64_to_val", mtime]],
-                                [l3, val, [call, "rt_b_cons", mt_v, l2]],
-                                [sz_v, val, [call, "rt_i64_to_val", fsize]]
-                            ],
-                            [tailcall, "rt_b_cons", sz_v, l3]
-                        ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_acr_io_sys_readlink",
-            [[path, val]],
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 2],
-            ['call-void', "rt_w1s_str_check_no_nul", path],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [po, i64, ['-', ['val->i64', path], 2]],
-                    [plen, i64, [load, i64, ['i64->ptr', po], 8]],
-                    [pstack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [ostack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [
-                    'let-mv',
-                    [[pbuf, i64], [pcap, i64]],
-                    [call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack],
-                    ['if', ['==', pbuf, 0], [ret, [nil]]],
-                    [store, i64, ['i64->ptr', job], 16, 11],
-                    [store, i64, ['i64->ptr', job], 24, pbuf],
-                    [store, i64, ['i64->ptr', job], 32, ostack],
-                    [store, i64, ['i64->ptr', job], 40, 0],
-                    [store, i64, ['i64->ptr', job], 48, 0],
-                    ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                    ['call-void', "rt_acr_dio_free_buf", pbuf, pcap],
-                    [
-                        'let',
-                        [[rc, i64, [load, i64, ['i64->ptr', job], 56]]],
-                        ['if', ['or', ['<', rc, 0], ['>=', rc, 4096]], [ret, [nil]]],
-                        [ret, [call, "rt_w1s_str_from_buf", ostack, rc]]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_acr_io_sys_getcwd",
-            nil,
-            '->',
-            [val],
-            ['call-void', "rt_w1s_chk_cap", 2],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [ostack, i64, ['ptr->i64', [alloca, 4096]]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]]
-                ],
-                [store, i64, ['i64->ptr', job], 16, 12],
-                [store, i64, ['i64->ptr', job], 24, ostack],
-                [store, i64, ['i64->ptr', job], 32, 0],
-                [store, i64, ['i64->ptr', job], 40, 0],
-                [store, i64, ['i64->ptr', job], 48, 0],
-                ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                [
-                    'let',
-                    [[rc, i64, [load, i64, ['i64->ptr', job], 56]]],
-                    [
-                        'if',
-                        ['or', ['<', rc, 2], ['!=', [zext, i64, [load, i8, ['i64->ptr', ostack], 0]], 47]],
-                        [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                    ],
-                    [ret, [call, "rt_w1s_str_from_buf", ostack, ['-', rc, 1]]]
-                ]
-            ]
-        ]
+        xa_acr_dio_mk_stat_routine("rt_acr_io_sys_lstat", 10),
+        [routine, "rt_acr_io_sys_readlink", [[path, val]], '->', [val], ['call-void', "rt_w1s_chk_cap", 2], ['call-void', "rt_w1s_str_check_no_nul", path], ['let*', [[act, i64, [call, "rt_acr_current_actor"]], [po, i64, ['-', ['val->i64', path], 2]], [plen, i64, [load, i64, ['i64->ptr', po], 8]], [pstack, i64, ['ptr->i64', [alloca, 4096]]], [ostack, i64, ['ptr->i64', [alloca, 4096]]], [job, i64, ['ptr->i64', [alloca, 128]]]], (['let-mv'] ++ [[[pbuf, i64], [pcap, i64]]] ++ [[call, "rt_acr_dio_detach_cstr", ['+', po, 16], plen, pstack]] ++ [['if', ['==', pbuf, 0], [ret, [nil]]]] ++ xa_acr_dio_job_init([[16, 11], [24, pbuf], [32, ostack], [40, 0], [48, 0]], nil) ++ [['call-void', "rt_acr_dio_submit_and_wait", act, job]] ++ [['call-void', "rt_acr_dio_free_buf", pbuf, pcap]] ++ [['let', [[rc, i64, [load, i64, ['i64->ptr', job], 56]]], ['if', ['or', ['<', rc, 0], ['>=', rc, 4096]], [ret, [nil]]], [ret, [call, "rt_w1s_str_from_buf", ostack, rc]]]])]],
+        [routine, "rt_acr_io_sys_getcwd", nil, '->', [val], ['call-void', "rt_w1s_chk_cap", 2], (['let*'] ++ [[[act, i64, [call, "rt_acr_current_actor"]], [ostack, i64, ['ptr->i64', [alloca, 4096]]], [job, i64, ['ptr->i64', [alloca, 128]]]]] ++ xa_acr_dio_job_init([[16, 12], [24, ostack], [32, 0], [40, 0], [48, 0]], nil) ++ [['call-void', "rt_acr_dio_submit_and_wait", act, job]] ++ [['let', [[rc, i64, [load, i64, ['i64->ptr', job], 56]]], ['if', ['or', ['<', rc, 2], ['!=', [zext, i64, [load, i8, ['i64->ptr', ostack], 0]], 47]], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]], [ret, [call, "rt_w1s_str_from_buf", ostack, ['-', rc, 1]]]]])]
     ].
 
 %% Emit the readdir wrapper that unpacks names on the actor heap.
@@ -1847,53 +1300,35 @@ xa_acr_dio_expected_sigs() ->
         ["rt_acr_io_fd_fsync_dir", ["val"], ["val"]]
     ].
 
+%% Insert each `(stem . arity)` dirty I/O builtin closure mapping into `m`.
+% local
+xa_acr_dio_put_bclos(Specs, M) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> M;
+        false ->
+            Sp = al_car(Specs),
+            S = al_car(Sp),
+            xa_acr_dio_put_bclos(
+                al_cdr(Specs),
+                xa_sb_put(("__acr_b_" ++ S), [("rt_acr_io_" ++ S), ("rt_acr_clo_io_" ++ S), al_cdr(Sp)], M)
+            )
+    end.
+
 %% Extend fn-lbl-map with first-class ACR dirty I/O builtin closure mappings.
 xa_acr_dio_bclo_fn_lbls(FnLblMap) ->
-    _Th1 = FnLblMap,
-    _Th2 = xa_sb_put("__acr_b_read_file", ["rt_acr_io_read_file", "rt_acr_clo_io_read_file", 1], _Th1),
-    _Th3 = xa_sb_put("__acr_b_write_file", ["rt_acr_io_write_file", "rt_acr_clo_io_write_file", 2], _Th2),
-    _Th4 = xa_sb_put("__acr_b_append_file", ["rt_acr_io_append_file", "rt_acr_clo_io_append_file", 2], _Th3),
-    _Th5 = xa_sb_put(
-        "__acr_b_bytes_write_file",
-        ["rt_acr_io_bytes_write_file", "rt_acr_clo_io_bytes_write_file", 3],
-        _Th4
-    ),
-    _Th6 = xa_sb_put("__acr_b_sys_stat", ["rt_acr_io_sys_stat", "rt_acr_clo_io_sys_stat", 1], _Th5),
-    _Th7 = xa_sb_put("__acr_b_sys_mkdir", ["rt_acr_io_sys_mkdir", "rt_acr_clo_io_sys_mkdir", 1], _Th6),
-    _Th8 = xa_sb_put("__acr_b_sys_rename", ["rt_acr_io_sys_rename", "rt_acr_clo_io_sys_rename", 2], _Th7),
-    _Th9 = xa_sb_put("__acr_b_sys_unlink", ["rt_acr_io_sys_unlink", "rt_acr_clo_io_sys_unlink", 1], _Th8),
-    _Th10 = xa_sb_put("__acr_b_read_line", ["rt_acr_io_read_line", "rt_acr_clo_io_read_line", 0], _Th9),
-    _Th11 = xa_sb_put("__acr_b_sys_exec", ["rt_acr_io_sys_exec", "rt_acr_clo_io_sys_exec", 2], _Th10),
-    _Th12 = xa_sb_put("__acr_b_proc_spawn", ["rt_acr_io_proc_spawn", "rt_acr_clo_io_proc_spawn", 1], _Th11),
-    _Th13 = xa_sb_put("__acr_b_proc_write", ["rt_acr_io_proc_write", "rt_acr_clo_io_proc_write", 2], _Th12),
-    _Th14 = xa_sb_put(
-        "__acr_b_proc_read_line",
-        ["rt_acr_io_proc_read_line", "rt_acr_clo_io_proc_read_line", 1],
-        _Th13
-    ),
-    _Th15 = xa_sb_put("__acr_b_proc_wait", ["rt_acr_io_proc_wait", "rt_acr_clo_io_proc_wait", 1], _Th14),
-    _Th16 = xa_sb_put("__acr_b_sys_lstat", ["rt_acr_io_sys_lstat", "rt_acr_clo_io_sys_lstat", 1], _Th15),
-    _Th17 = xa_sb_put(
-        "__acr_b_sys_readlink",
-        ["rt_acr_io_sys_readlink", "rt_acr_clo_io_sys_readlink", 1],
-        _Th16
-    ),
-    _Th18 = xa_sb_put("__acr_b_sys_getcwd", ["rt_acr_io_sys_getcwd", "rt_acr_clo_io_sys_getcwd", 0], _Th17),
-    _Th19 = xa_sb_put("__acr_b_sys_readdir", ["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1], _Th18),
-    _Th20 = xa_sb_put(
-        "__acr_b_shm_ring_call",
-        ["rt_acr_io_shm_ring_call", "rt_acr_clo_io_shm_ring_call", 3],
-        _Th19
-    ),
-    _Th21 = xa_sb_put("__acr_b_fd_flock", ["rt_acr_io_fd_flock", "rt_acr_clo_io_fd_flock", 2], _Th20),
-    _Th22 = xa_sb_put(
-        "__acr_b_fd_fdatasync",
-        ["rt_acr_io_fd_fdatasync", "rt_acr_clo_io_fd_fdatasync", 1],
-        _Th21
-    ),
-    xa_sb_put(
-        "__acr_b_fd_fsync_dir",
-        ["rt_acr_io_fd_fsync_dir", "rt_acr_clo_io_fd_fsync_dir", 1],
-        _Th22
-    ).
+    xa_acr_dio_put_bclos(xa_acr_dio_bclo_specs(), FnLblMap).
+
+%% Alien semantics helpers
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
 
