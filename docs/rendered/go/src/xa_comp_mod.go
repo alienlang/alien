@@ -3002,76 +3002,10 @@ func xaAirM4bSafeTailBiP(nm string, rtM any) bool {
 				rtn := nth(2, bi)
 				return alOr(xaBeX64PeepRtSvP(rtn), func() any { return alHas(rtM, rtn) })
 			}())) ||
-		alEqual(nm, "cons") ||
-		alEqual(nm, "car") ||
-		alEqual(nm, "cdr") ||
-		alEqual(nm, "list") ||
-		alEqual(nm, "vec") ||
-		alEqual(nm, "null") ||
-		alEqual(nm, "not") ||
-		alEqual(nm, "eq") ||
-		alEqual(nm, "equal") ||
-		alEqual(nm, "error") ||
-		alEqual(nm, "+") ||
-		alEqual(nm, "-") ||
-		alEqual(nm, "*") ||
-		alEqual(nm, "/") ||
-		alEqual(nm, "mod") ||
-		alEqual(nm, "=") ||
-		alEqual(nm, "<") ||
-		alEqual(nm, ">") ||
-		alEqual(nm, "<=") ||
-		alEqual(nm, ">=") ||
-		alEqual(nm, "fx+") ||
-		alEqual(nm, "fx-") ||
-		alEqual(nm, "fx*") ||
-		alEqual(nm, "fx/") ||
-		alEqual(nm, "fxmod") ||
-		alEqual(nm, "fx=") ||
-		alEqual(nm, "fx<") ||
-		alEqual(nm, "fx>") ||
-		alEqual(nm, "fx<=") ||
-		alEqual(nm, "fx>=") ||
-		alEqual(nm, "f64") ||
-		alEqual(nm, "f64+") ||
-		alEqual(nm, "f64-") ||
-		alEqual(nm, "f64*") ||
-		alEqual(nm, "f64/") ||
-		alEqual(nm, "f64=") ||
-		alEqual(nm, "f64<") ||
-		alEqual(nm, "f64>") ||
-		alEqual(nm, "f64<=") ||
-		alEqual(nm, "f64>=") ||
-		alEqual(nm, "f64p") ||
-		alEqual(nm, "pairp") ||
-		alEqual(nm, "symbolp") ||
-		alEqual(nm, "stringp") ||
-		alEqual(nm, "numberp") ||
-		alEqual(nm, "vecp") ||
-		alEqual(nm, "int") ||
-		alEqual(nm, "str") ||
-		alEqual(nm, "sym") ||
-		alEqual(nm, "sub") ||
-		alEqual(nm, "cat") ||
-		alEqual(nm, "len") ||
-		alEqual(nm, "at") ||
-		alEqual(nm, "put") ||
-		alEqual(nm, "get") ||
-		alEqual(nm, "has") ||
-		alEqual(nm, "nth") ||
-		alEqual(nm, "reverse") ||
-		alEqual(nm, "string-join") ||
-		alEqual(nm, "string-append") ||
-		alEqual(nm, "string-ref") ||
-		alEqual(nm, "char-code-at") ||
-		alEqual(nm, "vec-ref") ||
-		alEqual(nm, "vec-len") ||
-		alEqual(nm, "vec-set") ||
-		alEqual(nm, "i64-vec-ref") ||
-		alEqual(nm, "i32-vec-ref") ||
-		alEqual(nm, "u8-vec-ref") ||
-		alEqual(nm, "f64-vec-ref") ||
-		alEqual(nm, "f32-vec-ref"))
+		(xaKvCode(
+			nm,
+			" cons:1 car:1 cdr:1 list:1 vec:1 null:1 not:1 eq:1 equal:1 error:1 +:1 -:1 *:1 /:1 mod:1 =:1 <:1 >:1 <=:1 >=:1 fx+:1 fx-:1 fx*:1 fx/:1 fxmod:1 fx=:1 fx<:1 fx>:1 fx<=:1 fx>=:1 f64:1 f64+:1 f64-:1 f64*:1 f64/:1 f64=:1 f64<:1 f64>:1 f64<=:1 f64>=:1 f64p:1 pairp:1 symbolp:1 stringp:1 numberp:1 vecp:1 int:1 str:1 sym:1 sub:1 cat:1 len:1 at:1 put:1 get:1 has:1 nth:1 reverse:1 string-join:1 string-append:1 string-ref:1 char-code-at:1 vec-ref:1 vec-len:1 vec-set:1 i64-vec-ref:1 i32-vec-ref:1 u8-vec-ref:1 f64-vec-ref:1 f32-vec-ref:1 ",
+		) > 0))
 }
 
 // Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.

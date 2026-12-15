@@ -1393,125 +1393,64 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
 [[nodiscard]] AlVal xa_air_rt_sys_pal_name(auto sname) {
-  if (al_equal(sname, "mmap")) {
-    return "rt_pal_sys_mmap";
-  } else if (al_equal(sname, "munmap")) {
-    return "rt_pal_munmap";
-  } else if (al_equal(sname, "mprotect")) {
-    return "rt_pal_mprotect";
-  } else if (al_equal(sname, "madvise")) {
-    return "rt_pal_madvise";
-  } else if (al_equal(sname, "close")) {
-    return "rt_pal_close";
-  } else if (al_equal(sname, "read")) {
-    return "rt_pal_read";
-  } else if (al_equal(sname, "write")) {
-    return "rt_pal_write";
-  } else if (al_equal(sname, "openat")) {
-    return "rt_pal_sys_openat";
-  } else if (al_equal(sname, "exit_group")) {
-    return "rt_pal_exit";
-  } else if (al_equal(sname, "sched_yield")) {
-    return "rt_pal_sched_yield";
-  } else if (al_equal(sname, "gettid")) {
-    return "rt_pal_tid";
-  } else if (al_equal(sname, "getrandom")) {
-    return "rt_pal_sys_getrandom";
-  } else if (al_equal(sname, "clock_gettime")) {
-    return "rt_pal_sys_clock_gettime";
-  } else if (al_equal(sname, "nanosleep")) {
-    return "rt_pal_sys_nanosleep";
-  } else if (al_equal(sname, "futex")) {
-    return "rt_pal_sys_futex";
-  } else if (al_equal(sname, "fcntl")) {
-    return "rt_pal_sys_fcntl";
-  } else if (al_equal(sname, "socket")) {
-    return "rt_pal_socket";
-  } else if (al_equal(sname, "bind")) {
-    return "rt_pal_bind";
-  } else if (al_equal(sname, "listen")) {
-    return "rt_pal_listen";
-  } else if (al_equal(sname, "accept4")) {
-    return "rt_pal_sys_accept4";
-  } else if (al_equal(sname, "connect")) {
-    return "rt_pal_connect";
-  } else if (al_equal(sname, "sendto")) {
-    return "rt_pal_sendto";
-  } else if (al_equal(sname, "recvfrom")) {
-    return "rt_pal_recvfrom";
-  } else if (al_equal(sname, "setsockopt")) {
-    return "rt_pal_setsockopt";
-  } else if (al_equal(sname, "shutdown")) {
-    return "rt_pal_shutdown";
-  } else if (al_equal(sname, "ppoll")) {
-    return "rt_pal_sys_ppoll";
-  } else if (al_equal(sname, "pipe2")) {
-    return "rt_pal_sys_pipe2";
-  } else if (al_equal(sname, "mkdirat")) {
-    return "rt_pal_sys_mkdirat";
-  } else if (al_equal(sname, "unlinkat")) {
-    return "rt_pal_sys_unlinkat";
-  } else if (al_equal(sname, "renameat")) {
-    return "rt_pal_sys_renameat";
-  } else if (al_equal(sname, "readlinkat")) {
-    return "rt_pal_sys_readlinkat";
-  } else if (al_equal(sname, "getcwd")) {
-    return "rt_pal_getcwd";
-  } else if (al_equal(sname, "fchmod")) {
-    return "rt_pal_sys_fchmod";
-  } else if (al_equal(sname, "fchmodat")) {
-    return "rt_pal_sys_fchmodat";
-  } else if (al_equal(sname, "wait4")) {
-    return "rt_pal_sys_wait4";
-  } else if (al_equal(sname, "kill")) {
-    return "rt_pal_sys_kill";
-  } else if (al_equal(sname, "dup3")) {
-    return "rt_pal_sys_dup3";
-  } else if (al_equal(sname, "ioctl")) {
-    return "rt_pal_sys_ioctl";
-  } else if (al_equal(sname, "rt_sigaction")) {
-    return "rt_pal_sys_sigaction";
-  } else if (al_equal(sname, "prlimit64")) {
-    return "rt_pal_sys_prlimit64";
-  } else if (al_equal(sname, "getrlimit")) {
-    return "rt_pal_sys_getrlimit";
-  } else if (al_equal(sname, "prctl")) {
-    return "rt_pal_sys_enosys5";
-  } else if (al_equal(sname, "seccomp")) {
-    return "rt_pal_sys_enosys3";
-  } else if (al_equal(sname, "close_range")) {
-    return "rt_pal_sys_enosys3";
-  } else if (al_equal(sname, "clone")) {
-    return "rt_pal_sys_enosys5";
-  } else if (al_equal(sname, "execve")) {
-    return "rt_pal_sys_enosys3";
-  } else if (al_equal(sname, "statx")) {
-    return "rt_pal_sys_statx";
-  } else if (al_equal(sname, "newfstatat")) {
-    return "rt_pal_sys_fstatat";
-  } else if (al_equal(sname, "getdents64")) {
-    return "rt_pal_sys_enosys3";
-  } else if (al_equal(sname, "pread64")) {
-    return "rt_pal_sys_enosys4";
-  } else if (al_equal(sname, "pwrite64")) {
-    return "rt_pal_sys_enosys4";
-  } else if (al_equal(sname, "fdatasync")) {
-    return "rt_pal_sys_enosys1";
-  } else if (al_equal(sname, "ftruncate")) {
-    return "rt_pal_sys_enosys2";
-  } else if (al_equal(sname, "fallocate")) {
-    return "rt_pal_sys_enosys4";
-  } else if (al_equal(sname, "fsync")) {
-    return "rt_pal_sys_enosys1";
-  } else if (al_equal(sname, "flock")) {
-    return "rt_pal_sys_enosys2";
-  } else if (al_equal(sname, "io_uring_setup")) {
-    return "rt_pal_sys_enosys2";
-  } else if (al_equal(sname, "io_uring_enter")) {
-    return "rt_pal_sys_enosys6";
-  } else {
-    return "rt_pal_sys_enosys0";
+  const auto xar_case_k = xa_kv_code(
+    sname,
+    " mmap:s munmap:p mprotect:p madvise:p close:p read:p write:p openat:s exit_group:e sched_yield:p gettid:t getrandom:s clock_gettime:s nanosleep:s futex:s fcntl:s socket:p bind:p listen:p accept4:s connect:p sendto:p recvfrom:p setsockopt:p shutdown:p ppoll:s pipe2:s mkdirat:s unlinkat:s renameat:s readlinkat:s getcwd:p fchmod:s fchmodat:s wait4:s kill:s dup3:s ioctl:s rt_sigaction:a prlimit64:s getrlimit:s prctl:5 seccomp:3 close_range:3 clone:5 execve:3 statx:s newfstatat:f getdents64:3 pread64:4 pwrite64:4 fdatasync:1 ftruncate:2 fallocate:4 fsync:1 flock:2 io_uring_setup:2 io_uring_enter:6 "
+  );
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{112}:
+      {
+        return al_cat("rt_pal_", sname);
+      }
+      case int64_t{115}:
+      {
+        return al_cat("rt_pal_sys_", sname);
+      }
+      case int64_t{49}:
+      {
+        return "rt_pal_sys_enosys1";
+      }
+      case int64_t{50}:
+      {
+        return "rt_pal_sys_enosys2";
+      }
+      case int64_t{51}:
+      {
+        return "rt_pal_sys_enosys3";
+      }
+      case int64_t{52}:
+      {
+        return "rt_pal_sys_enosys4";
+      }
+      case int64_t{53}:
+      {
+        return "rt_pal_sys_enosys5";
+      }
+      case int64_t{54}:
+      {
+        return "rt_pal_sys_enosys6";
+      }
+      case int64_t{101}:
+      {
+        return "rt_pal_exit";
+      }
+      case int64_t{116}:
+      {
+        return "rt_pal_tid";
+      }
+      case int64_t{97}:
+      {
+        return "rt_pal_sys_sigaction";
+      }
+      case int64_t{102}:
+      {
+        return "rt_pal_sys_fstatat";
+      }
+      default: break;
+    }
   }
+  return "rt_pal_sys_enosys0";
 }
 
 /// Searches (impl ...) arms for the exact key string and returns its body list or nil.

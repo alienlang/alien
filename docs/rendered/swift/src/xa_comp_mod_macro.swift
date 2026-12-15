@@ -216,67 +216,15 @@ func xaUmacCapSpecP(_ x: Any?) -> Any? {
 
 /// Predicate identifying core special forms, keywords, and internal prefixes that a user `defmacro` is forbidden to redefine.
 func xaUmacReservedP(_ hn: Any?) -> Any? {
-    return (hn == "nil" ||
-        hn == "t" ||
-        hn == "quote" ||
-        hn == "quasiquote" ||
-        hn == "dyn" ||
-        hn == "pack-dyn" ||
-        hn == "unquote" ||
-        hn == "unquote-splicing" ||
-        hn == "if" ||
-        hn == "cond" ||
-        hn == "case" ||
-        hn == "match" ||
-        hn == "recv-match" ||
-        hn == "let" ||
-        hn == "let*" ||
-        hn == "par-let" ||
-        hn == "mv-let" ||
-        hn == "bind" ||
-        hn == "lambda" ||
-        hn == "progn" ||
-        hn == "and" ||
-        hn == "or" ||
-        hn == "def" ||
-        hn == "defun" ||
-        hn == "def-" ||
-        hn == "defun-local" ||
-        hn == "defmacro" ||
-        hn == "struct" ||
-        hn == "defstruct" ||
-        hn == "data" ||
-        hn == "type" ||
-        hn == "trait" ||
-        hn == "impl" ||
-        hn == "module" ||
-        hn == "import" ||
-        hn == "export" ||
-        hn == "law" ||
-        hn == "bidi-law" ||
-        hn == "verify-theorem" ||
-        hn == "requires" ||
-        hn == "ensures" ||
-        hn == "decreases" ||
-        hn == "setq" ||
-        hn == "defvar" ||
-        hn == "while" ||
-        hn == "with-arena" ||
-        hn == "catch-return" ||
-        hn == "return-val" ||
-        hn == "values" ||
-        hn == "future" ||
-        hn == "map" ||
-        hn == "->>" ||
-        hn == "if-some" ||
-        hn == "when-some" ||
-        hn == "if-match" ||
-        hn == "when-match" ||
-        hn == "newtype" ||
-        (Int64(hn.count) >= 5 && sub(hn, 0, 5) == "__xa_") ||
-        (Int64(hn.count) >= 6 && sub(hn, 0, 6) == "__xam_") ||
-        (Int64(hn.count) >= 7 && sub(hn, 0, 7) == "xa-std-") ||
-        (Int64(hn.count) >= 8 && sub(hn, 0, 8) == "xa-pvec-"))
+    return (xaKvCode(
+            hn,
+            " nil:1 t:1 quote:1 quasiquote:1 dyn:1 pack-dyn:1 unquote:1 unquote-splicing:1 if:1 cond:1 case:1 match:1 recv-match:1 let:1 let*:1 par-let:1 mv-let:1 bind:1 lambda:1 progn:1 and:1 or:1 def:1 defun:1 def-:1 defun-local:1 defmacro:1 struct:1 defstruct:1 data:1 type:1 trait:1 impl:1 module:1 import:1 export:1 law:1 bidi-law:1 verify-theorem:1 requires:1 ensures:1 decreases:1 setq:1 defvar:1 while:1 with-arena:1 catch-return:1 return-val:1 values:1 future:1 map:1 ->>:1 if-some:1 when-some:1 if-match:1 when-match:1 newtype:1 "
+        ) > 0 ||
+        (stringp(hn) &&
+            ((stringEqAt(hn, 0, "__xa_")) != nil ||
+                (stringEqAt(hn, 0, "__xam_")) != nil ||
+                (stringEqAt(hn, 0, "xa-std-")) != nil ||
+                (stringEqAt(hn, 0, "xa-pvec-")) != nil)))
 }
 
 /// Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names.
