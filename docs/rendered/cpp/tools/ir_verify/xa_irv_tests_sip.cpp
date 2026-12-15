@@ -891,6 +891,46 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
         )
       )
     ),
+    al_list(
+      "str-eq-pos-arity2-rdx-clob",
+      true,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_streq_p1",
+            int64_t{0},
+            int64_t{80},
+            true,
+            al_list(
+              al_list(int64_t{0}, "xfn_streq_p1"),
+              al_list(int64_t{18}, int64_t{5}),
+              al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+              al_list(int64_t{20}, int64_t{0}),
+              al_list(int64_t{9}, "xfn_streq_p1h"),
+              al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+              al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+              al_list(int64_t{9}, "rt_b_str_eq"),
+              al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+              al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+              al_list(int64_t{19}, int64_t{5}),
+              al_list(int64_t{21})
+            )
+          ),
+          al_list(
+            "xfn_streq_p1h",
+            int64_t{0},
+            int64_t{80},
+            true,
+            al_list(
+              al_list(int64_t{0}, "xfn_streq_p1h"),
+              al_list(int64_t{70}, int64_t{2}, int64_t{0}),
+              al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+              al_list(int64_t{21})
+            )
+          )
+        )
+      )
+    ),
   };
 }
 
@@ -1353,6 +1393,68 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       ),
       "R1 violation: raw/uninit value live in GC-root slot"
     ),
+    al_list(
+      "str-eq-neg-rsi-clob",
+      true,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_streq_n1",
+            int64_t{0},
+            int64_t{80},
+            true,
+            al_list(
+              al_list(int64_t{0}, "xfn_streq_n1"),
+              al_list(int64_t{18}, int64_t{5}),
+              al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+              al_list(int64_t{20}, int64_t{0}),
+              al_list(int64_t{9}, "xfn_streq_n1h"),
+              al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+              al_list(int64_t{9}, "rt_b_str_eq"),
+              al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+              al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+              al_list(int64_t{19}, int64_t{5}),
+              al_list(int64_t{21})
+            )
+          ),
+          al_list(
+            "xfn_streq_n1h",
+            int64_t{0},
+            int64_t{80},
+            true,
+            al_list(
+              al_list(int64_t{0}, "xfn_streq_n1h"),
+              al_list(int64_t{70}, int64_t{6}, int64_t{0}),
+              al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+              al_list(int64_t{21})
+            )
+          )
+        )
+      ),
+      "call-clobbered register passed in rsi to rt_b_str_eq"
+    ),
+    al_list(
+      "str-eq-neg-rdi-raw",
+      true,
+      xav_pol_dump(
+        "xfn_streq_n2",
+        int64_t{0},
+        al_list(
+          al_list(int64_t{0}, "xfn_streq_n2"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{2}),
+          al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_str_eq"),
+          al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21})
+        )
+      ),
+      "raw/unboxed value passed in rdi to rt_b_str_eq"
+    ),
   };
 }
 
@@ -1413,8 +1515,10 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
     (xav_amir_rt_arity("rt_fma_soft_v4f32") == int64_t{1}) &&
     (xav_amir_rt_arity("rt_f16_narrow_v") == int64_t{1}) &&
     (xav_amir_rt_arity("rt_f16_widen_v") == int64_t{2}) &&
+    (xav_amir_rt_arity("rt_b_str_eq") == int64_t{2}) &&
     (xav_amir_rt_use_mask("rt_fma_soft_v2f64") == int64_t{128}) &&
-    (xav_amir_rt_use_mask("rt_f16_widen_v") == int64_t{192}))) {
+    (xav_amir_rt_use_mask("rt_f16_widen_v") == int64_t{192}) &&
+    (xav_amir_rt_use_mask("rt_b_str_eq") == int64_t{192}))) {
     return std::make_tuple(nullptr, "vscr unit failed: vector scratch helper arity/use-mask mismatch");
   } else if (!(al_truthy(xav_str_contains_p(
     unf_err,

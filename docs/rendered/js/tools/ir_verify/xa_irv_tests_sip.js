@@ -522,6 +522,35 @@ function xavPolPosVscrExtCases() {
           [21n]
         ]
       )
+    ],
+    [
+      "str-eq-pos-arity2-rdx-clob",
+      true,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_streq_p1",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_streq_p1"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [9n, "xfn_streq_p1h"],
+              [4n, 7n, 7n],
+              [4n, 6n, 7n],
+              [9n, "rt_b_str_eq"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          ["xfn_streq_p1h", 0n, 80n, true, [[0n, "xfn_streq_p1h"], [70n, 2n, 0n], [4n, 0n, 7n], [21n]]]
+        ]
+      )
     ]
   ];
 }
@@ -976,6 +1005,57 @@ function xavPolNegVscrExtCases() {
         ]
       ),
       "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
+      "str-eq-neg-rsi-clob",
+      true,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_streq_n1",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_streq_n1"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [9n, "xfn_streq_n1h"],
+              [4n, 7n, 7n],
+              [9n, "rt_b_str_eq"],
+              [4n, 0n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          ["xfn_streq_n1h", 0n, 80n, true, [[0n, "xfn_streq_n1h"], [70n, 6n, 0n], [4n, 0n, 7n], [21n]]]
+        ]
+      ),
+      "call-clobbered register passed in rsi to rt_b_str_eq"
+    ],
+    [
+      "str-eq-neg-rdi-raw",
+      true,
+      xavPolDump(
+        "xfn_streq_n2",
+        0n,
+        [
+          [0n, "xfn_streq_n2"],
+          [18n, 5n],
+          [1n, 5n, 4n],
+          [20n, 0n],
+          [4n, 7n, 2n],
+          [4n, 6n, 7n],
+          [9n, "rt_b_str_eq"],
+          [4n, 0n, 7n],
+          [1n, 4n, 5n],
+          [19n, 5n],
+          [21n]
+        ]
+      ),
+      "raw/unboxed value passed in rdi to rt_b_str_eq"
     ]
   ];
 }
@@ -1027,8 +1107,10 @@ function xavRunVscrUnitTests() {
     (xavAmirRtArity("rt_fma_soft_v4f32") === 1n) &&
     (xavAmirRtArity("rt_f16_narrow_v") === 1n) &&
     (xavAmirRtArity("rt_f16_widen_v") === 2n) &&
+    (xavAmirRtArity("rt_b_str_eq") === 2n) &&
     (xavAmirRtUseMask("rt_fma_soft_v2f64") === 128n) &&
-    (xavAmirRtUseMask("rt_f16_widen_v") === 192n)))) {
+    (xavAmirRtUseMask("rt_f16_widen_v") === 192n) &&
+    (xavAmirRtUseMask("rt_b_str_eq") === 192n)))) {
     return [null, "vscr unit failed: vector scratch helper arity/use-mask mismatch"];
   } else if ((!(al_truthy(xavStrContainsP(unfErr, "unframed vector scratch buffer overlaps saved rbp/caller frame"))))) {
     return [null, ("vscr unit failed: unframed end overlap check missed: " + unfErr)];
