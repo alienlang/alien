@@ -4500,10 +4500,11 @@ func xavAmirArityNeed(_ m: Int64) -> Int64 {
 /// allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
 /// slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
 /// (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
-/// in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
-/// call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
-/// address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
-/// define (but in Tier A another unit's export) fail closed.
+/// in rsi must be a non-negative same-block constant covering them (`-1` is the variadic sentinel in `rt_call_clo`,
+/// which skips the fixed-arity check and passes raw `argc`/`argv` in `rdi`/`rsi`): a guarded closure call trusts the
+/// arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry address is
+/// xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not define (but
+/// in Tier A another unit's export) fail closed.
 private func xavAmirAllocCloErr(_ st: XaiAmirSt, _ imap: XaiInstVec, _ idx: Int64, _ rtTbls: Any) -> String {
     if !(xavCfiHasP(st[14], 32, 7)) {
         return ""
@@ -4521,14 +4522,15 @@ private func xavAmirAllocCloErr(_ st: XaiAmirSt, _ imap: XaiInstVec, _ idx: Int6
             }
         }())
         let need = ((stringp(lbl) && (amap.index(forKey: lbl) != nil)) ? xavAmirArityNeed(amap[lbl]) : 0)
-        let arity = (need > 0 ? xavAmirConstSrc(imap, idx - 1, 6, 64) : 0)
+        let arity = xavAmirConstSrc(imap, idx - 1, 6, 64)
         let nenv = (k > 0 ? xavAmirConstSrc(imap, idx - 1, 2, 64) : 0)
         if !stringp(lbl) {
             return "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry"
         } else if (!(amap.index(forKey: lbl) != nil) &&
             (xavRtStrictUnprivP(rtTbls) || xavAmirFnSameUnitP(lbl) != nil)) {
             return "rt_alloc_clo of " + lbl + ", a closure body this dump does not define (its captured slots are unknown)"
-        } else if (need > 0 && (!(fixnump(arity) != nil) || (arity >= 0 && arity < need))) {
+        } else if ((need > 0 && (!(fixnump(arity) != nil) || arity < need)) ||
+            (fixnump(arity) != nil && arity < 0)) {
             return "rt_alloc_clo of " + lbl + " declares arity " + ((fixnump(arity) != nil ? String(arity) : "<no same-block constant>")) + " in rsi, but its body reads " + String(need) + " argument registers"
         } else if k == 0 {
             return ""

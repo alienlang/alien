@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 19 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 20 fns, 0 structs | 0 effectful]
 
 /// Negative suite group 32, suite entries 518-540 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
@@ -6256,7 +6256,125 @@ fn xav_air_neg_vpack_cases() -> Vec<Val> {
     ]
 }
 
-/// Expected rejection reasons for `xav-air-neg-soundness-cases` and `xav-air-neg-vpack-cases`.
+/// Negative x86-64 MIR cases sealing negative/variadic `rt_alloc_clo` arity bypasses (`-1`) and unguarded FMA3 opcodes.
+// local
+fn xav_air_neg_clo_fpx_cases() -> Vec<Val> {
+    vec![
+        cons(
+            "air-mir-neg-alloc-clo-arity-neg1",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_clo_n1_body",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![0, "xfn_clo_n1_body"],
+                            vec![1, 0, 7],
+                            vec![23, 0, 6],
+                            vec![23, 0, 2],
+                            vec![23, 0, 1],
+                            vec![23, 0, 8],
+                            vec![23, 0, 9],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_clo_n1_main",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![0, "xfn_clo_n1_main"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 16],
+                            vec![15, 7, "xfn_clo_n1_body"],
+                            vec![4, 6, -1],
+                            vec![4, 2, 0],
+                            vec![4, 1, 7],
+                            vec![9, "rt_alloc_clo"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-alloc-clo-arity-neg1-zero",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec!["xfn_clo_n2_body", 0, 32, true, vec![vec![0, "xfn_clo_n2_body"], vec![4, 0, 7], vec![21]]],
+                    vec![
+                        "xfn_clo_n2_main",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![0, "xfn_clo_n2_main"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 16],
+                            vec![15, 7, "xfn_clo_n2_body"],
+                            vec![4, 6, -1],
+                            vec![4, 2, 0],
+                            vec![4, 1, 7],
+                            vec![9, "rt_alloc_clo"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-fpx-vfmadd231pd-110",
+            "xfn_fpx_n1",
+            0,
+            true,
+            vec![0, "xfn_fpx_n1"],
+            vec![110, 0, 1, 2],
+            vec![4, 0, 7],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-fpx-vfmadd231sd-161",
+            "xfn_fpx_n2",
+            0,
+            true,
+            vec![0, "xfn_fpx_n2"],
+            vec![161, 0, 1, 2],
+            vec![4, 0, 7],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-fpx-vfmadd213pd-175",
+            "xfn_fpx_n3",
+            0,
+            true,
+            vec![0, "xfn_fpx_n3"],
+            vec![175, 0, 1, 2],
+            vec![4, 0, 7],
+            vec![21]
+        )
+    ]
+}
+
+/// Expected rejection reasons for `xav-air-neg-soundness-cases`, `xav-air-neg-vpack-cases`, and `xav-air-neg-clo-fpx-cases`.
 pub fn xav_air_neg_expected_soundness() -> XaiStrPairList {
     vec![
         cons(
@@ -6324,7 +6442,27 @@ pub fn xav_air_neg_expected_soundness() -> XaiStrPairList {
             "air-neg-vpack-dst-mty-mismatch",
             "f/entry: v.pack needs one destination matching its (type T)"
         ),
-        cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))")
+        cons("air-neg-vpack-missing-lead-type", "f/entry: v.pack needs a leading (type (vec f64 2|4))"),
+        cons(
+            "air-mir-neg-alloc-clo-arity-neg1",
+            "xfn_clo_n1_main@9: rt_alloc_clo of xfn_clo_n1_body declares arity -1 in rsi, but its body reads 6 argument registers"
+        ),
+        cons(
+            "air-mir-neg-alloc-clo-arity-neg1-zero",
+            "xfn_clo_n2_main@9: rt_alloc_clo of xfn_clo_n2_body declares arity -1 in rsi, but its body reads 0 argument registers"
+        ),
+        cons(
+            "air-mir-neg-fpx-vfmadd231pd-110",
+            "xfn_fpx_n1@1: numeric SIMD opcode 110 requires proven rt_has_avx2_fma guard"
+        ),
+        cons(
+            "air-mir-neg-fpx-vfmadd231sd-161",
+            "xfn_fpx_n2@1: numeric SIMD opcode 161 requires proven rt_has_avx2_fma guard"
+        ),
+        cons(
+            "air-mir-neg-fpx-vfmadd213pd-175",
+            "xfn_fpx_n3@1: numeric SIMD opcode 175 requires proven rt_has_avx2_fma guard"
+        )
     ]
 }
 
@@ -6396,6 +6534,7 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_neg_u64_cases(),
             xav_air_neg_soundness_cases(),
             xav_air_neg_vpack_cases(),
+            xav_air_neg_clo_fpx_cases(),
             xav_air_neg_leaf_cases(),
             xav_air_neg_nilm_cases()
         ],

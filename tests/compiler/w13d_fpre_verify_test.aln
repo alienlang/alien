@@ -26,6 +26,21 @@
        "       (h (bytes-sha512 \"hello\")))\n"
        "  (print (list (len c) (len h))))\n"))
 
+;; Exercise all 14 template-pinned media HW AVX2 leaves (`adler32-update`, `crc32-ieee-u8-vec`, byte-op, swizzle, PNG/VP8/JPEG/resample).
+(def- fixture-media-hw () -> str
+  (cat "(def run-media ()\n"
+       "  (let* ((u (u8-vec-make 64 1)) (u2 (u8-vec-make 64 2)) (u3 (u8-vec-make 256 3))\n"
+       "         (i32v (i32-vec-make 64 0)) (i64v (i64-vec-make 64 0)))\n"
+       "    (list (adler32-update 1 u 0 64) (crc32-ieee-u8-vec 0 u 0 64)\n"
+       "          (u8-vec-byte-op u 0 u 0 u2 0 64 0) (u8-vec-swizzle4 u 0 u2 0 16 1)\n"
+       "          (u8-vec-deinterleave u 0 16 u2 0 2 16) (u8-vec-interleave u 0 u2 0 16 2 16)\n"
+       "          (u8-vec-png-unfilter-row u 0 u 0 u2 0 1 4 64) (i32-vec-vp8l-xform i32v 0 i32v 0 0 16)\n"
+       "          (i32-vec-jpeg-idct8x8 i32v 0 8 i32v 0) (i64-vec-jpeg-fdct8x8 i64v 0 u 0 8 i64v i64v)\n"
+       "          (u8-vec-vp8-lpf u3 0 16 0 1 1) (u8-vec-macc-u8 u 0 u 0 u2 0 16 0)\n"
+       "          (u8-vec-resample-h i32v 0 u 0 i32v i32v i32v 16)\n"
+       "          (u8-vec-resample-v16 u 0 i32v 0 16 i32v i32v 16))))\n"
+       "(print (len (run-media)))\n"))
+
 ;; Exercise a dense 10-arm `(case n ...)` jump table alongside user `f64-fma` (R3 F2 regression fixture).
 (def- fixture-case-jtbl () -> str
   (cat "(def sel ((n i64)) -> i64 (case n (0 10) (1 21) (2 32) (3 43) (4 54) (5 65) (6 76) (7 87) (8 98) (9 19) (t 0)))\n"
@@ -465,15 +480,60 @@
          (accepts irv (list "--air-file" d2 "--image" e2) (cat "corpus " tag " (-O2) passes --image"))
          (check nil (cat "build corpus " tag " (-O2)") (at b2 2))))))
 
-;; Run the production-examples corpus check (`crypto_ct_verified`, `multicore_actors`, `tcp_actors`, `traits_demo`, AEAD/SHA-512).
+;; Find the first `xstr_*` data-obj whose payload `[base+16, base+sz)` contains the 8-byte word at `target-va`.
+(def- find-xstr-containing ((dobjs list) (target-va i64)) -> list
+  (cond
+    ((null dobjs) nil)
+    ((let* ((o (car dobjs)) (nm (nth 0 o)) (base (nth 1 o)) (sz (nth 2 o)))
+       (and (fx= (string-find nm "xstr_" 0) 0) (fx>= target-va (fx+ base 16)) (fx< target-va (fx+ base sz))))
+     (car dobjs))
+    (t (find-xstr-containing (cdr dobjs) target-va))))
+
+;; Find the first `xstr_*` data-obj referenced by any entry in `drefs`.
+(def- find-first-xstr-dref ((dobjs list) (drefs list)) -> list
+  (if (null drefs)
+    nil
+    (let ((hit (find-xstr-containing dobjs (nth 0 (car drefs)))))
+      (if (not (null hit)) hit (find-first-xstr-dref dobjs (cdr drefs))))))
+
+;; Verify forged/corrupted `xstr_*` objects (`HDR_STR` mismatch or out-of-range `slen`) are NOT excused by the string payload filter.
+(def- neg-forged-xstr ((irv str) (wd str) (exe str) (dump str)) -> i64 (!io !exec !fs)
+  (let* ((elf (read-file exe))
+         (parsed (car (parse-lisp (read-file dump))))
+         (rtv (cdr (nth 5 parsed)))
+         (dobjs (rtv-clause rtv 'data-objs))
+         (drefs (rtv-clause rtv 'drefs))
+         (data-off (bytes-u32-at elf 128))
+         (dv (fx+ 4194304 data-off))
+         (hit (find-first-xstr-dref dobjs drefs)))
+    (if (null hit)
+      (check nil "locate xstr_* literal payload dref in desktop_avx2_bce_parity" "no xstr_* dref found")
+      (let* ((foff (fx+ data-off (fx- (nth 1 hit) dv)))
+             (ehdr (cat wd "/bce_badhdr.elf"))
+             (elen (cat wd "/bce_badlen.elf"))
+             (b0 (bytes-byte (fxor (at elf foff) 1)))
+             (bl (bytes-u64 (nth 2 hit))))
+        (write-file ehdr (patch elf foff b0))
+        (write-file elen (patch elf (fx+ foff 8) bl))
+        (+ (rejects irv (list "--air-file" dump "--image" ehdr)
+             "forged xstr_* with corrupted HDR_STR rejected" "is not a decoded instruction boundary")
+           (rejects irv (list "--air-file" dump "--image" elen)
+             "forged xstr_* with out-of-range slen rejected" "is not a decoded instruction boundary"))))))
+
+;; Run the production-examples corpus check (`crypto_ct_verified`, `multicore_actors`, `tcp_actors`, `traits_demo`, AEAD/SHA-512, media HW, BCE parity).
 (def- corpus-check ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
-  (let ((aead-src (cat wd "/aead_sha512.aln")))
+  (let ((aead-src (cat wd "/aead_sha512.aln"))
+        (media-src (cat wd "/media_hw.aln")))
     (write-file aead-src (fixture-aead-sha512))
+    (write-file media-src (fixture-media-hw))
     (+ (verify-example-both comp irv wd "examples/crypto_ct_verified.aln" "crypto_ct_verified")
        (verify-example-both comp irv wd "examples/multicore_actors.aln" "multicore_actors")
        (verify-example-both comp irv wd "examples/tcp_actors.aln" "tcp_actors")
        (verify-example-both comp irv wd "examples/traits_demo.aln" "traits_demo")
-       (verify-example-both comp irv wd aead-src "aead_sha512"))))
+       (verify-example-both comp irv wd aead-src "aead_sha512")
+       (verify-example-both comp irv wd media-src "media_hw")
+       (verify-example-both comp irv wd "tests/regress/desktop_avx2_bce_parity.aln" "desktop_avx2_bce_parity")
+       (neg-forged-xstr irv wd (cat wd "/desktop_avx2_bce_parity_o2.elf") (cat wd "/desktop_avx2_bce_parity_o2.dump")))))
 
 ;; Build real linked ELFs + (rt-air-v1 ...) dumps and run the complete positive, negative, and corpus matrices.
 (def- suite ((wd str) (alien str) (comp str) (irv str)) -> i64 (!io !exec !fs)

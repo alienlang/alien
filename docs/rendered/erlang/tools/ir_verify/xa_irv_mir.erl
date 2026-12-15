@@ -1336,7 +1336,8 @@ xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls, S
             end
     end.
 
-%% True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof.
+%% True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+%% SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 % local
 % -spec xav_amir_has_fpx_op_p(list()) -> boolean().
 xav_amir_has_fpx_op_p(Insts) ->
@@ -1344,7 +1345,13 @@ xav_amir_has_fpx_op_p(Insts) ->
         true -> nil;
         false -> case al_truthy(begin
             Op = al_car(al_car(Insts)),
-            ((Op =:= 215) orelse
+            ((Op =:= 110) orelse
+                (Op =:= 125) orelse
+                (Op =:= 161) orelse
+                (Op =:= 162) orelse
+                (Op =:= 175) orelse
+                (Op =:= 176) orelse
+                (Op =:= 215) orelse
                 (Op =:= 216) orelse
                 (Op =:= 225) orelse
                 (Op =:= 226) orelse
@@ -1713,9 +1720,12 @@ xav_amir_fpx_wl(Wl, Iv, N, L2i, JtIdxs, States) ->
                         false -> case ((Op =:= 5) orelse (Op =:= 6)) of
                             true -> Ccs = xav_i1(Ins),
                             K_1 = xav_lbl_key(xav_i2(Ins)),
-                            Gbit = case (Cc0 > 0) of
-                                true -> al_wrap((1 bsl (al_wrap((Cc0 - 1)) band 63)));
-                                false -> 0
+                            Gbit = case (Cc0 =:= 4) of
+                                true -> 9;
+                                false -> case (Cc0 > 0) of
+                                    true -> al_wrap((1 bsl (al_wrap((Cc0 - 1)) band 63)));
+                                    false -> 0
+                                end
                             end,
                             StT = case ((Ccs =:= "ne") andalso (Gbit > 0)) of
                                 true -> al_vec([(al_at(St1, 0) bor Gbit), al_at(St1, 1), al_at(St1, 2), 0]);
@@ -1742,7 +1752,8 @@ xav_amir_fpx_wl(Wl, Iv, N, L2i, JtIdxs, States) ->
             end
     end.
 
-%% Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard.
+%% Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+%% and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 % local
 % -spec xav_amir_fpx_check_sites(list(), list(), integer(), integer(), string()) -> string() | nil.
 xav_amir_fpx_check_sites(Iv, States, I, N, FnName) ->
@@ -1750,7 +1761,14 @@ xav_amir_fpx_check_sites(Iv, States, I, N, FnName) ->
         true -> nil;
         false ->
             Op = al_car(al_at(Iv, I)),
-            Need = case ((Op =:= 215) orelse (Op =:= 216)) of
+            Need = case ((Op =:= 110) orelse
+                (Op =:= 125) orelse
+                (Op =:= 161) orelse
+                (Op =:= 162) orelse
+                (Op =:= 175) orelse
+                (Op =:= 176) orelse
+                (Op =:= 215) orelse
+                (Op =:= 216)) of
                 true -> 1;
                 false -> case ((Op =:= 225) orelse (Op =:= 226)) of
                     true -> 2;

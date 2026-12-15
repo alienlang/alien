@@ -1363,7 +1363,8 @@ def xav_amir_check_bounds_loop[V](insts: list[Any], idx: int, fn_name: str, loca
         else:
             return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, bopts)
 
-# True when `insts` contains any FMA3/F16C/SSE4.1/AVX-512VL+DQ opcode (`215`, `216`, `225`, `226`, `262`, `264`, `265`) requiring CPU feature guard proof.
+# True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
+# SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 # local
 def xav_amir_has_fpx_op_p(insts: list[Any]) -> bool:
     if (insts is None):
@@ -1371,14 +1372,32 @@ def xav_amir_has_fpx_op_p(insts: list[Any]) -> bool:
     elif al_truthy((
         lambda op:
             (
-                al_bool(al_num_eq(op, 215)) or
+                al_bool(al_num_eq(op, 110)) or
                 (
-                    al_bool(al_num_eq(op, 216)) or
+                    al_bool(al_num_eq(op, 125)) or
                     (
-                        al_bool(al_num_eq(op, 225)) or
+                        al_bool(al_num_eq(op, 161)) or
                         (
-                            al_bool(al_num_eq(op, 226)) or
-                            (al_bool(al_num_eq(op, 262)) or (al_bool(al_num_eq(op, 264)) or al_bool(al_num_eq(op, 265))))
+                            al_bool(al_num_eq(op, 162)) or
+                            (
+                                al_bool(al_num_eq(op, 175)) or
+                                (
+                                    al_bool(al_num_eq(op, 176)) or
+                                    (
+                                        al_bool(al_num_eq(op, 215)) or
+                                        (
+                                            al_bool(al_num_eq(op, 216)) or
+                                            (
+                                                al_bool(al_num_eq(op, 225)) or
+                                                (
+                                                    al_bool(al_num_eq(op, 226)) or
+                                                    (al_bool(al_num_eq(op, 262)) or (al_bool(al_num_eq(op, 264)) or al_bool(al_num_eq(op, 265))))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
                         )
                     )
                 )
@@ -1613,7 +1632,7 @@ def xav_amir_fpx_wl(wl: list[Any], iv: list[Any], n: int, l2i: dict[Any, Any], j
         elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
             ccs = xav_i1(ins)
             k = xav_lbl_key(xav_i2(ins))
-            gbit = (al_wrap((1 << (al_wrap((cc0 - 1)) & 63))) if (cc0 > 0) else 0)
+            gbit = (9 if al_num_eq(cc0, 4) else (al_wrap((1 << (al_wrap((cc0 - 1)) & 63))) if (cc0 > 0) else 0))
             st_t = (
                 [(al_at(st1, 0) | gbit), al_at(st1, 1), al_at(st1, 2), 0]
                 if (al_equal(ccs, "ne") and (gbit > 0))
@@ -1633,14 +1652,22 @@ def xav_amir_fpx_wl(wl: list[Any], iv: list[Any], n: int, l2i: dict[Any, Any], j
             r = xav_amir_fpx_prop(al_wrap((i + 1)), st1, states, rem)
             return xav_amir_fpx_wl(tail(r), iv, n, l2i, jt_idxs, head(r))
 
-# Scan `iv[i..n)` verifying that every `215/216` (FMA3), `225/226` (F16C), `262` (SSE4.1), and `264/265` (AVX-512VL+DQ) instruction is dominated by its flag guard.
+# Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
+# and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 # local
 def xav_amir_fpx_check_sites(iv: list[Any], states: list[Any], i: int, n: int, fn_name: str) -> str | None:
     if (i >= n):
         return None
     else:
         op = head(al_at(iv, i))
-        need = (1 if (al_num_eq(op, 215) or al_num_eq(op, 216)) else (2 if (al_num_eq(op, 225) or al_num_eq(op, 226)) else (4 if al_num_eq(op, 262) else (8 if (al_num_eq(op, 264) or al_num_eq(op, 265)) else 0))))
+        need = (1 if (al_num_eq(op, 110) or
+            al_num_eq(op, 125) or
+            al_num_eq(op, 161) or
+            al_num_eq(op, 162) or
+            al_num_eq(op, 175) or
+            al_num_eq(op, 176) or
+            al_num_eq(op, 215) or
+            al_num_eq(op, 216)) else (2 if (al_num_eq(op, 225) or al_num_eq(op, 226)) else (4 if al_num_eq(op, 262) else (8 if (al_num_eq(op, 264) or al_num_eq(op, 265)) else 0))))
         if al_num_eq(need, 0):
             return xav_amir_fpx_check_sites(iv, states, al_wrap((i + 1)), n, fn_name)
         else:

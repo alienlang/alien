@@ -4603,10 +4603,11 @@ def xav_amir_arity_need(m: int) -> int:
 # allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
 # slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
 # (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
-# in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
-# call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
-# address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
-# define (but in Tier A another unit's export) fail closed.
+# in rsi must be a non-negative same-block constant covering them (`-1` is the variadic sentinel in `rt_call_clo`,
+# which skips the fixed-arity check and passes raw `argc`/`argv` in `rdi`/`rsi`): a guarded closure call trusts the
+# arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry address is
+# xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not define (but
+# in Tier A another unit's export) fail closed.
 # local
 def xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: int, rt_tbls: Any) -> str:
     if (not al_truthy(xav_cfi_has_p(al_at(st, 14), 32, 7))):
@@ -4617,14 +4618,15 @@ def xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: int, rt_tbls: A
         amap = xav_rt_tbl(rt_tbls, 7, {})
         k = (0 if (not stringp(lbl)) else (ext.get(lbl) if (lbl in ext) else 0))
         need = (xav_amir_arity_need(amap.get(lbl)) if (stringp(lbl) and (lbl in amap)) else 0)
-        arity = (xav_amir_const_src(imap, al_wrap((idx - 1)), 6, 64) if (need > 0) else 0)
+        arity = xav_amir_const_src(imap, al_wrap((idx - 1)), 6, 64)
         nenv = (xav_amir_const_src(imap, al_wrap((idx - 1)), 2, 64) if (k > 0) else 0)
         if (not stringp(lbl)):
             return "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry"
         elif ((not (lbl in amap)) and
             (al_truthy(xav_rt_strict_unpriv_p(rt_tbls)) or al_truthy(xav_amir_fn_same_unit_p(lbl)))):
             return ("rt_alloc_clo of " + lbl + ", a closure body this dump does not define (its captured slots are unknown)")
-        elif ((need > 0) and ((not al_truthy(fixnump(arity))) or ((arity >= 0) and (arity < need)))):
+        elif (((need > 0) and ((not al_truthy(fixnump(arity))) or (arity < need))) or
+            (al_truthy(fixnump(arity)) and (arity < 0))):
             return ("rt_alloc_clo of " + lbl + " declares arity " + (str(arity) if al_truthy(fixnump(arity)) else "<no same-block constant>") + " in rsi, but its body reads " + str(need) + " argument registers")
         elif al_num_eq(k, 0):
             return ""

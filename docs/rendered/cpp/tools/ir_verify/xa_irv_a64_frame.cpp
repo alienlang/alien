@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 99 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2916,6 +2916,25 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// which keeps it clear of the far-negative code-address markers.
 [[nodiscard]] bool xav_a64_k48_p(int64_t c) {
   return ((c >= int64_t{-281474976710656LL}) && (c < int64_t{281474976710656LL}));
+}
+
+/// True when a tracked stack/TC byte offset lies inside `[-10^9, 10^9]`, preventing 61-bit fixnum wraparound.
+[[nodiscard]] bool xav_a64_off_ok_p(int64_t x) {
+  return ((x >= int64_t{-1000000000}) && (x <= int64_t{1000000000}));
+}
+
+/// Add signed byte offsets `bo` and `delta`, returning `bo + delta` when both inputs and sum fit `[-10^9, 10^9]`, else nil.
+[[nodiscard]] std::optional<int64_t> xav_a64_off_add(int64_t bo, int64_t delta) {
+  if (xav_a64_off_ok_p(bo) && xav_a64_off_ok_p(delta)) {
+    const auto s = al_fx_add(bo, delta);
+    if (xav_a64_off_ok_p(s)) {
+      return s;
+    } else {
+      return std::nullopt;
+    }
+  } else {
+    return std::nullopt;
+  }
 }
 
 /// `consts` with GPR `rd` set to the 64-bit word of low 48 bits `lo` and high 16 bits `hi` when that word is exact

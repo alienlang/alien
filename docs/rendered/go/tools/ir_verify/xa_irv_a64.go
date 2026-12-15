@@ -2435,6 +2435,8 @@ func xavA64StepFrame(ins []any, st []any, wmask int64, fnName string, idx int64,
 				return nil, sp, fr, fps, fpo, alCat(fnName, "@", alStr(idx), ": unaligned stack pointer sp (", alStr(nsp), ")")
 			} else if (nsp > func() any { if (alTruthy(fr) || alTruthy(fps)) { return fpo }; return 0 }()) {
 				return nil, sp, fr, fps, fpo, alCat(fnName, "@", alStr(idx), ": stack pointer sp raised above frame base")
+			} else if (!alTruthy(xavA64OffOkP(nsp))) {
+				return nil, sp, fr, fps, fpo, alCat(fnName, "@", alStr(idx), ": stack pointer sp out of frame bounds")
 			} else {
 				return true, nsp, fr, fps, fpo, ""
 			}
@@ -2442,8 +2444,17 @@ func xavA64StepFrame(ins []any, st []any, wmask int64, fnName string, idx int64,
 	} else if ((alEq(op, alSym("sub-ext")) || alEq(op, alSym("add-ext"))) && (xavI1(ins) == 31)) {
 		if ((xavI2(ins) == 31) && alHas(consts, xavI3(ins))) {
 			mag := alGet(consts, xavI3(ins))
-			nsp := func() any { if alEq(op, alSym("sub-ext")) { return alWrap((sp - mag)) }; return alWrap((sp + mag)) }()
-			if ((mag > 0) &&
+			nsp := func() any {
+				if ((mag > 0) && alTruthy(xavA64OffOkP(mag))) {
+					return xavA64OffAdd(
+						sp,
+						func() any { if alEq(op, alSym("sub-ext")) { return alWrap((0 - mag)) }; return mag }(),
+					)
+				} else {
+					return nil
+				}
+			}()
+			if (alTruthy(fixnump(nsp)) &&
 				((nsp & 15) == 0) &&
 				(nsp <= func() any { if (alTruthy(fr) || alTruthy(fps)) { return fpo }; return 0 }())) {
 				return true, nsp, fr, fps, fpo, ""
@@ -2599,7 +2610,12 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 			mag := func() any { if (alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) { return alWrap((xavI3(ins) * 4096)) }; return xavI3(ins) }()
 			delta := func() any { if (alEq(op, alSym("sub-i")) || alEq(op, alSym("sub-i12"))) { return alWrap((0 - mag)) }; return mag }()
 			if ((rn == 28) || alHas(tcIn, rn)) {
-				return alPut(tc0, rd, alWrap((func() any { if (rn == 28) { return 0 }; return alGet(tcIn, rn) }() + delta))), stk0, unk0, ctop0, ccand0, crec0
+				no := xavA64OffAdd(func() any { if (rn == 28) { return 0 }; return alGet(tcIn, rn) }(), delta)
+				if alTruthy(fixnump(no)) {
+					return alPut(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0
+				} else {
+					return tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0
+				}
 			} else if ((alTruthy(framed) && (rn == 29)) || (rn == 31) || alHas(stkIn, rn)) {
 				bo := func() any {
 					if (rn == 29) {
@@ -2610,7 +2626,12 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 						return alGet(stkIn, rn)
 					}
 				}()
-				return tc0, alPut(stk0, rd, alWrap((bo + delta))), unk0, ctop0, ccand0, crec0
+				no := xavA64OffAdd(bo, delta)
+				if alTruthy(fixnump(no)) {
+					return tc0, alPut(stk0, rd, no), unk0, ctop0, ccand0, crec0
+				} else {
+					return tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0
+				}
 			} else if (alEq(op, alSym("add-i")) &&
 				(delta == 32) &&
 				(rn < 31) &&
@@ -2631,13 +2652,19 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 			rn := xavI2(ins)
 			rm := xavI3(ins)
 			isSub := (alEq(op, alSym("sub-r")) || alEq(op, alSym("sub-ext")))
-			hasC := (alHas(consts, rm) && (alGet(consts, rm) >= 0))
+			hasC := alAnd(
+				alHas(consts, rm),
+				func() any {
+					return alAnd((alGet(consts, rm) >= 0), func() any { return xavA64OffOkP(alGet(consts, rm)) })
+				},
+			)
 			delta := func() any { if alTruthy(hasC) { return func() any { if alTruthy(isSub) { return alWrap((0 - alGet(consts, rm))) }; return alGet(consts, rm) }() }; return 0 }()
 			pm := (xavA64AllPtrMask(st) | func() any { if (alEq(op, alSym("add-ext")) || alEq(op, alSym("sub-ext"))) { return xavBit(31) }; return 0 }())
 			rmPtr := ((rm < 31) && (!((pm & xavBit(rm)) == 0)))
 			if ((!alTruthy(rmPtr)) && ((rn == 28) || alHas(tcIn, rn))) {
-				if alTruthy(hasC) {
-					return alPut(tc0, rd, alWrap((func() any { if (rn == 28) { return 0 }; return alGet(tcIn, rn) }() + delta))), stk0, unk0, ctop0, ccand0, crec0
+				no := func() any { if alTruthy(hasC) { return xavA64OffAdd(func() any { if (rn == 28) { return 0 }; return alGet(tcIn, rn) }(), delta) }; return nil }()
+				if alTruthy(fixnump(no)) {
+					return alPut(tc0, rd, no), stk0, unk0, ctop0, ccand0, crec0
 				} else {
 					return tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0
 				}
@@ -2645,17 +2672,18 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 				((alTruthy(framed) && (rn == 29)) ||
 					((alEq(op, alSym("add-ext")) || alEq(op, alSym("sub-ext"))) && (rn == 31)) ||
 					alHas(stkIn, rn))) {
-				if alTruthy(hasC) {
-					bo := func() any {
-						if (rn == 29) {
-							return fpOff
-						} else if (rn == 31) {
-							return spOff
-						} else {
-							return alGet(stkIn, rn)
-						}
-					}()
-					return tc0, alPut(stk0, rd, alWrap((bo + delta))), unk0, ctop0, ccand0, crec0
+				bo := func() any {
+					if (rn == 29) {
+						return fpOff
+					} else if (rn == 31) {
+						return spOff
+					} else {
+						return alGet(stkIn, rn)
+					}
+				}()
+				no := func() any { if alTruthy(hasC) { return xavA64OffAdd(bo, delta) }; return nil }()
+				if alTruthy(fixnump(no)) {
+					return tc0, alPut(stk0, rd, no), unk0, ctop0, ccand0, crec0
 				} else {
 					return tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0
 				}
