@@ -127,23 +127,23 @@
   (defmacro u8-int32-at (b q)
     `(fx- (fxxor (u8-vec-u32-at ,b ,q) 2147483648) 2147483648))
 
-  ;; Scalar tail for widening dense INT32 values directly from a u8-vec.
+  ;; Scalar tail for widening dense INT32 values directly from a u8-vec (untagged u64 sign-extend).
   (def- dense32-u8-tail ((b u8-vec) (out !i64-vec) (k i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt) out
-      (dense32-u8-tail b (i64-vec-set out k (u8-int32-at b (fxshl k 2))) (fx+ k 1) cnt)))
+      (dense32-u8-tail b (i64-vec-set out k (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fxshl k 2))) 32) 32))) (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled dense INT32 widening directly from u8-vec (#505 loop-BCE on out; zero intermediate str copy).
+  ;; 8x-unrolled dense INT32 widening directly from u8-vec via untagged u64 sign-extend (#505 loop-BCE on out).
   (def- dense32-u8-loop ((b u8-vec) (out !i64-vec) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt8) (dense32-u8-tail b out k cnt)
       (let* ((p (fxshl k 2))
-             ((v0 !i64-vec) (i64-vec-set out k (u8-int32-at b p)))
-             ((v1 !i64-vec) (i64-vec-set v0 (fx+ k 1) (u8-int32-at b (fx+ p 4))))
-             ((v2 !i64-vec) (i64-vec-set v1 (fx+ k 2) (u8-int32-at b (fx+ p 8))))
-             ((v3 !i64-vec) (i64-vec-set v2 (fx+ k 3) (u8-int32-at b (fx+ p 12))))
-             ((v4 !i64-vec) (i64-vec-set v3 (fx+ k 4) (u8-int32-at b (fx+ p 16))))
-             ((v5 !i64-vec) (i64-vec-set v4 (fx+ k 5) (u8-int32-at b (fx+ p 20))))
-             ((v6 !i64-vec) (i64-vec-set v5 (fx+ k 6) (u8-int32-at b (fx+ p 24)))))
-        (dense32-u8-loop b (i64-vec-set v6 (fx+ k 7) (u8-int32-at b (fx+ p 28))) (fx+ k 8) cnt8 cnt))))
+             ((v0 !i64-vec) (i64-vec-set out k (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b p)) 32) 32))))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ k 1) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 4))) 32) 32))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ k 2) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 8))) 32) 32))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ k 3) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 12))) 32) 32))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ k 4) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 16))) 32) 32))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ k 5) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 20))) 32) 32))))
+             ((v6 !i64-vec) (i64-vec-set v5 (fx+ k 6) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 24))) 32) 32)))))
+        (dense32-u8-loop b (i64-vec-set v6 (fx+ k 7) (u64->i64 (u64-sar (u64-shl (u64 (u8-vec-u32-at b (fx+ p 28))) 32) 32))) (fx+ k 8) cnt8 cnt))))
 
   ;; Widens n little-endian INT32 values directly from u8-vec b[0..4*n) into a fresh i64-vec.
   (def dense32-from-u8 ((b u8-vec) (n i64)) -> i64-vec
@@ -158,18 +158,23 @@
     (if (fx>= k cnt) out
       (dense32-tail s q (i64-vec-set out (fx+ base k) (int32-at s (fx+ q (fxshl k 2)))) base (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled dense INT32 fill with single induction variable k and fx>= exit (#505 multi-affine loop-BCE on out).
+  ;; 8x-unrolled dense INT32 fill using 4 unaligned bytes-u64-at loads + untagged u64 sign-extend (2x fewer loads,
+  ;; zero fixnum tag shifts, #505 multi-affine loop-BCE on out).
   (def- dense32-loop ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt8) (dense32-tail s q out base k cnt)
       (let* ((p (fx+ q (fxshl k 2))) (o (fx+ base k))
-             ((v0 !i64-vec) (i64-vec-set out o (int32-at s p)))
-             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (int32-at s (fx+ p 4))))
-             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (int32-at s (fx+ p 8))))
-             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (int32-at s (fx+ p 12))))
-             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (int32-at s (fx+ p 16))))
-             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (int32-at s (fx+ p 20))))
-             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (int32-at s (fx+ p 24)))))
-        (dense32-loop s q (i64-vec-set v6 (fx+ o 7) (int32-at s (fx+ p 28))) base (fx+ k 8) cnt8 cnt))))
+             (w0 (bytes-u64-at s p))
+             ((v0 !i64-vec) (i64-vec-set out o (u64->i64 (u64-sar (u64-shl w0 32) 32))))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (u64-sar w0 32))))
+             (w1 (bytes-u64-at s (fx+ p 8)))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (u64-sar (u64-shl w1 32) 32))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (u64-sar w1 32))))
+             (w2 (bytes-u64-at s (fx+ p 16)))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (u64-sar (u64-shl w2 32) 32))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64-sar w2 32))))
+             (w3 (bytes-u64-at s (fx+ p 24)))
+             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64-sar (u64-shl w3 32) 32)))))
+        (dense32-loop s q (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64-sar w3 32))) base (fx+ k 8) cnt8 cnt))))
 
   ;; Fills validated dense INT32 values without consulting levels.
   (def- dense32 ((s str) (q i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
@@ -179,21 +184,21 @@
   ;; Tail for dense INT64 fill (fewer than 8 values remaining).
   (def- dense64-tail ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt) out
-      (dense64-tail s q (i64-vec-set out (fx+ base k) (bytes-i64-at s (fx+ q (fxshl k 3)))) base (fx+ k 1) cnt)))
+      (dense64-tail s q (i64-vec-set out (fx+ base k) (u64->i64 (bytes-u64-at s (fx+ q (fxshl k 3))))) base (fx+ k 1) cnt)))
 
-  ;; 8x-unrolled dense INT64 fill using direct inline bytes-i64-at (1 load + range check, cold BigInt on extrema)
-  ;; with single induction variable k and fx>= exit (#505 multi-affine loop-BCE on out).
+  ;; 8x-unrolled dense INT64 fill using raw untagged bytes-u64-at -> u64->i64 (zero BigInt boxing even on extrema,
+  ;; #505 multi-affine loop-BCE on out).
   (def- dense64-loop ((s str) (q i64) (out !i64-vec) (base i64) (k i64) (cnt8 i64) (cnt i64)) -> !i64-vec
     (if (fx>= k cnt8) (dense64-tail s q out base k cnt)
       (let* ((p (fx+ q (fxshl k 3))) (o (fx+ base k))
-             ((v0 !i64-vec) (i64-vec-set out o (bytes-i64-at s p)))
-             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (bytes-i64-at s (fx+ p 8))))
-             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (bytes-i64-at s (fx+ p 16))))
-             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (bytes-i64-at s (fx+ p 24))))
-             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (bytes-i64-at s (fx+ p 32))))
-             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (bytes-i64-at s (fx+ p 40))))
-             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (bytes-i64-at s (fx+ p 48)))))
-        (dense64-loop s q (i64-vec-set v6 (fx+ o 7) (bytes-i64-at s (fx+ p 56))) base (fx+ k 8) cnt8 cnt))))
+             ((v0 !i64-vec) (i64-vec-set out o (u64->i64 (bytes-u64-at s p))))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (bytes-u64-at s (fx+ p 8)))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (bytes-u64-at s (fx+ p 16)))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (bytes-u64-at s (fx+ p 24)))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (bytes-u64-at s (fx+ p 32)))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (bytes-u64-at s (fx+ p 40)))))
+             ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (bytes-u64-at s (fx+ p 48))))))
+        (dense64-loop s q (i64-vec-set v6 (fx+ o 7) (u64->i64 (bytes-u64-at s (fx+ p 56)))) base (fx+ k 8) cnt8 cnt))))
 
   ;; Fills validated dense INT64 values directly into full-width lanes.
   (def- dense64 ((s str) (q i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec

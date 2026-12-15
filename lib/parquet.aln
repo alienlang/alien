@@ -258,46 +258,60 @@
                  ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (i64-vec-ref dv c))))
             (fused-w16-i64 s q0 dv (i64-vec-set v2 (fx+ o 3) (i64-vec-ref dv d)) base (fx+ g 1) ng mx))))))
 
-  ;; Specialized 8-lane sequential-4 12-bit fused dictionary gather for integers: processes w0 (lanes 0..3) then w4
-  ;; (lanes 4..7) sequentially so only 4 lanes are live at once while keeping half the loop iterations and #505 BCE.
-  (def- fused-w12-i64 ((s str) (q0 i64) (dv i64-vec) (out !i64-vec) (base i64) (g i64) (ng i64) (mx i64)) -> !i64-vec
+  ;; Copies dv[0..dn) (dn <= 4096) raw 64-bit lanes into a fixed-length (!i64-vec 4096) so 12-bit gather elides all dv BCE.
+  (def- pad-dict-i64-4k ((dv i64-vec) (i i64) (dn i64) (out (!i64-vec 4096))) -> (i64-vec 4096)
+    (if (fx>= i dn) (let (((done (i64-vec 4096)) out)) done)
+      (pad-dict-i64-4k dv (fx+ i 1) dn (i64-vec-set out i (u64->i64 (u64 (i64-vec-ref dv i)))))))
+
+  ;; Copies dv[0..dn) (dn <= 4096) into a fixed-length (!f64-vec 4096) so 12-bit float gather elides all dv BCE.
+  (def- pad-dict-f64-4k ((dv f64-vec) (i i64) (dn i64) (out (!f64-vec 4096))) -> (f64-vec 4096)
+    (if (fx>= i dn) (let (((done (f64-vec 4096)) out)) done)
+      (pad-dict-f64-4k dv (fx+ i 1) dn (put out i (f64-vec-ref dv i)))))
+
+  ;; Specialized 8-lane sequential-4 12-bit fused dictionary gather for integers: 2 unaligned bytes-u64-at loads,
+  ;; zero-BCE (i64-vec 4096) lookup, raw untagged u64 lane copy (zero BigInt checks, exact 64-bit extrema), and
+  ;; branchless u64 mx validation.
+  (def- fused-w12-i64 ((s str) (q0 i64) (dv (i64-vec 4096)) (out !i64-vec) (base i64) (g i64) (ng i64) (mx i64)) -> !i64-vec
     (if (fx>= g ng) out
       (let* ((q (fx+ q0 (fx* g 12)))
-             (w0 (bytes-u56-at s q))
-             (a (fxand w0 4095)) (b (fxand (fxshr w0 12) 4095))
-             (c (fxand (fxshr w0 24) 4095)) (d (fxand (fxshr w0 36) 4095)))
-        (if (fx< (fxor (fxor (fx- mx a) (fx- mx b)) (fxor (fx- mx c) (fx- mx d))) 0)
+             (umx (u64 mx))
+             (w0 (bytes-u64-at s q))
+             (a (u64-and w0 4095)) (b (u64-and (u64-shr w0 12) 4095))
+             (c (u64-and (u64-shr w0 24) 4095)) (d (u64-and (u64-shr w0 36) 4095))
+             (bad0 (u64-or (u64-or (u64- umx a) (u64- umx b)) (u64-or (u64- umx c) (u64- umx d)))))
+        (if (not (u64= (u64-shr bad0 63) 0))
           (i64-vec-make 0 0)
           (let* ((o (fx+ base (fxshl g 3)))
-                 ((v0 !i64-vec) (i64-vec-set out o (i64-vec-ref dv a)))
-                 ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (i64-vec-ref dv b)))
-                 ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (i64-vec-ref dv c)))
-                 ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (i64-vec-ref dv d)))
-                 (w4 (bytes-u56-at s (fx+ q 6)))
-                 (e (fxand w4 4095)) (f (fxand (fxshr w4 12) 4095))
-                 (g1 (fxand (fxshr w4 24) 4095)) (h (fxand (fxshr w4 36) 4095)))
-            (if (fx< (fxor (fxor (fx- mx e) (fx- mx f)) (fxor (fx- mx g1) (fx- mx h))) 0)
+                 ((v0 !i64-vec) (i64-vec-set out o (u64->i64 (u64 (i64-vec-ref dv (if (fixnump a) a 0))))))
+                 ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump b) b 0))))))
+                 ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump c) c 0))))))
+                 ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump d) d 0))))))
+                 (w4 (bytes-u64-at s (fx+ q 6)))
+                 (e (u64-and w4 4095)) (f (u64-and (u64-shr w4 12) 4095))
+                 (g1 (u64-and (u64-shr w4 24) 4095)) (h (u64-and (u64-shr w4 36) 4095))
+                 (bad1 (u64-or (u64-or (u64- umx e) (u64- umx f)) (u64-or (u64- umx g1) (u64- umx h)))))
+            (if (not (u64= (u64-shr bad1 63) 0))
               (i64-vec-make 0 0)
-              (let* (((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (i64-vec-ref dv e)))
-                     ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (i64-vec-ref dv f)))
-                     ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (i64-vec-ref dv g1))))
-                (fused-w12-i64 s q0 dv (i64-vec-set v6 (fx+ o 7) (i64-vec-ref dv h)) base (fx+ g 1) ng mx))))))))
+              (let* (((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump e) e 0))))))
+                     ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump f) f 0))))))
+                     ((v6 !i64-vec) (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump g1) g1 0)))))))
+                (fused-w12-i64 s q0 dv (i64-vec-set v6 (fx+ o 7) (u64->i64 (u64 (i64-vec-ref dv (if (fixnump h) h 0)))))
+                               base (fx+ g 1) ng mx))))))))
 
-  ;; Dispatches a 12-bit integer dictionary run through 8-lane sequential-4 fused-w12-i64 plus scalar tail.
-  (def- fused-w12-i64-run ((s str) (q i64) (mx i64) (dv i64-vec) (i i64) (hi i64) (out !i64-vec)) -> !i64-vec
+  ;; Dispatches a 12-bit integer dictionary run through zero-BCE 8-lane bytes-u64-at fused-w12-i64 using chunk-hoisted dv4k.
+  (def- fused-w12-i64-run ((s str) (q i64) (mx i64) (dv i64-vec) (dv4k (? (i64-vec 4096))) (i i64) (hi i64) (out !i64-vec)) -> !i64-vec
     (let* ((totg (fxshr (fx- hi i) 3))
            (ng
              (cond
-               ((and (fx> totg 0) (fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)))
-                totg)
-               ((fx> totg 0) (fx- totg 1))
-               (t 0)))
-           ((v !i64-vec) (fused-w12-i64 s q dv out i 0 ng mx)))
+               ((or (null dv4k) (fx<= totg 0)) 0)
+               ((fx<= (fx+ q (fx+ (fx* totg 12) 2)) (len s)) totg)
+               (t (fx- totg 1))))
+           ((v !i64-vec) (if (or (fx= ng 0) (null dv4k)) out (fused-w12-i64 s q dv4k out i 0 ng mx))))
       (if (fx= (len v) 0) v
         (fused-unpack-i64 s (fx+ q (fx* ng 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng 3)) hi v))))
 
   ;; Decodes one dense RLE/bit-packed dictionary page directly through integer dictionary dv into out[i..stop).
-  (def- fused-runs-i64 ((s str) (p i64) (end i64) (wd i64) (mask i64) (mx i64) (dv i64-vec)
+  (def- fused-runs-i64 ((s str) (p i64) (end i64) (wd i64) (mask i64) (mx i64) (dv i64-vec) (dv4k (? (i64-vec 4096)))
                         (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
     (if (fx>= i stop) out
       (bind ((q i64) (h i64)) (w/read-u32-var s p end)
@@ -310,7 +324,7 @@
                  (let* ((hi (fx+ i take)) (hi8 (fx- hi 7))
                         ((v !i64-vec)
                          (cond ((fx= wd 0) (fill-i64-run out i hi dv 0))
-                               ((fx= wd 12) (fused-w12-i64-run s q mx dv i hi out))
+                               ((fx= wd 12) (fused-w12-i64-run s q mx dv dv4k i hi out))
                                ((fx= wd 16)
                                 (let* ((ng (fxshr take 2)) ((v16 !i64-vec) (fused-w16-i64 s q dv out i 0 ng mx)))
                                   (if (fx= (len v16) 0) v16
@@ -321,25 +335,28 @@
                                ((and (fx>= wd 1) (fx<= wd 7))
                                 (fused-narrow-i64 s q wd mask mx (fx- (len s) 7) dv i hi8 hi out))
                                (t (fused-unpack-i64 s q wd mask mx 0 dv i hi out)))))
-                   (if (fx= (len v) 0) v (fused-runs-i64 s (fx+ q bytes) end wd mask mx dv v hi stop))))))
+                   (if (fx= (len v) 0) v (fused-runs-i64 s (fx+ q bytes) end wd mask mx dv dv4k v hi stop))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
                  (if (fx> z (fx- end q)) (i64-vec-make 0 0)
                    (let ((v (b/little-n s q z)))
                      (if (or (fx> v mask) (fx> v mx)) (i64-vec-make 0 0)
-                       (fused-runs-i64 s (fx+ q z) end wd mask mx dv
+                       (fused-runs-i64 s (fx+ q z) end wd mask mx dv dv4k
                                        (fill-i64-run out i (fx+ i take) dv v) (fx+ i take) stop)))))))))))
 
-  ;; Fused decode of all dense dictionary-encoded integer pages into one i64-vec without intermediate index arrays.
-  (def- fused-dict-ints ((ps (list p/Page)) (dv i64-vec) (dn i64) (out !i64-vec)) -> (r/Result i64-vec str)
+  ;; Fused decode of all dense dictionary-encoded integer pages into one i64-vec; hoists 4096-padded dv4k once per chunk.
+  (def- fused-dict-ints ((ps (list p/Page)) (dv i64-vec) (dn i64) (dv4k (? (i64-vec 4096))) (out !i64-vec)) -> (r/Result i64-vec str)
     (if (null ps) (let ((done out)) (r/Ok done))
       (let* ((pg (car ps)) (pn (p/page-n pg)) (s (p/page-buf pg)) (vs (p/page-val-start pg)) (ve (p/page-val-end pg)))
-        (cond ((fx= pn 0) (fused-dict-ints (cdr ps) dv dn out))
+        (cond ((fx= pn 0) (fused-dict-ints (cdr ps) dv dn dv4k out))
               ((or (fx>= vs ve) (fx= dn 0)) (r/Err "parquet: dictionary index page without dictionary entries"))
               ((fx> (byte s vs) 32) (r/Err "parquet: invalid dictionary index bit width"))
               (t (let* ((wd (byte s vs)) (mask (fx- (fxshl 1 wd) 1)) (base (p/page-base pg))
-                        ((v !i64-vec) (fused-runs-i64 s (fx+ vs 1) ve wd mask (fx- dn 1) dv out base (fx+ base pn))))
+                        (d4 (if (and (fx= wd 12) (null dv4k) (fx>= pn 64))
+                              (pad-dict-i64-4k dv 0 (if (fx< dn 4096) dn 4096) (i64-vec-make 4096 0))
+                              dv4k))
+                        ((v !i64-vec) (fused-runs-i64 s (fx+ vs 1) ve wd mask (fx- dn 1) dv d4 out base (fx+ base pn))))
                    (if (fx= (len v) 0) (r/Err "parquet: invalid dictionary indices")
-                     (fused-dict-ints (cdr ps) dv dn v))))))))
+                     (fused-dict-ints (cdr ps) dv dn d4 v))))))))
 
   ;; Scalar fallback for fused float dictionary unpack (tails, width 15, or widths > 16);
   ;; returns an empty vector on out-of-range index.
@@ -406,45 +423,49 @@
                  ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref dv c))))
             (fused-w16-f64 s q0 dv (put v2 (fx+ o 3) (f64-vec-ref dv d)) base (fx+ g 1) ng mx))))))
 
-  ;; Specialized 8-lane sequential-4 12-bit fused dictionary gather for floats (4 lanes live at once, half iterations).
-  (def- fused-w12-f64 ((s str) (q0 i64) (dv f64-vec) (out !f64-vec) (base i64) (g i64) (ng i64) (mx i64)) -> !f64-vec
+  ;; Specialized 8-lane sequential-4 12-bit fused dictionary gather for floats: 2 unaligned bytes-u64-at loads,
+  ;; zero-BCE (f64-vec 4096) lookup, and branchless u64 mx validation.
+  (def- fused-w12-f64 ((s str) (q0 i64) (dv (f64-vec 4096)) (out !f64-vec) (base i64) (g i64) (ng i64) (mx i64)) -> !f64-vec
     (if (fx>= g ng) out
       (let* ((q (fx+ q0 (fx* g 12)))
-             (w0 (bytes-u56-at s q))
-             (a (fxand w0 4095)) (b (fxand (fxshr w0 12) 4095))
-             (c (fxand (fxshr w0 24) 4095)) (d (fxand (fxshr w0 36) 4095)))
-        (if (fx< (fxor (fxor (fx- mx a) (fx- mx b)) (fxor (fx- mx c) (fx- mx d))) 0)
+             (umx (u64 mx))
+             (w0 (bytes-u64-at s q))
+             (a (u64-and w0 4095)) (b (u64-and (u64-shr w0 12) 4095))
+             (c (u64-and (u64-shr w0 24) 4095)) (d (u64-and (u64-shr w0 36) 4095))
+             (bad0 (u64-or (u64-or (u64- umx a) (u64- umx b)) (u64-or (u64- umx c) (u64- umx d)))))
+        (if (not (u64= (u64-shr bad0 63) 0))
           (f64-vec-make 0 0.0)
           (let* ((o (fx+ base (fxshl g 3)))
-                 ((v0 !f64-vec) (put out o (f64-vec-ref dv a)))
-                 ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref dv b)))
-                 ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref dv c)))
-                 ((v3 !f64-vec) (put v2 (fx+ o 3) (f64-vec-ref dv d)))
-                 (w4 (bytes-u56-at s (fx+ q 6)))
-                 (e (fxand w4 4095)) (f (fxand (fxshr w4 12) 4095))
-                 (g1 (fxand (fxshr w4 24) 4095)) (h (fxand (fxshr w4 36) 4095)))
-            (if (fx< (fxor (fxor (fx- mx e) (fx- mx f)) (fxor (fx- mx g1) (fx- mx h))) 0)
+                 ((v0 !f64-vec) (put out o (f64-vec-ref dv (if (fixnump a) a 0))))
+                 ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref dv (if (fixnump b) b 0))))
+                 ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref dv (if (fixnump c) c 0))))
+                 ((v3 !f64-vec) (put v2 (fx+ o 3) (f64-vec-ref dv (if (fixnump d) d 0))))
+                 (w4 (bytes-u64-at s (fx+ q 6)))
+                 (e (u64-and w4 4095)) (f (u64-and (u64-shr w4 12) 4095))
+                 (g1 (u64-and (u64-shr w4 24) 4095)) (h (u64-and (u64-shr w4 36) 4095))
+                 (bad1 (u64-or (u64-or (u64- umx e) (u64- umx f)) (u64-or (u64- umx g1) (u64- umx h)))))
+            (if (not (u64= (u64-shr bad1 63) 0))
               (f64-vec-make 0 0.0)
-              (let* (((v4 !f64-vec) (put v3 (fx+ o 4) (f64-vec-ref dv e)))
-                     ((v5 !f64-vec) (put v4 (fx+ o 5) (f64-vec-ref dv f)))
-                     ((v6 !f64-vec) (put v5 (fx+ o 6) (f64-vec-ref dv g1))))
-                (fused-w12-f64 s q0 dv (put v6 (fx+ o 7) (f64-vec-ref dv h)) base (fx+ g 1) ng mx))))))))
+              (let* (((v4 !f64-vec) (put v3 (fx+ o 4) (f64-vec-ref dv (if (fixnump e) e 0))))
+                     ((v5 !f64-vec) (put v4 (fx+ o 5) (f64-vec-ref dv (if (fixnump f) f 0))))
+                     ((v6 !f64-vec) (put v5 (fx+ o 6) (f64-vec-ref dv (if (fixnump g1) g1 0)))))
+                (fused-w12-f64 s q0 dv (put v6 (fx+ o 7) (f64-vec-ref dv (if (fixnump h) h 0)))
+                               base (fx+ g 1) ng mx))))))))
 
-  ;; Dispatches a 12-bit float dictionary run through 8-lane sequential-4 fused-w12-f64 plus scalar tail.
-  (def- fused-w12-f64-run ((s str) (q i64) (mx i64) (dv f64-vec) (i i64) (hi i64) (out !f64-vec)) -> !f64-vec
+  ;; Dispatches a 12-bit float dictionary run through zero-BCE 8-lane bytes-u64-at fused-w12-f64 using chunk-hoisted dv4k.
+  (def- fused-w12-f64-run ((s str) (q i64) (mx i64) (dv f64-vec) (dv4k (? (f64-vec 4096))) (i i64) (hi i64) (out !f64-vec)) -> !f64-vec
     (let* ((totg (fxshr (fx- hi i) 3))
            (ng
              (cond
-               ((and (fx> totg 0) (fx<= (fx+ q (fx+ (fx* totg 12) 1)) (len s)))
-                totg)
-               ((fx> totg 0) (fx- totg 1))
-               (t 0)))
-           ((v !f64-vec) (fused-w12-f64 s q dv out i 0 ng mx)))
+               ((or (null dv4k) (fx<= totg 0)) 0)
+               ((fx<= (fx+ q (fx+ (fx* totg 12) 2)) (len s)) totg)
+               (t (fx- totg 1))))
+           ((v !f64-vec) (if (or (fx= ng 0) (null dv4k)) out (fused-w12-f64 s q dv4k out i 0 ng mx))))
       (if (fx= (len v) 0) v
         (fused-unpack-f64 s (fx+ q (fx* ng 12)) 12 4095 mx 0 dv (fx+ i (fxshl ng 3)) hi v))))
 
   ;; Decodes one dense RLE/bit-packed dictionary page directly through float dictionary dv into out[i..stop).
-  (def- fused-runs-f64 ((s str) (p i64) (end i64) (wd i64) (mask i64) (mx i64) (dv f64-vec)
+  (def- fused-runs-f64 ((s str) (p i64) (end i64) (wd i64) (mask i64) (mx i64) (dv f64-vec) (dv4k (? (f64-vec 4096)))
                         (out !f64-vec) (i i64) (stop i64)) -> !f64-vec
     (if (fx>= i stop) out
       (bind ((q i64) (h i64)) (w/read-u32-var s p end)
@@ -457,7 +478,7 @@
                  (let* ((hi (fx+ i take)) (hi8 (fx- hi 7))
                         ((v !f64-vec)
                          (cond ((fx= wd 0) (fill-f64-run out i hi (f64-vec-ref dv 0)))
-                               ((fx= wd 12) (fused-w12-f64-run s q mx dv i hi out))
+                               ((fx= wd 12) (fused-w12-f64-run s q mx dv dv4k i hi out))
                                ((fx= wd 16)
                                 (let* ((ng (fxshr take 2)) ((v16 !f64-vec) (fused-w16-f64 s q dv out i 0 ng mx)))
                                   (if (fx= (len v16) 0) v16
@@ -468,25 +489,28 @@
                                ((and (fx>= wd 1) (fx<= wd 7))
                                 (fused-narrow-f64 s q wd mask mx (fx- (len s) 7) dv i hi8 hi out))
                                (t (fused-unpack-f64 s q wd mask mx 0 dv i hi out)))))
-                   (if (fx= (len v) 0) v (fused-runs-f64 s (fx+ q bytes) end wd mask mx dv v hi stop))))))
+                   (if (fx= (len v) 0) v (fused-runs-f64 s (fx+ q bytes) end wd mask mx dv dv4k v hi stop))))))
             (t (let ((z (fxshr (fx+ wd 7) 3)) (take (if (fx> k left) left k)))
                  (if (fx> z (fx- end q)) (f64-vec-make 0 0.0)
                    (let ((v (b/little-n s q z)))
                      (if (or (fx> v mask) (fx> v mx)) (f64-vec-make 0 0.0)
-                       (fused-runs-f64 s (fx+ q z) end wd mask mx dv
+                       (fused-runs-f64 s (fx+ q z) end wd mask mx dv dv4k
                                        (fill-f64-run out i (fx+ i take) (f64-vec-ref dv v)) (fx+ i take) stop)))))))))))
 
-  ;; Fused decode of all dense dictionary-encoded float pages (with empty dict NaN map) into one f64-vec.
-  (def- fused-dict-floats ((ps (list p/Page)) (dv f64-vec) (dn i64) (out !f64-vec)) -> (r/Result f64-vec str)
+  ;; Fused decode of all dense dictionary-encoded float pages into one f64-vec; hoists 4096-padded dv4k once per chunk.
+  (def- fused-dict-floats ((ps (list p/Page)) (dv f64-vec) (dn i64) (dv4k (? (f64-vec 4096))) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (null ps) (let ((done out)) (r/Ok done))
       (let* ((pg (car ps)) (pn (p/page-n pg)) (s (p/page-buf pg)) (vs (p/page-val-start pg)) (ve (p/page-val-end pg)))
-        (cond ((fx= pn 0) (fused-dict-floats (cdr ps) dv dn out))
+        (cond ((fx= pn 0) (fused-dict-floats (cdr ps) dv dn dv4k out))
               ((or (fx>= vs ve) (fx= dn 0)) (r/Err "parquet: dictionary index page without dictionary entries"))
               ((fx> (byte s vs) 32) (r/Err "parquet: invalid dictionary index bit width"))
               (t (let* ((wd (byte s vs)) (mask (fx- (fxshl 1 wd) 1)) (base (p/page-base pg))
-                        ((v !f64-vec) (fused-runs-f64 s (fx+ vs 1) ve wd mask (fx- dn 1) dv out base (fx+ base pn))))
+                        (d4 (if (and (fx= wd 12) (null dv4k) (fx>= pn 64))
+                              (pad-dict-f64-4k dv 0 (if (fx< dn 4096) dn 4096) (f64-vec-make 4096 0.0))
+                              dv4k))
+                        ((v !f64-vec) (fused-runs-f64 s (fx+ vs 1) ve wd mask (fx- dn 1) dv d4 out base (fx+ base pn))))
                    (if (fx= (len v) 0) (r/Err "parquet: invalid dictionary indices")
-                     (fused-dict-floats (cdr ps) dv dn v))))))))
+                     (fused-dict-floats (cdr ps) dv dn d4 v))))))))
 
   ;; Direct decode of dense dictionary-encoded byte-array indices straight into chunk-wide out (zero index-loop copy).
   (def- direct-dict-indices ((ps (list p/Page)) (dn i64) (out !i64-vec)) -> (r/Result i64-vec str)
@@ -507,18 +531,15 @@
       (cond
         ((or (fx= ty 0) (fx= ty 1) (fx= ty 2))
          (cond
-           ((and (fx= ty 2) (fx= (len defs) 0) (pairp pr) (fx<= n 8388608) (v/all-dense-plain? pr))
-            (if (null (cdr pr))
-              (let ((pg (v/prep-page (car pr))))
-                (r/Ok (make-built (v/Ints (bytes-to-i64-vec (p/page-buf pg) (p/page-val-start pg) n)) 0)))
-              (r/Ok (make-built (v/Ints (bytes-to-i64-vec (v/concat-plain-8 pr n) 0 n)) 0))))
+           ((and (fx= ty 2) (fx= (len defs) 0) (pairp pr) (null (cdr pr)) (fx<= n 8388608) (v/all-dense-plain? pr))
+            (let ((pg (v/prep-page (car pr))))
+              (r/Ok (make-built (v/Ints (bytes-to-i64-vec (p/page-buf pg) (p/page-val-start pg) n)) 0))))
            (t (r/Ok (make-built (v/Ints (v/fill-ints pr ty (match dv ((v/Ints a) a) (_ (i64-vec-make 0 0))) defs mx (i64-vec-make n 0)))
                                 0)))))
         ((or (fx= ty 4) (fx= ty 5))
-         (if (and (fx= ty 5) (fx= (len defs) 0) (pairp pr) (fx<= n 8388608) (v/all-dense-plain? pr))
-           (let* ((fv (if (null (cdr pr))
-                        (let ((pg (v/prep-page (car pr)))) (bytes-to-f64-vec (p/page-buf pg) (p/page-val-start pg) n))
-                        (bytes-to-f64-vec (v/concat-plain-8 pr n) 0 n)))
+         (if (and (fx= ty 5) (fx= (len defs) 0) (pairp pr) (null (cdr pr)) (fx<= n 8388608) (v/all-dense-plain? pr))
+           (let* ((pg (v/prep-page (car pr)))
+                  (fv (bytes-to-f64-vec (p/page-buf pg) (p/page-val-start pg) n))
                   (sum (f64-vec-sum fv)))
              (if (f64= sum sum)
                (r/Ok (make-built (v/Floats fv (map)) 0))
@@ -588,14 +609,14 @@
             ((or (fx= ty 0) (fx= ty 1) (fx= ty 2))
              (match dv
                ((v/Ints dvec)
-                (match (fused-dict-ints ps dvec dn (i64-vec-make n 0))
+                (match (fused-dict-ints ps dvec dn nil (i64-vec-make n 0))
                   ((r/Err e) (r/Err e))
                   ((r/Ok iv) (r/Ok (make-built (v/Ints iv) 0)))))
                (_ nil)))
             ((and (or (fx= ty 4) (fx= ty 5)) (fx= (len (v/dict-nan-map dv)) 0))
              (match dv
                ((v/Floats fvec _ns)
-                (match (fused-dict-floats ps fvec dn (f64-vec-make n 0.0))
+                (match (fused-dict-floats ps fvec dn nil (f64-vec-make n 0.0))
                   ((r/Err e) (r/Err e))
                   ((r/Ok fv) (r/Ok (make-built (v/Floats fv (map)) 0)))))
                (_ nil)))
@@ -605,26 +626,33 @@
                ((r/Ok ix) (r/Ok (make-built (v/Dict ix dv) 0)))))
             (t nil))))))
 
-  ;; Fast path for required Snappy PLAIN INT32/INT64/DOUBLE chunks (single- or multi-page, with or without NaNs):
-  ;; decompresses directly into one contiguous u8-vec (zero str copy, zero double-decode on fallback) and produces one
-  ;; contiguous Ints/Floats vector so sequential access and AlienDW importers stay on their fastest paths.
+  ;; Fast path for required Snappy PLAIN INT32/INT64/DOUBLE/BYTE_ARRAY chunks: decompresses directly into one
+  ;; contiguous u8-vec (zero double-decode on fallback) and produces one contiguous Vals vector.
   (def- try-fast-snappy-step ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec)) -> (? Step)
     (let* ((leaf (m/chunk-leaf c)) (ty (m/leaf-type leaf)))
       (if (not (and (fx= (m/chunk-codec c) 1) (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)
-                    (or (fx= ty 1) (fx= ty 2) (fx= ty 5))))
+                    (or (fx= ty 1) (fx= ty 2) (fx= ty 5) (fx= ty 6))))
         nil
-        (let* ((tw (if (fx= ty 1) 4 8))
+        (let* ((tw (cond ((fx= ty 1) 4) ((fx= ty 6) 0) (t 8)))
                (sp (p/try-snappy-plain-chunk s c bg tw)))
           (if (null sp) nil
-            (let* ((buf (p/snappyplain-buf sp)) (n (p/snappyplain-entries sp)) (empty (i64-vec-make 0 0))
-                   (vals (cond
-                           ((fx= ty 2) (v/Ints (bytes-to-i64-vec buf 0 n)))
-                           ((fx= ty 1) (v/Ints (v/dense32-from-u8 buf n)))
-                           (t (let* ((fv (bytes-to-f64-vec buf 0 n)) (sum (f64-vec-sum fv)))
-                                (if (f64= sum sum) (v/Floats fv (map))
-                                  (v/canon-f64-from-u8 buf fv n tab)))))))
-              (make-step (make-column leaf g n empty empty vals (m/chunk-stats c) rows tab)
-                         (p/snappyplain-budget sp))))))))
+            (let* ((buf (p/snappyplain-buf sp)) (n (p/snappyplain-entries sp)) (empty (i64-vec-make 0 0)))
+              (if (fx= ty 6)
+                (let* ((tot (p/snappyplain-raw-tot sp))
+                       (sbuf (bytes-from-tvec buf 0 tot)))
+                  (match (by/plain-seg sbuf 0 tot 0 n empty 0 t)
+                    ((r/Err _e) nil)
+                    ((r/Ok seg)
+                     (make-step (make-column leaf g n empty empty (v/Bytes (vec seg)) (m/chunk-stats c) rows tab)
+                                (p/snappyplain-budget sp)))))
+                (let ((vals (cond
+                              ((fx= ty 2) (v/Ints (bytes-to-i64-vec buf 0 n)))
+                              ((fx= ty 1) (v/Ints (v/dense32-from-u8 buf n)))
+                              (t (let* ((fv (bytes-to-f64-vec buf 0 n)) (sum (f64-vec-sum fv)))
+                                   (if (f64= sum sum) (v/Floats fv (map))
+                                     (v/canon-f64-from-u8 buf fv n tab)))))))
+                  (make-step (make-column leaf g n empty empty vals (m/chunk-stats c) rows tab)
+                             (p/snappyplain-budget sp))))))))))
 
   ;; Decodes one local column chunk: pages are framed and checked first, then the chunk's materialized storage is
   ;; charged against the budget before any vector is allocated, and copied byte arrays are charged as they are built.

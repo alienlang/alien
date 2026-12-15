@@ -466,6 +466,28 @@
          (ok8 (match (pq/open b8) ((r/Ok f) (r/err-p (pq/read-parallel f nil nil (pq/default-limits)))) (_ nil))))
     (and (fx< (len b1) 256) (fx< (len b8) 512) ok1 ok8 (fx< (fx- (sys-time-ns) t0) 150000000))))
 
+;; Builds nc aliased single-vector WColumns for writer chunk-count cap testing.
+(def- alias-i64-cols ((i i64) (nc i64) (v i64-vec) (acc (list pw/WColumn))) -> (list pw/WColumn)
+  (if (fx>= i nc) acc (alias-i64-cols (fx+ i 1) nc v (cons (pw/int64-column (cat "c" (str i)) v nil) acc))))
+
+;; Regression (H1 + M1): 20,000 short 1-group wd=12 dictionary runs must hoist the 4096-entry padded table once per
+;; chunk (zero per-run 32 KiB DoS amplification), and parquet_write with nc*ng > 33,554,432 must return Err cleanly.
+(def- w12-many-runs-and-write-cap-ok? () -> bool !io
+  (let* ((k 20000) (rows (fx* k 8))
+         (dbody (rep (bytes-u64 42) 4096))
+         (dp (dict-page 4096 dbody))
+         (one-run (cat (bytes-byte 3) (rep (bytes-byte 0) 12)))
+         (idx (page-v1 rows 8 (cat (bytes-byte 12) (rep one-run k))))
+         (fi (craft (schema 2 0 nil) 2 (list rows) (list (make-cchunk rows 0 (cat dp idx) (len dp)))))
+         (fd (craft (schema 5 0 nil) 5 (list rows) (list (make-cchunk rows 0 (cat dp idx) (len dp)))))
+         (t0 (sys-time-ns))
+         (oki (match (pq/open fi) ((r/Ok f) (match (pq/read f) ((r/Ok bs) (fx= (pq/column-count (at (pq/batch-columns (car bs)) 0)) rows)) (_ nil))) (_ nil)))
+         (okd (match (pq/open fd) ((r/Ok f) (match (pq/read f) ((r/Ok bs) (fx= (pq/column-count (at (pq/batch-columns (car bs)) 0)) rows)) (_ nil))) (_ nil)))
+         (dt (fx- (sys-time-ns) t0))
+         (cols (alias-i64-cols 0 1000 (i64-vec-make 33555 0) nil))
+         (cap-err (and (r/err-p (pw/write cols 1 1)) (r/err-p (pw/write cols 0 1)))))
+    (and oki okd (fx< dt 120000000) cap-err)))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -489,4 +511,5 @@
     ((not (bytes-mul-wrap-ok?)) "FAIL: parquet_bytes dict-seg/bss-seg 61-bit mul wrap")
     ((not (prealloc-and-forged-seg-ok?)) "FAIL: parquet pre-alloc bomb or forged Seg guard")
     ((not (snappy-plain-bomb-ok?)) "FAIL: multi-page Snappy PLAIN pre-alloc bomb")
+    ((not (w12-many-runs-and-write-cap-ok?)) "FAIL: wd=12 hoisted dv4k DoS guard or writer chunk cap")
     (t "ALL_TESTS_PASSED")))

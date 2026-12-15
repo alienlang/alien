@@ -348,12 +348,30 @@
   ;; Zero-Sub, Branchless u32-Wide (__pwf-twinned) Packed LZ4_FRAME Decoder
   ;; ---------------------------------------------------------------------------
 
+  ;; 16-byte unrolled zero-alloc copy of s[p..end) into !u8-vec dst at offset o (used for long literals & raw blocks).
+  (def- dec-copy-lit! ((dst !u8-vec) (o i64) (s str) (p i64) (end i64)) -> !u8-vec
+    (cond
+      ((fx>= (fx- end p) 64) (u8-vec-copy-str dst o (sub s p end)))
+      ((fx<= (fx+ p 16) end)
+       (let* (((d0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s p)))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ o 4) (bytes-u32-at s (fx+ p 4))))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ o 8) (bytes-u32-at s (fx+ p 8)))))
+         (dec-copy-lit! (u8-vec-set-u32 d2 (fx+ o 12) (bytes-u32-at s (fx+ p 12))) (fx+ o 16) s (fx+ p 16) end)))
+      ((fx<= (fx+ p 8) end)
+       (let (((d0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s p))))
+         (dec-copy-lit! (u8-vec-set-u32 d0 (fx+ o 4) (bytes-u32-at s (fx+ p 4))) (fx+ o 8) s (fx+ p 8) end)))
+      ((fx<= (fx+ p 4) end)
+       (dec-copy-lit! (u8-vec-set-u32 dst o (bytes-u32-at s p)) (fx+ o 4) s (fx+ p 4) end))
+      ((fx< p end)
+       (dec-copy-lit! (u8-vec-set dst o (byte s p)) (fx+ o 1) s (fx+ p 1) end))
+      (t dst)))
+
   ;; Stores (p, o, last+1) into the 12-byte status trailer of dst on exit from dec-fast.
-  (def- dec-exit ((dst !u8-vec) (p i64) (o i64) (last i64)) -> !u8-vec
+  (def- dec-exit ((dst !u8-vec) (p i64) (o i64) (last1 i64)) -> !u8-vec
     (let* ((u (u8-vec-len dst))
            ((d1 !u8-vec) (u8-vec-set-u32 dst (fx- u 12) p))
            ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx- u 8) o)))
-      (u8-vec-set-u32 d2 (fx- u 4) (fx+ last 1))))
+      (u8-vec-set-u32 d2 (fx- u 4) last1)))
 
   ;; Reads an LZ4 extended length capped at max, packing (n << 32) | next-p, -1 on truncation, -2 on cap exceeded.
   (def- dec-ext ((s str) (p i64) (end i64) (n i64) (max i64)) -> i64
@@ -367,9 +385,12 @@
   (def- dec-span ((s str) (p i64) (end i64) (n i64) (max i64)) -> i64
     (cond ((fx> n max) -2) ((fx< n 15) (fxor (fxshl n 32) p)) (t (dec-ext s p end n max))))
 
-  ;; Zero-call, 100% self-tail-recursive (O(1) Wasm32 stack!) branchless 4-byte u32-wide LZ4 sequence decoder (__pwf twin).
-  (def- dec-fast ((dst !u8-vec) (s str) (p i64) (end18 i64) (o i64) (floor i64) (buf-lim i64)
-                  (last i64) (mstate i64)) -> !u8-vec
+  ;; 100% self-tail-recursive (O(1) Wasm32 stack!) branchless u32-wide LZ4 sequence decoder (__pwf twin).
+  ;; Uses bytes-u32-at exclusively on s so LICM hoists only ONE source-length bound, with loop-invariant
+  ;; end19/floor/buf-lim kept separate from last (zero pack/unpack overhead in the inner loop).
+  ;; Uses mstate for long matches (low==15) and u8-vec-copy-str for >=64B literals.
+  (def- dec-fast ((dst !u8-vec) (s str) (p i64) (o i64) (end19 i64) (floor i64) (buf-lim i64) (last i64)
+                  (mstate i64)) -> !u8-vec
     (cond
       ((not (fx= mstate 0))
        (let* ((mrem (fxshr mstate 16)) (mdist (fxand mstate 65535)) (src (fx- o mdist))
@@ -378,46 +399,55 @@
               ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ o 8) (u8-vec-u32-at d1 (fx+ src 8))))
               ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ o 12) (u8-vec-u32-at d2 (fx+ src 12)))))
          (if (fx<= mrem 16)
-           (dec-fast d3 s p end18 (fx+ o mrem) floor buf-lim last 0)
-           (dec-fast d3 s p end18 (fx+ o 16) floor buf-lim last (fxor (fxshl (fx- mrem 16) 16) mdist)))))
-      ((or (fx>= p end18) (fx> o buf-lim)) (dec-exit dst p o last))
+           (dec-fast d3 s p (fx+ o mrem) end19 floor buf-lim last 0)
+           (dec-fast d3 s p (fx+ o 16) end19 floor buf-lim last (fxor (fxshl (fx- mrem 16) 16) mdist)))))
+      ((or (fx>= p end19) (fx> o buf-lim))
+       (dec-exit dst p o (fx+ last 1)))
       (t
-       (let* ((token (byte s p)) (hi (fxshr token 4)) (low (fxand token 15)) (q0 (fx+ p 1)))
+       (let* ((w0 (bytes-u32-at s p)) (hi (fxand (fxshr w0 4) 15)) (low (fxand w0 15)) (q0 (fx+ p 1)))
          (if (fx= hi 15)
-           (dec-exit dst p o last)
-           (let* ((r (fx+ q0 hi)) (pos (fx+ o hi)) (dist (bytes-u16-at s r)))
-             (if (or (fx< dist 4) (fx> dist (fx- pos floor)))
-               (dec-exit dst p o last)
-               (let* (((dl0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s q0)))
-                      ((dl1 !u8-vec) (u8-vec-set-u32 dl0 (fx+ o 4) (bytes-u32-at s (fx+ q0 4))))
-                      ((dlit !u8-vec)
-                       (if (fx<= hi 8) dl1
-                         (let (((dl2 !u8-vec) (u8-vec-set-u32 dl1 (fx+ o 8) (bytes-u32-at s (fx+ q0 8)))))
-                           (u8-vec-set-u32 dl2 (fx+ o 12) (bytes-u32-at s (fx+ q0 12)))))))
-                 (if (fx< low 15)
-                   (let* ((src (fx- pos dist))
-                          ((dm0 !u8-vec) (u8-vec-set-u32 dlit pos (u8-vec-u32-at dlit src)))
-                          ((dm1 !u8-vec) (u8-vec-set-u32 dm0 (fx+ pos 4) (u8-vec-u32-at dm0 (fx+ src 4))))
-                          ((dm2 !u8-vec) (u8-vec-set-u32 dm1 (fx+ pos 8) (u8-vec-u32-at dm1 (fx+ src 8))))
-                          ((dm3 !u8-vec) (u8-vec-set-u32 dm2 (fx+ pos 12) (u8-vec-u32-at dm2 (fx+ src 12))))
-                          ((dmatch !u8-vec)
-                           (if (fx<= low 12) dm3
-                             (u8-vec-set-u32 dm3 (fx+ pos 16) (u8-vec-u32-at dm3 (fx+ src 16))))))
-                     (dec-fast dmatch s (fx+ r 2) end18 (fx+ pos (fx+ low 4)) floor buf-lim pos 0))
-                   (let* ((m (fx+ r 2)) (extra (byte s m)) (mlen (fx+ 19 extra)))
-                     (if (or (fx= extra 255) (fx> (fx+ pos mlen) buf-lim))
-                       (dec-exit dlit p o last)
-                       (dec-fast dlit s (fx+ m 1) end18 pos floor buf-lim pos (fxor (fxshl mlen 16) dist)))))))))))))
+           (dec-exit dst p o (fx+ last 1))
+          (let* ((r (fx+ q0 hi)) (pos (fx+ o hi))
+                 (dist (fxand (bytes-u32-at s r) 65535)))
+            (if (or (fx< dist 4) (fx> dist (fx- pos floor)))
+              (dec-exit dst p o (fx+ last 1))
+              (let* (((dl0 !u8-vec) (u8-vec-set-u32 dst o (bytes-u32-at s q0)))
+                     ((dl1 !u8-vec) (u8-vec-set-u32 dl0 (fx+ o 4) (bytes-u32-at s (fx+ q0 4))))
+                     ((dlit !u8-vec)
+                      (if (fx<= hi 8) dl1
+                        (let (((dl2 !u8-vec) (u8-vec-set-u32 dl1 (fx+ o 8) (bytes-u32-at s (fx+ q0 8)))))
+                          (u8-vec-set-u32 dl2 (fx+ o 12) (bytes-u32-at s (fx+ q0 12))))))
+                     (src (fx- pos dist)))
+                (if (fx= low 15)
+                  (let* ((m (fx+ r 2)) (extra (byte s m)) (mlen (fx+ 19 extra)))
+                    (if (or (fx= extra 255) (fx> (fx+ pos mlen) buf-lim))
+                      (dec-exit dlit p o (fx+ last 1))
+                      (dec-fast dlit s (fx+ m 1) pos end19 floor buf-lim pos (fxor (fxshl mlen 16) dist))))
+                  (let* (((dm0 !u8-vec) (u8-vec-set-u32 dlit pos (u8-vec-u32-at dlit src)))
+                         ((dm1 !u8-vec) (u8-vec-set-u32 dm0 (fx+ pos 4) (u8-vec-u32-at dm0 (fx+ src 4))))
+                         ((dmatch !u8-vec)
+                          (if (fx<= low 4) dm1
+                            (let* (((dm2 !u8-vec) (u8-vec-set-u32 dm1 (fx+ pos 8) (u8-vec-u32-at dm1 (fx+ src 8))))
+                                   ((dm3 !u8-vec) (u8-vec-set-u32 dm2 (fx+ pos 12) (u8-vec-u32-at dm2 (fx+ src 12)))))
+                              (if (fx<= low 12) dm3 (u8-vec-set-u32 dm3 (fx+ pos 16) (u8-vec-u32-at dm3 (fx+ src 16))))))))
+                    (dec-fast dmatch s (fx+ r 2) (fx+ pos (fx+ low 4)) end19 floor buf-lim pos 0)))))))))))
 
   ;; Byte-by-byte overlapping match copy.
   (def- dec-copy-byte! ((dst !u8-vec) (pos i64) (src i64) (rem i64)) -> !u8-vec
     (if (fx<= rem 0) dst (dec-copy-byte! (u8-vec-set dst pos (u8-vec-ref dst src)) (fx+ pos 1) (fx+ src 1) (fx- rem 1))))
 
-  ;; 4-byte overlapping match copy for dist >= 4.
+  ;; 4-byte overlapping match copy for dist >= 4 (16B unrolled when rem >= 16).
   (def- dec-copy-u32! ((dst !u8-vec) (pos i64) (src i64) (rem i64)) -> !u8-vec
-    (cond ((fx>= rem 4) (dec-copy-u32! (u8-vec-set-u32 dst pos (u8-vec-u32-at dst src)) (fx+ pos 4) (fx+ src 4) (fx- rem 4)))
-          ((fx> rem 0) (dec-copy-byte! dst pos src rem))
-          (t dst)))
+    (cond
+      ((fx>= rem 16)
+       (let* (((d0 !u8-vec) (u8-vec-set-u32 dst pos (u8-vec-u32-at dst src)))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ pos 4) (u8-vec-u32-at d0 (fx+ src 4))))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ pos 8) (u8-vec-u32-at d1 (fx+ src 8)))))
+         (dec-copy-u32! (u8-vec-set-u32 d2 (fx+ pos 12) (u8-vec-u32-at d2 (fx+ src 12)))
+                        (fx+ pos 16) (fx+ src 16) (fx- rem 16))))
+      ((fx>= rem 4) (dec-copy-u32! (u8-vec-set-u32 dst pos (u8-vec-u32-at dst src)) (fx+ pos 4) (fx+ src 4) (fx- rem 4)))
+      ((fx> rem 0) (dec-copy-byte! dst pos src rem))
+      (t dst)))
 
   ;; Period-doubling copy for long overlapping matches.
   (def- dec-copy-double! ((dst !u8-vec) (pos i64) (span i64) (rem i64)) -> !u8-vec
@@ -461,11 +491,11 @@
   (def- dec-block ((dst !u8-vec) (s str) (p i64) (end i64) (o i64) (floor i64) (bcap i64) (last i64)) -> !u8-vec
     (let* ((u0 (u8-vec-len dst))
            (slim (let ((a (fx- u0 48)) (b (fx- bcap 32))) (if (fx< a b) a b)))
-           (end18 (fx- end 18))
+           (end19 (fx- end 19))
            ((d1 !u8-vec)
-            (if (and (fx< p end18) (fx<= o slim))
-              (dec-fast dst s p end18 o floor slim last 0)
-              (dec-exit dst p o last)))
+            (if (and (fx< p end19) (fx<= o slim))
+              (dec-fast dst s p o end19 floor slim last 0)
+              (dec-exit dst p o (fx+ last 1))))
            (u1 (u8-vec-len d1))
            (p1 (u8-vec-u32-at d1 (fx- u1 12)))
            (o1 (u8-vec-u32-at d1 (fx- u1 8)))
@@ -477,32 +507,64 @@
           (cond
             ((fx< st 0) (u8-vec-set-u32 d1 (fx- u1 4) 2147483648))
             ((fx= st 0)
-             (let* (((d2 !u8-vec) (if (fx= q r) d1 (enc-copy-lit! d1 o1 s q r)))
+             (let* (((d2 !u8-vec) (if (fx= q r) d1 (dec-copy-lit! d1 o1 s q r)))
                     ((d3 !u8-vec) (dec-copy-match! d2 pos2 dist len2)))
                (dec-block d3 s np end (fx+ pos2 len2) floor bcap pos2)))
             (t
-             (let (((d2 !u8-vec) (if (fx= q r) d1 (enc-copy-lit! d1 o1 s q r))))
+             (let (((d2 !u8-vec) (if (fx= q r) d1 (dec-copy-lit! d1 o1 s q r))))
                (u8-vec-set-u32 d2 (fx- (u8-vec-len d2) 4) pos2))))))))
 
-  ;; Decodes a single-block compressed independent LZ4 frame s[pos..end) into dst starting at cur;
-  ;; stores end offset (cur + produced) in dst[len-4] on success or 0x80000000 to fall back to lz4/frame-decompress-limit.
+  ;; Decodes all blocks of one LZ4 frame s[bp..end) into dst starting at o (frame start cur, cap fcap), handling
+  ;; both single- and multi-block frames, independent and linked blocks, and uncompressed blocks (O(1) Wasm32 stack).
+  (def- dec-blocks ((dst !u8-vec) (s str) (bp i64) (end i64) (o i64) (cur i64)
+                    (bmax i64) (fcap i64) (indep? bool) (decl i64)) -> !u8-vec
+    (let ((u (u8-vec-len dst)))
+      (if (fx> (fx+ bp 4) end)
+        (u8-vec-set-u32 dst (fx- u 4) 2147483648)
+        (let* ((word (bytes-u32-at s bp)) (q (fx+ bp 4)))
+          (if (fx= word 0)
+            (let ((prod (fx- o cur)))
+              (if (and (fx= q end) (fx>= prod 0) (or (fx< decl 0) (fx= prod decl)))
+                (u8-vec-set-u32 dst (fx- u 4) o)
+                (u8-vec-set-u32 dst (fx- u 4) 2147483648)))
+            (let* ((n (fxand word 2147483647)) (be (fx+ q n))
+                   (bound (fx+ o bmax))
+                   (bcap (if (fx< bound fcap) bound fcap)))
+              (cond
+                ((or (fx> n bmax) (fx> be end)) (u8-vec-set-u32 dst (fx- u 4) 2147483648))
+                ((fx>= word 2147483648)
+                 (if (fx> (fx+ o n) bcap)
+                   (u8-vec-set-u32 dst (fx- u 4) 2147483648)
+                   (let (((d1 !u8-vec) (if (fx= n 0) dst (dec-copy-lit! dst o s q be))))
+                     (dec-blocks d1 s be end (fx+ o n) cur bmax fcap indep? decl))))
+                (t
+                 (let* ((fl (if indep? o cur))
+                        ((d1 !u8-vec) (dec-block dst s q be o fl bcap -1))
+                        (o2 (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4))))
+                   (if (or (fx>= o2 2147483648) (fx< o2 o) (fx> o2 bcap))
+                     (u8-vec-set-u32 d1 (fx- (u8-vec-len d1) 4) 2147483648)
+                     (dec-blocks d1 s be end o2 cur bmax fcap indep? decl)))))))))))
+
+  ;; Decodes any standard no-checksum, no-dictionary LZ4 frame s[pos..end) (single- or multi-block, independent or
+  ;; linked, compressed or uncompressed blocks) directly into dst at cur; stores cur+produced in dst[len-4] or
+  ;; 0x80000000 to fall back to lz4/frame-decompress-limit.
   (def- dec-one-at ((dst !u8-vec) (cur i64) (s str) (pos i64) (end i64) (limit i64)) -> !u8-vec
     (let ((u (u8-vec-len dst)))
-      (if (or (fx< (fx- end pos) 15) (fx< limit 0) (fx> limit 67108864)
+      (if (or (fx< (fx- end pos) 11) (fx< limit 0) (fx> limit 67108864)
               (not (fx= (bytes-u32-at s pos) 407708164)))
         (u8-vec-set-u32 dst (fx- u 4) 2147483648)
         (let* ((flags (byte s (fx+ pos 4)))
                (bd (byte s (fx+ pos 5)))
                (kind (fxand (fxshr bd 4) 7)))
-          (if (or (not (or (fx= flags 96) (fx= flags 104)))
+          (if (or (not (fx= (fxand flags 215) 64))
                   (not (fx= (fxand bd 143) 0))
                   (fx< kind 4))
             (u8-vec-set-u32 dst (fx- u 4) 2147483648)
-            (let* ((size? (fx= flags 104))
+            (let* ((size? (not (fx= (fxand flags 8) 0)))
                    (r (fx+ pos (if size? 14 6))))
-              (if (fx>= (fx+ r 5) end)
+              (if (fx> (fx+ r 5) end)
                 (u8-vec-set-u32 dst (fx- u 4) 2147483648)
-                (let* ((hc (fxand (fxshr (lz4/xxh32 (sub s (fx+ pos 4) r)) 8) 255))
+                (let* ((hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255))
                        (decl-ok
                         (if (not size?) t
                           (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)
@@ -512,39 +574,29 @@
                     (let* ((decl (if size? (bytes-u32-at s (fx+ pos 6)) -1))
                            (cap (if size? decl limit))
                            (bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
-                           (bp (fx+ r 1))
-                           (word (bytes-u32-at s bp))
-                           (q (fx+ bp 4))
-                           (n (fxand word 2147483647))
-                           (be (fx+ q n)))
-                      (cond
-                        ((or (fx= word 0) (fx>= word 2147483648) (fx> n bmax)
-                             (not (fx= (fx+ be 4) end)) (not (fx= (bytes-u32-at s be) 0))
-                             (fx> cap 16777216) (fx> cap (fxshl (fx- end pos) 6)) (fx< u (fx+ (fx+ cur cap) 48)))
-                         (u8-vec-set-u32 dst (fx- u 4) 2147483648))
-                        (t
-                         (let* ((bcap (fx+ cur (if (fx< bmax cap) bmax cap)))
-                                ((d1 !u8-vec) (dec-block dst s q be cur cur bcap -1))
-                                (st (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4)))
-                                (prod (fx- st cur)))
-                           (if (and (fx< st 2147483648) (fx>= prod 0) (or (fx< decl 0) (fx= prod decl)))
-                             d1
-                             (u8-vec-set-u32 d1 (fx- (u8-vec-len d1) 4) 2147483648)))))))))))))))
+                           (indep? (not (fx= (fxand flags 32) 0))))
+                      (if (or (fx> cap 16777216) (fx> cap (fxshl (fx- end pos) 6)) (fx< u (fx+ (fx+ cur cap) 48)))
+                        (u8-vec-set-u32 dst (fx- u 4) 2147483648)
+                        (dec-blocks dst s (fx+ r 1) end cur cur bmax (fx+ cur cap) indep? decl))))))))))))
 
-  ;; Allocation-free pre-check (needs end - pos >= 15): magic, FLG 0x60/0x68 and exactly one block before the end mark,
-  ;; so frames the fast path always rejects (linked or multi-block, as Arrow C++ writes) never pay for a scratch buffer.
+  ;; Allocation-free pre-check (needs end - pos >= 11): magic, FLG in {0x40, 0x48, 0x60, 0x68} (independent or linked,
+  ;; with or without content size, no block/content checksum or dict), valid BD, and enough bytes for header + end mark.
   (def- fast-frame? ((s str) (pos i64) (end i64)) -> bool
-    (let ((flags (byte s (fx+ pos 4))))
-      (and (fx= (bytes-u32-at s pos) 407708164) (or (fx= flags 96) (fx= flags 104))
-           (let ((q (fx+ pos (if (fx= flags 104) 19 11))))
-             (and (fx< q end) (fx= (fx+ (fx+ q (fxand (bytes-u32-at s (fx- q 4)) 2147483647)) 4) end))))))
+    (let* ((flags (byte s (fx+ pos 4)))
+           (bd (byte s (fx+ pos 5)))
+           (need (if (not (fx= (fxand flags 8) 0)) 19 11)))
+      (and (fx= (bytes-u32-at s pos) 407708164)
+           (fx= (fxand flags 215) 64)
+           (fx= (fxand bd 143) 0)
+           (fx>= (fxand (fxshr bd 4) 7) 4)
+           (fx>= (fx- end pos) need))))
 
   ;; Zero-sub, branchless u32-wide LZ4_FRAME decoder for s[pos..end) with exact output cap limit.
   (def frame-decompress-range ((s str) (pos i64) (end i64) (limit i64)) -> (r/Result str str)
     (if (not (range-ok? s pos end))
       (r/Err "arrow: LZ4 input range out of bounds")
       (let* ((clen (fx- end pos))
-             (cap-ok (and (fx>= limit 0) (fx<= limit 16777216) (fx>= clen 15) (fx<= limit (fxshl clen 6))
+             (cap-ok (and (fx>= limit 0) (fx<= limit 16777216) (fx>= clen 11) (fx<= limit (fxshl clen 6))
                           (fast-frame? s pos end))))
         (if (not cap-ok)
           (lz4/frame-decompress-limit (sub s pos end) limit)
@@ -560,7 +612,7 @@
       (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it))
              (clen (fx- end pos)) (lim (decspec-lim it)))
         (bucket-sum-dec (cdr xs)
-          (if (and (range-ok? s pos end) (fx> lim 0) (fx<= lim 16777216) (fx>= clen 15)
+          (if (and (range-ok? s pos end) (fx> lim 0) (fx<= lim 16777216) (fx>= clen 11)
                    (fx<= lim (fxshl clen 6)) (fast-frame? s pos end))
             (let ((s2 (fx+ acc lim))) (if (fx> s2 16777216) 16777216 s2))
             acc)))))
