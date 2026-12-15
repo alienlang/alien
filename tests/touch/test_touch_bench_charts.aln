@@ -62,7 +62,43 @@
              (fv (get root "formal_verification_lean4")))
         (= (j/get-int fv "theorems_verified" -1) 475)))))
 
-;; Extract the quoted literal body following def-fn-name in merge_clean_aot_compile.aln.
+;; Strip Alien ';' line comments while respecting string literals and backslash escapes.
+(def- strip-aln-comments-loop ((s str) (i i64) (n i64) (in-str bool) (esc bool)
+                               (in-cmt bool) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        (in-cmt
+         (if (= b 10)
+           (strip-aln-comments-loop s (+ i 1) n nil nil nil (strbuf-push-byte! sb 10))
+           (strip-aln-comments-loop s (+ i 1) n nil nil t sb)))
+        (in-str
+         (cond
+           (esc (strip-aln-comments-loop s (+ i 1) n t nil nil (strbuf-push-byte! sb b)))
+           ((= b 92) (strip-aln-comments-loop s (+ i 1) n t t nil (strbuf-push-byte! sb b)))
+           ((= b 34) (strip-aln-comments-loop s (+ i 1) n nil nil nil (strbuf-push-byte! sb b)))
+           (t (strip-aln-comments-loop s (+ i 1) n t nil nil (strbuf-push-byte! sb b)))))
+        ((= b 59)
+         (strip-aln-comments-loop s (+ i 1) n nil nil t sb))
+        ((= b 34)
+         (strip-aln-comments-loop s (+ i 1) n t nil nil (strbuf-push-byte! sb b)))
+        (t
+         (strip-aln-comments-loop s (+ i 1) n nil nil nil (strbuf-push-byte! sb b)))))))
+
+;; Return Alien source code with all ';' comments removed outside string literals.
+(def- strip-aln-comments ((s str)) -> str
+  (strip-aln-comments-loop s 0 (len s) nil nil nil (strbuf-new (len s))))
+
+;; Compare two lists of strings for exact element-by-element equality.
+(def- str-list-equal? ((xs (list str)) (ys (list str))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    ((not (equal (car xs) (car ys))) nil)
+    (t (str-list-equal? (cdr xs) (cdr ys)))))
+
+;; Extract the quoted literal body following def-fn-name in comment-stripped merge_clean_aot_compile.aln.
 (def- extract-canonical-str ((src str) (fn-name str)) -> str
   (let ((p0 (find-from src fn-name 0)))
     (if (< p0 0) ""
@@ -71,23 +107,34 @@
           (let ((q1 (find-from src "\")" (+ q0 1))))
             (if (< q1 0) "" (sub src (+ q0 1) q1))))))))
 
-;; Return true if the runner emits the exact complete JSON methodology field value s.
-(def- runner-emits-exact-methodology? ((runner str) (s str)) -> bool
-  (>= (find-from runner (cat "\\\"methodology\\\": \\\"" s "\\\",\\n") 0) 0))
+;; Extract all emitted JSON methodology field literals from comment-stripped runner source in order.
+(def- extract-runner-methodologies ((src str) (pos i64) (acc (list str))) -> (list str)
+  (let* ((pfx "\\\"methodology\\\": \\\"")
+         (sfx "\\\",\\n")
+         (hit (find-from src pfx pos)))
+    (if (< hit 0)
+      (reverse acc)
+      (let* ((vstart (+ hit (len pfx)))
+             (vend (find-from src sfx vstart)))
+        (if (< vend 0)
+          (reverse (cons "" acc))
+          (extract-runner-methodologies src (+ vend (len sfx))
+                                        (cons (sub src vstart vend) acc)))))))
 
-;; Verify all 4 canonical methodology strings in merge_clean_aot_compile.aln match the runner's exact emitted values.
+;; Verify comment-stripped runner emits exactly the 4 canonical methodology strings in merge_clean_aot_compile.aln.
 (def- canonical-strings-in-sync? () -> bool !fs-ro
-  (let* ((runner (read-file "bench/touch/bench_clean_aot_compile.aln"))
-         (merger (read-file "bench/touch/merge_clean_aot_compile.aln"))
-         (s1 (extract-canonical-str merger "(def- canonical-linux-wall-methodology"))
-         (s2 (extract-canonical-str merger "(def- canonical-linux-perf-methodology"))
-         (s3 (extract-canonical-str merger "(def- canonical-linux-gradle-methodology"))
-         (s4 (extract-canonical-str merger "(def- canonical-macos-ios-methodology")))
+  (let* ((runner-code (strip-aln-comments (read-file "bench/touch/bench_clean_aot_compile.aln")))
+         (merger-code (strip-aln-comments (read-file "bench/touch/merge_clean_aot_compile.aln")))
+         (s1 (extract-canonical-str merger-code "(def- canonical-linux-wall-methodology"))
+         (s2 (extract-canonical-str merger-code "(def- canonical-linux-perf-methodology"))
+         (s3 (extract-canonical-str merger-code "(def- canonical-linux-gradle-methodology"))
+         (s4 (extract-canonical-str merger-code "(def- canonical-macos-ios-methodology"))
+         (emitted (extract-runner-methodologies runner-code 0 nil))
+         (spoof ";; \"  \\\"methodology\\\": \\\"orig\\\",\\n\"\n\"  \\\"methodology\\\": \\\"mutated\\\",\\n\"\n")
+         (spoof-vals (extract-runner-methodologies (strip-aln-comments spoof) 0 nil)))
     (and (> (len s1) 40) (> (len s2) 40) (> (len s3) 40) (> (len s4) 40)
-         (runner-emits-exact-methodology? runner s1)
-         (runner-emits-exact-methodology? runner s2)
-         (runner-emits-exact-methodology? runner s3)
-         (runner-emits-exact-methodology? runner s4))))
+         (str-list-equal? emitted (list s1 s2 s4 s3))
+         (str-list-equal? spoof-vals (list "mutated")))))
 
 ;; Run all Touch benchmark chart, schema, and clean-AOT parser regression checks.
 (def main () -> i64 (!fs-ro !io !exec)
