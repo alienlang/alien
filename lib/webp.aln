@@ -311,6 +311,29 @@
              (g (fxand (fxshr argb 8) 255)))
         (alph-pal-u8! src pal (fx+ i 1) n (u8-vec-set out i g)))))
 
+  ;; Copies raw alpha bytes from s[so, so+n) into dst[0, n) without allocating a substring or calling PNG R5.
+  (def- alph-copy-raw! ((s str) (so i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (alph-copy-raw! s so (fx+ i 4) n (u8-vec-set-u32 dst i (bytes-u32-at s (fx+ so i)))))
+      ((fx< i n)
+       (alph-copy-raw! s so (fx+ i 1) n (u8-vec-set dst i (byte s (fx+ so i)))))
+      (t dst)))
+
+  ;; Reconstructs one horizontal (left-predicted) alpha row over [i, end) given the decoded left byte.
+  (def- alph-sub-row! ((buf !u8-vec) (i i64) (end i64) (left i64)) -> !u8-vec
+    (if (fx>= i end)
+      buf
+      (let ((v (fxand (fx+ (u8-vec-ref buf i) left) 255)))
+        (alph-sub-row! (u8-vec-set buf i v) (fx+ i 1) end v))))
+
+  ;; Reconstructs one vertical (top-predicted) alpha row over [i, end) from row i - w.
+  (def- alph-up-row! ((buf !u8-vec) (w i64) (i i64) (end i64)) -> !u8-vec
+    (if (fx>= i end)
+      buf
+      (let ((v (fxand (fx+ (u8-vec-ref buf i) (u8-vec-ref buf (fx- i w))) 255)))
+        (alph-up-row! (u8-vec-set buf i v) w (fx+ i 1) end))))
+
   ;; Reconstructs one gradient-filtered alpha row at [o, o+w) for y >= 1: x = 0 predicts from above, x >= 1 from
   ;; clip(left + above - above_left) (RFC 9649 Section 2.7.1.4), walking i in (o, end) with the decoded left byte.
   (def- alph-grad-row! ((buf !u8-vec) (w i64) (i i64) (end i64) (left i64)) -> !u8-vec
@@ -321,21 +344,20 @@
              (v (fxand (fx+ (u8-vec-ref buf i) (cond ((fx< p 0) 0) ((fx> p 255) 255) (t p))) 255)))
         (alph-grad-row! (u8-vec-set buf i v) w (fx+ i 1) end v))))
 
-  ;; Applies the RFC 9649 Section 2.7.1.4 inverse alpha filter (1=horiz, 2=vert, 3=grad) in place, row by row:
-  ;; row 0 of every filter is a left-predicted PNG Sub row, vertical rows are PNG Up rows, horizontal rows are Sub rows
-  ;; whose first byte is first predicted from above, and gradient rows run the exact clamped scalar predictor.
+  ;; Applies the RFC 9649 Section 2.7.1.4 inverse alpha filter (1=horiz, 2=vert, 3=grad) in place, row by row,
+  ;; using pure loops so WebP-only --lib builds never pull PNG R5 unfilter routines.
   (def- alph-unfilter! ((buf !u8-vec) (w i64) (h i64) (filt i64) (y i64)) -> !u8-vec
     (if (or (fx= filt 0) (fx>= y h))
       buf
       (let* ((o (fx* y w))
              ((b1 !u8-vec)
               (cond
-                ((fx= y 0) (u8-vec-png-unfilter-row 1 1 buf 0 buf 0 buf 0 w))
-                ((fx= filt 2) (u8-vec-png-unfilter-row 2 1 buf o buf o buf (fx- o w) w))
+                ((fx= y 0) (let ((v0 (u8-vec-ref buf 0))) (alph-sub-row! buf 1 w v0)))
+                ((fx= filt 2) (alph-up-row! buf w o (fx+ o w)))
                 (t (let* ((v0 (fxand (fx+ (u8-vec-ref buf o) (u8-vec-ref buf (fx- o w))) 255))
                           ((b0 !u8-vec) (u8-vec-set buf o v0)))
                      (if (fx= filt 1)
-                       (u8-vec-png-unfilter-row 1 1 b0 o b0 o b0 0 w)
+                       (alph-sub-row! b0 (fx+ o 1) (fx+ o w) v0)
                        (alph-grad-row! b0 w (fx+ o 1) (fx+ o w) v0)))))))
         (alph-unfilter! b1 w h filt (fx+ y 1)))))
 
@@ -359,7 +381,7 @@
          (let ((npx (fx* fw fh)))
            (if (not (fx= (fx- alen 1) npx))
              (res/Err "webp: invalid raw ALPH length")
-             (let (((buf !u8-vec) (u8-vec-png-unfilter-row 0 1 (u8-vec-make npx 0) 0 s (fx+ as0 1) (u8-vec-make 0 0) 0 npx)))
+             (let (((buf !u8-vec) (alph-copy-raw! s (fx+ as0 1) 0 npx (u8-vec-make npx 0))))
                (res/Ok (cons (alph-unfilter! buf fw fh filt 0) (cons rem-lut rem-work)))))))
         (t
          (match (tr/decode-transforms-for-rgba-budget (h/make-bitinput s (fxshl ae0 3))
