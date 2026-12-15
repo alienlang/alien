@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 89 fns, 8 structs | 32 effectful]
+// [Alien pure view (ts) | 91 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -768,6 +768,37 @@ export namespace acr_swim {
     }
   }
 
+  /** Saturating addition of a non-negative nanosecond delta onto monotonic timestamp a (clamped at 2^60 - 1). */
+  // local
+  function nsAdd(a: bigint, b: bigint): bigint {
+    const mx = swimIncarnationMax();
+    if ((b <= 0n)) {
+      return a;
+    } else if ((a >= al_wrap((mx - b)))) {
+      return mx;
+    } else {
+      return al_wrap((a + b));
+    }
+  }
+
+  /** Overflow-safe non-negative nanosecond difference deadline - now saturated at 2^60 - 1 (0 when deadline <= now). */
+  // local
+  function nsRem(deadline: bigint, now: bigint): bigint {
+    if ((deadline <= now)) {
+      return 0n;
+    } else if (((deadline >= 0n) && (now < 0n))) {
+      const mx = swimIncarnationMax();
+      const negNow = ((now === -1152921504606846976n) ? swimIncarnationMax() : al_wrap((0n - now)));
+      if ((deadline >= al_wrap((mx - negNow)))) {
+        return mx;
+      } else {
+        return al_wrap((deadline + negNow));
+      }
+    } else {
+      return al_wrap((deadline - now));
+    }
+  }
+
   /**
    * Escalate an expired direct probe to ping-req via up to indirect-k alive helpers, or suspect the
    * target at once when no helper (or no target pid) is available.
@@ -790,7 +821,7 @@ export namespace acr_swim {
         swimprobeSeq(pr),
         tid,
         tpid,
-        al_wrap((now + msToNs(swimconfigIndirectTimeoutMs(cfg))))
+        nsAdd(now, msToNs(swimconfigIndirectTimeoutMs(cfg)))
       )), picked[1]);
     }
   }
@@ -886,7 +917,7 @@ export namespace acr_swim {
     if (((!(al_eq(swimprobePhase(pr), sym("idle")))) || (now < swimstateNextProbeNs(st)))) {
       return st;
     } else {
-      const nextP = al_wrap((now + msToNs(swimconfigPeriodMs(cfg))));
+      const nextP = nsAdd(now, msToNs(swimconfigPeriodMs(cfg)));
       const members = swimstateMembers(st);
       const peers = collectPeersLoop(mapKeys(members), members, swimstateId(st), "", null, null);
       if ((peers === null)) {
@@ -898,7 +929,7 @@ export namespace acr_swim {
         const rumors = stateRumors(st);
         const wire = stateCrdtWire(st);
         const _ = send(tpid, SwimPing(seq, swimstateId(st), swimstateMe(st), rumors, wire));
-        const st1 = withProbeRound(withCursor(st, tid), makeSwimprobe(sym("direct"), seq, tid, tpid, al_wrap((now + msToNs(swimconfigAckTimeoutMs(cfg))))), ((seq >= swimIncarnationMax()) ? 1n : al_wrap((seq + 1n))), nextP, swimstateRng(st));
+        const st1 = withProbeRound(withCursor(st, tid), makeSwimprobe(sym("direct"), seq, tid, tpid, nsAdd(now, msToNs(swimconfigAckTimeoutMs(cfg)))), ((seq >= swimIncarnationMax()) ? 1n : al_wrap((seq + 1n))), nextP, swimstateRng(st));
         const rng2 = gossipToPeers(st1, rumors, wire, swimconfigGossipFanout(cfg));
         return withRng(st1, rng2);
       }
@@ -910,12 +941,12 @@ export namespace acr_swim {
   function nextWaitMs(st: SwimState, now: bigint): bigint {
     const cfg = swimstateCfg(st);
     const cap = swimconfigPeriodMs(cfg);
-    const dProbe = al_wrap((swimstateNextProbeNs(st) - now));
+    const dProbe = nsRem(swimstateNextProbeNs(st), now);
     const pr = swimstateProbe(st);
     const dNs = (
       al_eq(swimprobePhase(pr), sym("idle"))
         ? dProbe
-        : fxMin(dProbe, al_wrap((swimprobeDeadlineNs(pr) - now)))
+        : fxMin(dProbe, nsRem(swimprobeDeadlineNs(pr), now))
     );
     const ms = al_wrap(al_div(dNs, 1000000n));
     if ((ms <= 5n)) {
@@ -938,17 +969,22 @@ export namespace acr_swim {
     const st3 = expireRelays(st2, now);
     const st4 = checkProbeTimeout(st3, now);
     const st5 = maybeStartProbe(st4, now);
-    return withNextTick(st5, al_wrap((now + msToNs(nextWaitMs(st5, now)))));
+    return withNextTick(st5, nsAdd(now, msToNs(nextWaitMs(st5, now))));
   }
 
   /** Remaining wait in whole ms (rounded up, never negative) until monotonic deadline-ns. */
   // local
   function waitUntilMs(deadlineNs: bigint, now: bigint): bigint {
-    const d = al_wrap((deadlineNs - now));
+    const d = nsRem(deadlineNs, now);
     if ((d <= 0n)) {
       return 0n;
     } else {
-      return al_wrap(al_div(al_wrap((d + 999999n)), 1000000n));
+      const q = al_wrap(al_div(d, 1000000n));
+      if ((al_mod(d, 1000000n) === 0n)) {
+        return q;
+      } else {
+        return al_wrap((q + 1n));
+      }
     }
   }
 
@@ -992,7 +1028,7 @@ export namespace acr_swim {
     if ((al_len(swimstateRelays(st1)) >= swimRelayCap())) {
       return st1;
     } else {
-      const dl = al_wrap((now + msToNs(swimconfigIndirectTimeoutMs(swimstateCfg(st1)))));
+      const dl = nsAdd(now, msToNs(swimconfigIndirectTimeoutMs(swimstateCfg(st1))));
       send(targetPid, SwimIndirectPing(seq, swimstateMe(st1), requester));
       return withRelays(st1, cons(makeSwimrelay(seq, targetId, targetPid, requester, dl), swimstateRelays(st1)));
     }
@@ -1119,7 +1155,7 @@ export namespace acr_swim {
 
   /** Create a fresh single-member SwimState for node id with handle me at monotonic time now. */
   export function swimStateNew(id: string, me: SwimPid, cfg: SwimConfig, now: bigint): SwimState {
-    const p = al_wrap((now + msToNs(swimconfigPeriodMs(cfg))));
+    const p = nsAdd(now, msToNs(swimconfigPeriodMs(cfg)));
     return makeSwimstate(
       id,
       me,

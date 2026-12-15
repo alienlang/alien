@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 75 fns, 3 structs | 0 effectful]
+// [Alien pure view (cpp) | 76 fns, 3 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -589,14 +589,22 @@ struct GrpcSettings;
   return al_cat(al_bytes_byte((al_shr(v, int64_t{8}) & int64_t{255})), al_bytes_byte((v & int64_t{255})));
 }
 
-/// Read a big-endian 16-bit integer at off.
+/// Read a big-endian 16-bit integer at off (returns 0 if out of range).
 [[nodiscard]] int64_t rd_u16(std::string s, int64_t off) {
-  return (al_shl(al_at(s, off), int64_t{8}) | al_at(s, al_fx_add(off, int64_t{1})));
+  if ((off < int64_t{0}) || (off > al_fx_sub(al_len(s), int64_t{2}))) {
+    return int64_t{0};
+  } else {
+    return (al_shl(al_at(s, off), int64_t{8}) | al_at(s, al_fx_add(off, int64_t{1})));
+  }
 }
 
-/// Read a big-endian 32-bit integer at off.
+/// Read a big-endian 32-bit integer at off (returns 0 if out of range).
 [[nodiscard]] int64_t rd_u32(std::string s, int64_t off) {
-  return (al_shl(al_at(s, off), int64_t{24}) | (al_shl(al_at(s, al_fx_add(off, int64_t{1})), int64_t{16}) | (al_shl(al_at(s, al_fx_add(off, int64_t{2})), int64_t{8}) | al_at(s, al_fx_add(off, int64_t{3})))));
+  if ((off < int64_t{0}) || (off > al_fx_sub(al_len(s), int64_t{4}))) {
+    return int64_t{0};
+  } else {
+    return (al_shl(al_at(s, off), int64_t{24}) | (al_shl(al_at(s, al_fx_add(off, int64_t{1})), int64_t{16}) | (al_shl(al_at(s, al_fx_add(off, int64_t{2})), int64_t{8}) | al_at(s, al_fx_add(off, int64_t{3})))));
+  }
 }
 
 /// True when s begins with prefix.
@@ -783,8 +791,9 @@ struct GrpcSettings;
   }
 }
 
-/// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
-[[nodiscard]] int64_t parse_digits(std::string s, int64_t i, int64_t n, int64_t acc) {
+/// Inner loop parsing validated decimal digits s[i..n) into a 61-bit fixnum; -1 on non-digit or overflow.
+// local
+[[nodiscard]] int64_t parse_digits_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
     return acc;
   } else {
@@ -795,11 +804,25 @@ struct GrpcSettings;
         ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
         return int64_t{-1};
       } else {
-        return parse_digits(s, al_fx_add(i, int64_t{1}), n, al_fx_add(al_fx_mul(acc, int64_t{10}), d));
+        return parse_digits_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
       }
     } else {
       return int64_t{-1};
     }
+  }
+}
+
+/// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on out-of-range bounds, non-digit, or overflow.
+[[nodiscard]] int64_t parse_digits(std::string s, int64_t i, int64_t n, int64_t acc) {
+  if ((i < int64_t{0}) || (n < int64_t{0}) || (n > al_len(s)) || (acc < int64_t{0})) {
+    return int64_t{-1};
+  } else {
+    return parse_digits_loop(s, i, n, acc);
   }
 }
 
@@ -943,18 +966,22 @@ struct GrpcSettings;
     return al_reverse(acc);
   } else {
     const auto k0 = al_head(keys);
-    const auto k = al_string_downcase(k0);
-    const auto v0 = al_get(md, k0);
-    const auto start = _cu::md_left(v0, int64_t{0}, al_len(v0));
-    const auto v = al_if(ends_with(k, "-bin"), [&]() { return v0; }, [&]() { return al_sub(v0, start, md_right(v0, start, al_len(v0))); });
-    if ((!md_name_ok(k)) || md_reserved(k)) {
+    if (!(al_has(md, k0))) {
       return md_to_wire(md, al_tail(keys), acc);
-    } else if (ends_with(k, "-bin")) {
-      return md_to_wire(md, al_tail(keys), al_cons(al_cons(k, grpc_base64_encode(v)), acc));
-    } else if (md_value_ok(v)) {
-      return md_to_wire(md, al_tail(keys), al_cons(al_cons(k, v), acc));
     } else {
-      return md_to_wire(md, al_tail(keys), acc);
+      const auto k = al_string_downcase(k0);
+      const auto v0 = al_get(md, k0);
+      const auto start = _cu::md_left(v0, int64_t{0}, al_len(v0));
+      const auto v = al_if(ends_with(k, "-bin"), [&]() { return v0; }, [&]() { return al_sub(v0, start, md_right(v0, start, al_len(v0))); });
+      if ((!md_name_ok(k)) || md_reserved(k)) {
+        return md_to_wire(md, al_tail(keys), acc);
+      } else if (ends_with(k, "-bin")) {
+        return md_to_wire(md, al_tail(keys), al_cons(al_cons(k, grpc_base64_encode(v)), acc));
+      } else if (md_value_ok(v)) {
+        return md_to_wire(md, al_tail(keys), al_cons(al_cons(k, v), acc));
+      } else {
+        return md_to_wire(md, al_tail(keys), acc);
+      }
     }
   }
 }
@@ -1415,7 +1442,9 @@ struct GrpcSettings;
 /// Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
 /// table size updates before retaining any pair. On overflow close the connection.
 [[nodiscard]] h2::Hpackdecoderes gs_hpack_decode(h2::Hpackctx ctx, std::string block, int64_t pos, int64_t size, int64_t count, int64_t upds, std::vector<std::pair<std::string, std::string>> acc) {
-  if (pos == al_len(block)) {
+  if ((pos < int64_t{0}) || (pos > al_len(block))) {
+    return h2::hpackerr("HPACK decode offset out of range");
+  } else if (pos == al_len(block)) {
     return h2::hpackok(al_reverse(acc), ctx);
   } else {
     const auto b = al_at(block, pos);
@@ -1517,7 +1546,7 @@ struct GrpcSettings;
   }
 }
 
-/// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped >= 1 to guarantee progress).
+/// Split an HPACK block into HEADERS + CONTINUATION frames no larger than max-frame (clamped to 1..16777215).
 [[nodiscard]] std::string header_frames(int64_t sid, std::string block, int64_t off, int64_t max_frame, bool es, bool first, std::vector<std::string> acc) {
   const auto n = al_len(block);
   const auto pos = [&]() -> AlVal {
@@ -1529,7 +1558,15 @@ struct GrpcSettings;
       return off;
     }
   }();
-  const auto mf = ((max_frame < int64_t{1}) ? int64_t{16384} : max_frame);
+  const auto mf = [&]() -> AlVal {
+    if (max_frame < int64_t{1}) {
+      return int64_t{16384};
+    } else if (max_frame > int64_t{16777215}) {
+      return int64_t{16777215};
+    } else {
+      return max_frame;
+    }
+  }();
   const auto take = imin(al_fx_sub(n, pos), mf);
   const auto last = (al_fx_add(pos, take) >= n);
   const auto flags = (((first && es) ? int64_t{1} : int64_t{0}) | (al_truthy(last) ? int64_t{4} : int64_t{0}));
@@ -1607,12 +1644,13 @@ struct GrpcSettings;
 
 /// Return t iff SETTINGS payload p[off..n) contains any SETTINGS_INITIAL_WINDOW_SIZE (id 4) entry.
 [[nodiscard]] bool grpc_settings_has_iws_p(std::string p, int64_t off, int64_t n) {
-  if (off >= n) {
+  const auto lim = imin(n, al_len(p));
+  if ((off < int64_t{0}) || (off > al_fx_sub(lim, int64_t{6}))) {
     return false;
   } else if (rd_u16(p, off) == int64_t{4}) {
     return true;
   } else {
-    return grpc_settings_has_iws_p(p, al_fx_add(off, int64_t{6}), n);
+    return grpc_settings_has_iws_p(p, al_fx_add(off, int64_t{6}), lim);
   }
 }
 
@@ -1677,7 +1715,7 @@ struct GrpcSettings;
       );
     } else if (id == int64_t{4}) {
       if ((v > int64_t{2147483647}) ||
-        (al_fx_add(max_win, al_fx_sub(v, old_iw)) > int64_t{2147483647})) {
+        (al_fx_sub(v, old_iw) > al_fx_sub(int64_t{2147483647}, max_win))) {
         return make_grpcsettings(int64_t{3}, nullptr, int64_t{0}, int64_t{0}, iw, mf, ms);
       } else {
         return parse_settings_go(
@@ -1733,22 +1771,28 @@ struct GrpcSettings;
   }
 }
 
-/// Validate SETTINGS payload p in O(K), checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
+/// Validate SETTINGS payload p in O(K), rejecting non-6-byte lengths with FRAME_SIZE_ERROR (6)
+/// and checking intermediate INITIAL_WINDOW_SIZE overflow against max-win.
 [[nodiscard]] GrpcSettings grpc_parse_settings(std::string p, int64_t old_iw, int64_t max_win, int64_t old_mf, int64_t old_ms, bool from_server) {
-  return parse_settings_go(
-    p,
-    int64_t{0},
-    al_len(p),
-    old_iw,
-    max_win,
-    from_server,
-    false,
-    int64_t{0},
-    int64_t{0},
-    old_iw,
-    old_mf,
-    old_ms
-  );
+  const auto n = al_len(p);
+  if (!(al_mod(n, int64_t{6}) == int64_t{0})) {
+    return make_grpcsettings(int64_t{6}, nullptr, int64_t{0}, int64_t{0}, old_iw, old_mf, old_ms);
+  } else {
+    return parse_settings_go(
+      p,
+      int64_t{0},
+      n,
+      old_iw,
+      max_win,
+      from_server,
+      false,
+      int64_t{0},
+      int64_t{0},
+      old_iw,
+      old_mf,
+      old_ms
+    );
+  }
 }
 
 }  // namespace acr_grpc_codec
