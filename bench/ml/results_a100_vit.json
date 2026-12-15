@@ -125,6 +125,47 @@
      "bench_a100_vit_models.py": "7bfe3d905f012b4a7a8193a70468aebf9135765c0c9d630261a1d4bf25c2c60c",
      "bench_a100_vit_models.aln": "b13d92a4b96d312899cf0995045d708016f967588312b69f63e1242ce31a2fdf"
     }
+   },
+   {
+    "cells": [
+     "infer_bf16_b1",
+     "infer_bf16_b8",
+     "infer_bf16_b32",
+     "infer_bf16_b64",
+     "infer_f32_b1",
+     "infer_f32_b8",
+     "infer_f32_b32",
+     "infer_f32_b64",
+     "train_bf16_b32",
+     "train_bf16_b64",
+     "train_f32_b32",
+     "train_f32_b64"
+    ],
+    "date_utc": "2026-12-15T05:47:40Z",
+    "reason": "Alien-ML ViT-B/16 kernel & GEMM tuning refresh (BF16+FP32 VIT_GEMM sweep, mixed bf16->f32 wgrad, plain GEMM+GELU fc1 candidates, 32 KB vit_attn_fwd_bf16 & overlapped cp.async vit_attn_bwd_bf16); 3 independent Alien-ML trial processes per cell on NVIDIA A100-SXM4-80GB, retaining existing PyTorch/JAX/ONNXRuntime baselines",
+    "previous_alien_ml_ms": {
+     "infer_bf16_b1": 0.75906,
+     "infer_bf16_b8": 2.18874,
+     "infer_bf16_b32": 7.11669,
+     "infer_bf16_b64": 13.6205,
+     "infer_f32_b1": 3.56327,
+     "infer_f32_b8": 18.30989,
+     "infer_f32_b32": 68.30645,
+     "infer_f32_b64": 131.75447,
+     "train_bf16_b32": 25.80461,
+     "train_bf16_b64": 47.53998,
+     "train_f32_b32": 201.75284,
+     "train_f32_b64": 407.99117
+    },
+    "alien_active_handles_end": [
+     0,
+     0,
+     0
+    ],
+    "script_sha256": {
+     "bench_a100_vit_models.py": "7bfe3d905f012b4a7a8193a70468aebf9135765c0c9d630261a1d4bf25c2c60c",
+     "bench_a100_vit_models.aln": "38b1d988ba7e23078d6c3048a6dc36e7ec9f17afd743f6c8acf4fec0331326b7"
+    }
    }
   ]
  },
@@ -1297,120 +1338,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 0.75906,
-      "p95": 0.76167,
-      "min": 0.75657,
-      "max": 0.76167
+      "median": 0.736,
+      "p95": 0.73703,
+      "min": 0.73482,
+      "max": 0.73703
      },
-     "images_per_sec": {
-      "median": 1317.42,
-      "p95_floor": 1312.9
-     },
+     "images_per_sec": 1358.696,
      "trials": [
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 1,
        "windows_ms": [
-        0.76167,
-        0.76189,
-        0.76166,
-        0.76181,
-        0.76165,
-        0.76166,
-        0.76169
+        0.73578,
+        0.73598,
+        0.73619,
+        0.73613,
+        0.73597,
+        0.736,
+        0.73612
        ],
-       "ms_per_step": 0.76167,
-       "images_per_sec": 1312.90799,
+       "ms_per_step": 0.736,
+       "images_per_sec": 1358.68827,
        "gemm_layouts": {
         "qkv": {
-         "layout": "vg-nt",
-         "op_ms": 0.01115
+         "layout": "vg-nn",
+         "op_ms": 0.01041
         },
         "proj": {
-         "layout": "vg-nn",
-         "op_ms": 0.00801
+         "layout": "vg-nt",
+         "op_ms": 0.00731
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.01391
+         "op_ms": 0.01179
         },
         "fc2": {
          "layout": "vg-nn",
-         "op_ms": 0.01489
+         "op_ms": 0.01365
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 1,
        "windows_ms": [
-        0.75616,
-        0.75657,
-        0.75661,
-        0.7567,
-        0.75641,
-        0.75657,
-        0.75645
+        0.73678,
+        0.73695,
+        0.73689,
+        0.73715,
+        0.73705,
+        0.73709,
+        0.73703
        ],
-       "ms_per_step": 0.75657,
-       "images_per_sec": 1321.75476,
+       "ms_per_step": 0.73703,
+       "images_per_sec": 1356.80424,
+       "gemm_layouts": {
+        "qkv": {
+         "layout": "lt-nn",
+         "op_ms": 0.0132
+        },
+        "proj": {
+         "layout": "vg-nt",
+         "op_ms": 0.00743
+        },
+        "fc1": {
+         "layout": "vg-nn",
+         "op_ms": 0.01189
+        },
+        "fc2": {
+         "layout": "vg-nt",
+         "op_ms": 0.01366
+        }
+       }
+      },
+      {
+       "kind": "infer",
+       "dtype": "bf16",
+       "batch": 1,
+       "windows_ms": [
+        0.7348,
+        0.73481,
+        0.73482,
+        0.73484,
+        0.73456,
+        0.73488,
+        0.73484
+       ],
+       "ms_per_step": 0.73482,
+       "images_per_sec": 1360.88675,
        "gemm_layouts": {
         "qkv": {
          "layout": "vg-nn",
          "op_ms": 0.01039
         },
         "proj": {
-         "layout": "vg-nt",
-         "op_ms": 0.00762
+         "layout": "vg-nn",
+         "op_ms": 0.00732
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.01322
+         "op_ms": 0.0117
         },
         "fc2": {
          "layout": "vg-nn",
-         "op_ms": 0.01415
+         "op_ms": 0.01354
         }
-       },
-       "config_file": "alien_r1.json"
-      },
-      {
-       "kind": "infer",
-       "dtype": "bf16",
-       "batch": 1,
-       "windows_ms": [
-        0.75736,
-        0.75773,
-        0.75835,
-        0.75906,
-        0.75906,
-        0.75925,
-        0.75919
-       ],
-       "ms_per_step": 0.75906,
-       "images_per_sec": 1317.41718,
-       "gemm_layouts": {
-        "qkv": {
-         "layout": "vg-nn",
-         "op_ms": 0.01042
-        },
-        "proj": {
-         "layout": "xf-nn",
-         "op_ms": 0.00775
-        },
-        "fc1": {
-         "layout": "vg-nn",
-         "op_ms": 0.01325
-        },
-        "fc2": {
-         "layout": "vg-nn",
-         "op_ms": 0.01421
-        }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -1632,15 +1667,15 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.4561
+     "speedup": 1.5017
     },
     "jax": {
      "status": "win",
-     "speedup": 1.28
+     "speedup": 1.3201
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.4153
+     "speedup": 1.4597
     }
    },
    "fastest": "alien_ml"
@@ -1653,120 +1688,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 2.18874,
-      "p95": 2.19228,
-      "min": 2.14006,
-      "max": 2.19228
+      "median": 2.13898,
+      "p95": 2.18452,
+      "min": 2.12545,
+      "max": 2.18452
      },
-     "images_per_sec": {
-      "median": 3655.07,
-      "p95_floor": 3649.17
-     },
+     "images_per_sec": 3740.1,
      "trials": [
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 8,
        "windows_ms": [
-        2.13978,
-        2.13996,
-        2.14006,
-        2.13948,
-        2.14018,
-        2.14042,
-        2.1405
+        2.11299,
+        2.11799,
+        2.13931,
+        2.13898,
+        2.13995,
+        2.13929,
+        2.11909
        ],
-       "ms_per_step": 2.14006,
-       "images_per_sec": 3738.21469,
+       "ms_per_step": 2.13898,
+       "images_per_sec": 3740.10392,
        "gemm_layouts": {
         "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 0.03825
+         "layout": "vg-nn",
+         "op_ms": 0.03817
         },
         "proj": {
          "layout": "vg-nt",
-         "op_ms": 0.0155
+         "op_ms": 0.01558
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.04159
+         "op_ms": 0.0421
         },
         "fc2": {
-         "layout": "vg-nn",
-         "op_ms": 0.04256
+         "layout": "xf-nn",
+         "op_ms": 0.043
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 8,
        "windows_ms": [
-        2.18442,
-        2.18523,
-        2.18836,
-        2.18901,
-        2.18874,
-        2.18947,
-        2.22608
+        2.11036,
+        2.12499,
+        2.12545,
+        2.12788,
+        2.15079,
+        2.12878,
+        2.12531
        ],
-       "ms_per_step": 2.18874,
-       "images_per_sec": 3655.07429,
+       "ms_per_step": 2.12545,
+       "images_per_sec": 3763.90174,
        "gemm_layouts": {
         "qkv": {
          "layout": "lt-nn",
-         "op_ms": 0.03833
+         "op_ms": 0.03835
         },
         "proj": {
          "layout": "vg-nt",
-         "op_ms": 0.01546
+         "op_ms": 0.01543
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.04252
+         "op_ms": 0.04179
         },
         "fc2": {
-         "layout": "lt-nt",
-         "op_ms": 0.04297
+         "layout": "vg-nn",
+         "op_ms": 0.04335
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 8,
        "windows_ms": [
-        2.19149,
-        2.2173,
-        2.19017,
-        2.19228,
-        2.21511,
-        2.21048,
-        2.18867
+        2.17512,
+        2.17558,
+        2.17578,
+        2.18527,
+        2.19624,
+        2.18616,
+        2.18452
        ],
-       "ms_per_step": 2.19228,
-       "images_per_sec": 3649.17223,
+       "ms_per_step": 2.18452,
+       "images_per_sec": 3662.13005,
        "gemm_layouts": {
         "qkv": {
-         "layout": "vg-nn",
-         "op_ms": 0.03844
+         "layout": "lt-nn",
+         "op_ms": 0.03841
         },
         "proj": {
          "layout": "vg-nt",
-         "op_ms": 0.01565
+         "op_ms": 0.01572
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.04224
+         "op_ms": 0.04267
         },
         "fc2": {
          "layout": "lt-nt",
-         "op_ms": 0.04292
+         "op_ms": 0.0438
         }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -1988,15 +2017,15 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.1376
+     "speedup": 1.1641
     },
     "jax": {
      "status": "win",
-     "speedup": 1.15
+     "speedup": 1.1768
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.7894
+     "speedup": 1.831
     }
    },
    "fastest": "alien_ml"
@@ -2009,120 +2038,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 7.11669,
-      "p95": 7.12264,
-      "min": 6.93052,
-      "max": 7.12264
+      "median": 7.02603,
+      "p95": 7.17403,
+      "min": 6.88562,
+      "max": 7.17403
      },
-     "images_per_sec": {
-      "median": 4496.47,
-      "p95_floor": 4492.72
-     },
+     "images_per_sec": 4554.492,
      "trials": [
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 32,
        "windows_ms": [
-        6.91435,
-        6.92397,
-        6.97955,
-        6.99894,
-        6.92337,
-        6.93052,
-        6.99311
+        6.88543,
+        6.88562,
+        6.8874,
+        6.88491,
+        6.88344,
+        6.88584,
+        6.88737
        ],
-       "ms_per_step": 6.93052,
-       "images_per_sec": 4617.25616,
+       "ms_per_step": 6.88562,
+       "images_per_sec": 4647.36384,
        "gemm_layouts": {
         "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 0.10943
+         "layout": "vg-nn",
+         "op_ms": 0.11142
         },
         "proj": {
-         "layout": "vg-nn",
-         "op_ms": 0.03967
+         "layout": "vg-nt",
+         "op_ms": 0.03843
         },
         "fc1": {
-         "layout": "lt-nn",
-         "op_ms": 0.15354
+         "layout": "vg-nn",
+         "op_ms": 0.15686
         },
         "fc2": {
-         "layout": "xf-nn",
-         "op_ms": 0.13337
+         "layout": "lt-nn",
+         "op_ms": 0.13614
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 32,
        "windows_ms": [
-        7.05436,
-        7.22092,
-        7.20303,
-        7.12264,
-        7.12602,
-        7.099,
-        7.09643
+        6.97134,
+        6.99392,
+        7.03311,
+        7.09562,
+        7.02603,
+        7.02547,
+        7.09928
        ],
-       "ms_per_step": 7.12264,
-       "images_per_sec": 4492.71934,
+       "ms_per_step": 7.02603,
+       "images_per_sec": 4554.49561,
        "gemm_layouts": {
         "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 0.11209
+         "layout": "vg-nn",
+         "op_ms": 0.11052
         },
         "proj": {
-         "layout": "vg-nn",
-         "op_ms": 0.04039
+         "layout": "lt-nt",
+         "op_ms": 0.03877
         },
         "fc1": {
-         "layout": "lt-nn",
-         "op_ms": 0.15788
+         "layout": "vg-nn",
+         "op_ms": 0.15707
         },
         "fc2": {
-         "layout": "xf-nn",
-         "op_ms": 0.13643
+         "layout": "vg-nn",
+         "op_ms": 0.13428
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 32,
        "windows_ms": [
-        7.0679,
-        7.11669,
-        7.19781,
-        7.1841,
-        7.09677,
-        7.09627,
-        7.16974
+        7.07231,
+        7.07513,
+        7.20498,
+        7.2468,
+        7.2617,
+        7.17403,
+        7.07232
        ],
-       "ms_per_step": 7.11669,
-       "images_per_sec": 4496.47048,
+       "ms_per_step": 7.17403,
+       "images_per_sec": 4460.53334,
        "gemm_layouts": {
         "qkv": {
-         "layout": "vg-nn",
-         "op_ms": 0.11437
+         "layout": "lt-nn",
+         "op_ms": 0.11149
         },
         "proj": {
          "layout": "vg-nn",
-         "op_ms": 0.04127
+         "op_ms": 0.03862
         },
         "fc1": {
-         "layout": "lt-nn",
-         "op_ms": 0.15699
+         "layout": "vg-nn",
+         "op_ms": 0.16037
         },
         "fc2": {
-         "layout": "xf-nn",
-         "op_ms": 0.136
+         "layout": "vg-nn",
+         "op_ms": 0.13737
         }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -2344,15 +2367,15 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.1206
+     "speedup": 1.135
     },
     "jax": {
      "status": "win",
-     "speedup": 1.1954
+     "speedup": 1.2109
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.9058
+     "speedup": 1.9304
     }
    },
    "fastest": "alien_ml"
@@ -2365,120 +2388,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 13.6205,
-      "p95": 13.63499,
-      "min": 13.4416,
-      "max": 13.63499
+      "median": 13.60002,
+      "p95": 13.76871,
+      "min": 13.36328,
+      "max": 13.76871
      },
-     "images_per_sec": {
-      "median": 4698.8,
-      "p95_floor": 4693.81
-     },
+     "images_per_sec": 4705.875,
      "trials": [
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 64,
        "windows_ms": [
-        13.32578,
-        13.36906,
-        13.44358,
-        13.4416,
-        13.47461,
-        13.40209,
-        13.48637
+        13.2891,
+        13.36328,
+        13.46595,
+        13.53614,
+        13.29345,
+        13.28364,
+        13.41141
        ],
-       "ms_per_step": 13.4416,
-       "images_per_sec": 4761.33794,
+       "ms_per_step": 13.36328,
+       "images_per_sec": 4789.24336,
        "gemm_layouts": {
         "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 0.20987
+         "layout": "vg-nn",
+         "op_ms": 0.21195
         },
         "proj": {
-         "layout": "vg-nn",
-         "op_ms": 0.07661
+         "layout": "xf-nn",
+         "op_ms": 0.07555
         },
         "fc1": {
-         "layout": "lt-nt",
-         "op_ms": 0.29777
+         "layout": "vg-nn",
+         "op_ms": 0.31235
         },
         "fc2": {
-         "layout": "xf-nn",
-         "op_ms": 0.26507
+         "layout": "lt-nt",
+         "op_ms": 0.26226
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "bf16",
        "batch": 64,
        "windows_ms": [
-        13.54381,
-        13.63624,
-        13.63515,
-        13.63486,
-        13.54015,
-        13.63499,
-        13.63513
+        13.53516,
+        13.62432,
+        13.64192,
+        13.524,
+        13.59033,
+        13.68232,
+        13.60002
        ],
-       "ms_per_step": 13.63499,
-       "images_per_sec": 4693.80788,
+       "ms_per_step": 13.60002,
+       "images_per_sec": 4705.87543,
        "gemm_layouts": {
         "qkv": {
          "layout": "vg-nn",
-         "op_ms": 0.22066
+         "op_ms": 0.21069
         },
         "proj": {
          "layout": "vg-nn",
+         "op_ms": 0.07246
+        },
+        "fc1": {
+         "layout": "vg-nn",
+         "op_ms": 0.31462
+        },
+        "fc2": {
+         "layout": "lt-nt",
+         "op_ms": 0.25992
+        }
+       }
+      },
+      {
+       "kind": "infer",
+       "dtype": "bf16",
+       "batch": 64,
+       "windows_ms": [
+        13.76153,
+        13.8657,
+        13.86516,
+        13.72537,
+        13.70236,
+        13.8447,
+        13.76871
+       ],
+       "ms_per_step": 13.76871,
+       "images_per_sec": 4648.22049,
+       "gemm_layouts": {
+        "qkv": {
+         "layout": "vg-nn",
+         "op_ms": 0.21484
+        },
+        "proj": {
+         "layout": "xf-nn",
          "op_ms": 0.07823
         },
         "fc1": {
          "layout": "lt-nn",
-         "op_ms": 0.30759
+         "op_ms": 0.32153
         },
         "fc2": {
-         "layout": "vg-nn",
-         "op_ms": 0.25933
+         "layout": "lt-nt",
+         "op_ms": 0.26535
         }
-       },
-       "config_file": "alien_r1.json"
-      },
-      {
-       "kind": "infer",
-       "dtype": "bf16",
-       "batch": 64,
-       "windows_ms": [
-        13.59869,
-        13.62037,
-        13.62165,
-        13.62074,
-        13.61884,
-        13.6217,
-        13.6205
-       ],
-       "ms_per_step": 13.6205,
-       "images_per_sec": 4698.79891,
-       "gemm_layouts": {
-        "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 0.21371
-        },
-        "proj": {
-         "layout": "vg-nn",
-         "op_ms": 0.07967
-        },
-        "fc1": {
-         "layout": "vg-nn",
-         "op_ms": 0.31229
-        },
-        "fc2": {
-         "layout": "vg-nn",
-         "op_ms": 0.27513
-        }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -2700,15 +2717,15 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.161
+     "speedup": 1.1627
     },
     "jax": {
      "status": "win",
-     "speedup": 1.1877
+     "speedup": 1.1895
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.869
+     "speedup": 1.8719
     }
    },
    "fastest": "alien_ml"
@@ -2721,120 +2738,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 3.56327,
-      "p95": 3.56406,
-      "min": 3.50704,
-      "max": 3.56406
+      "median": 3.45131,
+      "p95": 3.51376,
+      "min": 3.43664,
+      "max": 3.51376
      },
-     "images_per_sec": {
-      "median": 280.64,
-      "p95_floor": 280.58
-     },
+     "images_per_sec": 289.745,
      "trials": [
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 1,
        "windows_ms": [
-        3.49715,
-        3.50069,
-        3.51052,
-        3.50704,
-        3.51056,
-        3.51432,
-        3.50461
+        3.43757,
+        3.43893,
+        3.43778,
+        3.43664,
+        3.43588,
+        3.4362,
+        3.43633
        ],
-       "ms_per_step": 3.50704,
-       "images_per_sec": 285.14083,
+       "ms_per_step": 3.43664,
+       "images_per_sec": 290.98223,
        "gemm_layouts": {
         "qkv": {
          "layout": "vg-nn",
-         "op_ms": 0.05582
+         "op_ms": 0.05654
         },
         "proj": {
-         "layout": "lt-nn",
-         "op_ms": 0.02625
+         "layout": "vg-nn",
+         "op_ms": 0.02483
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.07751
+         "op_ms": 0.0753
         },
         "fc2": {
-         "layout": "lt-nt",
-         "op_ms": 0.0736
+         "layout": "vg-nt",
+         "op_ms": 0.07385
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 1,
        "windows_ms": [
-        3.55714,
-        3.56416,
-        3.56305,
-        3.56327,
-        3.56418,
-        3.56349,
-        3.56305
+        3.45131,
+        3.44574,
+        3.46838,
+        3.46815,
+        3.44733,
+        3.45255,
+        3.44352
        ],
-       "ms_per_step": 3.56327,
-       "images_per_sec": 280.64094,
+       "ms_per_step": 3.45131,
+       "images_per_sec": 289.74505,
        "gemm_layouts": {
         "qkv": {
-         "layout": "vg-nn",
-         "op_ms": 0.05558
+         "layout": "vg-nt",
+         "op_ms": 0.05914
         },
         "proj": {
          "layout": "vg-nn",
-         "op_ms": 0.02613
+         "op_ms": 0.02388
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.07742
+         "op_ms": 0.07455
         },
         "fc2": {
-         "layout": "xf-nt",
-         "op_ms": 0.0735
+         "layout": "vg-nt",
+         "op_ms": 0.07346
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 1,
        "windows_ms": [
-        3.56406,
-        3.56298,
-        3.56359,
-        3.56535,
-        3.56434,
-        3.56303,
-        3.56429
+        3.5136,
+        3.51375,
+        3.51376,
+        3.53374,
+        3.51908,
+        3.53622,
+        3.50875
        ],
-       "ms_per_step": 3.56406,
-       "images_per_sec": 280.57873,
+       "ms_per_step": 3.51376,
+       "images_per_sec": 284.59526,
        "gemm_layouts": {
         "qkv": {
-         "layout": "vg-nn",
-         "op_ms": 0.0556
+         "layout": "lt-nn",
+         "op_ms": 0.06392
         },
         "proj": {
-         "layout": "lt-nn",
-         "op_ms": 0.02621
+         "layout": "vg-nn",
+         "op_ms": 0.02386
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.07746
+         "op_ms": 0.075
         },
         "fc2": {
          "layout": "xf-nt",
-         "op_ms": 0.07336
+         "op_ms": 0.07345
         }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -3056,15 +3067,15 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.0924
+     "speedup": 1.1279
     },
     "jax": {
-     "status": "tie",
-     "speedup": 1.0287
+     "status": "win",
+     "speedup": 1.062
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.1655
+     "speedup": 1.2033
     }
    },
    "fastest": "alien_ml"
@@ -3077,120 +3088,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 18.30989,
-      "p95": 18.32089,
-      "min": 18.18024,
-      "max": 18.32089
+      "median": 18.24334,
+      "p95": 18.45975,
+      "min": 17.95072,
+      "max": 18.45975
      },
-     "images_per_sec": {
-      "median": 436.92,
-      "p95_floor": 436.66
-     },
+     "images_per_sec": 438.516,
      "trials": [
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 8,
        "windows_ms": [
-        18.18024,
-        18.18537,
-        18.15629,
-        18.20677,
-        18.09204,
-        18.23801,
-        18.16693
+        17.89879,
+        17.98696,
+        17.92842,
+        17.97743,
+        17.91725,
+        17.98847,
+        17.95072
        ],
-       "ms_per_step": 18.18024,
-       "images_per_sec": 440.03812,
+       "ms_per_step": 17.95072,
+       "images_per_sec": 445.66448,
        "gemm_layouts": {
         "qkv": {
          "layout": "vg-nn",
-         "op_ms": 0.32635
+         "op_ms": 0.32662
         },
         "proj": {
-         "layout": "vg-nn",
-         "op_ms": 0.1165
+         "layout": "lt-nn",
+         "op_ms": 0.11685
         },
         "fc1": {
-         "layout": "lt-nn",
-         "op_ms": 0.46048
+         "layout": "vg-nn",
+         "op_ms": 0.45194
         },
         "fc2": {
-         "layout": "xf-nn",
-         "op_ms": 0.41933
+         "layout": "lt-nn",
+         "op_ms": 0.42417
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 8,
        "windows_ms": [
-        18.25354,
-        18.32166,
-        18.32089,
-        18.33552,
-        18.29991,
-        18.2821,
-        18.33029
+        18.20009,
+        18.26336,
+        18.1723,
+        18.25861,
+        18.24334,
+        18.17574,
+        18.32952
        ],
-       "ms_per_step": 18.32089,
-       "images_per_sec": 436.65991,
+       "ms_per_step": 18.24334,
+       "images_per_sec": 438.51622,
        "gemm_layouts": {
         "qkv": {
          "layout": "vg-nn",
-         "op_ms": 0.33289
+         "op_ms": 0.32854
         },
         "proj": {
-         "layout": "xf-nn",
-         "op_ms": 0.11878
+         "layout": "vg-nn",
+         "op_ms": 0.11548
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 0.46987
+         "op_ms": 0.44701
         },
         "fc2": {
          "layout": "xf-nn",
-         "op_ms": 0.4397
+         "op_ms": 0.42297
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 8,
        "windows_ms": [
-        18.32044,
-        18.30989,
-        18.28329,
-        18.33978,
-        18.26375,
-        18.33163,
-        18.25669
+        18.46557,
+        18.45015,
+        18.46431,
+        18.45818,
+        18.4581,
+        18.45975,
+        18.46557
        ],
-       "ms_per_step": 18.30989,
-       "images_per_sec": 436.92225,
+       "ms_per_step": 18.45975,
+       "images_per_sec": 433.37529,
        "gemm_layouts": {
         "qkv": {
          "layout": "vg-nn",
-         "op_ms": 0.33294
+         "op_ms": 0.33038
         },
         "proj": {
          "layout": "vg-nn",
-         "op_ms": 0.11866
+         "op_ms": 0.11611
         },
         "fc1": {
-         "layout": "lt-nn",
-         "op_ms": 0.46988
+         "layout": "vg-nn",
+         "op_ms": 0.45642
         },
         "fc2": {
-         "layout": "xf-nn",
-         "op_ms": 0.44008
+         "layout": "xf-nt",
+         "op_ms": 0.43199
         }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -3412,15 +3417,15 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "tie",
-     "speedup": 1.0168
+     "speedup": 1.0205
     },
     "jax": {
      "status": "win",
-     "speedup": 1.0599
+     "speedup": 1.0637
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.0638
+     "speedup": 1.0677
     }
    },
    "fastest": "alien_ml"
@@ -3433,120 +3438,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 68.30645,
-      "p95": 68.45008,
-      "min": 68.26977,
-      "max": 68.45008
+      "median": 67.03171,
+      "p95": 67.41947,
+      "min": 65.94433,
+      "max": 67.41947
      },
-     "images_per_sec": {
-      "median": 468.48,
-      "p95_floor": 467.49
-     },
+     "images_per_sec": 477.386,
      "trials": [
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        68.16624,
-        68.28661,
-        68.24348,
-        68.21101,
-        68.29963,
-        68.26977,
-        68.27438
+        65.90659,
+        65.89255,
+        65.96877,
+        65.94433,
+        65.93923,
+        65.95607,
+        65.96497
        ],
-       "ms_per_step": 68.26977,
-       "images_per_sec": 468.7287,
+       "ms_per_step": 65.94433,
+       "images_per_sec": 485.25779,
        "gemm_layouts": {
         "qkv": {
          "layout": "lt-nn",
-         "op_ms": 1.24953
+         "op_ms": 1.25508
         },
         "proj": {
          "layout": "vg-nn",
-         "op_ms": 0.42248
+         "op_ms": 0.41518
         },
         "fc1": {
          "layout": "vg-nn",
-         "op_ms": 1.72802
+         "op_ms": 1.72369
         },
         "fc2": {
          "layout": "vg-nn",
-         "op_ms": 1.70812
+         "op_ms": 1.63803
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        68.35516,
-        68.30645,
-        68.34258,
-        68.24445,
-        68.29076,
-        68.32393,
-        68.29233
+        67.03312,
+        66.97257,
+        66.98349,
+        67.00707,
+        67.04524,
+        67.05648,
+        67.03171
        ],
-       "ms_per_step": 68.30645,
-       "images_per_sec": 468.47698,
+       "ms_per_step": 67.03171,
+       "images_per_sec": 477.38597,
        "gemm_layouts": {
         "qkv": {
          "layout": "lt-nn",
-         "op_ms": 1.27694
+         "op_ms": 1.26588
         },
         "proj": {
          "layout": "vg-nn",
-         "op_ms": 0.42415
+         "op_ms": 0.41333
         },
         "fc1": {
-         "layout": "vg-nn",
-         "op_ms": 1.74388
+         "layout": "lt-nn",
+         "op_ms": 1.72825
         },
         "fc2": {
-         "layout": "xf-nn",
-         "op_ms": 1.7471
+         "layout": "vg-nn",
+         "op_ms": 1.67157
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        68.48046,
-        68.45008,
-        68.38481,
-        68.47858,
-        68.46981,
-        68.39095,
-        68.4473
+        67.41888,
+        67.4271,
+        67.4356,
+        67.40957,
+        67.41947,
+        67.39716,
+        67.46029
        ],
-       "ms_per_step": 68.45008,
-       "images_per_sec": 467.49398,
+       "ms_per_step": 67.41947,
+       "images_per_sec": 474.64034,
        "gemm_layouts": {
         "qkv": {
          "layout": "lt-nn",
-         "op_ms": 1.27695
+         "op_ms": 1.28038
         },
         "proj": {
-         "layout": "xf-nt",
-         "op_ms": 0.42417
+         "layout": "vg-nn",
+         "op_ms": 0.42223
         },
         "fc1": {
-         "layout": "vg-nn",
-         "op_ms": 1.74841
+         "layout": "lt-nn",
+         "op_ms": 1.74341
         },
         "fc2": {
-         "layout": "lt-nn",
-         "op_ms": 1.7419
+         "layout": "vg-nn",
+         "op_ms": 1.67715
         }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -3767,16 +3766,16 @@
    },
    "vs_alien_ml": {
     "pytorch": {
-     "status": "tie",
-     "speedup": 1.0162
+     "status": "win",
+     "speedup": 1.0355
     },
     "jax": {
      "status": "win",
-     "speedup": 1.0881
+     "speedup": 1.1088
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.0766
+     "speedup": 1.097
     }
    },
    "fastest": "alien_ml"
@@ -3789,120 +3788,114 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 131.75447,
-      "p95": 131.75642,
-      "min": 131.71157,
-      "max": 131.75642
+      "median": 130.50227,
+      "p95": 131.25228,
+      "min": 128.73412,
+      "max": 131.25228
      },
-     "images_per_sec": {
-      "median": 485.75,
-      "p95_floor": 485.74
-     },
+     "images_per_sec": 490.413,
      "trials": [
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 64,
        "windows_ms": [
-        131.7538,
-        131.61354,
-        131.74177,
-        131.8295,
-        131.71157,
-        131.52493,
-        131.66154
+        128.73412,
+        128.80811,
+        128.62468,
+        128.79572,
+        128.64099,
+        128.8105,
+        128.6421
        ],
-       "ms_per_step": 131.71157,
-       "images_per_sec": 485.91023,
+       "ms_per_step": 128.73412,
+       "images_per_sec": 497.1487,
        "gemm_layouts": {
         "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 2.46977
-        },
-        "proj": {
          "layout": "vg-nn",
-         "op_ms": 0.83869
-        },
-        "fc1": {
-         "layout": "lt-nn",
-         "op_ms": 3.42809
-        },
-        "fc2": {
-         "layout": "vg-nn",
-         "op_ms": 3.25827
-        }
-       },
-       "config_file": "alien_r0.json"
-      },
-      {
-       "kind": "infer",
-       "dtype": "f32",
-       "batch": 64,
-       "windows_ms": [
-        131.85098,
-        131.7528,
-        131.75447,
-        131.67046,
-        131.69774,
-        131.80513,
-        131.84199
-       ],
-       "ms_per_step": 131.75447,
-       "images_per_sec": 485.75203,
-       "gemm_layouts": {
-        "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 2.46994
+         "op_ms": 2.43443
         },
         "proj": {
          "layout": "xf-nn",
-         "op_ms": 0.84803
+         "op_ms": 0.81732
         },
         "fc1": {
-         "layout": "lt-nn",
-         "op_ms": 3.42969
+         "layout": "vg-nn",
+         "op_ms": 3.39337
         },
         "fc2": {
          "layout": "vg-nn",
-         "op_ms": 3.24047
+         "op_ms": 3.2041
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "infer",
        "dtype": "f32",
        "batch": 64,
        "windows_ms": [
-        131.76017,
-        131.66438,
-        131.84464,
-        131.73834,
-        131.75642,
-        131.77982,
-        131.69122
+        130.61243,
+        130.38368,
+        130.4525,
+        130.50227,
+        130.37225,
+        130.61532,
+        130.50812
        ],
-       "ms_per_step": 131.75642,
-       "images_per_sec": 485.74483,
+       "ms_per_step": 130.50227,
+       "images_per_sec": 490.41292,
        "gemm_layouts": {
         "qkv": {
-         "layout": "lt-nn",
-         "op_ms": 2.4665
+         "layout": "vg-nn",
+         "op_ms": 2.46986
         },
         "proj": {
-         "layout": "lt-nn",
-         "op_ms": 0.8484
+         "layout": "vg-nn",
+         "op_ms": 0.81233
         },
         "fc1": {
          "layout": "lt-nn",
-         "op_ms": 3.43947
+         "op_ms": 3.42045
         },
         "fc2": {
          "layout": "vg-nn",
-         "op_ms": 3.24549
+         "op_ms": 3.23793
         }
-       },
-       "config_file": "alien_r2.json"
+       }
+      },
+      {
+       "kind": "infer",
+       "dtype": "f32",
+       "batch": 64,
+       "windows_ms": [
+        131.25228,
+        131.22383,
+        131.28065,
+        131.22628,
+        131.28761,
+        131.34663,
+        131.20338
+       ],
+       "ms_per_step": 131.25228,
+       "images_per_sec": 487.61057,
+       "gemm_layouts": {
+        "qkv": {
+         "layout": "vg-nn",
+         "op_ms": 2.48144
+        },
+        "proj": {
+         "layout": "lt-nn",
+         "op_ms": 0.81246
+        },
+        "fc1": {
+         "layout": "vg-nn",
+         "op_ms": 3.44601
+        },
+        "fc2": {
+         "layout": "vg-nn",
+         "op_ms": 3.24989
+        }
+       }
       }
      ],
      "parity_pass": true
@@ -4124,15 +4117,15 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.0394
+     "speedup": 1.0494
     },
     "jax": {
      "status": "win",
-     "speedup": 1.0832
+     "speedup": 1.0935
     },
     "onnxruntime": {
      "status": "win",
-     "speedup": 1.0815
+     "speedup": 1.0919
     }
    },
    "fastest": "alien_ml"
@@ -4145,216 +4138,210 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 25.80461,
-      "p95": 25.87617,
-      "min": 25.80371,
-      "max": 25.87617
+      "median": 25.24134,
+      "p95": 25.28397,
+      "min": 25.23178,
+      "max": 25.28397
      },
-     "images_per_sec": {
-      "median": 1240.09,
-      "p95_floor": 1236.66
-     },
+     "images_per_sec": 1267.762,
      "trials": [
       {
        "kind": "train",
        "dtype": "bf16",
        "batch": 32,
        "windows_ms": [
-        25.74447,
-        25.84453,
-        25.73861,
-        25.87617,
-        26.00642,
-        26.77319,
-        26.25538
+        25.1788,
+        25.14486,
+        25.12298,
+        25.25658,
+        25.24134,
+        25.25155,
+        25.25713
        ],
-       "ms_per_step": 25.87617,
-       "images_per_sec": 1236.65925,
+       "ms_per_step": 25.24134,
+       "images_per_sec": 1267.76134,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "lt-nn",
-         "ms": 0.11083
-        },
-        "fwd:proj": {
-         "layout": "lt-nt",
-         "ms": 0.03938
-        },
-        "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 0.16362
-        },
-        "fwd:fc2": {
-         "layout": "vg-nn",
-         "ms": 0.13687
-        },
-        "dg:qkv": {
-         "layout": "vg-nn",
-         "ms": 0.10301
-        },
-        "dg:proj": {
-         "layout": "lt-nn",
-         "ms": 0.04299
-        },
-        "dg:fc1": {
-         "layout": "vg-nn",
-         "ms": 0.127
-        },
-        "dg:fc2": {
-         "layout": "vg-dgelu-nn",
-         "ms": 0.17511
-        },
-        "wg:qkv": {
-         "layout": "xf",
-         "ms": 0.09805
-        },
-        "wg:proj": {
-         "layout": "xf",
-         "ms": 0.04205
-        },
-        "wg:fc1": {
-         "layout": "xf",
-         "ms": 0.12917
-        },
-        "wg:fc2": {
-         "layout": "xf",
-         "ms": 0.12938
-        }
-       },
-       "config_file": "alien_r0.json"
-      },
-      {
-       "kind": "train",
-       "dtype": "bf16",
-       "batch": 32,
-       "windows_ms": [
-        25.80116,
-        25.80371,
-        25.79829,
-        25.79934,
-        25.98797,
-        27.11193,
-        26.36704
-       ],
-       "ms_per_step": 25.80371,
-       "images_per_sec": 1240.1317,
-       "gemm_layouts": {
-        "fwd:qkv": {
-         "layout": "vg-nn",
-         "ms": 0.11048
-        },
-        "fwd:proj": {
-         "layout": "xf-nn",
-         "ms": 0.03926
-        },
-        "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 0.16377
-        },
-        "fwd:fc2": {
-         "layout": "xf-nn",
-         "ms": 0.13746
-        },
-        "dg:qkv": {
-         "layout": "vg-nn",
-         "ms": 0.10394
-        },
-        "dg:proj": {
-         "layout": "lt-nt",
-         "ms": 0.04266
-        },
-        "dg:fc1": {
-         "layout": "xf-nn",
-         "ms": 0.1331
-        },
-        "dg:fc2": {
-         "layout": "vg-dgelu-nt",
-         "ms": 0.17501
-        },
-        "wg:qkv": {
-         "layout": "xf",
-         "ms": 0.09767
-        },
-        "wg:proj": {
-         "layout": "xf",
-         "ms": 0.04174
-        },
-        "wg:fc1": {
-         "layout": "xf",
-         "ms": 0.12774
-        },
-        "wg:fc2": {
-         "layout": "xf",
-         "ms": 0.12782
-        }
-       },
-       "config_file": "alien_r1.json"
-      },
-      {
-       "kind": "train",
-       "dtype": "bf16",
-       "batch": 32,
-       "windows_ms": [
-        25.7598,
-        25.79501,
-        25.80461,
-        25.79928,
-        25.87923,
-        26.8876,
-        26.2414
-       ],
-       "ms_per_step": 25.80461,
-       "images_per_sec": 1240.08859,
-       "gemm_layouts": {
-        "fwd:qkv": {
-         "layout": "lt-nn",
-         "ms": 0.1103
-        },
-        "fwd:proj": {
-         "layout": "vg-nn",
-         "ms": 0.03944
-        },
-        "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 0.16263
-        },
-        "fwd:fc2": {
-         "layout": "xf-nn",
-         "ms": 0.13661
-        },
-        "dg:qkv": {
          "layout": "vg-nn",
          "ms": 0.10334
         },
+        "fwd:proj": {
+         "layout": "vg-nt",
+         "ms": 0.03829
+        },
+        "fwd:fc1": {
+         "layout": "vg-nn",
+         "ms": 0.14824
+        },
+        "fwd:fc2": {
+         "layout": "vg-nn",
+         "ms": 0.12122
+        },
+        "dg:qkv": {
+         "layout": "vg-nt",
+         "ms": 0.09356
+        },
         "dg:proj": {
-         "layout": "xf-nt",
-         "ms": 0.04236
+         "layout": "vg-nt",
+         "ms": 0.03813
         },
         "dg:fc1": {
          "layout": "vg-nn",
-         "ms": 0.12743
+         "ms": 0.12067
         },
         "dg:fc2": {
          "layout": "vg-dgelu-nn",
-         "ms": 0.1755
+         "ms": 0.17842
         },
         "wg:qkv": {
-         "layout": "xf",
-         "ms": 0.09754
+         "layout": "vg",
+         "ms": 0.09404
         },
         "wg:proj": {
-         "layout": "xf",
-         "ms": 0.04157
+         "layout": "vg",
+         "ms": 0.04059
         },
         "wg:fc1": {
-         "layout": "xf",
-         "ms": 0.12806
+         "layout": "vg",
+         "ms": 0.11829
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 0.12875
+         "layout": "vg",
+         "ms": 0.11841
         }
-       },
-       "config_file": "alien_r2.json"
+       }
+      },
+      {
+       "kind": "train",
+       "dtype": "bf16",
+       "batch": 32,
+       "windows_ms": [
+        25.28929,
+        25.28333,
+        25.29031,
+        25.27505,
+        25.28397,
+        25.2892,
+        25.27585
+       ],
+       "ms_per_step": 25.28397,
+       "images_per_sec": 1265.62413,
+       "gemm_layouts": {
+        "fwd:qkv": {
+         "layout": "lt-nn",
+         "ms": 0.10335
+        },
+        "fwd:proj": {
+         "layout": "vg-nt",
+         "ms": 0.03813
+        },
+        "fwd:fc1": {
+         "layout": "vg-nn",
+         "ms": 0.14916
+        },
+        "fwd:fc2": {
+         "layout": "vg-nn",
+         "ms": 0.12157
+        },
+        "dg:qkv": {
+         "layout": "lt-nt",
+         "ms": 0.09393
+        },
+        "dg:proj": {
+         "layout": "xf-nt",
+         "ms": 0.03833
+        },
+        "dg:fc1": {
+         "layout": "xf-nn",
+         "ms": 0.1214
+        },
+        "dg:fc2": {
+         "layout": "vg-dgelu-nn",
+         "ms": 0.17915
+        },
+        "wg:qkv": {
+         "layout": "vg",
+         "ms": 0.09437
+        },
+        "wg:proj": {
+         "layout": "vg",
+         "ms": 0.04068
+        },
+        "wg:fc1": {
+         "layout": "vg",
+         "ms": 0.11864
+        },
+        "wg:fc2": {
+         "layout": "vg",
+         "ms": 0.11895
+        }
+       }
+      },
+      {
+       "kind": "train",
+       "dtype": "bf16",
+       "batch": 32,
+       "windows_ms": [
+        25.09959,
+        25.16814,
+        25.25409,
+        25.23178,
+        25.24468,
+        25.22182,
+        25.25639
+       ],
+       "ms_per_step": 25.23178,
+       "images_per_sec": 1268.24208,
+       "gemm_layouts": {
+        "fwd:qkv": {
+         "layout": "lt-nn",
+         "ms": 0.10332
+        },
+        "fwd:proj": {
+         "layout": "lt-nt",
+         "ms": 0.0384
+        },
+        "fwd:fc1": {
+         "layout": "vg-nn",
+         "ms": 0.27594
+        },
+        "fwd:fc2": {
+         "layout": "vg-nn",
+         "ms": 0.12137
+        },
+        "dg:qkv": {
+         "layout": "vg-nt",
+         "ms": 0.09359
+        },
+        "dg:proj": {
+         "layout": "xf-nt",
+         "ms": 0.03817
+        },
+        "dg:fc1": {
+         "layout": "vg-nn",
+         "ms": 0.1204
+        },
+        "dg:fc2": {
+         "layout": "vg-dgelu-nn",
+         "ms": 0.17866
+        },
+        "wg:qkv": {
+         "layout": "vg",
+         "ms": 0.09357
+        },
+        "wg:proj": {
+         "layout": "vg",
+         "ms": 0.04026
+        },
+        "wg:fc1": {
+         "layout": "vg",
+         "ms": 0.11833
+        },
+        "wg:fc2": {
+         "layout": "vg",
+         "ms": 0.11863
+        }
+       }
       }
      ],
      "parity_pass": true
@@ -4506,11 +4493,11 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.123
+     "speedup": 1.1481
     },
     "jax": {
      "status": "win",
-     "speedup": 1.4677
+     "speedup": 1.5004
     }
    },
    "fastest": "alien_ml"
@@ -4523,216 +4510,210 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 47.53998,
-      "p95": 47.62697,
-      "min": 47.4462,
-      "max": 47.62697
+      "median": 46.53952,
+      "p95": 46.68702,
+      "min": 46.40609,
+      "max": 46.68702
      },
-     "images_per_sec": {
-      "median": 1346.24,
-      "p95_floor": 1343.78
-     },
+     "images_per_sec": 1375.175,
      "trials": [
       {
        "kind": "train",
        "dtype": "bf16",
        "batch": 64,
        "windows_ms": [
-        47.53277,
-        47.34508,
-        47.42572,
-        48.88444,
-        47.67492,
-        47.62697,
-        47.68289
+        46.53952,
+        46.57814,
+        46.49497,
+        46.47022,
+        46.59482,
+        46.57892,
+        46.50399
        ],
-       "ms_per_step": 47.62697,
-       "images_per_sec": 1343.77635,
+       "ms_per_step": 46.53952,
+       "images_per_sec": 1375.17533,
        "gemm_layouts": {
         "fwd:qkv": {
          "layout": "lt-nn",
-         "ms": 0.2097
+         "ms": 0.21284
         },
         "fwd:proj": {
-         "layout": "xf-nn",
-         "ms": 0.07588
+         "layout": "vg-nn",
+         "ms": 0.0734
         },
         "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 0.30965
+         "layout": "vg-nn",
+         "ms": 0.32942
         },
         "fwd:fc2": {
-         "layout": "xf-nn",
-         "ms": 0.27223
+         "layout": "lt-nn",
+         "ms": 0.26666
         },
         "dg:qkv": {
          "layout": "vg-nn",
-         "ms": 0.20423
+         "ms": 0.19949
         },
         "dg:proj": {
          "layout": "lt-nn",
-         "ms": 0.08482
+         "ms": 0.07736
         },
         "dg:fc1": {
-         "layout": "xf-nn",
-         "ms": 0.27263
+         "layout": "lt-nn",
+         "ms": 0.262
         },
         "dg:fc2": {
          "layout": "vg-dgelu-nn",
-         "ms": 0.34285
+         "ms": 0.36333
         },
         "wg:qkv": {
-         "layout": "xf",
-         "ms": 0.189
+         "layout": "vg",
+         "ms": 0.18555
         },
         "wg:proj": {
-         "layout": "xf",
-         "ms": 0.0743
+         "layout": "vg",
+         "ms": 0.07124
         },
         "wg:fc1": {
          "layout": "xf",
-         "ms": 0.2565
+         "ms": 0.2543
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 0.25844
+         "layout": "vg",
+         "ms": 0.26703
         }
-       },
-       "config_file": "alien_r0.json"
+       }
       },
       {
        "kind": "train",
        "dtype": "bf16",
        "batch": 64,
        "windows_ms": [
-        47.28207,
-        47.26298,
-        47.36612,
-        48.70583,
-        47.89259,
-        47.64861,
-        47.4462
+        46.68702,
+        46.55986,
+        46.57644,
+        46.73579,
+        46.57473,
+        46.81323,
+        46.73656
        ],
-       "ms_per_step": 47.4462,
-       "images_per_sec": 1348.89628,
+       "ms_per_step": 46.68702,
+       "images_per_sec": 1370.83078,
        "gemm_layouts": {
         "fwd:qkv": {
          "layout": "vg-nn",
-         "ms": 0.21459
+         "ms": 0.21376
         },
         "fwd:proj": {
-         "layout": "xf-nn",
-         "ms": 0.08046
+         "layout": "vg-nn",
+         "ms": 0.07356
         },
         "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 0.31282
+         "layout": "vg-nn",
+         "ms": 0.32964
         },
         "fwd:fc2": {
-         "layout": "vg-nn",
-         "ms": 0.27207
+         "layout": "lt-nt",
+         "ms": 0.26723
         },
         "dg:qkv": {
          "layout": "vg-nn",
-         "ms": 0.20564
+         "ms": 0.2
         },
         "dg:proj": {
-         "layout": "xf-nn",
-         "ms": 0.08499
+         "layout": "lt-nn",
+         "ms": 0.07719
         },
         "dg:fc1": {
-         "layout": "xf-nn",
-         "ms": 0.27203
+         "layout": "lt-nn",
+         "ms": 0.26204
         },
         "dg:fc2": {
          "layout": "vg-dgelu-nn",
-         "ms": 0.34348
+         "ms": 0.36476
         },
         "wg:qkv": {
-         "layout": "xf",
-         "ms": 0.18901
+         "layout": "vg",
+         "ms": 0.18499
         },
         "wg:proj": {
-         "layout": "xf",
-         "ms": 0.07498
+         "layout": "vg",
+         "ms": 0.07159
         },
         "wg:fc1": {
          "layout": "xf",
-         "ms": 0.25557
+         "ms": 0.25603
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 0.25719
+         "layout": "vg",
+         "ms": 0.26036
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "train",
        "dtype": "bf16",
        "batch": 64,
        "windows_ms": [
-        47.24837,
-        47.25747,
-        47.31028,
-        48.94598,
-        47.767,
-        47.95009,
-        47.53998
+        46.3362,
+        46.34823,
+        46.42573,
+        46.49251,
+        46.40609,
+        46.32729,
+        46.51601
        ],
-       "ms_per_step": 47.53998,
-       "images_per_sec": 1346.23537,
+       "ms_per_step": 46.40609,
+       "images_per_sec": 1379.12927,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "lt-nn",
-         "ms": 0.21339
+         "layout": "vg-nn",
+         "ms": 0.21286
         },
         "fwd:proj": {
-         "layout": "xf-nn",
-         "ms": 0.0795
+         "layout": "vg-nn",
+         "ms": 0.07415
         },
         "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 0.31156
+         "layout": "vg-nn",
+         "ms": 0.32901
         },
         "fwd:fc2": {
-         "layout": "vg-nn",
-         "ms": 0.27603
+         "layout": "lt-nt",
+         "ms": 0.26646
         },
         "dg:qkv": {
          "layout": "vg-nn",
-         "ms": 0.20157
+         "ms": 0.20019
         },
         "dg:proj": {
-         "layout": "xf-nn",
-         "ms": 0.08514
+         "layout": "vg-nn",
+         "ms": 0.07824
         },
         "dg:fc1": {
-         "layout": "xf-nn",
-         "ms": 0.27205
+         "layout": "lt-nn",
+         "ms": 0.26214
         },
         "dg:fc2": {
-         "layout": "vg-dgelu-nt",
-         "ms": 0.34723
+         "layout": "vg-dgelu-nn",
+         "ms": 0.36375
         },
         "wg:qkv": {
-         "layout": "xf",
-         "ms": 0.18965
+         "layout": "vg",
+         "ms": 0.18365
         },
         "wg:proj": {
-         "layout": "xf",
-         "ms": 0.0743
+         "layout": "vg",
+         "ms": 0.07071
         },
         "wg:fc1": {
          "layout": "xf",
-         "ms": 0.25594
+         "ms": 0.25462
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 0.2565
+         "layout": "vg",
+         "ms": 0.25832
         }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -4884,11 +4865,11 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.0947
+     "speedup": 1.1182
     },
     "jax": {
      "status": "win",
-     "speedup": 1.5173
+     "speedup": 1.5499
     }
    },
    "fastest": "alien_ml"
@@ -4901,216 +4882,210 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 201.75284,
-      "p95": 201.76925,
-      "min": 201.64534,
-      "max": 201.76925
+      "median": 200.19766,
+      "p95": 200.42894,
+      "min": 200.09211,
+      "max": 200.42894
      },
-     "images_per_sec": {
-      "median": 158.61,
-      "p95_floor": 158.6
-     },
+     "images_per_sec": 159.842,
      "trials": [
       {
        "kind": "train",
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        201.64453,
-        201.66968,
-        201.76925,
-        201.76606,
-        201.80743,
-        202.25576,
-        202.04408
+        200.16199,
+        200.18372,
+        200.30923,
+        200.19766,
+        200.1384,
+        200.20343,
+        200.34342
        ],
-       "ms_per_step": 201.76925,
-       "images_per_sec": 158.59701,
+       "ms_per_step": 200.19766,
+       "images_per_sec": 159.84203,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "lt-nt",
-         "ms": 1.23971
+         "layout": "vg-nn",
+         "ms": 1.23794
         },
         "fwd:proj": {
-         "layout": "xf-nt",
-         "ms": 0.41759
+         "layout": "vg-nn",
+         "ms": 0.41142
         },
         "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 1.78337
+         "layout": "vg-nn+bg",
+         "ms": 1.7592
         },
         "fwd:fc2": {
          "layout": "vg-nn",
-         "ms": 1.63415
+         "ms": 1.63185
         },
         "dg:qkv": {
          "layout": "vg-nn",
-         "ms": 1.24521
+         "ms": 1.24446
         },
         "dg:proj": {
          "layout": "vg-nt",
-         "ms": 0.4222
-        },
-        "dg:fc1": {
-         "layout": "vg-nt",
-         "ms": 1.63135
-        },
-        "dg:fc2": {
-         "layout": "lt-nn+g",
-         "ms": 1.77523
-        },
-        "wg:qkv": {
-         "layout": "lt",
-         "ms": 1.19367
-        },
-        "wg:proj": {
-         "layout": "vg",
-         "ms": 0.40677
-        },
-        "wg:fc1": {
-         "layout": "xf",
-         "ms": 1.58245
-        },
-        "wg:fc2": {
-         "layout": "vg",
-         "ms": 1.59338
-        }
-       },
-       "config_file": "alien_r0.json"
-      },
-      {
-       "kind": "train",
-       "dtype": "f32",
-       "batch": 32,
-       "windows_ms": [
-        202.12478,
-        201.64534,
-        201.30154,
-        201.46432,
-        201.73026,
-        201.83358,
-        201.55203
-       ],
-       "ms_per_step": 201.64534,
-       "images_per_sec": 158.69447,
-       "gemm_layouts": {
-        "fwd:qkv": {
-         "layout": "lt-nt",
-         "ms": 1.24831
-        },
-        "fwd:proj": {
-         "layout": "xf-nt",
-         "ms": 0.41808
-        },
-        "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 1.78157
-        },
-        "fwd:fc2": {
-         "layout": "vg-nn",
-         "ms": 1.65169
-        },
-        "dg:qkv": {
-         "layout": "vg-nn",
-         "ms": 1.24412
-        },
-        "dg:proj": {
-         "layout": "vg-nt",
-         "ms": 0.42473
+         "ms": 0.42238
         },
         "dg:fc1": {
          "layout": "vg-nn",
-         "ms": 1.65149
+         "ms": 1.62087
         },
         "dg:fc2": {
          "layout": "vg-nn+g",
-         "ms": 1.7838
+         "ms": 1.7852
         },
         "wg:qkv": {
          "layout": "vg",
-         "ms": 1.19024
+         "ms": 1.19108
         },
         "wg:proj": {
          "layout": "vg",
-         "ms": 0.40721
+         "ms": 0.40809
         },
         "wg:fc1": {
          "layout": "xf",
-         "ms": 1.58448
+         "ms": 1.58945
         },
         "wg:fc2": {
          "layout": "vg",
-         "ms": 1.59226
+         "ms": 1.57137
         }
-       },
-       "config_file": "alien_r1.json"
+       }
       },
       {
        "kind": "train",
        "dtype": "f32",
        "batch": 32,
        "windows_ms": [
-        201.75924,
-        201.75707,
-        201.75151,
-        201.75284,
-        201.75347,
-        201.69824,
-        201.7111
+        200.31393,
+        200.47041,
+        200.5478,
+        200.39251,
+        200.35907,
+        200.42894,
+        200.47656
        ],
-       "ms_per_step": 201.75284,
-       "images_per_sec": 158.60991,
+       "ms_per_step": 200.42894,
+       "images_per_sec": 159.65758,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "lt-nt",
-         "ms": 1.24663
+         "layout": "lt-nn",
+         "ms": 1.25529
         },
         "fwd:proj": {
-         "layout": "xf-nt",
-         "ms": 0.41825
+         "layout": "vg-nt",
+         "ms": 0.41353
         },
         "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 1.78213
+         "layout": "vg-nn+bg",
+         "ms": 1.75741
         },
         "fwd:fc2": {
          "layout": "vg-nn",
-         "ms": 1.6564
+         "ms": 1.65555
         },
         "dg:qkv": {
          "layout": "vg-nn",
-         "ms": 1.2472
+         "ms": 1.23919
         },
         "dg:proj": {
          "layout": "vg-nt",
-         "ms": 0.4265
+         "ms": 0.42744
         },
         "dg:fc1": {
          "layout": "vg-nn",
-         "ms": 1.6502
+         "ms": 1.63335
         },
         "dg:fc2": {
-         "layout": "lt-nn+g",
-         "ms": 1.80068
+         "layout": "xf-nn+g",
+         "ms": 1.77426
         },
         "wg:qkv": {
-         "layout": "vg",
-         "ms": 1.19353
+         "layout": "xf",
+         "ms": 1.18403
         },
         "wg:proj": {
          "layout": "vg",
-         "ms": 0.40734
+         "ms": 0.40709
         },
         "wg:fc1": {
-         "layout": "vg",
-         "ms": 1.58838
+         "layout": "xf",
+         "ms": 1.59103
         },
         "wg:fc2": {
          "layout": "vg",
-         "ms": 1.58874
+         "ms": 1.57192
         }
-       },
-       "config_file": "alien_r2.json"
+       }
+      },
+      {
+       "kind": "train",
+       "dtype": "f32",
+       "batch": 32,
+       "windows_ms": [
+        200.07551,
+        200.06239,
+        200.06035,
+        200.15715,
+        200.09211,
+        200.33315,
+        200.1109
+       ],
+       "ms_per_step": 200.09211,
+       "images_per_sec": 159.92634,
+       "gemm_layouts": {
+        "fwd:qkv": {
+         "layout": "lt-nn",
+         "ms": 1.25446
+        },
+        "fwd:proj": {
+         "layout": "vg-nn",
+         "ms": 0.4113
+        },
+        "fwd:fc1": {
+         "layout": "vg-nn+bg",
+         "ms": 1.75842
+        },
+        "fwd:fc2": {
+         "layout": "vg-nn",
+         "ms": 1.63824
+        },
+        "dg:qkv": {
+         "layout": "vg-nn",
+         "ms": 1.23647
+        },
+        "dg:proj": {
+         "layout": "vg-nt",
+         "ms": 0.4225
+        },
+        "dg:fc1": {
+         "layout": "vg-nn",
+         "ms": 1.63759
+        },
+        "dg:fc2": {
+         "layout": "vg-nn+g",
+         "ms": 1.76859
+        },
+        "wg:qkv": {
+         "layout": "vg",
+         "ms": 1.18965
+        },
+        "wg:proj": {
+         "layout": "vg",
+         "ms": 0.40714
+        },
+        "wg:fc1": {
+         "layout": "vg",
+         "ms": 1.58044
+        },
+        "wg:fc2": {
+         "layout": "vg",
+         "ms": 1.58784
+        }
+       }
       }
      ],
      "parity_pass": true
@@ -5262,11 +5237,11 @@
    "vs_alien_ml": {
     "pytorch": {
      "status": "win",
-     "speedup": 1.0374
+     "speedup": 1.0454
     },
     "jax": {
      "status": "win",
-     "speedup": 1.0791
+     "speedup": 1.0875
     }
    },
    "fastest": "alien_ml"
@@ -5279,216 +5254,210 @@
     "alien_ml": {
      "n_trials": 3,
      "ms_per_step": {
-      "median": 407.99117,
-      "p95": 408.0946,
-      "min": 407.85494,
-      "max": 408.0946
+      "median": 391.18392,
+      "p95": 392.06987,
+      "min": 390.36206,
+      "max": 392.06987
      },
-     "images_per_sec": {
-      "median": 156.87,
-      "p95_floor": 156.83
-     },
+     "images_per_sec": 163.606,
      "trials": [
       {
        "kind": "train",
        "dtype": "f32",
        "batch": 64,
        "windows_ms": [
-        407.78365,
-        408.35938,
-        407.99117,
-        407.66105,
-        408.44369,
-        407.90544,
-        408.3007
+        391.48385,
+        391.42,
+        390.99475,
+        390.90308,
+        391.18392,
+        391.08378,
+        391.44971
        ],
-       "ms_per_step": 407.99117,
-       "images_per_sec": 156.86614,
+       "ms_per_step": 391.18392,
+       "images_per_sec": 163.60591,
        "gemm_layouts": {
         "fwd:qkv": {
-         "layout": "lt-nn",
-         "ms": 2.42421
+         "layout": "vg-nn",
+         "ms": 2.43596
         },
         "fwd:proj": {
          "layout": "vg-nn",
-         "ms": 0.83962
+         "ms": 0.8097
         },
         "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 3.56866
+         "layout": "vg-nn+bg",
+         "ms": 3.47392
         },
         "fwd:fc2": {
          "layout": "vg-nn",
-         "ms": 3.27887
+         "ms": 3.19862
         },
         "dg:qkv": {
-         "layout": "lt-nn",
-         "ms": 2.44093
+         "layout": "vg-nn",
+         "ms": 2.41653
         },
         "dg:proj": {
+         "layout": "lt-nn",
+         "ms": 0.80906
+        },
+        "dg:fc1": {
+         "layout": "vg-nn",
+         "ms": 3.20469
+        },
+        "dg:fc2": {
+         "layout": "lt-nn+g",
+         "ms": 3.48961
+        },
+        "wg:qkv": {
+         "layout": "vg",
+         "ms": 2.34372
+        },
+        "wg:proj": {
+         "layout": "vg",
+         "ms": 0.78642
+        },
+        "wg:fc1": {
+         "layout": "lt",
+         "ms": 3.13162
+        },
+        "wg:fc2": {
+         "layout": "vg",
+         "ms": 3.15066
+        }
+       }
+      },
+      {
+       "kind": "train",
+       "dtype": "f32",
+       "batch": 64,
+       "windows_ms": [
+        392.19246,
+        392.06987,
+        391.95724,
+        391.98714,
+        392.19413,
+        391.95776,
+        392.22913
+       ],
+       "ms_per_step": 392.06987,
+       "images_per_sec": 163.23621,
+       "gemm_layouts": {
+        "fwd:qkv": {
+         "layout": "vg-nn",
+         "ms": 2.44296
+        },
+        "fwd:proj": {
+         "layout": "vg-nn",
+         "ms": 0.80768
+        },
+        "fwd:fc1": {
+         "layout": "vg-nn+bg",
+         "ms": 3.47793
+        },
+        "fwd:fc2": {
+         "layout": "vg-nn",
+         "ms": 3.20169
+        },
+        "dg:qkv": {
+         "layout": "vg-nn",
+         "ms": 2.40475
+        },
+        "dg:proj": {
+         "layout": "vg-nt",
+         "ms": 0.82049
+        },
+        "dg:fc1": {
+         "layout": "lt-nn",
+         "ms": 3.20256
+        },
+        "dg:fc2": {
+         "layout": "lt-nn+g",
+         "ms": 3.51978
+        },
+        "wg:qkv": {
+         "layout": "vg",
+         "ms": 2.3428
+        },
+        "wg:proj": {
+         "layout": "vg",
+         "ms": 0.78757
+        },
+        "wg:fc1": {
+         "layout": "lt",
+         "ms": 3.14589
+        },
+        "wg:fc2": {
+         "layout": "vg",
+         "ms": 3.16556
+        }
+       }
+      },
+      {
+       "kind": "train",
+       "dtype": "f32",
+       "batch": 64,
+       "windows_ms": [
+        390.40043,
+        390.29431,
+        390.35258,
+        390.38001,
+        390.36206,
+        390.29594,
+        390.66276
+       ],
+       "ms_per_step": 390.36206,
+       "images_per_sec": 163.95036,
+       "gemm_layouts": {
+        "fwd:qkv": {
+         "layout": "vg-nn",
+         "ms": 2.43498
+        },
+        "fwd:proj": {
          "layout": "xf-nn",
-         "ms": 0.84089
-        },
-        "dg:fc1": {
-         "layout": "vg-nt",
-         "ms": 3.29953
-        },
-        "dg:fc2": {
-         "layout": "xf-nn+g",
-         "ms": 3.60045
-        },
-        "wg:qkv": {
-         "layout": "lt",
-         "ms": 2.38545
-        },
-        "wg:proj": {
-         "layout": "vg",
-         "ms": 0.85835
-        },
-        "wg:fc1": {
-         "layout": "vg",
-         "ms": 3.21099
-        },
-        "wg:fc2": {
-         "layout": "xf",
-         "ms": 3.51693
-        }
-       },
-       "config_file": "alien_r0.json"
-      },
-      {
-       "kind": "train",
-       "dtype": "f32",
-       "batch": 64,
-       "windows_ms": [
-        408.62732,
-        407.37341,
-        408.0946,
-        408.28044,
-        407.84371,
-        408.12386,
-        407.80835
-       ],
-       "ms_per_step": 408.0946,
-       "images_per_sec": 156.82638,
-       "gemm_layouts": {
-        "fwd:qkv": {
-         "layout": "lt-nn",
-         "ms": 2.43378
-        },
-        "fwd:proj": {
-         "layout": "vg-nn",
-         "ms": 0.84803
+         "ms": 0.80881
         },
         "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 3.59015
+         "layout": "vg-nn+bg",
+         "ms": 3.4678
         },
         "fwd:fc2": {
          "layout": "vg-nn",
-         "ms": 3.27405
+         "ms": 3.19865
         },
         "dg:qkv": {
-         "layout": "lt-nn",
-         "ms": 2.43757
-        },
-        "dg:proj": {
-         "layout": "lt-nn",
-         "ms": 0.84103
-        },
-        "dg:fc1": {
-         "layout": "lt-nn",
-         "ms": 3.29372
-        },
-        "dg:fc2": {
-         "layout": "lt-nn+g",
-         "ms": 3.58351
-        },
-        "wg:qkv": {
-         "layout": "lt",
-         "ms": 2.38152
-        },
-        "wg:proj": {
-         "layout": "vg",
-         "ms": 0.85914
-        },
-        "wg:fc1": {
-         "layout": "vg",
-         "ms": 3.2074
-        },
-        "wg:fc2": {
-         "layout": "xf",
-         "ms": 3.52714
-        }
-       },
-       "config_file": "alien_r1.json"
-      },
-      {
-       "kind": "train",
-       "dtype": "f32",
-       "batch": 64,
-       "windows_ms": [
-        407.72636,
-        408.07581,
-        407.8516,
-        408.22217,
-        407.50195,
-        408.16915,
-        407.85494
-       ],
-       "ms_per_step": 407.85494,
-       "images_per_sec": 156.91854,
-       "gemm_layouts": {
-        "fwd:qkv": {
-         "layout": "lt-nn",
-         "ms": 2.44353
-        },
-        "fwd:proj": {
-         "layout": "lt-nn",
-         "ms": 0.83992
-        },
-        "fwd:fc1": {
-         "layout": "lt-nn",
-         "ms": 3.57019
-        },
-        "fwd:fc2": {
          "layout": "vg-nn",
-         "ms": 3.2422
-        },
-        "dg:qkv": {
-         "layout": "lt-nn",
-         "ms": 2.44083
+         "ms": 2.39735
         },
         "dg:proj": {
          "layout": "lt-nn",
-         "ms": 0.84012
+         "ms": 0.80884
         },
         "dg:fc1": {
-         "layout": "vg-nt",
-         "ms": 3.30472
+         "layout": "vg-nn",
+         "ms": 3.17485
         },
         "dg:fc2": {
          "layout": "lt-nn+g",
-         "ms": 3.56346
+         "ms": 3.49314
         },
         "wg:qkv": {
-         "layout": "lt",
-         "ms": 2.38408
+         "layout": "vg",
+         "ms": 2.34525
         },
         "wg:proj": {
          "layout": "vg",
-         "ms": 0.86651
+         "ms": 0.79141
         },
         "wg:fc1": {
          "layout": "vg",
-         "ms": 3.22421
+         "ms": 3.1235
         },
         "wg:fc2": {
-         "layout": "xf",
-         "ms": 3.52262
+         "layout": "vg",
+         "ms": 3.14827
         }
-       },
-       "config_file": "alien_r2.json"
+       }
       }
      ],
      "parity_pass": true
@@ -5639,12 +5608,12 @@
    },
    "vs_alien_ml": {
     "pytorch": {
-     "status": "tie",
-     "speedup": 1.0091
+     "status": "win",
+     "speedup": 1.0524
     },
     "jax": {
      "status": "win",
-     "speedup": 1.0393
+     "speedup": 1.084
     }
    },
    "fastest": "alien_ml"
@@ -5652,14 +5621,14 @@
  },
  "summary_vs_alien_ml": {
   "pytorch": {
-   "win": 9,
-   "tie": 3,
+   "win": 11,
+   "tie": 1,
    "loss": 0,
    "missing": 0
   },
   "jax": {
-   "win": 11,
-   "tie": 1,
+   "win": 12,
+   "tie": 0,
    "loss": 0,
    "missing": 0
   },
