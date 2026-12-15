@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -964,28 +964,16 @@ def xa_be_x64_rt_fixed_arity_b(rt_name):
 def xa_be_x64_rt_fixed_arity_1(rt_name):
     if (al_len(rt_name) < 6):
         return -1
-    elif al_truthy(xa_word_rt_arity2_p(rt_name)):
-        return 2
-    elif al_truthy(xa_word_rt_arity1_p(rt_name)):
-        return 1
-    elif al_truthy(xa_word_rt_arity4_p(rt_name)):
-        return 4
-    elif al_truthy(xa_word_rt_arity3_p(rt_name)):
-        return 3
-    elif al_truthy(xa_word_rt_arity5_p(rt_name)):
-        return 5
-    elif al_truthy(xa_word_rt_arity6_p(rt_name)):
-        return 6
-    elif al_truthy(xa_word_rt_arity7_p(rt_name)):
-        return 7
-    elif al_truthy(xa_word_rt_arity8_p(rt_name)):
-        return 8
-    elif al_truthy(xa_word_rt_arity9_p(rt_name)):
-        return 9
-    elif (al_num_eq(al_at(rt_name, 3), 98) and al_num_eq(al_at(rt_name, 4), 95)):
-        return xa_be_x64_rt_fixed_arity_b(rt_name)
     else:
-        return xa_be_x64_rt_fixed_arity_2(rt_name)
+        a = (
+            xa_be_x64_rt_fixed_arity_b(rt_name)
+            if (al_num_eq(al_at(rt_name, 3), 98) and al_num_eq(al_at(rt_name, 4), 95))
+            else xa_be_x64_rt_fixed_arity_2(rt_name)
+        )
+        if (a >= 0):
+            return a
+        else:
+            return xa_word_rt_arity(rt_name)
 
 # Lookup table for non-`rt_b_*` fixed-arity runtime helpers, or -1 if unknown.
 def xa_be_x64_rt_fixed_arity_2(rt_name):
@@ -2763,6 +2751,31 @@ def xa_be_x64_vec_to_list(v):
     else:
         return v
 
+# Emit a typed vector constant (`u8-vec`/`i32-vec`/`i64-vec`) into `cmod` data and load its tagged address into `reg`.
+def xa_be_x64_load_const_tvec(kind, payload, reg, st):
+    lp = xa_be_x64_new_data_lbl("xbx_dtv_", st)
+    lbl = head(lp)
+    st1 = tail(lp)
+    xs = (None if (payload is None) else xa_be_x64_vec_to_list(payload))
+    n = xa_list_len(xs)
+    knum = (248 if al_equal(kind, "u8-vec") else (184 if al_equal(kind, "i32-vec") else 136))
+    eb = (1 if al_equal(kind, "u8-vec") else (4 if al_equal(kind, "i32-vec") else 8))
+    hdr = (knum + (xa_be_x64_align_up((16 + (n * eb)), 8) * 256))
+    cm1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (lambda __th_4: xa_cmod_emit_data([46, n], __th_4))(xa_cmod_emit_data([46, hdr], __th_3))
+                    )(xa_cmod_emit_data([0, lbl], __th_2))
+            )(xa_cmod_emit_data([50], __th_1))
+    )(nth(2, st1))
+    __th_1 = (xa_be_x64_emit_byte_list_data(xs, cm1) if al_equal(kind, "u8-vec") else (xa_be_x64_emit_i32_list_data(xs, cm1) if al_equal(kind, "i32-vec") else xa_be_x64_emit_i64_list_data(xs, cm1)))
+    __th_2 = [nth(0, st1), nth(1, st1), __th_1]
+    __th_3 = xa_be_x64_emit([15, reg, lbl], __th_2)
+    return xa_be_x64_emit([11, reg, 5], __th_3)
+
 # Load constant operand into GPR `reg`, updating `cmod` in `st`
 def xa_be_x64_load_const_reg(op, reg, box_int_p, data_map, st):
     tag = xa_air_v_op_tag(op)
@@ -2832,7 +2845,13 @@ def xa_be_x64_load_const_reg(op, reg, box_int_p, data_map, st):
         else:
             kind = nth(0, entry)
             payload = nth(1, entry)
-            if al_equal(kind, "string"):
+            if al_equal(kind, "leaf-ro"):
+                dlbl = payload
+                tag_2 = (2 if al_eq(head(nth(2, entry)), sym("str")) else 5)
+                __th_1 = st
+                __th_2 = xa_be_x64_emit([15, reg, dlbl], __th_1)
+                return xa_be_x64_emit([11, reg, tag_2], __th_2)
+            elif al_equal(kind, "string"):
                 return xa_be_x64_load_const_reg([sym("imm-str"), payload], reg, box_int_p, data_map, st)
             elif al_equal(kind, "bytes"):
                 if stringp(payload):
@@ -2903,29 +2922,7 @@ def xa_be_x64_load_const_reg(op, reg, box_int_p, data_map, st):
                 else:
                     return xa_be_x64_load_const_reg([sym("imm-f"), s], reg, box_int_p, data_map, st)
             elif (al_equal(kind, "u8-vec") or al_equal(kind, "i32-vec") or al_equal(kind, "i64-vec")):
-                lp = xa_be_x64_new_data_lbl("xbx_dtv_", st)
-                lbl = head(lp)
-                st1 = tail(lp)
-                xs = (None if (payload is None) else xa_be_x64_vec_to_list(payload))
-                n = xa_list_len(xs)
-                knum = (248 if al_equal(kind, "u8-vec") else (184 if al_equal(kind, "i32-vec") else 136))
-                eb = (1 if al_equal(kind, "u8-vec") else (4 if al_equal(kind, "i32-vec") else 8))
-                aligned = xa_be_x64_align_up((16 + (n * eb)), 8)
-                hdr = (knum + (aligned * 256))
-                cm1 = (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (lambda __th_4: xa_cmod_emit_data([46, n], __th_4))(xa_cmod_emit_data([46, hdr], __th_3))
-                                )(xa_cmod_emit_data([0, lbl], __th_2))
-                        )(xa_cmod_emit_data([50], __th_1))
-                )(nth(2, st1))
-                __th_1 = (xa_be_x64_emit_byte_list_data(xs, cm1) if al_equal(kind, "u8-vec") else (xa_be_x64_emit_i32_list_data(xs, cm1) if al_equal(kind, "i32-vec") else xa_be_x64_emit_i64_list_data(xs, cm1)))
-                __th_2 = [nth(0, st1), nth(1, st1), __th_1]
-                __th_3 = xa_be_x64_emit([15, reg, lbl], __th_2)
-                return xa_be_x64_emit([11, reg, 5], __th_3)
+                return xa_be_x64_load_const_tvec(kind, payload, reg, st)
             elif (al_equal(kind, "pair") or al_equal(kind, "vec") or al_equal(kind, "map")):
                 cm = nth(2, st)
                 pair = xa_be_x64_data_quote(kind, a1, payload, cm)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1190,28 +1190,17 @@ function xaBeX64RtFixedArityB(rtName) {
 function xaBeX64RtFixedArity1(rtName) {
   if ((al_len(rtName) < 6n)) {
     return -1n;
-  } else if (al_truthy(xaWordRtArity2P(rtName))) {
-    return 2n;
-  } else if (al_truthy(xaWordRtArity1P(rtName))) {
-    return 1n;
-  } else if (al_truthy(xaWordRtArity4P(rtName))) {
-    return 4n;
-  } else if (al_truthy(xaWordRtArity3P(rtName))) {
-    return 3n;
-  } else if (al_truthy(xaWordRtArity5P(rtName))) {
-    return 5n;
-  } else if (al_truthy(xaWordRtArity6P(rtName))) {
-    return 6n;
-  } else if (al_truthy(xaWordRtArity7P(rtName))) {
-    return 7n;
-  } else if (al_truthy(xaWordRtArity8P(rtName))) {
-    return 8n;
-  } else if (al_truthy(xaWordRtArity9P(rtName))) {
-    return 9n;
-  } else if (((al_at(rtName, 3n) === 98n) && (al_at(rtName, 4n) === 95n))) {
-    return xaBeX64RtFixedArityB(rtName);
   } else {
-    return xaBeX64RtFixedArity2(rtName);
+    const a = (
+      ((al_at(rtName, 3n) === 98n) && (al_at(rtName, 4n) === 95n))
+        ? xaBeX64RtFixedArityB(rtName)
+        : xaBeX64RtFixedArity2(rtName)
+    );
+    if ((a >= 0n)) {
+      return a;
+    } else {
+      return xaWordRtArity(rtName);
+    }
   }
 }
 
@@ -3349,6 +3338,29 @@ function xaBeX64VecToList(v) {
   }
 }
 
+/** Emit a typed vector constant (`u8-vec`/`i32-vec`/`i64-vec`) into `cmod` data and load its tagged address into `reg`. */
+function xaBeX64LoadConstTvec(kind, payload, reg, st) {
+  const lp = xaBeX64NewDataLbl("xbx_dtv_", st);
+  const lbl = head(lp);
+  const st1 = tail(lp);
+  const xs = ((payload === null) ? null : xaBeX64VecToList(payload));
+  const n = xaListLen(xs);
+  const knum = (al_equal(kind, "u8-vec") ? 248n : (al_equal(kind, "i32-vec") ? 184n : 136n));
+  const eb = (al_equal(kind, "u8-vec") ? 1n : (al_equal(kind, "i32-vec") ? 4n : 8n));
+  const hdr = (knum + (xaBeX64AlignUp((16n + (n * eb)), 8n) * 256n));
+  const cm1 = (() => {
+    const __th_1 = nth(2n, st1);
+    const __th_2 = xaCmodEmitData([50n], __th_1);
+    const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
+    const __th_4 = xaCmodEmitData([46n, hdr], __th_3);
+    return xaCmodEmitData([46n, n], __th_4);
+  })();
+  const __th_1 = (al_equal(kind, "u8-vec") ? xaBeX64EmitByteListData(xs, cm1) : (al_equal(kind, "i32-vec") ? xaBeX64EmitI32ListData(xs, cm1) : xaBeX64EmitI64ListData(xs, cm1)));
+  const __th_2 = [nth(0n, st1), nth(1n, st1), __th_1];
+  const __th_3 = xaBeX64Emit([15n, reg, lbl], __th_2);
+  return xaBeX64Emit([11n, reg, 5n], __th_3);
+}
+
 /** Load constant operand into GPR `reg`, updating `cmod` in `st` */
 function xaBeX64LoadConstReg(op, reg, boxIntP, dataMap, st) {
   const tag = xaAirVOpTag(op);
@@ -3426,7 +3438,13 @@ function xaBeX64LoadConstReg(op, reg, boxIntP, dataMap, st) {
     } else {
       const kind = nth(0n, entry);
       const payload = nth(1n, entry);
-      if (al_equal(kind, "string")) {
+      if (al_equal(kind, "leaf-ro")) {
+        const dlbl = payload;
+        const tag_2 = (al_eq(head(nth(2n, entry)), sym("str")) ? 2n : 5n);
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([15n, reg, dlbl], __th_1);
+        return xaBeX64Emit([11n, reg, tag_2], __th_2);
+      } else if (al_equal(kind, "string")) {
         return xaBeX64LoadConstReg([sym("imm-str"), payload], reg, boxIntP, dataMap, st);
       } else if (al_equal(kind, "bytes")) {
         if (stringp(payload)) {
@@ -3496,26 +3514,7 @@ function xaBeX64LoadConstReg(op, reg, boxIntP, dataMap, st) {
           return xaBeX64LoadConstReg([sym("imm-f"), s], reg, boxIntP, dataMap, st);
         }
       } else if ((al_equal(kind, "u8-vec") || al_equal(kind, "i32-vec") || al_equal(kind, "i64-vec"))) {
-        const lp = xaBeX64NewDataLbl("xbx_dtv_", st);
-        const lbl = head(lp);
-        const st1 = tail(lp);
-        const xs = ((payload === null) ? null : xaBeX64VecToList(payload));
-        const n = xaListLen(xs);
-        const knum = (al_equal(kind, "u8-vec") ? 248n : (al_equal(kind, "i32-vec") ? 184n : 136n));
-        const eb = (al_equal(kind, "u8-vec") ? 1n : (al_equal(kind, "i32-vec") ? 4n : 8n));
-        const aligned = xaBeX64AlignUp((16n + (n * eb)), 8n);
-        const hdr = (knum + (aligned * 256n));
-        const cm1 = (() => {
-          const __th_1 = nth(2n, st1);
-          const __th_2 = xaCmodEmitData([50n], __th_1);
-          const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
-          const __th_4 = xaCmodEmitData([46n, hdr], __th_3);
-          return xaCmodEmitData([46n, n], __th_4);
-        })();
-        const __th_1 = (al_equal(kind, "u8-vec") ? xaBeX64EmitByteListData(xs, cm1) : (al_equal(kind, "i32-vec") ? xaBeX64EmitI32ListData(xs, cm1) : xaBeX64EmitI64ListData(xs, cm1)));
-        const __th_2 = [nth(0n, st1), nth(1n, st1), __th_1];
-        const __th_3 = xaBeX64Emit([15n, reg, lbl], __th_2);
-        return xaBeX64Emit([11n, reg, 5n], __th_3);
+        return xaBeX64LoadConstTvec(kind, payload, reg, st);
       } else if ((al_equal(kind, "pair") || al_equal(kind, "vec") || al_equal(kind, "map"))) {
         const cm = nth(2n, st);
         const pair = xaBeX64DataQuote(kind, a1, payload, cm);
