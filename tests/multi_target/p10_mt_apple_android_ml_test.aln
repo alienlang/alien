@@ -300,7 +300,7 @@
         "alien_ext_bytes_register" "alien_ext_bytes_registry_init" "alien_ext_bytes_revoke"
         "alien_ext_bytes_set_va_cap" "alien_ext_bytes_unpin" "alien_ext_bytes_va_quarantine_raw"
         "alien_ext_bytes_va_release" "alien_ext_bytes_va_reserve" "alien_last_error" "alien_lib_init"
-        "alien_lib_shutdown" "alien_lib_thread_detach" "p10_add_i32" "p10_dot3_i32"))
+        "alien_lib_shutdown" "alien_lib_thread_detach" "alien_lib_thread_trim" "p10_add_i32" "p10_dot3_i32"))
 
 ;; Section header table of an ELF64 file as a list of (name type flags offset size link entsize).
 (def- p10-elf-sections ((b str)) -> any
