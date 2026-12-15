@@ -7,6 +7,7 @@
 (import image :as img)
 (import image_ops :as ops)
 (import image_pnm :as pnm)
+(import media_exif_geom :as eg)
 
 ;; Unwraps an Ok Image or raises with tag (tests only).
 (def- ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image
@@ -277,6 +278,115 @@
                  ((res/Ok v) (let ((x (f32-vec-ref v 0))) (and (f64= x x) (f64= x 0.0))))
                  ((res/Err _) nil)))))))))
 
+;; Fills a deterministic flat pixel buffer of length n with unique position-dependent bytes.
+(def- fill-det-bytes ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let ((b (fxand (fx+ (fx* i 37) (fx+ (fxshr i 5) 19)) 255)))
+      (fill-det-bytes (u8-vec-set v i b) (fx+ i 1) n))))
+
+;; Compares bpp bytes at sb[soff..] and db[doff..] with zero heap allocation.
+(def- d4-px-eq? ((sb u8-vec) (soff i64) (db u8-vec) (doff i64) (k i64) (bpp i64)) -> bool
+  (cond
+    ((fx>= k bpp) t)
+    ((fx= (u8-vec-ref sb (fx+ soff k)) (u8-vec-ref db (fx+ doff k)))
+     (d4-px-eq? sb soff db doff (fx+ k 1) bpp))
+    (t nil)))
+
+;; Verifies every pixel byte of oriented flat Image dst against eg/d4-map-{x,y} over src.
+(def- verify-img-d4-exact ((sb u8-vec) (sw i64) (sh i64) (srow i64)
+                           (db u8-vec) (dw i64) (dh i64) (drow i64)
+                           (ori i64) (bpp i64) (dx i64) (dy i64)) -> bool
+  (cond
+    ((fx>= dy dh) t)
+    ((fx>= dx dw) (verify-img-d4-exact sb sw sh srow db dw dh drow ori bpp 0 (fx+ dy 1)))
+    (t
+     (let* ((sx (eg/d4-map-x sw sh ori dx dy))
+            (sy (eg/d4-map-y sw sh ori dx dy))
+            (sp (fx+ (fx* sy srow) (fx* sx bpp)))
+            (dp (fx+ (fx* dy drow) (fx* dx bpp))))
+       (if (d4-px-eq? sb sp db dp 0 bpp)
+         (verify-img-d4-exact sb sw sh srow db dw dh drow ori bpp (fx+ dx 1) dy)
+         nil)))))
+
+;; Checks image-apply-orientation across orientations 1..8 for one (w, h, ch, depth) image.
+(def- check-img-d4-oris ((im img/Image) (ori i64)) -> bool
+  (if (fx> ori 8)
+    t
+    (let* ((sw (img/image-width im))
+           (sh (img/image-height im))
+           (ch (img/image-channels im))
+           (depth (img/image-depth im))
+           (bpp (fx* ch (fxshr depth 3)))
+           (dw (eg/d4-dst-w sw sh ori))
+           (dh (eg/d4-dst-h sw sh ori))
+           (out (img/image-apply-orientation im ori))
+           (inv (img/image-apply-orientation out (eg/d4-inv ori)))
+           (ok (and (fx= (img/image-width out) dw)
+                    (fx= (img/image-height out) dh)
+                    (fx= (img/image-channels out) ch)
+                    (fx= (img/image-depth out) depth)
+                    (eq (img/image-colorspace out) (img/image-colorspace im))
+                    (fx= (img/image-chunk-rows out) 0)
+                    (img/image-equal? im inv)
+                    (verify-img-d4-exact (img/image-bytes im) sw sh (fx* sw bpp)
+                                         (img/image-bytes out) dw dh (fx* dw bpp)
+                                         ori bpp 0 0))))
+      (if ok (check-img-d4-oris im (fx+ ori 1)) nil))))
+
+;; Builds a deterministic (w, h, ch, depth) flat Image and checks all 8 EXIF orientations.
+(def- check-img-d4-fmt ((w i64) (h i64) (ch i64) (depth i64)) -> bool
+  (let* ((bpp (fx* ch (fxshr depth 3)))
+         (n (fx* (fx* w h) bpp))
+         (buf (fill-det-bytes (u8-vec-make n 0) 0 n))
+         (im (ok-img (img/image-make w h ch depth buf) "d4-fmt")))
+    (check-img-d4-oris im 1)))
+
+;; Checks all 8 packed formats (gray8, gray-alpha8, rgb8, rgba8, gray16, gray-alpha16, rgb16, rgba16) for shape (w, h).
+(def- check-img-d4-shape ((w i64) (h i64)) -> bool
+  (and (check-img-d4-fmt w h 1 8)
+       (check-img-d4-fmt w h 2 8)
+       (check-img-d4-fmt w h 3 8)
+       (check-img-d4-fmt w h 4 8)
+       (check-img-d4-fmt w h 1 16)
+       (check-img-d4-fmt w h 2 16)
+       (check-img-d4-fmt w h 3 16)
+       (check-img-d4-fmt w h 4 16)))
+
+;; Verifies chunked vs flat image-apply-orientation parity across orientations 1..8.
+(def- check-chunked-d4-oris ((flat img/Image) (chunked img/Image) (ori i64)) -> bool
+  (cond
+    ((fx> ori 8) t)
+    ((img/image-equal? (img/image-apply-orientation flat ori)
+                       (img/image-apply-orientation chunked ori))
+     (check-chunked-d4-oris flat chunked (fx+ ori 1)))
+    (t nil)))
+
+;; Exhaustive D4 parity across all 8 orientations, 8-bit/16-bit formats, odd/tile-crossing/1K-aliased widths, and chunks.
+(def- test-orientation-exhaustive () -> bool
+  (let* ((im17 (make-rgb 17 13))
+         (sb (img/image-bytes im17))
+         (c0 (copy-sub sb 0 (u8-vec-make 357 0) 0 357))
+         (c1 (copy-sub sb 357 (u8-vec-make 306 0) 0 306))
+         (cim17 (ok-img (img/image-make-chunked 17 13 3 8 'rgb (vec c0 c1) 7) "d4-chunked")))
+    (and (check-img-d4-shape 1 1)
+         (check-img-d4-shape 1 35)
+         (check-img-d4-shape 35 1)
+         (check-img-d4-shape 4 4)
+         (check-img-d4-shape 17 13)
+         (check-img-d4-shape 31 33)
+         (check-img-d4-shape 33 65)
+         (check-img-d4-shape 65 33)
+         ;; 1024-byte-aligned row strides exercising the tw=16 L1D-alias-avoidance tile path in media_d4_buf.
+         (check-img-d4-fmt 1024 17 1 8)
+         (check-img-d4-fmt 1024 17 3 8)
+         (check-img-d4-fmt 256 17 4 8)
+         (check-img-d4-fmt 256 17 2 16)
+         (check-img-d4-fmt 512 17 1 16)
+         (check-img-d4-fmt 256 17 3 16)
+         (check-img-d4-fmt 256 17 4 16)
+         (check-chunked-d4-oris im17 cim17 1))))
+
 ;; Runs all image pure tests.
 (def main () -> str
   (cond
@@ -287,5 +397,6 @@
     ((not (test-normalize)) "FAIL: test-normalize")
     ((not (test-subnormal-std)) "FAIL: test-subnormal-std")
     ((not (test-orientation)) "FAIL: test-orientation")
+    ((not (test-orientation-exhaustive)) "FAIL: test-orientation-exhaustive")
     ((not (test-pnm)) "FAIL: test-pnm")
     (t "ALL_TESTS_PASSED")))
