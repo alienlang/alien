@@ -15,17 +15,17 @@
     (j-erase (get m k))
     (error (cat "missing JSON object: " k))))
 
-;; Locate the linked AlienPic size rows without relying on array order.
-(def- alienpic-sizes ((rows (vec sym)) (i i64)) -> (map str sym)
+;; Locate the linked size rows for one named iOS workload without relying on array order.
+(def- workload-sizes ((rows (vec sym)) (target str) (i i64)) -> (map str sym)
   (if (>= i (len rows))
-    (error "missing AlienPic iOS results")
+    (error (cat "missing iOS workload results: " target))
     (let ((entry (at rows i)))
       (if (not (mapp entry))
         (error "invalid iOS workload row")
         (let ((em (j-erase entry)))
-          (if (and (has em "workload") (equal (get em "workload") "alienpic"))
+          (if (and (has em "workload") (equal (get em "workload") target))
             (req-obj em "stripped_release_sizes_no_demo_assets")
-            (alienpic-sizes rows (+ i 1))))))))
+            (workload-sizes rows target (+ i 1))))))))
 
 ;; Reject absent or zero-sized artifacts before generating a chart.
 (def- raw-size ((sizes (map str sym)) (key str)) -> i64
@@ -35,32 +35,46 @@
       (j-erase v)
       (error (cat "missing linked size: " key)))))
 
-;; Print one bar and an exact raw-byte label, on a shared linear scale.
+;; Print one bar and an exact raw-byte label, on a shared linear scale with rounded bar width.
 (def- row ((label str) (b i64) (max-b i64) (y i64) (fg str) (track str) (fill str)) -> str
-  (cat "  <text x=\"16\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"15\">" label "</text>\n"
-       "  <text x=\"370\" y=\"" (str y) "\" text-anchor=\"end\" fill=\"" fg "\" font-size=\"15\" font-weight=\"700\">" (str b) " B</text>\n"
-       "  <rect x=\"16\" y=\"" (str (+ y 8)) "\" width=\"354\" height=\"9\" rx=\"4\" fill=\"" track "\"/>\n"
-       "  <rect x=\"16\" y=\"" (str (+ y 8)) "\" width=\"" (str (/ (* b 354) max-b)) "\" height=\"9\" rx=\"4\" fill=\"" fill "\"/>\n"))
+  (let ((w (/ (+ (* b 354) (/ max-b 2)) max-b)))
+    (cat "  <text x=\"16\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"15\">" label "</text>\n"
+         "  <text x=\"370\" y=\"" (str y) "\" text-anchor=\"end\" fill=\"" fg "\" font-size=\"15\" font-weight=\"700\">" (str b) " B</text>\n"
+         "  <rect x=\"16\" y=\"" (str (+ y 8)) "\" width=\"354\" height=\"9\" rx=\"4\" fill=\"" track "\"/>\n"
+         "  <rect x=\"16\" y=\"" (str (+ y 8)) "\" width=\"" (str w) "\" height=\"9\" rx=\"4\" fill=\"" fill "\"/>\n")))
 
-;; Keep the header and labels readable in a 358 px mobile document column.
-(def- svg ((arm i64) (c11 i64) (swift i64) (dark bool)) -> str
+;; Return the maximum of two byte counts.
+(def- max2 ((a i64) (b i64)) -> i64
+  (if (> a b) a b))
+
+;; Render both AlienPic (multi-screen win) and PulseFeed (small-app Active WIP) cleanly at 358 px.
+(def- svg ((ap-arm i64) (ap-c11 i64) (ap-sw i64) (pf-arm i64) (pf-c11 i64) (pf-hw i64) (dark bool)) -> str
   (let* ((bg (if dark "#161b22" "#f6f8fa"))
          (fg (if dark "#f0f6fc" "#1f2328"))
          (bd (if dark "#484f58" "#b6bec9"))
          (sub (if dark "#b1bac4" "#57606a"))
          (track (if dark "#30363d" "#d8dee4"))
-         (native-max (if (> arm c11) arm c11))
-         (max-b (if (> swift native-max) swift native-max)))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 205\" width=\"390\" height=\"205\" role=\"img\" aria-labelledby=\"title desc\">\n"
-         "  <title id=\"title\">AlienPic iOS executable size</title>\n"
-         "  <desc id=\"desc\">Linked and stripped arm64 iOS release executables from the same AlienPic source, excluding demo assets. Bars show raw bytes.</desc>\n"
+         (ap-max (max2 (max2 ap-arm ap-c11) ap-sw))
+         (pf-max (max2 (max2 pf-arm pf-c11) pf-hw))
+         (c-arm (if dark "#2dd4bf" "#0f766e"))
+         (c-c11 (if dark "#a5b4fc" "#4338ca"))
+         (c-sw (if dark "#fbbf24" "#a15c06"))
+         (c-hw (if dark "#86efac" "#15803d")))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 386\" width=\"390\" height=\"386\" role=\"img\" aria-labelledby=\"title desc\">\n"
+         "  <title id=\"title\">iOS stripped release executable sizes</title>\n"
+         "  <desc id=\"desc\">Linked and stripped arm64 iOS release executables excluding demo assets, showing AlienPic (multi-screen) and PulseFeed (small app, Active WIP against handwritten SwiftUI).</desc>\n"
          "  <style>text { font-family: system-ui, sans-serif; }</style>\n"
-         "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"201\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
-         "  <text x=\"16\" y=\"28\" fill=\"" fg "\" font-size=\"17\" font-weight=\"700\">AlienPic iOS executable size</text>\n"
-         "  <text x=\"16\" y=\"49\" fill=\"" sub "\" font-size=\"14\">Stripped, without demo assets</text>\n"
-         (row "Direct ARM64 + UIKit" arm max-b 76 fg track (if dark "#2dd4bf" "#0f766e"))
-         (row "C11 + UIKit" c11 max-b 119 fg track (if dark "#a5b4fc" "#4338ca"))
-         (row "Generated SwiftUI" swift max-b 162 fg track (if dark "#fbbf24" "#a15c06"))
+         "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"382\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+         "  <text x=\"16\" y=\"28\" fill=\"" fg "\" font-size=\"17\" font-weight=\"700\">iOS stripped executable sizes</text>\n"
+         "  <text x=\"16\" y=\"49\" fill=\"" sub "\" font-size=\"14\">AlienPic (multi-screen, no demo assets)</text>\n"
+         (row "Direct ARM64 + UIKit" ap-arm ap-max 76 fg track c-arm)
+         (row "C11 + UIKit" ap-c11 ap-max 119 fg track c-c11)
+         (row "Generated SwiftUI" ap-sw ap-max 162 fg track c-sw)
+         "  <line x1=\"16\" y1=\"194\" x2=\"370\" y2=\"194\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16\" y=\"220\" fill=\"" sub "\" font-size=\"14\">PulseFeed (small app; size Active WIP)</text>\n"
+         (row "Direct ARM64 + UIKit" pf-arm pf-max 247 fg track c-arm)
+         (row "C11 + UIKit" pf-c11 pf-max 290 fg track c-c11)
+         (row "Handwritten SwiftUI" pf-hw pf-max 333 fg track c-hw)
          "</svg>\n")))
 
 ;; In check mode, fail on byte drift and leave the repository unchanged.
@@ -78,13 +92,18 @@
       (let* ((mac (req-obj (j-erase (cdr pr)) "macos_arm64_iphoneos"))
              (wraw (if (has mac "workloads") (get mac "workloads") nil))
              (_ (if (vecp wraw) 0 (error "missing macOS workloads array")))
-             (sizes (alienpic-sizes (j-erase wraw) 0))
-             (arm (raw-size sizes "alien_direct_arm64_linked_release_os"))
-             (c11 (raw-size sizes "c11_clang_o2_linked_release"))
-             (swift (raw-size sizes "swiftc_osize_stripped"))
+             (ap-sz (workload-sizes (j-erase wraw) "alienpic" 0))
+             (pf-sz (workload-sizes (j-erase wraw) "pulse_feed" 0))
+             (hw-obj (req-obj mac "handwritten_swiftui_pulse_feed"))
+             (ap-arm (raw-size ap-sz "alien_direct_arm64_linked_release_os"))
+             (ap-c11 (raw-size ap-sz "c11_clang_o2_linked_release"))
+             (ap-sw (raw-size ap-sz "swiftc_osize_stripped"))
+             (pf-arm (raw-size pf-sz "alien_direct_arm64_linked_release_os"))
+             (pf-c11 (raw-size pf-sz "c11_clang_o2_linked_release"))
+             (pf-hw (raw-size hw-obj "stripped_release_size_no_demo_assets"))
              (stem (sh/path-join root "docs/assets/bench/touch-clean-aot-"))
-             (light (emit-chart (cat stem "light.svg") (svg arm c11 swift nil) check))
-             (dark (emit-chart (cat stem "dark.svg") (svg arm c11 swift t) check)))
+             (light (emit-chart (cat stem "light.svg") (svg ap-arm ap-c11 ap-sw pf-arm pf-c11 pf-hw nil) check))
+             (dark (emit-chart (cat stem "dark.svg") (svg ap-arm ap-c11 ap-sw pf-arm pf-c11 pf-hw t) check)))
         (if (= (+ light dark) 0) 0 1)))))
 
 ;; Accept the doc updater's repository root and optional check-only mode.
