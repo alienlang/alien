@@ -361,17 +361,11 @@
   (def image-to-f32-chw ((img Image) (mean (list f64)) (std (list f64))) -> (res/Result f32-vec str)
     (image-to-f32 img 'chw mean std))
 
-  ;; Copies bpp bytes from src[soff..soff+bpp) to affine dst[doff..doff+bpp), unrolling 3-byte RGB.
+  ;; Copies bpp bytes from src[soff..soff+bpp) to affine dst[doff..doff+bpp) for 16-bit/GrayA fallback.
   (def- copy-px-bytes ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (bpp i64) (k i64)) -> !u8-vec
-    (cond
-      ((and (fx= k 0) (fx= bpp 3))
-       (u8-vec-set (u8-vec-set (u8-vec-set dst doff (u8-vec-ref src soff))
-                               (fx+ doff 1) (u8-vec-ref src (fx+ soff 1)))
-                   (fx+ doff 2) (u8-vec-ref src (fx+ soff 2))))
-      ((and (fx= k 0) (fx= bpp 4))
-       (u8-vec-set-u32 dst doff (u8-vec-u32-at src soff)))
-      ((fx>= k bpp) dst)
-      (t (copy-px-bytes (u8-vec-set dst (fx+ doff k) (u8-vec-ref src (fx+ soff k))) doff src soff bpp (fx+ k 1)))))
+    (if (fx>= k bpp)
+      dst
+      (copy-px-bytes (u8-vec-set dst (fx+ doff k) (u8-vec-ref src (fx+ soff k))) doff src soff bpp (fx+ k 1))))
 
   ;; Fills one output scanline dy for a flat Image using the shared D4 mapping in media_exif_geom.
   (def- orient-flat-row! ((src u8-vec) (sw i64) (sh i64) (srow i64) (dw i64) (bpp i64) (ori i64)
