@@ -384,7 +384,7 @@
 
   ;; True when box index `i` falls inside any `position: absolute` stacking layer range in `al[k, na)`.
   (def v13-in-abs? ((al (vec AbsLayer)) (k i64) (na i64) (i i64)) -> bool
-    (if (fx>= k na)
+    (if (or (fx< k 0) (fx>= k na) (fx>= k (len al)))
       nil
       (let ((a (at al k)))
         (if (and (fx>= i (abslayer-box-start a)) (fx< i (abslayer-box-end a)))
@@ -393,7 +393,7 @@
 
   ;; True when box index `i` falls inside a nested child AbsLayer within parent `self-k` (`[b0, b1)`), including identical-range children.
   (def v13-in-nested-abs? ((al (vec AbsLayer)) (k i64) (na i64) (self-k i64) (b0 i64) (b1 i64) (i i64)) -> bool
-    (if (fx>= k na)
+    (if (or (fx< k 0) (fx>= k na) (fx>= k (len al)) (fx< self-k 0) (fx>= self-k (len al)))
       nil
       (let* ((c (at al k)) (cb0 (abslayer-box-start c)) (cb1 (abslayer-box-end c)))
         (if (and (not (fx= k self-k)) (fx>= cb0 b0) (fx<= cb1 b1)
