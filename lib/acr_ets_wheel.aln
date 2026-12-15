@@ -108,17 +108,22 @@
   (def- meta-ht ((m i64)) -> i64
     (fx- (fxand m 4294967295) 4))
 
-  ;; Return the exact expiration tick stored for node nid.
-  (def wheel-node-exp ((w &i64-vec) (nid i64)) -> i64
-    (i64-vec-ref w (node-base nid)))
+  ;; True iff nid is an allocated node index in [0, plen).
+  (def- valid-nid-p ((w &i64-vec) (nid i64)) -> bool
+    (and (fx>= nid 0)
+         (fx< nid (i64-vec-ref w (w-off-plen)))))
 
-  ;; Return the hash-table slot back-pointer stored for node nid.
+  ;; Return the exact expiration tick stored for node nid, or 0 when nid is out of bounds or unallocated.
+  (def wheel-node-exp ((w &i64-vec) (nid i64)) -> i64
+    (if (valid-nid-p w nid) (i64-vec-ref w (node-base nid)) 0))
+
+  ;; Return the hash-table slot back-pointer stored for node nid, or -1 when nid is out of bounds or unallocated.
   (def wheel-node-ht ((w &i64-vec) (nid i64)) -> i64
-    (meta-ht (i64-vec-ref w (fx+ (node-base nid) 3))))
+    (if (valid-nid-p w nid) (meta-ht (i64-vec-ref w (fx+ (node-base nid) 3))) -1))
 
   ;; Update only the hash-table slot back-pointer of node nid after a shift or rehash.
   (def wheel-set-ht ((w !i64-vec) (nid i64) (new-ht i64)) -> !i64-vec
-    (if (fx< nid 0)
+    (if (not (valid-nid-p w nid))
       w
       (let* ((off (fx+ (node-base nid) 3))
              (bkt (meta-bkt (i64-vec-ref w off))))
@@ -238,7 +243,7 @@
   (def wheel-schedule ((w !i64-vec) (old-nid i64) (ht i64) (exp i64)) -> !i64-vec
     (let* ((cur (i64-vec-ref w (w-off-cur)))
            (bkt (bucket-for cur exp))
-           (obkt (if (fx>= old-nid 0) (meta-bkt (i64-vec-ref w (fx+ (node-base old-nid) 3))) (w-bkt-none))))
+           (obkt (if (valid-nid-p w old-nid) (meta-bkt (i64-vec-ref w (fx+ (node-base old-nid) 3))) (w-bkt-none))))
       (cond
         ((fx< obkt 161)
          (let* (((w1 !i64-vec) (wheel-unlink w old-nid))
@@ -256,9 +261,9 @@
                 (live (i64-vec-ref w2 (w-off-live))))
            (i64-vec-set (i64-vec-set w2 (w-off-live) (fx+ live 1)) (w-off-ret0) nid))))))
 
-  ;; Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes).
+  ;; Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free/unallocated nodes).
   (def wheel-cancel ((w !i64-vec) (nid i64)) -> !i64-vec
-    (if (fx< nid 0)
+    (if (not (valid-nid-p w nid))
       w
       (let ((bkt (meta-bkt (i64-vec-ref w (fx+ (node-base nid) 3)))))
         (cond
