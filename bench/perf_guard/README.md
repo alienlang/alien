@@ -45,7 +45,7 @@ Every compile runs cold: `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MACRO_C
   - AlienPic (AlienTouch):
     - `app_alienpic_aot`: the AArch64 AOT object (`size.alienpic_a64_aot.bytes`).
     - `app_alienpic_ambc`: the AMBC bytecode that the web and mobile VMs run.
-    - `app_alienpic_wasm`: the direct Wasm32 AOT module (`examples/touch/emit_wasm.aln`, no external compiler).
+    - `app_alienpic_wasm`: the direct Wasm32 AOT module (`examples/touch/emit_wasm.aln`, no external compiler). Like the other emit outputs it gets raw bytes only, no `gz9`.
     - These three are compiled by their Alien-written compilers (`examples/touch/emit_arm64.aln`, `emit_bytecode.aln`, `emit_wasm.aln`), which are built once. The emit runs repeat with the other runtime programs; every repetition must write its own output with the right format magic (ELF, `AMBC` or Wasm), a valid structure (an AArch64 relocatable ELF with an in-bounds section table, an AMBC file with version 1, matching length and SHA-256 trailer, or a well-formed Wasm module) and the size of repetition 1. Their wall times only warn, because the runs take about 10 ms.
     - `app_alienpic_touch_x64` and `app_alienpic_touch_a64`: the universal AlienPic touch app (`examples/alienpic/mvc/touch_app.aln`, `--strict-types`, `-O2` and `-Os`).
     - `app_alienpic_db_wasm32`: the web app's lazy AlienDB Mobile engine (`examples/alienpic/mvc/alienpic_db_wasm.aln`, `wasm32-web -O1` with the `build_web.aln` flags).
