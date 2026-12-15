@@ -1392,7 +1392,7 @@ xa_air_rt_w1s_rt_w1s_parse_lisp_core_string_body() ->
                         [
                             'if',
                             ['==', has_esc, 0],
-                            [call, "rt_b_substring", src, ['fix-word', [shl, beg, 3]], ['fix-word', [shl, j, 3]]],
+                            [call, "rt_w1s_str_slice_copy", src, beg, j],
                             [call, "rt_w1s_pl_unesc", src, beg, j]
                         ]
                     ]
@@ -1487,7 +1487,7 @@ xa_air_rt_w1s_rt_w1s_parse_lisp_core_atom_body() ->
                                     ],
                                     [
                                         'let',
-                                        [[sub, val, [call, "rt_b_substring", src, ['fix-word', [shl, beg, 3]], ['fix-word', [shl, j, 3]]]]],
+                                        [[sub, val, [call, "rt_w1s_str_slice_copy", src, beg, j]]],
                                         ['set!', item, [call, "rt_b_string_to_number", sub]],
                                         ['set!', have_item, 1]
                                     ]
@@ -1505,7 +1505,7 @@ xa_air_rt_w1s_rt_w1s_parse_lisp_core_atom_body() ->
                         ],
                         [
                             'let',
-                            [[sub, val, [call, "rt_b_substring", src, ['fix-word', [shl, beg, 3]], ['fix-word', [shl, j, 3]]]]],
+                            [[sub, val, [call, "rt_w1s_str_slice_copy", src, beg, j]]],
                             ['set!', item, ['call-rt', "rt_b_f64", sub]],
                             ['set!', have_item, 1]
                         ]
@@ -1521,7 +1521,7 @@ xa_air_rt_w1s_rt_w1s_parse_lisp_core_atom_body() ->
                                 ['set!', item, [call, "rt_intern_buf_ptr", ap, alen]],
                                 [
                                     'let',
-                                    [[sub, val, [call, "rt_b_substring", src, ['fix-word', [shl, beg, 3]], ['fix-word', [shl, j, 3]]]]],
+                                    [[sub, val, [call, "rt_w1s_str_slice_copy", src, beg, j]]],
                                     ['set!', item, [call, "rt_b_string_to_symbol", sub]]
                                 ]
                             ],
@@ -1607,6 +1607,61 @@ xa_air_rt_w1s_gc_arena_routines_b_part_01() ->
                     ],
                     ['set!', to_p, [load, i64, tmp, 0]]
                 ]
+            ],
+            [ret, to_p]
+        ]
+    ],
+    [
+        routine,
+        "rt_w1s_gc_scan_major_loop_sbin_diet",
+        [[scan_s, i64], [to_p_in, i64], [ns, i64], [nsz, i64], [os, i64], [osz, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let',
+            [
+                [scan, i64, scan_s],
+                [to_p, i64, to_p_in],
+                [tc, i64, ['tc-load', base]],
+                [scan_i, i64, 0],
+                [tmp, ptr, [alloca, 8]]
+            ],
+            [
+                while,
+                ['u<', scan, to_p],
+                [
+                    'let',
+                    [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]]],
+                    ['if', ['==', tab, 0], [tailcall, "rt_w1s_gc_scan_major_loop", scan, to_p, ns, nsz, os, osz]],
+                    [
+                        'let',
+                        [[len, i64, [load, i64, ['i64->ptr', tab], 8]], [ep, ptr, ['i64->ptr', ['+', tab, 16]]]],
+                        [
+                            while,
+                            ['and', ['<', scan_i, len], ['!=', ['and', [loadx, i64, ep, scan_i, 8, 0], 1], 0]],
+                            ['set!', scan_i, ['+', scan_i, 1]]
+                        ],
+                        ['if', ['>=', scan_i, len], [tailcall, "rt_w1s_gc_scan_major_loop", scan, to_p, ns, nsz, os, osz]]
+                    ]
+                ],
+                [store, i64, tmp, 0, to_p],
+                [
+                    'set!',
+                    scan,
+                    [
+                        call,
+                        "rt_w1s_gc_scan_obj_2gen",
+                        scan,
+                        ns,
+                        ['+', ns, nsz],
+                        os,
+                        ['+', os, osz],
+                        ['ptr->i64', tmp],
+                        1
+                    ]
+                ],
+                ['set!', to_p, [load, i64, tmp, 0]]
             ],
             [ret, to_p]
         ]
@@ -3252,6 +3307,115 @@ xa_air_rt_w1s_gc_arena_routines_b_part_10() ->
                     ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_perm_lock"]], 0, 0],
                     ['if', ['==', err, 1], ['call-void', "rt_prim_oob"], ['call-void', "rt_gc_oom"]],
                     [ret, 0]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_str_cache_ensure",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [wasm32, [ret, 0]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[slot, ptr, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]]]],
+                        ['let', [[fast, i64, ['load-acq', i64, slot, 0]]], ['if', ['!=', fast, 0], [ret, fast]]],
+                        [
+                            'let',
+                            [[lp, ptr, ['i64->ptr', ['sym-addr', "rt_perm_lock"]]]],
+                            [
+                                while,
+                                ['==', 1, 1],
+                                ['let-mv', [[old, i64], [ok, b1]], [cas, i64, lp, 0, 0, 1], ['if', ok, [break]]],
+                                ['spin-hint']
+                            ],
+                            [
+                                'let',
+                                [[cur, i64, [load, i64, slot, 0]]],
+                                ['if', ['!=', cur, 0], [progn, ['store-rel', i64, lp, 0, 0], [ret, cur]]]
+                            ],
+                            [
+                                'let',
+                                [[m, i64, [sys, mmap, 0, 16384, 3, 34, -1, 0]]],
+                                [
+                                    'if',
+                                    ['or', ['<=', m, 0], ['u>', m, -4096]],
+                                    [progn, ['store-rel', i64, lp, 0, 0], ['call-void', "rt_gc_oom"], [ret, 0]]
+                                ],
+                                [
+                                    'let',
+                                    [[base, i64, m]],
+                                    [
+                                        impl,
+                                        [static, [progn]],
+                                        [
+                                            portable,
+                                            [
+                                                'let',
+                                                [[hp, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                                                [store, i64, ['i64->ptr', m], 0, [load, i64, hp, 0]],
+                                                [store, i64, ['i64->ptr', m], 8, 16384],
+                                                [store, i64, hp, 0, m],
+                                                ['set!', base, ['+', m, 16]]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        'let',
+                                        [[i, i64, 0], [p, i64, base]],
+                                        [
+                                            while,
+                                            ['<', i, 100],
+                                            [
+                                                'let',
+                                                [[pp, ptr, ['i64->ptr', p]]],
+                                                [store, i64, pp, 0, 6160],
+                                                [
+                                                    'if',
+                                                    ['<', i, 10],
+                                                    [progn, [store, i64, pp, 8, 1], [store, i64, pp, 16, ['+', i, 48]]],
+                                                    [
+                                                        'let*',
+                                                        [[q, i64, [shr, ['*', i, 103], 10]], [r, i64, ['-', i, ['*', q, 10]]]],
+                                                        [store, i64, pp, 8, 2],
+                                                        [store, i64, pp, 16, ['or', ['+', q, 48], [shl, ['+', r, 48], 8]]]
+                                                    ]
+                                                ]
+                                            ],
+                                            ['set!', i, ['+', i, 1]],
+                                            ['set!', p, ['+', p, 24]]
+                                        ]
+                                    ],
+                                    [
+                                        'let',
+                                        [[b, i64, 0], [p, i64, ['+', base, 2400]]],
+                                        [
+                                            while,
+                                            ['<', b, 256],
+                                            [
+                                                'let',
+                                                [[pp, ptr, ['i64->ptr', p]]],
+                                                [store, i64, pp, 0, 6160],
+                                                [store, i64, pp, 8, 1],
+                                                [store, i64, pp, 16, b]
+                                            ],
+                                            ['set!', b, ['+', b, 1]],
+                                            ['set!', p, ['+', p, 24]]
+                                        ]
+                                    ],
+                                    ['store-rel', i64, slot, 0, base],
+                                    ['store-rel', i64, lp, 0, 0],
+                                    [ret, base]
+                                ]
+                            ]
+                        ]
+                    ]
                 ]
             ]
         ]
@@ -4931,6 +5095,47 @@ xa_air_rt_w1s_lisp_io_routines_part_02() ->
     [
         [
             routine,
+            "rt_w1s_str_slice_copy",
+            [[src, val], [beg, i64], ['end', i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [[n, i64, ['-', 'end', beg]]],
+                [
+                    'if',
+                    ['==', ['tc-load', sandbox], 2],
+                    [
+                        'let*',
+                        [
+                            [cost, i64, ['if', ['<=', n, 0], 1, ['+', 1, [shr, n, 6]]]],
+                            [tc, i64, ['tc-load', base]],
+                            [cur, i64, [load, i64, ['i64->ptr', ['+', tc, 328]], 0]]
+                        ],
+                        [
+                            'if',
+                            ['<', cur, cost],
+                            [progn, [store, i64, ['i64->ptr', ['+', tc, 328]], 0, -1], ['call-void', "rt_sandbox_fuel_err"]],
+                            [store, i64, ['i64->ptr', ['+', tc, 328]], 0, ['-', cur, cost]]
+                        ]
+                    ]
+                ],
+                ['if', ['<=', n, 0], [ret, [data, "rt_d_empty"]]],
+                [
+                    'let',
+                    [[out, val, [call, "rt_str_alloc_any", n]]],
+                    [
+                        memcpy,
+                        ['i64->ptr', ['+', ['-', ['val->i64', out], 2], 16]],
+                        ['i64->ptr', ['+', ['+', ['-', ['val->i64', src], 2], 16], beg]],
+                        n
+                    ],
+                    [ret, out]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_w1s_pl_err_suffix",
             [[src, val], [idx_in, i64], [slen, i64], [msg, val]],
             '->',
@@ -5188,10 +5393,46 @@ xa_air_rt_w1s_lisp_io_routines_part_04() ->
         ]
     ].
 
-%% Part 5 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 1 routines.
+%% Part 5 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 4 routines (`rt_w1s_fmt_one_form` + helpers).
 % local
 xa_air_rt_w1s_lisp_io_routines_part_05() ->
-    [[routine, "rt_w1s_fmt_one_form", [[form, val]], '->', [val], ['let*', [
+    [[
+        routine,
+        "rt_w1s_fmt_push_job",
+        [[tag, i64], [v, val], [ind, i64], [stk, val]],
+        '->',
+        [val],
+        [
+            'let*',
+            [
+                [pl, val, [call, "rt_b_cons", v, ['fix-word', [shl, ind, 3]]]],
+                [jb, val, [call, "rt_b_cons", ['fix-word', [shl, tag, 3]], pl]]
+            ],
+            [tailcall, "rt_b_cons", jb, stk]
+        ]
+    ], [
+        routine,
+        "rt_w1s_fmt_pad",
+        [[ind, i64]],
+        '->',
+        [val],
+        [
+            'let',
+            [[sp, val, [call, "rt_w1s_spaces", ind]]],
+            [tailcall, "rt_str_append2", [data, "rt_d_nl"], sp]
+        ]
+    ], [
+        routine,
+        "rt_w1s_fmt_open",
+        [[pfx, val], [out, val]],
+        '->',
+        [val],
+        [
+            'let',
+            [[s, val, [call, "rt_str_append2", [data, "rt_d_lparen"], pfx]]],
+            [tailcall, "rt_b_cons", s, out]
+        ]
+    ], [routine, "rt_w1s_fmt_one_form", [[form, val]], '->', [val], ['let*', [
         [k_defun, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w1s_defun_k"]]],
         [k_let, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w1s_let_k"]]],
         [k_if, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w1s_if_k"]]],
@@ -5201,9 +5442,7 @@ xa_air_rt_w1s_lisp_io_routines_part_05() ->
         [k_progn, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w1s_progn_k"]]],
         [k_and, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w1s_and_k"]]],
         [k_or, val, [call, "rt_b_string_to_symbol", [data, "rt_d_w1s_or_k"]]],
-        [init_pair, val, [call, "rt_b_cons", form, ['i64->val', 0]]],
-        [init_job, val, [call, "rt_b_cons", ['i64->val', 8], init_pair]],
-        [stk, val, [call, "rt_b_cons", init_job, [nil]]],
+        [stk, val, [call, "rt_w1s_fmt_push_job", 1, form, 0, [nil]]],
         [out, val, [nil]]
     ], [while, ['==', ['and', ['val->i64', stk], 7], 1], ['call-void', "rt_w1s_sb_tick"], ['let*', [
         [top, val, [call, "rt_b_car", stk]],
@@ -5212,215 +5451,172 @@ xa_air_rt_w1s_lisp_io_routines_part_05() ->
         [payload, val, [call, "rt_b_cdr", top]],
         [v, val, [call, "rt_b_car", payload]],
         [ind, i64, [sar, ['val->i64', [call, "rt_b_cdr", payload]], 3]]
-    ], ['set!', stk, 'rem'], ['if', ['==', tag, 0], ['set!', out, [call, "rt_b_cons", v, out]], ['if', ['or', ['!=', ['and', ['val->i64', v], 7], 1], ['==', [call, "rt_w1s_proper_list_p", v], 0]], ['set!', out, [call, "rt_b_cons", ['call-rt', "rt_b_format_sexp", v], out]], ['let*', [[hd, val, [call, "rt_b_car", v]], [n, i64, [call, "rt_w1s_list_len", v]], [handled, i64, 0]], [
-        'if',
-        ['and', ['==', ['val->i64', hd], ['val->i64', k_defun]], ['>=', n, 4]],
+    ], ['set!', stk, 'rem'], ['if', ['==', tag, 0], ['set!', out, [call, "rt_b_cons", v, out]], ['if', ['or', ['!=', ['and', ['val->i64', v], 7], 1], ['==', [call, "rt_w1s_proper_list_p", v], 0]], ['set!', out, [call, "rt_b_cons", ['call-rt', "rt_b_format_sexp", v], out]], [
+        'let*',
+        [[hd, val, [call, "rt_b_car", v]], [n, i64, [call, "rt_w1s_list_len", v]], [handled, i64, 0]],
         [
-            'let*',
+            'if',
+            ['and', ['==', ['val->i64', hd], ['val->i64', k_defun]], ['>=', n, 4]],
             [
-                [nm, val, ['call-rt', "rt_b_format_sexp", [call, "rt_b_cadr", v]]],
-                [ps, val, [call, "rt_b_cadr", [call, "rt_b_cdr", v]]],
-                [body, val, [call, "rt_b_cddr", [call, "rt_b_cdr", v]]],
+                'let*',
                 [
-                    pstr,
-                    val,
+                    [nm, val, ['call-rt', "rt_b_format_sexp", [call, "rt_b_cadr", v]]],
+                    [ps, val, [call, "rt_b_cadr", [call, "rt_b_cdr", v]]],
+                    [body, val, [call, "rt_b_cddr", [call, "rt_b_cdr", v]]],
                     [
-                        'if',
-                        ['==', ['val->i64', ps], 7],
-                        [data, "rt_d_w1s_fp_empty_p"],
-                        ['call-rt', "rt_b_format_sexp", ps]
-                    ]
-                ],
-                [
-                    hdr,
-                    val,
+                        pstr,
+                        val,
+                        [
+                            'if',
+                            ['==', ['val->i64', ps], 7],
+                            [data, "rt_d_w1s_fp_empty_p"],
+                            ['call-rt', "rt_b_format_sexp", ps]
+                        ]
+                    ],
                     [
-                        call,
-                        "rt_str_append2",
-                        [call, "rt_str_append2", [data, "rt_d_lparen"], [data, "rt_d_w1s_fp_defun_p"]],
-                        [call, "rt_str_append2", nm, [call, "rt_str_append2", [data, "rt_d_sp"], pstr]]
-                    ]
-                ],
-                [bflat, val, [call, "rt_w1s_fmt_flat_list", body]],
-                [
-                    flat,
-                    val,
-                    [
-                        call,
-                        "rt_str_append2",
                         hdr,
-                        [call, "rt_str_append2", [data, "rt_d_sp"], [call, "rt_str_append2", bflat, [data, "rt_d_rparen"]]]
+                        val,
+                        [
+                            call,
+                            "rt_str_append2",
+                            [call, "rt_str_append2", [data, "rt_d_lparen"], [data, "rt_d_w1s_fp_defun_p"]],
+                            [call, "rt_str_append2", nm, [call, "rt_str_append2", [data, "rt_d_sp"], pstr]]
+                        ]
+                    ],
+                    [bflat, val, [call, "rt_w1s_fmt_flat_list", body]],
+                    [
+                        flat,
+                        val,
+                        [
+                            call,
+                            "rt_str_append2",
+                            hdr,
+                            [call, "rt_str_append2", [data, "rt_d_sp"], [call, "rt_str_append2", bflat, [data, "rt_d_rparen"]]]
+                        ]
+                    ],
+                    [flen, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', flat], 2]], 8]]
+                ],
+                [
+                    'if',
+                    ['<=', ['+', flen, ind], 88],
+                    ['set!', out, [call, "rt_b_cons", flat, out]],
+                    [
+                        'let*',
+                        [
+                            [nind, i64, ['+', ind, 2]],
+                            [pad, val, [call, "rt_w1s_fmt_pad", nind]],
+                            [s1, val, [call, "rt_w1s_fmt_push_job", 0, [data, "rt_d_rparen"], 0, stk]]
+                        ],
+                        ['set!', stk, [call, "rt_w1s_fmt_prog_push_rev", body, nind, pad, s1]],
+                        ['set!', out, [call, "rt_b_cons", hdr, out]]
                     ]
                 ],
-                [flen, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', flat], 2]], 8]]
-            ],
-            [
-                'if',
-                ['<=', ['+', flen, ind], 88],
-                ['set!', out, [call, "rt_b_cons", flat, out]],
-                [
-                    'let*',
-                    [
-                        [nind, i64, ['+', ind, 2]],
-                        [pad, val, [call, "rt_str_append2", [data, "rt_d_nl"], [call, "rt_w1s_spaces", nind]]],
-                        [
-                            rp_job,
-                            val,
-                            [call, "rt_b_cons", ['i64->val', 0], [call, "rt_b_cons", [data, "rt_d_rparen"], ['i64->val', 0]]]
-                        ]
-                    ],
-                    ['set!', stk, [call, "rt_w1s_fmt_prog_push_rev", body, nind, pad, [call, "rt_b_cons", rp_job, stk]]],
-                    ['set!', out, [call, "rt_b_cons", hdr, out]]
-                ]
-            ],
-            ['set!', handled, 1]
-        ]
-    ], [
-        'if',
-        ['==', handled, 0],
+                ['set!', handled, 1]
+            ]
+        ],
         [
-            'let*',
+            'if',
+            ['==', handled, 0],
             [
-                [flat, val, ['call-rt', "rt_b_format_sexp", v]],
-                [flen, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', flat], 2]], 8]]
-            ],
-            [
-                'if',
-                ['<=', ['+', flen, ind], 88],
-                ['set!', out, [call, "rt_b_cons", flat, out]],
+                'let*',
                 [
-                    'let',
+                    [flat, val, ['call-rt', "rt_b_format_sexp", v]],
+                    [flen, i64, [load, i64, ['i64->ptr', ['-', ['val->i64', flat], 2]], 8]]
+                ],
+                [
+                    'if',
+                    ['<=', ['+', flen, ind], 88],
+                    ['set!', out, [call, "rt_b_cons", flat, out]],
                     [
+                        'let',
                         [
-                            rp_job,
-                            val,
-                            [call, "rt_b_cons", ['i64->val', 0], [call, "rt_b_cons", [data, "rt_d_rparen"], ['i64->val', 0]]]
-                        ]
-                    ],
-                    [
-                        'if',
-                        [
-                            'and',
-                            ['==', ['val->i64', hd], ['val->i64', k_let]],
-                            ['>=', n, 3],
-                            ['==', ['and', ['val->i64', [call, "rt_b_cadr", v]], 7], 1]
+                            [s1, val, [call, "rt_w1s_fmt_push_job", 0, [data, "rt_d_rparen"], 0, stk]],
+                            [nind, i64, ['+', ind, 2]]
                         ],
                         [
-                            'let*',
+                            'if',
                             [
-                                [bnds, val, [call, "rt_b_cadr", v]],
-                                [body, val, [call, "rt_b_cddr", v]],
-                                [bindind, i64, ['+', ind, 6]],
-                                [bodyind, i64, ['+', ind, 2]],
-                                [bpad, val, [call, "rt_str_append2", [data, "rt_d_nl"], [call, "rt_w1s_spaces", bindind]]],
-                                [pad, val, [call, "rt_str_append2", [data, "rt_d_nl"], [call, "rt_w1s_spaces", bodyind]]],
-                                [s1, val, [call, "rt_b_cons", rp_job, stk]],
-                                [s2, val, [call, "rt_w1s_fmt_prog_push_rev", body, bodyind, pad, s1]],
-                                [s3, val, [call, "rt_b_cons", rp_job, s2]],
-                                [s4, val, [call, "rt_w1s_fmt_prog_push_rev", [call, "rt_b_cdr", bnds], bindind, bpad, s3]],
-                                [b0, val, [call, "rt_b_cons", [call, "rt_b_car", bnds], ['fix-word', [shl, bindind, 3]]]],
-                                [b0_job, val, [call, "rt_b_cons", ['i64->val', 8], b0]]
-                            ],
-                            ['set!', stk, [call, "rt_b_cons", b0_job, s4]],
-                            [
-                                'set!',
-                                out,
-                                [
-                                    call,
-                                    "rt_b_cons",
-                                    [call, "rt_str_append2", [data, "rt_d_lparen"], [data, "rt_d_w1s_fp_let_p"]],
-                                    out
-                                ]
-                            ],
-                            ['set!', handled, 1]
-                        ]
-                    ],
-                    [
-                        'if',
-                        [
-                            'and',
-                            ['==', handled, 0],
-                            ['==', ['val->i64', hd], ['val->i64', k_if]],
-                            ['or', ['==', n, 3], ['==', n, 4]]
-                        ],
-                        [
-                            'let*',
-                            [
-                                [tst, val, [call, "rt_b_cadr", v]],
-                                [thn, val, [call, "rt_b_cadr", [call, "rt_b_cdr", v]]],
-                                [r3, val, [call, "rt_b_cddr", [call, "rt_b_cdr", v]]],
-                                [pad, val, [call, "rt_str_append2", [data, "rt_d_nl"], [call, "rt_w1s_spaces", ['+', ind, 2]]]],
-                                [s1, val, [call, "rt_b_cons", rp_job, stk]],
-                                [s2, val, s1]
-                            ],
-                            [
-                                'if',
-                                ['==', ['and', ['val->i64', r3], 7], 1],
-                                [
-                                    'let*',
-                                    [[alt_job, val, [call, "rt_b_cons", ['i64->val', 8], [call, "rt_b_cons", [call, "rt_b_car", r3], ['fix-word', [shl, ['+', ind, 2], 3]]]]], [pad_job, val, [call, "rt_b_cons", ['i64->val', 0], [call, "rt_b_cons", pad, ['i64->val', 0]]]]],
-                                    ['set!', s2, [call, "rt_b_cons", pad_job, [call, "rt_b_cons", alt_job, s1]]]
-                                ]
+                                'and',
+                                ['==', ['val->i64', hd], ['val->i64', k_let]],
+                                ['>=', n, 3],
+                                ['==', ['and', ['val->i64', [call, "rt_b_cadr", v]], 7], 1]
                             ],
                             [
                                 'let*',
                                 [
-                                    [thn_job, val, [call, "rt_b_cons", ['i64->val', 8], [call, "rt_b_cons", thn, ['fix-word', [shl, ['+', ind, 2], 3]]]]],
-                                    [pad_job, val, [call, "rt_b_cons", ['i64->val', 0], [call, "rt_b_cons", pad, ['i64->val', 0]]]],
-                                    [tst_job, val, [call, "rt_b_cons", ['i64->val', 8], [call, "rt_b_cons", tst, ['fix-word', [shl, ['+', ind, 4], 3]]]]]
+                                    [bnds, val, [call, "rt_b_cadr", v]],
+                                    [body, val, [call, "rt_b_cddr", v]],
+                                    [bindind, i64, ['+', ind, 6]],
+                                    [bpad, val, [call, "rt_w1s_fmt_pad", bindind]],
+                                    [pad, val, [call, "rt_w1s_fmt_pad", nind]],
+                                    [s2, val, [call, "rt_w1s_fmt_prog_push_rev", body, nind, pad, s1]],
+                                    [s3, val, [call, "rt_w1s_fmt_push_job", 0, [data, "rt_d_rparen"], 0, s2]],
+                                    [s4, val, [call, "rt_w1s_fmt_prog_push_rev", [call, "rt_b_cdr", bnds], bindind, bpad, s3]]
+                                ],
+                                ['set!', stk, [call, "rt_w1s_fmt_push_job", 1, [call, "rt_b_car", bnds], bindind, s4]],
+                                ['set!', out, [call, "rt_w1s_fmt_open", [data, "rt_d_w1s_fp_let_p"], out]],
+                                ['set!', handled, 1]
+                            ]
+                        ],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['==', handled, 0],
+                                ['==', ['val->i64', hd], ['val->i64', k_if]],
+                                ['or', ['==', n, 3], ['==', n, 4]]
+                            ],
+                            [
+                                'let*',
+                                [
+                                    [tst, val, [call, "rt_b_cadr", v]],
+                                    [thn, val, [call, "rt_b_cadr", [call, "rt_b_cdr", v]]],
+                                    [r3, val, [call, "rt_b_cddr", [call, "rt_b_cdr", v]]],
+                                    [pad, val, [call, "rt_w1s_fmt_pad", nind]],
+                                    [s2, val, s1]
+                                ],
+                                [
+                                    'if',
+                                    ['==', ['and', ['val->i64', r3], 7], 1],
+                                    [
+                                        'set!',
+                                        s2,
+                                        [call, "rt_w1s_fmt_push_job", 0, pad, 0, [call, "rt_w1s_fmt_push_job", 1, [call, "rt_b_car", r3], nind, s1]]
+                                    ]
                                 ],
                                 [
                                     'set!',
                                     stk,
-                                    [call, "rt_b_cons", tst_job, [call, "rt_b_cons", pad_job, [call, "rt_b_cons", thn_job, s2]]]
+                                    [
+                                        call,
+                                        "rt_w1s_fmt_push_job",
+                                        1,
+                                        tst,
+                                        ['+', ind, 4],
+                                        [call, "rt_w1s_fmt_push_job", 0, pad, 0, [call, "rt_w1s_fmt_push_job", 1, thn, nind, s2]]
+                                    ]
                                 ],
-                                [
-                                    'set!',
-                                    out,
-                                    [call, "rt_b_cons", [call, "rt_str_append2", [data, "rt_d_lparen"], [data, "rt_d_w1s_fp_if_p"]], out]
-                                ],
+                                ['set!', out, [call, "rt_w1s_fmt_open", [data, "rt_d_w1s_fp_if_p"], out]],
                                 ['set!', handled, 1]
                             ]
-                        ]
-                    ],
-                    [
-                        'if',
-                        ['and', ['==', handled, 0], ['==', ['val->i64', hd], ['val->i64', k_while]], ['>=', n, 3]],
+                        ],
                         [
-                            'let*',
+                            'if',
+                            ['and', ['==', handled, 0], ['==', ['val->i64', hd], ['val->i64', k_while]], ['>=', n, 3]],
                             [
-                                [wcond, val, [call, "rt_b_cadr", v]],
-                                [body, val, [call, "rt_b_cddr", v]],
-                                [nind, i64, ['+', ind, 2]],
-                                [pad, val, [call, "rt_str_append2", [data, "rt_d_nl"], [call, "rt_w1s_spaces", nind]]],
-                                [s1, val, [call, "rt_b_cons", rp_job, stk]],
-                                [s2, val, [call, "rt_w1s_fmt_prog_push_rev", body, nind, pad, s1]],
+                                'let*',
                                 [
-                                    cjob,
-                                    val,
-                                    [call, "rt_b_cons", ['i64->val', 8], [call, "rt_b_cons", wcond, ['fix-word', [shl, ['+', ind, 7], 3]]]]
-                                ]
-                            ],
-                            ['set!', stk, [call, "rt_b_cons", cjob, s2]],
-                            [
-                                'set!',
-                                out,
-                                [
-                                    call,
-                                    "rt_b_cons",
-                                    [call, "rt_str_append2", [data, "rt_d_lparen"], [data, "rt_d_w1s_fp_while_p"]],
-                                    out
-                                ]
-                            ],
-                            ['set!', handled, 1]
-                        ]
-                    ],
-                    [
-                        'if',
-                        ['==', handled, 0],
+                                    [pad, val, [call, "rt_w1s_fmt_pad", nind]],
+                                    [s2, val, [call, "rt_w1s_fmt_prog_push_rev", [call, "rt_b_cddr", v], nind, pad, s1]]
+                                ],
+                                ['set!', stk, [call, "rt_w1s_fmt_push_job", 1, [call, "rt_b_cadr", v], ['+', ind, 7], s2]],
+                                ['set!', out, [call, "rt_w1s_fmt_open", [data, "rt_d_w1s_fp_while_p"], out]],
+                                ['set!', handled, 1]
+                            ]
+                        ],
                         [
-                            'let',
-                            [[is_blk, i64, 0]],
+                            'if',
+                            ['==', handled, 0],
                             [
                                 'if',
                                 [
@@ -5431,16 +5627,11 @@ xa_air_rt_w1s_lisp_io_routines_part_05() ->
                                     ['and', ['==', ['val->i64', hd], ['val->i64', k_and]], ['>=', n, 3]],
                                     ['and', ['==', ['val->i64', hd], ['val->i64', k_or]], ['>=', n, 3]]
                                 ],
-                                ['set!', is_blk, 1]
-                            ],
-                            [
-                                'if',
-                                ['!=', is_blk, 0],
                                 [
-                                    'let*',
-                                    [[nind, i64, ['+', ind, 2]], [pad, val, [call, "rt_str_append2", [data, "rt_d_nl"], [call, "rt_w1s_spaces", nind]]], [s1, val, [call, "rt_b_cons", rp_job, stk]], [bname, val, [call, "rt_b_symbol_to_string", hd]]],
+                                    'let',
+                                    [[pad, val, [call, "rt_w1s_fmt_pad", nind]]],
                                     ['set!', stk, [call, "rt_w1s_fmt_prog_push_rev", [call, "rt_b_cdr", v], nind, pad, s1]],
-                                    ['set!', out, [call, "rt_b_cons", [call, "rt_str_append2", [data, "rt_d_lparen"], bname], out]]
+                                    ['set!', out, [call, "rt_w1s_fmt_open", [call, "rt_b_symbol_to_string", hd], out]]
                                 ],
                                 ['set!', out, [call, "rt_b_cons", flat, out]]
                             ]
@@ -5449,7 +5640,7 @@ xa_air_rt_w1s_lisp_io_routines_part_05() ->
                 ]
             ]
         ]
-    ]]]]]], [tailcall, "rt_w1s_str_join_rev", out]]]].
+    ]]]]], [tailcall, "rt_w1s_str_join_rev", out]]]].
 
 %% Part 6 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 1 routines.
 % local

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 42 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 43 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_poly_routines/0, xa_air_rt_w1d_beam_sort/0, xa_air_rt_w1d_beam_pub/0, xa_air_rt_w1d_beam_step/0]).
 
@@ -1418,8 +1418,8 @@ xa_air_rt_w1d_eq_rec_piece_1() ->
         ]
     ).
 
-%% Piece 2 of the oversized `rt_w1d_eq_rec` routine form: consecutive child forms of one
-%% nested list, verbatim, spliced back in order by xa-air-rt-w1d-eq-rec-form.
+%% Piece 2 of the oversized `rt_w1d_eq_rec` routine form: handles hot object subtypes (`pid`, `f64`, `map`, `vec`)
+%% inline and tailcalls `rt_w1d_eq_rec_pack` for cold packed-vector, slice, and raw-struct subtypes.
 % local
 xa_air_rt_w1d_eq_rec_piece_2() ->
     xa_air_rt_pal_ffi_sub(
@@ -1470,25 +1470,6 @@ xa_air_rt_w1d_eq_rec_piece_2() ->
                 'if',
                 ['==', suba, 216],
                 [ret, ['if', ['f==', [load, f64, ['i64->ptr', pa_i], 8], [load, f64, ['i64->ptr', pb_i], 8]], 1, 0]]
-            ],
-            [
-                'if',
-                ['==', suba, 200],
-                [
-                    'let',
-                    [[la, i64, [load, i64, ['i64->ptr', pa_i], 24]], [lb, i64, [load, i64, ['i64->ptr', pb_i], 24]]],
-                    ['if', ['!=', la, lb], [ret, 0]],
-                    [
-                        'let*',
-                        [
-                            [bsa, val, [load, val, ['i64->ptr', pa_i], 8]],
-                            [bsb, val, [load, val, ['i64->ptr', pb_i], 8]],
-                            [oa, i64, ['+', ['+', ['-', ['val->i64', bsa], 2], 16], [load, i64, ['i64->ptr', pa_i], 16]]],
-                            [ob, i64, ['+', ['+', ['-', ['val->i64', bsb], 2], 16], [load, i64, ['i64->ptr', pb_i], 16]]]
-                        ],
-                        [tailcall, "rt_w1d_eq_bytes", oa, ob, la]
-                    ]
-                ]
             ],
             [
                 'if',
@@ -1557,151 +1538,103 @@ xa_air_rt_w1d_eq_rec_piece_2() ->
                     ]
                 ]
             ],
-            '__eq_136__',
-            '__eq_56__',
-            '__eq_88__',
-            '__eq_184__',
-            '__eq_248__'
+            [tailcall, "rt_w1d_eq_rec_pack", ca, cb, suba, 'rem', slim]
         ],
-        begin
-            Bt = [
-                'if',
-                ['==', suba, '__sub__'],
-                [
-                    'let',
-                    [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]], [lb, i64, [load, i64, ['i64->ptr', pb_i], 8]]],
-                    ['if', ['!=', la, lb], [ret, 0]],
-                    [tailcall, "rt_w1d_eq_bytes", '__a__', '__b__', '__n__']
-                ]
-            ],
-            Ft = [
-                'if',
-                ['==', suba, '__sub__'],
-                [
-                    'let',
-                    [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]], [lb, i64, [load, i64, ['i64->ptr', pb_i], 8]]],
-                    ['if', ['!=', la, lb], [ret, 0]],
-                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', la, 1]]],
-                    [
-                        'let',
-                        [[k, i64, 0]],
-                        [
-                            while,
-                            ['<', k, la],
-                            ['if', ['not', ['f==', '__ea__', '__eb__']], [ret, 0]],
-                            ['set!', k, ['+', k, 1]]
-                        ],
-                        [ret, 1]
-                    ]
-                ]
-            ],
-            [
-                al_cons('__depth__', xa_air_rt_w1d_eq_depth('rem')),
-                al_cons('__velem__', xa_air_rt_w1d_eq_elem(ea, eb, eaw, ebw, et)),
-                al_cons('__eq_136__', xa_air_rt_pal_ffi_sub(
-                    Bt,
-                    [['__sub__' | 136], ['__a__', '+', pa_i, 16], ['__b__', '+', pb_i, 16], ['__n__', shl, la, 3]]
-                )),
-                al_cons('__eq_56__', xa_air_rt_pal_ffi_sub(
-                    Ft,
-                    [
-                        ['__sub__' | 56],
-                        ['__ea__', loadx, f64, ['i64->ptr', pa_i], k, 8, 16],
-                        ['__eb__', loadx, f64, ['i64->ptr', pb_i], k, 8, 16]
-                    ]
-                )),
-                al_cons('__eq_88__', xa_air_rt_pal_ffi_sub(
-                    Ft,
-                    [
-                        ['__sub__' | 88],
-                        ['__ea__', 'f32->f64', [loadx, f32, ['i64->ptr', pa_i], k, 4, 16]],
-                        ['__eb__', 'f32->f64', [loadx, f32, ['i64->ptr', pb_i], k, 4, 16]]
-                    ]
-                )),
-                al_cons('__eq_184__', xa_air_rt_pal_ffi_sub(
-                    Bt,
-                    [
-                        ['__sub__' | 184],
-                        ['__a__', '+', ['-', wa, 5], 16],
-                        ['__b__', '+', ['-', wb, 5], 16],
-                        ['__n__', '*', la, 4]
-                    ]
-                )),
-                al_cons('__eq_248__', xa_air_rt_pal_ffi_sub(
-                    Bt,
-                    [
-                        ['__sub__' | 248],
-                        ['__a__', '+', ['-', wa, 5], 16],
-                        ['__b__', '+', ['-', wb, 5], 16],
-                        ['__n__' | la]
-                    ]
-                ))
-            ]
-        end
+        [
+            al_cons('__depth__', xa_air_rt_w1d_eq_depth('rem')),
+            al_cons('__velem__', xa_air_rt_w1d_eq_elem(ea, eb, eaw, ebw, et))
+        ]
     ).
 
-%% Piece 3 of the oversized `rt_w1d_eq_rec` routine form: consecutive child forms of one
-%% nested list, verbatim, spliced back in order by xa-air-rt-w1d-eq-rec-form.
+%% Cold packed-vector, slice, and raw-struct equality helper factored out of `rt_w1d_eq_rec` so programs without
+%% those subtypes shake it completely via `xa-air-rt-compact-elf-alts-ext`.
 % local
-xa_air_rt_w1d_eq_rec_piece_3() ->
+xa_air_rt_w1d_eq_rec_pack_form() ->
     xa_air_rt_pal_ffi_sub(
         [
+            routine,
+            "rt_w1d_eq_rec_pack",
+            [[ca, val], [cb, val], [suba, i64], ['rem', i64], [slim, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
             [
-                'if',
-                ['or', ['==', suba, 120], ['==', suba, 152]],
+                'let*',
                 [
-                    progn,
-                    ['if', ['!=', hdra, hdrb], [ret, 0]],
-                    [
-                        'if',
-                        [
-                            'and',
-                            ['!=', wa, wb],
-                            ['or', ['<', 'rem', 2], ['and', ['!=', slim, 0], ['u<=', ['fp-get'], slim]]]
-                        ],
-                        '__depth__'
-                    ],
+                    [wa, i64, ['val->i64', ca]],
+                    [wb, i64, ['val->i64', cb]],
+                    [pa_i, i64, ['-', wa, 5]],
+                    [pb_i, i64, ['-', wb, 5]]
+                ],
+                [
+                    'if',
+                    ['==', suba, 200],
                     [
                         'let',
-                        [[n, i64, [shr, ['-', [shr, hdra, 8], 16], 3]]],
-                        ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', n, 1]]],
+                        [[la, i64, [load, i64, ['i64->ptr', pa_i], 24]], [lb, i64, [load, i64, ['i64->ptr', pb_i], 24]]],
+                        ['if', ['!=', la, lb], [ret, 0]],
+                        [
+                            'let*',
+                            [
+                                [bsa, val, [load, val, ['i64->ptr', pa_i], 8]],
+                                [bsb, val, [load, val, ['i64->ptr', pb_i], 8]],
+                                [oa, i64, ['+', ['+', ['-', ['val->i64', bsa], 2], 16], [load, i64, ['i64->ptr', pa_i], 16]]],
+                                [ob, i64, ['+', ['+', ['-', ['val->i64', bsb], 2], 16], [load, i64, ['i64->ptr', pb_i], 16]]]
+                            ],
+                            [tailcall, "rt_w1d_eq_bytes", oa, ob, la]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['or', ['==', suba, 136], ['==', suba, 184], ['==', suba, 248]],
+                    [
+                        'let',
+                        [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]], [lb, i64, [load, i64, ['i64->ptr', pb_i], 8]]],
+                        ['if', ['!=', la, lb], [ret, 0]],
                         [
                             'let',
-                            [
-                                [s0a, val, [load, val, ['i64->ptr', ['-', ['val->i64', ca], 5]], 8]],
-                                [s0b, val, [load, val, ['i64->ptr', ['-', ['val->i64', cb], 5]], 8]]
-                            ],
-                            [
-                                'if',
-                                ['!=', ['val->i64', s0a], ['val->i64', s0b]],
-                                ['let', [[r, i64, [call, "rt_w1d_eq_rec", s0a, s0b, nrem, slim]]], ['if', ['!=', r, 1], [ret, r]]]
-                            ]
-                        ],
+                            [[nb, i64, ['if', ['==', suba, 136], [shl, la, 3], ['if', ['==', suba, 184], [shl, la, 2], la]]]],
+                            [tailcall, "rt_w1d_eq_bytes", ['+', pa_i, 16], ['+', pb_i, 16], nb]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['or', ['==', suba, 56], ['==', suba, 88]],
+                    [
+                        'let',
+                        [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]], [lb, i64, [load, i64, ['i64->ptr', pb_i], 8]]],
+                        ['if', ['!=', la, lb], [ret, 0]],
+                        ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', la, 1]]],
                         [
                             'let',
                             [[k, i64, 0]],
                             [
                                 while,
-                                ['<', k, n],
+                                ['<', k, la],
                                 [
-                                    'let',
-                                    [[pa_c, i64, ['-', ['val->i64', ca], 5]], [pb_c, i64, ['-', ['val->i64', cb], 5]]],
+                                    'if',
+                                    ['==', suba, 56],
                                     [
                                         'if',
-                                        ['==', suba, 120],
                                         [
-                                            'if',
-                                            [
-                                                'not',
-                                                ['f==', [loadx, f64, ['i64->ptr', pa_c], k, 8, 16], [loadx, f64, ['i64->ptr', pb_c], k, 8, 16]]
-                                            ],
-                                            [ret, 0]
+                                            'not',
+                                            ['f==', [loadx, f64, ['i64->ptr', pa_i], k, 8, 16], [loadx, f64, ['i64->ptr', pb_i], k, 8, 16]]
                                         ],
+                                        [ret, 0]
+                                    ],
+                                    [
+                                        'if',
                                         [
-                                            'if',
-                                            ['!=', [loadx, i64, ['i64->ptr', pa_c], k, 8, 16], [loadx, i64, ['i64->ptr', pb_c], k, 8, 16]],
-                                            [ret, 0]
-                                        ]
+                                            'not',
+                                            [
+                                                'f==',
+                                                ['f32->f64', [loadx, f32, ['i64->ptr', pa_i], k, 4, 16]],
+                                                ['f32->f64', [loadx, f32, ['i64->ptr', pb_i], k, 4, 16]]
+                                            ]
+                                        ],
+                                        [ret, 0]
                                     ]
                                 ],
                                 ['set!', k, ['+', k, 1]]
@@ -1709,7 +1642,78 @@ xa_air_rt_w1d_eq_rec_piece_3() ->
                             [ret, 1]
                         ]
                     ]
-                ]
+                ],
+                [
+                    'if',
+                    ['or', ['==', suba, 120], ['==', suba, 152]],
+                    [
+                        'let',
+                        [
+                            [hdra, i64, [load, i64, ['i64->ptr', pa_i], 0]],
+                            [hdrb, i64, [load, i64, ['i64->ptr', pb_i], 0]],
+                            [nrem, i64, ['-', 'rem', 2]]
+                        ],
+                        ['if', ['!=', hdra, hdrb], [ret, 0]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', wa, wb],
+                                ['or', ['<', 'rem', 2], ['and', ['!=', slim, 0], ['u<=', ['fp-get'], slim]]]
+                            ],
+                            '__depth__'
+                        ],
+                        [
+                            'let',
+                            [[n, i64, [shr, ['-', [shr, hdra, 8], 16], 3]]],
+                            ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', n, 1]]],
+                            [
+                                'let',
+                                [
+                                    [s0a, val, [load, val, ['i64->ptr', ['-', ['val->i64', ca], 5]], 8]],
+                                    [s0b, val, [load, val, ['i64->ptr', ['-', ['val->i64', cb], 5]], 8]]
+                                ],
+                                [
+                                    'if',
+                                    ['!=', ['val->i64', s0a], ['val->i64', s0b]],
+                                    ['let', [[r, i64, [call, "rt_w1d_eq_rec", s0a, s0b, nrem, slim]]], ['if', ['!=', r, 1], [ret, r]]]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[k, i64, 0]],
+                                [
+                                    while,
+                                    ['<', k, n],
+                                    [
+                                        'let',
+                                        [[pa_c, i64, ['-', ['val->i64', ca], 5]], [pb_c, i64, ['-', ['val->i64', cb], 5]]],
+                                        [
+                                            'if',
+                                            ['==', suba, 120],
+                                            [
+                                                'if',
+                                                [
+                                                    'not',
+                                                    ['f==', [loadx, f64, ['i64->ptr', pa_c], k, 8, 16], [loadx, f64, ['i64->ptr', pb_c], k, 8, 16]]
+                                                ],
+                                                [ret, 0]
+                                            ],
+                                            [
+                                                'if',
+                                                ['!=', [loadx, i64, ['i64->ptr', pa_c], k, 8, 16], [loadx, i64, ['i64->ptr', pb_c], k, 8, 16]],
+                                                [ret, 0]
+                                            ]
+                                        ]
+                                    ],
+                                    ['set!', k, ['+', k, 1]]
+                                ],
+                                [ret, 1]
+                            ]
+                        ]
+                    ]
+                ],
+                [ret, 0]
             ]
         ],
         [al_cons('__depth__', xa_air_rt_w1d_eq_depth('rem'))]
@@ -1838,14 +1842,7 @@ xa_air_rt_w1d_eq_rec_form() ->
                                         xa_air_rt_w1d_concat(
                                             [
                                                 xa_air_rt_w1d_eq_rec_piece_1(),
-                                                [
-                                                    xa_air_rt_w1d_concat(
-                                                        [
-                                                            ['if', ['==', ta, 5]],
-                                                            [xa_air_rt_w1d_concat([xa_air_rt_w1d_eq_rec_piece_2(), xa_air_rt_w1d_eq_rec_piece_3()])]
-                                                        ]
-                                                    )
-                                                ],
+                                                [['if', ['==', ta, 5], xa_air_rt_w1d_eq_rec_piece_2()]],
                                                 xa_air_rt_w1d_eq_rec_piece_4()
                                             ]
                                         )
@@ -1860,11 +1857,68 @@ xa_air_rt_w1d_eq_rec_form() ->
         ]
     ).
 
+%% Part 4a of the Group G polymorphic routine bundle: specialized `rt_b_str_eq` and `.bss` byte-string initializer.
+% local
+xa_air_rt_w1d_poly_part_04a() ->
+    [
+        [
+            routine,
+            "rt_b_str_eq",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                ['if', ['==', wa, wb], [ret, ['$alien:sym:true']]],
+                [
+                    'let',
+                    [[la, i64, [load, i64, ['i64->ptr', wa], 6]], [lb, i64, [load, i64, ['i64->ptr', wb], 6]]],
+                    ['if', ['!=', la, lb], [ret, [nil]]],
+                    [
+                        'if',
+                        ['==', ['tc-load', sandbox], 2],
+                        [
+                            progn,
+                            ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, la, 6]]],
+                            [tailcall, "rt_w1d_eq_bytes_val", ['+', ['val->i64', a], 14], la, ['+', ['val->i64', b], 14], lb]
+                        ]
+                    ],
+                    [tailcall, "rt_w1d_eq_bytes_val", ['+', wa, 14], la, ['+', wb, 14], lb]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_byte_str_init_get",
+            [[b, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    wasm32,
+                    [ret, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', b, 24]], 2]]]
+                ],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[tbl, i64, [call, "rt_str_cache_ensure"]]],
+                        [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Part 4 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 %% `rt_w1d_equal_slow` .. `rt_b_put` (6 routines), verbatim in template order.
 % local
 xa_air_rt_w1d_poly_part_04() ->
-    al_cons(xa_air_rt_w1d_slim_top("rt_w1d_equal_slow", [[a, val], [b, val]], 1024), [
+    al_cons(xa_air_rt_w1d_slim_top("rt_w1d_equal_slow", [[a, val], [b, val]], 1024), xa_append_fast(xa_air_rt_w1d_poly_part_04a(), [
     [
         routine,
         "rt_equal_bool",
@@ -2138,7 +2192,7 @@ xa_air_rt_w1d_poly_part_04() ->
             [tailcall, "rt_w1d_err_expects_val", [data, "rt_d_ef_put"], w]
         ]
     ]
-]).
+])).
 
 %% Part 5 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 %% `rt_b_vec_ref` .. `rt_w1d_substring_clamp` (9 routines), verbatim in template order.
@@ -2248,11 +2302,23 @@ xa_air_rt_w1d_poly_part_05() ->
                     "rt_b_string_ref",
                     [
                         'let',
+                        [[b, i64, [zext, i64, [load, i8, ['i64->ptr', ws], ['+', 14, i]]]]],
                         [
-                            [b, i64, [zext, i64, [load, i8, ['i64->ptr', ws], ['+', 14, i]]]],
-                            [tbl, i64, ['val->i64', [data, "rt_d_byte_strs"]]]
-                        ],
-                        [ret, ['i64->val', ['or', ['+', tbl, ['*', b, 24]], 2]]]
+                            impl,
+                            [
+                                wasm32,
+                                [ret, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', b, 24]], 2]]]
+                            ],
+                            [
+                                portable,
+                                [
+                                    'let',
+                                    [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0]]],
+                                    ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_get", b]],
+                                    [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
+                                ]
+                            ]
+                        ]
                     ]
                 ]
             ],
@@ -2338,11 +2404,23 @@ xa_air_rt_w1d_poly_part_05() ->
                             ['==', sub_len, 1],
                             [
                                 'let',
+                                [[b, i64, [zext, i64, [load, i8, ['i64->ptr', ['val->i64', s]], ['+', 14, si]]]]],
                                 [
-                                    [b, i64, [zext, i64, [load, i8, ['i64->ptr', ['val->i64', s]], ['+', 14, si]]]],
-                                    [tbl, i64, ['val->i64', [data, "rt_d_byte_strs"]]]
-                                ],
-                                [ret, ['i64->val', ['or', ['+', tbl, ['*', b, 24]], 2]]]
+                                    impl,
+                                    [
+                                        wasm32,
+                                        [ret, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', b, 24]], 2]]]
+                                    ],
+                                    [
+                                        portable,
+                                        [
+                                            'let',
+                                            [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0]]],
+                                            ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_get", b]],
+                                            [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
+                                        ]
+                                    ]
+                                ]
                             ]
                         ],
                         ['if', ['and', ['==', si, 0], ['==', sub_len, slen]], [ret, s]],
@@ -2390,11 +2468,23 @@ xa_air_rt_w1d_poly_part_05() ->
                             ['==', sub_len, 1],
                             [
                                 'let',
+                                [[b, i64, [zext, i64, [load, i8, ['i64->ptr', ws], ['+', 14, si]]]]],
                                 [
-                                    [b, i64, [zext, i64, [load, i8, ['i64->ptr', ws], ['+', 14, si]]]],
-                                    [tbl, i64, ['val->i64', [data, "rt_d_byte_strs"]]]
-                                ],
-                                [ret, ['i64->val', ['or', ['+', tbl, ['*', b, 24]], 2]]]
+                                    impl,
+                                    [
+                                        wasm32,
+                                        [ret, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', b, 24]], 2]]]
+                                    ],
+                                    [
+                                        portable,
+                                        [
+                                            'let',
+                                            [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0]]],
+                                            ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_get", b]],
+                                            [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
+                                        ]
+                                    ]
+                                ]
                             ]
                         ],
                         ['if', ['and', ['==', si, 0], ['==', sub_len, slen]], [ret, ['i64->val', ws]]],
@@ -2497,11 +2587,23 @@ xa_air_rt_w1d_poly_part_06() ->
                                 ['==', sub_len, 1],
                                 [
                                     'let',
+                                    [[b, i64, [zext, i64, [load, i8, ['i64->ptr', ws], ['+', 14, si]]]]],
                                     [
-                                        [b, i64, [zext, i64, [load, i8, ['i64->ptr', ws], ['+', 14, si]]]],
-                                        [tbl, i64, ['val->i64', [data, "rt_d_byte_strs"]]]
-                                    ],
-                                    [ret, ['i64->val', ['or', ['+', tbl, ['*', b, 24]], 2]]]
+                                        impl,
+                                        [
+                                            wasm32,
+                                            [ret, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', b, 24]], 2]]]
+                                        ],
+                                        [
+                                            portable,
+                                            [
+                                                'let',
+                                                [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0]]],
+                                                ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_get", b]],
+                                                [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
+                                            ]
+                                        ]
+                                    ]
                                 ]
                             ],
                             ['if', ['==', sub_len, slen], [ret, ['i64->val', ws]]],
@@ -3120,11 +3222,7 @@ xa_air_rt_w1d_join_driver(Nm, Params, Binds, PreForms, TotInit, TotStep, TotCmp,
 %% `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 % local
 xa_air_rt_w1d_poly_part_09() ->
-    Sep1Let = [
-        'let',
-        [[sep1, val, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', sepb, 24]], 2]]]],
-        '__tc__'
-    ],
+    Sep1Let = ['let', [[sep1, val, [call, "rt_w1d_byte_str_init_get", sepb]]], '__tc__'],
     [
         xa_air_rt_pal_ffi_sub(
             [
@@ -4436,6 +4534,51 @@ xa_air_rt_w1d_poly_part_18() ->
         [
             [
                 routine,
+                "rt_w1d_fmt_obj_str",
+                [[x, val], [sub, i64]],
+                '->',
+                [val],
+                [attrs, noguard],
+                [ret, [data, "rt_d_obj_str"]]
+            ],
+            [
+                routine,
+                "rt_w1d_fmt_cold",
+                [[x, val], [sub, i64]],
+                '->',
+                [val],
+                [
+                    'let*',
+                    [[op_i, i64, ['-', ['val->i64', x], 5]], [hdr, i64, [load, i64, ['i64->ptr', op_i], 0]]],
+                    ['if', ['==', sub, 176], [ret, [data, "rt_d_fmt_fut"]]],
+                    [
+                        'if',
+                        ['==', sub, 64],
+                        [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_eb_pfx"], [load, i64, ['i64->ptr', op_i], 24]]
+                    ],
+                    ['if', ['==', sub, 96], [ret, [data, "rt_d_fmt_mb"]]],
+                    [
+                        'if',
+                        ['==', sub, 72],
+                        [
+                            'let*',
+                            [
+                                [pv, i64, [load, i64, ['i64->ptr', op_i], 8]],
+                                [ns, val, [call, "rt_w1d_u64_to_str", [shr, pv, 32]]],
+                                [ls, val, [call, "rt_w1d_u64_to_str", ['and', pv, 4294967295]]],
+                                [s1, val, [call, "rt_str_append2", [data, "rt_d_fmt_pid_pfx"], ns]],
+                                [s2, val, [call, "rt_str_append2", s1, [data, "rt_d_fmt_dotch"]]],
+                                [s3, val, [call, "rt_str_append2", s2, ls]]
+                            ],
+                            [tailcall, "rt_str_append2", s3, [data, "rt_d_fmt_gt"]]
+                        ]
+                    ],
+                    '__vraw__',
+                    [ret, [data, "rt_d_obj_str"]]
+                ]
+            ],
+            [
+                routine,
                 "rt_w1d_fmt_inner",
                 [[x, val]],
                 '->',
@@ -4461,7 +4604,7 @@ xa_air_rt_w1d_poly_part_18() ->
                                 [hdr, i64, [load, i64, ['i64->ptr', op_i], 0]],
                                 [sub, i64, ['and', hdr, 248]]
                             ],
-                            ['if', ['==', sub, 216], [ret, ['call-rt', "rt_b_f64_to_str", x]]],
+                            ['if', ['==', sub, 216], [tailcall, "rt_f64_to_str_raw", [load, f64, ['i64->ptr', op_i], 8]]],
                             ['if', ['==', sub, 200], [tailcall, "rt_w1d_quote_bytes", x, 1]],
                             [
                                 'if',
@@ -4493,31 +4636,8 @@ xa_air_rt_w1d_poly_part_18() ->
                                 ['==', sub, 248],
                                 [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_u8v_pfx"], [load, i64, ['i64->ptr', op_i], 8]]
                             ],
-                            ['if', ['==', sub, 176], [ret, [data, "rt_d_fmt_fut"]]],
-                            [
-                                'if',
-                                ['==', sub, 64],
-                                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_eb_pfx"], [load, i64, ['i64->ptr', op_i], 24]]
-                            ],
-                            ['if', ['==', sub, 96], [ret, [data, "rt_d_fmt_mb"]]],
-                            [
-                                'if',
-                                ['==', sub, 72],
-                                [
-                                    'let*',
-                                    [
-                                        [pv, i64, [load, i64, ['i64->ptr', op_i], 8]],
-                                        [ns, val, [call, "rt_w1d_u64_to_str", [shr, pv, 32]]],
-                                        [ls, val, [call, "rt_w1d_u64_to_str", ['and', pv, 4294967295]]],
-                                        [s1, val, [call, "rt_str_append2", [data, "rt_d_fmt_pid_pfx"], ns]],
-                                        [s2, val, [call, "rt_str_append2", s1, [data, "rt_d_fmt_dotch"]]],
-                                        [s3, val, [call, "rt_str_append2", s2, ls]]
-                                    ],
-                                    [tailcall, "rt_str_append2", s3, [data, "rt_d_fmt_gt"]]
-                                ]
-                            ],
                             '__v104__',
-                            '__vraw__'
+                            [tailcall, "rt_w1d_fmt_cold", x, sub]
                         ]
                     ],
                     [ret, [data, "rt_d_obj_str"]]
@@ -5015,7 +5135,7 @@ xa_air_rt_w1d_poly_routines() ->
             xa_air_rt_w1d_poly_part_02(),
             xa_air_rt_w1d_poly_part_03(),
             [xa_air_rt_w1d_has_nan_form()],
-            [xa_air_rt_w1d_eq_rec_form()],
+            [xa_air_rt_w1d_eq_rec_form(), xa_air_rt_w1d_eq_rec_pack_form()],
             xa_air_rt_w1d_poly_part_04(),
             xa_air_rt_w1d_poly_part_05(),
             xa_air_rt_w1d_poly_part_06(),

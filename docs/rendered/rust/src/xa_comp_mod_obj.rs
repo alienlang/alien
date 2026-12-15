@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 198 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 199 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2258,6 +2258,21 @@ fn xa_obj_a64_par_rt_chunk(task: Val) -> Val {
     vec![tail(rr), head(rr)]
 }
 
+/// Parallel worker lowering one AArch64 RT chunk with unreachable `sandbox == 2` branches folded away.
+// local
+fn xa_obj_a64_par_rt_chunk_nosb2(task: Val) -> Val {
+    let base_id = nth(0, task);
+    let rforms = nth(1, task);
+    let tgt_desc = nth(2, task);
+    let sigs = nth(3, task);
+    let rt_lbl_map = nth(4, task);
+    let rt_dm = nth(5, task);
+    let cmodw = xa_be_a64_cmod_chunk_init(nth(6, task), base_id);
+    let fns = xa_air_opt_no_sb2_fns(xa_air_rt_lower_routines(rforms, tgt_desc, sigs), None);
+    let rr = xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmodw, xa_air_ra_target_a64(), None);
+    vec![tail(rr), head(rr)]
+}
+
 /// Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
 // local
 fn xa_obj_a64_merge_rt_res(res_vec: Val, idx: Val, n: Val, cmod: Val, new_id: Val, irs_acc: Val, syms: Val, symord: Val, strs: Val, strord: Val, bigs: Val, bigord: Val, quos: Val, data: Val) -> Val {
@@ -2278,7 +2293,7 @@ fn xa_obj_a64_merge_rt_res(res_vec: Val, idx: Val, n: Val, cmod: Val, new_id: Va
 
 /// Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
 // local
-fn xa_obj_a64_compile_rt_rforms(rforms: Val, tgt_desc: Val, sigs: Val, rt_lbl_map: Val, rt_dm: Val, cmod: Val, ra_tgt: Val) -> Val {
+fn xa_obj_a64_compile_rt_rforms(rforms: Val, tgt_desc: Val, sigs: Val, rt_lbl_map: Val, rt_dm: Val, cmod: Val, ra_tgt: Val, no_sb2_p: Val) -> Val {
     let n = xa_list_len(rforms);
     if ((n >= 48) && xa_cmod_sandbox_p(cmod).is_none()) {
         let nworkers = (if (n >= 120) { 8 } else { 4 });
@@ -2298,11 +2313,16 @@ fn xa_obj_a64_compile_rt_rforms(rforms: Val, tgt_desc: Val, sigs: Val, rt_lbl_ma
             cmod,
             None
         );
-        let res_vec = pmap_vec(xa_obj_a64_par_rt_chunk, tasks);
+        let res_vec = pmap_vec(
+            (if al_truthy(&(no_sb2_p)) { xa_obj_a64_par_rt_chunk_nosb2 } else { xa_obj_a64_par_rt_chunk }),
+            tasks
+        );
         let new_id = (id0 + ((nworkers + 1) * id_step));
         xa_obj_a64_merge_rt_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
     } else {
-        xa_obj_a64_compile_fns(xa_air_rt_lower_routines(rforms, tgt_desc, sigs), rt_lbl_map, rt_dm, cmod, ra_tgt, None)
+        let fns0 = xa_air_rt_lower_routines(rforms, tgt_desc, sigs);
+        let fns = (if al_truthy(&(no_sb2_p)) { xa_air_opt_no_sb2_fns(fns0, None) } else { fns0 });
+        xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmod, ra_tgt, None)
     }
 }
 
@@ -2450,7 +2470,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         let rt_dm = xa_be_x64_build_data_map_loop(rt_mod_data, HashMap::new());
         let cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2);
         let pswap = xa_obj_a64_apple_pthread_swap_rforms((if al_truthy(&(apple_p)) { apple_p } else { xa_tgt_android_p(tgt_desc) }), rt_rforms0, rt_names_m);
-        let rr = xa_obj_a64_compile_rt_rforms(head(pswap), tgt_desc, rt_sigs, rt_lbl_map, rt_dm, cmod2p, ra_tgt);
+        let rr = xa_obj_a64_compile_rt_rforms(head(pswap), tgt_desc, rt_sigs, rt_lbl_map, rt_dm, cmod2p, ra_tgt, ((!al_truthy(&(uses_jit_p))) && xa_cmod_sandbox_p(cmod2p).is_none()));
         let cmod3 = head(rr);
         let rt_irs = tail(rr);
         let ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map);

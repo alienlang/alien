@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 198 fns, 0 structs | 22 effectful]
+// [Alien pure view (ts) | 199 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2174,6 +2174,21 @@ function xaObjA64ParRtChunk(task: unknown): unknown {
   return [tail(rr), head(rr)];
 }
 
+/** Parallel worker lowering one AArch64 RT chunk with unreachable `sandbox == 2` branches folded away. */
+// local
+function xaObjA64ParRtChunkNosb2(task: unknown): unknown {
+  const baseId = nth(0n, task);
+  const rforms = nth(1n, task);
+  const tgtDesc = nth(2n, task);
+  const sigs = nth(3n, task);
+  const rtLblMap = nth(4n, task);
+  const rtDm = nth(5n, task);
+  const cmodw = xaBeA64CmodChunkInit(nth(6n, task), baseId);
+  const fns = xaAirOptNoSb2Fns(xaAirRtLowerRoutines(rforms, tgtDesc, sigs), null);
+  const rr = xaObjA64CompileFns(fns, rtLblMap, rtDm, cmodw, xaAirRaTargetA64(), null);
+  return [tail(rr), head(rr)];
+}
+
 /** Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order. */
 // local
 function xaObjA64MergeRtRes(resVec: unknown, idx: unknown, n: unknown, cmod: unknown, newId: unknown, irsAcc: unknown, syms: unknown, symord: unknown, strs: unknown, strord: unknown, bigs: unknown, bigord: unknown, quos: unknown, data: unknown): unknown {
@@ -2194,7 +2209,7 @@ function xaObjA64MergeRtRes(resVec: unknown, idx: unknown, n: unknown, cmod: unk
 
 /** Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120). */
 // local
-function xaObjA64CompileRtRforms(rforms: unknown, tgtDesc: unknown, sigs: unknown, rtLblMap: unknown, rtDm: unknown, cmod: unknown, raTgt: unknown): unknown {
+function xaObjA64CompileRtRforms(rforms: unknown, tgtDesc: unknown, sigs: unknown, rtLblMap: unknown, rtDm: unknown, cmod: unknown, raTgt: unknown, noSb2P: unknown): unknown {
   const n = xaListLen(rforms);
   if (((n >= 48n) && (xaCmodSandboxP(cmod) === null))) {
     const nworkers = ((n >= 120n) ? 8n : 4n);
@@ -2202,11 +2217,13 @@ function xaObjA64CompileRtRforms(rforms: unknown, tgtDesc: unknown, sigs: unknow
     const idStep = 10000000n;
     const bmap = xaAirRrDealLoop(rforms, 0n, nworkers, new Map());
     const tasks = xaAirRrBuildChunksLoop(bmap, 0n, nworkers, id0, idStep, tgtDesc, sigs, rtLblMap, rtDm, cmod, null);
-    const resVec = pmapVec(xaObjA64ParRtChunk, tasks);
+    const resVec = pmapVec((al_truthy(noSb2P) ? xaObjA64ParRtChunkNosb2 : xaObjA64ParRtChunk), tasks);
     const newId = (id0 + ((nworkers + 1n) * idStep));
     return xaObjA64MergeRtRes(resVec, 0n, nworkers, cmod, newId, null, xaCmodXcmsyms(cmod), xaCmodXcmsymord(cmod), xaCmodXcmstrs(cmod), xaCmodXcmstrord(cmod), xaCmodXcmbigs(cmod), xaCmodXcmbigord(cmod), xaCmodXcmquos(cmod), xaCmodXcmdata(cmod));
   } else {
-    return xaObjA64CompileFns(xaAirRtLowerRoutines(rforms, tgtDesc, sigs), rtLblMap, rtDm, cmod, raTgt, null);
+    const fns0 = xaAirRtLowerRoutines(rforms, tgtDesc, sigs);
+    const fns = (al_truthy(noSb2P) ? xaAirOptNoSb2Fns(fns0, null) : fns0);
+    return xaObjA64CompileFns(fns, rtLblMap, rtDm, cmod, raTgt, null);
   }
 }
 
@@ -2335,7 +2352,7 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
     const rtDm = xaBeX64BuildDataMapLoop(rtModData, new Map());
     const cmod2p = xaAirPreinternDataLoop(rtModData, cmod2);
     const pswap = xaObjA64ApplePthreadSwapRforms((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), rtRforms0, rtNamesM);
-    const rr = xaObjA64CompileRtRforms(head(pswap), tgtDesc, rtSigs, rtLblMap, rtDm, cmod2p, raTgt);
+    const rr = xaObjA64CompileRtRforms(head(pswap), tgtDesc, rtSigs, rtLblMap, rtDm, cmod2p, raTgt, (al_bool((!al_truthy(usesJitP))) && al_bool((xaCmodSandboxP(cmod2p) === null))));
     const cmod3 = head(rr);
     const rtIrs = tail(rr);
     const ipr = xaBeA64InitProgramIr(cmod3, topFn, fnLblMap);

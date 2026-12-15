@@ -4488,29 +4488,34 @@ private func xaAirFnsX64TgtP(_ fns: Any?) -> Any? {
     }
 }
 
+/// Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 func xaAirOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
     let f0 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
-    if (!(xaAirOptLoopEnabledP(f0) != nil) || xaAirPtwColdWrapP(f0)) {
-        return xaAirWproofLCheck(f0)
-    } else {
-        let f1 = xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0))
-        let f2 = xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1))
-        let f2b = (f2 == f1 ? f2 : xaAirOptR1Sar3Fn(f2))
-        let f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
-        let f3b = (f3 == f2b ? f3 : xaAirOptR1Sar3Fn(f3))
-        let f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
-        let f5 = xaAirOptR1Load2WinFn(f4)
-        let f6 = (f5 == f4 ? f5 : xaAirOptR1SinkBrFn(f5))
-        let f7 = ({
-            let fa = xaAirFnAttrs(f6)
-            if ((xaAirVHasAttrP(fa, "tgt-wasm")) != nil || (xaAirVHasAttrP(fa, "opt-size")) != nil) {
-                return f6
+    return xaBeWasmSpecStrFn(
+        ({
+            if (!(xaAirOptLoopEnabledP(f0) != nil) || xaAirPtwColdWrapP(f0)) {
+                return xaAirWproofLCheck(f0)
             } else {
-                return xaAirOptLHoistImm64Fn(f6)
+                let f1 = xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0))
+                let f2 = xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1))
+                let f2b = (f2 == f1 ? f2 : xaAirOptR1Sar3Fn(f2))
+                let f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
+                let f3b = (f3 == f2b ? f3 : xaAirOptR1Sar3Fn(f3))
+                let f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
+                let f5 = xaAirOptR1Load2WinFn(f4)
+                let f6 = (f5 == f4 ? f5 : xaAirOptR1SinkBrFn(f5))
+                let f7 = ({
+                    let fa = xaAirFnAttrs(f6)
+                    if ((xaAirVHasAttrP(fa, "tgt-wasm")) != nil || (xaAirVHasAttrP(fa, "opt-size")) != nil) {
+                        return f6
+                    } else {
+                        return xaAirOptLHoistImm64Fn(f6)
+                    }
+                }())
+                return xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7))
             }
         }())
-        return xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7))
-    }
+    )
 }
 
 func xaAirOptLFnPost(_ fn: Any?) -> Any? {

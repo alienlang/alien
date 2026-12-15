@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -9377,6 +9377,213 @@ def xa_be_wasm_spec_print_fns(fns, dm, acc):
             ),
             acc
         ))
+
+# True when `fn` mentions any direct `rt_b_str` or `rt_b_equal` call or tail call.
+# local
+def xa_be_wasm_fn_has_str_p(blks, bi, nb):
+    if (bi >= nb):
+        return None
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        tm = xa_air_blk_term(b)
+        tn = (
+            xa_air_v_callee_name(xa_air_term_args(tm))
+            if ((not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "tailcall.rt"))
+            else None
+        )
+        hit = (al_equal(tn, "rt_b_str") or al_equal(tn, "rt_b_equal"))
+        if (al_truthy(hit) or
+            al_truthy(xa_be_wasm_insts_has_str_eq_p(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b))))):
+            return True
+        else:
+            return xa_be_wasm_fn_has_str_p(blks, al_wrap((bi + 1)), nb)
+
+# True when any instruction in `insts[i..n)` is `(call.rt rt_b_str ...)` or `(call.rt rt_b_equal ...)`.
+# local
+def xa_be_wasm_insts_has_str_eq_p(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        cn = (
+            xa_air_v_callee_name(xa_air_inst_args(ins))
+            if al_equal(str(xa_air_inst_op(ins)), "call.rt")
+            else None
+        )
+        if (al_equal(cn, "rt_b_str") or al_equal(cn, "rt_b_equal")):
+            return True
+        else:
+            return xa_be_wasm_insts_has_str_eq_p(insts, al_wrap((i + 1)), n)
+
+# Eliminate proven-string `(call.rt rt_b_str v)` via SSA var substitution (`subst`), rewrite integer-proven
+# `rt_b_str` -> `rt_b_number_to_string`, and rewrite string-string `rt_b_equal` -> `rt_b_str_eq` in `insts[i..n)`.
+# local
+def xa_be_wasm_spec_str_insts(insts, i, n, sm, gm, fm, fgm, acc, subst):
+    if (i >= n):
+        return cons(acc, subst)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        dsts = xa_air_inst_dsts(ins)
+        nm = (xa_air_v_callee_name(args) if al_equal(op, "call.rt") else None)
+        cargs = (None if (nm is None) else tail(args))
+        src = xa_air_inst_src(ins)
+        at = xa_air_inst_attrs(ins)
+        if (al_equal(nm, "rt_b_str") and
+            al_num_eq(xa_list_len(cargs), 1) and
+            al_eq(xa_air_v_op_tag(head(cargs)), sym("var")) and
+            pairp(dsts) and
+            (tail(dsts) is None) and
+            al_truthy(xa_be_wasm_all_str_ops_p(cargs, sm, gm))):
+            return xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, acc, map_put(subst, head(head(dsts)), head(cargs)))
+        elif (al_equal(nm, "rt_b_str") and
+            al_num_eq(xa_list_len(cargs), 1) and
+            al_eq(xa_air_v_op_tag(head(cargs)), sym("var")) and
+            (al_truthy(fm.get(xa_air_v_op_arg1(head(cargs)))) or
+                ((not (fgm is None)) and al_truthy(fgm.get(xa_air_v_op_arg1(head(cargs))))))):
+            return xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(
+                xa_air_mk_inst(
+                    dsts,
+                    "call.rt",
+                    cons([sym("imm-sym"), "rt_b_number_to_string"], cargs),
+                    xa_air_inst_facts(ins),
+                    src,
+                    at
+                ),
+                acc
+            ), subst)
+        elif (al_equal(nm, "rt_b_equal") and
+            al_num_eq(xa_list_len(cargs), 2) and
+            al_truthy(xa_be_wasm_all_str_ops_p(cargs, sm, gm))):
+            return xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(
+                xa_air_mk_inst(
+                    dsts,
+                    "call.rt",
+                    cons([sym("imm-sym"), "rt_b_str_eq"], cargs),
+                    xa_air_inst_facts(ins),
+                    src,
+                    at
+                ),
+                acc
+            ), subst)
+        else:
+            return xa_be_wasm_spec_str_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(ins, acc), subst)
+
+# Rewrite all blocks of one AIR-L function for target-independent string/integer `rt_b_str` and string `rt_b_equal`,
+# returning `(new-blocks . subst)` where `subst` maps eliminated proven-string `rt_b_str` defs to their argument var.
+# local
+def xa_be_wasm_spec_str_blks(blks, bi, nb, reach, eff, feff, sm, fm, acc, subst):
+    if (bi >= nb):
+        return cons(xa_air_list_to_vec(reverse(acc)), subst)
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        gm = (None if (reach.get(bn) is None) else xa_be_wasm_blk_gm(bn, eff))
+        fgm = (None if (reach.get(bn) is None) else xa_be_wasm_blk_gm(bn, feff))
+        insts = xa_air_blk_insts(b)
+        ir = xa_be_wasm_spec_str_insts(insts, 0, xa_air_v_ninsts(insts), sm, gm, fm, fgm, None, subst)
+        irev = head(ir)
+        subst1 = tail(ir)
+        tm = xa_air_blk_term(b)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        tnm = (xa_air_v_callee_name(targs) if al_equal(top, "tailcall.rt") else None)
+        tcargs = (None if (tnm is None) else tail(targs))
+        tm1 = (xa_air_mk_term("ret", tcargs, xa_air_term_src(tm), xa_air_term_attrs(tm)) if (al_equal(tnm, "rt_b_str") and
+            al_num_eq(xa_list_len(tcargs), 1) and
+            al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) and
+            al_truthy(xa_be_wasm_all_str_ops_p(tcargs, sm, gm))) else (xa_air_mk_term(
+            "tailcall.rt",
+            cons([sym("imm-sym"), "rt_b_number_to_string"], tcargs),
+            xa_air_term_src(tm),
+            xa_air_term_attrs(tm)
+        ) if (al_equal(tnm, "rt_b_str") and
+            al_num_eq(xa_list_len(tcargs), 1) and
+            al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) and
+            (al_truthy(fm.get(xa_air_v_op_arg1(head(tcargs)))) or
+                ((not (fgm is None)) and al_truthy(fgm.get(xa_air_v_op_arg1(head(tcargs))))))) else (xa_air_mk_term(
+            "tailcall.rt",
+            cons([sym("imm-sym"), "rt_b_str_eq"], tcargs),
+            xa_air_term_src(tm),
+            xa_air_term_attrs(tm)
+        ) if (al_equal(tnm, "rt_b_equal") and
+            al_num_eq(xa_list_len(tcargs), 2) and
+            al_truthy(xa_be_wasm_all_str_ops_p(tcargs, sm, gm))) else tm)))
+        return xa_be_wasm_spec_str_blks(blks, al_wrap((bi + 1)), nb, reach, eff, feff, sm, fm, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(b),
+                bn,
+                xa_air_blk_params(b),
+                xa_air_list_to_vec(reverse(irev)),
+                tm1,
+                xa_air_blk_attrs(b)
+            ),
+            acc
+        ), subst1)
+
+# Chase `subst` var chain starting at `op` to its surviving root operand (bounded by `rem` hops for termination).
+# local
+def xa_be_wasm_chase_subst(op, subst, rem):
+    if ((rem <= 0) or (not al_eq(xa_air_v_op_tag(op), sym("var")))):
+        return op
+    else:
+        k = xa_air_v_op_arg1(op)
+        if (k in subst):
+            return xa_be_wasm_chase_subst(subst.get(k), subst, al_wrap((rem - 1)))
+        else:
+            return op
+
+# Flatten every entry in `subst` to a direct 1-hop mapping so arbitrarily deep `(str ...)` chains never hit hop caps.
+# local
+def xa_be_wasm_flatten_subst_loop(ks, subst, n, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return xa_be_wasm_flatten_subst_loop(tail(ks), subst, n, map_put(acc, k, xa_be_wasm_chase_subst(subst.get(k), subst, n)))
+
+# Target-independent flow-sensitive AIR-L pass specializing proven integer `(str x)` -> `rt_b_number_to_string`,
+# eliminating proven string `(str x)` via flattened SSA substitution (or `ret x` for tail calls), and specializing
+# proven string-string `rt_b_equal` -> `rt_b_str_eq`.
+def xa_be_wasm_spec_str_fn(fn):
+    blks = xa_air_fn_blocks(fn)
+    nb = xa_air_v_nblks(blks)
+    if ((nb <= 0) or (not al_truthy(xa_be_wasm_fn_has_str_p(blks, 0, nb)))):
+        return fn
+    else:
+        entry = xa_air_blk_name(xa_air_v_blk_at(blks, 0))
+        p0 = xa_be_wasm_sf_seed_params(xa_air_fn_params(fn), {}, {})
+        p1 = xa_be_wasm_sf_seed_params(xa_air_blk_params(xa_air_v_blk_at(blks, 0)), head(p0), tail(p0))
+        st = xa_be_wasm_sf_blks(blks, 0, nb, {}, head(p1), tail(p1), {}, {})
+        reach = xa_be_wasm_cfg_reach([entry], {}, nth(3, st))
+        rcfg = xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), {}, {}, {})
+        sg = xa_be_wasm_seed_guards(blks, 0, nb, entry, reach, nth(0, rcfg), {})
+        eff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), sg)
+        fg = xa_be_wasm_seed_fix_guards(blks, 0, nb, entry, reach, nth(0, rcfg), {})
+        feff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), fg)
+        sm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st))
+        fm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), feff, nth(1, st))
+        res = xa_be_wasm_spec_str_blks(blks, 0, nb, reach, eff, feff, sm, fm, None, {})
+        nblks = head(res)
+        subst0 = tail(res)
+        ns = al_len(subst0)
+        if (ns > 0):
+            subst = xa_be_wasm_flatten_subst_loop(map_keys(subst0), subst0, ns, {})
+            return xa_air_opt_rebuild_fn(fn, xa_air_opt_apply_subst_blks(nblks, 0, nb, subst, None))
+        else:
+            return xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                xa_air_fn_params(fn),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                nblks,
+                xa_air_fn_valtbl(fn),
+                xa_air_fn_valord(fn),
+                xa_air_fn_blkidx(fn),
+                xa_air_fn_attrs(fn)
+            )
 
 # Specialize statically-proven all-string `rt_b_print`/`rt_b_print_err` and fixnum `rt_b_str` calls in user `lmod`.
 def xa_be_wasm_spec_print_mod(lmod, dm):

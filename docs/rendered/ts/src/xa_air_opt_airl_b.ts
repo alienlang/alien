@@ -4211,6 +4211,7 @@ export function xaAirOptLFnPre(fn0: unknown): unknown {
   }
 }
 
+/** Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization). */
 export function xaAirOptLFn(fn0: unknown): unknown {
   return xaAirOptLFnPost(xaAirOptLFnPre(fn0));
 }

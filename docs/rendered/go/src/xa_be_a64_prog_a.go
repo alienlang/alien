@@ -405,6 +405,8 @@ func xaBeA64RtDataHwTailOpts(tgtDesc any, minos any, shaniP any) any {
 		[]any{
 			[]any{alSym("lbl"), "rt_has_avx2_fma"},
 			[]any{alSym("u64"), 1},
+			[]any{alSym("lbl"), "rt_bss_str_cache"},
+			[]any{alSym("u64"), 0},
 			[]any{alSym("lbl"), "rt_has_sha_ni"},
 			[]any{alSym("u64"), func() any { if alTruthy(appleP) { return 1 }; return 0 }()},
 			[]any{alSym("lbl"), "rt_has_sse42"},

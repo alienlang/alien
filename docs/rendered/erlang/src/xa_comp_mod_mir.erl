@@ -2941,7 +2941,8 @@ xa_air_m4b_rt_data_fpx_flags(Acc) ->
     _Th2 = xa_rt_data_q("rt_has_avx2_fma", 0, _Th1),
     _Th3 = xa_rt_data_q("rt_has_f16c", 0, _Th2),
     _Th4 = xa_rt_data_q("rt_has_sse41", 0, _Th3),
-    xa_rt_data_q("rt_has_avx512vl_dq", 0, _Th4).
+    _Th5 = xa_rt_data_q("rt_has_avx512vl_dq", 0, _Th4),
+    xa_rt_data_q("rt_bss_str_cache", 0, _Th5).
 
 %% Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)
 %% enables XMM/YMM/opmask/ZMM state (`0xE6`), CPUID.7.0:EBX has AVX512F+DQ+VL, and `ALIEN_NO_AVX512=1` is absent.

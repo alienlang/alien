@@ -676,8 +676,8 @@
     (list (cons '__DEPTH__ (xa-air-rt-w1d-eq-depth 'rem))
           (cons '__HELEM__ (xa-air-rt-w1d-eq-elem 'ha 'hb 'haw 'hbw 'ht)))))
 
-;; Piece 2 of the oversized `rt_w1d_eq_rec` routine form: consecutive child forms of one
-;; nested list, verbatim, spliced back in order by xa-air-rt-w1d-eq-rec-form.
+;; Piece 2 of the oversized `rt_w1d_eq_rec` routine form: handles hot object subtypes (`pid`, `f64`, `map`, `vec`)
+;; inline and tailcalls `rt_w1d_eq_rec_pack` for cold packed-vector, slice, and raw-struct subtypes.
 (def- xa-air-rt-w1d-eq-rec-piece-2 ()
   (xa-air-rt-pal-ffi-sub
     '(let* ((pa_i i64 (- wa 5))
@@ -697,15 +697,6 @@
          (ret (if (== (load i64 (i64->ptr pa_i) 8) (load i64 (i64->ptr pb_i) 8)) 1 0)))
        (if (== suba 216)
          (ret (if (f== (load f64 (i64->ptr pa_i) 8) (load f64 (i64->ptr pb_i) 8)) 1 0)))
-       (if (== suba 200)
-         (let ((la i64 (load i64 (i64->ptr pa_i) 24))
-               (lb i64 (load i64 (i64->ptr pb_i) 24)))
-           (if (!= la lb) (ret 0))
-           (let* ((bsa val (load val (i64->ptr pa_i) 8))
-                  (bsb val (load val (i64->ptr pb_i) 8))
-                  (oa i64 (+ (+ (- (val->i64 bsa) 2) 16) (load i64 (i64->ptr pa_i) 16)))
-                  (ob i64 (+ (+ (- (val->i64 bsb) 2) 16) (load i64 (i64->ptr pb_i) 16))))
-             (tailcall "rt_w1d_eq_bytes" oa ob la))))
        (if (== suba 168)
          (let ((ca_cnt i64 (load i64 (i64->ptr pa_i) 8))
                (cb_cnt i64 (load i64 (i64->ptr pb_i) 8)))
@@ -732,58 +723,72 @@
                  __VELEM__)
                (set! k (+ k 1)))
              (ret 1))))
-       __EQ_136__
-       __EQ_56__
-       __EQ_88__
-       __EQ_184__
-       __EQ_248__)
-    (let ((bt '(if (== suba __SUB__)
-                 (let ((la i64 (load i64 (i64->ptr pa_i) 8))
-                       (lb i64 (load i64 (i64->ptr pb_i) 8)))
-                   (if (!= la lb) (ret 0))
-                   (tailcall "rt_w1d_eq_bytes" __A__ __B__ __N__))))
-          (ft '(if (== suba __SUB__)
-                 (let ((la i64 (load i64 (i64->ptr pa_i) 8))
-                       (lb i64 (load i64 (i64->ptr pb_i) 8)))
-                   (if (!= la lb) (ret 0))
-                   (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ la 1)))
-                   (let ((k i64 0))
-                     (while (< k la)
-                       (if (not (f== __EA__ __EB__)) (ret 0))
-                       (set! k (+ k 1)))
-                     (ret 1))))))
-      (list (cons '__DEPTH__ (xa-air-rt-w1d-eq-depth 'rem))
-            (cons '__VELEM__ (xa-air-rt-w1d-eq-elem 'ea 'eb 'eaw 'ebw 'et))
-            (cons '__EQ_136__ (xa-air-rt-pal-ffi-sub bt '((__SUB__ . 136) (__A__ . (+ pa_i 16)) (__B__ . (+ pb_i 16)) (__N__ . (shl la 3)))))
-            (cons '__EQ_56__ (xa-air-rt-pal-ffi-sub ft '((__SUB__ . 56) (__EA__ . (loadx f64 (i64->ptr pa_i) k 8 16)) (__EB__ . (loadx f64 (i64->ptr pb_i) k 8 16)))))
-            (cons '__EQ_88__ (xa-air-rt-pal-ffi-sub ft '((__SUB__ . 88) (__EA__ . (f32->f64 (loadx f32 (i64->ptr pa_i) k 4 16))) (__EB__ . (f32->f64 (loadx f32 (i64->ptr pb_i) k 4 16))))))
-            (cons '__EQ_184__ (xa-air-rt-pal-ffi-sub bt '((__SUB__ . 184) (__A__ . (+ (- wa 5) 16)) (__B__ . (+ (- wb 5) 16)) (__N__ . (* la 4)))))
-            (cons '__EQ_248__ (xa-air-rt-pal-ffi-sub bt '((__SUB__ . 248) (__A__ . (+ (- wa 5) 16)) (__B__ . (+ (- wb 5) 16)) (__N__ . la))))))))
+       (tailcall "rt_w1d_eq_rec_pack" ca cb suba rem slim))
+    (list (cons '__DEPTH__ (xa-air-rt-w1d-eq-depth 'rem))
+          (cons '__VELEM__ (xa-air-rt-w1d-eq-elem 'ea 'eb 'eaw 'ebw 'et)))))
 
-;; Piece 3 of the oversized `rt_w1d_eq_rec` routine form: consecutive child forms of one
-;; nested list, verbatim, spliced back in order by xa-air-rt-w1d-eq-rec-form.
-(def- xa-air-rt-w1d-eq-rec-piece-3 ()
+;; Cold packed-vector, slice, and raw-struct equality helper factored out of `rt_w1d_eq_rec` so programs without
+;; those subtypes shake it completely via `xa-air-rt-compact-elf-alts-ext`.
+(def- xa-air-rt-w1d-eq-rec-pack-form ()
   (xa-air-rt-pal-ffi-sub
-    '((if (or (== suba 120) (== suba 152))
-        (progn
-          (if (!= hdra hdrb) (ret 0))
-          (if (and (!= wa wb) (or (< rem 2) (and (!= slim 0) (u<= (fp-get) slim)))) __DEPTH__)
-          (let ((n i64 (shr (- (shr hdra 8) 16) 3)))
-            (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ n 1)))
-            (let ((s0a val (load val (i64->ptr (- (val->i64 ca) 5)) 8))
-                  (s0b val (load val (i64->ptr (- (val->i64 cb) 5)) 8)))
-              (if (!= (val->i64 s0a) (val->i64 s0b))
-                (let ((r i64 (call "rt_w1d_eq_rec" s0a s0b nrem slim)))
-                  (if (!= r 1) (ret r)))))
-            (let ((k i64 0))
-              (while (< k n)
-                (let ((pa_c i64 (- (val->i64 ca) 5))
-                      (pb_c i64 (- (val->i64 cb) 5)))
-                  (if (== suba 120)
-                    (if (not (f== (loadx f64 (i64->ptr pa_c) k 8 16) (loadx f64 (i64->ptr pb_c) k 8 16))) (ret 0))
-                    (if (!= (loadx i64 (i64->ptr pa_c) k 8 16) (loadx i64 (i64->ptr pb_c) k 8 16)) (ret 0))))
-                (set! k (+ k 1)))
-              (ret 1))))))
+    '(routine "rt_w1d_eq_rec_pack" ((ca val) (cb val) (suba i64) (rem i64) (slim i64)) -> (i64)
+       (attrs noguard)
+       (let* ((wa i64 (val->i64 ca))
+              (wb i64 (val->i64 cb))
+              (pa_i i64 (- wa 5))
+              (pb_i i64 (- wb 5)))
+         (if (== suba 200)
+           (let ((la i64 (load i64 (i64->ptr pa_i) 24))
+                 (lb i64 (load i64 (i64->ptr pb_i) 24)))
+             (if (!= la lb) (ret 0))
+             (let* ((bsa val (load val (i64->ptr pa_i) 8))
+                    (bsb val (load val (i64->ptr pb_i) 8))
+                    (oa i64 (+ (+ (- (val->i64 bsa) 2) 16) (load i64 (i64->ptr pa_i) 16)))
+                    (ob i64 (+ (+ (- (val->i64 bsb) 2) 16) (load i64 (i64->ptr pb_i) 16))))
+               (tailcall "rt_w1d_eq_bytes" oa ob la))))
+         (if (or (== suba 136) (== suba 184) (== suba 248))
+           (let ((la i64 (load i64 (i64->ptr pa_i) 8))
+                 (lb i64 (load i64 (i64->ptr pb_i) 8)))
+             (if (!= la lb) (ret 0))
+             (let ((nb i64 (if (== suba 136) (shl la 3) (if (== suba 184) (shl la 2) la))))
+               (tailcall "rt_w1d_eq_bytes" (+ pa_i 16) (+ pb_i 16) nb))))
+         (if (or (== suba 56) (== suba 88))
+           (let ((la i64 (load i64 (i64->ptr pa_i) 8))
+                 (lb i64 (load i64 (i64->ptr pb_i) 8)))
+             (if (!= la lb) (ret 0))
+             (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ la 1)))
+             (let ((k i64 0))
+               (while (< k la)
+                 (if (== suba 56)
+                   (if (not (f== (loadx f64 (i64->ptr pa_i) k 8 16) (loadx f64 (i64->ptr pb_i) k 8 16))) (ret 0))
+                   (if (not (f== (f32->f64 (loadx f32 (i64->ptr pa_i) k 4 16))
+                                 (f32->f64 (loadx f32 (i64->ptr pb_i) k 4 16))))
+                     (ret 0)))
+                 (set! k (+ k 1)))
+               (ret 1))))
+         (if (or (== suba 120) (== suba 152))
+           (let ((hdra i64 (load i64 (i64->ptr pa_i) 0))
+                 (hdrb i64 (load i64 (i64->ptr pb_i) 0))
+                 (nrem i64 (- rem 2)))
+             (if (!= hdra hdrb) (ret 0))
+             (if (and (!= wa wb) (or (< rem 2) (and (!= slim 0) (u<= (fp-get) slim)))) __DEPTH__)
+             (let ((n i64 (shr (- (shr hdra 8) 16) 3)))
+               (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ n 1)))
+               (let ((s0a val (load val (i64->ptr (- (val->i64 ca) 5)) 8))
+                     (s0b val (load val (i64->ptr (- (val->i64 cb) 5)) 8)))
+                 (if (!= (val->i64 s0a) (val->i64 s0b))
+                   (let ((r i64 (call "rt_w1d_eq_rec" s0a s0b nrem slim)))
+                     (if (!= r 1) (ret r)))))
+               (let ((k i64 0))
+                 (while (< k n)
+                   (let ((pa_c i64 (- (val->i64 ca) 5))
+                         (pb_c i64 (- (val->i64 cb) 5)))
+                     (if (== suba 120)
+                       (if (not (f== (loadx f64 (i64->ptr pa_c) k 8 16) (loadx f64 (i64->ptr pb_c) k 8 16))) (ret 0))
+                       (if (!= (loadx i64 (i64->ptr pa_c) k 8 16) (loadx i64 (i64->ptr pb_c) k 8 16)) (ret 0))))
+                   (set! k (+ k 1)))
+                 (ret 1)))))
+         (ret 0)))
     (list (cons '__DEPTH__ (xa-air-rt-w1d-eq-depth 'rem)))))
 
 ;; Piece 4 of the oversized `rt_w1d_eq_rec` routine form: consecutive child forms of one
@@ -850,21 +855,43 @@
                           (list (xa-air-rt-w1d-concat
                                   (list
                                     (xa-air-rt-w1d-eq-rec-piece-1)
-                                    (list (xa-air-rt-w1d-concat
-                                            (list
-                                              '(if (== ta 5))
-                                              (list (xa-air-rt-w1d-concat
-                                                      (list
-                                                        (xa-air-rt-w1d-eq-rec-piece-2)
-                                                        (xa-air-rt-w1d-eq-rec-piece-3)))))))
+                                    (list (list 'if '(== ta 5) (xa-air-rt-w1d-eq-rec-piece-2)))
                                     (xa-air-rt-w1d-eq-rec-piece-4))))
                           '((ret 0)))))))))))
+
+;; Part 4a of the Group G polymorphic routine bundle: specialized `rt_b_str_eq` and `.bss` byte-string initializer.
+(def- xa-air-rt-w1d-poly-part-04a ()
+  '(
+    ;; Fast specialized equality for two statically proven Alien strings (tag 2), avoiding generic `rt_w1d_eq_rec`/`rt_w1d_has_nan`.
+    (routine "rt_b_str_eq" ((a val) (b val)) -> (val)
+      (attrs noguard)
+      (let ((wa i64 (val->i64 a))
+            (wb i64 (val->i64 b)))
+        (if (== wa wb) (ret (true)))
+        (let ((la i64 (load i64 (i64->ptr wa) 6))
+              (lb i64 (load i64 (i64->ptr wb) 6)))
+          (if (!= la lb) (ret (nil)))
+          (if (== (tc-load sandbox) 2)
+            (progn
+              (call-void "rt_w1d_sb_charge" (+ 1 (shr la 6)))
+              (tailcall "rt_w1d_eq_bytes_val" (+ (val->i64 a) 14) la (+ (val->i64 b) 14) lb)))
+          (tailcall "rt_w1d_eq_bytes_val" (+ wa 14) la (+ wb 14) lb))))
+
+    ;; Cold initializer wrapper for the mmap-backed 1-byte string cache (`rt_bss_str_cache[2400..8543]`).
+    (routine "rt_w1d_byte_str_init_get" ((b i64)) -> (val)
+      (attrs noguard)
+      (impl
+        (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
+        (portable
+          (let ((tbl i64 (call "rt_str_cache_ensure")))
+            (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2)))))))))
 
 ;; Part 4 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 ;; `rt_w1d_equal_slow` .. `rt_b_put` (6 routines), verbatim in template order.
 (def- xa-air-rt-w1d-poly-part-04 ()
   (cons
     (xa-air-rt-w1d-slim-top "rt_w1d_equal_slow" '((a val) (b val)) 1024)
+    (xa-append-fast (xa-air-rt-w1d-poly-part-04a)
     '(
 
     (routine "rt_equal_bool" ((a val) (b val)) -> (i64)
@@ -973,7 +1000,7 @@
             (if (== sub 184) (tailcall "rt_b_i32_vec_set" col k v))
             (if (== sub 248) (tailcall "rt_b_u8_vec_set" col k v))))
         (tailcall "rt_w1d_err_expects_val" (data "rt_d_ef_put") w)))
-     )))
+     ))))
 
 ;; Part 5 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 ;; `rt_b_vec_ref` .. `rt_w1d_substring_clamp` (9 routines), verbatim in template order.
@@ -1031,9 +1058,14 @@
         '(__NM__ __RET__)
         '(("rt_b_char_code_at" (ret (fix-word (shl (zext i64 (load i8 (i64->ptr ws) (+ 14 i))) 3))))
           ("rt_b_string_ref"
-           (let ((b i64 (zext i64 (load i8 (i64->ptr ws) (+ 14 i))))
-                 (tbl i64 (val->i64 (data "rt_d_byte_strs"))))
-             (ret (i64->val (or (+ tbl (* b 24)) 2))))))
+           (let ((b i64 (zext i64 (load i8 (i64->ptr ws) (+ 14 i)))))
+             (impl
+               (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
+               (portable
+                 (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "rt_bss_str_cache")) 0)))
+                   (if (== tbl 0)
+                     (tailcall "rt_w1d_byte_str_init_get" b))
+                   (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2)))))))))
         nil)
       '(
 
@@ -1070,9 +1102,14 @@
           (if (<= sub_len 0) (progn (call-void "rt_w1d_sb_charge" 1) (ret (data "rt_d_empty"))))
           (call-void "rt_w1d_sb_charge" (+ 1 (shr sub_len 6)))
           (if (== sub_len 1)
-            (let ((b i64 (zext i64 (load i8 (i64->ptr (val->i64 s)) (+ 14 si))))
-                  (tbl i64 (val->i64 (data "rt_d_byte_strs"))))
-              (ret (i64->val (or (+ tbl (* b 24)) 2)))))
+            (let ((b i64 (zext i64 (load i8 (i64->ptr (val->i64 s)) (+ 14 si)))))
+              (impl
+                (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
+                (portable
+                  (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "rt_bss_str_cache")) 0)))
+                    (if (== tbl 0)
+                      (tailcall "rt_w1d_byte_str_init_get" b))
+                    (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2))))))))
           (if (and (== si 0) (== sub_len slen)) (ret s))
           (tailcall "rt_w1d_substring_slow" s si sub_len))))
 
@@ -1099,9 +1136,14 @@
         (let ((sub_len i64 (- ei si)))
           (if (<= sub_len 0) (ret (data "rt_d_empty")))
           (if (== sub_len 1)
-            (let ((b i64 (zext i64 (load i8 (i64->ptr ws) (+ 14 si))))
-                  (tbl i64 (val->i64 (data "rt_d_byte_strs"))))
-              (ret (i64->val (or (+ tbl (* b 24)) 2)))))
+            (let ((b i64 (zext i64 (load i8 (i64->ptr ws) (+ 14 si)))))
+              (impl
+                (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
+                (portable
+                  (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "rt_bss_str_cache")) 0)))
+                    (if (== tbl 0)
+                      (tailcall "rt_w1d_byte_str_init_get" b))
+                    (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2))))))))
           (if (and (== si 0) (== sub_len slen)) (ret (i64->val ws)))
           (tailcall "rt_w1d_substring_alloc" ws si sub_len))))
        ))))
@@ -1152,9 +1194,14 @@
             (let ((sub_len i64 (- ei si)))
               (if (<= sub_len 0) (ret (data "rt_d_empty")))
               (if (== sub_len 1)
-                (let ((b i64 (zext i64 (load i8 (i64->ptr ws) (+ 14 si))))
-                      (tbl i64 (val->i64 (data "rt_d_byte_strs"))))
-                  (ret (i64->val (or (+ tbl (* b 24)) 2)))))
+                (let ((b i64 (zext i64 (load i8 (i64->ptr ws) (+ 14 si)))))
+                  (impl
+                    (wasm32 (ret (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* b 24)) 2))))
+                    (portable
+                      (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "rt_bss_str_cache")) 0)))
+                        (if (== tbl 0)
+                          (tailcall "rt_w1d_byte_str_init_get" b))
+                        (ret (i64->val (or (+ (+ tbl 2400) (* b 24)) 2))))))))
               (if (== sub_len slen) (ret (i64->val ws)))
               (if (u> sub_len 32)
                 (tailcall "rt_w1d_substring_alloc" ws si sub_len))
@@ -1473,7 +1520,7 @@
 ;; Part 9 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 ;; `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 (def- xa-air-rt-w1d-poly-part-09 ()
-  (let ((sep1-let '(let ((sep1 val (i64->val (or (+ (val->i64 (data "rt_d_byte_strs")) (* sepb 24)) 2)))) __TC__)))
+  (let ((sep1-let '(let ((sep1 val (call "rt_w1d_byte_str_init_get" sepb))) __TC__)))
     (list
       (xa-air-rt-pal-ffi-sub
         '(routine "rt_w1d_join_fill_nosep" ((cur i64) (lw i64)) -> (val)
@@ -2179,6 +2226,30 @@
                     (tailcall "rt_w1d_join_rev_chunks" rchunks (+ tot 1))))))
     (xa-air-rt-pal-ffi-sub
       '(
+        ;; Compact fallback returning `#<obj>` when `rt_w1d_fmt_cold` is shaken out (no pid/fut/eb/mb/raws).
+        (routine "rt_w1d_fmt_obj_str" ((x val) (sub i64)) -> (val)
+          (attrs noguard)
+          (ret (data "rt_d_obj_str")))
+
+        ;; Cold object-subtype formatter (`fut`, `ext-bytes`, `mut-bytes`, `pid`, `f64-struct`, `i64-struct`) factored
+        ;; out of `rt_w1d_fmt_inner` so programs without those subtypes shake it completely.
+        (routine "rt_w1d_fmt_cold" ((x val) (sub i64)) -> (val)
+          (let* ((op_i i64 (- (val->i64 x) 5))
+                 (hdr i64 (load i64 (i64->ptr op_i) 0)))
+            (if (== sub 176) (ret (data "rt_d_fmt_fut")))
+            (if (== sub 64) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_eb_pfx") (load i64 (i64->ptr op_i) 24)))
+            (if (== sub 96) (ret (data "rt_d_fmt_mb")))
+            (if (== sub 72)
+              (let* ((pv i64 (load i64 (i64->ptr op_i) 8))
+                     (ns val (call "rt_w1d_u64_to_str" (shr pv 32)))
+                     (ls val (call "rt_w1d_u64_to_str" (and pv 4294967295)))
+                     (s1 val (call "rt_str_append2" (data "rt_d_fmt_pid_pfx") ns))
+                     (s2 val (call "rt_str_append2" s1 (data "rt_d_fmt_dotch")))
+                     (s3 val (call "rt_str_append2" s2 ls)))
+                (tailcall "rt_str_append2" s3 (data "rt_d_fmt_gt"))))
+            __VRAW__
+            (ret (data "rt_d_obj_str"))))
+
         (routine "rt_w1d_fmt_inner" ((x val)) -> (val)
           (let* ((w i64 (val->i64 x))
                  (tg i64 (and w 7)))
@@ -2194,7 +2265,7 @@
               (let* ((op_i i64 (- w 5))
                      (hdr i64 (load i64 (i64->ptr op_i) 0))
                      (sub i64 (and hdr 248)))
-                (if (== sub 216) (ret (call-rt "rt_b_f64_to_str" x)))
+                (if (== sub 216) (tailcall "rt_f64_to_str_raw" (load f64 (i64->ptr op_i) 8)))
                 (if (== sub 200) (tailcall "rt_w1d_quote_bytes" x 1))
                 (if (== sub 168) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_map_pfx") (load i64 (i64->ptr op_i) 8)))
                 (if (== sub 136) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_i64v_pfx") (load i64 (i64->ptr op_i) 8)))
@@ -2202,19 +2273,8 @@
                 (if (== sub 88) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_f32v_pfx") (load i64 (i64->ptr op_i) 8)))
                 (if (== sub 184) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_i32v_pfx") (load i64 (i64->ptr op_i) 8)))
                 (if (== sub 248) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_u8v_pfx") (load i64 (i64->ptr op_i) 8)))
-                (if (== sub 176) (ret (data "rt_d_fmt_fut")))
-                (if (== sub 64) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_eb_pfx") (load i64 (i64->ptr op_i) 24)))
-                (if (== sub 96) (ret (data "rt_d_fmt_mb")))
-                (if (== sub 72)
-                  (let* ((pv i64 (load i64 (i64->ptr op_i) 8))
-                         (ns val (call "rt_w1d_u64_to_str" (shr pv 32)))
-                         (ls val (call "rt_w1d_u64_to_str" (and pv 4294967295)))
-                         (s1 val (call "rt_str_append2" (data "rt_d_fmt_pid_pfx") ns))
-                         (s2 val (call "rt_str_append2" s1 (data "rt_d_fmt_dotch")))
-                         (s3 val (call "rt_str_append2" s2 ls)))
-                    (tailcall "rt_str_append2" s3 (data "rt_d_fmt_gt"))))
                 __V104__
-                __VRAW__))
+                (tailcall "rt_w1d_fmt_cold" x sub)))
             (ret (data "rt_d_obj_str"))))
 
         ;; Nesting depth is bounded by the real stack-limit check in every routine prologue, not by a fixed counter.
@@ -2454,7 +2514,7 @@
       (xa-air-rt-w1d-poly-part-02)
       (xa-air-rt-w1d-poly-part-03)
       (list (xa-air-rt-w1d-has-nan-form))
-      (list (xa-air-rt-w1d-eq-rec-form))
+      (list (xa-air-rt-w1d-eq-rec-form) (xa-air-rt-w1d-eq-rec-pack-form))
       (xa-air-rt-w1d-poly-part-04)
       (xa-air-rt-w1d-poly-part-05)
       (xa-air-rt-w1d-poly-part-06)

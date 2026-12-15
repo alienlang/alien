@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -791,28 +791,168 @@ pub fn xa_air_m4b_generic_cli_roots() -> Val {
     ]
 }
 
-/// Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+/// True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`).
 // local
-fn xa_air_m4b_exports_arity_loop(names: Val, cmod: Val, funs: Val, mode: Val) -> Val {
+fn xa_air_m4b_scalar_gk_ok_p(gk: Val, mode: Val) -> Val {
+    if (!stringp(gk)) {
+        None
+    } else if al_eq(mode, sym("nopair")) {
+        ((!(gk == "pair")) && (!(gk == "list")))
+    } else if al_eq(mode, sym("noflt")) {
+        (!((xa_str_in(
+            gk,
+            "fix",
+            "int",
+            "bigint",
+            "string",
+            "symbol",
+            "pid",
+            "slice",
+            "strbuf",
+            "ext-bytes",
+            "mut-bytes",
+            "closure",
+            "i64-vec",
+            "i32-vec",
+            "u8-vec",
+            "raw-i64-struct"
+        )).is_none()))
+    } else {
+        None
+    }
+}
+
+/// True when every union member descriptor in `ds` satisfies `mode`.
+// local
+fn xa_air_m4b_guard_list_ok_p(ds: Val, mode: Val) -> Val {
+    if ds.is_none() {
+        true
+    } else if al_truthy(&(xa_air_m4b_guard_desc_ok_p(head(ds), mode))) {
+        xa_air_m4b_guard_list_ok_p(tail(ds), mode)
+    } else {
+        None
+    }
+}
+
+/// True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+/// satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+// local
+fn xa_air_m4b_guard_desc_ok_p(d: Val, mode: Val) -> Val {
+    if stringp(d) {
+        xa_air_m4b_scalar_gk_ok_p(d, mode)
+    } else if (!pairp(d)) {
+        None
+    } else if al_eq(head(d), sym("opt")) {
+        xa_air_m4b_guard_desc_ok_p(nth(1, d), mode)
+    } else if al_eq(head(d), sym("or")) {
+        (if pairp(tail(d)) { xa_air_m4b_guard_list_ok_p(tail(d), mode) } else { None })
+    } else if (al_eq(head(d), sym("symlit")) || al_eq(head(d), sym("raw-i64-struct"))) {
+        true
+    } else if al_eq(head(d), sym("tvec")) {
+        if al_eq(mode, sym("noflt")) {
+            (!((xa_str_in(nth(1, d), "i64-vec", "i32-vec", "u8-vec")).is_none()))
+        } else {
+            true
+        }
+    } else if (al_eq(head(d), sym("rec")) ||
+        al_eq(head(d), sym("pvec")) ||
+        al_eq(head(d), sym("tup")) ||
+        al_eq(head(d), sym("struct")) ||
+        al_eq(head(d), sym("adt")) ||
+        al_eq(head(d), sym("raw-f64-struct"))) {
+        (!(al_eq(mode, sym("noflt"))))
+    } else {
+        None
+    }
+}
+
+/// True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+/// When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+// local
+fn xa_air_m4b_tc_enforced_ok_p(tc: Val, cmod: Val, mode: Val, param_p: Val, allowbig: Val) -> Val {
+    let sg = xa_air_l_cmod_struct_ret_guard(tc, cmod);
+    if ((!sg.is_none()) &&
+        ((!al_truthy(&(param_p))) ||
+            stringp(sg) ||
+            (!((xa_air_l_cmod_struct_guard_expr(sym("p"), tc, cmod)).is_none())))) {
+        xa_air_m4b_guard_desc_ok_p(sg, mode)
+    } else {
+        let ts = xa_air_l_cmod_type_sym_name(tc, allowbig);
+        let gk = (if ts.is_none() { None } else { xa_air_l_cmod_guard_kind_str(ts) });
+        if gk.is_none() {
+            None
+        } else {
+            xa_air_m4b_scalar_gk_ok_p(gk, mode)
+        }
+    }
+}
+
+/// True when every parameter type in `pts` has an enforced runtime guard proving it cannot accept an `f64` value.
+// local
+fn xa_air_m4b_pts_non_flt_p(pts: Val, cmod: Val, allowbig: Val) -> Val {
+    if pts.is_none() {
+        true
+    } else if al_truthy(&(xa_air_m4b_tc_enforced_ok_p(head(pts), cmod, sym("noflt"), true, allowbig))) {
+        xa_air_m4b_pts_non_flt_p(tail(pts), cmod, allowbig)
+    } else {
+        None
+    }
+}
+
+/// Check every exported function in `names` against `funs`/`ftypes`: `'zero` requires arity 0, `'repl` checks any
+/// arity 2 or -1 `--repl-step` export (matching full CLI diagnostics and EOF behavior), `'nopair` proves every
+/// export has an enforced non-pair return guard, and `'noargflt` proves every export param rejects `f64`.
+// local
+fn xa_air_m4b_exports_arity_loop(names: Val, cmod: Val, funs: Val, ftypes: Val, mode: Val) -> Val {
     if names.is_none() {
-        al_eq(mode, sym("zero"))
+        (al_eq(mode, sym("zero")) || (al_eq(mode, sym("nopair")) || al_eq(mode, sym("noargflt"))))
     } else {
         let nm = head(names);
         if (!(al_truthy(&(xa_air_m4b_export_p(cmod, nm))))) {
-            xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+            xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
         } else {
             let rec = xa_sb_get_val(nm, funs);
             let ar = (if pairp(rec) { nth(1, rec) } else { -1 });
             if al_eq(mode, sym("zero")) {
                 if (numberp(ar) && (ar == 0)) {
-                    xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+                    xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
                 } else {
                     None
+                }
+            } else if al_eq(mode, sym("nopair")) {
+                let thit = (if ftypes.is_none() { None } else { xa_sb_get(nm, ftypes) });
+                let rt0 = (if (pairp(thit) && pairp(tail(thit))) { tail(tail(thit)) } else { 0 });
+                let rt = xa_air_l_cmod_guard_ret_type(nm, rt0, cmod);
+                let body0 = (if pairp(rec) { nth(3, rec) } else { None });
+                let obody1 = (if body0.is_none() { vec![None] } else { body0 });
+                if ((!((rt == 1) && al_truthy(&(xa_air_l_cmod_raw_i64_ref_p(nm, obody1, cmod))))) &&
+                    al_truthy(&(xa_air_m4b_tc_enforced_ok_p(rt, cmod, sym("nopair"), None, None)))) {
+                    xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
+                } else {
+                    None
+                }
+            } else if al_eq(mode, sym("noargflt")) {
+                if (numberp(ar) && (ar == 0)) {
+                    xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
+                } else if ((!numberp(ar)) || (ar < 0) || ftypes.is_none()) {
+                    None
+                } else {
+                    let thit = xa_sb_get(nm, ftypes);
+                    let pts = (if (pairp(thit) && pairp(tail(thit))) { head(tail(thit)) } else { None });
+                    let rt0 = (if (pairp(thit) && pairp(tail(thit))) { tail(tail(thit)) } else { 0 });
+                    let body0 = (if pairp(rec) { nth(3, rec) } else { None });
+                    let obody1 = (if body0.is_none() { vec![None] } else { body0 });
+                    let allowbig = xa_air_l_cmod_raw_i64_ctor_p(nm, rt0, obody1, cmod);
+                    if ((xa_list_len(pts) == ar) && al_truthy(&(xa_air_m4b_pts_non_flt_p(pts, cmod, allowbig)))) {
+                        xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
+                    } else {
+                        None
+                    }
                 }
             } else if (numberp(ar) && ((ar == 2) || (ar == -1))) {
                 true
             } else {
-                xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+                xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, ftypes, mode)
             }
         }
     }
@@ -821,7 +961,7 @@ fn xa_air_m4b_exports_arity_loop(names: Val, cmod: Val, funs: Val, mode: Val) ->
 /// True when every exported function in `cmod` has fixed arity 0 (so CLI argument flags cannot invoke any export).
 pub fn xa_air_m4b_exports_all_zero_p(cmod: Val) -> Val {
     if (!cmod.is_none()) {
-        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("zero"))
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), None, sym("zero"))
     } else {
         None
     }
@@ -830,7 +970,37 @@ pub fn xa_air_m4b_exports_all_zero_p(cmod: Val) -> Val {
 /// True when at least one exported function in `cmod` can serve as a 2-arg `--repl-step` handler (arity 2 or variadic).
 pub fn xa_air_m4b_exports_has_repl_step_p(cmod: Val) -> Val {
     if (!cmod.is_none()) {
-        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("repl"))
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), None, sym("repl"))
+    } else {
+        None
+    }
+}
+
+/// True when every exported function in `cmod` has a concrete non-pair return type (safe for `rt_cli_emit_result_nopair`).
+pub fn xa_air_m4b_exports_no_ret_pair_p(cmod: Val) -> Val {
+    let tt = (if cmod.is_none() { None } else { xa_cmod_typtbl(cmod) });
+    let ft = (if pairp(tt) { head(tt) } else { None });
+    if (!cmod.is_none()) {
+        if (!ft.is_none()) {
+            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), ft, sym("nopair"))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every exported function in `cmod` has concrete non-float parameters (so no `--call` can receive an `f64`).
+pub fn xa_air_m4b_exports_no_arg_flt_p(cmod: Val) -> Val {
+    let tt = (if cmod.is_none() { None } else { xa_cmod_typtbl(cmod) });
+    let ft = (if pairp(tt) { head(tt) } else { None });
+    if (!cmod.is_none()) {
+        if (!ft.is_none()) {
+            xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), ft, sym("noargflt"))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -4934,11 +5104,7 @@ pub fn xa_air_m4b_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
                 }
             };
             let q18 = xa_air_opt_r1_sink_cold_fn(q17b);
-            if xa_air_wproof_calls_of(q18).is_none() {
-                q18
-            } else {
-                xa_air_wproof_l_check(q18)
-            }
+            xa_be_wasm_spec_str_fn((if xa_air_wproof_calls_of(q18).is_none() { q18 } else { xa_air_wproof_l_check(q18) }))
         }
     }
 }

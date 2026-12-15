@@ -549,10 +549,9 @@
         (xa-be-a64-collect-udata-lbls (cdr udata) (xa-sb-put (nth 1 it) t m))
         (xa-be-a64-collect-udata-lbls (cdr udata) m)))))
 
-;; True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+;; True when AArch64/x86-64 runtime `.data` label `nm` must be retained for `live-lbls`.
 (def xa-be-a64-rt-data-keep-lbl-p (nm live-lbls)
   (or (xa-sb-has-p nm live-lbls)
-      (xa-rt-bss-buffer-p nm)
       (equal nm "rt_jit_symtab")
       (and (fx>= (len nm) 7) (equal (sub nm 0 7) "rt_clo_"))))
 

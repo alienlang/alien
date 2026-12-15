@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_fpx_soft_helper/3, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_qval_push_elems/3, xa_air_rt_qflags_to_roots/3, xa_air_rt_scan_quos_roots/3, xa_air_rt_scan_mod_data_roots/3, xa_air_rt_scan_fns_immf_p/1, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_compact_core_roots/0, xa_air_rt_compact_lib_core_roots/0, xa_air_rt_tramp_deps/2, xa_air_rt_standalone_jit_alts/0, xa_air_rt_nonjit_sb_alts/0, xa_air_rt_compact_nopar_alts/0, xa_air_rt_zero_stub_alts/0, xa_air_rt_refs_use_apply_p/1, xa_air_rt_r5_split_fns/1]).
+-export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_fpx_soft_helper/3, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_qval_push_elems/3, xa_air_rt_qflags_to_roots/3, xa_air_rt_scan_quos_roots/3, xa_air_rt_scan_mod_data_roots/3, xa_air_rt_scan_fns_immf_p/1, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_compact_core_roots/0, xa_air_rt_compact_lib_core_roots/0, xa_air_rt_tramp_deps/2, xa_air_rt_standalone_jit_alts/0, xa_air_rt_nonjit_sb_alts/0, xa_air_rt_compact_nopar_alts/0, xa_air_rt_no_flt_except_parse_alts/0, xa_air_rt_zero_stub_alts/0, xa_air_rt_refs_use_apply_p/1, xa_air_rt_r5_split_fns/1]).
 
 %% Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 xa_air_rt_variadic_rt_p(Nm) ->
@@ -2344,10 +2344,9 @@ xa_air_rt_compact_nopar_alts() ->
         ["rt_lib_actor_detach" | "rt_lib_actor_detach_nopar"]
     ].
 
-%% Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
-%% 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
-% local
-xa_air_rt_no_flt_elf_alts() ->
+%% Closed-world static-ELF aliases when user code has zero floats and no export can accept a float (`--args` may still
+%% parse a float literal via `rt_f64_parse_str_diet`, so `rt_f64_parse_str` and `rt_f64_box` stay live).
+xa_air_rt_no_flt_except_parse_alts() ->
     [
         ["rt_w1d_has_nan" | "rt_lib_stop_threads_nopar"],
         ["rt_w1d_eq_self_kind" | "rt_lib_stop_threads_nopar"],
@@ -2359,16 +2358,19 @@ xa_air_rt_no_flt_elf_alts() ->
         ["rt_b_f64_mul" | "rt_lib_stop_threads_nopar"],
         ["rt_b_f64_div" | "rt_lib_stop_threads_nopar"],
         ["rt_b_f64_to_int" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64" | "rt_lib_stop_threads_nopar"],
         ["rt_b_f64_i64" | "rt_lib_stop_threads_nopar"],
         ["rt_f64_from_i64_u" | "rt_lib_stop_threads_nopar"],
-        ["rt_f64_parse_str" | "rt_lib_stop_threads_nopar"],
-        ["rt_f64_box" | "rt_lib_stop_threads_nopar"],
         ["rt_w1d_cmp_f64" | "rt_lib_stop_threads_nopar"],
         ["rt_w1d_has_nan_eq" | "rt_lib_abi_version"],
         ["rt_w1d_eq_self_fast" | "rt_lib_abi_version"],
         ["rt_w1d_hnode_no_nan" | "rt_lib_abi_version"]
     ].
+
+%% Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
+%% 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
+% local
+xa_air_rt_no_flt_elf_alts() ->
+    [["rt_b_f64" | "rt_lib_stop_threads_nopar"] | [["rt_f64_parse_str" | "rt_lib_stop_threads_nopar"] | al_cons(["rt_f64_box" | "rt_lib_stop_threads_nopar"], xa_air_rt_no_flt_except_parse_alts())]].
 
 %% Closed-world static-ELF aliases for programs with no reachable `future`/`force` (`!fut-p`).
 % local
@@ -2441,11 +2443,32 @@ xa_air_rt_zero_stub_alts() ->
             ["rt_apply_list" | "rt_apply_list_plain"],
             ["rt_fatal_str" | "rt_fatal_str_plain"],
             ["rt_intern_buf" | "rt_intern_t_only"],
+            ["rt_intern_buf" | "rt_st_intern_buf_ptr"],
+            ["rt_intern_buf_ptr" | "rt_st_intern_buf_ptr"],
+            ["rt_b_string_to_symbol" | "rt_st_string_to_symbol"],
             ["rt_w1s_gc_sweep_syms_2gen" | "rt_freeze_noop"],
+            ["rt_w1s_gc_scan_major_loop_sbin" | "rt_w1s_gc_scan_major_loop_sbin_diet"],
+            ["rt_w1n_fmt_u64_long" | "rt_w1n_fmt_u64_long_diet"],
+            ["rt_f64_parse_str" | "rt_f64_parse_str_diet"],
+            ["rt_ryu_format" | "rt_w1n_ryu_diet"],
+            ["rt_w2p_poa_drop" | "rt_lib_stop_threads_nopar"],
+            ["rt_w2p_sbin_drop" | "rt_w1s_los_drop"],
+            ["rt_w2p_sbin_release_all_tc" | "rt_w1s_los_release_all_tc"],
+            ["rt_ext_bytes_prescan_no_host" | "rt_pal_futex_table_destroy"],
+            ["rt_ext_bytes_prescan_no_host_chk" | "rt_lib_stop_threads_nopar"],
+            ["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"],
+            ["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"],
+            ["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"],
+            ["rt_w1d_fmt_cold" | "rt_w1d_fmt_obj_str"],
+            ["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"],
+            ["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"],
+            ["rt_w1s_helper_reap" | "rt_pal_futex_table_destroy"],
+            ["rt_err_i64_msg" | "rt_err_type"],
             ["rt_freeze_const_globals" | "rt_freeze_soft_init"],
             ["rt_freeze_const_globals" | "rt_freeze_noop"],
             ["rt_print_profile" | "rt_print_profile_empty"],
             ["rt_cli_emit_result" | "rt_cli_emit_result_scalar"],
+            ["rt_cli_emit_result" | "rt_cli_emit_result_nopair"],
             ["rt_b_parse_lisp" | "rt_cli_parse_zero_args"],
             ["rt_b_parse_lisp" | "rt_cli_parse_zero_args_cstr"],
             ["rt_cli_args_list" | "rt_cli_noop_id"],

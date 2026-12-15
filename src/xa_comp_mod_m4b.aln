@@ -525,30 +525,126 @@
         "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest" "rt_cli_validate_flags"
         "rt_cli_run_repl" "rt_cli_run_comp_daemon" "rt_cli_emit_result"))
 
-;; Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
-(def- xa-air-m4b-exports-arity-loop (names cmod funs mode)
+;; True when scalar AIR guard kind `gk` provably satisfies `mode` (`'nopair` or `'noflt`).
+(def- xa-air-m4b-scalar-gk-ok-p (gk mode)
+  (cond
+    ((not (stringp gk)) nil)
+    ((eq mode 'nopair) (and (not (equal gk "pair")) (not (equal gk "list"))))
+    ((eq mode 'noflt)
+     (not (null (xa-str-in gk "fix" "int" "bigint" "string" "symbol" "pid" "slice" "strbuf"
+                           "ext-bytes" "mut-bytes" "closure" "i64-vec" "i32-vec" "u8-vec" "raw-i64-struct"))))
+    (t nil)))
+
+;; True when every union member descriptor in `ds` satisfies `mode`.
+(def- xa-air-m4b-guard-list-ok-p (ds mode)
+  (cond
+    ((null ds) t)
+    ((xa-air-m4b-guard-desc-ok-p (car ds) mode) (xa-air-m4b-guard-list-ok-p (cdr ds) mode))
+    (t nil)))
+
+;; True when enforced AIR struct/union guard descriptor `d` (from `xa-air-l-cmod-struct-ret-guard`) provably
+;; satisfies `mode` (`'nopair` or `'noflt`); fails closed to `nil` on unknown/container-with-float kinds.
+(def- xa-air-m4b-guard-desc-ok-p (d mode)
+  (cond
+    ((stringp d) (xa-air-m4b-scalar-gk-ok-p d mode))
+    ((not (pairp d)) nil)
+    ((eq (car d) 'opt) (xa-air-m4b-guard-desc-ok-p (nth 1 d) mode))
+    ((eq (car d) 'or) (and (pairp (cdr d)) (xa-air-m4b-guard-list-ok-p (cdr d) mode)))
+    ((or (eq (car d) 'symlit) (eq (car d) 'raw-i64-struct)) t)
+    ((eq (car d) 'tvec)
+     (if (eq mode 'noflt)
+       (not (null (xa-str-in (nth 1 d) "i64-vec" "i32-vec" "u8-vec")))
+       t))
+    ((or (eq (car d) 'rec) (eq (car d) 'pvec) (eq (car d) 'tup)
+         (eq (car d) 'struct) (eq (car d) 'adt) (eq (car d) 'raw-f64-struct))
+     (not (eq mode 'noflt)))
+    (t nil)))
+
+;; True when `xa-air-l-cmod-build-def` emits an enforced runtime guard for type `tc` that provably satisfies `mode`.
+;; When `param-p` is true, also requires `xa-air-l-cmod-struct-guard-expr` to synthesize a guard for struct descriptors.
+(def- xa-air-m4b-tc-enforced-ok-p (tc cmod mode param-p allowbig)
+  (let ((sg (xa-air-l-cmod-struct-ret-guard tc cmod)))
+    (cond
+      ((and (not (null sg))
+            (or (not param-p) (stringp sg) (not (null (xa-air-l-cmod-struct-guard-expr 'p tc cmod)))))
+       (xa-air-m4b-guard-desc-ok-p sg mode))
+      (t
+       (let* ((ts (xa-air-l-cmod-type-sym-name tc allowbig))
+              (gk (if (null ts) nil (xa-air-l-cmod-guard-kind-str ts))))
+         (if (null gk) nil (xa-air-m4b-scalar-gk-ok-p gk mode)))))))
+
+;; True when every parameter type in `pts` has an enforced runtime guard proving it cannot accept an `f64` value.
+(def- xa-air-m4b-pts-non-flt-p (pts cmod allowbig)
+  (cond
+    ((null pts) t)
+    ((xa-air-m4b-tc-enforced-ok-p (car pts) cmod 'noflt t allowbig)
+     (xa-air-m4b-pts-non-flt-p (cdr pts) cmod allowbig))
+    (t nil)))
+
+;; Check every exported function in `names` against `funs`/`ftypes`: `'zero` requires arity 0, `'repl` checks any
+;; arity 2 or -1 `--repl-step` export (matching full CLI diagnostics and EOF behavior), `'nopair` proves every
+;; export has an enforced non-pair return guard, and `'noargflt` proves every export param rejects `f64`.
+(def- xa-air-m4b-exports-arity-loop (names cmod funs ftypes mode)
   (if (null names)
-    (eq mode 'zero)
+    (or (eq mode 'zero) (eq mode 'nopair) (eq mode 'noargflt))
     (let ((nm (car names)))
       (if (not (xa-air-m4b-export-p cmod nm))
-        (xa-air-m4b-exports-arity-loop (cdr names) cmod funs mode)
+        (xa-air-m4b-exports-arity-loop (cdr names) cmod funs ftypes mode)
         (let* ((rec (xa-sb-get-val nm funs))
                (ar (if (pairp rec) (nth 1 rec) -1)))
           (cond
             ((eq mode 'zero)
              (if (and (numberp ar) (fx= ar 0))
-               (xa-air-m4b-exports-arity-loop (cdr names) cmod funs mode)
+               (xa-air-m4b-exports-arity-loop (cdr names) cmod funs ftypes mode)
                nil))
+            ((eq mode 'nopair)
+             (let* ((thit (if (null ftypes) nil (xa-sb-get nm ftypes)))
+                    (rt0 (if (and (pairp thit) (pairp (cdr thit))) (cdr (cdr thit)) 0))
+                    (rt (xa-air-l-cmod-guard-ret-type nm rt0 cmod))
+                    (body0 (if (pairp rec) (nth 3 rec) nil))
+                    (obody1 (if (null body0) (list nil) body0)))
+               (if (and (not (and (equal rt 1) (xa-air-l-cmod-raw-i64-ref-p nm obody1 cmod)))
+                        (xa-air-m4b-tc-enforced-ok-p rt cmod 'nopair nil nil))
+                 (xa-air-m4b-exports-arity-loop (cdr names) cmod funs ftypes mode)
+                 nil)))
+            ((eq mode 'noargflt)
+             (cond
+               ((and (numberp ar) (fx= ar 0))
+                (xa-air-m4b-exports-arity-loop (cdr names) cmod funs ftypes mode))
+               ((or (not (numberp ar)) (fx< ar 0) (null ftypes)) nil)
+               (t (let* ((thit (xa-sb-get nm ftypes))
+                         (pts (if (and (pairp thit) (pairp (cdr thit))) (car (cdr thit)) nil))
+                         (rt0 (if (and (pairp thit) (pairp (cdr thit))) (cdr (cdr thit)) 0))
+                         (body0 (if (pairp rec) (nth 3 rec) nil))
+                         (obody1 (if (null body0) (list nil) body0))
+                         (allowbig (xa-air-l-cmod-raw-i64-ctor-p nm rt0 obody1 cmod)))
+                    (if (and (fx= (xa-list-len pts) ar) (xa-air-m4b-pts-non-flt-p pts cmod allowbig))
+                      (xa-air-m4b-exports-arity-loop (cdr names) cmod funs ftypes mode)
+                      nil)))))
             ((and (numberp ar) (or (fx= ar 2) (fx= ar -1))) t)
-            (t (xa-air-m4b-exports-arity-loop (cdr names) cmod funs mode))))))))
+            (t (xa-air-m4b-exports-arity-loop (cdr names) cmod funs ftypes mode))))))))
 
 ;; True when every exported function in `cmod` has fixed arity 0 (so CLI argument flags cannot invoke any export).
 (def xa-air-m4b-exports-all-zero-p (cmod)
-  (and (not (null cmod)) (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) 'zero)))
+  (and (not (null cmod)) (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) nil 'zero)))
 
 ;; True when at least one exported function in `cmod` can serve as a 2-arg `--repl-step` handler (arity 2 or variadic).
 (def xa-air-m4b-exports-has-repl-step-p (cmod)
-  (and (not (null cmod)) (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) 'repl)))
+  (and (not (null cmod)) (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) nil 'repl)))
+
+;; True when every exported function in `cmod` has a concrete non-pair return type (safe for `rt_cli_emit_result_nopair`).
+(def xa-air-m4b-exports-no-ret-pair-p (cmod)
+  (let* ((tt (if (null cmod) nil (xa-cmod-typtbl cmod)))
+         (ft (if (pairp tt) (car tt) nil)))
+    (and (not (null cmod)) (not (null ft))
+         (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) ft 'nopair))))
+
+;; True when every exported function in `cmod` has concrete non-float parameters (so no `--call` can receive an `f64`).
+(def xa-air-m4b-exports-no-arg-flt-p (cmod)
+  (let* ((tt (if (null cmod) nil (xa-cmod-typtbl cmod)))
+         (ft (if (pairp tt) (car tt) nil)))
+    (and (not (null cmod)) (not (null ft))
+         (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) ft 'noargflt))))
 
 ;; Compute the shaken x86-64 trampoline bitmask from `cli-main-p`, kept runtime set `rt-kept`, `u-refs`, and `bclo-refs0`.
 (def xa-air-m4b-tramp-mask-from-kept (cli-main-p rt-kept u-refs bclo-refs0)
@@ -2866,7 +2962,7 @@
                          (if (or (not cyc) (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))
                            q17 (xa-air-opt-l-hoist-imm64-fn q17))))
                  (q18 (xa-air-opt-r1-sink-cold-fn q17b)))
-            (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18))))))))
+            (xa-be-wasm-spec-str-fn (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18)))))))))
 
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 (def xa-air-m4b-opt-l-fn (fn0)

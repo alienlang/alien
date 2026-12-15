@@ -6577,30 +6577,35 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 [[nodiscard]] AlVal xa_air_opt_l_fn_post_ro(auto fn, auto ro_fns) {
   const auto f0 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns)))));
-  if ((!al_truthy(xa_air_opt_loop_enabled_p(f0))) || xa_air_ptw_cold_wrap_p(f0)) {
-    return xa_air_wproof_l_check(f0);
-  } else {
-    const auto f1 = xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(f0));
-    const auto f2 = xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(f1));
-    const auto f2b = al_if(al_eq(f2, f1), [&]() { return f2; }, [&]() { return xa_air_opt_r1_sar3_fn(f2); });
-    const auto f3 = xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(f2b));
-    const auto f3b = al_if(al_eq(f3, f2b), [&]() { return f3; }, [&]() { return xa_air_opt_r1_sar3_fn(f3); });
-    const auto f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
-    const auto f5 = xa_air_opt_r1_load2_win_fn(f4);
-    const auto f6 = al_if(al_eq(f5, f4), [&]() { return f5; }, [&]() { return xa_air_opt_r1_sink_br_fn(f5); });
-    const auto f7 = [&]() -> AlVal {
-      const auto fa = xa_air_fn_attrs(f6);
-      if (al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")) ||
-        al_truthy(xa_air_v_has_attr_p(fa, "opt-size"))) {
-        return f6;
+  return xa_be_wasm_spec_str_fn(
+    [&]() -> AlVal {
+      if ((!al_truthy(xa_air_opt_loop_enabled_p(f0))) || xa_air_ptw_cold_wrap_p(f0)) {
+        return xa_air_wproof_l_check(f0);
       } else {
-        return xa_air_opt_l_hoist_imm64_fn(f6);
+        const auto f1 = xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(f0));
+        const auto f2 = xa_air_opt_r1_ult_add_fn(xa_air_opt_r1_unbox_lh_fn(f1));
+        const auto f2b = al_if(al_eq(f2, f1), [&]() { return f2; }, [&]() { return xa_air_opt_r1_sar3_fn(f2); });
+        const auto f3 = xa_air_opt_r1_untag_use_fn(xa_air_opt_r1_bce_win_fn(f2b));
+        const auto f3b = al_if(al_eq(f3, f2b), [&]() { return f3; }, [&]() { return xa_air_opt_r1_sar3_fn(f3); });
+        const auto f4 = xa_air_opt_r1_sink_br_fn(xa_air_opt_r2_post_dom_fn(f3b));
+        const auto f5 = xa_air_opt_r1_load2_win_fn(f4);
+        const auto f6 = al_if(al_eq(f5, f4), [&]() { return f5; }, [&]() { return xa_air_opt_r1_sink_br_fn(f5); });
+        const auto f7 = [&]() -> AlVal {
+          const auto fa = xa_air_fn_attrs(f6);
+          if (al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm")) ||
+            al_truthy(xa_air_v_has_attr_p(fa, "opt-size"))) {
+            return f6;
+          } else {
+            return xa_air_opt_l_hoist_imm64_fn(f6);
+          }
+        }();
+        return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f7));
       }
-    }();
-    return xa_air_wproof_l_check(xa_air_opt_r1_sink_cold_fn(f7));
-  }
+    }()
+  );
 }
 
 [[nodiscard]] AlVal xa_air_opt_l_fn_post(auto fn) {

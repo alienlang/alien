@@ -233,6 +233,8 @@ private fun xaBeA64RtDataHwTailOpts(tgtDesc: Any?, minos: Any?, shaniP: Any?): A
         listOf(
             listOf("lbl", "rt_has_avx2_fma"),
             listOf("u64", 1L),
+            listOf("lbl", "rt_bss_str_cache"),
+            listOf("u64", 0L),
             listOf("lbl", "rt_has_sha_ni"),
             listOf("u64", if (appleP != null) 1L else 0L),
             listOf("lbl", "rt_has_sse42"),

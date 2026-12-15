@@ -142,7 +142,8 @@ private fun xaAirRtPalLibLifecycleState(): Any? {
                         ),
                         listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")), 0L, 0L),
                         listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_ptr")), 0L, 0L),
-                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_end")), 0L, 0L)
+                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_end")), 0L, 0L),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_bss_str_cache")), 0L, 0L)
                     )
                 )
             )

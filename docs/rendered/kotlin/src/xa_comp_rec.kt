@@ -5530,29 +5530,34 @@ private fun xaAirFnsX64TgtP(fns: Any?): Any? {
     }
 }
 
+// Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 fun xaAirOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
     val f0 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
-    if (!(xaAirOptLoopEnabledP(f0) != null) || xaAirPtwColdWrapP(f0)) {
-        return xaAirWproofLCheck(f0)
-    } else {
-        val f1 = xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0))
-        val f2 = xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1))
-        val f2b = if (f2 == f1) f2 else xaAirOptR1Sar3Fn(f2)
-        val f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
-        val f3b = if (f3 == f2b) f3 else xaAirOptR1Sar3Fn(f3)
-        val f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
-        val f5 = xaAirOptR1Load2WinFn(f4)
-        val f6 = if (f5 == f4) f5 else xaAirOptR1SinkBrFn(f5)
-        val f7 = run {
-            val fa = xaAirFnAttrs(f6)
-            if ((xaAirVHasAttrP(fa, "tgt-wasm")) != null || (xaAirVHasAttrP(fa, "opt-size")) != null) {
-                f6
+    return xaBeWasmSpecStrFn(
+        run {
+            if (!(xaAirOptLoopEnabledP(f0) != null) || xaAirPtwColdWrapP(f0)) {
+                xaAirWproofLCheck(f0)
             } else {
-                xaAirOptLHoistImm64Fn(f6)
+                val f1 = xaAirOptR1Sar3Fn(xaAirOptR1DedupPhiFn(f0))
+                val f2 = xaAirOptR1UltAddFn(xaAirOptR1UnboxLhFn(f1))
+                val f2b = if (f2 == f1) f2 else xaAirOptR1Sar3Fn(f2)
+                val f3 = xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
+                val f3b = if (f3 == f2b) f3 else xaAirOptR1Sar3Fn(f3)
+                val f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
+                val f5 = xaAirOptR1Load2WinFn(f4)
+                val f6 = if (f5 == f4) f5 else xaAirOptR1SinkBrFn(f5)
+                val f7 = run {
+                    val fa = xaAirFnAttrs(f6)
+                    if ((xaAirVHasAttrP(fa, "tgt-wasm")) != null || (xaAirVHasAttrP(fa, "opt-size")) != null) {
+                        f6
+                    } else {
+                        xaAirOptLHoistImm64Fn(f6)
+                    }
+                }
+                xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7))
             }
         }
-        return xaAirWproofLCheck(xaAirOptR1SinkColdFn(f7))
-    }
+    )
 }
 
 fun xaAirOptLFnPost(fn: Any?): Any? {

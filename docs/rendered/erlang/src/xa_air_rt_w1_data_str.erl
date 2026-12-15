@@ -248,79 +248,34 @@ xa_air_rt_w1d_slice_part_01() ->
 %% Part 2 of the Group C slice/string routine bundle (`rt_b_slice_eq` .. `rt_b_slice_to_symbol`).
 % local
 xa_air_rt_w1d_slice_part_02() ->
-    xa_air_rt_pal_ffi_sub(
+    xa_air_rt_pal_ffi_sub([
         [
+            routine,
+            "rt_b_slice_eq",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
             [
-                routine,
-                "rt_b_slice_eq",
-                [[a, val], [b, val]],
-                '->',
-                [val],
-                [attrs, noguard],
+                'let',
+                [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
+                ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_slice_eq_full", a, b]],
                 [
-                    'let',
-                    [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                    ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1d_slice_eq_full", a, b]],
+                    'if',
+                    ['==', ['and', wa, 7], 2],
                     [
-                        'if',
-                        ['==', ['and', wa, 7], 2],
-                        [
-                            progn,
-                            [
-                                'if',
-                                ['==', ['and', wb, 7], 2],
-                                [
-                                    tailcall,
-                                    "rt_w1d_eq_bytes_val",
-                                    ['+', wa, 14],
-                                    [load, i64, ['i64->ptr', ['-', wa, 2]], 8],
-                                    ['+', wb, 14],
-                                    [load, i64, ['i64->ptr', ['-', wb, 2]], 8]
-                                ]
-                            ],
-                            [
-                                'if',
-                                [
-                                    'or',
-                                    ['!=', ['and', wb, 7], 5],
-                                    ['!=', ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248], 200]
-                                ],
-                                [tailcall, "rt_w1d_slice_eq_full", a, b]
-                            ],
-                            [
-                                'let',
-                                [[spb, ptr, ['i64->ptr', ['-', wb, 5]]]],
-                                [
-                                    tailcall,
-                                    "rt_w1d_eq_bytes_val",
-                                    ['+', wa, 14],
-                                    [load, i64, ['i64->ptr', ['-', wa, 2]], 8],
-                                    ['+', ['+', ['val->i64', [load, val, spb, 8]], 14], [load, i64, spb, 16]],
-                                    [load, i64, spb, 24]
-                                ]
-                            ]
-                        ]
-                    ],
-                    [
-                        'if',
-                        [
-                            'or',
-                            ['!=', ['and', wa, 7], 5],
-                            ['!=', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 200]
-                        ],
-                        [tailcall, "rt_w1d_slice_eq_full", a, b]
-                    ],
-                    [
-                        'let*',
-                        [
-                            [spa, ptr, ['i64->ptr', ['-', wa, 5]]],
-                            [pa, i64, ['+', ['+', ['val->i64', [load, val, spa, 8]], 14], [load, i64, spa, 16]]],
-                            [la, i64, [load, i64, spa, 24]]
-                        ],
+                        progn,
                         [
                             'if',
                             ['==', ['and', wb, 7], 2],
-                            [tailcall, "rt_w1d_eq_bytes_val", pa, la, ['+', wb, 14], [load, i64, ['i64->ptr', ['-', wb, 2]], 8]]
+                            [
+                                tailcall,
+                                "rt_w1d_eq_bytes_val",
+                                ['+', wa, 14],
+                                [load, i64, ['i64->ptr', ['-', wa, 2]], 8],
+                                ['+', wb, 14],
+                                [load, i64, ['i64->ptr', ['-', wb, 2]], 8]
+                            ]
                         ],
                         [
                             'if',
@@ -337,158 +292,214 @@ xa_air_rt_w1d_slice_part_02() ->
                             [
                                 tailcall,
                                 "rt_w1d_eq_bytes_val",
-                                pa,
-                                la,
+                                ['+', wa, 14],
+                                [load, i64, ['i64->ptr', ['-', wa, 2]], 8],
                                 ['+', ['+', ['val->i64', [load, val, spb, 8]], 14], [load, i64, spb, 16]],
                                 [load, i64, spb, 24]
                             ]
                         ]
                     ]
-                ]
-            ],
-            [
-                routine,
-                "rt_w1d_slice_eq_full",
-                [[a, val], [b, val]],
-                '->',
-                [val],
-                [attrs, noguard],
+                ],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', wa, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 200]
+                    ],
+                    [tailcall, "rt_w1d_slice_eq_full", a, b]
+                ],
                 [
                     'let*',
                     [
-                        [wa, i64, ['val->i64', a]],
-                        [wb, i64, ['val->i64', b]],
-                        [ta, i64, ['and', wa, 7]],
-                        [tb, i64, ['and', wb, 7]],
-                        [ba, i64, 0],
-                        [la, i64, 0],
-                        [bb, i64, 0],
-                        [lb, i64, 0]
+                        [spa, ptr, ['i64->ptr', ['-', wa, 5]]],
+                        [pa, i64, ['+', ['+', ['val->i64', [load, val, spa, 8]], 14], [load, i64, spa, 16]]],
+                        [la, i64, [load, i64, spa, 24]]
                     ],
-                    '__dec_a__',
-                    '__dec_b__',
-                    ['if', ['!=', la, lb], [ret, [nil]]],
-                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, la, 6]]]],
-                    ['if', ['==', ba, bb], [ret, ['$alien:sym:true']]],
-                    [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", ba, la, bb, lb], 0], ['$alien:sym:true'], [nil]]]
-                ]
-            ],
-            [
-                routine,
-                "rt_b_slice_to_string",
-                [[sl, val]],
-                '->',
-                [val],
-                [
-                    'let',
-                    [[w, i64, ['val->i64', sl]]],
-                    ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_not_slice"], [ret, [nil]]]],
                     [
                         'if',
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 200],
-                        [progn, ['call-void', "rt_err_not_slice"], [ret, [nil]]]
+                        ['==', ['and', wb, 7], 2],
+                        [tailcall, "rt_w1d_eq_bytes_val", pa, la, ['+', wb, 14], [load, i64, ['i64->ptr', ['-', wb, 2]], 8]]
+                    ],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['!=', ['and', wb, 7], 5],
+                            ['!=', ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248], 200]
+                        ],
+                        [tailcall, "rt_w1d_slice_eq_full", a, b]
                     ],
                     [
                         'let',
-                        [[slen, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 24]]],
-                        ['if', ['<=', slen, 0], [ret, [data, "rt_d_empty"]]],
+                        [[spb, ptr, ['i64->ptr', ['-', wb, 5]]]],
                         [
-                            'if',
-                            ['==', slen, 1],
-                            [
-                                'let*',
-                                [
-                                    [sp, ptr, ['i64->ptr', ['-', w, 5]]],
-                                    [bstr, val, [load, val, sp, 8]],
-                                    [off, i64, [load, i64, sp, 16]],
-                                    [b, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', ['-', ['val->i64', bstr], 2], 16]], off]]],
-                                    [tbl, i64, ['val->i64', [data, "rt_d_byte_strs"]]]
-                                ],
-                                [ret, ['i64->val', ['or', ['+', tbl, ['*', b, 24]], 2]]]
-                            ]
-                        ],
-                        [
-                            'let*',
-                            [
-                                [out, val, [call, "rt_str_alloc_any", slen]],
-                                [oo, i64, ['-', ['val->i64', out], 2]],
-                                [sp, ptr, ['i64->ptr', ['-', ['val->i64', sl], 5]]],
-                                [bstr, val, [load, val, sp, 8]],
-                                [off, i64, [load, i64, sp, 16]],
-                                [src, i64, ['+', ['+', ['-', ['val->i64', bstr], 2], 16], off]]
-                            ],
-                            [memcpy, ['i64->ptr', ['+', oo, 16]], ['i64->ptr', src], slen],
-                            [ret, out]
-                        ]
-                    ]
-                ]
-            ],
-            [
-                routine,
-                "rt_w1d_slice_to_symbol_long",
-                [[sl, val]],
-                '->',
-                [val],
-                ['let', [[s, val, [call, "rt_b_slice_to_string", sl]]], [tailcall, "rt_b_string_to_symbol", s]]
-            ],
-            [
-                routine,
-                "rt_b_slice_to_symbol",
-                [[sl, val]],
-                '->',
-                [val],
-                [attrs, noguard],
-                [
-                    'let',
-                    [[w, i64, ['val->i64', sl]]],
-                    ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_err_not_slice_val"]],
-                    [
-                        'let',
-                        [[sp, ptr, ['i64->ptr', ['-', w, 5]]]],
-                        ['if', ['!=', ['and', [load, i64, sp, 0], 248], 200], [tailcall, "rt_w1d_err_not_slice_val"]],
-                        [
-                            'let',
-                            [[slen, i64, [load, i64, sp, 24]]],
-                            [
-                                'if',
-                                ['<=', slen, 512],
-                                [
-                                    'let*',
-                                    [
-                                        [bstr, val, [load, val, sp, 8]],
-                                        [off, i64, [load, i64, sp, 16]],
-                                        [src, i64, ['+', ['+', ['-', ['val->i64', bstr], 2], 16], off]]
-                                    ],
-                                    [tailcall, "rt_intern_buf_ptr", src, slen]
-                                ],
-                                [tailcall, "rt_w1d_slice_to_symbol_long", sl]
-                            ]
+                            tailcall,
+                            "rt_w1d_eq_bytes_val",
+                            pa,
+                            la,
+                            ['+', ['+', ['val->i64', [load, val, spb, 8]], 14], [load, i64, spb, 16]],
+                            [load, i64, spb, 24]
                         ]
                     ]
                 ]
             ]
         ],
         [
-            al_cons('__dec_a__', xa_air_rt_w1d_str_or_slice(
-                wa,
-                ta,
-                ba,
-                la,
-                sp,
-                bs,
-                [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
-            )),
-            al_cons('__dec_b__', xa_air_rt_w1d_str_or_slice(
-                wb,
-                tb,
-                bb,
-                lb,
-                sp,
-                bs,
-                [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
-            ))
+            routine,
+            "rt_w1d_slice_eq_full",
+            [[a, val], [b, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [wa, i64, ['val->i64', a]],
+                    [wb, i64, ['val->i64', b]],
+                    [ta, i64, ['and', wa, 7]],
+                    [tb, i64, ['and', wb, 7]],
+                    [ba, i64, 0],
+                    [la, i64, 0],
+                    [bb, i64, 0],
+                    [lb, i64, 0]
+                ],
+                '__dec_a__',
+                '__dec_b__',
+                ['if', ['!=', la, lb], [ret, [nil]]],
+                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, la, 6]]]],
+                ['if', ['==', ba, bb], [ret, ['$alien:sym:true']]],
+                [ret, ['if', ['!=', [call, "rt_w1d_eq_bytes_raw", ba, la, bb, lb], 0], ['$alien:sym:true'], [nil]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_slice_to_string",
+            [[sl, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [[w, i64, ['val->i64', sl]]],
+                ['if', ['!=', ['and', w, 7], 5], [progn, ['call-void', "rt_err_not_slice"], [ret, [nil]]]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 200],
+                    [progn, ['call-void', "rt_err_not_slice"], [ret, [nil]]]
+                ],
+                [
+                    'let',
+                    [[slen, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 24]]],
+                    ['if', ['<=', slen, 0], [ret, [data, "rt_d_empty"]]],
+                    [
+                        'if',
+                        ['==', slen, 1],
+                        [
+                            'let*',
+                            [
+                                [sp, ptr, ['i64->ptr', ['-', w, 5]]],
+                                [bstr, val, [load, val, sp, 8]],
+                                [off, i64, [load, i64, sp, 16]],
+                                [b, i64, [zext, i64, [load, i8, ['i64->ptr', ['+', ['-', ['val->i64', bstr], 2], 16]], off]]]
+                            ],
+                            [
+                                impl,
+                                [
+                                    wasm32,
+                                    [ret, ['i64->val', ['or', ['+', ['val->i64', [data, "rt_d_byte_strs"]], ['*', b, 24]], 2]]]
+                                ],
+                                [
+                                    portable,
+                                    [
+                                        'let',
+                                        [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0]]],
+                                        ['if', ['==', tbl, 0], [tailcall, "rt_w1d_byte_str_init_get", b]],
+                                        [ret, ['i64->val', ['or', ['+', ['+', tbl, 2400], ['*', b, 24]], 2]]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [out, val, [call, "rt_str_alloc_any", slen]],
+                            [oo, i64, ['-', ['val->i64', out], 2]],
+                            [sp, ptr, ['i64->ptr', ['-', ['val->i64', sl], 5]]],
+                            [bstr, val, [load, val, sp, 8]],
+                            [off, i64, [load, i64, sp, 16]],
+                            [src, i64, ['+', ['+', ['-', ['val->i64', bstr], 2], 16], off]]
+                        ],
+                        [memcpy, ['i64->ptr', ['+', oo, 16]], ['i64->ptr', src], slen],
+                        [ret, out]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_slice_to_symbol_long",
+            [[sl, val]],
+            '->',
+            [val],
+            ['let', [[s, val, [call, "rt_b_slice_to_string", sl]]], [tailcall, "rt_b_string_to_symbol", s]]
+        ],
+        [
+            routine,
+            "rt_b_slice_to_symbol",
+            [[sl, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', sl]]],
+                ['if', ['!=', ['and', w, 7], 5], [tailcall, "rt_w1d_err_not_slice_val"]],
+                [
+                    'let',
+                    [[sp, ptr, ['i64->ptr', ['-', w, 5]]]],
+                    ['if', ['!=', ['and', [load, i64, sp, 0], 248], 200], [tailcall, "rt_w1d_err_not_slice_val"]],
+                    [
+                        'let',
+                        [[slen, i64, [load, i64, sp, 24]]],
+                        [
+                            'if',
+                            ['<=', slen, 512],
+                            [
+                                'let*',
+                                [
+                                    [bstr, val, [load, val, sp, 8]],
+                                    [off, i64, [load, i64, sp, 16]],
+                                    [src, i64, ['+', ['+', ['-', ['val->i64', bstr], 2], 16], off]]
+                                ],
+                                [tailcall, "rt_intern_buf_ptr", src, slen]
+                            ],
+                            [tailcall, "rt_w1d_slice_to_symbol_long", sl]
+                        ]
+                    ]
+                ]
+            ]
         ]
-    ).
+    ], [
+        al_cons('__dec_a__', xa_air_rt_w1d_str_or_slice(
+            wa,
+            ta,
+            ba,
+            la,
+            sp,
+            bs,
+            [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+        )),
+        al_cons('__dec_b__', xa_air_rt_w1d_str_or_slice(
+            wb,
+            tb,
+            bb,
+            lb,
+            sp,
+            bs,
+            [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+        ))
+    ]).
 
 %% Short-span (< 16 B) overlapping word/byte equality checks for pointers `a`/`b` and length symbol `n`.
 % local
