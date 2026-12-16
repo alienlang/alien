@@ -394,6 +394,15 @@
            (t (f64/ 0.0 0.0)))))
       (_ (f64/ 0.0 0.0))))
 
+  ;; ECMA-262 ToInt32(x): NaN, +/-0, and +/-Infinity map to 0; finite values truncate toward zero modulo 2^32 into [-2^31, 2^31 - 1].
+  (def- nat-to-int32 ((x f64)) -> i64
+    (if (or (not (f64= x x)) (f64= x 0.0) (f64> x 1.7976931348623157e308) (f64< x -1.7976931348623157e308))
+      0
+      (let* ((tr (if (f64< x 0.0) (bi/nat-ceil x) (bi/nat-floor x)))
+             (m (bi/js-rem tr 4294967296.0))
+             (u (int (if (f64< m 0.0) (f64+ m 4294967296.0) m))))
+        (if (fx>= u 2147483648) (fx- u 4294967296) u))))
+
   ;; ECMA-262 Math.round(x): exact across all IEEE-754 doubles (including 0.5 - 2^-54, >= 2^52, and -0 in [-0.5, -0]).
   (def- nat-round ((x f64)) -> f64
     (cond
@@ -485,9 +494,13 @@
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
              (vec (res/Ok (js/JNum (car (bi/num-prefix s 0 (len s))))) df 8))))
         ((equal key "parseInt")
-         (let* ((s (arg-s xs 0)) (df (+ 1 (/ (len s) 16))))
+         (let* ((s (arg-s xs 0))
+                (a1 (if (fx>= (len xs) 2) (at xs 1) (js/JUndef)))
+                (s1-len (match a1 ((js/JStr t1) (len t1)) (_ 0)))
+                (df (+ 1 (/ (+ (len s) s1-len) 16))))
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
-             (vec (res/Ok (js/JNum (car (bi/int-prefix s 0 (len s))))) df 8))))
+             (let ((rad (match a1 ((js/JUndef) 0) (_ (nat-to-int32 (nat-num a1))))))
+               (vec (res/Ok (js/JNum (car (bi/int-prefix-radix s 0 (len s) rad)))) df 8)))))
         ((equal key "isNaN")
          (let ((df (+ 1 (/ s0-len 16))))
            (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
