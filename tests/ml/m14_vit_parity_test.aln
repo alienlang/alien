@@ -204,6 +204,11 @@
 (def- rejects ((sess rt/RtSession) (verb str) (args (list str))) -> bool (!io !net !try)
   (eq (car (xf/xf-call! sess verb args)) 'err))
 
+;; True when the verb is rejected with an error containing the expected code.
+(def- rejects-code ((sess rt/RtSession) (verb str) (args (list str)) (code str)) -> bool (!io !net !try)
+  (let ((r (xf/xf-call! sess verb args)))
+    (and (eq (car r) 'err) (s/contains (str (cdr r)) code))))
+
 ;; Host patch map: element (p, c*256 + ky*16 + kx) of the patch rows from image [3, 224, 224].
 (def- patch-src ((idx i64)) -> i64
   (let* ((p (fx/ idx 768)) (col (fxmod idx 768)) (c (fx/ col 256)) (ky (fx/ (fxmod col 256) 16)) (kx (fxmod col 16))
@@ -283,6 +288,27 @@
           768 0.00002)
     (near "VIT_LN_BWD db = colsum(dy)" (down! sess db) (f32-vec-from-list (col-sums (down! sess dy) m 768 0 nil)) 768 0.00002)
     (near "VIT_COLSUM vs host" (down! sess cs) (down! sess db) 768 0.00002)
+    ;; Sequential-row accumulation regression: [-2e38, 0, 0, 0, 2e38, 2e38, 0, 0] must sum to finite 2e38 (not +Inf).
+    (let* ((ov-rows (f32-vec-from-list
+                      (list -2.0e38 2.0e38 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                            0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                            0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                            0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                            2.0e38 -2.0e38 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                            2.0e38 -2.0e38 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                            0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                            0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (hov (must (rt/rt-upload-f32 sess ov-rows) "up-ov"))
+           (hos (must (cg/cg-alloc! sess "f32" 16) "alloc-ov"))
+           (how (must (cg/cg-alloc! sess "f32" 64) "alloc-ovw")))
+      (vit! sess "VIT_COLSUM" (list (str hov) (str hos) "8" "16" "16" (str how)))
+      (let* ((ov-out (down! sess hos)) (c0 (f32-vec-ref ov-out 0)) (c1 (f32-vec-ref ov-out 1)))
+        (check (cat "VIT_COLSUM sequential 2e38 c0 finite == 2e38 (got " (str c0) ")")
+               (and (finite-p c0) (f64< (fabs (f64- c0 2.0e38)) 1.0e33)))
+        (check (cat "VIT_COLSUM sequential -2e38 c1 finite == -2e38 (got " (str c1) ")")
+               (and (finite-p c1) (f64< (fabs (f64+ c1 2.0e38)) 1.0e33)))
+        (print "[PASS] VIT_COLSUM sequential 4-row accumulation ([-2e38,0,0,0,2e38,2e38,0,0] == 2e38, finite)"))
+      (must (rt/rt-free sess hov) "free") (must (rt/rt-free sess hos) "free") (must (rt/rt-free sess how) "free"))
     (let* ((dxv (down! sess dx)) (rv (down! sess dres)) (s0 (fabs (f64- (row-sum dxv 3 0 0.0 0.0) (row-sum rv 3 0 0.0 0.0)))))
       (check (cat "VIT_LN_BWD: sum(dx - dres) == 0 (" (str s0) ")") (f64< s0 0.001)))
     (print "[PASS] VIT_LN_BWD / VIT_COLSUM invariants")))
@@ -334,7 +360,54 @@
       (near "VIT_ATTN_FWD f32 split-key lse vs single pass" (down! sess l2) (down! sess lse) (fx* 12 197) 0.00001))
     (vit! sess "VIT_ATTN_BWD" (list (str qkv) (str o) (str dout) (str lse) (str dq) (str work) "1"))
     (near "VIT_ATTN_BWD f32 dqkv vs unfused reference" (down! sess dq) (down! sess refd) nq 0.00005)
+    ;; Exercise B=8 (64-row tile vit_attn_fwd_f32) with 8 distinct images overwriting poisoned dqkv = 7.25 / -3.5
+    ;; via deterministic 4-plane dq_part + vit_dq_reduce4_f32, and raw-IEEE-bit repeatability across repeated runs.
+    (live-attn-b8 sess)
     (live-attn-bf16 sess qkv dout ref refd)))
+
+;; Populates image i in [0, 8) with distinct seeded QKV/dO and computes its distinct unfused reference (ref8, refd8).
+(def- fill-b8-distinct! ((sess rt/RtSession) (q8 i64) (d8 i64) (ref8 i64) (refd8 i64) (i i64)) -> any
+  (!io !fs !fs-ro !net !try)
+  (if (fx>= i 8) nil
+    (let* ((nq (fx* 197 2304)) (nd (fx* 197 768))
+           (qi (up! sess nq (fx+ 211 (fx* i 17)) 0.5))
+           (di (up! sess nd (fx+ 307 (fx* i 19)) 0.5))
+           (ri (must (cg/cg-alloc! sess "f32" nd) "ri"))
+           (rdi (must (rt/rt-fill sess 'f32 nq 0.0) "rdi")))
+      (ref-heads sess qi di ri rdi 0)
+      (must (xf/xf-cast! sess qi (xf/xf-at q8 (fx* i nq)) nq) "cp-qi")
+      (must (xf/xf-cast! sess di (xf/xf-at d8 (fx* i nd)) nd) "cp-di")
+      (must (xf/xf-cast! sess ri (xf/xf-at ref8 (fx* i nd)) nd) "cp-ri")
+      (must (xf/xf-cast! sess rdi (xf/xf-at refd8 (fx* i nq)) nq) "cp-rdi")
+      (must (rt/rt-free sess qi) "f-qi")
+      (must (rt/rt-free sess di) "f-di")
+      (must (rt/rt-free sess ri) "f-ri")
+      (must (rt/rt-free sess rdi) "f-rdi")
+      (fill-b8-distinct! sess q8 d8 ref8 refd8 (fx+ i 1)))))
+
+;; B=8 FP32 attention forward/backward across 8 distinct images: poisoned dq overwrite + raw-IEEE-bit dQ repeatability.
+(def- live-attn-b8 ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((nq (fx* 197 2304)) (nd (fx* 197 768))
+         (q8 (must (cg/cg-alloc! sess "f32" (fx* 8 nq)) "q8"))
+         (d8 (must (cg/cg-alloc! sess "f32" (fx* 8 nd)) "d8"))
+         (o8 (must (cg/cg-alloc! sess "f32" (fx* 8 nd)) "o8"))
+         (l8 (must (cg/cg-alloc! sess "f32" (fx* 8 (fx* 12 197))) "l8"))
+         (ref8 (must (cg/cg-alloc! sess "f32" (fx* 8 nd)) "ref8"))
+         (refd8 (must (cg/cg-alloc! sess "f32" (fx* 8 nq)) "refd8"))
+         (dq8 (must (rt/rt-fill sess 'f32 (fx* 8 nq) 7.25) "dq8-poison"))
+         (dq8b (must (rt/rt-fill sess 'f32 (fx* 8 nq) -3.5) "dq8b-poison"))
+         (w8 (must (cg/cg-alloc! sess "f32" (fx* 8 (fx+ (fx* 4 nd) (fx* 12 197)))) "w8")))
+    (fill-b8-distinct! sess q8 d8 ref8 refd8 0)
+    (vit! sess "VIT_ATTN_FWD" (list (str q8) (str o8) (str l8) "8"))
+    (near "VIT_ATTN_FWD f32 B=8 (64-row) 8 distinct images vs ref" (down! sess o8) (down! sess ref8) (fx* 8 nd) 0.00002)
+    (vit! sess "VIT_ATTN_BWD" (list (str q8) (str o8) (str d8) (str l8) (str dq8) (str w8) "8"))
+    (vit! sess "VIT_ATTN_BWD" (list (str q8) (str o8) (str d8) (str l8) (str dq8b) (str w8) "8"))
+    (near "VIT_ATTN_BWD f32 B=8 (poisoned dq) 8 distinct images vs ref" (down! sess dq8) (down! sess refd8) (fx* 8 nq) 0.00005)
+    (let ((b1 (must (rt/rt-download-bytes sess dq8) "dl-dq8"))
+          (b2 (must (rt/rt-download-bytes sess dq8b) "dl-dq8b")))
+      (check "VIT_ATTN_BWD f32 B=8 raw-IEEE-bit repeatability (byte-for-byte identical, distinguishes +0.0/-0.0)"
+             (equal b1 b2))
+      (print "[PASS] VIT_ATTN_BWD f32 B=8 8 distinct images + raw-IEEE-bit repeat exact"))))
 
 ;; BF16 packed-QKV attention forward / backward against the FP32 reference (BF16 tolerances).
 (def- live-attn-bf16 ((sess rt/RtSession) (qkv i64) (dout i64) (ref i64) (refd i64)) -> any (!io !fs !fs-ro !net !try)
@@ -415,6 +488,12 @@
              (rejects sess "VIT_GEMM" (list (xf/xf-at a 1) (str b) (str d2) (str bias) "0" (str ws) "197" "256" "128" "0" "1" "bias")))
       (check "VIT_GEMM rejects an unaligned workspace"
              (rejects sess "VIT_GEMM" (list (str a) (str b) (str d2) (str bias) "0" (xf/xf-at ws 1) "197" "256" "128" "0" "1" "bias")))
+      (check "VIT_GEMM rejects FP32 gelu_bias epilogue with ERR_UNSUPPORTED"
+             (rejects-code sess "VIT_GEMM" (list (str a) (str b) (str d2) (str bias) "0" (str ws) "197" "256" "128" "0" "1" "gelu_bias") "ERR_UNSUPPORTED"))
+      (check "VIT_GEMM rejects FP32 gelu_aux_bias epilogue with ERR_UNSUPPORTED"
+             (rejects-code sess "VIT_GEMM" (list (str a) (str b) (str d2) (str bias) (str d1) (str ws) "197" "256" "128" "0" "1" "gelu_aux_bias") "ERR_UNSUPPORTED"))
+      (check "VIT_GEMM rejects FP32 dgelu_bgrad epilogue with ERR_UNSUPPORTED"
+             (rejects-code sess "VIT_GEMM" (list (str a) (str b) (str d2) (str bias) (str d1) (str ws) "197" "256" "128" "0" "1" "dgelu_bgrad") "ERR_UNSUPPORTED"))
       (check "VIT_ADAMW rejects a state block that overlaps an operand"
              (rejects sess "VIT_ADAMW" (list (str p2) "0.001" "0.9" "0.999" "0.00000001" "0.05" "1" (str p2) (str g) (str m2)
                                              (str v2) "0" (str n))))
@@ -513,6 +592,76 @@
       (print l2)
       (print "[PASS] live: forced BF16 splitK >= 2 (COMPUTE_TYPE red=2) exact 0.0 cancellation verified at K=2048 and K=8192"))))
 
+;; Checks that a malformed or aliasing VIT_* call fails closed with an error response.
+(def- check-vit-err ((sess rt/RtSession) (label str) (verb str) (args (list str))) -> bool (!io !net !try)
+  (let ((r (xf/xf-call! sess verb args)))
+    (check (cat label " rejects invalid call") (eq (car r) 'err))))
+
+;; VIT_BIAS_GELU (out-of-place and in-place) & VIT_DGELU_BGRAD (bias=0 and bias!=0) vs XFORM_GELU,
+;; plus large-magnitude (+-1e20f) overflow-free exactness and fail-closed alias/overlap/divisibility guards.
+(def- live-gelu-epilogues ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((m 133) (n 256) (mn (fx* m n)) (nblk (fx/ (fx+ m 63) 64))
+         (y (up! sess mn 101 1.5)) (bias (up! sess n 103 0.3))
+         (u-vit (must (cg/cg-alloc! sess "f32" mn) "alloc"))
+         (u-ref (must (cg/cg-alloc! sess "f32" mn) "alloc"))
+         (y-inp (must (cg/cg-alloc! sess "f32" mn) "alloc"))
+         (upre (must (cg/cg-alloc! sess "f32" mn) "alloc"))
+         (du-vit (up! sess mn 107 0.7)) (du-vit0 (must (cg/cg-alloc! sess "f32" mn) "alloc"))
+         (du-ref (must (cg/cg-alloc! sess "f32" mn) "alloc"))
+         (db-vit (must (cg/cg-alloc! sess "f32" n) "alloc"))
+         (db-vit0 (must (cg/cg-alloc! sess "f32" n) "alloc"))
+         (db-ref (must (cg/cg-alloc! sess "f32" n) "alloc"))
+         (work (must (cg/cg-alloc! sess "f32" (fx* nblk n)) "alloc")))
+    (must (xf/xf-cast! sess y y-inp mn) "cp-y")
+    (must (xf/xf-cast! sess du-vit du-vit0 mn) "cp-du0")
+    (must (xf/xf-cast! sess du-vit du-ref mn) "cp-dur")
+    ;; Out-of-place and in-place VIT_BIAS_GELU vs XFORM_GELU_FWD
+    (vit! sess "VIT_BIAS_GELU" (list (str y) (str bias) (str u-vit) (str m) (str n)))
+    (vit! sess "VIT_BIAS_GELU" (list (str y-inp) (str bias) (str y-inp) (str m) (str n)))
+    (must (xf/xf-gelu-fwd! sess y bias u-ref m n t) "ref-gelu-fwd")
+    (let ((ur (down! sess u-ref)))
+      (near "VIT_BIAS_GELU out-of-place vs XFORM_GELU_FWD" (down! sess u-vit) ur mn 0.0000005)
+      (near "VIT_BIAS_GELU in-place vs XFORM_GELU_FWD" (down! sess y-inp) ur mn 0.0000005))
+    ;; VIT_DGELU_BGRAD with raw y + bias (upre = y + bias on the fly) and with pre-added upre (bias=0)
+    (must (xf/xf-bias-act! sess y bias nil upre m n 0) "mk-upre")
+    (vit! sess "VIT_DGELU_BGRAD" (list (str y) (str bias) (str du-vit) (str db-vit) (str work) (str m) (str n)))
+    (vit! sess "VIT_DGELU_BGRAD" (list (str upre) "0" (str du-vit0) (str db-vit0) (str work) (str m) (str n)))
+    (must (xf/xf-gelu-bwd! sess upre nil du-ref du-ref db-ref m n t nil) "ref-gelu-bwd")
+    (let ((dr (down! sess du-ref)) (br (down! sess db-ref)))
+      (near "VIT_DGELU_BGRAD (bias!=0) du vs XFORM_GELU_BWD" (down! sess du-vit) dr mn 0.0000005)
+      (near "VIT_DGELU_BGRAD (bias!=0) db vs XFORM_GELU_BWD" (down! sess db-vit) br n 0.0000008)
+      (near "VIT_DGELU_BGRAD (bias=0) du vs XFORM_GELU_BWD" (down! sess du-vit0) dr mn 0.0000005)
+      (near "VIT_DGELU_BGRAD (bias=0) db vs XFORM_GELU_BWD" (down! sess db-vit0) br n 0.0000008))
+    ;; Large finite inputs (+-1e20f) must saturate without x^2 overflow NaN in VIT_DGELU_BGRAD / VIT_BIAS_GELU.
+    (let* ((big-v (f32-vec-from-list (list 1.0e20 -1.0e20 1.0e20 -1.0e20)))
+           (one-v (f32-vec-from-list (list 1.0 1.0 1.0 1.0)))
+           (exp-d (f32-vec-from-list (list 1.0 0.0 1.0 0.0)))
+           (exp-f (f32-vec-from-list (list 1.0e20 0.0 1.0e20 0.0)))
+           (zb (must (rt/rt-fill sess 'f32 4 0.0) "zb"))
+           (bx (must (rt/rt-upload-f32 sess big-v) "bx"))
+           (bu (must (cg/cg-alloc! sess "f32" 4) "bu"))
+           (bdu (must (rt/rt-upload-f32 sess one-v) "bdu"))
+           (bdb (must (cg/cg-alloc! sess "f32" 4) "bdb"))
+           (bw (must (cg/cg-alloc! sess "f32" 4) "bw")))
+      (vit! sess "VIT_BIAS_GELU" (list (str bx) (str zb) (str bu) "1" "4"))
+      (let ((df (max-diff (down! sess bu) exp-f 0 0 4 0.0)))
+        (check (cat "VIT_BIAS_GELU +-1e20f exact (max diff " (str df) ")") (and (finite-p df) (f64= df 0.0))))
+      (vit! sess "VIT_DGELU_BGRAD" (list (str bx) "0" (str bdu) (str bdb) (str bw) "1" "4"))
+      (let ((dd (max-diff (down! sess bdu) exp-d 0 0 4 0.0))
+            (db (max-diff (down! sess bdb) exp-d 0 0 4 0.0)))
+        (check (cat "VIT_DGELU_BGRAD +-1e20f du exact (max diff " (str dd) ")") (and (finite-p dd) (f64= dd 0.0)))
+        (check (cat "VIT_DGELU_BGRAD +-1e20f db exact (max diff " (str db) ")") (and (finite-p db) (f64= db 0.0))))
+      (print "[PASS] VIT_BIAS_GELU / VIT_DGELU_BGRAD +-1e20f exact (0 NaN)"))
+    ;; Fail-closed guards: partial alias, N % 4 != 0, du == upre, db == work
+    (check-vit-err sess "VIT_BIAS_GELU N%4!=0" "VIT_BIAS_GELU" (list (str y) (str bias) (str u-vit) "4" "6"))
+    (check-vit-err sess "VIT_BIAS_GELU partial alias" "VIT_BIAS_GELU"
+                   (list (str y) (str bias) (xf/xf-at y 4) "4" "256"))
+    (check-vit-err sess "VIT_DGELU_BGRAD du==upre" "VIT_DGELU_BGRAD"
+                   (list (str upre) "0" (str upre) (str db-vit) (str work) (str m) (str n)))
+    (check-vit-err sess "VIT_DGELU_BGRAD db==work" "VIT_DGELU_BGRAD"
+                   (list (str upre) "0" (str du-vit) (str work) (str work) (str m) (str n)))
+    (print "[PASS] VIT_BIAS_GELU / VIT_DGELU_BGRAD parity and fail-closed guards")))
+
 ;; Live CUDA parity; [SKIP] without a device or runtime.
 (def- live ((rt-bin str)) -> any (!io !fs !fs-ro !net !exec !try)
   (let ((r (rt/rt-start-device rt-bin "cuda" 0)))
@@ -525,6 +674,7 @@
         (live-ln sess)
         (live-attn sess)
         (live-optim-gemm sess)
+        (live-gelu-epilogues sess)
         (must (rt/rt-sync sess) "sync")
         (must (rt/rt-epoch-pop sess nil) "epoch-pop")
         (let ((ah (s/parse-int-strict (map-get-or (must (rt/rt-info sess) "info") "active_handles" "-1"))))
