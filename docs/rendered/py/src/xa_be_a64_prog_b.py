@@ -1674,10 +1674,11 @@ def xa_be_a64_compile_jit_from_cmod(cmod0, symalist, jitvbase):
     ipr = xa_be_a64_init_program_ir_as("xa_init_program", None, cmod0c, top_fn, fn_lbl_map)
     modf = head(ipr)
     init_ir = tail(ipr)
-    code_forms = reverse(xa_air_rt_pal_concat_rev(top_irs, xa_rev_prepend(init_ir, xa_air_rt_pal_concat_rev(u_irs, None))))
-    udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
+    code_forms0 = reverse(xa_air_rt_pal_concat_rev(top_irs, xa_rev_prepend(init_ir, xa_air_rt_pal_concat_rev(u_irs, None))))
+    udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
     ext_tbl = xa_o2_fwd_alist_to_map(symalist, {})
-    return xa_be_a64_emit_jit(code_forms, udata, ext_tbl, jitvbase)
+    bp = xa_be_a64_jit_boot_trap_patch(code_forms0, udata0, ext_tbl)
+    return xa_be_a64_emit_jit(head(bp), tail(bp), ext_tbl, jitvbase)
 
 # Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
 # The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).

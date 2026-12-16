@@ -2828,13 +2828,7 @@ private func xaAirRtCoreVecIoPart4() -> Any? {
                 ],
                 ["tailcall", "rt_fatal_str", "msg"]
             ],
-            ["call-void", "rt_restore_heap_regs"],
-            ["call-void", "rt_write_cstr", 2, ["data", "rt_d_err_pfx"]],
-            ["call-void", "rt_write_cstr", 2, "msg"],
-            ["call-void", "rt_write_cstr", 2, ["data", "rt_d_nl"]],
-            ["call-void", "rt_print_backtrace"],
-            ["sys-void", "exit_group", 1],
-            ["ret"]
+            ["tailcall", "rt_fatal_str_ex", "msg", 1]
         ],
         [
             "routine",
@@ -2873,6 +2867,21 @@ private func xaAirRtCoreVecIoPart4() -> Any? {
                 ["call-void", "rt_print_backtrace"],
                 ["sys-void", "exit_group", 1],
                 ["ret"]
+            ]
+        ],
+        [
+            "routine",
+            "rt_err_val",
+            [["arg", "val"]],
+            "->",
+            nil,
+            ["attrs", "noguard", "noreturn"],
+            ["if", ["==", ["and", ["val->i64", "arg"], 7], 2], ["tailcall", "rt_fatal_str_ex", "arg", 1]],
+            ["call-void", "rt_restore_heap_regs"],
+            [
+                "let",
+                [["s", "val", ["call", "rt_b_format_sexp", "arg"]]],
+                ["tailcall", "rt_fatal_str_ex", "s", 1]
             ]
         ],
         [

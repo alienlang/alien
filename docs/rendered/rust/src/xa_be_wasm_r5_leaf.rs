@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5383,6 +5383,38 @@ pub fn xa_be_wasm_scfg_emit_inlif2(blks: Val, bi: Val, il: Val, fx: Val, mc: Val
         let r2 = xa_be_wasm_op(head(eb), vt, None, fx, tail(r1), head(r1));
         let r3 = xa_be_wasm_push_br_cond(c0, inv_p, fx, tail(r2), head(r2));
         cons(xa_be_wasm_set_pre(p, sk, vt, fx, cons(27, head(r3))), tail(r3))
+    } else if (pairp(jp) &&
+        tail(jp).is_none() &&
+        pairp(ea) &&
+        tail(ea).is_none() &&
+        pairp(eb) &&
+        tail(eb).is_none()) {
+        let p = head(jp);
+        let sk = xa_be_wasm_slot_of(p, fx);
+        let vt = (if sk.is_none() { xa_be_wasm_lvt(p, fx) } else { 126 });
+        let a0 = xa_be_wasm_slot_pre(sk, fx, head(r0));
+        let r1 = xa_be_wasm_push_br_cond(c0, inv_p, fx, tail(r0), a0);
+        let ra0 = xa_be_wasm_emit_insts(
+            ia,
+            0,
+            xa_air_v_ninsts(ia),
+            b1,
+            map_put(fx, "cur-bi", b1),
+            tail(r1),
+            xa_obj_wasm_if(vt, head(r1))
+        );
+        let ra1 = xa_be_wasm_op(head(ea), vt, None, map_put(fx, "cur-bi", b1), tail(ra0), head(ra0));
+        let rb0 = xa_be_wasm_emit_insts(
+            ib,
+            0,
+            xa_air_v_ninsts(ib),
+            b2,
+            map_put(fx, "cur-bi", b2),
+            tail(ra1),
+            xa_obj_wasm_else(head(ra1))
+        );
+        let rb1 = xa_be_wasm_op(head(eb), vt, None, map_put(fx, "cur-bi", b2), tail(rb0), head(rb0));
+        cons(xa_be_wasm_set_pre(p, sk, vt, fx, xa_obj_wasm_end(head(rb1))), tail(rb1))
     } else {
         let r1 = xa_be_wasm_push_br_cond(c0, inv_p, fx, tail(r0), head(r0));
         let ra0 = xa_be_wasm_emit_insts(
@@ -6465,6 +6497,227 @@ pub fn xa_be_wasm_emit_tvec_inline(nm: Val, args: Val, ds: Val, bi: Val, ii: Val
                 }
             }
         }
+    }
+}
+
+/// Append raw byte `b` (escaping `255` as `255 255`) onto reversed byte-string chunk list `acc` for injective ICF keys.
+// local
+fn xa_be_wasm_icf_push_b(b: Val, acc: Val) -> Val {
+    if (b == 255) {
+        cons(bytes_byte(255), cons(bytes_byte(255), acc))
+    } else {
+        cons(bytes_byte(b), acc)
+    }
+}
+
+/// Append unescaped ULEB128 bytes of integer `n` onto reversed chunk list `acc`.
+// local
+fn xa_be_wasm_icf_push_uleb(bs: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        acc
+    } else {
+        xa_be_wasm_icf_push_uleb(tail(bs), cons(bytes_byte(head(bs)), acc))
+    }
+}
+
+/// Encode reversed body `rev` into an injective byte string (`(call op v)` mapped through `icf-m`; self-calls tagged).
+// local
+fn xa_be_wasm_icf_body_chunks(rev: Val, self_idx: Val, lmap: Val, icf_m: Val, acc: Val) -> Val {
+    if rev.is_none() {
+        acc
+    } else {
+        let x = head(rev);
+        if pairp(x) {
+            let tg = head(x);
+            if al_eq(tg, sym("dbg")) {
+                xa_be_wasm_icf_body_chunks(tail(rev), self_idx, lmap, icf_m, acc)
+            } else if al_eq(tg, sym("loc")) {
+                let v = nth(2, x);
+                let lv = lmap.get(v);
+                let fv = (if lv.is_none() { v } else { lv });
+                xa_be_wasm_icf_body_chunks(tail(rev), self_idx, lmap, icf_m, xa_be_wasm_icf_push_uleb(reverse(xa_obj_wasm_uleb(fv, None)), cons(bytes_byte(nth(1, x)), cons(bytes_byte(255), acc))))
+            } else {
+                let v = nth(2, x);
+                let mv0 = icf_m.get(v);
+                let mv = (if mv0.is_none() { v } else { mv0 });
+                let op = nth(1, x);
+                if (mv == self_idx) {
+                    xa_be_wasm_icf_body_chunks(tail(rev), self_idx, lmap, icf_m, cons(bytes_byte(op), cons(bytes_byte(0), cons(bytes_byte(255), acc))))
+                } else {
+                    xa_be_wasm_icf_body_chunks(tail(rev), self_idx, lmap, icf_m, xa_be_wasm_icf_push_uleb(reverse(xa_obj_wasm_uleb(mv, None)), cons(bytes_byte(op), cons(bytes_byte(255), acc))))
+                }
+            }
+        } else {
+            xa_be_wasm_icf_body_chunks(tail(rev), self_idx, lmap, icf_m, xa_be_wasm_icf_push_b(x, acc))
+        }
+    }
+}
+
+/// Build exact injective ICF key string for function `(tidx locals body-rev targets lmap)` at `self-idx`.
+// local
+fn xa_be_wasm_icf_fn_key(f: Val, self_idx: Val, icf_m: Val) -> Val {
+    let tidx = nth(0, f);
+    let locs = nth(1, f);
+    let a0 = xa_be_wasm_icf_push_uleb(reverse(xa_obj_wasm_uleb(tidx, None)), None);
+    let a1 = cons(bytes_byte(254), a0);
+    let a2 = xa_be_wasm_icf_push_uleb(reverse(xa_obj_wasm_uleb(xa_obj_wasm_len(locs), None)), a1);
+    let a3 = cons(bytes_byte(254), xa_be_wasm_icf_push_uleb(locs, a2));
+    let a4 = xa_be_wasm_icf_body_chunks(nth(2, f), self_idx, nth(4, f), icf_m, a3);
+    bytes_concat(reverse(a4))
+}
+
+/// Seed `seen-k` with exported functions so non-exported functions can fold into exports while exports stay distinct.
+// local
+fn xa_be_wasm_icf_seed_exps(fs: Val, i: Val, seen: Val, exp_m: Val, icf_prev: Val, seen_k: Val) -> Val {
+    if fs.is_none() {
+        seen_k
+    } else {
+        let sk1 = if (seen.contains_key(i) && exp_m.contains_key(i)) {
+            {
+                let k = xa_be_wasm_icf_fn_key(head(fs), i, icf_prev);
+                if seen_k.contains_key(k) {
+                    seen_k
+                } else {
+                    map_put(seen_k, k, i)
+                }
+            }
+        } else {
+            seen_k
+        };
+        xa_be_wasm_icf_seed_exps(tail(fs), al_wrap((i + 1)), seen, exp_m, icf_prev, sk1)
+    }
+}
+
+/// Run one ICF pass over surviving canonical functions in ascending index order; returns `(cons new-icf-m nfolded)`.
+// local
+fn xa_be_wasm_icf_pass(fs: Val, i: Val, seen: Val, exp_m: Val, icf_prev: Val, seen_k: Val, icf_out: Val, nfold: Val) -> Val {
+    if fs.is_none() {
+        cons(icf_out, nfold)
+    } else {
+        let f = head(fs);
+        if (!seen.contains_key(i)) {
+            xa_be_wasm_icf_pass(tail(fs), al_wrap((i + 1)), seen, exp_m, icf_prev, seen_k, icf_out, nfold)
+        } else if exp_m.contains_key(i) {
+            xa_be_wasm_icf_pass(tail(fs), al_wrap((i + 1)), seen, exp_m, icf_prev, seen_k, map_put(icf_out, i, i), nfold)
+        } else if al_truthy(&({
+            let pv = icf_prev.get(i);
+            ((!pv.is_none()) && (!(pv == i)))
+        })) {
+            xa_be_wasm_icf_pass(tail(fs), al_wrap((i + 1)), seen, exp_m, icf_prev, seen_k, icf_out, nfold)
+        } else {
+            let k = xa_be_wasm_icf_fn_key(f, i, icf_prev);
+            let hit = seen_k.get(k);
+            if hit.is_none() {
+                xa_be_wasm_icf_pass(tail(fs), al_wrap((i + 1)), seen, exp_m, icf_prev, map_put(seen_k, k, i), map_put(icf_out, i, i), nfold)
+            } else {
+                xa_be_wasm_icf_pass(tail(fs), al_wrap((i + 1)), seen, exp_m, icf_prev, seen_k, map_put(icf_out, i, hit), al_wrap((nfold + 1)))
+            }
+        }
+    }
+}
+
+/// Compose `icf1` and `icf2` over all keys `ks` of `icf1`.
+// local
+fn xa_be_wasm_icf_compose(ks: Val, icf1: Val, icf2: Val, out: Val) -> Val {
+    if ks.is_none() {
+        out
+    } else {
+        let k = head(ks);
+        let v1 = icf1.get(k);
+        let v2 = icf2.get(v1);
+        xa_be_wasm_icf_compose(tail(ks), icf1, icf2, map_put(out, k, (if v2.is_none() { v1 } else { v2 })))
+    }
+}
+
+/// Filter `seen` to canonical surviving indices (`(get icf-m i) == i`).
+// local
+fn xa_be_wasm_icf_canon_seen(ks: Val, icf_m: Val, out: Val) -> Val {
+    if ks.is_none() {
+        out
+    } else {
+        let k = head(ks);
+        let c = icf_m.get(k);
+        xa_be_wasm_icf_canon_seen(tail(ks), icf_m, (if (c.is_none() || (c == k)) { map_put(out, k, true) } else { out }))
+    }
+}
+
+/// Compose `icf-m` into final index map `remap` so every original (and folded) index resolves to its final Wasm index.
+// local
+fn xa_be_wasm_icf_final_remap(ks: Val, icf_m: Val, remap: Val, out: Val) -> Val {
+    if ks.is_none() {
+        out
+    } else {
+        let k = head(ks);
+        let c = icf_m.get(k);
+        let r = remap.get((if c.is_none() { k } else { c }));
+        xa_be_wasm_icf_final_remap(tail(ks), icf_m, remap, (if r.is_none() { out } else { map_put(out, k, r) }))
+    }
+}
+
+/// Accumulate call counts through `icf-m` so canonical folded functions inherit call frequency from all aliases.
+// local
+fn xa_be_wasm_icf_add_calls(ts: Val, icf_m: Val, m: Val) -> Val {
+    if ts.is_none() {
+        m
+    } else {
+        let t0 = head(ts);
+        let c0 = icf_m.get(t0);
+        let c = (if c0.is_none() { t0 } else { c0 });
+        xa_be_wasm_icf_add_calls(tail(ts), icf_m, xa_obj_wasm_pp_inc(m, c))
+    }
+}
+
+/// Count total post-ICF call occurrences to each canonical function across canonical surviving bodies.
+// local
+fn xa_be_wasm_icf_call_counts(fs: Val, i: Val, seen2: Val, icf_m: Val, m: Val) -> Val {
+    if fs.is_none() {
+        m
+    } else if seen2.get(i).is_none() {
+        xa_be_wasm_icf_call_counts(tail(fs), al_wrap((i + 1)), seen2, icf_m, m)
+    } else {
+        xa_be_wasm_icf_call_counts(tail(fs), al_wrap((i + 1)), seen2, icf_m, xa_be_wasm_icf_add_calls(nth(3, head(fs)), icf_m, m))
+    }
+}
+
+/// Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact --wasm-strip`).
+pub fn xa_be_wasm_shake_compact_icf(fs: Val, nimp: Val, roots: Val, exp_fidxs: Val, all_nms: Val) -> Val {
+    let seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, HashMap::new()), HashMap::new());
+    let imp_m = xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new());
+    let exp_m = xa_obj_x64_str_set(exp_fidxs, HashMap::new());
+    let sk1 = xa_be_wasm_icf_seed_exps(fs, nimp, seen, exp_m, HashMap::new(), HashMap::new());
+    let p1 = xa_be_wasm_icf_pass(fs, nimp, seen, exp_m, HashMap::new(), sk1, HashMap::new(), 0);
+    let icf1 = head(p1);
+    let icf_m = if (tail(p1) == 0) {
+        icf1
+    } else {
+        {
+            let sk2 = xa_be_wasm_icf_seed_exps(fs, nimp, seen, exp_m, icf1, HashMap::new());
+            let p2 = xa_be_wasm_icf_pass(fs, nimp, seen, exp_m, icf1, sk2, HashMap::new(), 0);
+            if (tail(p2) == 0) {
+                icf1
+            } else {
+                xa_be_wasm_icf_compose(map_keys(icf1), icf1, head(p2), HashMap::new())
+            }
+        }
+    };
+    let seen2 = xa_be_wasm_icf_canon_seen(map_keys(seen), icf_m, HashMap::new());
+    if (al_wrap((nimp + seen2.len())) <= 128) {
+        let remap0 = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen2, imp_m);
+        let remap = xa_be_wasm_icf_final_remap(map_keys(icf_m), icf_m, remap0, remap0);
+        cons(xa_obj_wasm_pp_keep(fs, nimp, seen2, remap, None), remap)
+    } else {
+        let cnts = xa_be_wasm_icf_call_counts(fs, nimp, seen2, icf_m, HashMap::new());
+        let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen2, cnts, None));
+        let nm_m = xa_be_wasm_nm_map(all_nms, 0, HashMap::new());
+        let part = xa_be_wasm_split_named(sorted, nm_m, None, None);
+        let sp = xa_obj_wasm_pp_split(head(part), al_wrap((128 - nimp)), None);
+        let hot = head(sp);
+        let cold = xa_be_wasm_nm_fold(xa_obj_elf_singletons(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None));
+        let thunks = xa_be_wasm_nm_fold(xa_obj_elf_singletons(tail(part), None));
+        let ordered = xa_append_fast(hot, xa_append_fast(cold, thunks));
+        let remap0 = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
+        let remap = xa_be_wasm_icf_final_remap(map_keys(icf_m), icf_m, remap0, remap0);
+        cons(xa_obj_wasm_pp_hot_keep(ordered, remap, None), remap)
     }
 }
 

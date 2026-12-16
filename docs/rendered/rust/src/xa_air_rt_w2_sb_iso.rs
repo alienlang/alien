@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
 
 /// Compact Wave 2 sandbox guard routines (part 1).
 // local
@@ -603,12 +603,7 @@ fn xa_air_rt_w2s_guard_g_2() -> Val {
                 ]
             ]
         ],
-        vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
-        vec![sym("call-void"), "rt_write_cstr", 2, sym("msg")],
-        vec![sym("call-void"), "rt_fatal_nl", sym("msg")],
-        vec![sym("call-void"), "rt_print_backtrace"],
-        vec![sym("sys-void"), sym("exit_group"), 1],
-        vec![sym("ret")]
+        vec![sym("tailcall"), "rt_fatal_str_ex", sym("msg"), 0]
     ], vec![
         sym("routine"),
         "rt_b_error",
@@ -5327,12 +5322,114 @@ fn xa_air_rt_w2s_sb_g_6() -> Val {
     ]]
 }
 
+/// Single-argument user error trap preserving sandbox `sb == 2` scrubbing, actor catch, and exact newline parity.
+// local
+fn xa_air_rt_w2s_guard_g_2b() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_err_val",
+            vec![vec![sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
+            vec![
+                sym("let"),
+                vec![vec![sym("sb"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]]],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("sb"), 0],
+                    vec![
+                        sym("progn"),
+                        vec![
+                            sym("$x9"),
+                            vec![sym("act_catch"), vec![sym("$x6"), vec![sym("tc-load"), sym("base")], 63392]],
+                            vec![sym("call-void"), "rt_w2s_jev_memo_end"],
+                            vec![
+                                sym("$x12"),
+                                sym("act_catch"),
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![sym("emsg"), sym("val"), vec![sym("call"), "rt_w2s_error_part", sym("msg")]],
+                                        vec![sym("av"), sym("ptr"), vec![sym("alloca"), 8]]
+                                    ],
+                                    vec![sym("store"), sym("val"), sym("av"), 0, sym("emsg")],
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![
+                                                sym("_ign"),
+                                                sym("val"),
+                                                vec![
+                                                    sym("call-rt"),
+                                                    "rt_jit_invoke_tramp",
+                                                    sym("act_catch"),
+                                                    1,
+                                                    vec![sym("ptr->i64"), sym("av")],
+                                                    0,
+                                                    0,
+                                                    0,
+                                                    0
+                                                ]
+                                            ]
+                                        ],
+                                        vec![sym("sys-void"), sym("exit_group"), 1],
+                                        vec![sym("ret")]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), vec![sym("and"), vec![sym("val->i64"), sym("msg")], 7], 2],
+                            vec![sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("s"), sym("val"), vec![sym("call"), "rt_b_format_sexp", sym("msg")]]],
+                                vec![sym("call-void"), "rt_write_cstr", 2, sym("s")]
+                            ]
+                        ],
+                        vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_nl"]],
+                        vec![sym("call-void"), "rt_print_backtrace"],
+                        vec![sym("sys-void"), sym("exit_group"), 1],
+                        vec![sym("ret")]
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("tg"), sym("i64"), vec![sym("and"), vec![sym("val->i64"), sym("msg")], 7]]],
+                    vec![sym("if"), vec![sym("=="), sym("tg"), 2], vec![sym("tailcall"), "rt_fatal_str", sym("msg")]],
+                    vec![
+                        sym("$x16"),
+                        vec![
+                            sym("and"),
+                            vec![sym("=="), sym("sb"), 2],
+                            vec![sym("!="), sym("tg"), 0],
+                            vec![sym("!="), sym("tg"), 3],
+                            vec![sym("!="), sym("tg"), 7]
+                        ],
+                        "rt_fatal_str",
+                        vec![sym("data"), "rt_d_w2s_msg_sb_err"]
+                    ],
+                    vec![sym("tailcall"), "rt_w2s_error_format", sym("msg")]
+                ]
+            ]
+        ]
+    ]
+}
+
 /// Raw compact guard routine group for w2_sb_iso.
 // local
 fn xa_air_rt_w2s_guard_raw() -> Val {
     append(
         xa_air_rt_w2s_guard_g_1(),
-        append(xa_air_rt_w2s_guard_g_2(), append(xa_air_rt_w2s_guard_g_3(), xa_air_rt_w2s_guard_g_4()))
+        append(
+            xa_air_rt_w2s_guard_g_2(),
+            append(xa_air_rt_w2s_guard_g_2b(), append(xa_air_rt_w2s_guard_g_3(), xa_air_rt_w2s_guard_g_4()))
+        )
     )
 }
 

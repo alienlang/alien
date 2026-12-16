@@ -994,9 +994,19 @@ func xaAirM4bTmplErrRoots(names any, acc any) any {
 	if (names == nil) {
 		return acc
 	} else {
+		nm := alHead(names)
 		return xaAirM4bTmplErrRoots(
 			alTail(names),
-			func() any { if alTruthy(stringEqAt(alHead(names), 0, "rt_err_")) { return alCons(alHead(names), acc) }; return acc }(),
+			func() any {
+				if (alTruthy(stringEqAt(nm, 0, "rt_err_")) &&
+					(!(alEqual(nm, "rt_err_val"))) &&
+					(!(alEqual(nm, "rt_err_match_arity"))) &&
+					(!(alEqual(nm, "rt_err_match_fail")))) {
+					return alCons(nm, acc)
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }

@@ -3497,11 +3497,11 @@ def xav_a64_gc_bset(m: int, r: int, on: bool) -> int:
     else:
         return (m & (xav_bit(r) ^ -1))
 
-# True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+# True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`).
 # local
 def xav_a64_gc_const_tag_p(v: int) -> bool:
     tg = (v & 7)
-    return (al_bool(al_num_eq(tg, 0)) or (al_bool(al_num_eq(v, 3)) or al_bool(al_num_eq(v, 7))))
+    return (al_bool(al_num_eq(tg, 0)) or al_bool(al_num_eq(v, 7)))
 
 # True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
 # local
@@ -3874,7 +3874,9 @@ def xav_a64_gc_step_call(ins: list[Any], st: list[Any], meta_ngc: int, sn: XaiSt
     bad_rr = (xav_a64_gc_bad_rootreg(19, rr) if al_truthy(is_gc) else -1)
     bad_cs = (xav_a64_gc_bad_csroot(19, cd, csl, gc_lo) if al_truthy(is_gc) else -1)
     tname = (tgt if stringp(tgt) else "<indirect>")
-    if (al_truthy(is_gc) and al_truthy(need_hdr) and ((not al_truthy(fr)) or (hn < 0))):
+    if al_truthy(xav_a64_gc_err_val_bad_p(tgt, st)):
+        return (None, st, (fn_name + "@" + str(idx) + ": R1 violation: raw/forged value in x0 at call " + tname))
+    elif (al_truthy(is_gc) and al_truthy(need_hdr) and ((not al_truthy(fr)) or (hn < 0))):
         return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: GC-capable call " + tname + " without counted frame header [x29-8]"))
     elif (al_truthy(is_gc) and (meta_ngc > 0) and (hn < meta_ngc)):
         return (None, st, (fn_name + "@" + str(idx) + ": R4 violation: GC frame header count N=" + str(hn) + " < required " + str(meta_ngc)))
@@ -5100,7 +5102,10 @@ def xav_a64_gc_step_blk(imap: list[Any], i: int, lim: int, st: list[Any], meta_n
             stringp(xav_i1(ins)) and
             al_truthy(xav_a64_trap_lbl_p(xav_i1(ins))) and
             al_truthy(next_brk)):
-            return (True, st, "", True)
+            if al_truthy(xav_a64_gc_err_val_bad_p(xav_i1(ins), st)):
+                return (None, st, (fn_name + "@" + str(i) + ": R1 violation: raw/forged value in x0 at call " + xav_i1(ins)), True)
+            else:
+                return (True, st, "", True)
         else:
             ok, nst, msg = xav_a64_gc_step_inst(ins, st, meta_ngc, sn, ln, lf, fn_name, i)
             if (not al_truthy(ok)):
@@ -5265,10 +5270,13 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
 )
             return xav_a64_gc_wl(w1, m1, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
         elif al_eq(top, sym("b")):
-            ti = al_map_get_or(l2b, xav_lbl_key(xav_i1(last_ins)), -1)
+            btgt = xav_i1(last_ins)
+            ti = al_map_get_or(l2b, xav_lbl_key(btgt), -1)
             if (ti >= 0):
                 w1, m1 = xav_a64_gc_push(ti, st1, rest, in_m)
                 return xav_a64_gc_wl(w1, m1, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
+            elif al_truthy(xav_a64_gc_err_val_bad_p(btgt, st1)):
+                return (None, (fn_name + "@" + str(last_i) + ": R1 violation: raw/forged value in x0 at tail call " + btgt))
             else:
                 return xav_a64_gc_wl(rest, in_m, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
         else:
@@ -5320,13 +5328,16 @@ def xav_a64_gc_wl(wl: list[Any], in_m: dict[Any, Any], bmap: list[Any], imap: li
                 xav_i1(last_ins),
                 None
             )
-            w1, m1 = (xav_a64_gc_push(ti, st_t, rest, in_m) if (ti >= 0) else (rest, in_m))
-            w2, m2 = (
+            if ((ti < 0) and al_truthy(xav_a64_gc_err_val_bad_p(tgt, st_t))):
+                return (None, (fn_name + "@" + str(last_i) + ": R1 violation: raw/forged value in x0 at branch " + tgt))
+            else:
+                w1, m1 = (xav_a64_gc_push(ti, st_t, rest, in_m) if (ti >= 0) else (rest, in_m))
+                w2, m2 = (
     xav_a64_gc_push(al_wrap((bi + 1)), st_f, w1, m1)
     if (al_wrap((bi + 1)) < al_len(bmap))
     else (w1, m1)
 )
-            return xav_a64_gc_wl(w2, m2, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
+                return xav_a64_gc_wl(w2, m2, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
 
 # Verify R1-R4 GC-root value-kind invariants on one AArch64 MIR function entry `fent`.
 # local

@@ -5108,6 +5108,11 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                 ["in_old", "b1", ["and", ["!=", "os", 0], ["u<", ["-", "obj", "os"], ["-", "oe", "os"]]]]
             ],
             [
+                "if",
+                ["or", ["!=", ["and", "hdr", 4], 0], "in_old"],
+                ["store", "i64", ["i64->ptr", ["+", "tc", 73832]], 0, 1]
+            ],
+            [
                 "$x11",
                 ["or", ["!=", ["and", "hdr", 4], 0], ["and", "in_old", ["u>=", ["shr", "hdr", 8], 65536]]],
                 ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, 0],
@@ -5189,7 +5194,7 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                             "u_old",
                             ["if", ["and", ["!=", "os", 0], ["u>=", "ob", "os"], ["u<=", "ob", "oe"]], ["-", "ob", "os"], 0],
                             "u_los",
-                            ["call", "rt_lib_tc_los_bytes", "tc"],
+                            ["load", "i64", ["i64->ptr", ["+", "tc", 69992]], 0],
                             "u_ten",
                             [
                                 "if",
@@ -5225,7 +5230,7 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                         ],
                         ["ad0", "b1", ["==", ["tc-load", "arena-depth"], 0]],
                         ["need_gc", "b1", ["and", "ad0", ["or", ["u>", "u_nur", "thr"], ["u>", "delta_ten", "thr"]]]],
-                        ["$x2", "pool_b", 0, "nf", 8388608, "nf_loc", 8388608]
+                        ["$x2", "pool_b", 0, "nf", 4194304, "nf_loc", 4194304]
                     ],
                     ["if", ["u<", "u_ten", "idle0"], ["store", "i64", ["i64->ptr", ["+", "tc", 73800]], 0, "u_ten"]],
                     [
@@ -5283,14 +5288,15 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                         ["call-void", "rt_gc_run"],
                         [
                             "$x8",
-                            ["l1", ["tc-load", "gc-bytes-live"], "l2", ["call", "rt_lib_tc_los_bytes", "tc"]],
+                            ["l1", ["tc-load", "gc-bytes-live"], "l2", ["load", "i64", ["i64->ptr", ["+", "tc", 69992]], 0]],
                             [
                                 "store",
                                 "i64",
                                 ["i64->ptr", ["+", "tc", 73800]],
                                 0,
                                 ["if", ["u>", "l1", ["-", 9223372036854775807, "l2"]], 9223372036854775807, ["+", "l1", "l2"]]
-                            ]
+                            ],
+                            ["store", "i64", ["i64->ptr", ["+", "tc", 73832]], 0, 0]
                         ]
                     ],
                     [
@@ -5369,7 +5375,7 @@ private func xaAirRtPalLibExitTrimRoutines() -> Any? {
                         "u_old",
                         ["-", ["tc-load", "old-bump"], ["tc-load", "old-start"]],
                         "nf_loc",
-                        8388608
+                        4194304
                     ],
                     [
                         "impl",

@@ -8060,6 +8060,71 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
       ),
       "forbidden store through static code/data label address x0"
     ),
+    al_list(
+      "a64-neg-s7-err-val-fp",
+      true,
+      xav_a64_dump(
+        "xfn_s7_a64_errv",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_s7_a64_errv"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("mov-rr"), int64_t{0}, int64_t{29}),
+          sexp(al_sym("bl"), "rt_err_val"),
+          sexp(al_sym("brk"), int64_t{0})
+        )
+      ),
+      "frame/stack/TC pointer"
+    ),
+    al_list(
+      "a64-neg-s7-err-val-forged-imm",
+      true,
+      xav_a64_dump(
+        "xfn_s7_a64_errv_imm",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_s7_a64_errv_imm"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{4098}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_err_val"),
+          sexp(al_sym("brk"), int64_t{0})
+        )
+      ),
+      "forged"
+    ),
+    al_list(
+      "a64-neg-s7-err-val-tail-raw",
+      true,
+      xav_a64_dump(
+        "xfn_s7_a64_errv_tail",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_s7_a64_errv_tail"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{2}),
+          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("b"), "rt_err_val")
+        )
+      ),
+      "raw/forged"
+    ),
+    al_list(
+      "a64-neg-s7-err-val-imm-3",
+      true,
+      xav_a64_dump(
+        "xfn_s7_a64_errv_imm3",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_s7_a64_errv_imm3"),
+          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{3}, int64_t{0}),
+          sexp(al_sym("bl"), "rt_err_val"),
+          sexp(al_sym("brk"), int64_t{0})
+        )
+      ),
+      "forged"
+    ),
   };
 }
 

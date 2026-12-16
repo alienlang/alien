@@ -4210,7 +4210,11 @@ def xaire_exec_term(term: XaaeAnyList, st: XaaeState):
         lambda kind:
             (
                 lambda ok, rvals:
-                    ((None, rvals) if (ok is None) else ((None, [sym("trap"), kind, kind]) if (rvals is None) else (
+                    ((None, rvals) if (ok is None) else ((None, [
+                        sym("trap"),
+                        kind,
+                        ("Match error: corrupted ADT arity" if al_equal(kind, "match_arity") else ("Match failure" if al_equal(kind, "match_fail") else ("Runtime type error\n" if al_equal(kind, "type") else kind)))
+                    ]) if (rvals is None) else (
                         lambda okf, parts:
                             ((None, parts) if (okf is None) else (None, [sym("trap"), kind, xaire_join_sp(parts)]))
                     )(*(xaire_fmt_trap_vals(rvals, dgen, mem, None)))))

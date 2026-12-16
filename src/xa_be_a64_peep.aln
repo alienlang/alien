@@ -1006,28 +1006,6 @@
          (and (not (xa-be-a64-attr-flag-p at "alloc-batch-member")) (null (xa-air-v-get-attr at "alloc-batch-total"))
               (not (xa-be-a64-attr-flag-p at "alloc-direct")) (xa-be-a64-alloc-const-fast-p (xa-air-inst-args ins))))))
 
-;; True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
-(def- xa-be-a64-os-da-irred-s (ss b rb rn idom)
-  (cond ((null ss) nil)
-        ((let ((rs (get rn (car ss)))) (and (not (null rs)) (fx<= rs rb) (not (xa-air-v-dom-p (car ss) b idom)))) t)
-        (t (xa-be-a64-os-da-irred-s (cdr ss) b rb rn idom))))
-
-;; True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-(def- xa-be-a64-os-da-irred-p (rpo blks blkidx rn idom)
-  (cond ((null rpo) nil)
-        ((xa-be-a64-os-da-irred-s (xa-air-opt-blk-succs-opt (vec-ref blks (car rpo)) blkidx nil) (car rpo) (get rn (car rpo)) rn idom) t)
-        (t (xa-be-a64-os-da-irred-p (cdr rpo) blks blkidx rn idom))))
-
-;; Insert all keys `ks` into loop-membership map `acc`.
-(def- xa-be-a64-os-da-union (ks acc)
-  (if (null ks) acc (xa-be-a64-os-da-union (cdr ks) (put acc (car ks) t))))
-
-;; Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops.
-(def- xa-be-a64-os-da-loop-set (hdrs hm preds-m rn acc)
-  (if (null hdrs) acc
-    (let ((body (xa-air-opt-licm-body-wl (get hm (car hdrs)) (put (map) (car hdrs) t) preds-m rn)))
-      (xa-be-a64-os-da-loop-set (cdr hdrs) hm preds-m rn (xa-be-a64-os-da-union (map-keys body) acc)))))
-
 ;; Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 (def- xa-be-a64-os-da-rw-iv (iv (i i64) (n i64) acc chg)
   (if (fx>= i n) (if chg (xa-air-list-to-vec (reverse acc)) nil)
@@ -1046,7 +1024,8 @@
         (cons (if (null niv) blk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) niv (xa-air-blk-term blk) (xa-air-blk-attrs blk))) acc)
         (or chg (not (null niv)))))))
 
-;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
+;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os`
+;; (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 (def xa-be-a64-mark-os-direct-allocs (fn)
   (let* ((at (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))
@@ -1054,16 +1033,7 @@
          (blkidx (xa-air-fn-blkidx fn)))
     (if (or (fx<= nb 0) (null blkidx) (not (xa-air-v-has-attr-p at "opt-size")) (xa-air-v-has-attr-p at "isr"))
       fn
-      (let ((lset
-              (cond
-                ((not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
-                 (map))
-                ((or (xa-air-opt-has-handler-p blocks 0 nb) (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))
-                 nil)
-                (t
-                 (let* ((pri (xa-air-opt-blks-pri blocks blkidx)) (rpo (nth 1 pri)) (idom (nth 2 pri))
-                        (rn (xa-air-opt-build-rpo-num rpo 0 (map))) (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
-                   (if (xa-be-a64-os-da-irred-p rpo blocks blkidx rn idom) nil (xa-be-a64-os-da-loop-set (map-keys hm) hm (nth 0 pri) rn (map))))))))
+      (let ((lset (xa-air-os-da-loop-set-ex blocks nb blkidx)))
         (if (null lset) fn (let ((nblks (xa-be-a64-os-da-rw-blks blocks 0 nb lset nil nil))) (if (null nblks) fn (xa-air-opt-rebuild-fn fn nblks))))))))
 
 ;; Hoist up to 6 multi-instruction / >12-bit immediates out of call-free natural loops on AArch64.

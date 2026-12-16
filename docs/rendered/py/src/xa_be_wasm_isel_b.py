@@ -114,8 +114,14 @@ def xa_be_wasm_nf_fatal_rt_p(nm):
             (
                 al_equal(nm, "rt_err_type") or
                 (
-                    al_equal(nm, "rt_err_pair") or
-                    (al_equal(nm, "rt_wasm_error_str") or al_equal(nm, "rt_b_error_str"))
+                    al_equal(nm, "rt_err_match_arity") or
+                    (
+                        al_equal(nm, "rt_err_match_fail") or
+                        (
+                            al_equal(nm, "rt_err_pair") or
+                            (al_equal(nm, "rt_wasm_error_str") or al_equal(nm, "rt_b_error_str"))
+                        )
+                    )
                 )
             )
         )
@@ -879,26 +885,33 @@ def xa_be_wasm_lower_term(tm, bi, fx, mc, acc):
         kind = str(xa_air_v_op_arg1(head(args)))
         if al_equal(kind, "user"):
             targs = tail(args)
-            r = xa_be_wasm_stage(targs, 0, fx, mc, acc)
-            return cons(
-                (
-                    lambda __th_1:
-                        (
-                            lambda __th_2:
-                                (
-                                    lambda __th_3:
-                                        (
-                                            lambda __th_4:
-                                                (
-                                                    lambda __th_5:
-                                                        xa_obj_wasm_unreachable(__th_5)
-                                                )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4))
-                                        )(xa_obj_wasm_op(173, __th_3))
-                                )(xa_be_wasm_argv32(fx, __th_2))
-                        )(xa_obj_wasm_i64_const(xa_list_len(targs), __th_1))
-                )(head(r)),
-                tail(r)
-            )
+            if al_num_eq(xa_list_len(targs), 1):
+                r = xa_be_wasm_ops(targs, [126], fx, mc, acc)
+                return cons(
+                    xa_obj_wasm_unreachable(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_val", tail(r))), head(r))),
+                    tail(r)
+                )
+            else:
+                r = xa_be_wasm_stage(targs, 0, fx, mc, acc)
+                return cons(
+                    (
+                        lambda __th_1:
+                            (
+                                lambda __th_2:
+                                    (
+                                        lambda __th_3:
+                                            (
+                                                lambda __th_4:
+                                                    (
+                                                        lambda __th_5:
+                                                            xa_obj_wasm_unreachable(__th_5)
+                                                    )(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4))
+                                            )(xa_obj_wasm_op(173, __th_3))
+                                    )(xa_be_wasm_argv32(fx, __th_2))
+                            )(xa_obj_wasm_i64_const(xa_list_len(targs), __th_1))
+                    )(head(r)),
+                    tail(r)
+                )
         else:
             fnm = xa_be_wasm_trap_fn(kind)
             info = xa_be_wasm_fn_info(fnm, mc)
@@ -1253,7 +1266,11 @@ def xa_be_wasm_term_stage(tm, mc):
             else:
                 return 0
         elif (al_equal(op, "trap") and al_equal(str(xa_air_v_op_arg1(head(args))), "user")):
-            return al_wrap((xa_list_len(args) - 1))
+            na = al_wrap((xa_list_len(args) - 1))
+            if al_num_eq(na, 1):
+                return 0
+            else:
+                return na
         else:
             return 0
 

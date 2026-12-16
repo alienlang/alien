@@ -4028,13 +4028,7 @@ function xaAirRtCoreVecIoPart4(): unknown {
         ],
         [sym("tailcall"), "rt_fatal_str", sym("msg")]
       ],
-      [sym("call-void"), "rt_restore_heap_regs"],
-      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]],
-      [sym("call-void"), "rt_write_cstr", 2n, sym("msg")],
-      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_nl"]],
-      [sym("call-void"), "rt_print_backtrace"],
-      [sym("sys-void"), sym("exit_group"), 1n],
-      [sym("ret")]
+      [sym("tailcall"), "rt_fatal_str_ex", sym("msg"), 1n]
     ],
     [
       sym("routine"),
@@ -4081,6 +4075,25 @@ function xaAirRtCoreVecIoPart4(): unknown {
         [sym("call-void"), "rt_print_backtrace"],
         [sym("sys-void"), sym("exit_group"), 1n],
         [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_err_val",
+      [[sym("arg"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [
+        sym("if"),
+        [sym("=="), [sym("and"), [sym("val->i64"), sym("arg")], 7n], 2n],
+        [sym("tailcall"), "rt_fatal_str_ex", sym("arg"), 1n]
+      ],
+      [sym("call-void"), "rt_restore_heap_regs"],
+      [
+        sym("let"),
+        [[sym("s"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("arg")]]],
+        [sym("tailcall"), "rt_fatal_str_ex", sym("s"), 1n]
       ]
     ],
     [

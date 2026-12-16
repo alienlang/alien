@@ -1660,7 +1660,8 @@ fun xaBeWasmGdTagTail(insts: Any?, ni: Any?): Any? {
     }
 }
 
-// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+// or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 fun xaBeWasmGdErrStr(eb: Any?): Any? {
     if (eb == null ||
         pairp(xaAirBlkParams(eb)) ||
@@ -1668,26 +1669,49 @@ fun xaBeWasmGdErrStr(eb: Any?): Any? {
         return null
     } else {
         val `is` = xaAirBlkInsts(eb)
+        val ni = xaAirVNinsts(`is`)
         val tm = xaAirBlkTerm(eb)
-        if (xaAirVNinsts(`is`) == 1L && tm != null && xaAirTermOp(tm).toString() == "trap") {
-            val i0 = xaAirVInstAt(`is`, 0L)
-            val dn = xaAirSroaDst1(i0)
-            val a0 = xaAirInstArgs(i0)
-            val ta = xaAirTermArgs(tm)
-            if (dn != null &&
-                xaAirInstOp(i0).toString() == "h.const" &&
-                pairp(a0) &&
-                xaAirVOpTag(a0.first) == "imm-data" &&
-                xaListLen(ta) == 2L &&
-                (xaAirVOpArg1(nth(0L, ta))).toString() == "user_str" &&
-                xaAirVOpTag(nth(1L, ta)) == "var" &&
-                xaAirVOpArg1(nth(1L, ta)) == dn) {
-                return xaAirVOpArg1(a0.first)
-            } else {
+        when {
+            (ni == 0L && tm != null && xaAirTermOp(tm).toString() == "trap") -> {
+                val ta = xaAirTermArgs(tm)
+                if (xaListLen(ta) == 1L) {
+                    val k = xaAirVOpArg1(ta.first).toString()
+                    when {
+                        k == "match_arity" -> {
+                            return "rt_d_msg_match_arity"
+                        }
+                        k == "match_fail" -> {
+                            return "rt_d_msg_match_fail"
+                        }
+                        else -> {
+                            return null
+                        }
+                    }
+                } else {
+                    return null
+                }
+            }
+            (ni == 1L && tm != null && xaAirTermOp(tm).toString() == "trap") -> {
+                val i0 = xaAirVInstAt(`is`, 0L)
+                val dn = xaAirSroaDst1(i0)
+                val a0 = xaAirInstArgs(i0)
+                val ta = xaAirTermArgs(tm)
+                if (dn != null &&
+                    xaAirInstOp(i0).toString() == "h.const" &&
+                    pairp(a0) &&
+                    xaAirVOpTag(a0.first) == "imm-data" &&
+                    xaListLen(ta) == 2L &&
+                    (xaAirVOpArg1(nth(0L, ta))).toString() == "user_str" &&
+                    xaAirVOpTag(nth(1L, ta)) == "var" &&
+                    xaAirVOpArg1(nth(1L, ta)) == dn) {
+                    return xaAirVOpArg1(a0.first)
+                } else {
+                    return null
+                }
+            }
+            else -> {
                 return null
             }
-        } else {
-            return null
         }
     }
 }
@@ -2534,7 +2558,7 @@ private fun xaBeWasmGdOutlineBlks(blks: Any?, bi: Any?, nb: Any?, bmap: Any?, uc
                 val err = nth(1L, nth(2L, ta))
                 val eb = bmap[err]
                 val estr = xaBeWasmGdErrStr(eb)
-                val rtypeP = (estr != null && (xaBeWasmGdIsRtypeErrP(estr, dm)) != null)
+                val rtypeP = (estr != null && (estr == "rt_d_msg_type" || (xaBeWasmGdIsRtypeErrP(estr, dm)) != null))
                 val subLen = if (k == 5L && rtypeP != null) xaBeWasmGdMatchSub104(bmap[ok], v, err, bmap, uc) else null
                 val stM = if (subLen == null) null else xaBeWasmGdMatchStruct(bmap[subLen], v, err, bmap, uc)
                 val adtM = if (subLen == null || stM != null) null else xaBeWasmGdMatchAdt(bmap[subLen], v, err, bmap, uc)

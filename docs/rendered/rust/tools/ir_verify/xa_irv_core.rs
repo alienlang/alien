@@ -3121,7 +3121,24 @@ pub fn xav_x64_lower_edges() -> Vec<Val> {
             vec![sym("remove")]
         ],
         vec!["trap", sym("oom"), vec![sym("add"), vec![sym("call"), "rt_gc_oom"]], vec![sym("remove")]],
-        vec!["trap", sym("user"), vec![sym("add"), vec![sym("call"), "rt_b_error"]], vec![sym("remove")]],
+        vec![
+            "trap",
+            sym("match_arity"),
+            vec![sym("add"), vec![sym("call"), "rt_err_match_arity"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "trap",
+            sym("match_fail"),
+            vec![sym("add"), vec![sym("call"), "rt_err_match_fail"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "trap",
+            sym("user"),
+            vec![sym("add"), vec![sym("call"), "rt_b_error"], vec![sym("call"), "rt_err_val"]],
+            vec![sym("remove")]
+        ],
         vec![
             "unreachable",
             sym("always"),

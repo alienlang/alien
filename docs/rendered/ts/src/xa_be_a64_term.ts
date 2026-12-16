@@ -1587,6 +1587,10 @@ export function xaBeA64TrapLabel(kind: unknown): unknown {
     return "rt_sandbox_fuel_err";
   } else if (al_equal(kind, "oom")) {
     return "rt_gc_oom";
+  } else if (al_equal(kind, "match_arity")) {
+    return "rt_err_match_arity";
+  } else if (al_equal(kind, "match_fail")) {
+    return "rt_err_match_fail";
   } else {
     return "rt_err_type";
   }
@@ -1778,11 +1782,17 @@ function xaBeA64LowerTermG2(st: unknown, bid: unknown, airFn: unknown, opstr: un
     } else if (al_equal(kind, "user")) {
       const targs = tail(args);
       const argc = xaListLen(targs);
-      const __th_1 = st;
-      const __th_2 = xaBeA64StageArgvLoop(targs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
-      const __th_3 = xaBeA64EmitImm64(0n, argc, __th_2);
-      const __th_4 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_3);
-      return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4);
+      if ((argc === 1n)) {
+        const __th_1 = st;
+        const __th_2 = xaBeA64LoadOpGpr(head(targs), 0n, locMap, vmap, fr, true, dataMap, __th_1);
+        return xaBeA64EmitTrapCall("rt_err_val", fr, __th_2);
+      } else {
+        const __th_1 = st;
+        const __th_2 = xaBeA64StageArgvLoop(targs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
+        const __th_3 = xaBeA64EmitImm64(0n, argc, __th_2);
+        const __th_4 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_3);
+        return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4);
+      }
     } else if ((al_equal(kind, "i64") && pairp(tail(args)))) {
       const __th_1 = st;
       const __th_2 = xaBeA64LoadOpGpr(nth(1n, args), 0n, locMap, vmap, fr, null, dataMap, __th_1);

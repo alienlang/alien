@@ -3989,11 +3989,11 @@ function xavA64GcBset(m: bigint, r: bigint, on: boolean): bigint {
   }
 }
 
-/** True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7). */
+/** True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`). */
 // local
 function xavA64GcConstTagP(v: bigint): boolean {
   const tg = (v & 7n);
-  return (al_bool((tg === 0n)) || (al_bool((v === 3n)) || al_bool((v === 7n))));
+  return (al_bool((tg === 0n)) || al_bool((v === 7n)));
 }
 
 /** True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60). */
@@ -4406,7 +4406,9 @@ function xavA64GcStepCall(ins: readonly unknown[], st: readonly unknown[], metaN
   const badRr = (al_truthy(isGc) ? xavA64GcBadRootreg(19n, rr) : -1n);
   const badCs = (al_truthy(isGc) ? xavA64GcBadCsroot(19n, cd, csl, gcLo) : -1n);
   const tname = (stringp(tgt) ? tgt : "<indirect>");
-  if ((al_truthy(isGc) && al_truthy(needHdr) && ((!al_truthy(fr)) || (hn < 0n)))) {
+  if (al_truthy(xavA64GcErrValBadP(tgt, st))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": R1 violation: raw/forged value in x0 at call " + tname)];
+  } else if ((al_truthy(isGc) && al_truthy(needHdr) && ((!al_truthy(fr)) || (hn < 0n)))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: GC-capable call " + tname + " without counted frame header [x29-8]")];
   } else if ((al_truthy(isGc) && (metaNgc > 0n) && (hn < metaNgc))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": R4 violation: GC frame header count N=" + al_str(hn) + " < required " + al_str(metaNgc))];
@@ -5684,7 +5686,11 @@ function xavA64GcStepBlk(imap: readonly unknown[], i: bigint, lim: bigint, st: r
       stringp(xavI1(ins)) &&
       al_truthy(xavA64TrapLblP(xavI1(ins))) &&
       al_truthy(nextBrk))) {
-      return [true, st, "", true];
+      if (al_truthy(xavA64GcErrValBadP(xavI1(ins), st))) {
+        return [null, st, (fnName + "@" + al_str(i) + ": R1 violation: raw/forged value in x0 at call " + xavI1(ins)), true];
+      } else {
+        return [true, st, "", true];
+      }
     } else {
       const [ok, nst, msg] = xavA64GcStepInst(ins, st, metaNgc, sn, ln, lf, fnName, i);
       if ((!al_truthy(ok))) {
@@ -5897,10 +5903,13 @@ function xavA64GcWl(wl: readonly unknown[], inM: ReadonlyMap<unknown, unknown>, 
 );
       return xavA64GcWl(w1, m1, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, al_wrap((steps + 1n)), lim);
     } else if (al_eq(top, sym("b"))) {
-      const ti = al_map_get_or(l2b, xavLblKey(xavI1(lastIns)), -1n);
+      const btgt = xavI1(lastIns);
+      const ti = al_map_get_or(l2b, xavLblKey(btgt), -1n);
       if ((ti >= 0n)) {
         const [w1, m1] = xavA64GcPush(ti, st1, rest, inM);
         return xavA64GcWl(w1, m1, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, al_wrap((steps + 1n)), lim);
+      } else if (al_truthy(xavA64GcErrValBadP(btgt, st1))) {
+        return [null, (fnName + "@" + al_str(lastI) + ": R1 violation: raw/forged value in x0 at tail call " + btgt)];
       } else {
         return xavA64GcWl(rest, inM, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, al_wrap((steps + 1n)), lim);
       }
@@ -5947,9 +5956,13 @@ function xavA64GcWl(wl: readonly unknown[], inM: ReadonlyMap<unknown, unknown>, 
         xavI1(lastIns),
         null
       );
-      const [w1, m1] = ((ti >= 0n) ? xavA64GcPush(ti, stT, rest, inM) : [rest, inM]);
-      const [w2, m2] = ((al_wrap((bi + 1n)) < al_len(bmap)) ? xavA64GcPush(al_wrap((bi + 1n)), stF, w1, m1) : [w1, m1]);
-      return xavA64GcWl(w2, m2, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, al_wrap((steps + 1n)), lim);
+      if (((ti < 0n) && al_truthy(xavA64GcErrValBadP(tgt, stT)))) {
+        return [null, (fnName + "@" + al_str(lastI) + ": R1 violation: raw/forged value in x0 at branch " + tgt)];
+      } else {
+        const [w1, m1] = ((ti >= 0n) ? xavA64GcPush(ti, stT, rest, inM) : [rest, inM]);
+        const [w2, m2] = ((al_wrap((bi + 1n)) < al_len(bmap)) ? xavA64GcPush(al_wrap((bi + 1n)), stF, w1, m1) : [w1, m1]);
+        return xavA64GcWl(w2, m2, bmap, imap, l2b, jtbls, metaNgc, sn, ln, lf, fnName, al_wrap((steps + 1n)), lim);
+      }
     }
   }
 }

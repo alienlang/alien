@@ -71,6 +71,8 @@ private fun xaBeWasmNfFatalRtP(nm: Any?): Any? {
     return (nm == "rt_err_i64_val" ||
         nm == "rt_err_not_num" ||
         nm == "rt_err_type" ||
+        nm == "rt_err_match_arity" ||
+        nm == "rt_err_match_fail" ||
         nm == "rt_err_pair" ||
         nm == "rt_wasm_error_str" ||
         nm == "rt_b_error_str")
@@ -934,15 +936,20 @@ fun xaBeWasmLowerTerm(tm: Any?, bi: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
             when {
                 kind == "user" -> {
                     val targs = args.second
-                    val r = xaBeWasmStage(targs, 0L, fx, mc, acc)
-                    return Pair(run {
-                        val __th_1 = r.first
-                        val __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1)
-                        val __th_3 = xaBeWasmArgv32(fx, __th_2)
-                        val __th_4 = xaObjWasmOp(173L, __th_3)
-                        val __th_5 = xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_b_error", r.second)), __th_4)
-                        xaObjWasmUnreachable(__th_5)
-                    }, r.second)
+                    if (xaListLen(targs) == 1L) {
+                        val r = xaBeWasmOps(targs, listOf(126L), fx, mc, acc)
+                        return Pair(xaObjWasmUnreachable(xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_err_val", r.second)), r.first)), r.second)
+                    } else {
+                        val r = xaBeWasmStage(targs, 0L, fx, mc, acc)
+                        return Pair(run {
+                            val __th_1 = r.first
+                            val __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1)
+                            val __th_3 = xaBeWasmArgv32(fx, __th_2)
+                            val __th_4 = xaObjWasmOp(173L, __th_3)
+                            val __th_5 = xaObjWasmCall(nth(0L, xaBeWasmFnInfo("rt_b_error", r.second)), __th_4)
+                            xaObjWasmUnreachable(__th_5)
+                        }, r.second)
+                    }
                 }
                 else -> {
                     val fnm = xaBeWasmTrapFn(kind)
@@ -1406,7 +1413,12 @@ fun xaBeWasmTermStage(tm: Any?, mc: Any?): Any? {
                 }
             }
             (op == "trap" && xaAirVOpArg1(args.first).toString() == "user") -> {
-                return xaListLen(args) - 1L
+                val na = xaListLen(args) - 1L
+                if (na == 1L) {
+                    return 0L
+                } else {
+                    return na
+                }
             }
             else -> {
                 return 0L

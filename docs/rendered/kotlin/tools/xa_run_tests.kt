@@ -3826,6 +3826,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "wave-s7-size-opt",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "waves7",
+                xrtAlnScript(repo, "tests/compiler/wave_s7_size_opt_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "p3-a64-static-quote",
             "",
             listOf(

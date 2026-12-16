@@ -3297,6 +3297,8 @@ fn xav_air_neg_expected_group_05() -> XaiStrPairList {
             "air-mir-neg-r30-h3-tcb360-tailguard",
             "xfn_r30_505@8: forbidden indirect transfer through rt_tail_guard to local code label in r11"
         ),
+        cons("air-mir-neg-s7-err-val-raw", "raw/unboxed value passed in rdi to rt_err_val"),
+        cons("air-mir-neg-s7-err-val-tc", "thread-context pointer passed in rdi to rt_err_val"),
         cons(
             "air-mir-neg-r30-h4-jtbl-call-clobber",
             "xfn_r30_506@8: R3 violation: indirect tail jmp-r with rsp=-16"

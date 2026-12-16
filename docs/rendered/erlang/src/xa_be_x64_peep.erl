@@ -1210,39 +1210,10 @@ xa_be_x64_peep_rt_sv_p(Lbl) ->
                                 true ->
                                     case (al_at(Lbl, 2) =:= 95) of
                                         true ->
-                                            case al_at(Lbl, 3) of
-                                                97 -> ((Lbl =:= "rt_add2") orelse (Lbl =:= "rt_add2_fold"));
-                                                98 -> ((Lbl =:= "rt_b_vec_ref") orelse
-                                                    (Lbl =:= "rt_b_at") orelse
-                                                    (Lbl =:= "rt_b_cons") orelse
-                                                    (Lbl =:= "rt_b_vec2") orelse
-                                                    (Lbl =:= "rt_b_equal") orelse
-                                                    (Lbl =:= "rt_b_str_eq") orelse
-                                                    (Lbl =:= "rt_b_bytes_skip_ws") orelse
-                                                    (Lbl =:= "rt_b_bytes_find_html_special") orelse
-                                                    (Lbl =:= "rt_b_bytes_scan_atom") orelse
-                                                    (Lbl =:= "rt_b_bytes_find_byte") orelse
-                                                    (Lbl =:= "rt_b_map_get") orelse
-                                                    (Lbl =:= "rt_b_map_put") orelse
-                                                    (Lbl =:= "rt_b_map_get_id_sub") orelse
-                                                    (Lbl =:= "rt_b_map_get_sym_raw") orelse
-                                                    (Lbl =:= "rt_b_map_has_sym_raw") orelse
-                                                    (Lbl =:= "rt_b_map_get_str_sub") orelse
-                                                    (Lbl =:= "rt_b_reverse") orelse
-                                                    (Lbl =:= "rt_b_substring"));
-                                                99 -> (Lbl =:= "rt_cmp");
-                                                100 -> (Lbl =:= "rt_div2");
-                                                101 -> (Lbl =:= "rt_equal_bool");
-                                                102 -> (Lbl =:= "rt_fbip_reverse");
-                                                109 -> ((Lbl =:= "rt_mul2") orelse (Lbl =:= "rt_mod2") orelse (Lbl =:= "rt_mul2_fold"));
-                                                110 -> (Lbl =:= "rt_neg");
-                                                115 -> ((Lbl =:= "rt_sub2") orelse
-                                                    (Lbl =:= "rt_str_append2") orelse
-                                                    (Lbl =:= "rt_sub2_fold") orelse
-                                                    (Lbl =:= "rt_str_range_to_sym") orelse
-                                                    (Lbl =:= "rt_str_range_to_str"));
-                                                _ -> nil
-                                            end;
+                                            xa_set_has(
+                                                Lbl,
+                                                " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str "
+                                            );
                                         false -> nil
                                     end;
                                 false -> nil
@@ -6244,6 +6215,8 @@ xa_be_x64_noreturn_rt0_p(Nm) ->
             (Nm =:= "rt_err_i64raw_ovf") orelse
             (Nm =:= "rt_err_type") orelse
             (Nm =:= "rt_err_type_val") orelse
+            (Nm =:= "rt_err_match_arity") orelse
+            (Nm =:= "rt_err_match_fail") orelse
             (Nm =:= "rt_err_not_num") orelse
             (Nm =:= "rt_err_not_num_val") orelse
             (Nm =:= "rt_err_pair") orelse

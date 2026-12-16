@@ -1301,9 +1301,19 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   if (al_is_null(names)) {
     return acc;
   } else {
+    const auto nm = al_head(names);
     return xa_air_m4b_tmpl_err_roots(
       al_tail(names),
-      al_if(al_string_eq_at(al_head(names), int64_t{0}, "rt_err_"), [&]() { return al_cons(al_head(names), acc); }, [&]() { return acc; })
+      [&]() -> AlVal {
+        if (al_string_eq_at(nm, int64_t{0}, "rt_err_") &&
+          (!(al_equal(nm, "rt_err_val"))) &&
+          (!(al_equal(nm, "rt_err_match_arity"))) &&
+          (!(al_equal(nm, "rt_err_match_fail")))) {
+          return al_cons(nm, acc);
+        } else {
+          return acc;
+        }
+      }()
     );
   }
 }

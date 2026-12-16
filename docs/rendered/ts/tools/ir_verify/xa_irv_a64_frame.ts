@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 167 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -890,6 +890,31 @@ function xavA64ArgBadMsg(bad: bigint, pmPtr: bigint, tgt: string, fnName: string
   ) + al_str(r) + " to " + tgt);
 }
 
+/** True when `tgt` is `rt_err_val`/`rt_err_i64_val` and `x0` holds a raw/unboxed/forged-tag value (`rr` bit 0). */
+export function xavA64GcErrValBadP(tgt: unknown, st: readonly unknown[]): boolean {
+  return (
+    stringp(tgt) &&
+    (
+      (al_equal(tgt, "rt_err_val") || al_equal(tgt, "rt_err_i64_val")) &&
+      al_bool((!((al_at(st, 4n) & 1n) === 0n)))
+    )
+  );
+}
+
+/** True when `st` proves `x0` holds an exact integer constant (`k48`) with a forged heap-pointer tag (`1..6`, excl. `nil`=7; `t` is `rt_val_t`). */
+// local
+function xavA64ForgedValP(st: readonly unknown[]): boolean {
+  return (
+    (al_at(st, 13n)).has(0n)
+      ? (() => {
+        const v = ((al_at(st, 13n)).get(0n) ?? null);
+        const tg = (v & 7n);
+        return (al_truthy(xavA64K48P(v)) ? (al_bool((!(tg === 0n))) && al_bool((!(v === 7n)))) : null);
+      })()
+      : null
+  );
+}
+
 /**
  * Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
  * enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
@@ -962,14 +987,16 @@ function xavA64RtArgErr(tgt: string, st: readonly unknown[], ctx: readonly unkno
     } else {
       return xavA64ArgBadMsg(bad, pmPtr, tgt, fnName, idx);
     }
+  } else if ((al_equal(tgt, "rt_err_i64_val") || al_equal(tgt, "rt_err_val"))) {
+    if ((!((pm8 & 1n) === 0n))) {
+      return xavA64ArgBadMsg(1n, pmPtr, tgt, fnName, idx);
+    } else if (al_truthy(xavA64ForgedValP(st))) {
+      return (fnName + "@" + al_str(idx) + ": forged tagged constant in x0 passed to " + tgt);
+    } else {
+      return "";
+    }
   } else if ((pm8 === 0n)) {
     return "";
-  } else if (al_equal(tgt, "rt_err_i64_val")) {
-    if (((pm8 & 1n) === 0n)) {
-      return "";
-    } else {
-      return xavA64ArgBadMsg(1n, pmPtr, tgt, fnName, idx);
-    }
   } else if ((al_equal(tgt, "rt_tail_guard") ||
     al_equal(tgt, "rt_unwind_return") ||
     al_truthy(xavA64TrapLblP(tgt)))) {

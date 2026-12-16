@@ -1831,7 +1831,8 @@
                             (list 'bcond "cs" "rt_sb_stack_err") (list 'cmp-sp 31 16)
                             (list 'bcond "ls" "rt_sb_stack_err") (list 'lbl ".Lsg_0") (list 'ret))
                       nil 0 nil 8208))
-         ;; 13. Wave B2 -Os direct-alloc loop marker: nested loop (`inner_hdr=1 < outer_hdr=4`, bridge `b3` stays inline, exit `b6` marked) + irreducible bailout.
+         ;; 13. Wave B2 / S7 -Os direct-alloc loop marker (O(B+E) Tarjan SCC): nested loop (`inner_hdr=1 < outer_hdr=4`,
+         ;; bridge `b3` stays inline, exit `b6` marked) + irreducible cycle (`b1` inside cycle stays inline, exit `b3` marked).
          (da-nest-pr (xa-air-parse-str
                        "(air-module da_nest (func nest () -> (i64) (attrs opt-size (effects alloc))
                           (block b0 () (jump b4))
@@ -1853,7 +1854,7 @@
                      (not (xa-be-a64-attr-flag-p (xa-air-inst-attrs (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks da-nest-fn) 3)) 0)) "alloc-direct"))
                      (xa-be-a64-attr-flag-p (xa-air-inst-attrs (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks da-nest-fn) 6)) 0)) "alloc-direct")
                      (not (xa-be-a64-attr-flag-p (xa-air-inst-attrs (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks da-irred-fn) 1)) 0)) "alloc-direct"))
-                     (not (xa-be-a64-attr-flag-p (xa-air-inst-attrs (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks da-irred-fn) 3)) 0)) "alloc-direct"))))
+                     (xa-be-a64-attr-flag-p (xa-air-inst-attrs (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks da-irred-fn) 3)) 0)) "alloc-direct")))
          (r15-ok (and (xa-be-a64-pad-reloads-roots-p try-tr-ir "rt_try_catch")
                       (xa-be-a64-pad-reloads-roots-p sb-tr-ir "rt_sb_catch_a64")
                       (xa-be-a64-ir-has-exact-op-p sb-tr-ir (list 'add-i12 10 28 16))

@@ -2386,6 +2386,8 @@ xav_amir_ipra_noreturn_p(Tgt) ->
         (Tgt =:= "rt_err_notfn") orelse
         (Tgt =:= "rt_err_type") orelse
         (Tgt =:= "rt_err_type_val") orelse
+        (Tgt =:= "rt_err_match_arity") orelse
+        (Tgt =:= "rt_err_match_fail") orelse
         (Tgt =:= "rt_err_i64raw_ovf") orelse
         (Tgt =:= "rt_err_not_map") orelse
         (Tgt =:= "rt_err_not_slice") orelse

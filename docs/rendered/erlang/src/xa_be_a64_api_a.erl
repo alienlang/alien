@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks_ex/12, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_tc_ovf_leaf_fwd/1, xa_be_a64_strip_sv_nomv/2, xa_air_fn_no_sv_clear_p/1, xa_be_x64_strip_sv_nomv/2, xa_air_ipa_mark_sv_nomv/1, xa_be_a64_remap_callee_saved_ex/6, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_neon_w256_fn/1, xa_be_a64_neon_f32_quiet_fn/1]).
+-export([xa_be_a64_ins_fp_below_p/2, xa_be_a64_ir_uses_fp_below_p/2, xa_be_a64_patch_prologue_sub_sp/5, xa_be_a64_trim_frame/2, xa_be_a64_call_use_put/3, xa_be_a64_count_gpr_args_fast/3, xa_be_a64_args_gpr_mask/2, xa_be_a64_dss_scan/5, xa_be_a64_dss_any_dead_p/2, xa_be_a64_dss_filter/5, xa_be_a64_dead_slot_stores/4, xa_be_a64_rcs_build_saved/4, xa_be_a64_rcs_known_op_p/1, xa_be_a64_rcs_check/3, xa_be_a64_rcs_mask_sr/3, xa_be_a64_rcs_split_blks_ex/12, xa_be_a64_rcs_blk_live_out/8, xa_be_a64_rcs_live_sweep/6, xa_be_a64_rcs_live_solve/6, xa_be_a64_rcs_ban_entry_live/3, xa_be_a64_rcs_upd_interf/7, xa_be_a64_rcs_interf_blk/5, xa_be_a64_rcs_interf_blks/7, xa_be_a64_rcs_pick_free/2, xa_be_a64_rcs_assign/5, xa_be_a64_rcs_subst_ins/2, xa_be_a64_rcs_rewrite/4, xa_be_a64_rcs_uses_fp_sp_lr_p/1, xa_be_a64_rcs_skip_subsp/1, xa_be_a64_rcs_can_strip_frame_p/2, xa_be_a64_rcs_strip_frame/3, xa_be_a64_tc_ovf_leaf_fwd/1, xa_be_a64_strip_sv_nomv/2, xa_air_fn_no_sv_clear_p/1, xa_be_x64_strip_sv_nomv/2, xa_air_ipa_mark_sv_nomv/1, xa_be_a64_remap_callee_saved_ex/6, xa_be_a64_sw_nil_quad_p/1, xa_be_a64_sw_x16_pro_store_p/1, xa_be_a64_sw_take_nil_quads/2, xa_be_a64_sw_split_pro/8, xa_be_a64_sw_pure_info/1, xa_be_a64_sw_in_fn_lbl_p/1, xa_be_a64_sw_br_info/1, xa_be_a64_sw_map_src/3, xa_be_a64_sw_subst_r6/4, xa_be_a64_sw_cs_reads_ok_r6/4, xa_be_a64_sw_pick_ren/2, xa_be_a64_sw_ren_restores/3, xa_be_a64_sw_prefix_cands/8, xa_be_a64_sw_parse_epi/5, xa_be_a64_sw_collect_epi_lbls/2, xa_be_a64_sw_parse_exit_body/4, xa_be_a64_sw_scratch_dead_bl_p/3, xa_be_a64_sw_lbl_scratch_dead_p/3, xa_be_a64_sw_parse_split_exit/5, xa_be_a64_sw_collect_all_exits/3, xa_be_a64_sw_parse_exit2/7, xa_be_a64_sw_collect_exit2s/4, xa_be_a64_sw_parse_inv_split/7, xa_be_a64_sw_scan_exits/12, xa_be_a64_sw_srcs_unclob_r6/5, xa_be_a64_sw_exit_ren_restores/4, xa_be_a64_sw_ren_del_dst/3, xa_be_a64_sw_subst_body_r6/7, xa_be_a64_sw_build_direct_stub/5, xa_be_a64_sw_build_flat_steps/5, xa_be_a64_sw_build_steps/5, xa_be_a64_sw_build_stub_r6/6, xa_be_a64_sw_scratch_dead_p/3, xa_be_a64_sw_scan_prefix_r6/15, xa_be_a64_sw_emit_flat_steps/4, xa_be_a64_sw_emit_steps/6, xa_be_a64_sw_retarget_br/2, xa_be_a64_neon_w256_fn/1, xa_be_a64_neon_f32_quiet_fn/1, xa_be_a64_zero_arg_trap_p/1, xa_be_a64_dedup_trap_stubs/1]).
 
 %% Check whether an AArch64 IR instruction accesses frame-pointer (`x29`) offsets below `limit` (or computes dynamic `x29` offsets).
 xa_be_a64_ins_fp_below_p(Ins, Limit) ->
@@ -1674,19 +1674,24 @@ xa_be_a64_strip_sv_nomv(Ir, AirFn) ->
         false -> Ir
     end.
 
-%% True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`), so it must not enter `sv-m`.
+%% True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `no-tc`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`),
+%% so callers must not assume `gs:[224] == 0` on return.
 xa_air_fn_no_sv_clear_p(Fn) ->
     Attrs = xa_air_fn_attrs(Fn),
     case xa_air_int_fn_raw_mv_p(Fn) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case xa_air_v_has_attr_p(Attrs, "sv-nomv") of
+            case xa_air_v_has_attr_p(Attrs, "no-tc") of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case xa_air_v_has_attr_p(Attrs, "sv-nomv-a64") of
+                    case xa_air_v_has_attr_p(Attrs, "sv-nomv") of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            xa_air_v_has_attr_p(Attrs, "sv-clean-x64")
+                            case xa_air_v_has_attr_p(Attrs, "sv-nomv-a64") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    xa_air_v_has_attr_p(Attrs, "sv-clean-x64")
+                            end
                     end
             end
     end.
@@ -5285,6 +5290,200 @@ xa_be_a64_neon_f32_quiet_fn(Fn) ->
             end,
             Bmap = xa_be_a64_fq_apply(Bids, Blocks, PredsM, Vqm, xa_air_fn_valtbl(Fn), #{}, #{}, #{}),
             xa_air_opt_rebuild_fn(Fn, xa_air_list_to_vec(xa_be_a64_w256_out_blks(Blocks, Bmap, 0, Nb, nil)))
+    end.
+
+%% True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
+xa_be_a64_zero_arg_trap_p(Tgt) ->
+    (is_list(Tgt) andalso
+        ((Tgt =:= "rt_err_type") orelse
+            (Tgt =:= "rt_err_pair") orelse
+            (Tgt =:= "rt_err_not_num") orelse
+            (Tgt =:= "rt_err_not_str") orelse
+            (Tgt =:= "rt_err_not_vec") orelse
+            (Tgt =:= "rt_err_notfn") orelse
+            (Tgt =:= "rt_prim_oob") orelse
+            (Tgt =:= "rt_div_zero") orelse
+            (Tgt =:= "rt_err_arity") orelse
+            (Tgt =:= "rt_err_i64raw_ovf") orelse
+            (Tgt =:= "rt_sb_cap_err") orelse
+            (Tgt =:= "rt_sb_stack_err") orelse
+            (Tgt =:= "rt_err_match_arity") orelse
+            (Tgt =:= "rt_err_match_fail") orelse
+            (Tgt =:= "rt_sandbox_fuel_err") orelse
+            (Tgt =:= "rt_gc_oom"))).
+
+%% True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.
+% local
+xa_be_a64_dts_dead_arg_p(Ins) ->
+    Op = al_car(Ins),
+    (((Op =:= 'mov-rr') orelse (Op =:= movz) orelse (Op =:= movn) orelse (Op =:= movk)) andalso
+        is_number(al_nth(1, Ins)) andalso
+        (al_nth(1, Ins) >= 0) andalso
+        (al_nth(1, Ins) =< 17)).
+
+%% Match `[0..6 dead x0..x17 moves] + [(stp-pre 29 30 31 -2) (mov-rr 29 31)] + (bl zero-arg-trap) + (brk 0)` at `xs`;
+%% returns `(list key clean-body rest-after-brk had-dead-p)` or nil.
+% local
+xa_be_a64_dts_match(Xs, N) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (N > 6)) of
+        true -> nil;
+        false -> case ((al_car(al_car(Xs)) =:= bl) andalso
+            al_truthy(xa_be_a64_zero_arg_trap_p(al_nth(1, al_car(Xs)))) andalso
+            al_pairp(al_cdr(Xs)) andalso
+            (al_car(al_cdr(Xs)) =:= [brk, 0])) of
+            true -> [("t:" ++ al_nth(1, al_car(Xs))), [al_car(Xs), [brk, 0]], al_cdr(al_cdr(Xs)), (N > 0)];
+            false -> case ((al_car(Xs) =:= ['stp-pre', 29, 30, 31, -2]) andalso
+                al_pairp(al_cdr(Xs)) andalso
+                (al_car(al_cdr(Xs)) =:= ['mov-rr', 29, 31]) andalso
+                al_pairp(al_cdr(al_cdr(Xs))) andalso
+                (al_car(al_nth(2, Xs)) =:= bl) andalso
+                al_truthy(xa_be_a64_zero_arg_trap_p(al_nth(1, al_nth(2, Xs)))) andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(Xs)))) andalso
+                (al_nth(3, Xs) =:= [brk, 0])) of
+                true -> [
+                    ("ft:" ++ al_nth(1, al_nth(2, Xs))),
+                    [['stp-pre', 29, 30, 31, -2], ['mov-rr', 29, 31], al_nth(2, Xs), [brk, 0]],
+                    al_cdr(al_cdr(al_cdr(al_cdr(Xs)))),
+                    (N > 0)
+                ];
+                false -> case al_truthy(xa_be_a64_dts_dead_arg_p(al_car(Xs))) of
+                    true -> xa_be_a64_dts_match(al_cdr(Xs), al_wrap((N + 1)));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Scan `xs` for duplicate or dead-arg-prefixed unreachable-by-fallthrough local-labeled 0-arg cold trap stubs;
+%% returns `(cons dup-m clean-m)` where `dup-m` maps `L_dup -> L_canon` and `clean-m` marks canonical stubs to strip.
+% local
+xa_be_a64_dts_scan(Xs, PrevNf, NonbrM, Seen, DupM, CleanM) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(DupM, CleanM);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case (al_truthy(PrevNf) andalso
+                (Op =:= lbl) andalso
+                al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, Ins))) andalso
+                (not maps:is_key(al_nth(1, Ins), NonbrM))) of
+                true ->
+                    Mt = xa_be_a64_dts_match(R1, 0),
+                    case (Mt =:= nil orelse Mt =:= []) of
+                        true -> xa_be_a64_dts_scan(R1, nil, NonbrM, Seen, DupM, CleanM);
+                        false ->
+                            Lbl = al_nth(1, Ins),
+                            C = maps:get(al_nth(0, Mt), Seen, nil),
+                            case (C =:= nil orelse C =:= []) of
+                                true ->
+                                    xa_be_a64_dts_scan(
+                                        al_nth(2, Mt),
+                                        true,
+                                        NonbrM,
+                                        al_put(Seen, al_nth(0, Mt), Lbl),
+                                        DupM,
+                                        case al_truthy(al_nth(3, Mt)) of
+                                            true -> al_put(CleanM, Lbl, al_nth(1, Mt));
+                                            false -> CleanM
+                                        end
+                                    );
+                                false -> xa_be_a64_dts_scan(al_nth(2, Mt), true, NonbrM, Seen, al_put(DupM, Lbl, C), CleanM)
+                            end
+                    end;
+                false ->
+                    xa_be_a64_dts_scan(
+                        R1,
+                        ((Op =:= b) orelse (Op =:= 'b-far') orelse (Op =:= ret) orelse (Op =:= brk)),
+                        NonbrM,
+                        Seen,
+                        DupM,
+                        CleanM
+                    )
+            end
+    end.
+
+%% Rewrite branch targets via `dup-m`, drop duplicate 0-arg trap stubs, and strip dead arg moves on canonical stubs.
+% local
+xa_be_a64_dts_rw(Xs, DupM, CleanM, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case ((Op =:= lbl) andalso maps:is_key(al_nth(1, Ins), DupM)) of
+                true -> Mt = xa_be_a64_dts_match(R1, 0),
+                case (Mt =:= nil orelse Mt =:= []) of
+                    true -> xa_be_a64_dts_rw(R1, DupM, CleanM, al_cons(Ins, Acc));
+                    false -> xa_be_a64_dts_rw(al_nth(2, Mt), DupM, CleanM, Acc)
+                end;
+                false -> case ((Op =:= lbl) andalso maps:is_key(al_nth(1, Ins), CleanM)) of
+                    true -> Mt_1 = xa_be_a64_dts_match(R1, 0),
+                    case (Mt_1 =:= nil orelse Mt_1 =:= []) of
+                        true -> xa_be_a64_dts_rw(R1, DupM, CleanM, al_cons(Ins, Acc));
+                        false -> xa_be_a64_dts_rw(al_nth(2, Mt_1), DupM, CleanM, xa_rev_prepend(al_nth(1, Mt_1), al_cons(Ins, Acc)))
+                    end;
+                    false -> case ((Op =:= b) orelse (Op =:= 'b-far')) of
+                        true -> H = maps:get(al_nth(1, Ins), DupM, nil),
+                        xa_be_a64_dts_rw(
+                            R1,
+                            DupM,
+                            CleanM,
+                            al_cons(case (H =:= nil orelse H =:= []) of
+                                true -> Ins;
+                                false -> [Op, H]
+                            end, Acc)
+                        );
+                        false -> case ((Op =:= bcond) orelse
+                            (Op =:= 'bcond-far') orelse
+                            (Op =:= cbz) orelse
+                            (Op =:= 'cbz-far') orelse
+                            (Op =:= cbnz) orelse
+                            (Op =:= 'cbnz-far')) of
+                            true -> H_1 = maps:get(al_nth(2, Ins), DupM, nil),
+                            xa_be_a64_dts_rw(
+                                R1,
+                                DupM,
+                                CleanM,
+                                al_cons(case (H_1 =:= nil orelse H_1 =:= []) of
+                                    true -> Ins;
+                                    false -> [Op, al_nth(1, Ins), H_1]
+                                end, Acc)
+                            );
+                            false -> case ((Op =:= tbz) orelse (Op =:= 'tbz-far') orelse (Op =:= tbnz) orelse (Op =:= 'tbnz-far')) of
+                                true -> H_2 = maps:get(al_nth(3, Ins), DupM, nil),
+                                xa_be_a64_dts_rw(
+                                    R1,
+                                    DupM,
+                                    CleanM,
+                                    al_cons(case (H_2 =:= nil orelse H_2 =:= []) of
+                                        true -> Ins;
+                                        false -> [Op, al_nth(1, Ins), al_nth(2, Ins), H_2]
+                                    end, Acc)
+                                );
+                                false -> xa_be_a64_dts_rw(R1, DupM, CleanM, al_cons(Ins, Acc))
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Late AArch64 MIR trap-stub deduplication (after shrink-wrap / post-peep): strips dead caller-saved arg setup moves
+%% before 0-arg noreturn traps and folds duplicate cold stubs per handler-free function.
+xa_be_a64_dedup_trap_stubs(Ir) ->
+    case ((Ir =:= nil orelse Ir =:= []) orelse
+        (xa_be_a64_ir_count_op_loop(Ir, brk, 0) < 2) orelse
+        al_truthy(xa_be_a64_peep_has_catch_top_p(Ir))) of
+        true -> Ir;
+        false ->
+            NonbrM = xa_be_a64_peep_trap_nonbr_refs(Ir, #{}),
+            Sc = xa_be_a64_dts_scan(Ir, nil, NonbrM, #{}, #{}, #{}),
+            case ((al_len(al_car(Sc)) =:= 0) andalso (al_len(al_cdr(Sc)) =:= 0)) of
+                true -> Ir;
+                false -> xa_be_a64_dts_rw(Ir, al_car(Sc), al_cdr(Sc), nil)
+            end
     end.
 
 %% Alien semantics helpers

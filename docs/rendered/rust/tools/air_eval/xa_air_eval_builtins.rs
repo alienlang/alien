@@ -4201,7 +4201,11 @@ fn xaire_exec_term(term: XaaeAnyList, st: XaaeState) -> Val {
             if ok.is_none() {
                 (None, rvals)
             } else if rvals.is_none() {
-                (None, vec![sym("trap"), kind, kind])
+                (None, vec![
+                    sym("trap"),
+                    kind,
+                    (if (kind == "match_arity") { "Match error: corrupted ADT arity" } else { (if (kind == "match_fail") { "Match failure" } else { (if (kind == "type") { "Runtime type error\n" } else { kind }) }) })
+                ])
             } else {
                 let (okf, parts) = xaire_fmt_trap_vals(rvals, dgen, mem, None);
                 if okf.is_none() {

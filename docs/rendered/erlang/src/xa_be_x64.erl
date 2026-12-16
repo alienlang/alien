@@ -960,7 +960,12 @@ xa_be_x64_term_stage_need(Term) ->
                     false -> case (Op =:= "trap") of
                         true -> case ((is_list(Args) andalso Args =/= []) andalso
                             (al_str(xa_air_v_op_arg1(al_car(Args))) =:= "user")) of
-                            true -> xa_be_x64_max2(0, al_wrap((xa_list_len(Args) - 1)));
+                            true ->
+                                Na = al_wrap((xa_list_len(Args) - 1)),
+                                case (Na =:= 1) of
+                                    true -> 0;
+                                    false -> xa_be_x64_max2(0, Na)
+                                end;
                             false -> 0
                         end;
                         false -> 0

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 167 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -491,6 +491,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] bool xav_a64_match_jtbl_br_p(std::vector<AlVal> imap, int64_t i, auto r);
 [[nodiscard]] int64_t xav_a64_dead_bits(int64_t m);
 [[nodiscard]] bool xav_a64_dead_spill_p(std::vector<AlVal> ins, std::vector<AlVal> st);
+[[nodiscard]] bool xav_a64_k48_p(int64_t c);
 [[nodiscard]] std::string xav_a64_unwind_deliver_err(auto tgt, std::vector<AlVal> st);
 [[nodiscard]] int64_t xav_a64_catch_unwind_len(std::vector<AlVal> imap, int64_t s, int64_t e);
 [[nodiscard]] XaiStrIntMap xav_a64_gc_inc_refs(std::vector<AlVal> refs, XaiStrIntMap pc);
@@ -1207,6 +1208,24 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   return al_cat(fn_name, "@", al_str(idx), ": ", ((!((pm_ptr & xav_bit(r)) == int64_t{0})) ? "frame/stack/TC pointer passed in x" : "call-clobbered dead register passed in x"), al_str(r), " to ", tgt);
 }
 
+/// True when `tgt` is `rt_err_val`/`rt_err_i64_val` and `x0` holds a raw/unboxed/forged-tag value (`rr` bit 0).
+[[nodiscard]] bool xav_a64_gc_err_val_bad_p(AlVal tgt, std::vector<AlVal> st) {
+  return (al_is_str(tgt) &&
+    (al_equal(tgt, "rt_err_val") || al_equal(tgt, "rt_err_i64_val")) &&
+    (!((al_at_c<4>(st) & int64_t{1}) == int64_t{0})));
+}
+
+/// True when `st` proves `x0` holds an exact integer constant (`k48`) with a forged heap-pointer tag (`1..6`, excl. `nil`=7; `t` is `rt_val_t`).
+// local
+[[nodiscard]] bool xav_a64_forged_val_p(std::vector<AlVal> st) {
+  return (al_has(al_at_c<13>(st), int64_t{0}) &&
+    al_truthy([&]() -> AlVal {
+      const auto v = al_get(al_at_c<13>(st), int64_t{0});
+      const auto tg = (v & int64_t{7});
+      return (xav_a64_k48_p(v) && (!(tg == int64_t{0})) && (!(v == int64_t{7})));
+    }()));
+}
+
 /// Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
 /// enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
 /// rejects frame/stack/TC/catch pointers or call-clobbered dead values in active argument GPRs of fixed-arity `rt_*`
@@ -1292,14 +1311,16 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     } else {
       return xav_a64_arg_bad_msg(bad, pm_ptr, tgt, fn_name, idx);
     }
+  } else if (al_equal(tgt, "rt_err_i64_val") || al_equal(tgt, "rt_err_val")) {
+    if (!((pm8 & int64_t{1}) == int64_t{0})) {
+      return xav_a64_arg_bad_msg(int64_t{1}, pm_ptr, tgt, fn_name, idx);
+    } else if (xav_a64_forged_val_p(st)) {
+      return al_cat(fn_name, "@", al_str(idx), ": forged tagged constant in x0 passed to ", tgt);
+    } else {
+      return "";
+    }
   } else if (pm8 == int64_t{0}) {
     return "";
-  } else if (al_equal(tgt, "rt_err_i64_val")) {
-    if ((pm8 & int64_t{1}) == int64_t{0}) {
-      return "";
-    } else {
-      return xav_a64_arg_bad_msg(int64_t{1}, pm_ptr, tgt, fn_name, idx);
-    }
   } else if (al_equal(tgt, "rt_tail_guard") ||
     al_equal(tgt, "rt_unwind_return") ||
     al_truthy(xav_a64_trap_lbl_p(tgt))) {

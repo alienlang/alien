@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1439,16 +1439,20 @@ def xa_be_a64_strip_sv_nomv(ir, air_fn):
     else:
         return ir
 
-# True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`), so it must not enter `sv-m`.
+# True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `no-tc`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`),
+# so callers must not assume `gs:[224] == 0` on return.
 def xa_air_fn_no_sv_clear_p(fn):
     attrs = xa_air_fn_attrs(fn)
     return al_or(
         xa_air_int_fn_raw_mv_p(fn),
         lambda: al_or(
-            xa_air_v_has_attr_p(attrs, "sv-nomv"),
+            xa_air_v_has_attr_p(attrs, "no-tc"),
             lambda: al_or(
-                xa_air_v_has_attr_p(attrs, "sv-nomv-a64"),
-                lambda: xa_air_v_has_attr_p(attrs, "sv-clean-x64")
+                xa_air_v_has_attr_p(attrs, "sv-nomv"),
+                lambda: al_or(
+                    xa_air_v_has_attr_p(attrs, "sv-nomv-a64"),
+                    lambda: xa_air_v_has_attr_p(attrs, "sv-clean-x64")
+                )
             )
         )
     )
@@ -4140,4 +4144,181 @@ def xa_be_a64_neon_f32_quiet_fn(fn):
         preds_m = ({} if (pri is None) else nth(0, pri))
         bmap = xa_be_a64_fq_apply(bids, blocks, preds_m, vqm, xa_air_fn_valtbl(fn), {}, {}, {})
         return xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(xa_be_a64_w256_out_blks(blocks, bmap, 0, nb, None)))
+
+# True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
+def xa_be_a64_zero_arg_trap_p(tgt):
+    return (
+        stringp(tgt) and
+        (
+            al_equal(tgt, "rt_err_type") or
+            (
+                al_equal(tgt, "rt_err_pair") or
+                (
+                    al_equal(tgt, "rt_err_not_num") or
+                    (
+                        al_equal(tgt, "rt_err_not_str") or
+                        (
+                            al_equal(tgt, "rt_err_not_vec") or
+                            (
+                                al_equal(tgt, "rt_err_notfn") or
+                                (
+                                    al_equal(tgt, "rt_prim_oob") or
+                                    (
+                                        al_equal(tgt, "rt_div_zero") or
+                                        (
+                                            al_equal(tgt, "rt_err_arity") or
+                                            (
+                                                al_equal(tgt, "rt_err_i64raw_ovf") or
+                                                (
+                                                    al_equal(tgt, "rt_sb_cap_err") or
+                                                    (
+                                                        al_equal(tgt, "rt_sb_stack_err") or
+                                                        (
+                                                            al_equal(tgt, "rt_err_match_arity") or
+                                                            (
+                                                                al_equal(tgt, "rt_err_match_fail") or
+                                                                (al_equal(tgt, "rt_sandbox_fuel_err") or al_equal(tgt, "rt_gc_oom"))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.
+# local
+def xa_be_a64_dts_dead_arg_p(ins):
+    op = head(ins)
+    return (
+        (
+            al_eq(op, sym("mov-rr")) or
+            (al_eq(op, sym("movz")) or (al_eq(op, sym("movn")) or al_eq(op, sym("movk"))))
+        ) and
+        (numberp(nth(1, ins)) and (al_bool((nth(1, ins) >= 0)) and al_bool((nth(1, ins) <= 17))))
+    )
+
+# Match `[0..6 dead x0..x17 moves] + [(stp-pre 29 30 31 -2) (mov-rr 29 31)] + (bl zero-arg-trap) + (brk 0)` at `xs`;
+# returns `(list key clean-body rest-after-brk had-dead-p)` or nil.
+# local
+def xa_be_a64_dts_match(xs, n):
+    if ((xs is None) or (n > 6)):
+        return None
+    elif (al_eq(head(head(xs)), sym("bl")) and
+        al_truthy(xa_be_a64_zero_arg_trap_p(nth(1, head(xs)))) and
+        pairp(tail(xs)) and
+        al_equal(head(tail(xs)), [sym("brk"), 0])):
+        return [("t:" + nth(1, head(xs))), [head(xs), [sym("brk"), 0]], tail(tail(xs)), al_bool((n > 0))]
+    elif (al_equal(head(xs), [sym("stp-pre"), 29, 30, 31, -2]) and
+        pairp(tail(xs)) and
+        al_equal(head(tail(xs)), [sym("mov-rr"), 29, 31]) and
+        pairp(tail(tail(xs))) and
+        al_eq(head(nth(2, xs)), sym("bl")) and
+        al_truthy(xa_be_a64_zero_arg_trap_p(nth(1, nth(2, xs)))) and
+        pairp(tail(tail(tail(xs)))) and
+        al_equal(nth(3, xs), [sym("brk"), 0])):
+        return [
+            ("ft:" + nth(1, nth(2, xs))),
+            [[sym("stp-pre"), 29, 30, 31, -2], [sym("mov-rr"), 29, 31], nth(2, xs), [sym("brk"), 0]],
+            tail(tail(tail(tail(xs)))),
+            al_bool((n > 0))
+        ]
+    elif al_truthy(xa_be_a64_dts_dead_arg_p(head(xs))):
+        return xa_be_a64_dts_match(tail(xs), al_wrap((n + 1)))
+    else:
+        return None
+
+# Scan `xs` for duplicate or dead-arg-prefixed unreachable-by-fallthrough local-labeled 0-arg cold trap stubs;
+# returns `(cons dup-m clean-m)` where `dup-m` maps `L_dup -> L_canon` and `clean-m` marks canonical stubs to strip.
+# local
+def xa_be_a64_dts_scan(xs, prev_nf, nonbr_m, seen, dup_m, clean_m):
+    if (xs is None):
+        return cons(dup_m, clean_m)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_truthy(prev_nf) and
+            al_eq(op, sym("lbl")) and
+            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))) and
+            (not (nth(1, ins) in nonbr_m))):
+            mt = xa_be_a64_dts_match(r1, 0)
+            if (mt is None):
+                return xa_be_a64_dts_scan(r1, None, nonbr_m, seen, dup_m, clean_m)
+            else:
+                lbl = nth(1, ins)
+                c = seen.get(nth(0, mt))
+                if (c is None):
+                    return xa_be_a64_dts_scan(nth(2, mt), True, nonbr_m, map_put(seen, nth(0, mt), lbl), dup_m, (map_put(clean_m, lbl, nth(1, mt)) if al_truthy(nth(3, mt)) else clean_m))
+                else:
+                    return xa_be_a64_dts_scan(nth(2, mt), True, nonbr_m, seen, map_put(dup_m, lbl, c), clean_m)
+        else:
+            return xa_be_a64_dts_scan(r1, (
+                al_eq(op, sym("b")) or
+                (al_eq(op, sym("b-far")) or (al_eq(op, sym("ret")) or al_eq(op, sym("brk"))))
+            ), nonbr_m, seen, dup_m, clean_m)
+
+# Rewrite branch targets via `dup-m`, drop duplicate 0-arg trap stubs, and strip dead arg moves on canonical stubs.
+# local
+def xa_be_a64_dts_rw(xs, dup_m, clean_m, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        if (al_eq(op, sym("lbl")) and (nth(1, ins) in dup_m)):
+            mt = xa_be_a64_dts_match(r1, 0)
+            if (mt is None):
+                return xa_be_a64_dts_rw(r1, dup_m, clean_m, cons(ins, acc))
+            else:
+                return xa_be_a64_dts_rw(nth(2, mt), dup_m, clean_m, acc)
+        elif (al_eq(op, sym("lbl")) and (nth(1, ins) in clean_m)):
+            mt = xa_be_a64_dts_match(r1, 0)
+            if (mt is None):
+                return xa_be_a64_dts_rw(r1, dup_m, clean_m, cons(ins, acc))
+            else:
+                return xa_be_a64_dts_rw(nth(2, mt), dup_m, clean_m, xa_rev_prepend(nth(1, mt), cons(ins, acc)))
+        elif (al_eq(op, sym("b")) or al_eq(op, sym("b-far"))):
+            h = dup_m.get(nth(1, ins))
+            return xa_be_a64_dts_rw(r1, dup_m, clean_m, cons((ins if (h is None) else [op, h]), acc))
+        elif (al_eq(op, sym("bcond")) or
+            al_eq(op, sym("bcond-far")) or
+            al_eq(op, sym("cbz")) or
+            al_eq(op, sym("cbz-far")) or
+            al_eq(op, sym("cbnz")) or
+            al_eq(op, sym("cbnz-far"))):
+            h = dup_m.get(nth(2, ins))
+            return xa_be_a64_dts_rw(r1, dup_m, clean_m, cons((ins if (h is None) else [op, nth(1, ins), h]), acc))
+        elif (al_eq(op, sym("tbz")) or
+            al_eq(op, sym("tbz-far")) or
+            al_eq(op, sym("tbnz")) or
+            al_eq(op, sym("tbnz-far"))):
+            h = dup_m.get(nth(3, ins))
+            return xa_be_a64_dts_rw(r1, dup_m, clean_m, cons((ins if (h is None) else [op, nth(1, ins), nth(2, ins), h]), acc))
+        else:
+            return xa_be_a64_dts_rw(r1, dup_m, clean_m, cons(ins, acc))
+
+# Late AArch64 MIR trap-stub deduplication (after shrink-wrap / post-peep): strips dead caller-saved arg setup moves
+# before 0-arg noreturn traps and folds duplicate cold stubs per handler-free function.
+def xa_be_a64_dedup_trap_stubs(ir):
+    if ((ir is None) or
+        (xa_be_a64_ir_count_op_loop(ir, sym("brk"), 0) < 2) or
+        al_truthy(xa_be_a64_peep_has_catch_top_p(ir))):
+        return ir
+    else:
+        nonbr_m = xa_be_a64_peep_trap_nonbr_refs(ir, {})
+        sc = xa_be_a64_dts_scan(ir, None, nonbr_m, {}, {}, {})
+        if (al_num_eq(al_len(head(sc)), 0) and al_num_eq(al_len(tail(sc)), 0)):
+            return ir
+        else:
+            return xa_be_a64_dts_rw(ir, head(sc), tail(sc), None)
 

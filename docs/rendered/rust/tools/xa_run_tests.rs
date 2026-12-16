@@ -3134,6 +3134,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/wave_s6_size_opt_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "wave-s7-size-opt", "", vec![
+            repo,
+            need_cd,
+            "waves7",
+            xrt_aln_script(repo, "tests/compiler/wave_s7_size_opt_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p3-a64-static-quote", "", vec![
             repo,
             need_cd,

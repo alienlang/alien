@@ -3751,11 +3751,11 @@ fn xav_a64_gc_bset(m: i64, r: i64, on: bool) -> i64 {
     }
 }
 
-/// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+/// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`).
 // local
 fn xav_a64_gc_const_tag_p(v: i64) -> bool {
     let tg = (v & 7);
-    ((tg == 0) || ((v == 3) || (v == 7)))
+    ((tg == 0) || (v == 7))
 }
 
 /// True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
@@ -4167,7 +4167,9 @@ fn xav_a64_gc_step_call(ins: Vec<Val>, st: Vec<Val>, meta_ngc: i64, sn: XaiStrSe
     let bad_rr = (if al_truthy(&(is_gc)) { xav_a64_gc_bad_rootreg(19, rr) } else { -1 });
     let bad_cs = (if al_truthy(&(is_gc)) { xav_a64_gc_bad_csroot(19, cd, csl, gc_lo) } else { -1 });
     let tname = (if stringp(tgt) { tgt } else { "<indirect>" });
-    if (al_truthy(&(is_gc)) && al_truthy(&(need_hdr)) && ((!al_truthy(&(fr))) || (hn < 0))) {
+    if al_truthy(&(xav_a64_gc_err_val_bad_p(tgt, st))) {
+        (None, st, concat(fn_name, "@", idx.to_string(), ": R1 violation: raw/forged value in x0 at call ", tname))
+    } else if (al_truthy(&(is_gc)) && al_truthy(&(need_hdr)) && ((!al_truthy(&(fr))) || (hn < 0))) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": R4 violation: GC-capable call ", tname, " without counted frame header [x29-8]"))
     } else if (al_truthy(&(is_gc)) && (meta_ngc > 0) && (hn < meta_ngc)) {
         (None, st, concat(fn_name, "@", idx.to_string(), ": R4 violation: GC frame header count N=", hn.to_string(), " < required ", meta_ngc.to_string()))
@@ -5459,7 +5461,11 @@ fn xav_a64_gc_step_blk(imap: Vec<Val>, i: i64, lim: i64, st: Vec<Val>, meta_ngc:
             stringp(xav_i1(ins)) &&
             al_truthy(&(xav_a64_trap_lbl_p(xav_i1(ins)))) &&
             al_truthy(&(next_brk))) {
-            (true, st, "", true)
+            if al_truthy(&(xav_a64_gc_err_val_bad_p(xav_i1(ins), st))) {
+                (None, st, concat(fn_name, "@", i.to_string(), ": R1 violation: raw/forged value in x0 at call ", xav_i1(ins)), true)
+            } else {
+                (true, st, "", true)
+            }
         } else {
             let (ok, nst, msg) = xav_a64_gc_step_inst(ins, st, meta_ngc, sn, ln, lf, fn_name, i);
             if (!al_truthy(&(ok))) {
@@ -5660,10 +5666,13 @@ fn xav_a64_gc_wl(wl: Vec<Val>, in_m: HashMap<Val, Val>, bmap: Vec<Val>, imap: Ve
 };
             xav_a64_gc_wl(w1, m1, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
         } else if al_eq(top, sym("b")) {
-            let ti = al_map_get_or(l2b, xav_lbl_key(xav_i1(last_ins)), -1);
+            let btgt = xav_i1(last_ins);
+            let ti = al_map_get_or(l2b, xav_lbl_key(btgt), -1);
             if (ti >= 0) {
                 let (w1, m1) = xav_a64_gc_push(ti, st1, rest, in_m);
                 xav_a64_gc_wl(w1, m1, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
+            } else if al_truthy(&(xav_a64_gc_err_val_bad_p(btgt, st1))) {
+                (None, concat(fn_name, "@", last_i.to_string(), ": R1 violation: raw/forged value in x0 at tail call ", btgt))
             } else {
                 xav_a64_gc_wl(rest, in_m, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
             }
@@ -5714,13 +5723,17 @@ fn xav_a64_gc_wl(wl: Vec<Val>, in_m: HashMap<Val, Val>, bmap: Vec<Val>, imap: Ve
                 xav_i1(last_ins),
                 None
             );
-            let (w1, m1) = (if (ti >= 0) { xav_a64_gc_push(ti, st_t, rest, in_m) } else { (rest, in_m) });
-            let (w2, m2) = if (al_wrap((bi + 1)) < bmap.len()) {
+            if ((ti < 0) && al_truthy(&(xav_a64_gc_err_val_bad_p(tgt, st_t)))) {
+                (None, concat(fn_name, "@", last_i.to_string(), ": R1 violation: raw/forged value in x0 at branch ", tgt))
+            } else {
+                let (w1, m1) = (if (ti >= 0) { xav_a64_gc_push(ti, st_t, rest, in_m) } else { (rest, in_m) });
+                let (w2, m2) = if (al_wrap((bi + 1)) < bmap.len()) {
     xav_a64_gc_push(al_wrap((bi + 1)), st_f, w1, m1)
 } else {
     (w1, m1)
 };
-            xav_a64_gc_wl(w2, m2, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
+                xav_a64_gc_wl(w2, m2, bmap, imap, l2b, jtbls, meta_ngc, sn, ln, lf, fn_name, al_wrap((steps + 1)), lim)
+            }
         }
     }
 }

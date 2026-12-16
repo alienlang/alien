@@ -1658,10 +1658,11 @@ function xaBeA64CompileJitFromCmod(cmod0, symalist, jitvbase) {
   const ipr = xaBeA64InitProgramIrAs("xa_init_program", null, cmod0c, topFn, fnLblMap);
   const modf = head(ipr);
   const initIr = tail(ipr);
-  const codeForms = reverse(xaAirRtPalConcatRev(topIrs, xaRevPrepend(initIr, xaAirRtPalConcatRev(uIrs, null))));
-  const udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
+  const codeForms0 = reverse(xaAirRtPalConcatRev(topIrs, xaRevPrepend(initIr, xaAirRtPalConcatRev(uIrs, null))));
+  const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), null);
   const extTbl = xaO2FwdAlistToMap(symalist, new Map());
-  return xaBeA64EmitJit(codeForms, udata, extTbl, jitvbase);
+  const bp = xaBeA64JitBootTrapPatch(codeForms0, udata0, extTbl);
+  return xaBeA64EmitJit(head(bp), tail(bp), extTbl, jitvbase);
 }
 
 /**

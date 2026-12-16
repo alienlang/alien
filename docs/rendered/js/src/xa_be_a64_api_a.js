@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2793,14 +2793,20 @@ function xaBeA64StripSvNomv(ir, airFn) {
   }
 }
 
-/** True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`), so it must not enter `sv-m`. */
+/**
+ * True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `no-tc`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`),
+ * so callers must not assume `gs:[224] == 0` on return.
+ */
 function xaAirFnNoSvClearP(fn) {
   const attrs = xaAirFnAttrs(fn);
   return al_or(
     xaAirIntFnRawMvP(fn),
     () => al_or(
-      xaAirVHasAttrP(attrs, "sv-nomv"),
-      () => al_or(xaAirVHasAttrP(attrs, "sv-nomv-a64"), () => xaAirVHasAttrP(attrs, "sv-clean-x64"))
+      xaAirVHasAttrP(attrs, "no-tc"),
+      () => al_or(
+        xaAirVHasAttrP(attrs, "sv-nomv"),
+        () => al_or(xaAirVHasAttrP(attrs, "sv-nomv-a64"), () => xaAirVHasAttrP(attrs, "sv-clean-x64"))
+      )
     )
   );
 }
@@ -6108,6 +6114,206 @@ function xaBeA64NeonF32QuietFn(fn) {
     const predsM = ((pri === null) ? new Map() : nth(0n, pri));
     const bmap = xaBeA64FqApply(bids, blocks, predsM, vqm, xaAirFnValtbl(fn), new Map(), new Map(), new Map());
     return xaAirOptRebuildFn(fn, xaAirListToVec(xaBeA64W256OutBlks(blocks, bmap, 0n, nb, null)));
+  }
+}
+
+/** True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup. */
+function xaBeA64ZeroArgTrapP(tgt) {
+  return (
+    stringp(tgt) &&
+    (
+      al_equal(tgt, "rt_err_type") ||
+      (
+        al_equal(tgt, "rt_err_pair") ||
+        (
+          al_equal(tgt, "rt_err_not_num") ||
+          (
+            al_equal(tgt, "rt_err_not_str") ||
+            (
+              al_equal(tgt, "rt_err_not_vec") ||
+              (
+                al_equal(tgt, "rt_err_notfn") ||
+                (
+                  al_equal(tgt, "rt_prim_oob") ||
+                  (
+                    al_equal(tgt, "rt_div_zero") ||
+                    (
+                      al_equal(tgt, "rt_err_arity") ||
+                      (
+                        al_equal(tgt, "rt_err_i64raw_ovf") ||
+                        (
+                          al_equal(tgt, "rt_sb_cap_err") ||
+                          (
+                            al_equal(tgt, "rt_sb_stack_err") ||
+                            (
+                              al_equal(tgt, "rt_err_match_arity") ||
+                              (
+                                al_equal(tgt, "rt_err_match_fail") ||
+                                (al_equal(tgt, "rt_sandbox_fuel_err") || al_equal(tgt, "rt_gc_oom"))
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap. */
+// local
+function xaBeA64DtsDeadArgP(ins) {
+  const op = head(ins);
+  return (
+    (
+      al_eq(op, sym("mov-rr")) ||
+      (al_eq(op, sym("movz")) || (al_eq(op, sym("movn")) || al_eq(op, sym("movk"))))
+    ) &&
+    (numberp(nth(1n, ins)) && (al_bool((nth(1n, ins) >= 0n)) && al_bool((nth(1n, ins) <= 17n))))
+  );
+}
+
+/**
+ * Match `[0..6 dead x0..x17 moves] + [(stp-pre 29 30 31 -2) (mov-rr 29 31)] + (bl zero-arg-trap) + (brk 0)` at `xs`;
+ * returns `(list key clean-body rest-after-brk had-dead-p)` or nil.
+ */
+// local
+function xaBeA64DtsMatch(xs, n) {
+  if (((xs === null) || (n > 6n))) {
+    return null;
+  } else if ((al_eq(head(head(xs)), sym("bl")) &&
+    al_truthy(xaBeA64ZeroArgTrapP(nth(1n, head(xs)))) &&
+    pairp(tail(xs)) &&
+    al_equal(head(tail(xs)), [sym("brk"), 0n]))) {
+    return [("t:" + nth(1n, head(xs))), [head(xs), [sym("brk"), 0n]], tail(tail(xs)), al_bool((n > 0n))];
+  } else if ((al_equal(head(xs), [sym("stp-pre"), 29n, 30n, 31n, -2n]) &&
+    pairp(tail(xs)) &&
+    al_equal(head(tail(xs)), [sym("mov-rr"), 29n, 31n]) &&
+    pairp(tail(tail(xs))) &&
+    al_eq(head(nth(2n, xs)), sym("bl")) &&
+    al_truthy(xaBeA64ZeroArgTrapP(nth(1n, nth(2n, xs)))) &&
+    pairp(tail(tail(tail(xs)))) &&
+    al_equal(nth(3n, xs), [sym("brk"), 0n]))) {
+    return [
+      ("ft:" + nth(1n, nth(2n, xs))),
+      [[sym("stp-pre"), 29n, 30n, 31n, -2n], [sym("mov-rr"), 29n, 31n], nth(2n, xs), [sym("brk"), 0n]],
+      tail(tail(tail(tail(xs)))),
+      al_bool((n > 0n))
+    ];
+  } else if (al_truthy(xaBeA64DtsDeadArgP(head(xs)))) {
+    return xaBeA64DtsMatch(tail(xs), al_wrap((n + 1n)));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Scan `xs` for duplicate or dead-arg-prefixed unreachable-by-fallthrough local-labeled 0-arg cold trap stubs;
+ * returns `(cons dup-m clean-m)` where `dup-m` maps `L_dup -> L_canon` and `clean-m` marks canonical stubs to strip.
+ */
+// local
+function xaBeA64DtsScan(xs, prevNf, nonbrM, seen, dupM, cleanM) {
+  if ((xs === null)) {
+    return cons(dupM, cleanM);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((al_truthy(prevNf) &&
+      al_eq(op, sym("lbl")) &&
+      al_truthy(xaBeX64PeepLocalLblP(nth(1n, ins))) &&
+      (!(nonbrM.has(nth(1n, ins)))))) {
+      const mt = xaBeA64DtsMatch(r1, 0n);
+      if ((mt === null)) {
+        return xaBeA64DtsScan(r1, null, nonbrM, seen, dupM, cleanM);
+      } else {
+        const lbl = nth(1n, ins);
+        const c = (seen.get(nth(0n, mt)) ?? null);
+        if ((c === null)) {
+          return xaBeA64DtsScan(nth(2n, mt), true, nonbrM, mapPut(seen, nth(0n, mt), lbl), dupM, (al_truthy(nth(3n, mt)) ? mapPut(cleanM, lbl, nth(1n, mt)) : cleanM));
+        } else {
+          return xaBeA64DtsScan(nth(2n, mt), true, nonbrM, seen, mapPut(dupM, lbl, c), cleanM);
+        }
+      }
+    } else {
+      return xaBeA64DtsScan(r1, (
+        al_eq(op, sym("b")) ||
+        (al_eq(op, sym("b-far")) || (al_eq(op, sym("ret")) || al_eq(op, sym("brk"))))
+      ), nonbrM, seen, dupM, cleanM);
+    }
+  }
+}
+
+/** Rewrite branch targets via `dup-m`, drop duplicate 0-arg trap stubs, and strip dead arg moves on canonical stubs. */
+// local
+function xaBeA64DtsRw(xs, dupM, cleanM, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    if ((al_eq(op, sym("lbl")) && dupM.has(nth(1n, ins)))) {
+      const mt = xaBeA64DtsMatch(r1, 0n);
+      if ((mt === null)) {
+        return xaBeA64DtsRw(r1, dupM, cleanM, cons(ins, acc));
+      } else {
+        return xaBeA64DtsRw(nth(2n, mt), dupM, cleanM, acc);
+      }
+    } else if ((al_eq(op, sym("lbl")) && cleanM.has(nth(1n, ins)))) {
+      const mt = xaBeA64DtsMatch(r1, 0n);
+      if ((mt === null)) {
+        return xaBeA64DtsRw(r1, dupM, cleanM, cons(ins, acc));
+      } else {
+        return xaBeA64DtsRw(nth(2n, mt), dupM, cleanM, xaRevPrepend(nth(1n, mt), cons(ins, acc)));
+      }
+    } else if ((al_eq(op, sym("b")) || al_eq(op, sym("b-far")))) {
+      const h = (dupM.get(nth(1n, ins)) ?? null);
+      return xaBeA64DtsRw(r1, dupM, cleanM, cons(((h === null) ? ins : [op, h]), acc));
+    } else if ((al_eq(op, sym("bcond")) ||
+      al_eq(op, sym("bcond-far")) ||
+      al_eq(op, sym("cbz")) ||
+      al_eq(op, sym("cbz-far")) ||
+      al_eq(op, sym("cbnz")) ||
+      al_eq(op, sym("cbnz-far")))) {
+      const h = (dupM.get(nth(2n, ins)) ?? null);
+      return xaBeA64DtsRw(r1, dupM, cleanM, cons(((h === null) ? ins : [op, nth(1n, ins), h]), acc));
+    } else if ((al_eq(op, sym("tbz")) ||
+      al_eq(op, sym("tbz-far")) ||
+      al_eq(op, sym("tbnz")) ||
+      al_eq(op, sym("tbnz-far")))) {
+      const h = (dupM.get(nth(3n, ins)) ?? null);
+      return xaBeA64DtsRw(r1, dupM, cleanM, cons(((h === null) ? ins : [op, nth(1n, ins), nth(2n, ins), h]), acc));
+    } else {
+      return xaBeA64DtsRw(r1, dupM, cleanM, cons(ins, acc));
+    }
+  }
+}
+
+/**
+ * Late AArch64 MIR trap-stub deduplication (after shrink-wrap / post-peep): strips dead caller-saved arg setup moves
+ * before 0-arg noreturn traps and folds duplicate cold stubs per handler-free function.
+ */
+function xaBeA64DedupTrapStubs(ir) {
+  if (((ir === null) ||
+    (xaBeA64IrCountOpLoop(ir, sym("brk"), 0n) < 2n) ||
+    al_truthy(xaBeA64PeepHasCatchTopP(ir)))) {
+    return ir;
+  } else {
+    const nonbrM = xaBeA64PeepTrapNonbrRefs(ir, new Map());
+    const sc = xaBeA64DtsScan(ir, null, nonbrM, new Map(), new Map(), new Map());
+    if (((al_len(head(sc)) === 0n) && (al_len(tail(sc)) === 0n))) {
+      return ir;
+    } else {
+      return xaBeA64DtsRw(ir, head(sc), tail(sc), null);
+    }
   }
 }
 

@@ -1058,7 +1058,12 @@ func xaBeA64TermStageNeed(_ term: Any?) -> Any? {
             }
         } else if op == "trap" {
             if (pairp(args) && String(xaAirVOpArg1(args.0)) == "user") {
-                return xaBeA64Max2(0, xaListLen(args) - 1)
+                let na = xaListLen(args) - 1
+                if na == 1 {
+                    return 0
+                } else {
+                    return xaBeA64Max2(0, na)
+                }
             } else {
                 return 0
             }
@@ -3076,13 +3081,17 @@ private func xaBeA64MirBlocksLoopScan(_ i: Any?, _ n: Any?, _ menv: Any?, _ blkA
                     return sc1
                 }
             } else if userTrapP != nil {
-                let tneed = xaBeA64Max2(0, xaListLen(tmArgs) - 1)
-                return [
-                    xaBeA64Max2(nth(0, sc1), tneed),
-                    true,
-                    nth(2, sc1),
-                    xaBeA64CallUsePut(nth(3, sc1), "rt_b_error", 3)
-                ]
+                let na = xaListLen(tmArgs) - 1
+                if na == 1 {
+                    return [nth(0, sc1), true, nth(2, sc1), xaBeA64CallUsePut(nth(3, sc1), "rt_err_val", 1)]
+                } else {
+                    return [
+                        xaBeA64Max2(nth(0, sc1), xaBeA64Max2(0, na)),
+                        true,
+                        nth(2, sc1),
+                        xaBeA64CallUsePut(nth(3, sc1), "rt_b_error", 3)
+                    ]
+                }
             } else if cretP != nil {
                 return [nth(0, sc1), true, nth(2, sc1), xaBeA64CallUsePut(nth(3, sc1), "rt_arena_unwind_to", 3)]
             } else {

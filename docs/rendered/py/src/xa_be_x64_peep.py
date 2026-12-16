@@ -993,64 +993,10 @@ def xa_be_x64_peep_rt_sv_p(lbl):
             (
                 (
                     (
-                        (lambda __xar_k: ((al_equal(lbl, "rt_add2") or al_equal(lbl, "rt_add2_fold")) if al_equal(__xar_k, 97) else ((
-                            al_equal(lbl, "rt_b_vec_ref") or
-                            (
-                                al_equal(lbl, "rt_b_at") or
-                                (
-                                    al_equal(lbl, "rt_b_cons") or
-                                    (
-                                        al_equal(lbl, "rt_b_vec2") or
-                                        (
-                                            al_equal(lbl, "rt_b_equal") or
-                                            (
-                                                al_equal(lbl, "rt_b_str_eq") or
-                                                (
-                                                    al_equal(lbl, "rt_b_bytes_skip_ws") or
-                                                    (
-                                                        al_equal(lbl, "rt_b_bytes_find_html_special") or
-                                                        (
-                                                            al_equal(lbl, "rt_b_bytes_scan_atom") or
-                                                            (
-                                                                al_equal(lbl, "rt_b_bytes_find_byte") or
-                                                                (
-                                                                    al_equal(lbl, "rt_b_map_get") or
-                                                                    (
-                                                                        al_equal(lbl, "rt_b_map_put") or
-                                                                        (
-                                                                            al_equal(lbl, "rt_b_map_get_id_sub") or
-                                                                            (
-                                                                                al_equal(lbl, "rt_b_map_get_sym_raw") or
-                                                                                (
-                                                                                    al_equal(lbl, "rt_b_map_has_sym_raw") or
-                                                                                    (
-                                                                                        al_equal(lbl, "rt_b_map_get_str_sub") or
-                                                                                        (al_equal(lbl, "rt_b_reverse") or al_equal(lbl, "rt_b_substring"))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        ) if al_equal(__xar_k, 98) else (al_equal(lbl, "rt_cmp") if al_equal(__xar_k, 99) else (al_equal(lbl, "rt_div2") if al_equal(__xar_k, 100) else (al_equal(lbl, "rt_equal_bool") if al_equal(__xar_k, 101) else (al_equal(lbl, "rt_fbip_reverse") if al_equal(__xar_k, 102) else ((al_equal(lbl, "rt_mul2") or (al_equal(lbl, "rt_mod2") or al_equal(lbl, "rt_mul2_fold"))) if al_equal(__xar_k, 109) else (al_equal(lbl, "rt_neg") if al_equal(__xar_k, 110) else ((
-                            al_equal(lbl, "rt_sub2") or
-                            (
-                                al_equal(lbl, "rt_str_append2") or
-                                (
-                                    al_equal(lbl, "rt_sub2_fold") or
-                                    (al_equal(lbl, "rt_str_range_to_sym") or al_equal(lbl, "rt_str_range_to_str"))
-                                )
-                            )
-                        ) if al_equal(__xar_k, 115) else None))))))))))(al_at(lbl, 3))
+                        xa_set_has(
+                            lbl,
+                            " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str "
+                        )
                         if al_num_eq(al_at(lbl, 2), 95)
                         else None
                     )
@@ -4032,28 +3978,34 @@ def xa_be_x64_noreturn_rt0_p(nm):
                                             (
                                                 al_equal(nm, "rt_err_type_val") or
                                                 (
-                                                    al_equal(nm, "rt_err_not_num") or
+                                                    al_equal(nm, "rt_err_match_arity") or
                                                     (
-                                                        al_equal(nm, "rt_err_not_num_val") or
+                                                        al_equal(nm, "rt_err_match_fail") or
                                                         (
-                                                            al_equal(nm, "rt_err_pair") or
+                                                            al_equal(nm, "rt_err_not_num") or
                                                             (
-                                                                al_equal(nm, "rt_err_pair_val") or
+                                                                al_equal(nm, "rt_err_not_num_val") or
                                                                 (
-                                                                    al_equal(nm, "rt_err_not_str") or
+                                                                    al_equal(nm, "rt_err_pair") or
                                                                     (
-                                                                        al_equal(nm, "rt_err_not_str_val") or
+                                                                        al_equal(nm, "rt_err_pair_val") or
                                                                         (
-                                                                            al_equal(nm, "rt_err_not_vec") or
+                                                                            al_equal(nm, "rt_err_not_str") or
                                                                             (
-                                                                                al_equal(nm, "rt_err_arity") or
+                                                                                al_equal(nm, "rt_err_not_str_val") or
                                                                                 (
-                                                                                    al_equal(nm, "rt_err_notfn") or
+                                                                                    al_equal(nm, "rt_err_not_vec") or
                                                                                     (
-                                                                                        al_equal(nm, "rt_err_str_big") or
+                                                                                        al_equal(nm, "rt_err_arity") or
                                                                                         (
-                                                                                            al_equal(nm, "rt_err_str_big_val") or
-                                                                                            (al_equal(nm, "rt_sb_cap_err") or al_equal(nm, "rt_sandbox_fuel_err"))
+                                                                                            al_equal(nm, "rt_err_notfn") or
+                                                                                            (
+                                                                                                al_equal(nm, "rt_err_str_big") or
+                                                                                                (
+                                                                                                    al_equal(nm, "rt_err_str_big_val") or
+                                                                                                    (al_equal(nm, "rt_sb_cap_err") or al_equal(nm, "rt_sandbox_fuel_err"))
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )

@@ -1123,6 +1123,7 @@ fun xaAirM4bTrampMaskFromKept(cliMainP: Any?, rtKept: Any?, uRefs: Any?, bcloRef
     val sbljP = (tryP != null ||
         (xaSbHasP("rt_fatal_str", rtKept)) != null ||
         (xaSbHasP("rt_b_error", rtKept)) != null ||
+        (xaSbHasP("rt_err_val", rtKept)) != null ||
         (xaSbHasP("rt_w2s_error_uncaught", rtKept)) != null ||
         (xaSbHasP("rt_sb_longjmp", rtKept)) != null ||
         (xaSbHasP("rt_jit_invoke_tramp", rtKept)) != null ||

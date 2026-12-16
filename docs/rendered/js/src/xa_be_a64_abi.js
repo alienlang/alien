@@ -1414,7 +1414,12 @@ function xaBeA64TermStageNeed(term) {
       }
     } else if (al_equal(op, "trap")) {
       if ((pairp(args) && al_equal(al_str(xaAirVOpArg1(head(args))), "user"))) {
-        return xaBeA64Max2(0n, al_wrap((xaListLen(args) - 1n)));
+        const na = al_wrap((xaListLen(args) - 1n));
+        if ((na === 1n)) {
+          return 0n;
+        } else {
+          return xaBeA64Max2(0n, na);
+        }
       } else {
         return 0n;
       }
@@ -3530,13 +3535,17 @@ function xaBeA64MirBlocksLoopScan(i, n, menv, blkAcc, bflags, csAcc, sc) {
       );
       return [xaBeA64Max2(nth(0n, sc1), tneed), true, nth(2n, sc1), cm2];
     })() : sc1))) : (al_truthy(userTrapP) ? (() => {
-      const tneed = xaBeA64Max2(0n, al_wrap((xaListLen(tmArgs) - 1n)));
-      return [
-        xaBeA64Max2(nth(0n, sc1), tneed),
-        true,
-        nth(2n, sc1),
-        xaBeA64CallUsePut(nth(3n, sc1), "rt_b_error", 3n)
-      ];
+      const na = al_wrap((xaListLen(tmArgs) - 1n));
+      if ((na === 1n)) {
+        return [nth(0n, sc1), true, nth(2n, sc1), xaBeA64CallUsePut(nth(3n, sc1), "rt_err_val", 1n)];
+      } else {
+        return [
+          xaBeA64Max2(nth(0n, sc1), xaBeA64Max2(0n, na)),
+          true,
+          nth(2n, sc1),
+          xaBeA64CallUsePut(nth(3n, sc1), "rt_b_error", 3n)
+        ];
+      }
     })() : (al_truthy(cretP) ? [nth(0n, sc1), true, nth(2n, sc1), xaBeA64CallUsePut(nth(3n, sc1), "rt_arena_unwind_to", 3n)] : sc1)));
     const mblk = (
       (abnSuccs === null)

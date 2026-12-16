@@ -89,6 +89,8 @@ xa_be_wasm_nf_fatal_rt_p(Nm) ->
     ((Nm =:= "rt_err_i64_val") orelse
         (Nm =:= "rt_err_not_num") orelse
         (Nm =:= "rt_err_type") orelse
+        (Nm =:= "rt_err_match_arity") orelse
+        (Nm =:= "rt_err_match_fail") orelse
         (Nm =:= "rt_err_pair") orelse
         (Nm =:= "rt_wasm_error_str") orelse
         (Nm =:= "rt_b_error_str")).
@@ -1086,15 +1088,21 @@ xa_be_wasm_lower_term(Tm, Bi, Fx, Mc, Acc) ->
                                     true -> Kind = al_str(xa_air_v_op_arg1(al_car(Args))),
                                     case (Kind =:= "user") of
                                         true -> Targs = al_cdr(Args),
-                                        R_1 = xa_be_wasm_stage(Targs, 0, Fx, Mc, Acc),
-                                        al_cons(begin
-    _Th1 = al_car(R_1),
+                                        case (xa_list_len(Targs) =:= 1) of
+                                            true ->
+                                                R_1 = xa_be_wasm_ops(Targs, [126], Fx, Mc, Acc),
+                                                al_cons(xa_obj_wasm_unreachable(xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_err_val", al_cdr(R_1))), al_car(R_1))), al_cdr(R_1));
+                                            false ->
+                                                R_2 = xa_be_wasm_stage(Targs, 0, Fx, Mc, Acc),
+                                                al_cons(begin
+    _Th1 = al_car(R_2),
     _Th2 = xa_obj_wasm_i64_const(xa_list_len(Targs), _Th1),
     _Th3 = xa_be_wasm_argv32(Fx, _Th2),
     _Th4 = xa_obj_wasm_op(173, _Th3),
-    _Th5 = xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_b_error", al_cdr(R_1))), _Th4),
+    _Th5 = xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_b_error", al_cdr(R_2))), _Th4),
     xa_obj_wasm_unreachable(_Th5)
-end, al_cdr(R_1));
+end, al_cdr(R_2))
+                                        end;
                                         false -> Fnm = xa_be_wasm_trap_fn(Kind),
                                         Info = xa_be_wasm_fn_info(Fnm, Mc),
                                         _ = case (Info =:= nil orelse Info =:= []) of
@@ -1102,13 +1110,13 @@ end, al_cdr(R_1));
                                             false -> true
                                         end,
                                         Np = xa_list_len(al_nth(1, Info)),
-                                        R_2 = xa_be_wasm_ops(xa_be_wasm_take_pad(al_cdr(Args), Np, nil), xa_be_wasm_info_pvts(Info), Fx, Mc, Acc),
-                                        A1 = xa_obj_wasm_call(al_nth(0, Info), al_car(R_2)),
+                                        R_3 = xa_be_wasm_ops(xa_be_wasm_take_pad(al_cdr(Args), Np, nil), xa_be_wasm_info_pvts(Info), Fx, Mc, Acc),
+                                        A1 = xa_obj_wasm_call(al_nth(0, Info), al_car(R_3)),
                                         A2 = case al_null(xa_be_wasm_info_rvt(Info)) of
                                             true -> A1;
                                             false -> xa_obj_wasm_drop(A1)
                                         end,
-                                        al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R_2))
+                                        al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R_3))
                                     end;
                                     false -> case (Op =:= "unreachable") of
                                         true -> al_cons(xa_obj_wasm_unreachable(xa_obj_wasm_call(al_nth(0, xa_be_wasm_fn_info("rt_err_type", Mc)), Acc)), Mc);
@@ -1608,7 +1616,11 @@ xa_be_wasm_term_stage(Tm, Mc) ->
                         false -> 0
                     end;
                     false -> case ((Op =:= "trap") andalso (al_str(xa_air_v_op_arg1(al_car(Args))) =:= "user")) of
-                        true -> al_wrap((xa_list_len(Args) - 1));
+                        true -> Na = al_wrap((xa_list_len(Args) - 1)),
+                        case (Na =:= 1) of
+                            true -> 0;
+                            false -> Na
+                        end;
                         false -> 0
                     end
                 end

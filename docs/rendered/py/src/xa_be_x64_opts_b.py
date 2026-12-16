@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -305,6 +305,14 @@ def xa_be_x64_mv_dead_in_blk_p(rev_insts, live, lbl_to_bid, live_in_m, sv_m):
     else:
         return xa_be_x64_mv_dead_in_blk_p(tail(rev_insts), xa_be_x64_mv_step(head(rev_insts), live, lbl_to_bid, live_in_m, sv_m), lbl_to_bid, live_in_m, sv_m)
 
+# Eliminate redundant `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears via full-CFG forward known-zero dataflow
+# whenever every incoming path already zeroed `gs:[224]` (via an earlier clear or single-value callee in `sv-m`).
+def xa_be_x64_mv_fwd_elim(ir, ref0, sv_m):
+    if ((ir is None) or (not al_truthy(xa_be_x64_mv_fwd_prescan(ir, sv_m, 0, None)))):
+        return ir
+    else:
+        return xa_be_x64_mv_fwd_run(ir, ref0, sv_m)
+
 # Eliminate dead `(150 224 0)` (`mov gs:[224], 0`) MV-marker clears in framed, catch-free functions whenever every
 # path overwrites `gs:[224]` before any MV read, runtime/indirect call, tailcall, or return. Returns `ir` itself when no
 # clear can go (every clear provably read on its straight-line path, or none dead after the CFG solve).
@@ -382,7 +390,8 @@ def xa_be_x64_peephole_sv_ex(ir_list, fr, has_jtbl_p, has_fp_get_p, cmod_in, cmo
         p2o = xa_be_x64_ovf_undo(p2, call_arity_m, mv_ret_p)
         p3 = xa_be_x64_post_lv_br_clean(p2o, ref0, cold_first, xa_be_x64_fr_counted_p(fr))
         p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out)
-        p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m)
+        p4a = xa_be_x64_mv_fwd_elim(p3h, ref0, sv_m)
+        p4 = xa_be_x64_dead_mv_clear(p4a, fr, sv_m)
         p4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min), safe_slot_min)
         p4n = xa_be_x64_drop_noop_tmpsave(p4x, fr, safe_slot_min, has_fp_get_p)
         return xa_be_x64_dead_slot_stores(p4n, fr, safe_slot_min, has_fp_get_p)

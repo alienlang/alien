@@ -8700,6 +8700,17 @@ func xaAirRtPalLibExitTrimRoutines() any {
 				},
 			},
 			[]any{
+				alSym("if"),
+				[]any{alSym("or"), []any{alSym("!="), []any{alSym("and"), alSym("hdr"), 4}, 0}, alSym("in_old")},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73832}},
+					0,
+					1,
+				},
+			},
+			[]any{
 				alSym("$x11"),
 				[]any{
 					alSym("or"),
@@ -8840,7 +8851,12 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					0,
 				},
 				alSym("u_los"),
-				[]any{alSym("call"), "rt_lib_tc_los_bytes", alSym("tc")},
+				[]any{
+					alSym("load"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69992}},
+					0,
+				},
 				alSym("u_ten"),
 				[]any{
 					alSym("if"),
@@ -8955,7 +8971,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					},
 				},
 			},
-			[]any{alSym("$x2"), alSym("pool_b"), 0, alSym("nf"), 8388608, alSym("nf_loc"), 8388608},
+			[]any{alSym("$x2"), alSym("pool_b"), 0, alSym("nf"), 4194304, alSym("nf_loc"), 4194304},
 		},
 		[]any{
 			alSym("if"),
@@ -9072,7 +9088,12 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					alSym("l1"),
 					[]any{alSym("tc-load"), alSym("gc-bytes-live")},
 					alSym("l2"),
-					[]any{alSym("call"), "rt_lib_tc_los_bytes", alSym("tc")},
+					[]any{
+						alSym("load"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69992}},
+						0,
+					},
 				},
 				[]any{
 					alSym("store"),
@@ -9085,6 +9106,13 @@ func xaAirRtPalLibExitTrimRoutines() any {
 						9223372036854775807,
 						[]any{alSym("+"), alSym("l1"), alSym("l2")},
 					},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73832}},
+					0,
+					0,
 				},
 			},
 		},
@@ -9211,7 +9239,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 							[]any{alSym("tc-load"), alSym("old-start")},
 						},
 						alSym("nf_loc"),
-						8388608,
+						4194304,
 					},
 					[]any{
 						alSym("impl"),

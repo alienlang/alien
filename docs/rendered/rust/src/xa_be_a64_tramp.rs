@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -220,9 +220,82 @@ pub fn xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx: Val, eb_p: Val) -> Val
             } else {
                 None
             },
-            reverse(a1)
+            xa_append_fast(reverse(a1), xa_be_a64_emit_run_trim_gc())
         )
     )
+}
+
+/// Emit AArch64 internal `rt_lib_run_trim_gc_on_tc(x0=tc) -> 0/-1`: safely runs a major GC on an idle `--lib` TC.
+// local
+fn xa_be_a64_emit_run_trim_gc() -> Val {
+    let gprs = xa_append_fast(vec![cons(29, 32), cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, None));
+    let fprs = xa_be_a64_tramp_reg_pairs(8, 15, 128, None);
+    let frame_sz = 192;
+    let a = {
+        let __th_1 = vec![vec![sym("lbl"), "rt_lib_run_trim_gc_on_tc"]];
+        let __th_2 = xa_be_a64_emit_add_off_onto(31, 31, al_wrap((0 - frame_sz)), 17, __th_1);
+        let __th_3 = xa_be_a64_tramp_save_regs(sym("x"), gprs, __th_2);
+        let __th_4 = xa_be_a64_tramp_save_regs(sym("d"), fprs, __th_3);
+        let __th_5 = cons(vec![sym("mov-rr"), 28, 0], __th_4);
+        let __th_6 = xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_5);
+        let __th_7 = xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_6);
+        let __th_8 = cons(vec![sym("movz"), 19, 7, 0], __th_7);
+        let __th_9 = cons(vec![sym("movz"), 20, 7, 0], __th_8);
+        let __th_10 = cons(vec![sym("movz"), 21, 7, 0], __th_9);
+        let __th_11 = cons(vec![sym("movz"), 22, 7, 0], __th_10);
+        let __th_12 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_11);
+        let __th_13 = cons(vec![sym("str-x"), 31, 29, 0], __th_12);
+        let __th_14 = cons(vec![sym("stur-x"), 31, 29, -8], __th_13);
+        let __th_15 = cons(vec![sym("str-x"), 31, 28, 200], __th_14);
+        let __th_16 = cons(vec![sym("str-x"), 31, 28, 224], __th_15);
+        let __th_17 = cons(vec![sym("str-x"), 31, 28, 208], __th_16);
+        let __th_18 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 63392, 17, __th_17);
+        let __th_19 = xa_be_a64_emit_store_off_onto(sym("x"), 29, 28, 344, 17, __th_18);
+        let __th_20 = cons(vec![sym("add-i"), 16, 31, 0], __th_19);
+        let __th_21 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 352, 17, __th_20);
+        let __th_22 = cons(vec![sym("adr-lbl"), 16, ".Lrt_a64_tgc_catch"], __th_21);
+        let __th_23 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 360, 17, __th_22);
+        let __th_24 = cons(vec![sym("movz"), 16, 3, 0], __th_23);
+        let __th_25 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 320, 17, __th_24);
+        let __th_26 = cons(vec![sym("movz"), 16, 1, 0], __th_25);
+        let __th_27 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_26);
+        let __th_28 = cons(vec![sym("bl"), "rt_lib_trim_gc_body"], __th_27);
+        let __th_29 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_28);
+        let __th_30 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_29);
+        let __th_31 = cons(vec![sym("str-x"), 31, 28, 200], __th_30);
+        let __th_32 = cons(vec![sym("str-x"), 31, 28, 224], __th_31);
+        let __th_33 = cons(vec![sym("str-x"), 31, 28, 208], __th_32);
+        let __th_34 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70040, 17, __th_33);
+        let __th_35 = cons(vec![sym("movz"), 0, 0, 0], __th_34);
+        let __th_36 = cons(vec![sym("b"), ".Lrt_a64_tgc_done"], __th_35);
+        let __th_37 = cons(vec![sym("lbl"), ".Lrt_a64_tgc_catch"], __th_36);
+        let __th_38 = cons(vec![sym("movz"), 19, 7, 0], __th_37);
+        let __th_39 = cons(vec![sym("movz"), 20, 7, 0], __th_38);
+        let __th_40 = cons(vec![sym("movz"), 21, 7, 0], __th_39);
+        let __th_41 = cons(vec![sym("movz"), 22, 7, 0], __th_40);
+        let __th_42 = xa_be_a64_emit_load_off_onto(sym("x"), 29, 28, 344, 17, __th_41);
+        let __th_43 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 352, 17, __th_42);
+        let __th_44 = cons(vec![sym("add-i"), 31, 16, 0], __th_43);
+        let __th_45 = cons(vec![sym("bl"), "rt_ffi_set_last_err_val"], __th_44);
+        let __th_46 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 73808, 17, __th_45);
+        let __th_47 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 504, 17, __th_46);
+        let __th_48 = cons(vec![sym("str-x"), 31, 28, 208], __th_47);
+        let __th_49 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 63392, 17, __th_48);
+        let __th_50 = cons(vec![sym("str-x"), 31, 28, 200], __th_49);
+        let __th_51 = cons(vec![sym("str-x"), 31, 28, 224], __th_50);
+        let __th_52 = cons(vec![sym("movz"), 16, 3, 0], __th_51);
+        let __th_53 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 320, 17, __th_52);
+        let __th_54 = xa_be_a64_emit_store_off_onto(sym("x"), 27, 28, 70016, 17, __th_53);
+        let __th_55 = xa_be_a64_emit_store_off_onto(sym("x"), 26, 28, 70024, 17, __th_54);
+        let __th_56 = xa_be_a64_emit_store_off_onto(sym("x"), 31, 28, 70040, 17, __th_55);
+        let __th_57 = cons(vec![sym("movn"), 0, 0, 0], __th_56);
+        let __th_58 = cons(vec![sym("lbl"), ".Lrt_a64_tgc_done"], __th_57);
+        let __th_59 = xa_be_a64_tramp_load_regs(sym("d"), fprs, __th_58);
+        let __th_60 = xa_be_a64_tramp_load_regs(sym("x"), gprs, __th_59);
+        let __th_61 = xa_be_a64_emit_add_off_onto(31, 31, frame_sz, 17, __th_60);
+        cons(vec![sym("ret")], __th_61)
+    };
+    reverse(a)
 }
 
 /// Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
@@ -514,6 +587,50 @@ pub fn xa_be_a64_compile_fns_packed_loop_nhr(funcs: Val, fn_lbl_map: Val, data_m
     }
 }
 
+/// Stream a list of AArch64 function IRs into packed stream `sst`.
+// local
+fn xa_be_a64_stream_irs_loop(irs: Val, sst: Val) -> Val {
+    if irs.is_none() {
+        sst
+    } else {
+        xa_be_a64_stream_irs_loop(tail(irs), xa_be_a64_stream_add_fn_ir(head(irs), 0, sst))
+    }
+}
+
+/// Compile `funcs` to IRs under `-Os` (collecting ISR labels), outline repeated epilogues, and stream into `sst`.
+// local
+fn xa_be_a64_compile_fns_os_ir_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target: Val, sv_m: Val, nhr: Val, irs_acc: Val, isr_m: Val) -> Val {
+    if funcs.is_none() {
+        xa_air_ok(vec![reverse(irs_acc), cmod, isr_m])
+    } else {
+        let fn_ = head(funcs);
+        let res = xa_be_a64_compile_fn_with_tgt_sv_nhr(
+            fn_,
+            fn_lbl_map,
+            data_map,
+            cmod,
+            fast_ra_p,
+            check_p,
+            target,
+            sv_m,
+            nhr
+        );
+        if al_truthy(&(xa_air_err_p(res))) {
+            res
+        } else {
+            let pl = tail(res);
+            let cmod1 = nth(1, pl);
+            let fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, pl), cmod1, cmod);
+            let isr1 = if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "isr"))) {
+                map_put(isr_m, xa_be_a64_fn_lbl(xa_air_fn_name(fn_), fn_lbl_map), true)
+            } else {
+                isr_m
+            };
+            xa_be_a64_compile_fns_os_ir_loop(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, target, sv_m, nhr, cons(fn_ir, irs_acc), isr1)
+        }
+    }
+}
+
 /// Worker entry point compiling and stream-assembling a chunk of functions into a packed code chunk.
 pub fn xa_be_a64_par_compile_packed_chunk(task: Val) -> Val {
     let base_id = nth(0, task);
@@ -526,7 +643,24 @@ pub fn xa_be_a64_par_compile_packed_chunk(task: Val) -> Val {
     let sv_m = (if (xa_list_len(task) > 7) { nth(7, task) } else { None });
     let nhr = (if (xa_list_len(task) > 8) { nth(8, task) } else { None });
     let m0 = xa_be_a64_cmod_chunk_init(cmod, base_id);
-    xa_be_a64_compile_fns_packed_loop_nhr(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
+    if (al_truthy(&(xa_cmod_opt_size_p(m0))) &&
+        xa_cmod_xcmdbg(m0).is_none() &&
+        pairp(chunk_funcs) &&
+        al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(chunk_funcs)), "opt-size")))) {
+        let r = xa_be_a64_compile_fns_os_ir_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), sv_m, nhr, None, HashMap::new());
+        if al_truthy(&(xa_air_err_p(r))) {
+            r
+        } else {
+            let pl = tail(r);
+            let pfx = concat("__xa_a64_epi_w", concat(base_id.to_string(), "_"));
+            let ep = xa_be_a64_outline_epilogues_pair(nth(0, pl), None, nth(2, pl), pfx);
+            let sst1 = xa_be_a64_stream_irs_loop(nth(0, ep), xa_be_a64_stream_new(0, None));
+            let sst2 = (if (nth(2, ep)).is_none() { sst1 } else { xa_be_a64_stream_add_fn_ir(nth(2, ep), 0, sst1) });
+            xa_air_ok(vec![xa_be_a64_stream_finish_chunk(sst2), nth(1, pl)])
+        }
+    } else {
+        xa_be_a64_compile_fns_packed_loop_nhr(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
+    }
 }
 
 /// Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
@@ -566,7 +700,26 @@ pub fn xa_be_a64_compile_mod_packed_par_nhr(funcs: Val, fn_lbl_map: Val, data_ma
     let nfuncs = xa_list_len(funcs);
     let sv_m = xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map);
     if ((nfuncs < 32) || (!xa_cmod_sandbox_p(cmod).is_none())) {
-        let r = xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr);
+        let r = if (al_truthy(&(xa_cmod_opt_size_p(cmod))) &&
+                xa_cmod_xcmdbg(cmod).is_none() &&
+                pairp(funcs) &&
+                al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "opt-size")))) {
+            {
+                let r0 = xa_be_a64_compile_fns_os_ir_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), sv_m, nhr, None, HashMap::new());
+                if al_truthy(&(xa_air_err_p(r0))) {
+                    r0
+                } else {
+                    let pl = tail(r0);
+                    let pfx = concat("__xa_a64_epi_", concat(xa_be_a64_fn_lbl(xa_air_fn_name(head(funcs)), fn_lbl_map), "_"));
+                    let ep = xa_be_a64_outline_epilogues_pair(nth(0, pl), None, nth(2, pl), pfx);
+                    let sst1 = xa_be_a64_stream_irs_loop(nth(0, ep), xa_be_a64_stream_new(0, None));
+                    let sst2 = (if (nth(2, ep)).is_none() { sst1 } else { xa_be_a64_stream_add_fn_ir(nth(2, ep), 0, sst1) });
+                    xa_air_ok(vec![xa_be_a64_stream_finish_chunk(sst2), nth(1, pl)])
+                }
+            }
+        } else {
+            xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
+        };
         if al_truthy(&(xa_air_err_p(r))) {
             r
         } else {
@@ -1040,7 +1193,19 @@ pub fn xa_be_a64_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, funs: Val, t
             let payload = tail(res);
             let new_mod = nth(1, payload);
             let fn_ir = xa_be_a64_qs_guard_fn_ir(nth(0, payload), new_mod, mod_);
-            let nsst = xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst);
+            let nsst = if (pairp(sst) && al_eq(head(sst), sym("epi-buf"))) {
+                vec![
+                    sym("epi-buf"),
+                    cons(fn_ir, nth(1, sst)),
+                    if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(afn4), "isr"))) {
+                        map_put(nth(2, sst), xa_be_a64_fn_lbl(xa_air_fn_name(afn4), fn_lbl_map), true)
+                    } else {
+                        nth(2, sst)
+                    }
+                ]
+            } else {
+                xa_be_a64_stream_add_fn_ir(fn_ir, 0, sst)
+            };
             xa_be_a64_par_fused_chunk_loop(tail(hfuncs), data_kinds, funs, top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, xa_be_a64_cmod_reset_code(new_mod), nsst, target, jit1, nb_seen, nb_acc, head(rr), tail(rr))
         }
     }
@@ -1078,9 +1243,26 @@ pub fn xa_be_a64_par_fused_chunk(task: Val) -> Val {
         );
         let bclo_tbl = xa_air_rt_bclo_table();
         let target = xa_air_ra_target_a64();
-        let res = xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, xa_cmod_xcmfuns(m0), top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, m0, xa_be_a64_stream_new(0, None), target, None, HashMap::new(), None, HashMap::new(), None);
+        let os_p = (if al_truthy(&(xa_cmod_opt_size_p(m0))) { xa_cmod_xcmdbg(m0).is_none() } else { None });
+        let res = xa_be_a64_par_fused_chunk_loop(hfuncs, data_kinds, xa_cmod_xcmfuns(m0), top_fn, prof, sv_m, fn_lbl_map, data_map, bclo_tbl, m0, if al_truthy(&(os_p)) {
+            vec![sym("epi-buf"), None, HashMap::new()]
+        } else {
+            xa_be_a64_stream_new(0, None)
+        }, target, None, HashMap::new(), None, HashMap::new(), None);
         let mf = nth(0, res);
-        let csst = nth(1, res);
+        let csst = if al_truthy(&(os_p)) {
+            {
+                let ep = xa_be_a64_outline_epilogues_pair(reverse(nth(1, nth(1, res))), None, nth(2, nth(1, res)), concat("__xa_a64_epi_c", concat(k.to_string(), "_")));
+                let s1 = xa_be_a64_stream_irs_loop(nth(0, ep), xa_be_a64_stream_new(0, None));
+                if (nth(2, ep)).is_none() {
+                    s1
+                } else {
+                    xa_be_a64_stream_add_fn_ir(nth(2, ep), 0, s1)
+                }
+            }
+        } else {
+            nth(1, res)
+        };
         let jit0 = nth(2, res);
         let bseen0 = nth(3, res);
         let bacc0 = nth(4, res);
@@ -1182,5 +1364,441 @@ pub fn xa_be_a64_compile_mod_full_opts(air_l_mod: Val, fn_lbl_map: Val, cmod: Va
 /// Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.
 pub fn xa_be_a64_compile_mod_opts(air_l_mod: Val, fn_lbl_map: Val, cmod: Val, fast_ra_p: Val, allow_priv_p: Val) -> Val {
     xa_be_a64_compile_mod_full_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, allow_priv_p, true, true)
+}
+
+/// True when `ins` is a position-independent callee-saved restore, frame teardown, or MV-clear safe to outline before `ret`.
+// local
+fn xa_be_a64_epi_ins1_ok_p(ins: Val) -> Val {
+    let op = head(ins);
+    let __xar_case_k = op;
+    if __xar_case_k == sym("str-x") {
+        ((nth(1, ins) == 31) && ((nth(2, ins) == 28) && (nth(3, ins) == 224)))
+    } else if __xar_case_k == sym("mov-rr") {
+        ((nth(1, ins) == 31) && (nth(2, ins) == 29))
+    } else if __xar_case_k == sym("add-i") || __xar_case_k == sym("add-i12") {
+        ((nth(1, ins) == 31) && (nth(2, ins) == 31))
+    } else if __xar_case_k == sym("ldp-post") {
+        let r1 = nth(1, ins);
+        let r2 = nth(2, ins);
+        ((nth(3, ins) == 31) && ((r1 >= 19) && ((r1 <= 30) && ((r2 >= 19) && (r2 <= 30)))))
+    } else if __xar_case_k == sym("ldp-off") {
+        let r1 = nth(1, ins);
+        let r2 = nth(2, ins);
+        let b = nth(3, ins);
+        (((b == 29) || (b == 31)) && ((r1 >= 19) && ((r1 <= 30) && ((r2 >= 19) && (r2 <= 30)))))
+    } else if __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-x") {
+        let r = nth(1, ins);
+        let b = nth(2, ins);
+        (((b == 29) || (b == 31)) && ((r >= 19) && (r <= 30)))
+    } else if __xar_case_k == sym("ldp-d-off") {
+        let d1 = nth(1, ins);
+        let d2 = nth(2, ins);
+        let b = nth(3, ins);
+        (((b == 29) || (b == 31)) && ((d1 >= 8) && ((d1 <= 15) && ((d2 >= 8) && (d2 <= 15)))))
+    } else if __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldr-d") {
+        let d = nth(1, ins);
+        let b = nth(2, ins);
+        (((b == 29) || (b == 31)) && ((d >= 8) && (d <= 15)))
+    } else {
+        None
+    }
+}
+
+/// True when `(ins1, ins2)` is an atomic 2-instruction deep-frame callee-saved restore (`sub-i/sub-i12 + ldr/ldur`).
+// local
+fn xa_be_a64_epi_pair_ok_p(ins1: Val, ins2: Val) -> Val {
+    let op1 = head(ins1);
+    let op2 = head(ins2);
+    if (al_eq(op1, sym("sub-i")) || al_eq(op1, sym("sub-i12"))) {
+        if (nth(2, ins1) == 29) {
+            {
+                let r = nth(1, ins1);
+                (
+                    (
+                        (r >= 19) &&
+                        (
+                            (r <= 28) &&
+                            (
+                                (al_eq(op2, sym("ldr-x")) || al_eq(op2, sym("ldur-x"))) &&
+                                ((nth(1, ins2) == r) && (nth(2, ins2) == r))
+                            )
+                        )
+                    ) ||
+                    (
+                        (r == 17) &&
+                        (
+                            (al_eq(op2, sym("ldr-d")) || al_eq(op2, sym("ldur-d"))) &&
+                            ((nth(1, ins2) >= 8) && ((nth(1, ins2) <= 15) && (nth(2, ins2) == 17)))
+                        )
+                    )
+                )
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Flatten a forward list of `(ins-len . ins-list)` epilogue units into a plain instruction list.
+// local
+fn xa_be_a64_epi_flat_units(us: Val, acc: Val) -> Val {
+    if us.is_none() {
+        reverse(acc)
+    } else {
+        xa_be_a64_epi_flat_units(tail(us), xa_rev_prepend(tail(head(us)), acc))
+    }
+}
+
+/// Push reversed units `urev` verbatim onto reversed IR accumulator `acc`.
+// local
+fn xa_be_a64_epi_flush_rev(urev: Val, acc: Val) -> Val {
+    if urev.is_none() {
+        acc
+    } else {
+        xa_be_a64_epi_flush_rev(tail(urev), xa_rev_prepend(tail(head(urev)), acc))
+    }
+}
+
+/// First label string of function IR `ir`, or `""` if none.
+// local
+fn xa_be_a64_epi_fn_lbl(ir: Val) -> Val {
+    if (pairp(ir) && al_eq(head(head(ir)), sym("lbl")) && stringp(nth(1, head(ir)))) {
+        nth(1, head(ir))
+    } else {
+        ""
+    }
+}
+
+/// Trim reversed epilogue unit list `urev` (instruction count `ilen`) to keep at most `cap` (24) trailing instructions,
+/// returning `(cons trimmed-urev trimmed-ilen)` so per-`ret` suffix hashing and lookup stay strictly O(1).
+// local
+fn xa_be_a64_epi_trim_rev(urev: Val, cap: Val, acc: Val, tot: Val) -> Val {
+    if (urev.is_none() || (al_wrap((tot + head(head(urev)))) > cap)) {
+        cons(reverse(acc), tot)
+    } else {
+        let u = head(urev);
+        xa_be_a64_epi_trim_rev(tail(urev), cap, cons(u, acc), al_wrap((tot + head(u))))
+    }
+}
+
+/// Split reversed epilogue unit list `urev` into `(cons keep-rev flush-fwd)` keeping at most `cap` trailing instructions
+/// (flush-fwd contains any older overflow units in forward order so `rw-ir` preserves them verbatim).
+// local
+fn xa_be_a64_epi_split_rev(urev: Val, cap: Val, keep: Val, tot: Val) -> Val {
+    if (urev.is_none() || (al_wrap((tot + head(head(urev)))) > cap)) {
+        cons(reverse(keep), reverse(urev))
+    } else {
+        let u = head(urev);
+        xa_be_a64_epi_split_rev(tail(urev), cap, cons(u, keep), al_wrap((tot + head(u))))
+    }
+}
+
+/// Scan one function IR for epilogue sites (`3 <= len <= 24`), returning `(list full-cnt full-ord sites tot-ins)`.
+// local
+fn xa_be_a64_epi_scan_ir(xs: Val, urev: Val, ilen: Val, fcnt: Val, ford: Val, sites: Val, tot: Val) -> Val {
+    if xs.is_none() {
+        vec![fcnt, ford, sites, tot]
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if (al_eq(head(ins), sym("ret")) && (ilen >= 2)) {
+            let tr = (if (ilen > 23) { xa_be_a64_epi_trim_rev(urev, 23, None, 0) } else { cons(urev, ilen) });
+            let units = reverse(cons(cons(1, vec![ins]), head(tr)));
+            let seq = xa_be_a64_epi_flat_units(units, None);
+            let c0 = fcnt.get(seq);
+            let fc1 = map_put(fcnt, seq, (if c0.is_none() { 1 } else { al_wrap((c0 + 1)) }));
+            let fo1 = (if c0.is_none() { cons(seq, ford) } else { ford });
+            xa_be_a64_epi_scan_ir(r1, None, 0, fc1, fo1, cons(cons(al_wrap((tail(tr) + 1)), units), sites), al_wrap((tot + 1)))
+        } else if (pairp(r1) && al_truthy(&(xa_be_a64_epi_pair_ok_p(ins, head(r1))))) {
+            xa_be_a64_epi_scan_ir(tail(r1), cons(cons(2, vec![ins, head(r1)]), urev), al_wrap((ilen + 2)), fcnt, ford, sites, al_wrap((tot + 2)))
+        } else if al_truthy(&(xa_be_a64_epi_ins1_ok_p(ins))) {
+            xa_be_a64_epi_scan_ir(r1, cons(cons(1, vec![ins]), urev), al_wrap((ilen + 1)), fcnt, ford, sites, al_wrap((tot + 1)))
+        } else {
+            xa_be_a64_epi_scan_ir(r1, None, 0, fcnt, ford, sites, al_wrap((tot + 1)))
+        }
+    }
+}
+
+/// Scan all IR lists in `irs`, counting ALL functions' instructions in `tot-ins` (including skipped functions so
+/// `+-128 MiB` branch reachability accounts for skipped text), and collecting sites only from non-skipped functions.
+// local
+fn xa_be_a64_epi_scan_irs(irs: Val, skip_m: Val, fcnt: Val, ford: Val, sites: Val, tot: Val) -> Val {
+    if irs.is_none() {
+        vec![fcnt, ford, sites, tot]
+    } else {
+        let ir = head(irs);
+        if ((!skip_m.is_none()) && skip_m.contains_key(xa_be_a64_epi_fn_lbl(ir))) {
+            xa_be_a64_epi_scan_irs(tail(irs), skip_m, fcnt, ford, sites, al_wrap((tot + xa_list_len(ir))))
+        } else {
+            let r = xa_be_a64_epi_scan_ir(ir, None, 0, fcnt, ford, sites, tot);
+            xa_be_a64_epi_scan_irs(tail(irs), skip_m, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+        }
+    }
+}
+
+/// Find the longest suffix of `units` (total instruction count `rem`) with length `>= 3` whose flat sequence is in `m`;
+/// returns `(cons prefix-insns-rev value)` or nil.
+// local
+fn xa_be_a64_epi_match_longest(units: Val, rem: Val, m: Val, pfx_rev: Val) -> Val {
+    if (rem < 3) {
+        None
+    } else {
+        let seq = xa_be_a64_epi_flat_units(units, None);
+        let hit = m.get(seq);
+        if (!hit.is_none()) {
+            cons(pfx_rev, hit)
+        } else {
+            let u0 = head(units);
+            xa_be_a64_epi_match_longest(tail(units), al_wrap((rem - head(u0))), m, xa_rev_prepend(tail(u0), pfx_rev))
+        }
+    }
+}
+
+/// Record proper suffixes (`len >= 3`) of `units` (total `rem`) into `(cons suf-cnt suf-ord)`.
+// local
+fn xa_be_a64_epi_add_sufs(units: Val, rem: Val, scnt: Val, sord: Val) -> Val {
+    if (rem < 3) {
+        cons(scnt, sord)
+    } else {
+        let seq = xa_be_a64_epi_flat_units(units, None);
+        let c0 = scnt.get(seq);
+        let sc1 = map_put(scnt, seq, (if c0.is_none() { 1 } else { al_wrap((c0 + 1)) }));
+        let so1 = (if c0.is_none() { cons(seq, sord) } else { sord });
+        xa_be_a64_epi_add_sufs(tail(units), al_wrap((rem - head(head(units)))), sc1, so1)
+    }
+}
+
+/// Collect proper-suffix counts across sites not already covered by `chosen-m`.
+// local
+fn xa_be_a64_epi_count_rem_sufs(sites: Val, chosen_m: Val, scnt: Val, sord: Val, rem_acc: Val) -> Val {
+    if sites.is_none() {
+        vec![scnt, sord, rem_acc]
+    } else {
+        let st = head(sites);
+        let len_2 = head(st);
+        let us = tail(st);
+        if (!((xa_be_a64_epi_match_longest(us, len_2, chosen_m, None)).is_none())) {
+            xa_be_a64_epi_count_rem_sufs(tail(sites), chosen_m, scnt, sord, rem_acc)
+        } else {
+            let u0 = head(us);
+            let sr = xa_be_a64_epi_add_sufs(tail(us), al_wrap((len_2 - head(u0))), scnt, sord);
+            xa_be_a64_epi_count_rem_sufs(tail(sites), chosen_m, head(sr), tail(sr), cons(st, rem_acc))
+        }
+    }
+}
+
+/// Tally actual longest-match hits across `rem-sites` against `cand-m`.
+// local
+fn xa_be_a64_epi_tally_hits(rem_sites: Val, cand_m: Val, hcnt: Val) -> Val {
+    if rem_sites.is_none() {
+        hcnt
+    } else {
+        let st = head(rem_sites);
+        let hit = xa_be_a64_epi_match_longest(tail(st), head(st), cand_m, None);
+        if hit.is_none() {
+            xa_be_a64_epi_tally_hits(tail(rem_sites), cand_m, hcnt)
+        } else {
+            let k = tail(hit);
+            let c0 = hcnt.get(k);
+            xa_be_a64_epi_tally_hits(tail(rem_sites), cand_m, map_put(hcnt, k, (if c0.is_none() { 1 } else { al_wrap((c0 + 1)) })))
+        }
+    }
+}
+
+/// Promote sequences in `ord` with count `>= 3` in `cnt-m` into `chosen-m` and `helpers-rev`.
+// local
+fn xa_be_a64_epi_promote(ord: Val, cnt_m: Val, pfx: Val, idx: Val, chosen_m: Val, helpers_rev: Val) -> Val {
+    if ord.is_none() {
+        vec![idx, chosen_m, helpers_rev]
+    } else {
+        let seq = head(ord);
+        let c = cnt_m.get(seq);
+        if ((!c.is_none()) && (c >= 3) && (!chosen_m.contains_key(seq))) {
+            let lbl = concat(pfx, idx.to_string());
+            xa_be_a64_epi_promote(tail(ord), cnt_m, pfx, al_wrap((idx + 1)), map_put(chosen_m, seq, lbl), cons(cons(lbl, seq), helpers_rev))
+        } else {
+            xa_be_a64_epi_promote(tail(ord), cnt_m, pfx, idx, chosen_m, helpers_rev)
+        }
+    }
+}
+
+/// Build candidate set mapping every sequence in `ord` with `(get scnt seq) >= 3` to itself.
+// local
+fn xa_be_a64_epi_cand_set(ord: Val, scnt: Val, cm: Val) -> Val {
+    if ord.is_none() {
+        cm
+    } else {
+        let seq = head(ord);
+        let c = scnt.get(seq);
+        xa_be_a64_epi_cand_set(tail(ord), scnt, (if ((!c.is_none()) && (c >= 3)) { map_put(cm, seq, seq) } else { cm }))
+    }
+}
+
+/// Rewrite one function IR replacing each matched return-epilogue suffix (`<= 24` insns) with `(b __xa_a64_epi_N)`.
+// local
+fn xa_be_a64_epi_rw_ir(xs: Val, urev: Val, ilen: Val, chosen_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(xa_be_a64_epi_flush_rev(reverse(urev), acc))
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if (al_eq(head(ins), sym("ret")) && (ilen >= 2)) {
+            let sp = (if (ilen > 23) { xa_be_a64_epi_split_rev(urev, 23, None, 0) } else { cons(urev, None) });
+            let acc0 = (if tail(sp).is_none() { acc } else { xa_be_a64_epi_flush_rev(tail(sp), acc) });
+            let keep_rev = head(sp);
+            let keep_len = (if (ilen > 23) { tail(xa_be_a64_epi_trim_rev(urev, 23, None, 0)) } else { ilen });
+            let units = reverse(cons(cons(1, vec![ins]), keep_rev));
+            let hit = xa_be_a64_epi_match_longest(units, al_wrap((keep_len + 1)), chosen_m, None);
+            if hit.is_none() {
+                xa_be_a64_epi_rw_ir(r1, None, 0, chosen_m, cons(ins, xa_be_a64_epi_flush_rev(reverse(keep_rev), acc0)))
+            } else {
+                xa_be_a64_epi_rw_ir(r1, None, 0, chosen_m, cons(vec![sym("b"), tail(hit)], xa_append_fast(head(hit), acc0)))
+            }
+        } else if (pairp(r1) && al_truthy(&(xa_be_a64_epi_pair_ok_p(ins, head(r1))))) {
+            xa_be_a64_epi_rw_ir(tail(r1), cons(cons(2, vec![ins, head(r1)]), urev), al_wrap((ilen + 2)), chosen_m, acc)
+        } else if al_truthy(&(xa_be_a64_epi_ins1_ok_p(ins))) {
+            xa_be_a64_epi_rw_ir(r1, cons(cons(1, vec![ins]), urev), al_wrap((ilen + 1)), chosen_m, acc)
+        } else {
+            xa_be_a64_epi_rw_ir(r1, None, 0, chosen_m, cons(ins, xa_be_a64_epi_flush_rev(reverse(urev), acc)))
+        }
+    }
+}
+
+/// Rewrite all non-skipped function IR lists in `irs` using `chosen-m`.
+// local
+fn xa_be_a64_epi_rw_irs(irs: Val, skip_m: Val, chosen_m: Val, acc: Val) -> Val {
+    if irs.is_none() {
+        reverse(acc)
+    } else {
+        let ir = head(irs);
+        xa_be_a64_epi_rw_irs(tail(irs), skip_m, chosen_m, cons(
+            if ((!skip_m.is_none()) && skip_m.contains_key(xa_be_a64_epi_fn_lbl(ir))) {
+                ir
+            } else {
+                xa_be_a64_epi_rw_ir(ir, None, 0, chosen_m, None)
+            },
+            acc
+        ))
+    }
+}
+
+/// Emit flat shared helper IR list `(lbl __xa_a64_epi_N) ... (ret)` from `(reverse helpers-rev)`.
+// local
+fn xa_be_a64_epi_emit_helpers(hs: Val, acc: Val) -> Val {
+    if hs.is_none() {
+        reverse(acc)
+    } else {
+        let h = head(hs);
+        xa_be_a64_epi_emit_helpers(tail(hs), xa_rev_prepend(tail(h), cons(vec![sym("lbl"), head(h)], acc)))
+    }
+}
+
+/// Outline repeated AArch64 `-Os` return-epilogue sequences (`len >= 3`, `count >= 3`) across two IR list groups
+/// `(irs-a, irs-b)`, skipping any function whose entry label is in `skip-m`; returns `(list irs-a2 irs-b2 helper-ir)`.
+pub fn xa_be_a64_outline_epilogues_pair(irs_a: Val, irs_b: Val, skip_m: Val, pfx: Val) -> Val {
+    let sa = xa_be_a64_epi_scan_irs(irs_a, skip_m, HashMap::new(), None, None, 0);
+    let sb = xa_be_a64_epi_scan_irs(irs_b, skip_m, nth(0, sa), nth(1, sa), nth(2, sa), nth(3, sa));
+    if ((nth(3, sb) >= 8388608) || (nth(2, sb)).is_none()) {
+        vec![irs_a, irs_b, None]
+    } else {
+        let p1 = xa_be_a64_epi_promote(reverse(nth(1, sb)), nth(0, sb), pfx, 0, HashMap::new(), None);
+        let rs = xa_be_a64_epi_count_rem_sufs(nth(2, sb), nth(1, p1), HashMap::new(), None, None);
+        let sord = reverse(nth(1, rs));
+        let cand_m = xa_be_a64_epi_cand_set(sord, nth(0, rs), HashMap::new());
+        let hcnt = if (cand_m.len() == 0) {
+            HashMap::new()
+        } else {
+            xa_be_a64_epi_tally_hits(nth(2, rs), cand_m, HashMap::new())
+        };
+        let p2 = xa_be_a64_epi_promote(sord, hcnt, pfx, nth(0, p1), nth(1, p1), nth(2, p1));
+        let chosen_m = nth(1, p2);
+        let helpers = reverse(nth(2, p2));
+        if helpers.is_none() {
+            vec![irs_a, irs_b, None]
+        } else {
+            vec![
+                xa_be_a64_epi_rw_irs(irs_a, skip_m, chosen_m, None),
+                xa_be_a64_epi_rw_irs(irs_b, skip_m, chosen_m, None),
+                xa_be_a64_epi_emit_helpers(helpers, None)
+            ]
+        }
+    }
+}
+
+/// Collect label set of functions carrying `"isr"` attribute so epilogue outlining never alters ISR frames.
+pub fn xa_be_a64_epi_isr_lbls(funcs: Val, fn_lbl_map: Val, m: Val) -> Val {
+    if funcs.is_none() {
+        m
+    } else {
+        let fn_ = head(funcs);
+        xa_be_a64_epi_isr_lbls(tail(funcs), fn_lbl_map, if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "isr"))) {
+            map_put(m, xa_be_a64_fn_lbl(xa_air_fn_name(fn_), fn_lbl_map), true)
+        } else {
+            m
+        })
+    }
+}
+
+/// Provide local AArch64 JIT fallback stubs for Wave S7 traps missing from an older Stage-0 host's `rt_jit_symtab`.
+pub fn xa_be_a64_jit_boot_trap_patch(code_forms: Val, udata: Val, ext_tbl: Val) -> Val {
+    let m_val = (!ext_tbl.contains_key("rt_err_val"));
+    let m_ma = (!ext_tbl.contains_key("rt_err_match_arity"));
+    let m_mf = (!ext_tbl.contains_key("rt_err_match_fail"));
+    if (!(al_truthy(&(m_val)) || al_truthy(&(m_ma)) || al_truthy(&(m_mf)))) {
+        cons(code_forms, udata)
+    } else {
+        let s_val = if al_truthy(&(m_val)) {
+            vec![
+                vec![sym("lbl"), "rt_err_val"],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("str-x"), 0, 31, 0],
+                vec![sym("movz"), 0, 1, 0],
+                vec![sym("add-i"), 1, 31, 0],
+                vec![sym("bl"), "rt_b_error"],
+                vec![sym("brk"), 0]
+            ]
+        } else {
+            None
+        };
+        let s_ma = if al_truthy(&(m_ma)) {
+            vec![
+                vec![sym("lbl"), "rt_err_match_arity"],
+                vec![sym("adr-lbl"), 0, ".Ljb_ma"],
+                vec![sym("add-i"), 0, 0, 2],
+                vec![sym("b"), "rt_fatal_str"]
+            ]
+        } else {
+            None
+        };
+        let s_mf = if al_truthy(&(m_mf)) {
+            vec![
+                vec![sym("lbl"), "rt_err_match_fail"],
+                vec![sym("adr-lbl"), 0, ".Ljb_mf"],
+                vec![sym("add-i"), 0, 0, 2],
+                vec![sym("b"), "rt_fatal_str"]
+            ]
+        } else {
+            None
+        };
+        let d_ma = if al_truthy(&(m_ma)) {
+            xa_be_a64_x86data_to_a64_loop(
+                xa_be_x64_jit_boot_str_ir(".Ljb_ma", "Match error: corrupted ADT arity"),
+                None
+            )
+        } else {
+            None
+        };
+        let d_mf = if al_truthy(&(m_mf)) {
+            xa_be_a64_x86data_to_a64_loop(xa_be_x64_jit_boot_str_ir(".Ljb_mf", "Match failure"), None)
+        } else {
+            None
+        };
+        cons(
+            xa_append_fast(code_forms, xa_append_fast(s_val, xa_append_fast(s_ma, s_mf))),
+            xa_append_fast(udata, xa_append_fast(d_ma, d_mf))
+        )
+    }
 }
 

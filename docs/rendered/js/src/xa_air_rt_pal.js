@@ -6940,6 +6940,11 @@ function xaAirRtPalLibExitTrimRoutines() {
         ]
       ],
       [
+        sym("if"),
+        [sym("or"), [sym("!="), [sym("and"), sym("hdr"), 4n], 0n], sym("in_old")],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73832n]], 0n, 1n]
+      ],
+      [
         sym("$x11"),
         [
           sym("or"),
@@ -7041,7 +7046,7 @@ function xaAirRtPalLibExitTrimRoutines() {
             0n
           ],
           sym("u_los"),
-          [sym("call"), "rt_lib_tc_los_bytes", sym("tc")],
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992n]], 0n],
           sym("u_ten"),
           [
             sym("if"),
@@ -7125,7 +7130,7 @@ function xaAirRtPalLibExitTrimRoutines() {
             [sym("or"), [sym("u>"), sym("u_nur"), sym("thr")], [sym("u>"), sym("delta_ten"), sym("thr")]]
           ]
         ],
-        [sym("$x2"), sym("pool_b"), 0n, sym("nf"), 8388608n, sym("nf_loc"), 8388608n]
+        [sym("$x2"), sym("pool_b"), 0n, sym("nf"), 4194304n, sym("nf_loc"), 4194304n]
       ],
       [
         sym("if"),
@@ -7211,7 +7216,7 @@ function xaAirRtPalLibExitTrimRoutines() {
             sym("l1"),
             [sym("tc-load"), sym("gc-bytes-live")],
             sym("l2"),
-            [sym("call"), "rt_lib_tc_los_bytes", sym("tc")]
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992n]], 0n]
           ],
           [
             sym("store"),
@@ -7224,7 +7229,8 @@ function xaAirRtPalLibExitTrimRoutines() {
               9223372036854775807n,
               [sym("+"), sym("l1"), sym("l2")]
             ]
-          ]
+          ],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73832n]], 0n, 0n]
         ]
       ],
       [
@@ -7321,7 +7327,7 @@ function xaAirRtPalLibExitTrimRoutines() {
             sym("u_old"),
             [sym("-"), [sym("tc-load"), sym("old-bump")], [sym("tc-load"), sym("old-start")]],
             sym("nf_loc"),
-            8388608n
+            4194304n
           ],
           [
             sym("impl"),

@@ -1859,7 +1859,6 @@ func xaBeA64PeepCtopStoreP(ins any) any {
 }
 
 // True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
-// local
 func xaBeA64PeepHasCatchTopP(xs any) any {
 	if (xs == nil) {
 		return nil
@@ -5574,6 +5573,9 @@ func xaBeA64PeepNoreturnTrapP(lbl any) any {
 		(alEqual(lbl, "rt_sb_stack_err") ||
 			alEqual(lbl, "rt_sandbox_fuel_err") ||
 			alEqual(lbl, "rt_err_type") ||
+			alEqual(lbl, "rt_err_match_arity") ||
+			alEqual(lbl, "rt_err_match_fail") ||
+			alEqual(lbl, "rt_err_val") ||
 			alEqual(lbl, "rt_err_pair") ||
 			alEqual(lbl, "rt_err_not_num") ||
 			alEqual(lbl, "rt_err_i64_val") ||

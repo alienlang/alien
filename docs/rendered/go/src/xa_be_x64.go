@@ -1181,7 +1181,12 @@ func xaBeX64TermStageNeed(term any) any {
 			}
 		} else if alEqual(op, "trap") {
 			if (pairp(args) && alEqual(alStr(xaAirVOpArg1(alHead(args))), "user")) {
-				return xaBeX64Max2(0, alWrap((xaListLen(args) - 1)))
+				na := alWrap((xaListLen(args) - 1))
+				if (na == 1) {
+					return 0
+				} else {
+					return xaBeX64Max2(0, na)
+				}
 			} else {
 				return 0
 			}

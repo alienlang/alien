@@ -189,7 +189,14 @@ def xa_be_wasm_data_const(lbl, boxed, fx, mc, acc):
     dm = fx.get("dm")
     entry = (None if (dm is None) else dm.get(lbl))
     if (entry is None):
-        raise RuntimeError(("unsupported on wasm32: unresolved AIR data label " + str(lbl)))
+        if al_equal(lbl, "rt_d_msg_match_arity"):
+            return xa_be_wasm_str_const("Match error: corrupted ADT arity", mc, acc)
+        elif al_equal(lbl, "rt_d_msg_match_fail"):
+            return xa_be_wasm_str_const("Match failure", mc, acc)
+        elif al_equal(lbl, "rt_d_msg_type"):
+            return xa_be_wasm_str_const("Runtime type error\n", mc, acc)
+        else:
+            raise RuntimeError(("unsupported on wasm32: unresolved AIR data label " + str(lbl)))
     else:
         kind = nth(0, entry)
         payload = nth(1, entry)
@@ -3648,7 +3655,7 @@ def xa_be_wasm_pcp_sink_set(p_rev, after, np, gcnt, stub_m, acc):
 
 # Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 # local
-def xa_be_wasm_pcp_ext_pass(xs, np, gcnt, stub_m, cstk, acc, chg):
+def xa_be_wasm_pcp_ext_pass(xs, np, gcnt, stub_m, compact_p, cstk, acc, chg):
     if (xs is None):
         return cons(acc, chg)
     else:
@@ -3665,11 +3672,11 @@ def xa_be_wasm_pcp_ext_pass(xs, np, gcnt, stub_m, cstk, acc, chg):
                     )
                 ) if al_num_eq(op, 32) else None)))
                 if (not (m is None)):
-                    return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), True)
+                    return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, compact_p, cstk, tail(m), True)
                 else:
-                    return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(x, acc), chg)
+                    return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(x, acc), chg)
             else:
-                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(x, acc), chg)
+                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(x, acc), chg)
         elif (al_num_eq(x, 65) or al_num_eq(x, 66)):
             cp0 = xa_obj_wasm_pp_copy_imm(x, tail(xs), [x])
             m = al_or(
@@ -3683,21 +3690,32 @@ def xa_be_wasm_pcp_ext_pass(xs, np, gcnt, stub_m, cstk, acc, chg):
                 )
             )
             if (not (m is None)):
-                return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), True)
+                return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, compact_p, cstk, tail(m), True)
             else:
-                return xa_be_wasm_pcp_ext_pass(head(cp0), np, gcnt, stub_m, cstk, xa_obj_wasm_bs(reverse(tail(cp0)), acc), chg)
+                return xa_be_wasm_pcp_ext_pass(head(cp0), np, gcnt, stub_m, compact_p, cstk, xa_obj_wasm_bs(reverse(tail(cp0)), acc), chg)
         elif al_num_eq(x, 69):
             m = xa_be_wasm_pcp_eqz(tail(xs), cstk, acc)
             if (not (m is None)):
-                return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), True)
+                return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, compact_p, cstk, tail(m), True)
             else:
-                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(69, acc), chg)
+                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(69, acc), chg)
         elif al_num_eq(x, 167):
             m = xa_be_wasm_peep_wrap_ext(tail(xs), acc)
             if (not (m is None)):
-                return xa_be_wasm_pcp_ext_pass(nth(0, m), np, gcnt, stub_m, cstk, nth(2, m), True)
+                return xa_be_wasm_pcp_ext_pass(nth(0, m), np, gcnt, stub_m, compact_p, cstk, nth(2, m), True)
             else:
-                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(167, acc), chg)
+                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(167, acc), chg)
+        elif (al_truthy(compact_p) and
+            al_num_eq(x, 15) and
+            (cstk is None) and
+            (xa_be_wasm_pcp_next(tail(xs), None) is None)):
+            return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, acc, True)
+        elif al_num_eq(x, 5):
+            nx = (xa_be_wasm_pcp_next(tail(xs), None) if (pairp(cstk) and al_num_eq(head(cstk), 3)) else None)
+            if ((not (nx is None)) and (not pairp(head(head(nx)))) and al_num_eq(head(head(nx)), 11)):
+                return xa_be_wasm_pcp_ext_pass(head(nx), np, gcnt, stub_m, compact_p, cstk, xa_obj_wasm_bs(reverse(tail(nx)), acc), True)
+            else:
+                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, compact_p, cstk, cons(5, acc), chg)
         else:
             cp = xa_obj_wasm_pp_copy_imm(x, tail(xs), cons(x, acc))
             cstk2 = (cons(
@@ -3714,24 +3732,31 @@ def xa_be_wasm_pcp_ext_pass(xs, np, gcnt, stub_m, cstk, acc, chg):
                     else 2
                 ),
                 cstk
-            ) if al_num_eq(x, 3) else (cons(2, cstk) if (al_num_eq(x, 4) or al_num_eq(x, 6)) else ((tail(cstk) if pairp(cstk) else None) if (al_num_eq(x, 11) or al_num_eq(x, 24)) else cstk))))
-            return xa_be_wasm_pcp_ext_pass(head(cp), np, gcnt, stub_m, cstk2, tail(cp), chg)
+            ) if al_num_eq(x, 3) else (cons(
+                (
+                    3
+                    if (pairp(tail(xs)) and (not pairp(head(tail(xs)))) and al_num_eq(head(tail(xs)), 64))
+                    else 2
+                ),
+                cstk
+            ) if al_num_eq(x, 4) else (cons(2, cstk) if al_num_eq(x, 6) else ((tail(cstk) if pairp(cstk) else None) if (al_num_eq(x, 11) or al_num_eq(x, 24)) else cstk)))))
+            return xa_be_wasm_pcp_ext_pass(head(cp), np, gcnt, stub_m, compact_p, cstk2, tail(cp), chg)
 
 # Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
 # local
-def xa_be_wasm_pcp_ext_fix(crev, np, stub_m, fuel):
+def xa_be_wasm_pcp_ext_fix(crev, np, stub_m, compact_p, fuel):
     if (fuel <= 0):
         return crev
     else:
         fwd = reverse(crev)
         gcnt = xa_be_wasm_pcp_gcnt(fwd, {})
-        r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, None, None, None)
+        r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, compact_p, None, None, None)
         if (not al_truthy(tail(r))):
             return head(r)
         else:
-            return xa_be_wasm_pcp_ext_fix(xa_be_wasm_post_color_peep(head(r)), np, stub_m, al_wrap((fuel - 1)))
+            return xa_be_wasm_pcp_ext_fix(xa_be_wasm_post_color_peep(head(r)), np, stub_m, compact_p, al_wrap((fuel - 1)))
 
-# Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
-def xa_be_wasm_pcp_ext(crev, np, stub_m):
-    return xa_be_wasm_pcp_ext_fix(crev, np, stub_m, 4)
+# Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0, tail-ret) on `crev`.
+def xa_be_wasm_pcp_ext(crev, np, stub_m, compact_p):
+    return xa_be_wasm_pcp_ext_fix(crev, np, stub_m, compact_p, 4)
 

@@ -2584,6 +2584,7 @@ xav_amir_vec_scratch_err(St, Sz, Tgt, FnName, Idx) ->
 % -spec xav_amir_rt_val_arg_n(string()) -> integer().
 xav_amir_rt_val_arg_n(Tgt) ->
     case ((Tgt =:= "rt_err_i64_val") orelse
+        (Tgt =:= "rt_err_val") orelse
         (Tgt =:= "rt_w1d_val_to_low_u64") orelse
         (Tgt =:= "rt_neg") orelse
         (Tgt =:= "rt_f64_unbox") orelse
@@ -2925,7 +2926,7 @@ xav_amir_call_prov_err(Op, Tgt, St, RtTbls, FnName, Idx) ->
                             end;
                             false -> case (xav_amir_vec_scratch_size(Tgt) > 0) of
                                 true -> xav_amir_vec_scratch_err(St, xav_amir_vec_scratch_size(Tgt), Tgt, FnName, Idx);
-                                false -> case (Tgt =:= "rt_err_i64_val") of
+                                false -> case ((Tgt =:= "rt_err_i64_val") orelse (Tgt =:= "rt_err_val")) of
                                     true -> Pe = case al_truthy(Clean) of
                                         true -> "";
                                         false -> xav_amir_check_sysv_n(1, Fpm, Dm, Tgt, -1, -1, -1, FnName, Idx)

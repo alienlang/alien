@@ -329,6 +329,14 @@
              (tag (nth 0 plan))
              (data (nth 1 plan)))
         (cond
+          ((and (eq tag 'prim-error) (fx= argc 1) (stringp (car args))
+                (not (null (xa-air-l-const-trap-kind (car args)))))
+           (xa-air-l-cont (list 'term) kstk
+             (xa-air-l-close-blk
+               (xa-air-mk-term "trap"
+                 (list (list 'imm-sym (xa-air-l-const-trap-kind (car args))))
+                 nil nil)
+               st)))
           ((eq tag 'call-clo-sym)
            (xa-air-l-eval-args (cons hd args) env 'call-clo data kstk st))
           ((and (eq tag 'prim-call-rt)

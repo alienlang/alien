@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 202 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -340,9 +340,23 @@ function xaBeWasmMemPlan(imagePages, wasi, imports, mc) {
   }
 }
 
+/** Sum exact startup perm-slab bytes needed by `rt_init_syms_wasm` across `xsyms` (`32 + ((len + 24) & -8)` per symbol). */
+// local
+function xaBeWasmInitSymSlabBytes(xsyms, acc) {
+  if ((xsyms === null)) {
+    return acc;
+  } else {
+    const e = head(xsyms);
+    const nm = (pairp(e) ? tail(e) : "");
+    const n = (stringp(nm) ? al_len(nm) : 0n);
+    return xaBeWasmInitSymSlabBytes(tail(xsyms), al_wrap((acc + al_wrap((32n + (al_wrap((n + 24n)) & -8n))))));
+  }
+}
+
 /**
- * Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
- * nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
+ * Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
+ * the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
+ * uses-syms), and the page-rounded startup permanent symbol slab.
  */
 function xaBeWasmInitHeapPages(mc) {
   const caps = (mc.get("caps") ?? null);
@@ -351,12 +365,21 @@ function xaBeWasmInitHeapPages(mc) {
   const nb = xaBeWasmMg(mc, "nursery");
   const hB = (al_truthy(useH) ? (numberp(nb) ? nb : 4194304n) : 0n);
   const sB = (al_truthy(useS) ? (al_truthy(xaBeWasmO(mc, "embedded")) ? 4096n : 135168n) : 0n);
-  const tot = al_wrap((hB + sB));
-  if ((tot <= 0n)) {
-    return 0n;
-  } else {
-    return al_div(al_wrap((tot + 65535n)), 65536n);
-  }
+  const cm = (mc.get("cmod") ?? null);
+  const syms = (
+    (!al_truthy(useS))
+      ? null
+      : (
+        mc.has("live-syms")
+          ? (mc.get("live-syms") ?? null)
+          : ((cm === null) ? null : xaCmodXcmsymord(cm))
+      )
+  );
+  const slabB = (al_truthy(useS) ? xaBeWasmInitSymSlabBytes(syms, 0n) : 0n);
+  const nurP = ((hB <= 0n) ? 0n : al_div(al_wrap((hB + 65535n)), 65536n));
+  const symP = ((sB <= 0n) ? 0n : al_div(al_wrap((sB + 65535n)), 65536n));
+  const slabP = ((slabB <= 0n) ? 0n : al_div(al_wrap((slabB + 65535n)), 65536n));
+  return al_wrap((nurP + al_wrap((symP + slabP))));
 }
 
 /** True when an import entry of `imps` (`(module field ...)`) is `env.<field>`. */
@@ -1639,7 +1662,192 @@ function xaBeWasmQuotesRefs(quos, mod, ref) {
 /**
  * Generate compact `xa_init_program`: loops over packed symbol/BigInt blobs and initializes only live quotes/tops.
  * Records `(live-syms live-bigs live-quos has-init)` in `mc3`; returns `(cons record mc3)`.
+ * Count `(0 3 41 (a32 lbl 0))` loads of `"rt_val_t"`, `"rt_val_empty_str"`, and `"xsym_*"` inside reversed body `rev`.
  */
+// local
+function xaBeWasmPromoScanBody(rev, m) {
+  if (((rev === null) ||
+    (tail(rev) === null) ||
+    (tail(tail(rev)) === null) ||
+    (tail(tail(tail(rev))) === null))) {
+    return m;
+  } else {
+    const b0 = head(rev);
+    const b1 = head(tail(rev));
+    const b2 = nth(2n, rev);
+    const a3 = nth(3n, rev);
+    if ((al_equal(b0, 0n) &&
+      al_equal(b1, 3n) &&
+      al_equal(b2, 41n) &&
+      pairp(a3) &&
+      al_eq(head(a3), sym("a32")) &&
+      al_equal(nth(2n, a3), 0n) &&
+      al_truthy((() => {
+        const lbl = nth(1n, a3);
+        return (
+          stringp(lbl)
+            ? (
+              al_equal(lbl, "rt_val_t")
+                ? true
+                : (al_equal(lbl, "rt_val_empty_str") ? true : stringEqAt(lbl, 0n, "xsym_"))
+            )
+            : null
+        );
+      })()))) {
+      const lbl = nth(1n, a3);
+      const c0 = (m.get(lbl) ?? null);
+      return xaBeWasmPromoScanBody(tail(tail(tail(tail(rev)))), mapPut(m, lbl, ((c0 === null) ? 1n : al_wrap((c0 + 1n)))));
+    } else {
+      return xaBeWasmPromoScanBody(tail(rev), m);
+    }
+  }
+}
+
+/** Scan a list of compiled Wasm function records `recs` counting promotable cell loads. */
+// local
+function xaBeWasmPromoScanRecs(recs, m) {
+  if ((recs === null)) {
+    return m;
+  } else {
+    const r = head(recs);
+    const nm = nth(0n, r);
+    if ((al_equal(nm, "__wasm_rt_init") ||
+      al_equal(nm, "xa_init_program") ||
+      al_equal(nm, "rt_init_main_tc"))) {
+      return xaBeWasmPromoScanRecs(tail(recs), m);
+    } else {
+      return xaBeWasmPromoScanRecs(tail(recs), xaBeWasmPromoScanBody(nth(4n, r), m));
+    }
+  }
+}
+
+/** Collect `((-cnt . lbl) . lbl)` entries for `xsym_*` labels occurring `>= 3` times. */
+// local
+function xaBeWasmPromoSymEnts(ks, cntM, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    const c = (cntM.get(k) ?? null);
+    return xaBeWasmPromoSymEnts(tail(ks), cntM, (
+      (al_truthy(stringEqAt(k, 0n, "xsym_")) && (!(c === null)) && (c >= 3n))
+        ? cons(cons(cons(al_wrap((0n - c)), k), k), acc)
+        : acc
+    ));
+  }
+}
+
+/** Deterministic comparator on `((-cnt . lbl) . lbl)`: highest frequency first, then label name ascending. */
+// local
+function xaBeWasmPromoLt(a, b) {
+  const ka = head(a);
+  const kb = head(b);
+  return (
+    (head(ka) < head(kb))
+      ? true
+      : (
+        (head(ka) === head(kb))
+          ? xaBeWasmStrLt(tail(ka), tail(kb), 0n, al_len(tail(ka)), al_len(tail(kb)))
+          : null
+      )
+  );
+}
+
+/** Insert `e` into a descending-priority list `top` capped at `lim` elements (strictly O(lim) = O(1) for lim=30). */
+// local
+function xaBeWasmPromoInsK(e, top, lim, acc) {
+  if ((lim <= 0n)) {
+    return reverse(acc);
+  } else if ((top === null)) {
+    return reverse(cons(e, acc));
+  } else if (al_truthy(xaBeWasmPromoLt(e, head(top)))) {
+    return xaBeWasmPromoTakeK(top, al_wrap((lim - 1n)), cons(e, acc));
+  } else {
+    return xaBeWasmPromoInsK(e, tail(top), al_wrap((lim - 1n)), cons(head(top), acc));
+  }
+}
+
+/** Append at most `lim` elements from `xs` onto reversed accumulator `acc` and reverse. */
+// local
+function xaBeWasmPromoTakeK(xs, lim, acc) {
+  if (((lim <= 0n) || (xs === null))) {
+    return reverse(acc);
+  } else {
+    return xaBeWasmPromoTakeK(tail(xs), al_wrap((lim - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Select the top `lim` (30) symbol candidates in one O(S * lim) = O(S) pass without sorting all S symbols. */
+// local
+function xaBeWasmPromoTopK(es, lim, top) {
+  if ((es === null)) {
+    return top;
+  } else {
+    return xaBeWasmPromoTopK(tail(es), lim, xaBeWasmPromoInsK(head(es), top, lim, null));
+  }
+}
+
+/** Assign consecutive Wasm global indices `gidx..` to at most `rem` sorted `xsym_*` entries. */
+// local
+function xaBeWasmPromoAssignSyms(es, rem, gidx, pm, psRev) {
+  if (((es === null) || (rem <= 0n))) {
+    return [gidx, pm, reverse(psRev)];
+  } else {
+    const lbl = tail(head(es));
+    return xaBeWasmPromoAssignSyms(tail(es), al_wrap((rem - 1n)), al_wrap((gidx + 1n)), mapPut(pm, lbl, gidx), cons(cons(lbl, gidx), psRev));
+  }
+}
+
+/**
+ * Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
+ * stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
+ */
+function xaBeWasmBuildPromoPlan(recs, mc) {
+  if ((!(al_truthy(xaBeWasmO(mc, "compact"))))) {
+    return mc;
+  } else {
+    const cntM = xaBeWasmPromoScanRecs(recs, new Map());
+    const gbase = al_wrap(((al_truthy(xaBeWasmHasTgP(mc)) ? 30n : 28n) + (al_truthy(xaBeWasmHasImpP(mc)) ? 6n : 0n)));
+    const hasT = (() => {
+      const c = (cntM.get("rt_val_t") ?? null);
+      return (al_bool((!(c === null))) && al_bool((c >= 2n)));
+    })();
+    const hasE = (() => {
+      const c = (cntM.get("rt_val_empty_str") ?? null);
+      return (al_bool((!(c === null))) && al_bool((c >= 2n)));
+    })();
+    const g1 = (al_truthy(hasT) ? al_wrap((gbase + 1n)) : gbase);
+    const pm1 = (al_truthy(hasT) ? mapPut(new Map(), "rt_val_t", gbase) : new Map());
+    const pr1 = (al_truthy(hasT) ? [cons("rt_val_t", gbase)] : null);
+    const g2 = (al_truthy(hasE) ? al_wrap((g1 + 1n)) : g1);
+    const pm2 = (al_truthy(hasE) ? mapPut(pm1, "rt_val_empty_str", g1) : pm1);
+    const pr2 = (al_truthy(hasE) ? cons(cons("rt_val_empty_str", g1), pr1) : pr1);
+    const syme = xaBeWasmPromoSymEnts(mapKeys(cntM), cntM, null);
+    const symsS = ((syme === null) ? null : xaBeWasmPromoTopK(syme, 30n, null));
+    const sr = xaBeWasmPromoAssignSyms(symsS, 30n, g2, pm2, null);
+    const tot = al_wrap((nth(0n, sr) - gbase));
+    if ((tot === 0n)) {
+      return mc;
+    } else {
+      const __th_1 = mc;
+      const __th_2 = xaBeWasmMput("promo-m", nth(1n, sr), __th_1);
+      const __th_3 = xaBeWasmMput("promo-rt", reverse(pr2), __th_2);
+      const __th_4 = xaBeWasmMput("promo-syms", nth(2n, sr), __th_3);
+      return xaBeWasmMput("promo-n", tot, __th_4);
+    }
+  }
+}
+
+/** Emit `global.set G (i64.load (addr32 lbl))` initialization sequence for each `(lbl . gidx)` pair in `ps`. */
+function xaBeWasmEmitPromoInits(ps, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const p = head(ps);
+    return xaBeWasmEmitPromoInits(tail(ps), xaObjWasmGlobalSet(tail(p), xaObjWasmMem(41n, 3n, 0n, xaBeWasmAddr32(head(p), 0n, acc))));
+  }
+}
+
 function xaBeWasmGenInitProgramDiet(topFn, recs, mc0) {
   const ref0 = xaBeWasmRecsDataLbls(recs, new Map());
   const cm0 = (mc0.get("cmod") ?? null);
@@ -1688,7 +1896,8 @@ function xaBeWasmGenInitProgramDiet(topFn, recs, mc0) {
           const __th_2 = xaBeWasmAddr64("xa_wasm_sym_slots_start", 0n, __th_1);
           const __th_3 = xaObjWasmI64Const(nsyms, __th_2);
           const __th_4 = xaBeWasmAddr64("xa_wasm_sym_blob", 0n, __th_3);
-          return xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc1), __th_4);
+          const __th_5 = xaObjWasmCall(xaBeWasmFidx("rt_init_syms_wasm", mc1), __th_4);
+          return xaBeWasmEmitPromoInits((mc1.get("promo-syms") ?? null), __th_5);
         })()
     );
     const a2 = (

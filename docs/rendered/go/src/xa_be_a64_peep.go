@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2046,65 +2046,6 @@ func xaBeA64OsDaInstP(ins any) any {
 	)
 }
 
-// True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
-// local
-func xaBeA64OsDaIrredS(ss any, b any, rb any, rn any, idom any) any {
-	if (ss == nil) {
-		return nil
-	} else if alTruthy(func() any {
-		rs := alGet(rn, alHead(ss))
-		return ((!(rs == nil)) && (rs <= rb) && (!(alTruthy(xaAirVDomP(alHead(ss), b, idom)))))
-	}()) {
-		return true
-	} else {
-		return xaBeA64OsDaIrredS(alTail(ss), b, rb, rn, idom)
-	}
-}
-
-// True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-// local
-func xaBeA64OsDaIrredP(rpo any, blks any, blkidx any, rn any, idom any) any {
-	if (rpo == nil) {
-		return nil
-	} else if alTruthy(xaBeA64OsDaIrredS(
-		xaAirOptBlkSuccsOpt(alVecRef(blks, alHead(rpo)), blkidx, nil),
-		alHead(rpo),
-		alGet(rn, alHead(rpo)),
-		rn,
-		idom,
-	)) {
-		return true
-	} else {
-		return xaBeA64OsDaIrredP(alTail(rpo), blks, blkidx, rn, idom)
-	}
-}
-
-// Insert all keys `ks` into loop-membership map `acc`.
-// local
-func xaBeA64OsDaUnion(ks any, acc any) any {
-	if (ks == nil) {
-		return acc
-	} else {
-		return xaBeA64OsDaUnion(alTail(ks), alPut(acc, alHead(ks), true))
-	}
-}
-
-// Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops.
-// local
-func xaBeA64OsDaLoopSet(hdrs any, hm any, predsM any, rn any, acc any) any {
-	if (hdrs == nil) {
-		return acc
-	} else {
-		body := xaAirOptLicmBodyWl(
-			alGet(hm, alHead(hdrs)),
-			alPut(map[any]any{}, alHead(hdrs), true),
-			predsM,
-			rn,
-		)
-		return xaBeA64OsDaLoopSet(alTail(hdrs), hm, predsM, rn, xaBeA64OsDaUnion(mapKeys(body), acc))
-	}
-}
-
 // Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 // local
 func xaBeA64OsDaRwIv(iv any, i int64, n int64, acc any, chg any) any {
@@ -2174,7 +2115,8 @@ func xaBeA64OsDaRwBlks(blks any, i int64, nb int64, lset any, acc any, chg any) 
 	}
 }
 
-// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
+// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os`
+// (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 func xaBeA64MarkOsDirectAllocs(fn any) any {
 	at := xaAirFnAttrs(fn)
 	blocks := xaAirFnBlocks(fn)
@@ -2186,25 +2128,7 @@ func xaBeA64MarkOsDirectAllocs(fn any) any {
 		alTruthy(xaAirVHasAttrP(at, "isr"))) {
 		return fn
 	} else {
-		lset := func() any {
-			if (!(alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)))) {
-				return map[any]any{}
-			} else if (alTruthy(xaAirOptHasHandlerP(blocks, 0, nb)) ||
-				alTruthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks))) {
-				return nil
-			} else {
-				pri := xaAirOptBlksPri(blocks, blkidx)
-				rpo := nth(1, pri)
-				idom := nth(2, pri)
-				rn := xaAirOptBuildRpoNum(rpo, 0, map[any]any{})
-				hm := xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, map[any]any{})
-				if alTruthy(xaBeA64OsDaIrredP(rpo, blocks, blkidx, rn, idom)) {
-					return nil
-				} else {
-					return xaBeA64OsDaLoopSet(mapKeys(hm), hm, nth(0, pri), rn, map[any]any{})
-				}
-			}
-		}()
+		lset := xaAirOsDaLoopSetEx(blocks, nb, blkidx)
 		if (lset == nil) {
 			return fn
 		} else {

@@ -1218,16 +1218,20 @@ xa_air_m4b_tramp_mask_from_kept(CliMainP, RtKept, URefs, BcloRefs0) ->
                     case xa_sb_has_p("rt_b_error", RtKept) of
                         AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                         _ ->
-                            case xa_sb_has_p("rt_w2s_error_uncaught", RtKept) of
+                            case xa_sb_has_p("rt_err_val", RtKept) of
                                 AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                                 _ ->
-                                    case xa_sb_has_p("rt_sb_longjmp", RtKept) of
+                                    case xa_sb_has_p("rt_w2s_error_uncaught", RtKept) of
                                         AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                                         _ ->
-                                            case xa_sb_has_p("rt_jit_invoke_tramp", RtKept) of
+                                            case xa_sb_has_p("rt_sb_longjmp", RtKept) of
                                                 AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                                                 _ ->
-                                                    xa_sb_has_p("rt_w2p_actor_catch", RtKept)
+                                                    case xa_sb_has_p("rt_jit_invoke_tramp", RtKept) of
+                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                                                        _ ->
+                                                            xa_sb_has_p("rt_w2p_actor_catch", RtKept)
+                                                    end
                                             end
                                     end
                             end

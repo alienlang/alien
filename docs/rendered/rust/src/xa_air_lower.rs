@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4726,6 +4726,19 @@ pub fn xa_air_h2l_emit_gen_cmp(info: Val, a_op: Val, b_op: Val, dst: Val, a_fix:
             let st6 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(scr)], src), tail(scr));
             xa_air_h2l_open_blk(jblk, vec![vec![dst, "b1", None]], None, st6)
         }
+    }
+}
+
+/// Map compiler-emitted constant error messages to zero-arg AIR trap kinds with exact xa-try and stderr parity.
+/// Note: `"Runtime type error\n"` is NOT mapped here because user `(error "Runtime type error\n")` appends a
+/// second newline on uncaught stderr, whereas compiler type guards emit `(trap (sym type))` directly.
+pub fn xa_air_l_const_trap_kind(s: Val) -> Val {
+    if (s == "Match error: corrupted ADT arity") {
+        "match_arity"
+    } else if (s == "Match failure") {
+        "match_fail"
+    } else {
+        None
     }
 }
 

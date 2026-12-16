@@ -3049,6 +3049,8 @@ func xaBeA64CompactExitTrapP(_ tgt: Any?) -> Any? {
             tgt == "rt_fx_ovf" ||
             tgt == "rt_err_i64raw_ovf" ||
             tgt == "rt_err_type" ||
+            tgt == "rt_err_match_arity" ||
+            tgt == "rt_err_match_fail" ||
             tgt == "rt_err_pair" ||
             tgt == "rt_err_not_num" ||
             tgt == "rt_err_i64_val" ||
@@ -3809,7 +3811,8 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
         let irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
         let hasVol = xaBeA64FnHasVolP(blks, 0, nblks)
         let irPost = (isrP != nil ? irThr : xaBeA64PeepPost(irThr))
-        let irPair = (leafCabiP != nil ? irPost : xaBeA64PeepPairLdstBp(irPost, (hasVol != nil || isrP != nil), bpLbls))
+        let irSprel = ((isrP != nil || leafCabiP != nil || evP != nil) ? irPost : xaBeA64SpRelDeepSlots(irPost, fr))
+        let irPair = (leafCabiP != nil ? irSprel : xaBeA64PeepPairLdstBp(irSprel, (hasVol != nil || isrP != nil), bpLbls))
         let irRelo = (isrP != nil ? irPair : xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil))
         let noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
         let singleRetP = (noTcP != nil &&
@@ -3837,7 +3840,8 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
         let nGcSlots = xaBeA64FrNTot(fr)
         let totBytes = xaBeA64FrTotBelow(fr)
         let irList0 = ((isrP != nil || leafCabiP != nil) ? irPp : xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM))
-        let irList = (isrP != nil ? irList0 : xaBeA64PeepStripFtB(irList0))
+        let irDts = ((isrP != nil || leafCabiP != nil || evP != nil || (xaAirDtUnsafeP(blks, 0, nblks)) != nil) ? irList0 : xaBeA64DedupTrapStubs(irList0))
+        let irList = (isrP != nil ? irDts : xaBeA64PeepStripFtB(irDts))
         let minGuard = (xaBeA64FrFramelessP(fr) != nil ? 0 : totBytes + 16)
         let chk = (checkP != nil ? xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) : (true, nil))
         let dfin = xaDwsA64FinishFn(

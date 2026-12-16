@@ -5604,6 +5604,30 @@ private fun xavAirNegGroup31(): List<Any?> {
             listOf(1L, 4L, 5L),
             listOf(19L, 5L),
             listOf(7L, "rt_tail_guard")
+        ),
+        xavAmirNeg(
+            "air-mir-neg-s7-err-val-raw",
+            "xfn_s7_506",
+            0L,
+            true,
+            listOf(0L, "xfn_s7_506"),
+            listOf(18L, 5L),
+            listOf(1L, 5L, 4L),
+            listOf(20L, 0L),
+            listOf(4L, 7L, 4194309L),
+            listOf(9L, "rt_err_val")
+        ),
+        xavAmirNeg(
+            "air-mir-neg-s7-err-val-tc",
+            "xfn_s7_507",
+            0L,
+            true,
+            listOf(0L, "xfn_s7_507"),
+            listOf(18L, 5L),
+            listOf(1L, 5L, 4L),
+            listOf(20L, 0L),
+            listOf(70L, 7L, 0L),
+            listOf(9L, "rt_err_val")
         )
     )
 }

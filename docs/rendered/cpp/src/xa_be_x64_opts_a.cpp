@@ -562,7 +562,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(tgt, "rt_gc_oom") ||
       al_equal(tgt, "rt_sandbox_fuel_err") ||
       al_equal(tgt, "rt_sb_stack_err") ||
-      al_equal(tgt, "rt_err_catch_depth")) {
+      al_equal(tgt, "rt_err_catch_depth") ||
+      al_equal(tgt, "rt_err_match_arity") ||
+      al_equal(tgt, "rt_err_match_fail")) {
       return int64_t{12336};
     } else if (al_equal(tgt, "rt_fatal_str")) {
       return int64_t{13488};
@@ -571,6 +573,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (al_equal(tgt, "rt_err_type") ||
       al_equal(tgt, "rt_err_pair") ||
       al_equal(tgt, "rt_err_not_num") ||
+      al_equal(tgt, "rt_err_val") ||
       al_equal(tgt, "rt_err_i64_val") ||
       al_equal(tgt, "rt_err_arity") ||
       al_equal(tgt, "rt_err_i64raw_ovf") ||

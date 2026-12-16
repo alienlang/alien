@@ -3086,6 +3086,7 @@ export function xavAmirVecScratchErr(st: XaiAmirSt, sz: bigint, tgt: string, fnN
 // local
 function xavAmirRtValArgN(tgt: string): bigint {
   if ((al_equal(tgt, "rt_err_i64_val") ||
+    al_equal(tgt, "rt_err_val") ||
     al_equal(tgt, "rt_w1d_val_to_low_u64") ||
     al_equal(tgt, "rt_neg") ||
     al_equal(tgt, "rt_f64_unbox") ||
@@ -3438,7 +3439,7 @@ export function xavAmirCallProvErr(op: bigint, tgt: unknown, st: XaiAmirSt, rtTb
     }
   } else if ((xavAmirVecScratchSize(tgt) > 0n)) {
     return xavAmirVecScratchErr(st, xavAmirVecScratchSize(tgt), tgt, fnName, idx);
-  } else if (al_equal(tgt, "rt_err_i64_val")) {
+  } else if ((al_equal(tgt, "rt_err_i64_val") || al_equal(tgt, "rt_err_val"))) {
     const pe = (al_truthy(clean) ? "" : xavAmirCheckSysvN(1n, fpm, dm, tgt, -1n, -1n, -1n, fnName, idx));
     if ((!(al_equal(pe, "")))) {
       return pe;

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 197 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 198 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -304,11 +304,26 @@ func xaAirM4bSelectRtRawPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any,
 	}
 }
 
+// True when every `rt_err_*` symbol in `xs` is present in template map `recs` or alias map `als`.
+// local
+func xaAirM4bTmplHasErrsP(xs any, recs any, als any) any {
+	if (xs == nil) {
+		return true
+	} else if (stringp(alHead(xs)) &&
+		alTruthy(stringEqAt(alHead(xs), 0, "rt_err_")) &&
+		(!(alTruthy(xaSbHasP(alHead(xs), recs)))) &&
+		(!(alTruthy(xaSbHasP(alHead(xs), als))))) {
+		return nil
+	} else {
+		return xaAirM4bTmplHasErrsP(alTail(xs), recs, als)
+	}
+}
+
 // Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
 // local
 func xaAirM4bSelectRtTmplAlts(index any, uRefs any, roots any, bcloTbl any, prep any, compactP any, alts any, parP any) any {
 	li := xaAirM4bTmplStandaloneLinkInfoAlts(index, alts)
-	if (li == nil) {
+	if ((li == nil) || (!(alTruthy(xaAirM4bTmplHasErrsP(uRefs, nth(2, li), alHead(alTail(li))))))) {
 		return nil
 	} else {
 		rnames := alHead(li)
