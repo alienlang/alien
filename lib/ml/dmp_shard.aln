@@ -798,29 +798,32 @@
              (b2 (heap-near-dfs s hp l w thr tot-h tot-c hw cw rh rc h0 c0 b1)))
         (heap-near-dfs s hp (fx+ l 1) w thr tot-h tot-c hw cw rh rc h0 c0 b2))))
 
-  ;; Heap slot of the exact pick-best-rank-loop choice: the root unless a root child lies within 1e-13 * (hw + cw)
-  ;; of the root cost, where rounding can reorder post-placement costs (then the near subtree is checked exactly).
+  ;; Heap slot of the exact pick-best-rank-loop choice: returns root in O(1) when root is empty and every placed rank
+  ;; exceeds thr (preventing O(W^2) scans during initial fill) or no root child lies within 1e-13 * (hw + cw) of root.
   (def- heap-pick-slot ((s EmbShard) (hp &f64-vec) (w i64) (tot-h i64) (tot-c f64) (hw f64) (cw f64)
-                        (rh &i64-vec) (rc &f64-vec)) -> i64
-    (let* ((thr (f64+ (f64-vec-ref hp 0) (f64* 1.0e-13 (f64+ hw cw))))
-           (near (or (and (fx> w 1) (not (f64> (f64-vec-ref hp 2) thr)))
-                     (and (fx> w 2) (not (f64> (f64-vec-ref hp 4) thr))))))
-      (if (not near)
+                        (min-placed f64) (rh &i64-vec) (rc &f64-vec)) -> i64
+    (let* ((root-c (f64-vec-ref hp 0))
+           (thr (f64+ root-c (f64* 1.0e-13 (f64+ hw cw)))))
+      (if (and (f64= root-c 0.0) (f64> min-placed thr))
         0
-        (let* ((r0 (f64->int (f64-vec-ref hp 1)))
-               (h0 (i64-vec-ref rh r0))
-               (c0 (f64-vec-ref rc r0))
-               (b1 (heap-near-dfs s hp 1 w thr tot-h tot-c hw cw rh rc h0 c0 0)))
-          (heap-near-dfs s hp 2 w thr tot-h tot-c hw cw rh rc h0 c0 b1)))))
+        (let ((near (or (and (fx> w 1) (not (f64> (f64-vec-ref hp 2) thr)))
+                        (and (fx> w 2) (not (f64> (f64-vec-ref hp 4) thr))))))
+          (if (not near)
+            0
+            (let* ((r0 (f64->int (f64-vec-ref hp 1)))
+                   (h0 (i64-vec-ref rh r0))
+                   (c0 (f64-vec-ref rc r0))
+                   (b1 (heap-near-dfs s hp 1 w thr tot-h tot-c hw cw rh rc h0 c0 0)))
+              (heap-near-dfs s hp 2 w thr tot-h tot-c hw cw rh rc h0 c0 b1)))))))
 
-  ;; O(S log W) min-heap greedy placement for unconstrained (bud <= 0) table-wise shards.
+  ;; O(S log W) min-heap greedy placement for unconstrained (bud <= 0) table-wise shards with normal hw + cw.
   (def- assign-shards-heap ((xs (list EmbShard)) (w i64) (tot-h i64) (tot-c f64) (hw f64) (cw f64)
-                            (hp !f64-vec) (rh !i64-vec) (rc !f64-vec) (rn !i64-vec) (rd !i64-vec)
+                            (min-placed f64) (hp !f64-vec) (rh !i64-vec) (rc !f64-vec) (rn !i64-vec) (rd !i64-vec)
                             (placed (list EmbShard))) -> (pair sym any)
     (if (null xs)
       (cons 'ok (list placed rh rc rn rd))
       (let* ((s (car xs))
-             (slot (heap-pick-slot s hp w tot-h tot-c hw cw rh rc))
+             (slot (heap-pick-slot s hp w tot-h tot-c hw cw min-placed rh rc))
              (rf (f64-vec-ref hp (fx+ (fxshl slot 1) 1)))
              (r (f64->int rf))
              (sh-h (embshard-hbm-bytes s))
@@ -831,6 +834,7 @@
           (let* ((new-h (fx+ old-h sh-h))
                  (new-c (f64+ (f64-vec-ref rc r) (embshard-compute-cost s)))
                  (new-cost (combined-norm-cost new-h new-c tot-h tot-c hw cw))
+                 (min-p1 (if (f64< new-cost min-placed) new-cost min-placed))
                  (ps (make-embshard (embshard-table-idx s) (embshard-table-name s) r
                                     (embshard-mode s) (embshard-col-offset s)
                                     (embshard-col-dim s) (embshard-num-embeddings s)
@@ -840,7 +844,7 @@
                  ((rn1 !i64-vec) (i64-vec-set rn r (fx+ (i64-vec-ref rn r) 1)))
                  ((rd1 !i64-vec) (i64-vec-set rd r (fx+ (i64-vec-ref rd r) (embshard-col-dim s))))
                  ((hp1 !f64-vec) (rank-heap-down hp slot w new-cost rf)))
-            (assign-shards-heap (cdr xs) w tot-h tot-c hw cw hp1 rh1 rc1 rn1 rd1 (cons ps placed)))))))
+            (assign-shards-heap (cdr xs) w tot-h tot-c hw cw min-p1 hp1 rh1 rc1 rn1 rd1 (cons ps placed)))))))
 
   ;; Allocates an n-lane unique !f64-vec filled with 0.0.
   (def- make-f64-zeros ((n i64)) -> !f64-vec
@@ -935,9 +939,9 @@
                        ((rn0 !i64-vec) (i64-vec-make w 0))
                        ((rd0 !i64-vec) (i64-vec-make w 0))
                        (bud (dmpplancfg-hbm-budget-bytes cfg))
-                       (ar (if (and (fx<= bud 0) (all-table-wise-p sorted))
+                       (ar (if (and (fx<= bud 0) (num/f64-ge (f64+ hw cw) 1.0e-290) (all-table-wise-p sorted))
                              (let (((hp0 !f64-vec) (rank-heap-init (f64-vec-make (fxshl w 1) 0.0) 0 w)))
-                               (assign-shards-heap sorted w tot-h tot-c hw cw hp0 rh0 rc0 rn0 rd0 '()))
+                               (assign-shards-heap sorted w tot-h tot-c hw cw (f64/ 1.0 0.0) hp0 rh0 rc0 rn0 rd0 '()))
                              (assign-shards-loop sorted w bud tot-hbm-in tot-h tot-c hw cw rh0 rc0 rn0 rd0 (map) '()))))
                   (if (eq (car ar) 'err)
                     ar
