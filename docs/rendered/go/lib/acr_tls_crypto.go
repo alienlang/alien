@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 70 fns, 2 structs | 0 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -183,7 +183,7 @@ func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the
 
 // module acr_tls_crypto
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, mgf1-h, mgf1-sha256, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // import crypto_scalar25519
 
@@ -819,25 +819,47 @@ func ecdsaP256SignImpl(privateKey string, msg string) *string {
 	panic("non-exhaustive")
 }
 
-// Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
+// Expand RFC 8017 MGF1 blocks (hl=32 SHA-256 or hl=48 SHA-384) into an exact-sized affine strbuf (zero sub interning).
 // local
-func mgf1Loop(seed string, maskLen int64, counter int64, acc string) string {
-	if (alLen(acc) >= maskLen) {
-		return alSub(acc, 0, maskLen)
+// !unique: sb: !strbuf
+func mgf1Loop(hl int64, seed string, maskLen int64, done int64, counter int64, sb Strbuf) string {
+	if (done >= maskLen) {
+		return strbufToStr(sb)
 	} else {
-		return mgf1Loop(
-			seed,
-			maskLen,
-			alWrap((counter + 1)),
-			alCat(acc, sha256(alCat(seed, bytesU32Be(counter)))),
-		)
+		var mb Strbuf = strbufNew(alWrap((alLen(seed) + 4))) // !unique
+		var mb_2 Strbuf = strbufPushStrBang(mb, seed) // !unique
+		var mb_3 Strbuf = strbufPushByteBang(mb_2, (alShr(counter, 24) & 255)) // !unique
+		var mb_4 Strbuf = strbufPushByteBang(mb_3, (alShr(counter, 16) & 255)) // !unique
+		var mb_5 Strbuf = strbufPushByteBang(mb_4, (alShr(counter, 8) & 255)) // !unique
+		var mb_6 Strbuf = strbufPushByteBang(mb_5, (counter & 255)) // !unique
+		block := tlsHash(hl, strbufToStr(mb_6))
+		rem := alWrap((maskLen - done))
+		if (rem >= hl) {
+			var sb1 Strbuf = strbufPushStrBang(sb, block) // !unique
+			return mgf1Loop(hl, seed, maskLen, alWrap((done + hl)), alWrap((counter + 1)), sb1)
+		} else {
+			var sb1 Strbuf = strbufPushSliceBang(sb, block, 0, rem) // !unique
+			return strbufToStr(sb1)
+		}
+	}
+}
+
+// RFC 8017 MGF1 using SHA-256 (hl=32) or SHA-384 (hl=48) with exact pre-sized strbuf output.
+func mgf1H(hl int64, seed string, maskLen int64) string {
+	if (!((hl == 32) || (hl == 48))) {
+		panic("Invalid MGF1 hash length")
+	} else if ((maskLen < 0) || (maskLen > alWrap((4294967296 * hl)))) {
+		panic("Invalid MGF1 mask length")
+	} else if (maskLen == 0) {
+		return ""
+	} else {
+		return mgf1Loop(hl, seed, maskLen, 0, 0, strbufNew(maskLen))
 	}
 }
 
 // MGF1 with SHA-256.
-// local
 func mgf1Sha256(seed string, maskLen int64) string {
-	return mgf1Loop(seed, maskLen, 0, "")
+	return mgf1H(32, seed, maskLen)
 }
 
 // Require a run of zero bytes followed by the PSS 0x01 delimiter.

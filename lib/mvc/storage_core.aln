@@ -22,7 +22,7 @@
     S3SigningCfg make-s3signingcfg s3signingcfg-scheme s3signingcfg-port
     SignedS3Request signeds3request-method signeds3request-host signeds3request-authority
     signeds3request-canonical-uri signeds3request-canonical-query signeds3request-headers
-    signeds3request-payload-sha256 signeds3request-date-stamp s3-sigv4-sign-request s3-request-target)
+    signeds3request-payload-sha256 signeds3request-date-stamp s3-sort-pairs s3-sigv4-sign-request s3-request-target)
 
   (struct StorageUploadPolicy (max-total-bytes i64) (allowed-mimes (list str)) (allow-plain-text bool))
   (struct StorageErr (status i64) (message str))
@@ -310,16 +310,60 @@
           ((fx= (byte a i) (byte b i)) (lex-less a b (fx+ i 1)))
           (t (fx< (byte a i) (byte b i)))))
 
-  ;; Insert a pair ordered by key then value. Preserve repeats rather than going through a map.
-  (def- insert-pair ((p (pair str str)) (xs Headers) (acc Headers)) -> Headers
-    (if (or (null xs) (lex-less (car p) (car (car xs)) 0)
-            (and (equal (car p) (car (car xs))) (lex-less (cdr p) (cdr (car xs)) 0)))
-      (append (reverse acc) (cons p xs))
-      (insert-pair p (cdr xs) (cons (car xs) acc))))
+  ;; Strict lexicographic order on (key . value) pairs (key first, then value).
+  (def- pair-lt ((a (pair str str)) (b (pair str str))) -> bool
+    (or (lex-less (car a) (car b) 0)
+        (and (equal (car a) (car b)) (lex-less (cdr a) (cdr b) 0))))
 
-  ;; Percent-encode before sorting, with bounded aggregate canonical size.
+  ;; Prepend reversed prefix acc onto tail in O(|acc|) without quadratic append.
+  (def- rev-append-pairs ((acc Headers) (tail Headers)) -> Headers
+    (if (null acc) tail (rev-append-pairs (cdr acc) (cons (car acc) tail))))
+
+  ;; Merge two ascending pair lists stably (left element wins when keys and values tie).
+  (def- merge-pairs ((xs Headers) (ys Headers) (acc Headers)) -> Headers
+    (cond
+      ((null xs) (rev-append-pairs acc ys))
+      ((null ys) (rev-append-pairs acc xs))
+      ((pair-lt (car ys) (car xs)) (merge-pairs xs (cdr ys) (cons (car ys) acc)))
+      (t (merge-pairs (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; Split xs into singleton runs preserving original left-to-right order for stability.
+  (def- singleton-runs ((xs Headers) (acc (list Headers))) -> (list Headers)
+    (if (null xs) (reverse acc) (singleton-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Merge adjacent runs pairwise left-to-right.
+  (def- merge-pass ((runs (list Headers)) (acc (list Headers))) -> (list Headers)
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-pass (cddr runs) (cons (merge-pairs (car runs) (cadr runs) nil) acc)))))
+
+  ;; Iteratively merge runs until one sorted list remains (O(N log N), O(1) stack, stable).
+  (def- merge-all ((runs (list Headers))) -> Headers
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all (merge-pass runs nil)))))
+
+  ;; Stable O(N log N) sort of (key . value) pairs ordered by key then value, preserving repeats.
+  (def s3-sort-pairs ((xs Headers)) -> Headers
+    (if (or (null xs) (null (cdr xs))) xs (merge-all (singleton-runs xs nil))))
+
+  ;; True iff lowercase header name k is reserved for the SigV4 signer or transport layer.
+  (def- signer-owned-header-p ((k str)) -> bool
+    (case (len k)
+      (4 (equal k "host"))
+      (6 (equal k "expect"))
+      (10 (or (equal k "x-amz-date") (equal k "connection")))
+      (13 (equal k "authorization"))
+      (14 (equal k "content-length"))
+      (17 (equal k "transfer-encoding"))
+      (20 (or (equal k "x-amz-content-sha256") (equal k "x-amz-security-token")))
+      (else nil)))
+
+  ;; Percent-encode before sorting in O(N log N), with bounded aggregate canonical size.
   (def- query-sort ((xs Headers) (out Headers) (size i64)) -> (res/Result Headers str)
-    (cond ((null xs) (res/Ok out)) ((fx> size 65536) (res/Err "S3 query too long"))
+    (cond ((null xs) (res/Ok (s3-sort-pairs (reverse out)))) ((fx> size 65536) (res/Err "S3 query too long"))
           (t (let ((p (car xs)))
                (match (url/pct-encode (car p))
                  ((res/Err e) (res/Err e))
@@ -328,7 +372,7 @@
                    ((res/Ok v)
                     (let ((n (fx+ size (fx+ 2 (fx+ (len k) (len v))))))
                       (if (fx> n 65536) (res/Err "S3 query too long")
-                        (query-sort (cdr xs) (insert-pair (cons k v) out nil) n)))))))))))
+                        (query-sort (cdr xs) (cons (cons k v) out) n)))))))))))
 
   ;; Join canonical pairs in order, optionally discarding values for SignedHeaders.
   (def- pair-lines ((xs Headers) (sep str) (names bool) (acc (list str))) -> (list str)
@@ -342,15 +386,14 @@
         (if (or (fx= b 32) (fx= b 9)) (collapse-ows s (fx+ i 1) t sb)
           (collapse-ows s (fx+ i 1) nil (strbuf-push-byte! (if ws (strbuf-push-byte! sb 32) sb) b))))))
 
-  ;; Admit only unique, non-owned headers. Sign exactly the normalized values sent on the wire.
+  ;; Admit only unique, non-owned headers and sort once in O(N log N). Sign exactly the normalized wire values.
   (def- header-sort ((xs Headers) (out Headers) (seen (map str bool))) -> (res/Result Headers str)
-    (if (null xs) (res/Ok out)
+    (if (null xs) (res/Ok (s3-sort-pairs (reverse out)))
       (let* ((p (car xs)) (k (wt/ascii-lower (car p))) (v (cdr p)))
         (if (or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v)) (fx> (len v) 8192)
-                (has seen k) (member k (list "host" "authorization" "x-amz-date" "x-amz-content-sha256"
-                    "x-amz-security-token" "content-length" "transfer-encoding" "connection" "expect")))
+                (has seen k) (signer-owned-header-p k))
           (res/Err "invalid, duplicate or signer-owned S3 header")
-          (header-sort (cdr xs) (insert-pair (cons k (collapse-ows (wt/trim-ows v) 0 nil (strbuf-new (len v)))) out nil)
+          (header-sort (cdr xs) (cons (cons k (collapse-ows (wt/trim-ows v) 0 nil (strbuf-new (len v)))) out)
             (put seen k t))))))
 
   ;; Require an actual UTC calendar timestamp; the signing scope derives its date from this value alone.
@@ -414,7 +457,7 @@
                (match (query-sort query nil 0)
                  ((res/Err e) (res/Err e))
                  ((res/Ok q)
-                  (match (header-sort extra hdrs (map))
+                  (match (header-sort extra (reverse hdrs) (map))
                     ((res/Err e) (res/Err e))
                     ((res/Ok hs)
                      (res/Ok (sign-canonical cfg method host authority (cat "/" (if path-style (cat bucket "/") "") uri)

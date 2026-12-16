@@ -1358,9 +1358,9 @@
        (let ((os (der-octet val-der)))
          (r/Ok (der-seq (if crit (list oid-tlv (der-wrap 1 (bytes-byte 255)) os) (list oid-tlv os))))))))
 
-  ;; Count trailing zero bits in a non-zero 8-bit integer for canonical KeyUsage BIT STRING padding.
-  (def- trailing-zeros-u8 ((v i64) (u i64)) -> i64
-    (if (or (fx>= u 7) (not (fx= (fxand v 1) 0))) u (trailing-zeros-u8 (fxshr v 1) (fx+ u 1))))
+  ;; Count trailing zero bits in a non-zero 8-bit integer for canonical KeyUsage BIT STRING padding in O(1).
+  (def- trailing-zeros-u8 ((v i64)) -> i64
+    (if (fx= v 0) 7 (let ((z (i64-ctz v))) (if (fx> z 7) 7 z))))
 
   ;; Encode a KeyUsage bitmask cleanly without local lambdas for strict type compliance.
   (def- encode-ku-clean ((mask i64)) -> str
@@ -1375,7 +1375,7 @@
            (has-b8 (not (fx= (fxand mask 256) 0))))
       (if has-b8
         (der-wrap 3 (cat (bytes-byte 7) (bytes-byte b0) (bytes-byte 128)))
-        (der-wrap 3 (cat (bytes-byte (if (fx= b0 0) 0 (trailing-zeros-u8 b0 0))) (bytes-byte b0))))))
+        (der-wrap 3 (cat (bytes-byte (if (fx= b0 0) 0 (trailing-zeros-u8 b0))) (bytes-byte b0))))))
 
   ;; Encode a list of OID strings into a DER SEQUENCE OF OBJECT IDENTIFIER (for EKU).
   (def- encode-oid-list ((oids (list str)) (acc (list str))) -> (r/Result str str)
