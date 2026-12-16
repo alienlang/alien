@@ -396,7 +396,7 @@ xa_r5a_jdec_refill_ex(Pfx, SendOff, Acc) ->
     al_cons([lbl, Lok], _Th2_1).
 
 %% Emit inline 48-bit (6-byte) 64-bit-SWAR JPEG refill for `.Lq1f` (`x23 = send - 8`, `x12 = 0x0101..01`, `x13 = 0x8080..80`).
-%% Refills whenever `bc <= 16` so fast path guarantees `bc >= 17` (6 bytes loaded via 8B `ldr x0`, strictly within `x22 <= send - 8`).
+%% Callers trigger at `bc <= 12` so `bc_new <= 60` (lossless 61-bit fixnum; 6B loaded via 8B `ldr x0`, strictly within `x22 <= send - 8`).
 % local
 xa_r5a_jdec_refill_48_body(Lsl, Lok, Acc) ->
     _Th1 = Acc,
@@ -421,7 +421,7 @@ xa_r5a_jdec_refill(Pfx, Acc) ->
     al_cons([lbl, Lok], _Th4).
 
 %% Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned x24 (tbl-off=0 for DC, 512 for AC).
-%% Ensures `bc >= 16` while preserving `bc <= 60` and computes `slow_ptr` directly from `x21` + `[sp+624]` (zero per-block spill).
+%% Refills when `bc < 16` (48-bit SWAR if `bc <= 12`, byte-wise `.Lqm` otherwise, preserving `bc <= 60`) and computes `slow_ptr` from `x21` + `[sp+624]`.
 % local
 xa_r5a_jdec_slow(TblOff, Pfx, Lgot, Acc) ->
     Llp = (Pfx ++ "_lp"),
@@ -476,7 +476,7 @@ xa_r5a_jdec_ac_skip1(Acc) ->
     xa_sba_s("cr 9 25;bc hi .Lq1;lv 24 24 9;sr 25 25 9;l .Lq6o;adds-i 16 16 1;bc lt .Lq6k;b .Lqp", _Th7).
 
 %% Emit AArch64 Baseline JPEG DC + AC Huffman decode into s16[64] at [x8+0..127] (entry: x14=bs, x15=qzz, x10=htab_dc).
-%% Sets x17=sparsity mask (bit 6=row>=4, bit 3=col>=4), x27=dc0, x16=k-64; 25-insn hot AC loop with 48-bit refill.
+%% Sets x17=sparsity mask (bit 6=row>=4, bit 3=col>=4, bit 0=any AC stored), x27=dc0, x16=k-64; 26-insn hot AC loop with 48-bit refill.
 % local
 xa_r5a_jdec_huff(Acc) ->
     _Th1 = Acc,
@@ -490,7 +490,7 @@ xa_r5a_jdec_huff(Acc) ->
     _Th6 = xa_sba_s("l .Lq1h;cz 0 .LqS;ub 0 0 6 31;l .Lq1i;ci 0 11;bc hi .Lq1;cz 0 .LqT;mr 9 0", _Th5),
     _Th7 = xa_r5a_jdec_refill(".Lq5t", _Th6),
     _Th8 = xa_sba_s(
-        "cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;ldr-h 2 15 2;sb 2 2 0 15;mul 27 0 2;str-h 27 8 0;ai 15 15 256;movn 16 62 0;add-i12 10 10 1;ci 14 1;bc eq .Lq6k;l .LqU;ci 25 12;bc ls .Lq6f;l .Lq6g;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1k;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;ub 0 0 10 31;si 0 0 2048;l .Lq1l;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;str-rh 0 8 6 0;or 17 17 6;adds-i 16 16 1;bc lt .LqU;b .Lqp;l .Lq6f",
+        "cr 9 25;bc hi .Lq1;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;l .LqT;lx 7 31 624;ai 11 31 592;al 11 11 7 3;lx 2 11 0;ar 0 0 2;sx 0 11 0;ldr-h 2 15 2;sb 2 2 0 15;mul 27 0 2;str-h 27 8 0;ai 15 15 256;movn 16 62 0;add-i12 10 10 1;ci 14 1;bc eq .Lq6k;l .LqU;ci 25 12;bc ls .Lq6f;l .Lq6g;ub 0 24 54 63;ldr-rw 0 10 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Lq1;lv 24 24 1;tbz 0 5 .Lq1k;ub 6 0 6 9;adds-r 16 16 6;bc ge .Lq1;ub 0 0 10 31;si 0 0 2048;l .Lq1l;ldr-rw 2 15 16 1;ub 6 2 0 15;sb 2 2 16 31;mul 0 0 2;ai 11 0 1024;ci 11 2047;bc hi .Lq1;str-rh 0 8 6 0;or 17 17 6;orr-bm 17 17 0 0;adds-i 16 16 1;bc lt .LqU;b .Lqp;l .Lq6f",
         _Th7
     ),
     _Th9 = xa_r5a_jdec_refill_48_body(".Lq6i", ".Lq6g", _Th8),
