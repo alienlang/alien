@@ -1893,121 +1893,18 @@ def xa_air_opt_h_inline_data_ok_p(args, data_kinds):
 # closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
 # leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
 def xa_air_opt_h_inline_leaf_rt_p(rt_name):
-    if (not stringp(rt_name)):
-        return None
-    else:
-        return (
-            al_equal(rt_name, "rt_ffi_find_json_special") or
-            (
-                al_equal(rt_name, "rt_ffi_skip_json_ws") or
-                (
-                    al_equal(rt_name, "rt_ffi_span_eq") or
-                    (
-                        al_equal(rt_name, "rt_ffi_memeq") or
-                        (
-                            al_equal(rt_name, "rt_ffi_copy_at") or
-                            (
-                                al_equal(rt_name, "rt_ffi_memcpy") or
-                                (
-                                    al_equal(rt_name, "rt_ffi_memset") or
-                                    (
-                                        al_equal(rt_name, "rt_ffi_read_u8") or
-                                        (
-                                            al_equal(rt_name, "rt_ffi_write_u8") or
-                                            (
-                                                al_equal(rt_name, "rt_ffi_read_i64_fx") or
-                                                (
-                                                    al_equal(rt_name, "rt_ffi_read_i32") or
-                                                    (
-                                                        al_equal(rt_name, "rt_ffi_read_u32") or
-                                                        (
-                                                            al_equal(rt_name, "rt_ffi_write_i32") or
-                                                            (
-                                                                al_equal(rt_name, "rt_ffi_read_u32_be") or
-                                                                (
-                                                                    al_equal(rt_name, "rt_ffi_write_u32_be") or
-                                                                    (
-                                                                        al_equal(rt_name, "rt_ffi_read_u64_be") or
-                                                                        (
-                                                                            al_equal(rt_name, "rt_ffi_write_u64_be") or
-                                                                            (
-                                                                                al_equal(rt_name, "rt_ffi_write_i64") or
-                                                                                (
-                                                                                    al_equal(rt_name, "rt_ffi_read_f64") or
-                                                                                    (
-                                                                                        al_equal(rt_name, "rt_ffi_write_f64") or
-                                                                                        (
-                                                                                            al_equal(rt_name, "rt_ffi_read_f32") or
-                                                                                            (
-                                                                                                al_equal(rt_name, "rt_ffi_write_f32") or
-                                                                                                (
-                                                                                                    al_equal(rt_name, "rt_ffi_f64_dot_ptr") or
-                                                                                                    (
-                                                                                                        al_equal(rt_name, "rt_ffi_scan_copy_json_str") or
-                                                                                                        (
-                                                                                                            al_equal(rt_name, "rt_ffi_parse_i64_to") or
-                                                                                                            (
-                                                                                                                al_equal(rt_name, "rt_ffi_read_leb128_to") or
-                                                                                                                (
-                                                                                                                    al_equal(rt_name, "rt_ffi_read_zigzag_to") or
-                                                                                                                    (
-                                                                                                                        al_equal(rt_name, "rt_ffi_read_zigzag_array") or
-                                                                                                                        (
-                                                                                                                            al_equal(rt_name, "rt_ffi_parse_f64_to") or
-                                                                                                                            (
-                                                                                                                                al_equal(rt_name, "rt_ffi_write_leb128") or
-                                                                                                                                (
-                                                                                                                                    al_equal(rt_name, "rt_ffi_write_zigzag") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(rt_name, "rt_ffi_write_zigzag_from") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(rt_name, "rt_ffi_write_zigzag_array") or
-                                                                                                                                            (
-                                                                                                                                                al_equal(rt_name, "rt_ffi_write_bytes") or
-                                                                                                                                                (
-                                                                                                                                                    al_equal(rt_name, "rt_ffi_write_i64_dec") or
-                                                                                                                                                    (
-                                                                                                                                                        al_equal(rt_name, "rt_ffi_crc32c") or
-                                                                                                                                                        (
-                                                                                                                                                            al_equal(rt_name, "rt_ffi_xxh64") or
-                                                                                                                                                            (al_equal(rt_name, "rt_ffi_find_byte") or al_equal(rt_name, "rt_ffi_write_i32_vec"))
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+    return (
+        (
+            xa_set_has(
+                rt_name,
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
             )
+            if al_truthy(string_eq_at(rt_name, 0, "rt_ffi_"))
+            else None
         )
+        if stringp(rt_name)
+        else None
+    )
 
 # True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.
 # Accepts only a static `imm-sym` target distinct from the enclosing callee name (blocking direct self-recursion

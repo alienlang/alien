@@ -100,112 +100,11 @@ def xa_air_rt_diet_scan_bits(refs, bits):
 # local
 def xa_air_rt_cli_min_u_ref_ok_p(nm):
     return (
-        al_bool((not stringp(nm))) or
-        (
-            al_equal(nm, "rt_b_print_str") or
-            (
-                al_equal(nm, "rt_b_print_err_str") or
-                (
-                    al_equal(nm, "rt_b_write_stdout") or
-                    (
-                        al_equal(nm, "rt_b_null") or
-                        (
-                            al_equal(nm, "rt_b_not") or
-                            (
-                                al_equal(nm, "rt_b_eq") or
-                                (
-                                    al_equal(nm, "rt_div_zero") or
-                                    (
-                                        al_equal(nm, "rt_prim_oob") or
-                                        (
-                                            al_equal(nm, "rt_sb_stack_err") or
-                                            (
-                                                al_equal(nm, "rt_err_type") or
-                                                (
-                                                    al_equal(nm, "rt_err_i64_val") or
-                                                    (
-                                                        al_equal(nm, "rt_err_not_num") or
-                                                        (
-                                                            al_equal(nm, "rt_err_pair") or
-                                                            (
-                                                                al_equal(nm, "rt_err_arity") or
-                                                                (
-                                                                    al_equal(nm, "rt_err_notfn") or
-                                                                    (
-                                                                        al_equal(nm, "rt_b_fx_add") or
-                                                                        (
-                                                                            al_equal(nm, "rt_b_fx_sub") or
-                                                                            (
-                                                                                al_equal(nm, "rt_b_fx_mul") or
-                                                                                (
-                                                                                    al_equal(nm, "rt_b_fx_div") or
-                                                                                    (
-                                                                                        al_equal(nm, "rt_b_fx_mod") or
-                                                                                        (
-                                                                                            al_equal(nm, "rt_b_fx_lt") or
-                                                                                            (
-                                                                                                al_equal(nm, "rt_b_fx_gt") or
-                                                                                                (
-                                                                                                    al_equal(nm, "rt_b_fx_le") or
-                                                                                                    (
-                                                                                                        al_equal(nm, "rt_b_fx_ge") or
-                                                                                                        (
-                                                                                                            al_equal(nm, "rt_b_fx_eq") or
-                                                                                                            (
-                                                                                                                al_equal(nm, "rt_b_fxand") or
-                                                                                                                (
-                                                                                                                    al_equal(nm, "rt_b_fxor") or
-                                                                                                                    (
-                                                                                                                        al_equal(nm, "rt_b_fxxor") or
-                                                                                                                        (
-                                                                                                                            al_equal(nm, "rt_b_fxshl") or
-                                                                                                                            (
-                                                                                                                                al_equal(nm, "rt_b_fxshr") or
-                                                                                                                                (
-                                                                                                                                    al_equal(nm, "rt_b_string_length") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(nm, "rt_b_char_code_at") or
-                                                                                                                                        (
-                                                                                                                                            al_equal(nm, "rt_b_string_eq_at") or
-                                                                                                                                            (
-                                                                                                                                                al_equal(nm, "rt_b_str_eq") or
-                                                                                                                                                (
-                                                                                                                                                    al_equal(nm, "rt_b_string_find") or
-                                                                                                                                                    (al_equal(nm, "rt_write_all") or al_equal(nm, "rt_write_cstr"))
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+        True
+        if (not stringp(nm))
+        else xa_set_has(
+            nm,
+            " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
         )
     )
 
