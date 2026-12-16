@@ -655,17 +655,17 @@
       (let ((z (logit-at sim lq base j inv-tau flags)))
         (ince-sum-loop sim lq base (fx+ j 1) n inv-tau flags mx (f64+ acc (mp/exp (f64- z mx)))))))
 
-  ;; Tail-recursive analytic gradient writer for row i: d_sim[i, j] = scale * inv_tau * (p_j - 1[j == pos]).
-  (def- ince-grad-loop ((sim f64-vec) (lq f64-vec) (ds f64-vec) (base i64) (j i64) (n i64) (pos i64)
-                        (inv-tau f64) (scale f64) (flags i64) (mx f64) (inv-z f64)) -> f64-vec
+  ;; Tail-recursive analytic gradient writer for row i into unique ds: d_sim[i, j] = scale * inv_tau * (p_j - 1[j == pos]).
+  (def- ince-grad-loop ((sim f64-vec) (lq f64-vec) (ds !f64-vec) (base i64) (j i64) (n i64) (pos i64)
+                        (inv-tau f64) (scale f64) (flags i64) (mx f64) (inv-z f64)) -> !f64-vec
     (if (fx>= j n) ds
       (let* ((z (logit-at sim lq base j inv-tau flags))
              (p (f64* (mp/exp (f64- z mx)) inv-z))
              (g (f64* (f64* scale inv-tau) (f64- p (if (fx= j pos) 1.0 0.0)))))
-        (ince-grad-loop sim lq (put ds (fx+ base j) g) base (fx+ j 1) n pos inv-tau scale flags mx inv-z))))
+        (ince-grad-loop sim lq (f64-vec-set ds (fx+ base j) g) base (fx+ j 1) n pos inv-tau scale flags mx inv-z))))
 
-  ;; Tail-recursive batch loop computing InfoNCE losses and d_sim across rows 0..bb-1.
-  (def- ince-row-loop ((sim f64-vec) (pos-v i64-vec) (lq f64-vec) (lo f64-vec) (ds f64-vec)
+  ;; Tail-recursive batch loop computing InfoNCE losses and d_sim across rows 0..bb-1 with zero COW.
+  (def- ince-row-loop ((sim f64-vec) (pos-v i64-vec) (lq f64-vec) (lo !f64-vec) (ds !f64-vec)
                        (b i64) (bb i64) (nn i64) (inv-tau f64) (scale f64) (flags i64)) -> (pair f64-vec f64-vec)
     (if (fx>= b bb) (cons lo ds)
       (let* ((base (fx* b nn)) (pos (at pos-v b))
@@ -674,8 +674,9 @@
              (zz (ince-sum-loop sim lq base 0 nn inv-tau flags mx 0.0))
              (zp (logit-at sim lq base pos inv-tau flags))
              (loss (f64- (mp/log zz) (f64- zp mx)))
-             (ds1 (ince-grad-loop sim lq ds base 0 nn pos inv-tau scale flags mx (f64/ 1.0 zz))))
-        (ince-row-loop sim pos-v lq (put lo b loss) ds1 (fx+ b 1) bb nn inv-tau scale flags))))
+             ((lo1 !f64-vec) (f64-vec-set lo b loss))
+             ((ds1 !f64-vec) (ince-grad-loop sim lq ds base 0 nn pos inv-tau scale flags mx (f64/ 1.0 zz))))
+        (ince-row-loop sim pos-v lq lo1 ds1 (fx+ b 1) bb nn inv-tau scale flags))))
 
   ;; Pure CPU FP64 reference for fused InfoNCE + Log-Q forward + backward.
   ;; Returns (losses [B] . d_sim [B*N]).
@@ -691,13 +692,13 @@
   (def- sum-f64v ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n) acc (sum-f64v v (fx+ i 1) n (f64+ acc (at v i)))))
 
-  ;; Tail-recursive copy of v[i..n-1] into dst.
-  (def- f64-copy ((v f64-vec) (i i64) (n i64) (dst f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (f64-copy v (fx+ i 1) n (put dst i (at v i)))))
+  ;; Tail-recursive copy of v[i..n-1] into unique dst with zero COW.
+  (def- f64-copy ((v f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (f64-copy v (fx+ i 1) n (f64-vec-set dst i (at v i)))))
 
   ;; Returns a fresh copy of v with element idx replaced by val.
   (def- f64-with ((v f64-vec) (idx i64) (val f64)) -> f64-vec
-    (put (f64-copy v 0 (len v) (f64-vec-make (len v) 0.0)) idx val))
+    (f64-vec-set (f64-copy v 0 (len v) (f64-vec-make (len v) 0.0)) idx val))
 
   ;; Tail-recursive central finite-difference loop over sim entries for InfoNCE gradcheck.
   (def- ince-fd-loop ((sim f64-vec) (pos-v i64-vec) (lq f64-vec) (ds f64-vec)
@@ -724,20 +725,21 @@
     (if (fx>= d dd) acc
       (let ((v (at x (fx+ base d)))) (l2-ss-loop x base (fx+ d 1) dd (f64+ acc (f64* v v))))))
 
-  ;; Tail-recursive row scaling y[base+d] = x[base+d] * inv.
-  (def- l2-scale-loop ((x f64-vec) (y f64-vec) (base i64) (d i64) (dd i64) (inv f64)) -> f64-vec
+  ;; Tail-recursive row scaling y[base+d] = x[base+d] * inv in place on unique y.
+  (def- l2-scale-loop ((x f64-vec) (y !f64-vec) (base i64) (d i64) (dd i64) (inv f64)) -> !f64-vec
     (if (fx>= d dd) y
-      (l2-scale-loop x (put y (fx+ base d) (f64* (at x (fx+ base d)) inv)) base (fx+ d 1) dd inv)))
+      (l2-scale-loop x (f64-vec-set y (fx+ base d) (f64* (at x (fx+ base d)) inv)) base (fx+ d 1) dd inv)))
 
-  ;; Tail-recursive batch loop for CPU FP64 L2-normalization forward.
-  (def- l2-fwd-rows ((x f64-vec) (y f64-vec) (invv f64-vec) (b i64) (bb i64) (dd i64) (eps f64))
+  ;; Tail-recursive batch loop for CPU FP64 L2-normalization forward with zero COW.
+  (def- l2-fwd-rows ((x f64-vec) (y !f64-vec) (invv !f64-vec) (b i64) (bb i64) (dd i64) (eps f64))
     -> (pair f64-vec f64-vec)
     (if (fx>= b bb) (cons y invv)
       (let* ((base (fx* b dd))
              (ss (l2-ss-loop x base 0 dd 0.0))
              (inv (f64/ 1.0 (f64sqrt (f64+ ss eps))))
-             (y1 (l2-scale-loop x y base 0 dd inv)))
-        (l2-fwd-rows x y1 (put invv b inv) (fx+ b 1) bb dd eps))))
+             ((y1 !f64-vec) (l2-scale-loop x y base 0 dd inv))
+             ((inv1 !f64-vec) (f64-vec-set invv b inv)))
+        (l2-fwd-rows x y1 inv1 (fx+ b 1) bb dd eps))))
 
   ;; Pure CPU FP64 reference for L2-normalization forward. Returns (y [B*D] . inv_norm [B]).
   (def l2norm-fwd-cpu-fp64-ref ((x f64-vec) (bb i64) (dd i64) (eps f64)) -> (pair f64-vec f64-vec)
@@ -748,19 +750,19 @@
     (if (fx>= d dd) acc
       (l2-dot-loop y dy base (fx+ d 1) dd (f64+ acc (f64* (at y (fx+ base d)) (at dy (fx+ base d)))))))
 
-  ;; Tail-recursive elementwise backward writer d_x = (d_y - y * dot) * inv.
-  (def- l2-dx-loop ((y f64-vec) (dy f64-vec) (dx f64-vec) (base i64) (d i64) (dd i64) (dot f64) (inv f64)) -> f64-vec
+  ;; Tail-recursive elementwise backward writer d_x = (d_y - y * dot) * inv in place on unique dx.
+  (def- l2-dx-loop ((y f64-vec) (dy f64-vec) (dx !f64-vec) (base i64) (d i64) (dd i64) (dot f64) (inv f64)) -> !f64-vec
     (if (fx>= d dd) dx
       (let* ((idx (fx+ base d))
              (g (f64* (f64- (at dy idx) (f64* (at y idx) dot)) inv)))
-        (l2-dx-loop y dy (put dx idx g) base (fx+ d 1) dd dot inv))))
+        (l2-dx-loop y dy (f64-vec-set dx idx g) base (fx+ d 1) dd dot inv))))
 
-  ;; Tail-recursive batch loop for CPU FP64 L2-normalization backward.
-  (def- l2-bwd-rows ((y f64-vec) (dy f64-vec) (invv f64-vec) (dx f64-vec) (b i64) (bb i64) (dd i64)) -> f64-vec
+  ;; Tail-recursive batch loop for CPU FP64 L2-normalization backward with zero COW.
+  (def- l2-bwd-rows ((y f64-vec) (dy f64-vec) (invv f64-vec) (dx !f64-vec) (b i64) (bb i64) (dd i64)) -> f64-vec
     (if (fx>= b bb) dx
       (let* ((base (fx* b dd))
              (dot (l2-dot-loop y dy base 0 dd 0.0))
-             (dx1 (l2-dx-loop y dy dx base 0 dd dot (at invv b))))
+             ((dx1 !f64-vec) (l2-dx-loop y dy dx base 0 dd dot (at invv b))))
         (l2-bwd-rows y dy invv dx1 (fx+ b 1) bb dd))))
 
   ;; Pure CPU FP64 reference for L2-normalization backward. Returns d_x [B*D].
@@ -796,14 +798,14 @@
             (bv (at b (if tb (fx+ (fx* j kk) k) (fx+ (fx* k n) j)))))
         (gemm-k a b m n kk ta tb i j (fx+ k 1) (f64+ acc (f64* av bv))))))
 
-  ;; Column loop for CPU FP64 GEMM row i.
-  (def- gemm-j ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
-                (i i64) (j i64)) -> f64-vec
+  ;; Column loop for CPU FP64 GEMM row i into unique c.
+  (def- gemm-j ((a f64-vec) (b f64-vec) (c !f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
+                (i i64) (j i64)) -> !f64-vec
     (if (fx>= j n) c
-      (gemm-j a b (put c (fx+ (fx* i n) j) (gemm-k a b m n kk ta tb i j 0 0.0)) m n kk ta tb i (fx+ j 1))))
+      (gemm-j a b (f64-vec-set c (fx+ (fx* i n) j) (gemm-k a b m n kk ta tb i j 0 0.0)) m n kk ta tb i (fx+ j 1))))
 
-  ;; Row loop for CPU FP64 GEMM.
-  (def- gemm-i ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
+  ;; Row loop for CPU FP64 GEMM into unique c.
+  (def- gemm-i ((a f64-vec) (b f64-vec) (c !f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
                 (i i64)) -> f64-vec
     (if (fx>= i m) c (gemm-i a b (gemm-j a b c m n kk ta tb i 0) m n kk ta tb (fx+ i 1))))
 
