@@ -3785,83 +3785,10 @@ func xaBeA64PeepRtSvP(lbl any) any {
 									return alAnd(
 										(alAt(lbl, 2) == 95),
 										func() any {
-											return func() any {
-												__xar_case_k := alAt(lbl, 3)
-												switch __xar_case_k {
-												case 97:
-													return (alEqual(lbl, "rt_add2") ||
-														alEqual(lbl, "rt_add2_fold") ||
-														alEqual(lbl, "rt_alloc") ||
-														alEqual(lbl, "rt_alloc_slow"))
-												case 98:
-													return (alEqual(lbl, "rt_b_vec_ref") ||
-														alEqual(lbl, "rt_b_at") ||
-														alEqual(lbl, "rt_b_cons") ||
-														alEqual(lbl, "rt_b_equal") ||
-														alEqual(lbl, "rt_b_str_eq") ||
-														alEqual(lbl, "rt_b_bytes_skip_ws") ||
-														alEqual(lbl, "rt_b_bytes_find_html_special") ||
-														alEqual(lbl, "rt_b_bytes_scan_atom") ||
-														alEqual(lbl, "rt_b_bytes_find_byte") ||
-														alEqual(lbl, "rt_b_map_get") ||
-														alEqual(lbl, "rt_b_map_put") ||
-														alEqual(lbl, "rt_b_map_get_raw") ||
-														alEqual(lbl, "rt_b_map_get_sym_raw") ||
-														alEqual(lbl, "rt_b_map_get_id_sub") ||
-														alEqual(lbl, "rt_b_map_get_str_sub") ||
-														alEqual(lbl, "rt_b_map_has") ||
-														alEqual(lbl, "rt_b_map_del") ||
-														alEqual(lbl, "rt_b_map_keys") ||
-														alEqual(lbl, "rt_b_make_map") ||
-														alEqual(lbl, "rt_b_reverse") ||
-														alEqual(lbl, "rt_b_substring") ||
-														alEqual(lbl, "rt_b_lt") ||
-														alEqual(lbl, "rt_b_gt") ||
-														alEqual(lbl, "rt_b_le") ||
-														alEqual(lbl, "rt_b_ge") ||
-														alEqual(lbl, "rt_b_num_eq") ||
-														alEqual(lbl, "rt_b_char_code_at") ||
-														alEqual(lbl, "rt_b_char_code") ||
-														alEqual(lbl, "rt_b_int") ||
-														alEqual(lbl, "rt_b_string_ref") ||
-														alEqual(lbl, "rt_b_car") ||
-														alEqual(lbl, "rt_b_cdr") ||
-														alEqual(lbl, "rt_b_bytes_concat") ||
-														alEqual(lbl, "rt_b_string_append") ||
-														alEqual(lbl, "rt_b_string_downcase") ||
-														alEqual(lbl, "rt_b_format_sexp") ||
-														alEqual(lbl, "rt_b_str") ||
-														alEqual(lbl, "rt_b_sym") ||
-														alEqual(lbl, "rt_b_len") ||
-														alEqual(lbl, "rt_b_length") ||
-														alEqual(lbl, "rt_b_nth") ||
-														alEqual(lbl, "rt_b_elt") ||
-														alEqual(lbl, "rt_b_member") ||
-														alEqual(lbl, "rt_b_append") ||
-														alEqual(lbl, "rt_b_assoc") ||
-														alEqual(lbl, "rt_b_put"))
-												case 99:
-													return alEqual(lbl, "rt_cmp")
-												case 100:
-													return alEqual(lbl, "rt_div2")
-												case 101:
-													return alEqual(lbl, "rt_equal_bool")
-												case 102:
-													return (alEqual(lbl, "rt_fbip_reverse") || alEqual(lbl, "rt_fbip_map_put"))
-												case 109:
-													return (alEqual(lbl, "rt_mul2") || alEqual(lbl, "rt_mod2") || alEqual(lbl, "rt_mul2_fold"))
-												case 110:
-													return alEqual(lbl, "rt_neg")
-												case 115:
-													return (alEqual(lbl, "rt_sub2") ||
-														alEqual(lbl, "rt_str_append2") ||
-														alEqual(lbl, "rt_sub2_fold") ||
-														alEqual(lbl, "rt_str_range_to_sym") ||
-														alEqual(lbl, "rt_str_range_to_str"))
-												default:
-													return nil
-												}
-											}()
+											return xaSetHas(
+												lbl,
+												" rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str ",
+											)
 										},
 									)
 								},

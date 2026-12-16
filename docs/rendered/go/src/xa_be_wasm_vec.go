@@ -2441,36 +2441,10 @@ func xaBeWasmPruneKeepBlks(blks any, seen any, acc any) any {
 // local
 func xaBeWasmPruneDceOpP(ins any, cm any, valtbl any) any {
 	op := alStr(xaAirInstOp(ins))
-	if (alEqual(op, "l.tc.load") ||
-		alEqual(op, "l.cpu.has") ||
-		alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge") ||
-		alEqual(op, "l.not") ||
-		alEqual(op, "l.neg") ||
-		alEqual(op, "l.select") ||
-		alEqual(op, "l.zext") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.trunc") ||
-		alEqual(op, "l.i64.to.ptr") ||
-		alEqual(op, "l.ptr.to.i64") ||
-		alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.val.from.i64") ||
-		alEqual(op, "h.refine") ||
-		alEqual(op, "h.const")) {
+	if alTruthy(xaSetHas(
+		op,
+		" l.tc.load l.cpu.has l.add l.sub l.mul l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.not l.neg l.select l.zext l.sext l.trunc l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 h.refine h.const ",
+	)) {
 		return true
 	} else if (alEqual(op, "l.load") ||
 		alEqual(op, "l.load.imm") ||
@@ -4212,35 +4186,10 @@ func xaBeWasmPureArgsP(as any) any {
 // True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 // local
 func xaBeWasmPureOpP(op any) any {
-	return (alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.neg") ||
-		alEqual(op, "l.not") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge") ||
-		alEqual(op, "l.select") ||
-		alEqual(op, "l.zext") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.trunc") ||
-		alEqual(op, "l.copy") ||
-		alEqual(op, "l.val.bits") ||
-		alEqual(op, "l.fix.word") ||
-		alEqual(op, "h.refine"))
+	return xaSetHas(
+		op,
+		" l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine ",
+	)
 }
 
 // local

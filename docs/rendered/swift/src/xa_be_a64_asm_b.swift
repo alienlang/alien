@@ -5083,52 +5083,11 @@ func xaBeA64PeepNoreturnTrapP(_ lbl: Any?) -> Any? {
 
 /// Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.
 private func xaBeA64PeepRtArityMask(_ lbl: Any?) -> Any? {
-    if !(stringp(lbl) && Int64(lbl.count) >= 7 && lbl[0] == 114 && lbl[1] == 116 && lbl[2] == 95) {
-        return -1
-    } else if lbl == "rt_f64_box" {
-        return 0
-    } else if (lbl == "rt_alloc" ||
-        lbl == "rt_w1d_vec_writable" ||
-        lbl == "rt_w1d_in_nursery" ||
-        lbl == "rt_f64_unbox" ||
-        lbl == "rt_f64_from_i64_u" ||
-        lbl == "rt_b_string_length" ||
-        lbl == "rt_b_vec_len" ||
-        lbl == "rt_b_i64_vec_len" ||
-        lbl == "rt_b_f64_vec_len" ||
-        lbl == "rt_b_f32_vec_len" ||
-        lbl == "rt_b_i32_vec_len" ||
-        lbl == "rt_b_u8_vec_len") {
-        return 1
-    } else if (lbl == "rt_rem_slot" ||
-        lbl == "rt_add2" ||
-        lbl == "rt_sub2" ||
-        lbl == "rt_mul2" ||
-        lbl == "rt_div2" ||
-        lbl == "rt_mod2" ||
-        lbl == "rt_equal_bool" ||
-        lbl == "rt_b_char_code_at" ||
-        lbl == "rt_str_append2" ||
-        lbl == "rt_b_string_ref" ||
-        lbl == "rt_b_vec_ref" ||
-        lbl == "rt_b_i64_vec_ref" ||
-        lbl == "rt_b_f64_vec_ref" ||
-        lbl == "rt_b_f32_vec_ref" ||
-        lbl == "rt_b_i32_vec_ref" ||
-        lbl == "rt_b_u8_vec_ref") {
-        return 3
-    } else if (lbl == "rt_b_vec_set" ||
-        lbl == "rt_b_i64_vec_set" ||
-        lbl == "rt_fbip_i64_vec_set" ||
-        lbl == "rt_b_f64_vec_set" ||
-        lbl == "rt_fbip_f64_vec_set" ||
-        lbl == "rt_b_f32_vec_set" ||
-        lbl == "rt_fbip_f32_vec_set" ||
-        lbl == "rt_b_i32_vec_set" ||
-        lbl == "rt_fbip_i32_vec_set" ||
-        lbl == "rt_b_u8_vec_set" ||
-        lbl == "rt_fbip_u8_vec_set") {
-        return 7
+    if (stringp(lbl) && Int64(lbl.count) >= 7 && lbl[0] == 114 && lbl[1] == 116 && lbl[2] == 95) {
+        return xaKvUint(
+            lbl,
+            " rt_f64_box:0 rt_alloc:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_b_string_length:1 rt_b_vec_len:1 rt_b_i64_vec_len:1 rt_b_f64_vec_len:1 rt_b_f32_vec_len:1 rt_b_i32_vec_len:1 rt_b_u8_vec_len:1 rt_rem_slot:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_equal_bool:3 rt_b_char_code_at:3 rt_str_append2:3 rt_b_string_ref:3 rt_b_vec_ref:3 rt_b_i64_vec_ref:3 rt_b_f64_vec_ref:3 rt_b_f32_vec_ref:3 rt_b_i32_vec_ref:3 rt_b_u8_vec_ref:3 rt_b_vec_set:7 rt_b_i64_vec_set:7 rt_fbip_i64_vec_set:7 rt_b_f64_vec_set:7 rt_fbip_f64_vec_set:7 rt_b_f32_vec_set:7 rt_fbip_f32_vec_set:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_u8_vec_set:7 rt_fbip_u8_vec_set:7 "
+        )
     } else {
         return -1
     }

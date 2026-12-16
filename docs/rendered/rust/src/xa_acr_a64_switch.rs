@@ -211,20 +211,22 @@ fn xa_acr_a64_clear_ir() -> Val {
     let __th_1 = vec![vec![sym("ret")]];
     let __th_2 = xa_acr_a64_clear_pairs(1, 8, __th_1);
     let __th_3 = cons(vec![sym("add-i12"), 1, 0, 30], __th_2);
-    let __th_4 = cons(vec![sym("str-x"), 31, 1, 160], __th_3);
-    let __th_5 = xa_acr_a64_clear_pairs(1, 10, __th_4);
-    let __th_6 = cons(vec![sym("add-i12"), 1, 0, 17], __th_5);
-    let __th_7 = xa_acr_a64_clear_pairs(1, 4, __th_6);
-    let __th_8 = cons(vec![sym("add-i"), 1, 1, 4032], __th_7);
-    let __th_9 = cons(vec![sym("add-i12"), 1, 0, 15], __th_8);
-    let __th_10 = xa_acr_a64_clear_pairs(1, 2, __th_9);
-    let __th_11 = cons(vec![sym("add-i"), 1, 1, 1952], __th_10);
-    let __th_12 = cons(vec![sym("add-i12"), 1, 0, 15], __th_11);
-    let __th_13 = xa_acr_a64_clear_pairs(0, 32, __th_12);
-    let __th_14 = cons(vec![sym("lbl"), "rt_acr_clear_tc"], __th_13);
-    let __th_15 = cons(vec![sym("ret")], __th_14);
-    let __th_16 = xa_acr_a64_clear_pairs(0, 16, __th_15);
-    cons(vec![sym("lbl"), "rt_acr_clear_desc"], __th_16)
+    let __th_4 = cons(vec![sym("stp-off"), 31, 31, 1, 44], __th_3);
+    let __th_5 = cons(vec![sym("stp-off"), 31, 31, 1, 42], __th_4);
+    let __th_6 = cons(vec![sym("str-x"), 31, 1, 160], __th_5);
+    let __th_7 = xa_acr_a64_clear_pairs(1, 10, __th_6);
+    let __th_8 = cons(vec![sym("add-i12"), 1, 0, 17], __th_7);
+    let __th_9 = xa_acr_a64_clear_pairs(1, 4, __th_8);
+    let __th_10 = cons(vec![sym("add-i"), 1, 1, 4032], __th_9);
+    let __th_11 = cons(vec![sym("add-i12"), 1, 0, 15], __th_10);
+    let __th_12 = xa_acr_a64_clear_pairs(1, 2, __th_11);
+    let __th_13 = cons(vec![sym("add-i"), 1, 1, 1952], __th_12);
+    let __th_14 = cons(vec![sym("add-i12"), 1, 0, 15], __th_13);
+    let __th_15 = xa_acr_a64_clear_pairs(0, 32, __th_14);
+    let __th_16 = cons(vec![sym("lbl"), "rt_acr_clear_tc"], __th_15);
+    let __th_17 = cons(vec![sym("ret")], __th_16);
+    let __th_18 = xa_acr_a64_clear_pairs(0, 16, __th_17);
+    cons(vec![sym("lbl"), "rt_acr_clear_desc"], __th_18)
 }
 
 /// Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.

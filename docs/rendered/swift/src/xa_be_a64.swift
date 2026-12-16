@@ -196,38 +196,12 @@ func xaBeA64VecToList(_ v: Any?) -> Any? {
 
 /// Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 func xaBeA64CcCode(_ cc: Any?) -> Any? {
-    if (cc == "eq" || cc == "e") {
-        return 0
-    } else if cc == "ne" {
-        return 1
-    } else if (cc == "cs" || cc == "hs" || cc == "ae") {
-        return 2
-    } else if (cc == "cc" || cc == "lo" || cc == "b") {
-        return 3
-    } else if (cc == "mi" || cc == "s") {
-        return 4
-    } else if (cc == "pl" || cc == "ns") {
-        return 5
-    } else if (cc == "vs" || cc == "o") {
-        return 6
-    } else if (cc == "vc" || cc == "no") {
-        return 7
-    } else if (cc == "hi" || cc == "a") {
-        return 8
-    } else if (cc == "ls" || cc == "be") {
-        return 9
-    } else if cc == "ge" {
-        return 10
-    } else if (cc == "lt" || cc == "l") {
-        return 11
-    } else if (cc == "gt" || cc == "g") {
-        return 12
-    } else if cc == "le" {
-        return 13
-    } else if cc == "al" {
-        return 14
-    } else if cc == "nv" {
-        return 15
+    let n = xaKvUint(
+        cc,
+        " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 "
+    )
+    if n >= 0 {
+        return n
     } else if numberp(cc) {
         return cc & 15
     } else {

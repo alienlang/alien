@@ -2698,7 +2698,7 @@ func xaAirRtCoreGcPart1() any {
 // Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 // local
 func xaAirRtCoreGcPart2() any {
-	return []any{[]any{alSym("routine"), "rt_gc_run", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{
+	return xaAirRtSubst(alSym("_"), xaAirRtGcForm(2, []any{alSym("-"), alSym("new_hp"), alSym("to_s")}, nil), []any{[]any{alSym("routine"), "rt_gc_run", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{
 		alSym("impl"),
 		[]any{
 			alSym("apple"),
@@ -3056,11 +3056,7 @@ func xaAirRtCoreGcPart2() any {
 					alSym("gc-minor-cnt"),
 					[]any{alSym("+"), []any{alSym("tc-load"), alSym("gc-minor-cnt")}, 1},
 				},
-				[]any{
-					alSym("tc-store"),
-					alSym("gc-bytes-live"),
-					[]any{alSym("-"), alSym("new_hp"), alSym("to_s")},
-				},
+				alSym("_"),
 				[]any{alSym("hp-set"), alSym("new_hp")},
 				[]any{alSym("hl-set"), alSym("to_e")},
 			},
@@ -3194,7 +3190,7 @@ func xaAirRtCoreGcPart2() any {
 				},
 			},
 		},
-	}}
+	}})
 }
 
 // Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).

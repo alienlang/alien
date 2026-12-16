@@ -189,6 +189,7 @@ fn xa_acr_rt_core_env_and_tc_cleanup() -> Val {
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 63392], 4],
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 65472], 8],
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 69632], 21],
+            vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 69968], 4],
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 72704], 126],
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 122880], 16]
         ],

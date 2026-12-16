@@ -465,79 +465,13 @@ xa_be_a64_retguard_code(Attrs) ->
     case (A =:= nil orelse A =:= []) of
         true -> nil;
         false ->
-            K = al_cdr(A),
-            case (K =:= "any") of
-                true -> 0;
-                false -> case (K =:= "fix") of
-                    true -> 1;
-                    false -> case (K =:= "f64") of
-                        true -> 2;
-                        false -> case ((K =:= "string") orelse (K =:= "str")) of
-                            true -> 3;
-                            false -> case ((K =:= "symbol") orelse (K =:= "sym")) of
-                                true -> 4;
-                                false -> case (K =:= "pair") of
-                                    true -> 5;
-                                    false -> case (K =:= "list") of
-                                        true -> 6;
-                                        false -> case (K =:= "vec") of
-                                            true -> 7;
-                                            false -> case (K =:= "map") of
-                                                true -> 8;
-                                                false -> case ((K =:= "closure") orelse (K =:= "clo") orelse (K =:= "fn")) of
-                                                    true -> 9;
-                                                    false -> case (K =:= "slice") of
-                                                        true -> 10;
-                                                        false -> case (K =:= "pid") of
-                                                            true -> 11;
-                                                            false -> case (K =:= "i64-vec") of
-                                                                true -> 12;
-                                                                false -> case (K =:= "f64-vec") of
-                                                                    true -> 13;
-                                                                    false -> case (K =:= "f32-vec") of
-                                                                        true -> 14;
-                                                                        false -> case (K =:= "i32-vec") of
-                                                                            true -> 15;
-                                                                            false -> case (K =:= "u8-vec") of
-                                                                                true -> 16;
-                                                                                false -> case (K =:= "number") of
-                                                                                    true -> 17;
-                                                                                    false -> case (K =:= "bigint") of
-                                                                                        true -> 18;
-                                                                                        false -> case (K =:= "future") of
-                                                                                            true -> 19;
-                                                                                            false -> case (K =:= "raw-f64-struct") of
-                                                                                                true -> 20;
-                                                                                                false -> case (K =:= "raw-i64-struct") of
-                                                                                                    true -> 21;
-                                                                                                    false -> case (K =:= "ext-bytes") of
-                                                                                                        true -> 22;
-                                                                                                        false -> case (K =:= "mut-bytes") of
-                                                                                                            true -> 23;
-                                                                                                            false -> nil
-                                                                                                        end
-                                                                                                    end
-                                                                                                end
-                                                                                            end
-                                                                                        end
-                                                                                    end
-                                                                                end
-                                                                            end
-                                                                        end
-                                                                    end
-                                                                end
-                                                            end
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
+            N = xa_kv_uint(
+                al_cdr(A),
+                " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 "
+            ),
+            case (N < 0) of
+                true -> nil;
+                false -> N
             end
     end.
 
@@ -3709,35 +3643,7 @@ xa_be_a64_chk_gpr30_p(R) ->
 
 %% Validate that a condition code string is a legal ARMv8 condition mnemonic.
 xa_be_a64_chk_cc_p(Cc) ->
-    (is_list(Cc) andalso
-        ((Cc =:= "eq") orelse
-            (Cc =:= "e") orelse
-            (Cc =:= "ne") orelse
-            (Cc =:= "cs") orelse
-            (Cc =:= "hs") orelse
-            (Cc =:= "ae") orelse
-            (Cc =:= "cc") orelse
-            (Cc =:= "lo") orelse
-            (Cc =:= "b") orelse
-            (Cc =:= "mi") orelse
-            (Cc =:= "s") orelse
-            (Cc =:= "pl") orelse
-            (Cc =:= "ns") orelse
-            (Cc =:= "vs") orelse
-            (Cc =:= "o") orelse
-            (Cc =:= "vc") orelse
-            (Cc =:= "no") orelse
-            (Cc =:= "hi") orelse
-            (Cc =:= "a") orelse
-            (Cc =:= "ls") orelse
-            (Cc =:= "be") orelse
-            (Cc =:= "ge") orelse
-            (Cc =:= "lt") orelse
-            (Cc =:= "l") orelse
-            (Cc =:= "gt") orelse
-            (Cc =:= "g") orelse
-            (Cc =:= "le") orelse
-            (Cc =:= "al"))).
+    xa_set_has(Cc, " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al ").
 
 %% Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,
 %% scaled alignment, and ARMv8 constraints (such as `stlxr` status reg != value/base reg).

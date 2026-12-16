@@ -1746,101 +1746,92 @@ xa_air_rt_w2p_lock_part_10() ->
 %% Grow the shared slab table without mutating the original on mapping failure.
 % local
 xa_air_rt_w2p_sbin_register_routines() ->
-    [
+    xa_air_rt_subst(
+        '_',
+        xa_air_rt_gc_form(1, mbytes, nil),
         [
-            routine,
-            "rt_w2p_sbin_grow",
-            [[tc, i64], [tab, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
             [
-                'let*',
+                routine,
+                "rt_w2p_sbin_grow",
+                [[tc, i64], [tab, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
                 [
-                    [cap, i64, ['if', ['==', tab, 0], 0, [load, i64, ['i64->ptr', tab], 0]]],
-                    [len, i64, ['if', ['==', tab, 0], 0, [load, i64, ['i64->ptr', tab], 8]]],
-                    [ncap, i64, ['if', ['==', cap, 0], 128, [shl, cap, 1]]],
-                    [sz, i64, [call, "rt_w1s_sbin_bytes", ncap]],
-                    [ntab, i64, [sys, mmap, 0, sz, 3, 34, -1, 0]]
-                ],
-                ['if', ['or', ['<=', ntab, 0], ['u>', ntab, -4096]], [ret, 0]],
-                [store, i64, ['i64->ptr', ntab], 0, ncap],
-                [store, i64, ['i64->ptr', ntab], 8, len],
-                [
-                    'if',
-                    ['!=', tab, 0],
+                    'let*',
                     [
-                        progn,
-                        [memcpy, ['i64->ptr', ['+', ntab, 16]], ['i64->ptr', ['+', tab, 16]], [shl, len, 3]],
-                        ['call-void', "rt_w1s_sbin_reindex", ntab, len],
-                        ['sys-void', munmap, tab, [call, "rt_w1s_sbin_bytes", cap]]
-                    ]
-                ],
-                [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, ntab],
-                [ret, ntab]
-            ]
-        ],
-        [
-            routine,
-            "rt_w2p_sbin_register_tc",
-            [[tc, i64], [m, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
+                        [cap, i64, ['if', ['==', tab, 0], 0, [load, i64, ['i64->ptr', tab], 0]]],
+                        [len, i64, ['if', ['==', tab, 0], 0, [load, i64, ['i64->ptr', tab], 8]]],
+                        [ncap, i64, ['if', ['==', cap, 0], 128, [shl, cap, 1]]],
+                        [sz, i64, [call, "rt_w1s_sbin_bytes", ncap]],
+                        [ntab, i64, [sys, mmap, 0, sz, 3, 34, -1, 0]]
+                    ],
+                    ['if', ['or', ['<=', ntab, 0], ['u>', ntab, -4096]], [ret, 0]],
+                    [store, i64, ['i64->ptr', ntab], 0, ncap],
+                    [store, i64, ['i64->ptr', ntab], 8, len],
+                    [
+                        'if',
+                        ['!=', tab, 0],
+                        [
+                            progn,
+                            [memcpy, ['i64->ptr', ['+', ntab, 16]], ['i64->ptr', ['+', tab, 16]], [shl, len, 3]],
+                            ['call-void', "rt_w1s_sbin_reindex", ntab, len],
+                            ['sys-void', munmap, tab, [call, "rt_w1s_sbin_bytes", cap]]
+                        ]
+                    ],
+                    [store, i64, ['i64->ptr', ['+', tc, 69648]], 0, ntab],
+                    [ret, ntab]
+                ]
+            ],
             [
-                'let*',
-                [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]], [slot, i64, 0], [len, i64, 0]],
+                routine,
+                "rt_w2p_sbin_register_tc",
+                [[tc, i64], [m, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
                 [
-                    'if',
-                    ['!=', tab, 0],
+                    'let*',
+                    [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]], [slot, i64, 0], [len, i64, 0]],
                     [
-                        progn,
-                        ['set!', slot, [call, "rt_w1s_sbin_slot", tab, m]],
-                        ['if', ['!=', [load, i64, ['i64->ptr', slot], 0], 0], [ret, 1]],
-                        ['set!', len, [load, i64, ['i64->ptr', tab], 8]]
-                    ]
-                ],
-                [
-                    'if',
-                    ['or', ['==', tab, 0], ['>=', len, [load, i64, ['i64->ptr', tab], 0]]],
+                        'if',
+                        ['!=', tab, 0],
+                        [
+                            progn,
+                            ['set!', slot, [call, "rt_w1s_sbin_slot", tab, m]],
+                            ['if', ['!=', [load, i64, ['i64->ptr', slot], 0], 0], [ret, 1]],
+                            ['set!', len, [load, i64, ['i64->ptr', tab], 8]]
+                        ]
+                    ],
                     [
-                        progn,
-                        ['set!', tab, [call, "rt_w2p_sbin_grow", tc, tab]],
-                        ['if', ['==', tab, 0], [ret, 0]],
-                        ['set!', slot, [call, "rt_w1s_sbin_slot", tab, m]]
-                    ]
-                ],
-                [storex, i64, ['i64->ptr', ['+', tab, 16]], len, 8, 0, m],
-                [store, i64, ['i64->ptr', slot], 0, ['+', len, 1]],
-                [store, i64, ['i64->ptr', tab], 8, ['+', len, 1]],
-                [xadd, i64, ['i64->ptr', m], 8, 1],
-                [
-                    store,
-                    i64,
-                    ['i64->ptr', ['+', tc, 69704]],
-                    0,
-                    ['+', [load, i64, ['i64->ptr', ['+', tc, 69704]], 0], [load, i64, ['i64->ptr', m], 0]]
-                ],
-                [
-                    store,
-                    i64,
-                    ['i64->ptr', ['+', tc, 69712]],
-                    0,
-                    ['+', [load, i64, ['i64->ptr', ['+', tc, 69712]], 0], 1]
-                ],
-                [ret, 1]
+                        'if',
+                        ['or', ['==', tab, 0], ['>=', len, [load, i64, ['i64->ptr', tab], 0]]],
+                        [
+                            progn,
+                            ['set!', tab, [call, "rt_w2p_sbin_grow", tc, tab]],
+                            ['if', ['==', tab, 0], [ret, 0]],
+                            ['set!', slot, [call, "rt_w1s_sbin_slot", tab, m]]
+                        ]
+                    ],
+                    [storex, i64, ['i64->ptr', ['+', tab, 16]], len, 8, 0, m],
+                    [store, i64, ['i64->ptr', slot], 0, ['+', len, 1]],
+                    [store, i64, ['i64->ptr', tab], 8, ['+', len, 1]],
+                    [xadd, i64, ['i64->ptr', m], 8, 1],
+                    '_',
+                    [ret, 1]
+                ]
+            ],
+            [
+                routine,
+                "rt_w2p_sbin_register",
+                [[m, i64]],
+                '->',
+                [i64],
+                [attrs, noguard],
+                [tailcall, "rt_w2p_sbin_register_tc", ['tc-load', base], m]
             ]
-        ],
-        [
-            routine,
-            "rt_w2p_sbin_register",
-            [[m, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [tailcall, "rt_w2p_sbin_register_tc", ['tc-load', base], m]
         ]
-    ].
+    ).
 
 %% Part 11 of the lock and wire-codec routine bundle assembled by xa-air-rt-w2p-lock-codec-routines: rt_w2p_sbin_release_all_tc .. rt_w2p_enc_u64 (7 routines).
 % local
@@ -1855,6 +1846,7 @@ xa_air_rt_w2p_lock_part_11() ->
             [attrs, noguard, 'no-tc'],
             [store, i64, ['i64->ptr', ['+', tc, 69704]], 0, 0],
             [store, i64, ['i64->ptr', ['+', tc, 69712]], 0, 0],
+            [store, i64, ['i64->ptr', ['+', tc, 69992]], 0, 0],
             [
                 'let',
                 [[tab, i64, [load, i64, ['i64->ptr', ['+', tc, 69648]], 0]]],

@@ -751,62 +751,35 @@ func xaAirRtParseRoutineHdr(form any) any {
 
 // Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 func xaAirRtNogcExtP(fnm any) any {
-	return (alEqual(fnm, "rt_sha256_blocks_shani") ||
-		alEqual(fnm, "rt_sha1_blocks_shani") ||
-		alEqual(fnm, "rt_crc32c_hw") ||
-		alEqual(fnm, "rt_x64_detect_avx2_fma") ||
-		alEqual(fnm, "rt_x64_detect_avx512vl_dq") ||
-		alEqual(fnm, "rt_x64_detect_sse41") ||
-		alEqual(fnm, "rt_x64_detect_sha_ni") ||
-		alEqual(fnm, "rt_aead_hw_probe") ||
-		alEqual(fnm, "rt_aead_aes128_ecb_hw") ||
-		alEqual(fnm, "rt_aead_aes_ecb_hw") ||
-		alEqual(fnm, "rt_aead_aes128_cbcmac_hw") ||
-		alEqual(fnm, "rt_aead_aes128_ctr_hw") ||
-		alEqual(fnm, "rt_aead_aes128_gcm_hw") ||
-		alEqual(fnm, "rt_aead_aes256_gcm_hw") ||
-		alEqual(fnm, "rt_aead_chacha20_avx2") ||
-		alEqual(fnm, "rt_aead_chacha20_avx512") ||
-		alEqual(fnm, "rt_aead_aes256_gcm_siv_hw") ||
-		alEqual(fnm, "rt_argon2_fill_block_avx512") ||
-		alEqual(fnm, "rt_argon2_fill_block_avx2") ||
-		alEqual(fnm, "rt_sha512_hw_probe") ||
-		alEqual(fnm, "rt_sha512_blocks_hw") ||
-		alEqual(fnm, "rt_sha512_blocks_avx512") ||
-		alEqual(fnm, "rt_pqc_hw_probe") ||
-		alEqual(fnm, "rt_keccak4x_hw") ||
-		alEqual(fnm, "rt_keccak1x_hw") ||
-		alEqual(fnm, "rt_keccak1x_avx512") ||
-		alEqual(fnm, "rt_keccak1x_absorb_avx512") ||
-		alEqual(fnm, "rt_pqmul_avx2") ||
-		alEqual(fnm, "rt_ntt_avx2") ||
-		alEqual(fnm, "rt_ecc_hw_probe") ||
-		alEqual(fnm, "rt_fe25519_mul_hw") ||
-		alEqual(fnm, "rt_fe25519_sq_hw") ||
-		alEqual(fnm, "rt_p256_mont_mul_hw") ||
-		alEqual(fnm, "rt_p256_mont_sq_hw") ||
-		alEqual(fnm, "rt_fe25519_add_hw") ||
-		alEqual(fnm, "rt_fe25519_sub_hw") ||
-		alEqual(fnm, "rt_p256_add_hw") ||
-		alEqual(fnm, "rt_p256_sub_hw") ||
-		alEqual(fnm, "rt_p256_dbl_hw") ||
-		alEqual(fnm, "rt_p256_madd_hw") ||
-		alEqual(fnm, "rt_fe25519_ed_dbl_hw") ||
-		alEqual(fnm, "rt_fe25519_ed_add_hw") ||
-		alEqual(fnm, "rt_ecc_lookup_hw") ||
-		alEqual(fnm, "rt_p384_mont_mul_hw") ||
-		alEqual(fnm, "rt_p384_mont_sq_hw") ||
-		alEqual(fnm, "rt_p384_add_hw") ||
-		alEqual(fnm, "rt_p384_sub_hw") ||
-		alEqual(fnm, "rt_p384_lookup_hw") ||
-		alEqual(fnm, "rt_modexp_hw_probe") ||
-		alEqual(fnm, "rt_mont_mul_hw") ||
-		alEqual(fnm, "rt_mont_sqr_hw") ||
-		alEqual(fnm, "rt_mont_gather_hw") ||
-		alEqual(fnm, "rt_mont_rmodn_hw") ||
-		alEqual(fnm, "rt_ffi_bmi2_probe") ||
-		alEqual(fnm, "rt_ffi_leb128_dec_bmi2") ||
-		alEqual(fnm, "rt_ffi_leb128_enc_bmi2"))
+	return alAnd(
+		stringp(fnm),
+		func() any {
+			return alAnd(
+				(alLen(fnm) >= 11),
+				func() any {
+					return alAnd(
+						(alAt(fnm, 0) == 114),
+						func() any {
+							return alAnd(
+								(alAt(fnm, 1) == 116),
+								func() any {
+									return alAnd(
+										(alAt(fnm, 2) == 95),
+										func() any {
+											return xaSetHas(
+												fnm,
+												" rt_sha256_blocks_shani rt_sha1_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_pqmul_avx2 rt_ntt_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 ",
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.

@@ -505,62 +505,15 @@ func xaAirRtParseRoutineHdr(_ form: Any?) -> Any? {
 
 /// Reports whether an external hand-assembled trampoline symbol is a non-GC leaf (read/write only).
 func xaAirRtNogcExtP(_ fnm: Any?) -> Any? {
-    return (fnm == "rt_sha256_blocks_shani" ||
-        fnm == "rt_sha1_blocks_shani" ||
-        fnm == "rt_crc32c_hw" ||
-        fnm == "rt_x64_detect_avx2_fma" ||
-        fnm == "rt_x64_detect_avx512vl_dq" ||
-        fnm == "rt_x64_detect_sse41" ||
-        fnm == "rt_x64_detect_sha_ni" ||
-        fnm == "rt_aead_hw_probe" ||
-        fnm == "rt_aead_aes128_ecb_hw" ||
-        fnm == "rt_aead_aes_ecb_hw" ||
-        fnm == "rt_aead_aes128_cbcmac_hw" ||
-        fnm == "rt_aead_aes128_ctr_hw" ||
-        fnm == "rt_aead_aes128_gcm_hw" ||
-        fnm == "rt_aead_aes256_gcm_hw" ||
-        fnm == "rt_aead_chacha20_avx2" ||
-        fnm == "rt_aead_chacha20_avx512" ||
-        fnm == "rt_aead_aes256_gcm_siv_hw" ||
-        fnm == "rt_argon2_fill_block_avx512" ||
-        fnm == "rt_argon2_fill_block_avx2" ||
-        fnm == "rt_sha512_hw_probe" ||
-        fnm == "rt_sha512_blocks_hw" ||
-        fnm == "rt_sha512_blocks_avx512" ||
-        fnm == "rt_pqc_hw_probe" ||
-        fnm == "rt_keccak4x_hw" ||
-        fnm == "rt_keccak1x_hw" ||
-        fnm == "rt_keccak1x_avx512" ||
-        fnm == "rt_keccak1x_absorb_avx512" ||
-        fnm == "rt_pqmul_avx2" ||
-        fnm == "rt_ntt_avx2" ||
-        fnm == "rt_ecc_hw_probe" ||
-        fnm == "rt_fe25519_mul_hw" ||
-        fnm == "rt_fe25519_sq_hw" ||
-        fnm == "rt_p256_mont_mul_hw" ||
-        fnm == "rt_p256_mont_sq_hw" ||
-        fnm == "rt_fe25519_add_hw" ||
-        fnm == "rt_fe25519_sub_hw" ||
-        fnm == "rt_p256_add_hw" ||
-        fnm == "rt_p256_sub_hw" ||
-        fnm == "rt_p256_dbl_hw" ||
-        fnm == "rt_p256_madd_hw" ||
-        fnm == "rt_fe25519_ed_dbl_hw" ||
-        fnm == "rt_fe25519_ed_add_hw" ||
-        fnm == "rt_ecc_lookup_hw" ||
-        fnm == "rt_p384_mont_mul_hw" ||
-        fnm == "rt_p384_mont_sq_hw" ||
-        fnm == "rt_p384_add_hw" ||
-        fnm == "rt_p384_sub_hw" ||
-        fnm == "rt_p384_lookup_hw" ||
-        fnm == "rt_modexp_hw_probe" ||
-        fnm == "rt_mont_mul_hw" ||
-        fnm == "rt_mont_sqr_hw" ||
-        fnm == "rt_mont_gather_hw" ||
-        fnm == "rt_mont_rmodn_hw" ||
-        fnm == "rt_ffi_bmi2_probe" ||
-        fnm == "rt_ffi_leb128_dec_bmi2" ||
-        fnm == "rt_ffi_leb128_enc_bmi2")
+    return (stringp(fnm) &&
+        Int64(fnm.count) >= 11 &&
+        fnm[0] == 114 &&
+        fnm[1] == 116 &&
+        fnm[2] == 95 &&
+        (xaSetHas(
+            fnm,
+            " rt_sha256_blocks_shani rt_sha1_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_pqmul_avx2 rt_ntt_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_ffi_bmi2_probe rt_ffi_leb128_dec_bmi2 rt_ffi_leb128_enc_bmi2 "
+        )) != nil)
 }
 
 /// Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.

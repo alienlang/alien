@@ -170,6 +170,7 @@ def xa_acr_rt_core_env_and_tc_cleanup():
             [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 63392], 4],
             [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 65472], 8],
             [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 69632], 21],
+            [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 69968], 4],
             [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 72704], 126],
             [sym("call-void"), "rt_acr_scrub_qwords", [sym("+"), sym("tc"), 122880], 16]
         ],

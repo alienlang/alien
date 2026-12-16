@@ -444,17 +444,8 @@
 
 ;; Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
 (def xa-be-a64-ccsw-cold-callee-p (lbl)
-  (and (stringp lbl) (fx>= (len lbl) 6)
-       (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
-       (or (equal lbl "rt_b_char_code_at") (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_string_ref")
-           (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_alloc_big")
-           (equal lbl "rt_add2") (equal lbl "rt_sub2") (equal lbl "rt_mul2") (equal lbl "rt_div2")
-           (equal lbl "rt_add2_fold") (equal lbl "rt_sub2_fold") (equal lbl "rt_mul2_fold")
-           (equal lbl "rt_mod2") (equal lbl "rt_neg") (equal lbl "rt_cmp")
-           (equal lbl "rt_b_lt") (equal lbl "rt_b_gt") (equal lbl "rt_b_le") (equal lbl "rt_b_ge")
-           (equal lbl "rt_b_num_eq") (equal lbl "rt_b_at") (equal lbl "rt_rem_slot")
-           (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_scan_atom") (equal lbl "rt_b_bytes_find_byte")
-           (equal lbl "rt_b_error"))))
+  (and (stringp lbl) (fx>= (len lbl) 6) (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
+       (xa-set-has lbl " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error ")))
 
 ;; True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).
 (def xa-be-a64-ccsw-reads-flags-p (ins)

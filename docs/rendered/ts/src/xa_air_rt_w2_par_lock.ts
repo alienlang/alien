@@ -2662,160 +2662,147 @@ function xaAirRtW2pLockPart10(): unknown {
 /** Grow the shared slab table without mutating the original on mapping failure. */
 // local
 function xaAirRtW2pSbinRegisterRoutines(): unknown {
-  return [
+  return xaAirRtSubst(
+    sym("_"),
+    xaAirRtGcForm(1n, sym("mbytes"), null),
     [
-      sym("routine"),
-      "rt_w2p_sbin_grow",
-      [[sym("tc"), sym("i64")], [sym("tab"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
       [
-        sym("let*"),
+        sym("routine"),
+        "rt_w2p_sbin_grow",
+        [[sym("tc"), sym("i64")], [sym("tab"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
         [
+          sym("let*"),
           [
-            sym("cap"),
-            sym("i64"),
             [
-              sym("if"),
-              [sym("=="), sym("tab"), 0n],
-              0n,
-              [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 0n]
+              sym("cap"),
+              sym("i64"),
+              [
+                sym("if"),
+                [sym("=="), sym("tab"), 0n],
+                0n,
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 0n]
+              ]
+            ],
+            [
+              sym("len"),
+              sym("i64"),
+              [
+                sym("if"),
+                [sym("=="), sym("tab"), 0n],
+                0n,
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8n]
+              ]
+            ],
+            [
+              sym("ncap"),
+              sym("i64"),
+              [sym("if"), [sym("=="), sym("cap"), 0n], 128n, [sym("shl"), sym("cap"), 1n]]
+            ],
+            [sym("sz"), sym("i64"), [sym("call"), "rt_w1s_sbin_bytes", sym("ncap")]],
+            [sym("ntab"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("sz"), 3n, 34n, -1n, 0n]]
+          ],
+          [
+            sym("if"),
+            [sym("or"), [sym("<="), sym("ntab"), 0n], [sym("u>"), sym("ntab"), -4096n]],
+            [sym("ret"), 0n]
+          ],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ntab")], 0n, sym("ncap")],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ntab")], 8n, sym("len")],
+          [
+            sym("if"),
+            [sym("!="), sym("tab"), 0n],
+            [
+              sym("progn"),
+              [
+                sym("memcpy"),
+                [sym("i64->ptr"), [sym("+"), sym("ntab"), 16n]],
+                [sym("i64->ptr"), [sym("+"), sym("tab"), 16n]],
+                [sym("shl"), sym("len"), 3n]
+              ],
+              [sym("call-void"), "rt_w1s_sbin_reindex", sym("ntab"), sym("len")],
+              [sym("sys-void"), sym("munmap"), sym("tab"), [sym("call"), "rt_w1s_sbin_bytes", sym("cap")]]
+            ]
+          ],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n, sym("ntab")],
+          [sym("ret"), sym("ntab")]
+        ]
+      ],
+      [
+        sym("routine"),
+        "rt_w2p_sbin_register_tc",
+        [[sym("tc"), sym("i64")], [sym("m"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
+        [
+          sym("let*"),
+          [
+            [
+              sym("tab"),
+              sym("i64"),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n]
+            ],
+            [sym("slot"), sym("i64"), 0n],
+            [sym("len"), sym("i64"), 0n]
+          ],
+          [
+            sym("if"),
+            [sym("!="), sym("tab"), 0n],
+            [
+              sym("progn"),
+              [sym("set!"), sym("slot"), [sym("call"), "rt_w1s_sbin_slot", sym("tab"), sym("m")]],
+              [
+                sym("if"),
+                [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n], 0n],
+                [sym("ret"), 1n]
+              ],
+              [sym("set!"), sym("len"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8n]]
             ]
           ],
           [
+            sym("if"),
+            [
+              sym("or"),
+              [sym("=="), sym("tab"), 0n],
+              [sym(">="), sym("len"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 0n]]
+            ],
+            [
+              sym("progn"),
+              [sym("set!"), sym("tab"), [sym("call"), "rt_w2p_sbin_grow", sym("tc"), sym("tab")]],
+              [sym("if"), [sym("=="), sym("tab"), 0n], [sym("ret"), 0n]],
+              [sym("set!"), sym("slot"), [sym("call"), "rt_w1s_sbin_slot", sym("tab"), sym("m")]]
+            ]
+          ],
+          [
+            sym("storex"),
+            sym("i64"),
+            [sym("i64->ptr"), [sym("+"), sym("tab"), 16n]],
             sym("len"),
-            sym("i64"),
-            [
-              sym("if"),
-              [sym("=="), sym("tab"), 0n],
-              0n,
-              [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8n]
-            ]
+            8n,
+            0n,
+            sym("m")
           ],
-          [
-            sym("ncap"),
-            sym("i64"),
-            [sym("if"), [sym("=="), sym("cap"), 0n], 128n, [sym("shl"), sym("cap"), 1n]]
-          ],
-          [sym("sz"), sym("i64"), [sym("call"), "rt_w1s_sbin_bytes", sym("ncap")]],
-          [sym("ntab"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("sz"), 3n, 34n, -1n, 0n]]
-        ],
-        [
-          sym("if"),
-          [sym("or"), [sym("<="), sym("ntab"), 0n], [sym("u>"), sym("ntab"), -4096n]],
-          [sym("ret"), 0n]
-        ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ntab")], 0n, sym("ncap")],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ntab")], 8n, sym("len")],
-        [
-          sym("if"),
-          [sym("!="), sym("tab"), 0n],
-          [
-            sym("progn"),
-            [
-              sym("memcpy"),
-              [sym("i64->ptr"), [sym("+"), sym("ntab"), 16n]],
-              [sym("i64->ptr"), [sym("+"), sym("tab"), 16n]],
-              [sym("shl"), sym("len"), 3n]
-            ],
-            [sym("call-void"), "rt_w1s_sbin_reindex", sym("ntab"), sym("len")],
-            [sym("sys-void"), sym("munmap"), sym("tab"), [sym("call"), "rt_w1s_sbin_bytes", sym("cap")]]
-          ]
-        ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n, sym("ntab")],
-        [sym("ret"), sym("ntab")]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_w2p_sbin_register_tc",
-      [[sym("tc"), sym("i64")], [sym("m"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n, [sym("+"), sym("len"), 1n]],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8n, [sym("+"), sym("len"), 1n]],
+          [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("m")], 8n, 1n],
+          sym("_"),
+          [sym("ret"), 1n]
+        ]
+      ],
       [
-        sym("let*"),
-        [
-          [
-            sym("tab"),
-            sym("i64"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69648n]], 0n]
-          ],
-          [sym("slot"), sym("i64"), 0n],
-          [sym("len"), sym("i64"), 0n]
-        ],
-        [
-          sym("if"),
-          [sym("!="), sym("tab"), 0n],
-          [
-            sym("progn"),
-            [sym("set!"), sym("slot"), [sym("call"), "rt_w1s_sbin_slot", sym("tab"), sym("m")]],
-            [
-              sym("if"),
-              [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n], 0n],
-              [sym("ret"), 1n]
-            ],
-            [sym("set!"), sym("len"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8n]]
-          ]
-        ],
-        [
-          sym("if"),
-          [
-            sym("or"),
-            [sym("=="), sym("tab"), 0n],
-            [sym(">="), sym("len"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tab")], 0n]]
-          ],
-          [
-            sym("progn"),
-            [sym("set!"), sym("tab"), [sym("call"), "rt_w2p_sbin_grow", sym("tc"), sym("tab")]],
-            [sym("if"), [sym("=="), sym("tab"), 0n], [sym("ret"), 0n]],
-            [sym("set!"), sym("slot"), [sym("call"), "rt_w1s_sbin_slot", sym("tab"), sym("m")]]
-          ]
-        ],
-        [
-          sym("storex"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tab"), 16n]],
-          sym("len"),
-          8n,
-          0n,
-          sym("m")
-        ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0n, [sym("+"), sym("len"), 1n]],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tab")], 8n, [sym("+"), sym("len"), 1n]],
-        [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("m")], 8n, 1n],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]],
-          0n,
-          [
-            sym("+"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n],
-            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("m")], 0n]
-          ]
-        ],
-        [
-          sym("store"),
-          sym("i64"),
-          [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]],
-          0n,
-          [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]], 0n], 1n]
-        ],
-        [sym("ret"), 1n]
+        sym("routine"),
+        "rt_w2p_sbin_register",
+        [[sym("m"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
+        [sym("tailcall"), "rt_w2p_sbin_register_tc", [sym("tc-load"), sym("base")], sym("m")]
       ]
-    ],
-    [
-      sym("routine"),
-      "rt_w2p_sbin_register",
-      [[sym("m"), sym("i64")]],
-      sym("->"),
-      [sym("i64")],
-      [sym("attrs"), sym("noguard")],
-      [sym("tailcall"), "rt_w2p_sbin_register_tc", [sym("tc-load"), sym("base")], sym("m")]
     ]
-  ];
+  );
 }
 
 /** Part 11 of the lock and wire-codec routine bundle assembled by xa-air-rt-w2p-lock-codec-routines: rt_w2p_sbin_release_all_tc .. rt_w2p_enc_u64 (7 routines). */
@@ -2831,6 +2818,7 @@ function xaAirRtW2pLockPart11(): unknown {
       [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n, 0n],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]], 0n, 0n],
+      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992n]], 0n, 0n],
       [
         sym("let"),
         [

@@ -2940,32 +2940,10 @@ fun xaBeWasmEmitVreduce(ins: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
 
 // SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 fun xaBeWasmSimdOpP(op: Any?): Any? {
-    return (op == "v.add" ||
-        op == "v.sub" ||
-        op == "v.mul" ||
-        op == "v.min" ||
-        op == "v.max" ||
-        op == "v.and" ||
-        op == "v.or" ||
-        op == "v.xor" ||
-        op == "v.cmpeq" ||
-        op == "v.cmpgt" ||
-        op == "v.fma" ||
-        op == "v.umulhs" ||
-        op == "v.shr" ||
-        op == "v.shl" ||
-        op == "v.sdot" ||
-        op == "v.broadcast" ||
-        op == "v.pack" ||
-        op == "v.packh" ||
-        op == "v.extract" ||
-        op == "v.movemask" ||
-        op == "v.widen" ||
-        op == "v.reduce" ||
-        op == "v.div" ||
-        op == "v.sqrt" ||
-        op == "v.f16.widen" ||
-        op == "v.f16.narrow")
+    return xaSetHas(
+        op,
+        " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "
+    )
 }
 
 // Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).

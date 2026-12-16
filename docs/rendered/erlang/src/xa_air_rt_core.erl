@@ -1392,7 +1392,7 @@ xa_air_rt_core_gc_part_1() ->
 %% Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 % local
 xa_air_rt_core_gc_part_2() ->
-    [
+    xa_air_rt_subst('_', xa_air_rt_gc_form(2, ['-', new_hp, to_s], nil), [
         [
             routine,
             "rt_gc_run",
@@ -1547,7 +1547,7 @@ xa_air_rt_core_gc_part_2() ->
                         ['tc-store', 'old-alt-start', from_s],
                         ['tc-store', 'old-alt-end', from_e],
                         ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]],
-                        ['tc-store', 'gc-bytes-live', ['-', new_hp, to_s]],
+                        '_',
                         ['hp-set', new_hp],
                         ['hl-set', to_e]
                     ]
@@ -1624,7 +1624,7 @@ xa_air_rt_core_gc_part_2() ->
                 ]
             ]
         ]
-    ].
+    ]).
 
 %% Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).
 xa_air_rt_core_gc_routines() ->
