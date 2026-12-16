@@ -480,7 +480,11 @@ private fun xaBeWasmDietGcHooks(usesSyms: Any?, rtSet: Any?, compactP: Any?, emb
                         "i64",
                         listOf(
                             "+",
-                            listOf("+", listOf("shl", "live_o", 1L), listOf("call", "rt_w1s_req_room", "req")),
+                            listOf(
+                                "+",
+                                if (embP != null) listOf("+", "live_o", listOf("shr", "live_o", 1L)) else listOf("shl", "live_o", 1L),
+                                listOf("call", "rt_w1s_req_room", "req")
+                            ),
                             4096L
                         )
                     ),
@@ -6762,6 +6766,110 @@ private fun xaBeWasmDietAllocSlowRoutines(usesArena: Any?): Any? {
 private fun xaBeWasmDietCompactGcRun(embP: Any?, adaptP: Any?): Any? {
     val minG = if (embP != null) 16384L else 65536L
     val s0Expr = if (embP != null) listOf("tc-load", "semi-size") else listOf("+", listOf("tc-load", "semi-size"), "nsz")
+    val nurCap = if (embP != null) 262144L else 2097152L
+    val nurTn = if (embP != null) listOf("and", listOf("+", listOf("shr", "live_o", 1L), 65535L), -65536L) else listOf("and", listOf("+", listOf("shl", "live_o", 2L), 65535L), -65536L)
+    val extraE = run {
+        if (embP != null) {
+            listOf(
+                "if",
+                listOf(">", "maj_req", 1L),
+                "maj_req",
+                listOf("if", listOf("<", "maj_req", 0L), listOf("-", 0L, "maj_req"), 0L)
+            )
+        } else {
+            listOf("if", listOf(">", "maj_req", 1L), "maj_req", 0L)
+        }
+    }
+    val needE = run {
+        if (embP != null) {
+            listOf(
+                "+",
+                listOf(
+                    "if",
+                    listOf("and", listOf(">", "maj_req", 1L), listOf("u>=", "copy_sz", 1048576L)),
+                    listOf("if", listOf("u>", "extra_need", "copy_sz"), "extra_need", "copy_sz"),
+                    listOf("+", "copy_sz", "extra_need")
+                ),
+                4096L
+            )
+        } else {
+            listOf("+", listOf("+", "copy_sz", "extra_need"), 4096L)
+        }
+    }
+    val embRetry = run {
+        if (embP != null) {
+            listOf(
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf(">", "maj_req", 1L),
+                        listOf("u>", listOf("+", "live_o", "extra_need"), "new_sz")
+                    ),
+                    listOf(
+                        "let",
+                        listOf(listOf("kp", "i64", listOf("and", listOf("+", "live_o", 4095L), -4096L))),
+                        listOf(
+                            "if",
+                            listOf("u<", "kp", "new_sz"),
+                            listOf(
+                                "progn",
+                                listOf("sys-void", "munmap", listOf("+", "new_old", "kp"), listOf("-", "new_sz", "kp")),
+                                listOf("tc-store", "old-end", listOf("+", "new_old", "kp"))
+                            )
+                        ),
+                        listOf("tc-store", "is-major", listOf("-", 0L, "extra_need")),
+                        listOf("tailcall", "rt_gc_run")
+                    )
+                )
+            )
+        } else {
+            null
+        }
+    }
+    val newSzGrow = run {
+        if (embP != null) {
+            listOf(listOf("if", listOf("u<", "new_sz", "min_sz"), listOf("set!", "new_sz", "min_sz")))
+        } else {
+            listOf(
+                listOf(
+                    "while",
+                    listOf("and", listOf("u<", "new_sz", "min_sz"), listOf("u<", "new_sz", 1073741824L)),
+                    listOf("set!", "new_sz", listOf("shl", "new_sz", 1L))
+                ),
+                listOf("if", listOf("u<", "new_sz", "min_sz"), listOf("set!", "new_sz", "min_sz"))
+            )
+        }
+    }
+    val semiUpd = run {
+        if (embP != null) {
+            listOf(
+                listOf(
+                    "let",
+                    listOf(
+                        listOf(
+                            "es",
+                            "i64",
+                            listOf(
+                                "and",
+                                listOf("+", listOf("+", listOf("+", "live_o", listOf("shr", "live_o", 1L)), 65536L), 4095L),
+                                -4096L
+                            )
+                        )
+                    ),
+                    listOf("if", listOf("u>", "es", "s_cur"), listOf("set!", "s_cur", "es"))
+                )
+            )
+        } else {
+            listOf(
+                listOf(
+                    "while",
+                    listOf("and", listOf("u<=", "s_cur", "s_need"), listOf("u<", "s_cur", 1073741824L)),
+                    listOf("set!", "s_cur", listOf("shl", "s_cur", 1L))
+                )
+            )
+        }
+    }
     val adaptNur = run {
         if (adaptP != null) {
             listOf(
@@ -6771,12 +6879,12 @@ private fun xaBeWasmDietCompactGcRun(embP: Any?, adaptP: Any?): Any? {
                         "and",
                         listOf("!=", "ns", 0L),
                         listOf("u>=", "live_o", 131072L),
-                        listOf("u<", listOf("-", "ne", "ns"), 2097152L)
+                        listOf("u<", listOf("-", "ne", "ns"), nurCap)
                     ),
                     listOf(
                         "let",
-                        listOf(listOf("tn", "i64", listOf("and", listOf("+", listOf("shl", "live_o", 2L), 65535L), -65536L))),
-                        listOf("if", listOf("u>", "tn", 2097152L), listOf("set!", "tn", 2097152L)),
+                        listOf(listOf("tn", "i64", nurTn)),
+                        listOf("if", listOf("u>", "tn", nurCap), listOf("set!", "tn", nurCap)),
                         listOf(
                             "if",
                             listOf("u>", "tn", listOf("-", "ne", "ns")),
@@ -6994,23 +7102,15 @@ private fun xaBeWasmDietCompactGcRun(embP: Any?, adaptP: Any?): Any? {
             "let*",
             listOf(
                 listOf("old_used", "i64", listOf("if", listOf("u>=", "ob", "os"), listOf("-", "ob", "os"), 0L)),
-                listOf("extra_need", "i64", listOf("if", listOf(">", "maj_req", 1L), "maj_req", 0L)),
-                listOf(
-                    "need",
-                    "i64",
-                    listOf("+", listOf("+", listOf("+", "old_used", "used_n"), "extra_need"), 4096L)
-                ),
+                listOf("copy_sz", "i64", listOf("+", "old_used", "used_n")),
+                listOf("extra_need", "i64", extraE),
+                listOf("need", "i64", needE),
                 listOf("min_sz", "i64", listOf("and", listOf("+", "need", 4095L), -4096L)),
                 listOf("s0", "i64", s0Expr),
                 listOf("new_sz", "i64", listOf("if", listOf("u<", "s0", minG), minG, "s0")),
                 listOf("new_old", "i64", 0L)
             ),
-            listOf(
-                "while",
-                listOf("and", listOf("u<", "new_sz", "min_sz"), listOf("u<", "new_sz", 1073741824L)),
-                listOf("set!", "new_sz", listOf("shl", "new_sz", 1L))
-            ),
-            listOf("if", listOf("u<", "new_sz", "min_sz"), listOf("set!", "new_sz", "min_sz")),
+            alUnquoteSplice(newSzGrow),
             listOf(
                 "if",
                 listOf(
@@ -7101,11 +7201,7 @@ private fun xaBeWasmDietCompactGcRun(embP: Any?, adaptP: Any?): Any? {
                     listOf("tc-store", "old-start", "new_old"),
                     listOf("tc-store", "old-end", listOf("+", "new_old", "new_sz")),
                     listOf("tc-store", "old-bump", "final_to"),
-                    listOf(
-                        "while",
-                        listOf("and", listOf("u<=", "s_cur", "s_need"), listOf("u<", "s_cur", 1073741824L)),
-                        listOf("set!", "s_cur", listOf("shl", "s_cur", 1L))
-                    ),
+                    alUnquoteSplice(semiUpd),
                     listOf("tc-store", "semi-size", "s_cur"),
                     listOf("tc-store", "gc-bytes-live", "live_o"),
                     listOf("tc-store", "remset-count", 0L),
@@ -7146,6 +7242,7 @@ private fun xaBeWasmDietCompactGcRun(embP: Any?, adaptP: Any?): Any? {
                             listOf("call-void", "rt_w1s_sync_arenas", "tc", "ns")
                         )
                     ),
+                    alUnquoteSplice(embRetry),
                     listOf(
                         "call-void",
                         "rt_w1s_old_trim",

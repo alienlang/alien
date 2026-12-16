@@ -1,0 +1,108 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm_embedded_gc_peak_test.aln -- Verifies `--wasm-embedded` peak linear-memory
+;;; bounds under heavy GC churn, large dead-buffer turnover, and the pass-2 large-alloc retry path
+;;; (`live_o + extra_need > new_sz`), ensuring all workloads stay well below an 8 MiB (128-page) cap.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Build and execute a `--wasm-embedded` workload under Node/V8 and enforce its linear-memory page ceiling.
+(def- run-peak-case ((name str) (src str) (max-pages i64) (has-node bool)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (sh/with-temp-dir "alien-wasm-emb-peak."
+    (lambda (td)
+      (let* ((aln (cat td "/" name ".aln"))
+             (wasm (cat td "/" name ".wasm"))
+             (js (cat td "/run.js")))
+        (write-file aln src)
+        (write-file js
+          (string-join
+            (list
+              "const fs = require('fs');"
+              "const bytes = fs.readFileSync(process.argv[2]);"
+              "const maxPages = Number(process.argv[3]);"
+              "const mod = new WebAssembly.Module(bytes);"
+              "const host = {"
+              "  write: (fd, p, n) => n, read: () => 0,"
+              "  exit: (c) => { if (Number(c) !== 0) process.exit(Number(c)); },"
+              "  clock_ns: () => 0n, wall_ns: () => 0n,"
+              "};"
+              "const imports = {};"
+              "for (const imp of WebAssembly.Module.imports(mod)) {"
+              "  if (!imports[imp.module]) imports[imp.module] = {};"
+              "  imports[imp.module][imp.name] = host[imp.name] || (() => 0);"
+              "}"
+              "const inst = new WebAssembly.Instance(mod, imports);"
+              "const rc = inst.exports._start ? inst.exports._start() : inst.exports.main();"
+              "const pages = inst.exports.memory.buffer.byteLength / 65536;"
+              "if (rc !== 0 && rc !== undefined) { console.error('BAD_RC=' + rc); process.exit(2); }"
+              "if (pages > maxPages) { console.error('PEAK_EXCEEDED pages=' + pages + ' max=' + maxPages); process.exit(3); }"
+              "console.log('OK pages=' + pages);") "\n"))
+        (let ((cr (sh/exec-cmd (list "build/alien" "-O2" "--target" "wasm32-unknown-unknown"
+                                     "--wasm-embedded" "--verify-ir" "--file" aln "--out-obj" wasm) "")))
+          (if (not (fx= (at cr 0) 0))
+            (progn (print-err (cat "[FAIL] compile " name ":\n" (at cr 1) (at cr 2))) 1)
+            (if (not has-node)
+              (progn (print (cat "[SKIP] " name ": node not found (--verify-ir compile PASS)")) 0)
+              (let ((rr (sh/exec-cmd (list "node" js wasm (str max-pages)) "")))
+                (if (not (fx= (at rr 0) 0))
+                  (progn (print-err (cat "[FAIL] run " name ":\n" (at rr 1) (at rr 2))) 1)
+                  (progn (print (cat "[PASS] " name ": " (s/trim (at rr 1)) " (<= " (str max-pages) ")")) 0))))))))))
+
+;; Workload 1: repeated 1 MiB dead-buffer turnover (DeltaBlue pattern) must stay <= 64 pages (4 MiB).
+(def- dead-churn-src () -> str
+  (string-join
+    (list
+      "(def- churn ((i i64) (acc i64)) -> i64"
+      "  (if (fx<= i 0) acc"
+      "    (let* (((v !i32-vec) (i32-vec-make 262144 i)))"
+      "      (churn (fx- i 1) (fx+ acc (i32-vec-ref v 262143))))))"
+      "(def xa-cli-main () -> i64"
+      "  (if (fx= (churn 8 0) 36) 0 1))") "\n"))
+
+;; Workload 2: live 512 KiB vector + 1 MiB alloc (copy_sz < 1 MiB direct path) must stay <= 62 pages.
+(def- live-direct-src () -> str
+  (string-join
+    (list
+      "(def- step ((keep i32-vec) (i i64) (acc i64)) -> i64"
+      "  (if (fx<= i 0) (fx+ acc (i32-vec-ref keep 131071))"
+      "    (let* (((big !i32-vec) (i32-vec-make 262144 i)))"
+      "      (step keep (fx- i 1) (fx+ acc (fx+ (i32-vec-ref keep 0) (i32-vec-ref big 262143)))))))"
+      "(def xa-cli-main () -> i64"
+      "  (let ((keep (i32-vec-make 131072 7)))"
+      "    (if (fx= (step keep 6 0) 70) 0 1)))") "\n"))
+
+;; Workload 3: live 1 MiB vector + 1 MiB alloc (copy_sz >= 1 MiB) exercises pass-2 retry (`maj_req = -extra_need`).
+(def- live-pass2-src () -> str
+  (string-join
+    (list
+      "(def- step ((keep i32-vec) (i i64) (acc i64)) -> i64"
+      "  (if (fx<= i 0) (fx+ acc (i32-vec-ref keep 262143))"
+      "    (let* (((big !i32-vec) (i32-vec-make 262144 i)))"
+      "      (step keep (fx- i 1) (fx+ acc (fx+ (i32-vec-ref keep 0) (i32-vec-ref big 262143)))))))"
+      "(def xa-cli-main () -> i64"
+      "  (let ((keep (i32-vec-make 262144 9)))"
+      "    (if (fx= (step keep 4 0) 55) 0 1)))") "\n"))
+
+;; Workload 4: tree allocation churn (Storage/Havlak pattern) must stay <= 48 pages (3 MiB).
+(def- tree-churn-src () -> str
+  (string-join
+    (list
+      "(def- mk-tree ((d i64)) -> any"
+      "  (if (fx<= d 0) (cons 1 nil)"
+      "    (cons (mk-tree (fx- d 1)) (mk-tree (fx- d 1)))))"
+      "(def- sum-tree ((t any)) -> i64"
+      "  (if (pairp t) (if (pairp (car t)) (fx+ (sum-tree (car t)) (sum-tree (cdr t))) (car t)) 0))"
+      "(def- loop ((n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc (loop (fx- n 1) (fx+ acc (sum-tree (mk-tree 13))))))"
+      "(def xa-cli-main () -> i64"
+      "  (if (fx= (loop 12 0) 98304) 0 1))") "\n"))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
+         (r1 (run-peak-case "dead_churn" (dead-churn-src) 64 has-node))
+         (r2 (run-peak-case "live_direct" (live-direct-src) 62 has-node))
+         (r3 (run-peak-case "live_pass2" (live-pass2-src) 112 has-node))
+         (r4 (run-peak-case "tree_churn" (tree-churn-src) 48 has-node)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0))
+      (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
+      1)))

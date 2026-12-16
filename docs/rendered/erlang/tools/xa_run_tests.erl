@@ -3068,6 +3068,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "wasm-embedded-gc-peak",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/wasm_embedded_gc_peak_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "a64-branch-mulovf-pairing",
             "",
             xrt_aln_script(Repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),

@@ -3801,6 +3801,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{180}
     ),
     xrt_cmd_job(
+      "wasm-embedded-gc-peak",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/wasm_embedded_gc_peak_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "a64-branch-mulovf-pairing",
       "",
       xrt_aln_script(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nullptr),

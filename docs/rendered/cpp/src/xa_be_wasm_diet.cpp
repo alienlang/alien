@@ -1072,7 +1072,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         sexp(al_sym("ret"), sexp(al_sym("shl"), al_sym("req"), int64_t{2}))
       );
     }
-  }(), sexp(
+  }(), al_quasiquote(sexp(
     al_sym("routine"),
     "rt_w1s_old_keep",
     sexp(
@@ -1105,7 +1105,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_sym("+"),
             sexp(
               al_sym("+"),
-              sexp(al_sym("shl"), al_sym("live_o"), int64_t{1}),
+              al_unquote(al_if(al_truthy(emb_p), [&]() { return sexp(al_sym("+"), al_sym("live_o"), sexp(al_sym("shr"), al_sym("live_o"), int64_t{1})); }, [&]() { return sexp(al_sym("shl"), al_sym("live_o"), int64_t{1}); })),
               sexp(al_sym("call"), "rt_w1s_req_room", al_sym("req"))
             ),
             int64_t{4096}
@@ -1161,7 +1161,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         )
       )
     )
-  ));
+  )));
   if (!(al_is_null(al_get(rt_set, "rt_w1s_gc_scan_major_loop")))) {
     return al_cons(sexp(
       al_sym("routine"),
@@ -11356,34 +11356,222 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_wasm_diet_compact_gc_run(auto emb_p, auto adapt_p) {
   const auto min_g = (al_truthy(emb_p) ? int64_t{16384} : int64_t{65536});
   const auto s0_expr = al_if(al_truthy(emb_p), [&]() { return sexp(al_sym("tc-load"), al_sym("semi-size")); }, [&]() { return sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("semi-size")), al_sym("nsz")); });
+  const auto nur_cap = (al_truthy(emb_p) ? int64_t{262144} : int64_t{2097152});
+  const auto nur_tn = [&]() -> AlVal {
+    if (al_truthy(emb_p)) {
+      return sexp(
+        al_sym("and"),
+        sexp(al_sym("+"), sexp(al_sym("shr"), al_sym("live_o"), int64_t{1}), int64_t{65535}),
+        int64_t{-65536}
+      );
+    } else {
+      return sexp(
+        al_sym("and"),
+        sexp(al_sym("+"), sexp(al_sym("shl"), al_sym("live_o"), int64_t{2}), int64_t{65535}),
+        int64_t{-65536}
+      );
+    }
+  }();
+  const auto extra_e = [&]() -> AlVal {
+    if (al_truthy(emb_p)) {
+      return sexp(
+        al_sym("if"),
+        sexp(al_sym(">"), al_sym("maj_req"), int64_t{1}),
+        al_sym("maj_req"),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("<"), al_sym("maj_req"), int64_t{0}),
+          sexp(al_sym("-"), int64_t{0}, al_sym("maj_req")),
+          int64_t{0}
+        )
+      );
+    } else {
+      return sexp(
+        al_sym("if"),
+        sexp(al_sym(">"), al_sym("maj_req"), int64_t{1}),
+        al_sym("maj_req"),
+        int64_t{0}
+      );
+    }
+  }();
+  const auto need_e = [&]() -> AlVal {
+    if (al_truthy(emb_p)) {
+      return sexp(
+        al_sym("+"),
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym(">"), al_sym("maj_req"), int64_t{1}),
+            sexp(al_sym("u>="), al_sym("copy_sz"), int64_t{1048576})
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("u>"), al_sym("extra_need"), al_sym("copy_sz")),
+            al_sym("extra_need"),
+            al_sym("copy_sz")
+          ),
+          sexp(al_sym("+"), al_sym("copy_sz"), al_sym("extra_need"))
+        ),
+        int64_t{4096}
+      );
+    } else {
+      return sexp(
+        al_sym("+"),
+        sexp(al_sym("+"), al_sym("copy_sz"), al_sym("extra_need")),
+        int64_t{4096}
+      );
+    }
+  }();
+  const auto emb_retry = [&]() -> AlVal {
+    if (al_truthy(emb_p)) {
+      return sexp(
+        sexp(
+          al_sym("if"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym(">"), al_sym("maj_req"), int64_t{1}),
+            sexp(
+              al_sym("u>"),
+              sexp(al_sym("+"), al_sym("live_o"), al_sym("extra_need")),
+              al_sym("new_sz")
+            )
+          ),
+          sexp(
+            al_sym("let"),
+            sexp(
+              sexp(
+                al_sym("kp"),
+                al_sym("i64"),
+                sexp(al_sym("and"), sexp(al_sym("+"), al_sym("live_o"), int64_t{4095}), int64_t{-4096})
+              )
+            ),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("u<"), al_sym("kp"), al_sym("new_sz")),
+              sexp(
+                al_sym("progn"),
+                sexp(
+                  al_sym("sys-void"),
+                  al_sym("munmap"),
+                  sexp(al_sym("+"), al_sym("new_old"), al_sym("kp")),
+                  sexp(al_sym("-"), al_sym("new_sz"), al_sym("kp"))
+                ),
+                sexp(
+                  al_sym("tc-store"),
+                  al_sym("old-end"),
+                  sexp(al_sym("+"), al_sym("new_old"), al_sym("kp"))
+                )
+              )
+            ),
+            sexp(
+              al_sym("tc-store"),
+              al_sym("is-major"),
+              sexp(al_sym("-"), int64_t{0}, al_sym("extra_need"))
+            ),
+            sexp(al_sym("tailcall"), "rt_gc_run")
+          )
+        )
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto new_sz_grow = [&]() -> AlVal {
+    if (al_truthy(emb_p)) {
+      return sexp(
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("u<"), al_sym("new_sz"), al_sym("min_sz")),
+          sexp(al_sym("set!"), al_sym("new_sz"), al_sym("min_sz"))
+        )
+      );
+    } else {
+      return sexp(
+        sexp(
+          al_sym("while"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("u<"), al_sym("new_sz"), al_sym("min_sz")),
+            sexp(al_sym("u<"), al_sym("new_sz"), int64_t{1073741824})
+          ),
+          sexp(
+            al_sym("set!"),
+            al_sym("new_sz"),
+            sexp(al_sym("shl"), al_sym("new_sz"), int64_t{1})
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("u<"), al_sym("new_sz"), al_sym("min_sz")),
+          sexp(al_sym("set!"), al_sym("new_sz"), al_sym("min_sz"))
+        )
+      );
+    }
+  }();
+  const auto semi_upd = [&]() -> AlVal {
+    if (al_truthy(emb_p)) {
+      return sexp(
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(
+              al_sym("es"),
+              al_sym("i64"),
+              sexp(
+                al_sym("and"),
+                sexp(
+                  al_sym("+"),
+                  sexp(
+                    al_sym("+"),
+                    sexp(al_sym("+"), al_sym("live_o"), sexp(al_sym("shr"), al_sym("live_o"), int64_t{1})),
+                    int64_t{65536}
+                  ),
+                  int64_t{4095}
+                ),
+                int64_t{-4096}
+              )
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("u>"), al_sym("es"), al_sym("s_cur")),
+            sexp(al_sym("set!"), al_sym("s_cur"), al_sym("es"))
+          )
+        )
+      );
+    } else {
+      return sexp(
+        sexp(
+          al_sym("while"),
+          sexp(
+            al_sym("and"),
+            sexp(al_sym("u<="), al_sym("s_cur"), al_sym("s_need")),
+            sexp(al_sym("u<"), al_sym("s_cur"), int64_t{1073741824})
+          ),
+          sexp(al_sym("set!"), al_sym("s_cur"), sexp(al_sym("shl"), al_sym("s_cur"), int64_t{1}))
+        )
+      );
+    }
+  }();
   const auto adapt_nur = [&]() -> AlVal {
     if (al_truthy(adapt_p)) {
-      return sexp(
+      return al_quasiquote(sexp(
         sexp(
           al_sym("if"),
           sexp(
             al_sym("and"),
             sexp(al_sym("!="), al_sym("ns"), int64_t{0}),
             sexp(al_sym("u>="), al_sym("live_o"), int64_t{131072}),
-            sexp(al_sym("u<"), sexp(al_sym("-"), al_sym("ne"), al_sym("ns")), int64_t{2097152})
+            sexp(al_sym("u<"), sexp(al_sym("-"), al_sym("ne"), al_sym("ns")), al_unquote(nur_cap))
           ),
           sexp(
             al_sym("let"),
-            sexp(
-              sexp(
-                al_sym("tn"),
-                al_sym("i64"),
-                sexp(
-                  al_sym("and"),
-                  sexp(al_sym("+"), sexp(al_sym("shl"), al_sym("live_o"), int64_t{2}), int64_t{65535}),
-                  int64_t{-65536}
-                )
-              )
-            ),
+            sexp(sexp(al_sym("tn"), al_sym("i64"), al_unquote(nur_tn))),
             sexp(
               al_sym("if"),
-              sexp(al_sym("u>"), al_sym("tn"), int64_t{2097152}),
-              sexp(al_sym("set!"), al_sym("tn"), int64_t{2097152})
+              sexp(al_sym("u>"), al_sym("tn"), al_unquote(nur_cap)),
+              sexp(al_sym("set!"), al_sym("tn"), al_unquote(nur_cap))
             ),
             sexp(
               al_sym("if"),
@@ -11436,7 +11624,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             )
           )
         )
-      );
+      ));
     } else {
       return nullptr;
     }
@@ -11789,28 +11977,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         )
       ),
       sexp(
-        al_sym("extra_need"),
+        al_sym("copy_sz"),
         al_sym("i64"),
-        sexp(
-          al_sym("if"),
-          sexp(al_sym(">"), al_sym("maj_req"), int64_t{1}),
-          al_sym("maj_req"),
-          int64_t{0}
-        )
+        sexp(al_sym("+"), al_sym("old_used"), al_sym("used_n"))
       ),
-      sexp(
-        al_sym("need"),
-        al_sym("i64"),
-        sexp(
-          al_sym("+"),
-          sexp(
-            al_sym("+"),
-            sexp(al_sym("+"), al_sym("old_used"), al_sym("used_n")),
-            al_sym("extra_need")
-          ),
-          int64_t{4096}
-        )
-      ),
+      sexp(al_sym("extra_need"), al_sym("i64"), al_unquote(extra_e)),
+      sexp(al_sym("need"), al_sym("i64"), al_unquote(need_e)),
       sexp(
         al_sym("min_sz"),
         al_sym("i64"),
@@ -11829,24 +12001,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ),
       sexp(al_sym("new_old"), al_sym("i64"), int64_t{0})
     ),
-    sexp(
-      al_sym("while"),
-      sexp(
-        al_sym("and"),
-        sexp(al_sym("u<"), al_sym("new_sz"), al_sym("min_sz")),
-        sexp(al_sym("u<"), al_sym("new_sz"), int64_t{1073741824})
-      ),
-      sexp(
-        al_sym("set!"),
-        al_sym("new_sz"),
-        sexp(al_sym("shl"), al_sym("new_sz"), int64_t{1})
-      )
-    ),
-    sexp(
-      al_sym("if"),
-      sexp(al_sym("u<"), al_sym("new_sz"), al_sym("min_sz")),
-      sexp(al_sym("set!"), al_sym("new_sz"), al_sym("min_sz"))
-    ),
+    al_unquote_splice(new_sz_grow),
     sexp(
       al_sym("if"),
       sexp(
@@ -12029,15 +12184,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           sexp(al_sym("+"), al_sym("new_old"), al_sym("new_sz"))
         ),
         sexp(al_sym("tc-store"), al_sym("old-bump"), al_sym("final_to")),
-        sexp(
-          al_sym("while"),
-          sexp(
-            al_sym("and"),
-            sexp(al_sym("u<="), al_sym("s_cur"), al_sym("s_need")),
-            sexp(al_sym("u<"), al_sym("s_cur"), int64_t{1073741824})
-          ),
-          sexp(al_sym("set!"), al_sym("s_cur"), sexp(al_sym("shl"), al_sym("s_cur"), int64_t{1}))
-        ),
+        al_unquote_splice(semi_upd),
         sexp(al_sym("tc-store"), al_sym("semi-size"), al_sym("s_cur")),
         sexp(al_sym("tc-store"), al_sym("gc-bytes-live"), al_sym("live_o")),
         sexp(al_sym("tc-store"), al_sym("remset-count"), int64_t{0}),
@@ -12100,6 +12247,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             sexp(al_sym("call-void"), "rt_w1s_sync_arenas", al_sym("tc"), al_sym("ns"))
           )
         ),
+        al_unquote_splice(emb_retry),
         sexp(
           al_sym("call-void"),
           "rt_w1s_old_trim",
