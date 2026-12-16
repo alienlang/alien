@@ -24,9 +24,10 @@
 (def xa-be-x64-leaf-flags-may-write-p (ins)
   (let ((op (if (pairp ins) (car ins) nil)))
     (not (and (numberp op)
-              (xa-be-x64-leaf-in-p op
-                '(1 2 3 4 14 15 16 38 39 40 41 42 43 44 45 51 52 56 62 76 79 80 94 95 96 114 115 120 135 136 138 140 141 142
-                  143 144 145 148 187 188 196 197 207 245 246 247 248))))))
+              (case op
+                ((1 2 3 4 14 15 16 38 39 40 41 42 43 44 45 51 52 56 62 76 79 80 94 95 96 114 115 120 135 136 138 140 141 142
+                  143 144 145 148 187 188 196 197 207 245 246 247 248) t)
+                (else nil))))))
 
 ;; May AArch64 MIR instruction ins write OR leave undefined any NZCV bit? Explicit non-writer allowlist (literal
 ;; opcode names, never a suffix match); `adds-*`, `subs-*`, `cmp-*`, `cmn-*`, `tst-*` (including `tst-bm` and
@@ -34,8 +35,8 @@
 (def xa-be-a64-leaf-nzcv-may-write-p (ins)
   (let ((op (if (pairp ins) (car ins) nil)))
     (not (and (symbolp op)
-              (xa-be-x64-leaf-in-p op
-                '(nop movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ubfm sbfm
+              (case op
+                ((nop movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12 sub-i12 ror-i32 ubfm sbfm
                   and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r
                   add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr and-r-lsl and-r-lsr and-r-asr
                   orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
@@ -43,7 +44,8 @@
                   ldr-x str-x ldr-w str-w ldrsw-x ldr-h str-h ldrsh-x ldr-b str-b ldrsb-x ldr-d str-d ldr-s str-s
                   ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x ldur-d stur-d ldur-s stur-s
                   ldr-rx str-rx ldr-rw str-rw ldr-rh str-rh ldr-rb str-rb ldrsw-rx ldrsh-rx ldrsb-rx ldr-rd str-rd ldr-rs str-rs
-                  ldp-off stp-off fcvt-ds fcvt-sd))))))
+                  ldp-off stp-off fcvt-ds fcvt-sd) t)
+                (else nil))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; 2. Shared CFG helpers over a clone body vector
@@ -107,11 +109,13 @@
 ;; `popcnt`/`tzcnt`, or unknown opcode is NON_PRE.
 (def xa-be-x64-leaf-pre-ins-ex-p (ins frame-lo frame-hi)
   (and (pairp ins)
-       (or (xa-be-x64-leaf-in-p (car ins)
-             '(0 1 4 5 6 7 8 10 11 12 13 14 15 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 51 52 56 57 58 61 62 63 64 67 76
-               77 78 137 138 139 140 141 145 148 163 183 191 207 263 266 267))
+       (or (and (numberp (car ins))
+                (case (car ins)
+                  ((0 1 4 5 6 7 8 10 11 12 13 14 15 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 51 52 56 57 58 61 62 63 64 67 76
+                    77 78 137 138 139 140 141 145 148 163 183 191 207 263 266 267) t)
+                  (else nil)))
            (and (equal (car ins) 2) (equal (nth 2 ins) 5) (xa-be-leaf-priv-slot-p (nth 3 ins) frame-lo frame-hi))
-           (and (xa-be-x64-leaf-in-p (car ins) '(3 142)) (equal (nth 1 ins) 5) (xa-be-leaf-priv-slot-p (nth 2 ins) frame-lo frame-hi)))))
+           (and (or (equal (car ins) 3) (equal (car ins) 142)) (equal (nth 1 ins) 5) (xa-be-leaf-priv-slot-p (nth 2 ins) frame-lo frame-hi)))))
 
 ;; Decode a private AArch64 SP-relative scaled access `(ldr-x|str-x|ldr-d|str-d _ 31 uoff)` against frame bounds
 ;; `[flo, fhi)` (frame size `N = -flo` in `(256, 4080]`): returns negative x29 offset `uoff + flo` when `uoff` is in
@@ -134,16 +138,18 @@
 ;; solely by the caller-stack verifier.
 (def xa-be-a64-leaf-pre-ins-ex-p (ins frame-lo frame-hi)
   (and (pairp ins)
-       (or (xa-be-x64-leaf-in-p (car ins)
-             '(lbl nop ret b bcond cbz cbnz tbz tbnz movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12
-               sub-i12 ror-i32 ror-i64 ubfm sbfm and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r
-               mul smulh umulh lslv lsrv asrv rorv rorv32 madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-               and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r adds-i
-               subs-i adds-i12 subs-i12 cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 cmp-r cmp-r-asr63 tst-r cmp-r-lsl cmp-r-lsr
-               cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr ccmp-i csel csinc csinv csneg cset adr-lbl-add))
-           (and (xa-be-x64-leaf-in-p (car ins) '(ldur-x stur-x)) (equal (nth 2 ins) 29)
+       (or (and (symbolp (car ins))
+                (case (car ins)
+                  ((lbl nop ret b bcond cbz cbnz tbz tbnz movz movn movk mov-rr neg-r mvn-r clz rbit rev rev32 add-i sub-i add-i12
+                    sub-i12 ror-i32 ror-i64 ubfm sbfm and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 add-r sub-r and-r bic-r orr-r orn-r eor-r
+                    mul smulh umulh lslv lsrv asrv rorv rorv32 madd msub add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+                    and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr adds-r subs-r adds-i
+                    subs-i adds-i12 subs-i12 cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 cmp-r cmp-r-asr63 tst-r cmp-r-lsl cmp-r-lsr
+                    cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr ccmp-i csel csinc csinv csneg cset adr-lbl-add) t)
+                  (else nil)))
+           (and (or (eq (car ins) 'ldur-x) (eq (car ins) 'stur-x)) (equal (nth 2 ins) 29)
                 (xa-be-leaf-priv-slot-p (nth 3 ins) frame-lo frame-hi))
-           (and (xa-be-x64-leaf-in-p (car ins) '(ldr-x str-x))
+           (and (or (eq (car ins) 'ldr-x) (eq (car ins) 'str-x))
                 (not (null (xa-be-leaf-a64-sp-priv-off ins frame-lo frame-hi)))
                 (if (eq (car ins) 'ldr-x) (not (xa-be-leaf-a64-fp-sp-p (nth 1 ins))) (not (xa-be-leaf-a64-fp-p (nth 1 ins))))))))
 
@@ -152,7 +158,7 @@
   (cond
     ((equal tag "raw-bool") 1)
     ((or (equal tag "raw-i32") (equal tag "raw-u32")) 4)
-    ((member tag '("raw-f64" "raw-u64-mod" "tagged-61-signed" "tagged-60-unsigned" "tagged-56-ptr" "raw-ptr56")) 8)
+    ((or (equal tag "raw-f64") (equal tag "raw-u64-mod") (equal tag "tagged-61-signed") (equal tag "tagged-60-unsigned") (equal tag "tagged-56-ptr") (equal tag "raw-ptr56")) 8)
     (t 0)))
 
 ;; Lookup a caller-stack descriptor entry `(disp tag sz home)` by exact displacement disp, or nil.
@@ -391,7 +397,7 @@
         (t
          (let* ((ins (vec-ref code i)) (op (if (pairp ins) (car ins) nil))
                 (s1 (put seen i t)) (l (xa-be-leaf-mir-br-lbl ins "aarch64"))
-                (bail-p (and (not (null bail)) (equal l bail))))
+                (bail-p (xa-be-leaf-bail-any-p l bail)))
            (cond
              ((not (symbolp op)) nil)
              ((eq op 'lbl) (xa-be-a64-leaf-reg-dead-wl code (cons (fx+ i 1) rest) r lbls bail s1))
@@ -597,33 +603,95 @@
                   'bad))
                (t 'bad)))))))))
 
+;; Return the validated per-block `R8e` map from `wits` (`('ro-err . blk-map)`), or nil when none exists.
+(def xa-be-leaf-wits-ro-err-blks (wits)
+  (if (and (pairp wits) (pairp (car wits)) (eq (car (car wits)) 'ro-err) (mapp (cdr (car wits))) (fx> (map-len (cdr (car wits))) 0))
+    (cdr (car wits))
+    nil))
+
+;; True when MIR instruction `ins` at `pt` (from `xa-be-leaf-prov-map`, already bounds-verified) is a replayable
+;; GPR-only private `l.alloca` base+disp or constant-index load/store (zero caller memory, zero FP ops/flags,
+;; zero unknown-index or unknown-offset accesses, zero FP/SP destinations).
+(def xa-be-leaf-pre-prov-mem-p (ins isa pt)
+  (if (not (and (mapp pt) (pairp ins)))
+    nil
+    (let ((op (car ins)))
+      (if (equal isa "x86-64")
+        (and (numberp op) (not (xa-be-leaf-x64-touches-fp-sp-p ins))
+             (case op
+               ((2 38 135 143 245) (let ((a (get pt (nth 2 ins)))) (and (pairp a) (eq (car a) 'al))))
+               ((40 42 44 120 187 246 247)
+                (let ((a (get pt (nth 2 ins))) (b (get pt (nth 3 ins))))
+                  (or (and (pairp a) (eq (car a) 'al) (pairp b) (eq (car b) 'k))
+                      (and (pairp b) (eq (car b) 'al) (pairp a) (eq (car a) 'k)))))
+               ((3 39 136 144 142) (let ((a (get pt (nth 1 ins)))) (and (pairp a) (eq (car a) 'al))))
+               ((41 43 45 188 248)
+                (let ((a (get pt (nth 1 ins))) (b (get pt (nth 2 ins))))
+                  (or (and (pairp a) (eq (car a) 'al) (pairp b) (eq (car b) 'k))
+                      (and (pairp b) (eq (car b) 'al) (pairp a) (eq (car a) 'k)))))
+               (else nil)))
+        (and (symbolp op) (not (xa-be-leaf-a64-touches-fp-sp-p ins))
+             (case op
+               ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
+                 str-x str-w str-h str-b stur-x stur-w stur-h stur-b)
+                (let ((a (get pt (nth 2 ins)))) (and (pairp a) (eq (car a) 'al))))
+               ((ldr-rx ldr-rw ldr-rh ldr-rb ldrsw-rx ldrsh-rx ldrsb-rx str-rx str-rw str-rh str-rb)
+                (let ((a (get pt (nth 2 ins))) (b (get pt (nth 3 ins))))
+                  (or (and (pairp a) (eq (car a) 'al) (pairp b) (eq (car b) 'k))
+                      (and (pairp b) (eq (car b) 'al) (pairp a) (eq (car a) 'k)))))
+               ((ldp-off stp-off) (let ((a (get pt (nth 3 ins)))) (and (pairp a) (eq (car a) 'al))))
+               (else nil)))))))
+
+;; True when MIR instruction `ins` is a read-only integer load (never FP, never store, never frame/stack):
+;; admitted strictly ahead of per-site `R8e` `.Lleaf_bail_ro_<c-sym>` exits (never strict `.Lleaf_bail_<c-sym>`).
+(def xa-be-leaf-pre-ro-load-p (ins isa)
+  (and (pairp ins)
+       (if (equal isa "x86-64")
+         (and (numberp (car ins)) (not (xa-be-leaf-x64-touches-fp-sp-p ins))
+              (case (car ins) ((2 38 40 42 44 120 135 143 187 245 246 247) t) (else nil)))
+         (and (symbolp (car ins)) (not (xa-be-leaf-a64-touches-fp-sp-p ins))
+              (case (car ins)
+                ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
+                  ldr-rx ldr-rw ldr-rh ldr-rb ldrsw-rx ldrsh-rx ldrsb-rx ldp-off) t)
+                (else nil))))))
+
 ;; Forward OR fixpoint of `touched` (a NON_PRE instruction executed) AND caller-stack load verification (Section 3.5)
-;; over the clone CFG from entry (index 0, synthetic incoming `false`). When `div-pre-ok-p` is `t` (passed ONLY after
-;; `xa-be-x64-leaf-div-ok-p` / `xa-be-a64-leaf-div-ok-p` proved every division in `code` non-trapping and witness-bound),
-;; verified non-trapping `div`/`idiv`/`sdiv`/`udiv` stay replayable in `PRE` (zero memory, zero FP, zero `#DE`).
+;; over the clone CFG from entry (index 0, synthetic incoming state `0`). Backward-compatible 8-arg entry.
 (def xa-be-leaf-prefix-ok-ex2-p (code isa bail stk-desc flo fhi win64-p div-pre-ok-p)
+  (xa-be-leaf-prefix-ok-ex3-p code isa bail stk-desc flo fhi win64-p div-pre-ok-p nil 0 nil))
+
+;; Extended replayable-prefix check with 3-state monotone lattice `0 = strict-PRE < 1 = ro-load < 2 = NON_PRE`:
+;; strict `.Lleaf_bail_<c-sym>` exits require state `0`, while validated per-site `R8e` `.Lleaf_bail_ro_<c-sym>`
+;; exits (carried in `(cons strict-bail ro-bail)` when `ro-err-p` is true) accept state `<= 1`. Foreign stores,
+;; FP ops, `popcnt`, probes, and unwitnessed divisions always transition to state `2` and reject every bailout.
+(def xa-be-leaf-prefix-ok-ex3-p (code isa bail stk-desc flo fhi win64-p div-pre-ok-p mem-mode ra-s ro-err-p)
   (if (not (xa-be-leaf-stk-desc-ok-p stk-desc isa flo fhi win64-p))
     nil
-    (let* ((x64-p (equal isa "x86-64"))
-           (lbl-op (if x64-p 0 'lbl))
-           (lbls (xa-be-leaf-mir-labels code 0 lbl-op (map)))
-           (tails0 (if x64-p (xa-be-x64-leaf-label-tails (xa-be-leaf-vec-slice code 0) (map)) nil))
-           (tails (if (and x64-p (not (null bail))) (put tails0 bail (list (list 21))) tails0))
-           (ctx (vec code isa bail lbls stk-desc flo fhi win64-p tails div-pre-ok-p))
-           (lbl0-p (and (fx> (vec-len code) 0) (pairp (vec-ref code 0)) (equal (car (vec-ref code 0)) lbl-op)))
-           (loop0-p (and lbl0-p (pairp stk-desc) (xa-be-leaf-mir-has-br-to-p code 0 isa (nth 1 (vec-ref code 0)))))
-           (r0 (if loop0-p 'fail (xa-be-leaf-prefix-blk-ex ctx (if lbl0-p 1 0) nil t (map) (map) nil))))
-      (if (eq r0 'fail) nil (xa-be-leaf-prefix-wl-ex ctx r0 (put (map) 0 nil))))))
+    (let* ((pt-map (xa-be-leaf-prov-map code isa mem-mode fhi ra-s bail)))
+      (if (eq pt-map 'fail)
+        nil
+        (let* ((x64-p (equal isa "x86-64"))
+               (lbl-op (if x64-p 0 'lbl))
+               (lbls (xa-be-leaf-mir-labels code 0 lbl-op (map)))
+               (tails0 (if x64-p (xa-be-x64-leaf-label-tails (xa-be-leaf-vec-slice code 0) (map)) nil))
+               (tails (if (and x64-p (not (null bail)))
+                        (let ((v (list (list 21)))) (if (pairp bail) (put (put tails0 (car bail) v) (cdr bail) v) (put tails0 bail v)))
+                        tails0))
+               (ctx (vec code isa bail lbls stk-desc flo fhi win64-p tails div-pre-ok-p pt-map (and ro-err-p (pairp bail) (not (null (cdr bail))))))
+               (lbl0-p (and (fx> (vec-len code) 0) (pairp (vec-ref code 0)) (equal (car (vec-ref code 0)) lbl-op)))
+               (loop0-p (and lbl0-p (pairp stk-desc) (xa-be-leaf-mir-has-br-to-p code 0 isa (nth 1 (vec-ref code 0)))))
+               (r0 (if loop0-p 'fail (xa-be-leaf-prefix-blk-ex ctx (if lbl0-p 1 0) 0 t (map) (map) nil))))
+          (if (eq r0 'fail) nil (xa-be-leaf-prefix-wl-ex ctx r0 (put (map) 0 0))))))))
 
-;; Worklist over `(index . touched)` block-start states (every queued block after index 0 runs with in-entry-p = nil).
+;; Worklist over `(index . state)` block-start states (`0`/`1`/`2`; every queued block after index 0 has `ie-p = nil`).
 (def xa-be-leaf-prefix-wl-ex (ctx wl st)
   (cond
     ((null wl) t)
     (t
-     (let* ((i (car (car wl))) (tin (cdr (car wl))) (old (if (has st i) (get st i) 'none)))
-       (if (or (equal old t) (and (equal old nil) (null tin)))
+     (let* ((i (car (car wl))) (tin (cdr (car wl))) (old (if (has st i) (get st i) -1)))
+       (if (fx>= old tin)
          (xa-be-leaf-prefix-wl-ex ctx (cdr wl) st)
-         (let* ((nt (or tin (equal old t)))
+         (let* ((nt (if (fx> tin old) tin old))
                 (r (xa-be-leaf-prefix-blk-ex ctx (fx+ i 1) nt nil nil nil (cdr wl))))
            (if (eq r 'fail) nil (xa-be-leaf-prefix-wl-ex ctx r (put st i nt)))))))))
 
@@ -667,18 +735,22 @@
         (fhi (vec-ref ctx 6))
         (win64-p (vec-ref ctx 7))
         (tails (vec-ref ctx 8))
-        (div-pre-p (vec-ref ctx 9)))
+        (div-pre-p (vec-ref ctx 9))
+        (pt-map (vec-ref ctx 10))
+        (ro-err-p (vec-ref ctx 11)))
     (if (fx>= i (vec-len code))
       (if (and ie-p (not (xa-be-leaf-stk-all-loaded-p stk-desc loaded))) 'fail wl)
       (let* ((ins (vec-ref code i))
              (x64-p (equal isa "x86-64"))
              (lbl-p (and (pairp ins) (equal (car ins) (if x64-p 0 'lbl))))
              (l (xa-be-leaf-mir-br-lbl ins isa))
-             (bail-p (and (not (null bail)) (equal l bail))))
+             (bail-s-p (and (not (null l)) (equal l (if (pairp bail) (car bail) bail))))
+             (bail-r-p (and (not (null l)) (pairp bail) (not (null (cdr bail))) (equal l (cdr bail))))
+             (bail-p (or bail-s-p bail-r-p)))
         (cond
           ((and lbl-p (fx> i 0))
            (if (and ie-p (not (xa-be-leaf-stk-all-loaded-p stk-desc loaded))) 'fail (cons (cons i tin) wl)))
-          ((and bail-p tin) 'fail)
+          ((or (and bail-s-p (fx> tin 0)) (and bail-r-p (or (not ro-err-p) (fx> tin 1)))) 'fail)
           (t
            (let ((stk (if x64-p
                         (xa-be-leaf-x64-stk-at code i stk-desc flo fhi win64-p tails)
@@ -687,17 +759,20 @@
                ((eq stk 'bad) 'fail)
                ((pairp stk)
                 (let ((ulen (nth 0 stk)) (disp (nth 1 stk)) (wgprs (nth 2 stk)) (hgpr (nth 3 stk)))
-                  (if (or tin (not ie-p) (has loaded disp) (xa-air-sroa-any-in-p wgprs lgprs))
+                  (if (or (fx> tin 0) (not ie-p) (has loaded disp) (xa-air-sroa-any-in-p wgprs lgprs))
                     'fail
-                    (xa-be-leaf-prefix-blk-ex ctx (fx+ i ulen) nil ie-p (put loaded disp t)
+                    (xa-be-leaf-prefix-blk-ex ctx (fx+ i ulen) 0 ie-p (put loaded disp t)
                       (if (null hgpr) lgprs (put lgprs hgpr t)) wl))))
                (t
-                (let* ((pre-ok (or (if x64-p (xa-be-x64-leaf-pre-ins-ex-p ins flo fhi) (xa-be-a64-leaf-pre-ins-ex-p ins flo fhi))
-                                   (and div-pre-p (pairp ins)
-                                        (if x64-p (xa-be-x64-leaf-in-p (car ins) '(65 66)) (xa-be-x64-leaf-in-p (car ins) '(sdiv udiv))))
-                                   (and ie-p (not tin) (xa-be-leaf-entry-fpr-copy-p ins isa win64-p flo fhi))))
-                       (t1 (or tin (not pre-ok)))
-                       (ie1 (and ie-p (null l) (not lbl-p) (not t1)))
+                (let* ((strict-ok (or (if x64-p (xa-be-x64-leaf-pre-ins-ex-p ins flo fhi) (xa-be-a64-leaf-pre-ins-ex-p ins flo fhi))
+                                      (and div-pre-p (pairp ins)
+                                           (if x64-p (xa-be-x64-leaf-in-p (car ins) '(65 66)) (xa-be-x64-leaf-in-p (car ins) '(sdiv udiv))))
+                                      (and (mapp pt-map) (xa-be-leaf-pre-prov-mem-p ins isa (get pt-map i)))
+                                      (and ie-p (fx= tin 0) (xa-be-leaf-entry-fpr-copy-p ins isa win64-p flo fhi))))
+                       (t1 (cond (strict-ok tin)
+                                 ((and ro-err-p (xa-be-leaf-pre-ro-load-p ins isa)) (if (fx< tin 1) 1 tin))
+                                 (t 2)))
+                       (ie1 (and ie-p (null l) (not lbl-p) (fx= t1 0)))
                        (exiting-ie (and ie-p (or (not ie1) (xa-be-leaf-mir-term-p ins isa)))))
                   (cond
                     ((and exiting-ie (not (xa-be-leaf-stk-all-loaded-p stk-desc loaded))) 'fail)

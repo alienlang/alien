@@ -52,6 +52,7 @@
 (import testkit :as tk)
 (import leaf_cabi_w4g :as w4g)
 (import leaf_cabi_w4h :as w4h)
+(import leaf_cabi_g2w1 :as g2w1)
 
 ;; Record one check into (pass fail mand-skip opt-skip) counters and print PASS or FAIL.
 (def- lc-chk ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
@@ -1241,8 +1242,10 @@
          (s3e (w4e/w4e-run s3f comp alien dir))
          (_h9 (print "=== Untagged Tier-1 Leaves: raw c-ptr carriers (R11p), shift-pair cancellation (R12), induction descale (R13) ==="))
          (s3g (w4g/w4g-run s3e comp alien dir))
-         (_h10 (print "=== Wave 4H: Borrowed-Slice / Read-Only LUT / Stack-Scratch <= 256B / R17 3-Arch Leaf Promoter ==="))
-         (s3 (w4h/w4h-run s3g comp alien dir)))
+         (_h10 (print "=== Wave 4H: Borrowed-Slice / Read-Only LUT / Stack-Scratch <= 2048B / R17 3-Arch Leaf Promoter ==="))
+         (s3h (w4h/w4h-run s3g comp alien dir))
+         (_h11 (print "=== Expanded Leaf Promoter: R8e Cold-Error Outlining, R5a 2048B/f64-vec, R17 XXH64/JSON/LEB128 ==="))
+         (s3 (g2w1/g2w1-run s3h comp alien dir)))
     (sh/rm-rf dir)
     (print (cat "=== leaf_cabi_test: PASS=" (str (nth 0 s3)) " FAIL=" (str (nth 1 s3))
                 " SKIP=" (str (fx+ (nth 2 s3) (nth 3 s3))) " ==="))

@@ -1,0 +1,228 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_g2w1.aln -- Expanded leaf promotion fixture:
+;;;   - R8e read-only terminal cold-error outlining & provenance-aware PRE (.rodata + l.alloca)
+;;;   - R5a bounded stack-scratch expansion (<= 2048 B, compact loop init, f64-vec)
+;;;   - R17 pure borrowed-slice expansions (xxh64, skip-json-ws, find-json-special, span-eq, leb128/zigzag)
+;;;   - 17 promoted exports (13 Tier-1 + 4 Tier-2) + 7 fail-closed Tier-0 negative controls.
+
+;; 1. R8e: read-only foreign load followed by terminal (error ...) on invalid header magic -> Tier 2.
+(def g2-err-post-load-fn ((p int) (n int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 8) (fx> n 65536))
+    -1
+    (let ((magic (ffi-read-u32-be p 0))
+          (ver   (ffi-read-u32-be p 4)))
+      (if (not (fx= magic 1095518542))
+        (error "bad magic header")
+        (fx+ ver n)))))
+
+;; 2. R8e + PRE .rodata LUT: read-only LUT lookup followed by terminal (error ...) -> Tier 2.
+(def g2-lut-then-err-fn ((idx int)) -> int
+  (if (or (not (fixnump idx)) (fx< idx 0) (fx>= idx 16))
+    -1
+    (let ((c (char-code-at "0123456789abcdef" idx)))
+      (if (fx= c 48) (error "forbidden zero nibble") c))))
+
+;; 3. R8e + PRE l.alloca: private stack scratch checksum followed by terminal (error ...) -> Tier 2.
+(def- g2-scratch-sum64 ((v u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 64)
+    acc
+    (g2-scratch-sum64 v (fx+ i 1) (fx+ acc (u8-vec-ref v i)))))
+
+(def g2-scratch-then-err-fn ((seed int) (limit int)) -> int
+  (if (or (not (fixnump seed)) (fx< seed 0) (fx> seed 255) (not (fixnump limit)))
+    -1
+    (let* (((v0 !u8-vec) (u8-vec-make 64 3))
+           ((v1 !u8-vec) (u8-vec-set v0 0 (fxand (fx+ seed 7) 255)))
+           (s (g2-scratch-sum64 v1 0 0)))
+      (if (fx< s limit)
+        (error "scratch checksum below threshold")
+        s))))
+
+;; 4. R5a 512 B u8-vec with compact init loop (> 256 B) -> Tier 1.
+(def- g2-u8-fill512 ((v !u8-vec) (p int) (i i64) (n i64)) -> !u8-vec (!ffi)
+  (if (fx>= i n)
+    v
+    (let ((b (ffi-read-u8 p i)))
+      (g2-u8-fill512 (u8-vec-set v (fxand i 511) (fxand (fx+ b (fxand i 31)) 255)) p (fx+ i 1) n))))
+
+(def- g2-u8-fold512 ((v u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 512)
+    acc
+    (g2-u8-fold512 v (fx+ i 1) (fx+ acc (u8-vec-ref v i)))))
+
+(def g2-scratch-512-u8-fn ((p int) (n int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 0) (fx> n 4096))
+    -1
+    (let* (((v0 !u8-vec) (u8-vec-make 512 3))
+           ((v1 !u8-vec) (g2-u8-fill512 v0 p 0 n)))
+      (g2-u8-fold512 v1 0 0))))
+
+;; 5. R5a 2048 B i32-vec (512 x i32) with compact init loop -> Tier 1 across all 3 targets.
+(def- g2-i32-fill512 ((v !i32-vec) (i i64) (seed i64)) -> !i32-vec
+  (if (fx>= i 512)
+    v
+    (g2-i32-fill512 (i32-vec-set v i (fx+ seed (fx* i 3))) (fx+ i 1) seed)))
+
+(def- g2-i32-fold512 ((v i32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 512)
+    acc
+    (g2-i32-fold512 v (fx+ i 1) (fxand (fx+ (fx* acc 3) (i32-vec-ref v i)) 1073741823))))
+
+(def g2-scratch-2048-i32-fn ((seed i64)) -> i64
+  (if (or (fx< seed -1000000) (fx> seed 1000000))
+    -1
+    (let* (((v0 !i32-vec) (i32-vec-make 512 11))
+           ((v1 !i32-vec) (g2-i32-fill512 v0 0 seed)))
+      (g2-i32-fold512 v1 0 0))))
+
+;; 6. R5a f64-vec (64 x f64 = 512 B) with static f64 init constant 1.5 + compact loop init -> Tier 1.
+(def g2-scratch-f64-fn ((p int) (n int)) -> f64 (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 1) (fx> n 63))
+    0.0
+    (let* (((v0 !f64-vec) (f64-vec-make 64 1.5))
+           ((v1 !f64-vec) (f64-vec-set v0 0 (ffi-read-f64 p 0)))
+           ((v2 !f64-vec) (f64-vec-set v1 n (f64* (f64-vec-ref v1 0) (f64-vec-ref v1 63)))))
+      (f64+ (f64-vec-ref v2 0) (f64+ (f64-vec-ref v2 n) (f64-vec-ref v2 63))))))
+
+;; 7. R5a two 1024 B scratch buffers (total = 2048 B <= 2048 B) -> Tier 1.
+(def- g2-two-1024-fold ((a i32-vec) (b i32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i 256)
+    acc
+    (g2-two-1024-fold a b (fx+ i 1) (fx+ acc (fx+ (i32-vec-ref a i) (i32-vec-ref b i))))))
+
+(def g2-scratch-two-1024-fn ((k i64)) -> i64
+  (if (or (fx< k 0) (fx>= k 256))
+    -1
+    (let* (((a !i32-vec) (i32-vec-set (i32-vec-make 256 2) k 100))
+           ((b !i32-vec) (i32-vec-set (i32-vec-make 256 5) (fx- 255 k) 200)))
+      (g2-two-1024-fold a b 0 0))))
+
+;; 8. R17: ffi-xxh64 with u64 seed -> Tier 1.
+(def g2-xxh64-u64-fn ((p int) (n int) (seed int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 0) (fx> n 65536))
+    0
+    (ffi-xxh64 p n seed)))
+
+;; 9. R17: ffi-xxh64 with signed i64 seed -> Tier 1.
+(def g2-xxh64-i64-fn ((p int) (n int) (seed int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump n)) (fx< n 0) (fx> n 65536))
+    0
+    (ffi-xxh64 p n seed)))
+
+;; 10. R17: ffi-skip-json-ws -> Tier 1.
+(def g2-skip-json-ws-fn ((p int) (lo int) (hi int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump lo)) (not (fixnump hi)) (fx< lo 0) (fx< hi lo) (fx> hi 65536))
+    -1
+    (ffi-skip-json-ws p lo hi)))
+
+;; 11. R17: ffi-find-json-special -> Tier 1.
+(def g2-find-json-special-fn ((p int) (lo int) (hi int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump lo)) (not (fixnump hi)) (fx< lo 0) (fx< hi lo) (fx> hi 65536))
+    -1
+    (ffi-find-json-special p lo hi)))
+
+;; 12. R17: ffi-span-eq against immutable .rodata string literals -> Tier 1.
+(def g2-span-eq-fn ((p int) (off int) (which int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump off)) (fx< off 0) (fx> off 65536) (not (fixnump which)))
+    -1
+    (cond
+      ((fx= which 0) (if (ffi-span-eq p off "") 1 0))
+      ((fx= which 1) (if (ffi-span-eq p off "true") 1 0))
+      (t (if (ffi-span-eq p off "application/octet-stream") 1 0)))))
+
+;; 13. R17: ffi-write-leb128 (u64) + ffi-read-leb128-to -> Tier 1.
+(def g2-write-leb128-fn ((p int) (pos int) (cap int) (val int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump pos)) (not (fixnump cap)) (fx< pos 0) (fx< cap pos) (fx> cap 65536))
+    -2
+    (ffi-write-leb128 p pos cap val)))
+
+(def g2-read-leb128-fn ((src int) (pos int) (end int) (out int) (off int)) -> int (!ffi)
+  (if (or (<= src 0) (not (fixnump pos)) (not (fixnump end)) (fx< pos 0) (fx< end pos) (fx> end 65536)
+          (<= out 0) (not (fixnump off)) (fx< off 0) (fx> off 65536))
+    -2
+    (ffi-read-leb128-to src pos end out off)))
+
+;; 14. R17: ffi-write-zigzag (i64) + ffi-read-zigzag-to -> Tier 1.
+(def g2-write-zigzag-fn ((p int) (pos int) (cap int) (val int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump pos)) (not (fixnump cap)) (fx< pos 0) (fx< cap pos) (fx> cap 65536) (not (fixnump val)))
+    -2
+    (ffi-write-zigzag p pos cap val)))
+
+(def g2-read-zigzag-fn ((src int) (pos int) (end int) (out int) (off int)) -> int (!ffi)
+  (if (or (<= src 0) (not (fixnump pos)) (not (fixnump end)) (fx< pos 0) (fx< end pos) (fx> end 65536)
+          (<= out 0) (not (fixnump off)) (fx< off 0) (fx> off 65536))
+    -2
+    (ffi-read-zigzag-to src pos end out off)))
+
+;; 6b. R5a f64-vec with -0.0 static constant fill -> Tier 1 preserving IEEE-754 sign bit 0x8000000000000000.
+(def g2-scratch-f64-negzero-fn ((k int)) -> f64
+  (if (or (not (fixnump k)) (fx< k 0) (fx>= k 64))
+    0.0
+    (let (((v !f64-vec) (f64-vec-make 64 -0.0)))
+      (f64-vec-ref v k))))
+
+;; Negative control 1: foreign store BEFORE terminal (error ...) -> MUST remain Tier 0.
+(def g2-neg-write-then-err-fn ((p int) (x int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump x)))
+    -1
+    (progn
+      (ffi-write-i32 p 0 x)
+      (if (fx< x 0) (error "negative after store") x))))
+
+;; Negative control 2: two 1536 B scratch buffers (total = 3072 B > 2048 B) -> MUST remain Tier 0.
+(def g2-neg-two-1536-fn ((k int)) -> int
+  (if (or (not (fixnump k)) (fx< k 0) (fx>= k 192))
+    -1
+    (let* (((a !i64-vec) (i64-vec-make 192 1))
+           ((b !i64-vec) (i64-vec-make 192 2)))
+      (fx+ (i64-vec-ref a k) (i64-vec-ref b k)))))
+
+;; Negative control 3: ffi-write-leb128 on signed i64 (negative values must trap, not wrap as u64) -> MUST remain Tier 0.
+(def g2-neg-write-leb-i64-fn ((p int) (pos int) (cap int) (val int)) -> int (!ffi)
+  (if (or (<= p 0) (not (fixnump pos)) (not (fixnump cap)) (fx< pos 0) (fx< cap pos) (fx> cap 65536))
+    -2
+    (ffi-write-leb128 p pos cap val)))
+
+;; Negative control 4: f64-vec-make with inexact integer fill (> 2^53) -> MUST remain Tier 0 (respects caller FP rounding mode).
+(def g2-neg-f64-inexact-int-fn ((k i64)) -> f64
+  (let (((v !f64-vec) (f64-vec-make 64 9007199254740993)))
+    (f64-vec-ref v (fxand k 63))))
+
+;; Negative control 5: FP op before terminal (error ...) -> MUST remain Tier 0 (MXCSR/FP flags).
+(def g2-neg-fp-then-err-fn ((x f64)) -> f64
+  (let ((y (f64/ x 3.0)))
+    (if (f64< y 0.0) (error "negative fp") y)))
+
+;; Negative control 6: l.popcnt before terminal (error ...) -> MUST remain Tier 0 (feature-gated / SIMD on AArch64).
+(def g2-neg-popcnt-then-err-fn ((a i64)) -> i64
+  (let ((c (i64-popcnt a)))
+    (if (fx> c 16) (error "too many bits") c)))
+
+;; Negative control 7: runtime call before terminal (error ...) -> MUST remain Tier 0.
+(def g2-neg-call-then-err-fn ((n i64)) -> i64
+  (let ((s (str n)))
+    (if (fx< n 0) (error "negative after call") (len s))))
+
+(export-c "g2_err_post_load"        g2-err-post-load-fn        ((p c-ptr) (n i64)) -> i64 :on-error -77)
+(export-c "g2_lut_then_err"         g2-lut-then-err-fn         ((idx i64)) -> i64 :on-error -77)
+(export-c "g2_scratch_then_err"     g2-scratch-then-err-fn     ((seed i64) (limit i64)) -> i64 :on-error -77)
+(export-c "g2_scratch_512_u8"       g2-scratch-512-u8-fn       ((p c-ptr) (n i64)) -> i64 :on-error -77)
+(export-c "g2_scratch_2048_i32"     g2-scratch-2048-i32-fn     ((seed i32)) -> i64 :on-error -77)
+(export-c "g2_scratch_f64"          g2-scratch-f64-fn          ((p c-ptr) (n i64)) -> f64)
+(export-c "g2_scratch_f64_negzero"  g2-scratch-f64-negzero-fn  ((k i64)) -> f64)
+(export-c "g2_scratch_two_1024"     g2-scratch-two-1024-fn     ((k i32)) -> i64 :on-error -77)
+(export-c "g2_xxh64_u64"            g2-xxh64-u64-fn            ((p c-ptr) (n i64) (seed u64)) -> u64 :on-error 0)
+(export-c "g2_xxh64_i64"            g2-xxh64-i64-fn            ((p c-ptr) (n i64) (seed i64)) -> u64 :on-error 0)
+(export-c "g2_skip_json_ws"         g2-skip-json-ws-fn         ((p c-ptr) (lo i64) (hi i64)) -> i64 :on-error -77)
+(export-c "g2_find_json_special"    g2-find-json-special-fn    ((p c-ptr) (lo i64) (hi i64)) -> i64 :on-error -77)
+(export-c "g2_span_eq"              g2-span-eq-fn              ((p c-ptr) (off i64) (which i64)) -> i64 :on-error -77)
+(export-c "g2_write_leb128"         g2-write-leb128-fn         ((p c-ptr) (pos i64) (cap i64) (val u64)) -> i64 :on-error -77)
+(export-c "g2_read_leb128"          g2-read-leb128-fn          ((src c-ptr) (pos i64) (end i64) (out c-ptr) (off i64)) -> i64 :on-error -77)
+(export-c "g2_write_zigzag"         g2-write-zigzag-fn         ((p c-ptr) (pos i64) (cap i64) (val i64)) -> i64 :on-error -77)
+(export-c "g2_read_zigzag"          g2-read-zigzag-fn          ((src c-ptr) (pos i64) (end i64) (out c-ptr) (off i64)) -> i64 :on-error -77)
+(export-c "g2_neg_write_then_err"   g2-neg-write-then-err-fn   ((p c-ptr) (x i64)) -> i64 :on-error -77)
+(export-c "g2_neg_two_1536"         g2-neg-two-1536-fn         ((k i64)) -> i64 :on-error -77)
+(export-c "g2_neg_write_leb_i64"    g2-neg-write-leb-i64-fn    ((p c-ptr) (pos i64) (cap i64) (val i64)) -> i64 :on-error -77)
+(export-c "g2_neg_f64_inexact_int"  g2-neg-f64-inexact-int-fn  ((k i32)) -> f64)
+(export-c "g2_neg_fp_then_err"      g2-neg-fp-then-err-fn      ((x f64)) -> f64)
+(export-c "g2_neg_popcnt_then_err"  g2-neg-popcnt-then-err-fn  ((a i32)) -> i64 :on-error -77)
+(export-c "g2_neg_call_then_err"    g2-neg-call-then-err-fn    ((n i32)) -> i64 :on-error -77)
