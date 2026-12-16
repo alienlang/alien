@@ -818,7 +818,15 @@ func xclStorePol(st any, ea any, w int64, v int64, sp int64, pol any) any {
 			isFlag1 := alAnd(
 				(pk == 6),
 				func() any {
-					return alAnd(exact, func() any { return ((w == 8) && (v == 14) && (xclRv(st, 84) == 0)) })
+					return alAnd(
+						exact,
+						func() any {
+							return ((w == 8) &&
+								(v == 14) &&
+								(xclRv(st, 84) == 0) &&
+								((!(xclK(sp) == 5)) || (alWrap((lo - xclSplo(sp))) > 32)))
+						},
+					)
 				},
 			)
 			st1 := xclCstore(st, xclCkey(lo), xclCkey(alWrap((end - 1))), lo, end, v, exact)
@@ -2051,7 +2059,10 @@ func xclRet(cx any, i int64, st any) any {
 					return alAnd(
 						(!(alAt(pol, 2) == nil)),
 						func() any {
-							return xavStrEndsWithP(nth(2, alAt(pol, 2)), "-open")
+							return func() any {
+								enm := nth(2, alAt(pol, 2))
+								return alOr(xavStrEndsWithP(enm, "-open"), func() any { return xavStrEndsWithP(enm, "-open-noclobb") })
+							}()
 						},
 					)
 				},
@@ -2413,7 +2424,8 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_aead_hw_probe", 0, 0},
 				[]any{"rt_sha512_hw_probe", 0, 0},
 				[]any{"rt_pqc_hw_probe", 0, 0},
-				[]any{"rt_aead_aes128_ecb_hw", 1, 0, []any{1, 2, 3, 4, 9}},
+				[]any{"rt_aead_aes128_ecb_hw", 1, 0, []any{1, 2, 3, 4, 9, 14}},
+				[]any{"rt_aead_aes256_ecb_hw", 1, 0, []any{1, 2, 3, 4, 5, 6, 7, 8, 9, 14}},
 				[]any{"rt_aead_aes_ecb_hw", 1, 0, []any{1, 2, 3, 4, 5, 6, 7, 8, 9}},
 				[]any{"rt_aead_aes128_cbcmac_hw", 1, 0, []any{1, 2, 3, 4, 9}},
 				[]any{"rt_aead_aes128_ctr_hw", 1, 0, []any{1, 2, 3, 4, 9, 13, 14}},
@@ -2447,6 +2459,7 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_sha512_hw_probe", 0, 0},
 				[]any{"rt_pqc_hw_probe", 0, 0},
 				[]any{"rt_aead_aes128_ecb_hw", 1, 0},
+				[]any{"rt_aead_aes256_ecb_hw", 1, 0},
 				[]any{"rt_aead_aes_ecb_hw", 1, 0},
 				[]any{"rt_aead_aes128_cbcmac_hw", 1, 0},
 				[]any{"rt_aead_aes128_ctr_hw", 1, 0},
@@ -2460,6 +2473,8 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_aead_chacha20_xor_hw", 1, 0, []any{0, 1, 2, 6, 7, 8, 9, 10, 11, 80}, alSym("cc-xor")},
 				[]any{"rt_aead_aes128_gcm_hw", 1, 1},
 				[]any{"rt_aead_aes256_gcm_hw", 1, 1},
+				[]any{"rt_aead_aes128_gcm_fast_hw", 1, 1},
+				[]any{"rt_aead_aes256_gcm_fast_hw", 1, 1},
 				[]any{"rt_aead_chacha20_avx2", 1, 1},
 				[]any{"rt_aead_chacha20_avx512", 1, 1},
 				[]any{"rt_aead_aes256_gcm_siv_hw", 1, 1},
@@ -2521,6 +2536,7 @@ func xclKnownLeaves(arch string) any {
 					"rt_sha512_hw_probe",
 					"rt_pqc_hw_probe",
 					"rt_aead_aes128_ecb_hw",
+					"rt_aead_aes256_ecb_hw",
 					"rt_aead_aes_ecb_hw",
 					"rt_aead_aes128_cbcmac_hw",
 					"rt_aead_aes128_ctr_hw",
@@ -2543,6 +2559,7 @@ func xclKnownLeaves(arch string) any {
 						"rt_sha512_hw_probe",
 						"rt_pqc_hw_probe",
 						"rt_aead_aes128_ecb_hw",
+						"rt_aead_aes256_ecb_hw",
 						"rt_aead_aes_ecb_hw",
 						"rt_aead_aes128_cbcmac_hw",
 						"rt_aead_aes128_ctr_hw",
@@ -2550,6 +2567,8 @@ func xclKnownLeaves(arch string) any {
 						"rt_aead_chacha20_xor_hw",
 						"rt_aead_aes128_gcm_hw",
 						"rt_aead_aes256_gcm_hw",
+						"rt_aead_aes128_gcm_fast_hw",
+						"rt_aead_aes256_gcm_fast_hw",
 						"rt_aead_chacha20_avx2",
 						"rt_aead_chacha20_avx512",
 						"rt_aead_aes256_gcm_siv_hw",

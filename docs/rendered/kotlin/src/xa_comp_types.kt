@@ -2191,20 +2191,7 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                     (argc == 3L && (xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr")) != null) -> {
                         return "int"
                     }
-                    ((argc == 4L && hn == "ffi-sha256") ||
-                        (argc == 6L && (xaStrIn(hn, "ffi-hmac-sha256", "ffi-chacha20-hp-mask")) != null) ||
-                        (argc == 7L && hn == "ffi-chacha20-block") ||
-                        (argc == 9L && hn == "ffi-chacha20-xor") ||
-                        (argc == 12L &&
-                            (xaStrIn(
-                                hn,
-                                "ffi-aes128-gcm-seal",
-                                "ffi-aes128-gcm-open",
-                                "ffi-aes256-gcm-seal",
-                                "ffi-aes256-gcm-open",
-                                "ffi-chacha20-poly1305-seal",
-                                "ffi-chacha20-poly1305-open"
-                            )) != null)) -> {
+                    (xaWordZcFfiArgcOkP(hn, argc)) != null -> {
                         return "int"
                     }
                     ((hn == "fx-" && (argc == 1L || argc == 2L)) ||

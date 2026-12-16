@@ -1,11 +1,12 @@
 ;;; lib/crypto_cabi.aln -- Opt-in zero-copy C-ABI entry points for Alien `--lib` static libraries
 ;;;
-;;; Exposes borrowed-buffer AEAD (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305) and hash/MAC
-;;; (SHA-256, HMAC-SHA256) entry points over raw `(c-ptr, i64)` spans with detached 16-byte AEAD
-;;; tags. On x86-64 SysV (`--lib-tc=gs` and `--lib-tc=r15`) and AArch64 (Linux, Android, Apple),
-;;; the compiler lowers each export to a TC-free leaf fast path calling `rt_zc_*` directly with
-;;; zero copying, zero heap allocation, and zero thread-context access; Win64 and Wasm32 fall back
-;;; cleanly through their general export trampolines. Companion C99 header: `lib/crypto_cabi.h`.
+;;; Exposes borrowed-buffer one-shot AEAD (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), hash/MAC
+;;; (SHA-256, HMAC-SHA256), caller-owned pre-expanded AES-128/256 ECB & GCM key-schedule contexts
+;;; (zero heap alloc, zero locks, read-only concurrent reuse), and stack-only HKDF-SHA256 / TLS 1.3
+;;; HKDF-Expand-Label entry points over raw `(c-ptr, i64)` spans. On x86-64 SysV (`--lib-tc=gs` and
+;;; `--lib-tc=r15`) and AArch64 (Linux, Android, Apple), every export lowers to a TC-free leaf fast
+;;; path calling `rt_zc_*` directly; Win64 and Wasm32 fall back cleanly through general trampolines.
+;;; Companion C99 header: `lib/crypto_cabi.h`.
 ;;;
 ;;; Build:
 ;;;   build/alien -O2 --lib --strict-types --strict-c-abi --file lib/crypto_cabi.aln \
@@ -13,11 +14,21 @@
 
 (module crypto_cabi
   (export
-    alien-aes128-gcm-seal alien-aes128-gcm-open
-    alien-aes256-gcm-seal alien-aes256-gcm-open
-    alien-chacha20-poly1305-seal alien-chacha20-poly1305-open
-    alien-sha256 alien-hmac-sha256
-    alien-chacha20-block alien-chacha20-hp-mask alien-chacha20-xor)
+    alien-aes128-gcm-seal alien-aes128-gcm-open alien-aes128-gcm-open-noclobb
+    alien-aes256-gcm-seal alien-aes256-gcm-open alien-aes256-gcm-open-noclobb
+    alien-chacha20-poly1305-seal alien-chacha20-poly1305-open alien-chacha20-poly1305-open-noclobb
+    alien-sha256 alien-hmac-sha256 alien-hmac-sha256-trunc
+    alien-aes128-ecb-block alien-aes256-ecb-block
+    alien-chacha20-block alien-chacha20-hp-mask alien-chacha20-xor
+    alien-aes128-ecb-ctx-init alien-aes128-ecb-ctx-encrypt-block
+    alien-aes128-ecb-ctx-hp-mask alien-aes128-ecb-ctx-wipe
+    alien-aes256-ecb-ctx-init alien-aes256-ecb-ctx-encrypt-block
+    alien-aes256-ecb-ctx-hp-mask alien-aes256-ecb-ctx-wipe
+    alien-aes128-gcm-ctx-init alien-aes128-gcm-ctx-seal
+    alien-aes128-gcm-ctx-open alien-aes128-gcm-ctx-open-noclobb alien-aes128-gcm-ctx-wipe
+    alien-aes256-gcm-ctx-init alien-aes256-gcm-ctx-seal
+    alien-aes256-gcm-ctx-open alien-aes256-gcm-ctx-open-noclobb alien-aes256-gcm-ctx-wipe
+    alien-hkdf-sha256-extract alien-hkdf-sha256-expand alien-hkdf-sha256-expand-label)
 
   ;; Zero-copy AES-128-GCM seal over borrowed C buffers; returns `src-len` or -1 (arg).
   (def alien-aes128-gcm-seal ((key int) (key-len int) (nonce int) (nonce-len int)
@@ -64,6 +75,39 @@
                           (out int) (out-cap int)) -> int !ffi
     (ffi-hmac-sha256 key key-len msg msg-len out out-cap))
 
+  ;; Zero-copy truncated HMAC-SHA256 (`1 <= out-len <= 32`); returns `out-len` or -1 (arg).
+  (def alien-hmac-sha256-trunc ((key int) (key-len int) (msg int) (msg-len int)
+                                (out int) (out-len int)) -> int !ffi
+    (ffi-hmac-sha256-trunc key key-len msg msg-len out out-len))
+
+  ;; Zero-copy one-shot AES-128-ECB single 16-byte block (`out == in` allowed); returns 16 or -1 (arg).
+  (def alien-aes128-ecb-block ((key int) (key-len int) (in16 int) (in-len int)
+                               (out16 int) (out-cap int)) -> int !ffi
+    (ffi-aes128-ecb-block key key-len in16 in-len out16 out-cap))
+
+  ;; Zero-copy one-shot AES-256-ECB single 16-byte block (`out == in` allowed); returns 16 or -1 (arg).
+  (def alien-aes256-ecb-block ((key int) (key-len int) (in16 int) (in-len int)
+                               (out16 int) (out-cap int)) -> int !ffi
+    (ffi-aes256-ecb-block key key-len in16 in-len out16 out-cap))
+
+  ;; Verify-first non-clobbering AES-128-GCM open; leaves `dst` untouched on auth failure (-2).
+  (def alien-aes128-gcm-open-noclobb ((key int) (key-len int) (nonce int) (nonce-len int)
+                                      (aad int) (aad-len int) (src int) (src-len int)
+                                      (tag int) (tag-len int) (dst int) (dst-cap int)) -> int !ffi
+    (ffi-aes128-gcm-open-noclobb key key-len nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap))
+
+  ;; Verify-first non-clobbering AES-256-GCM open; leaves `dst` untouched on auth failure (-2).
+  (def alien-aes256-gcm-open-noclobb ((key int) (key-len int) (nonce int) (nonce-len int)
+                                      (aad int) (aad-len int) (src int) (src-len int)
+                                      (tag int) (tag-len int) (dst int) (dst-cap int)) -> int !ffi
+    (ffi-aes256-gcm-open-noclobb key key-len nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap))
+
+  ;; Verify-first non-clobbering ChaCha20-Poly1305 open; leaves `dst` untouched on auth failure (-2).
+  (def alien-chacha20-poly1305-open-noclobb ((key int) (key-len int) (nonce int) (nonce-len int)
+                                             (aad int) (aad-len int) (src int) (src-len int)
+                                             (tag int) (tag-len int) (dst int) (dst-cap int)) -> int !ffi
+    (ffi-chacha20-poly1305-open-noclobb key key-len nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap))
+
   ;; Zero-copy RFC 8439 ChaCha20 64-byte keystream block over borrowed C buffers; returns 64 or -1 (arg).
   (def alien-chacha20-block ((key int) (key-len int) (counter int) (nonce int) (nonce-len int)
                              (out int) (out-cap int)) -> int !ffi
@@ -78,6 +122,105 @@
   (def alien-chacha20-xor ((key int) (key-len int) (counter int) (nonce int) (nonce-len int)
                            (src int) (src-len int) (dst int) (dst-cap int)) -> int !ffi
     (ffi-chacha20-xor key key-len counter nonce nonce-len src src-len dst dst-cap))
+
+  ;; Initialize caller-owned 256-byte AES-128-ECB context from 16-byte key; returns 0 or -1.
+  (def alien-aes128-ecb-ctx-init ((ctx int) (key int) (key-len int)) -> int !ffi
+    (ffi-aes128-ecb-ctx-init ctx key key-len))
+
+  ;; Encrypt one 16-byte block using pre-expanded AES-128-ECB context (`out == in` allowed); returns 16 or -1.
+  (def alien-aes128-ecb-ctx-encrypt-block ((ctx int) (in16 int) (in-len int) (out16 int) (out-cap int)) -> int !ffi
+    (ffi-aes128-ecb-ctx-encrypt-block ctx in16 in-len out16 out-cap))
+
+  ;; Compute RFC 9001 5-byte QUIC header protection mask using pre-expanded AES-128-ECB context; returns 5 or -1.
+  (def alien-aes128-ecb-ctx-hp-mask ((ctx int) (sample16 int) (sample-len int) (mask5 int) (mask-cap int)) -> int !ffi
+    (ffi-aes128-ecb-ctx-hp-mask ctx sample16 sample-len mask5 mask-cap))
+
+  ;; Wipe caller-owned 256-byte AES-128-ECB context with DSE-immune release stores + fence; returns 0 or -1.
+  (def alien-aes128-ecb-ctx-wipe ((ctx int)) -> int !ffi
+    (ffi-aes128-ecb-ctx-wipe ctx))
+
+  ;; Initialize caller-owned 320-byte AES-256-ECB context from 32-byte key; returns 0 or -1.
+  (def alien-aes256-ecb-ctx-init ((ctx int) (key int) (key-len int)) -> int !ffi
+    (ffi-aes256-ecb-ctx-init ctx key key-len))
+
+  ;; Encrypt one 16-byte block using pre-expanded AES-256-ECB context (`out == in` allowed); returns 16 or -1.
+  (def alien-aes256-ecb-ctx-encrypt-block ((ctx int) (in16 int) (in-len int) (out16 int) (out-cap int)) -> int !ffi
+    (ffi-aes256-ecb-ctx-encrypt-block ctx in16 in-len out16 out-cap))
+
+  ;; Compute RFC 9001 5-byte QUIC header protection mask using pre-expanded AES-256-ECB context; returns 5 or -1.
+  (def alien-aes256-ecb-ctx-hp-mask ((ctx int) (sample16 int) (sample-len int) (mask5 int) (mask-cap int)) -> int !ffi
+    (ffi-aes256-ecb-ctx-hp-mask ctx sample16 sample-len mask5 mask-cap))
+
+  ;; Wipe caller-owned 320-byte AES-256-ECB context with DSE-immune release stores + fence; returns 0 or -1.
+  (def alien-aes256-ecb-ctx-wipe ((ctx int)) -> int !ffi
+    (ffi-aes256-ecb-ctx-wipe ctx))
+
+  ;; Initialize caller-owned 2048-byte AES-128-GCM context from 16-byte key (expands schedule + GHASH H-powers once).
+  (def alien-aes128-gcm-ctx-init ((ctx int) (key int) (key-len int)) -> int !ffi
+    (ffi-aes128-gcm-ctx-init ctx key key-len))
+
+  ;; Zero-expansion AES-128-GCM seal on pre-expanded context; returns `src-len` or -1.
+  (def alien-aes128-gcm-ctx-seal ((ctx int) (nonce int) (nonce-len int) (aad int) (aad-len int)
+                                  (src int) (src-len int) (dst int) (dst-cap int)
+                                  (tag-out int) (tag-cap int)) -> int !ffi
+    (ffi-aes128-gcm-ctx-seal ctx nonce nonce-len aad aad-len src src-len dst dst-cap tag-out tag-cap))
+
+  ;; Zero-expansion AES-128-GCM open on pre-expanded context; returns `src-len`, -1 (arg), or -2 (auth fail, dst wiped).
+  (def alien-aes128-gcm-ctx-open ((ctx int) (nonce int) (nonce-len int) (aad int) (aad-len int)
+                                  (src int) (src-len int) (tag int) (tag-len int)
+                                  (dst int) (dst-cap int)) -> int !ffi
+    (ffi-aes128-gcm-ctx-open ctx nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap))
+
+  ;; Verify-first non-clobbering AES-128-GCM open on pre-expanded context; leaves `dst` untouched on auth fail (-2).
+  (def alien-aes128-gcm-ctx-open-noclobb ((ctx int) (nonce int) (nonce-len int) (aad int) (aad-len int)
+                                          (src int) (src-len int) (tag int) (tag-len int)
+                                          (dst int) (dst-cap int)) -> int !ffi
+    (ffi-aes128-gcm-ctx-open-noclobb ctx nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap))
+
+  ;; Wipe caller-owned 2048-byte AES-128-GCM context with DSE-immune release stores + fence; returns 0 or -1.
+  (def alien-aes128-gcm-ctx-wipe ((ctx int)) -> int !ffi
+    (ffi-aes128-gcm-ctx-wipe ctx))
+
+  ;; Initialize caller-owned 2048-byte AES-256-GCM context from 32-byte key (expands schedule + GHASH H-powers once).
+  (def alien-aes256-gcm-ctx-init ((ctx int) (key int) (key-len int)) -> int !ffi
+    (ffi-aes256-gcm-ctx-init ctx key key-len))
+
+  ;; Zero-expansion AES-256-GCM seal on pre-expanded context; returns `src-len` or -1.
+  (def alien-aes256-gcm-ctx-seal ((ctx int) (nonce int) (nonce-len int) (aad int) (aad-len int)
+                                  (src int) (src-len int) (dst int) (dst-cap int)
+                                  (tag-out int) (tag-cap int)) -> int !ffi
+    (ffi-aes256-gcm-ctx-seal ctx nonce nonce-len aad aad-len src src-len dst dst-cap tag-out tag-cap))
+
+  ;; Zero-expansion AES-256-GCM open on pre-expanded context; returns `src-len`, -1 (arg), or -2 (auth fail, dst wiped).
+  (def alien-aes256-gcm-ctx-open ((ctx int) (nonce int) (nonce-len int) (aad int) (aad-len int)
+                                  (src int) (src-len int) (tag int) (tag-len int)
+                                  (dst int) (dst-cap int)) -> int !ffi
+    (ffi-aes256-gcm-ctx-open ctx nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap))
+
+  ;; Verify-first non-clobbering AES-256-GCM open on pre-expanded context; leaves `dst` untouched on auth fail (-2).
+  (def alien-aes256-gcm-ctx-open-noclobb ((ctx int) (nonce int) (nonce-len int) (aad int) (aad-len int)
+                                          (src int) (src-len int) (tag int) (tag-len int)
+                                          (dst int) (dst-cap int)) -> int !ffi
+    (ffi-aes256-gcm-ctx-open-noclobb ctx nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap))
+
+  ;; Wipe caller-owned 2048-byte AES-256-GCM context with DSE-immune release stores + fence; returns 0 or -1.
+  (def alien-aes256-gcm-ctx-wipe ((ctx int)) -> int !ffi
+    (ffi-aes256-gcm-ctx-wipe ctx))
+
+  ;; Zero-copy stack-only RFC 5869 HKDF-SHA256 Extract (NULL/0 salt = 32 zero bytes); returns 32 or -1.
+  (def alien-hkdf-sha256-extract ((salt int) (salt-len int) (ikm int) (ikm-len int)
+                                  (prk-out int) (prk-cap int)) -> int !ffi
+    (ffi-hkdf-sha256-extract salt salt-len ikm ikm-len prk-out prk-cap))
+
+  ;; Zero-copy stack-only RFC 5869 HKDF-SHA256 Expand (0 <= out-len <= 8160); returns `out-len` or -1.
+  (def alien-hkdf-sha256-expand ((prk int) (prk-len int) (info int) (info-len int)
+                                 (out int) (out-len int)) -> int !ffi
+    (ffi-hkdf-sha256-expand prk prk-len info info-len out out-len))
+
+  ;; Zero-copy stack-only RFC 8446 Section 7.1 TLS 1.3 / QUIC HKDF-Expand-Label (SHA-256); returns `out-len` or -1.
+  (def alien-hkdf-sha256-expand-label ((secret int) (secret-len int) (label int) (label-len int)
+                                       (ctx int) (ctx-len int) (out int) (out-len int)) -> int !ffi
+    (ffi-hkdf-sha256-expand-label secret secret-len label label-len ctx ctx-len out out-len))
 
   (export-c "alien_aes128_gcm_seal" alien-aes128-gcm-seal
     ((key c-ptr) (key_len i64) (nonce c-ptr) (nonce_len i64)
@@ -116,6 +259,33 @@
     ((key c-ptr) (key_len i64) (msg c-ptr) (msg_len i64)
      (out c-ptr) (out_cap i64)) -> i64 :on-error -3)
 
+  (export-c "alien_hmac_sha256_trunc" alien-hmac-sha256-trunc
+    ((key c-ptr) (key_len i64) (msg c-ptr) (msg_len i64)
+     (out c-ptr) (out_len i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_ecb_block" alien-aes128-ecb-block
+    ((key c-ptr) (key_len i64) (in16 c-ptr) (in_len i64)
+     (out16 c-ptr) (out_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_ecb_block" alien-aes256-ecb-block
+    ((key c-ptr) (key_len i64) (in16 c-ptr) (in_len i64)
+     (out16 c-ptr) (out_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_gcm_open_noclobb" alien-aes128-gcm-open-noclobb
+    ((key c-ptr) (key_len i64) (nonce c-ptr) (nonce_len i64)
+     (aad c-ptr) (aad_len i64) (src c-ptr) (src_len i64)
+     (tag c-ptr) (tag_len i64) (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_gcm_open_noclobb" alien-aes256-gcm-open-noclobb
+    ((key c-ptr) (key_len i64) (nonce c-ptr) (nonce_len i64)
+     (aad c-ptr) (aad_len i64) (src c-ptr) (src_len i64)
+     (tag c-ptr) (tag_len i64) (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_chacha20_poly1305_open_noclobb" alien-chacha20-poly1305-open-noclobb
+    ((key c-ptr) (key_len i64) (nonce c-ptr) (nonce_len i64)
+     (aad c-ptr) (aad_len i64) (src c-ptr) (src_len i64)
+     (tag c-ptr) (tag_len i64) (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
   (export-c "alien_chacha20_block" alien-chacha20-block
     ((key c-ptr) (key_len i64) (counter i64) (nonce c-ptr) (nonce_len i64)
      (out c-ptr) (out_cap i64)) -> i64 :on-error -3)
@@ -126,4 +296,82 @@
 
   (export-c "alien_chacha20_xor" alien-chacha20-xor
     ((key c-ptr) (key_len i64) (counter i64) (nonce c-ptr) (nonce_len i64)
-     (src c-ptr) (src_len i64) (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3))
+     (src c-ptr) (src_len i64) (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_ecb_ctx_init" alien-aes128-ecb-ctx-init
+    ((ctx c-ptr) (key c-ptr) (key_len i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_ecb_ctx_encrypt_block" alien-aes128-ecb-ctx-encrypt-block
+    ((ctx c-ptr) (in16 c-ptr) (in_len i64) (out16 c-ptr) (out_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_ecb_ctx_hp_mask" alien-aes128-ecb-ctx-hp-mask
+    ((ctx c-ptr) (sample16 c-ptr) (sample_len i64) (mask5 c-ptr) (mask_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_ecb_ctx_wipe" alien-aes128-ecb-ctx-wipe
+    ((ctx c-ptr)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_ecb_ctx_init" alien-aes256-ecb-ctx-init
+    ((ctx c-ptr) (key c-ptr) (key_len i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_ecb_ctx_encrypt_block" alien-aes256-ecb-ctx-encrypt-block
+    ((ctx c-ptr) (in16 c-ptr) (in_len i64) (out16 c-ptr) (out_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_ecb_ctx_hp_mask" alien-aes256-ecb-ctx-hp-mask
+    ((ctx c-ptr) (sample16 c-ptr) (sample_len i64) (mask5 c-ptr) (mask_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_ecb_ctx_wipe" alien-aes256-ecb-ctx-wipe
+    ((ctx c-ptr)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_gcm_ctx_init" alien-aes128-gcm-ctx-init
+    ((ctx c-ptr) (key c-ptr) (key_len i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_gcm_ctx_seal" alien-aes128-gcm-ctx-seal
+    ((ctx c-ptr) (nonce c-ptr) (nonce_len i64) (aad c-ptr) (aad_len i64)
+     (src c-ptr) (src_len i64) (dst c-ptr) (dst_cap i64)
+     (tag_out c-ptr) (tag_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_gcm_ctx_open" alien-aes128-gcm-ctx-open
+    ((ctx c-ptr) (nonce c-ptr) (nonce_len i64) (aad c-ptr) (aad_len i64)
+     (src c-ptr) (src_len i64) (tag c-ptr) (tag_len i64)
+     (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_gcm_ctx_open_noclobb" alien-aes128-gcm-ctx-open-noclobb
+    ((ctx c-ptr) (nonce c-ptr) (nonce_len i64) (aad c-ptr) (aad_len i64)
+     (src c-ptr) (src_len i64) (tag c-ptr) (tag_len i64)
+     (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes128_gcm_ctx_wipe" alien-aes128-gcm-ctx-wipe
+    ((ctx c-ptr)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_gcm_ctx_init" alien-aes256-gcm-ctx-init
+    ((ctx c-ptr) (key c-ptr) (key_len i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_gcm_ctx_seal" alien-aes256-gcm-ctx-seal
+    ((ctx c-ptr) (nonce c-ptr) (nonce_len i64) (aad c-ptr) (aad_len i64)
+     (src c-ptr) (src_len i64) (dst c-ptr) (dst_cap i64)
+     (tag_out c-ptr) (tag_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_gcm_ctx_open" alien-aes256-gcm-ctx-open
+    ((ctx c-ptr) (nonce c-ptr) (nonce_len i64) (aad c-ptr) (aad_len i64)
+     (src c-ptr) (src_len i64) (tag c-ptr) (tag_len i64)
+     (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_gcm_ctx_open_noclobb" alien-aes256-gcm-ctx-open-noclobb
+    ((ctx c-ptr) (nonce c-ptr) (nonce_len i64) (aad c-ptr) (aad_len i64)
+     (src c-ptr) (src_len i64) (tag c-ptr) (tag_len i64)
+     (dst c-ptr) (dst_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_aes256_gcm_ctx_wipe" alien-aes256-gcm-ctx-wipe
+    ((ctx c-ptr)) -> i64 :on-error -3)
+
+  (export-c "alien_hkdf_sha256_extract" alien-hkdf-sha256-extract
+    ((salt c-ptr) (salt_len i64) (ikm c-ptr) (ikm_len i64)
+     (prk_out c-ptr) (prk_cap i64)) -> i64 :on-error -3)
+
+  (export-c "alien_hkdf_sha256_expand" alien-hkdf-sha256-expand
+    ((prk c-ptr) (prk_len i64) (info c-ptr) (info_len i64)
+     (out c-ptr) (out_len i64)) -> i64 :on-error -3)
+
+  (export-c "alien_hkdf_sha256_expand_label" alien-hkdf-sha256-expand-label
+    ((secret c-ptr) (secret_len i64) (label c-ptr) (label_len i64)
+     (ctx c-ptr) (ctx_len i64) (out c-ptr) (out_len i64)) -> i64 :on-error -3))

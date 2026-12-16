@@ -872,7 +872,9 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
             )))) ||
         ((argc == 6) && al_truthy(&(xa_str_in(hn, "u8-vec-lut256", "u8-vec-swizzle4")))) ||
         ((argc == 5) &&
-            al_truthy(&(xa_str_in(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add"))))) {
+            al_truthy(&(xa_str_in(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8", "i32-vec-cms3-add")))) ||
+        ((argc == 4) &&
+            al_truthy(&(xa_str_in(hn, "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into"))))) {
         0
     } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
         6
@@ -936,6 +938,8 @@ pub fn xa_uq_ro_upd_borrows(hn: Val, ro: Val, targ: Val, env: Val) -> Val {
             "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
+            "secret-slot-aes128-ecb-into",
+            "secret-slot-aes256-ecb-into",
             "secret-slot-quic-1rtt-seal-into",
             "secret-slot-quic-1rtt-open-into",
             "i32-vec-argon2-fill-block"

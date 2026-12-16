@@ -20,8 +20,16 @@
           sha512 sha512-hex sha384 sha384-hex
           hmac-sha256 hmac-sha256-hex
           hmac-sha512 hmac-sha512-hex
-          hkdf-extract hkdf-expand hkdf-sha256
+          hkdf-extract hkdf-expand hkdf-expand-label hkdf-sha256
           hkdf-sha512-extract hkdf-sha512-expand hkdf-sha512
+          Aes128EcbKey aes128-ecb-key-new aes128-ecb-key-encrypt aes128-ecb-key-encrypt-into
+          aes128-ecb-key-hp-mask aes128-ecb-key-hp-mask-into aes128-ecb-key-wipe!
+          Aes256EcbKey aes256-ecb-key-new aes256-ecb-key-encrypt aes256-ecb-key-encrypt-into
+          aes256-ecb-key-hp-mask aes256-ecb-key-hp-mask-into aes256-ecb-key-wipe!
+          Aes128GcmKey aes128-gcm-key-new aes128-gcm-key-seal aes128-gcm-key-open
+          aes128-gcm-key-seal-into aes128-gcm-key-open-into aes128-gcm-key-wipe!
+          Aes256GcmKey aes256-gcm-key-new aes256-gcm-key-seal aes256-gcm-key-open
+          aes256-gcm-key-seal-into aes256-gcm-key-open-into aes256-gcm-key-wipe!
           pbkdf2-hmac-sha256
           chacha20-block chacha20-xor
           poly1305-mac
@@ -746,26 +754,25 @@
   (def hkdf-extract ((salt str) (ikm str)) -> str
     (hmac-sha256 (if (fx= (len salt) 0) (zero-bytes 32) salt) ikm))
 
-  ;; Generate RFC 5869 HKDF-Expand blocks T(1)..T(n) reusing the native precomputed HMAC-SHA256 midstate.
-  (def- hkdf-expand-loop ((mid str) (info str) (n i64) (i i64) (prev str) (acc (list str))) -> str
-    (if (fx> i n)
-      (bytes-concat (reverse acc))
-      (let ((blk (bytes-hmac-sha256-mac mid (cat prev info (bytes-byte i)))))
-        (hkdf-expand-loop mid info n (fx+ i 1) blk (cons blk acc)))))
-
-  ;; Perform RFC 5869 HKDF-Expand with SHA-256, rejecting negative lengths or L > 255 * 32.
+  ;; Perform RFC 5869 HKDF-Expand with SHA-256 on the stack-only native kernel, rejecting PRK < 32 B or L outside [0, 8160].
   (def hkdf-expand ((prk str) (info str) (length i64)) -> (res/Result str str)
     (cond
       ((fx< length 0) (res/Err "crypto: hkdf length must be non-negative"))
       ((fx> length 8160) (res/Err "crypto: hkdf length exceeds 255 * 32"))
+      ((fx< (len prk) 32) (res/Err "crypto: hkdf prk must be at least 32 bytes"))
       ((fx= length 0) (res/Ok ""))
-      ((fx<= length 32)
-       (let ((t1 (hmac-sha256 prk (cat info (bytes-byte 1)))))
-         (res/Ok (if (fx= length 32) t1 (sub t1 0 length)))))
-      (t
-       (let* ((n (fx/ (fx+ length 31) 32))
-              (mid (bytes-hmac-sha256-init prk)))
-         (res/Ok (sub (hkdf-expand-loop mid info n 1 "" nil) 0 length))))))
+      (t (res/Ok (bytes-hkdf-sha256-expand prk info length)))))
+
+  ;; Perform RFC 8446 Section 7.1 TLS 1.3 / QUIC HKDF-Expand-Label (SHA-256) with zero intermediate allocations.
+  (def hkdf-expand-label ((secret str) (label str) (context str) (length i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< length 0) (fx> length 8160)) (res/Err "crypto: hkdf-expand-label invalid output length"))
+      ((fx< (len secret) 32) (res/Err "crypto: hkdf-expand-label secret must be at least 32 bytes"))
+      ((fx< (len label) 1) (res/Err "crypto: hkdf-expand-label label must be non-empty"))
+      ((fx> (len label) 249) (res/Err "crypto: hkdf-expand-label label exceeds 249 bytes"))
+      ((fx> (len context) 255) (res/Err "crypto: hkdf-expand-label context exceeds 255 bytes"))
+      ((fx= length 0) (res/Ok ""))
+      (t (res/Ok (bytes-hkdf-sha256-expand-label secret label context length)))))
 
   ;; Perform combined RFC 5869 HKDF-Extract and HKDF-Expand with SHA-256.
   (def hkdf-sha256 ((salt str) (ikm str) (info str) (length i64)) -> (res/Result str str)
@@ -1338,4 +1345,164 @@
             (if (or (null r-pt) (null a-pt))
               nil
               (let ((k-sc (ed-reduce64 (sha512 (cat r-bytes public-key msg)))))
-                (ed-verify-flat5 r-pt a-pt s-bytes k-sc)))))))))
+                (ed-verify-flat5 r-pt a-pt s-bytes k-sc))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Pre-expanded SecretSlot-backed AES-128 & AES-256 ECB and GCM key handles
+  ;; ---------------------------------------------------------------------------
+
+  ;; Non-moving SecretSlot handle for pre-expanded AES-128-ECB encryption and QUIC header protection.
+  (struct Aes128EcbKey (slot i64))
+
+  ;; Non-moving SecretSlot handle for pre-expanded AES-256-ECB encryption and QUIC header protection.
+  (struct Aes256EcbKey (slot i64))
+
+  ;; Non-moving SecretSlot handle for pre-expanded AES-128-GCM AEAD (cached round keys + GHASH H-powers).
+  (struct Aes128GcmKey (slot i64))
+
+  ;; Non-moving SecretSlot handle for pre-expanded AES-256-GCM AEAD (cached round keys + GHASH H-powers).
+  (struct Aes256GcmKey (slot i64))
+
+  ;; Create a SecretSlot-backed pre-expanded AES-128-ECB key handle from a 16-byte key.
+  (def aes128-ecb-key-new ((key str)) -> (res/Result Aes128EcbKey str)
+    (if (not (fx= (len key) 16))
+      (res/Err "crypto: aes128-ecb key must be 16 bytes")
+      (res/Ok (make-aes128ecbkey (secret-slot-from-bytes key)))))
+
+  ;; Encrypt one 16-byte block with a pre-expanded AES-128-ECB key handle.
+  (def aes128-ecb-key-encrypt ((k Aes128EcbKey) (block str)) -> (res/Result str str)
+    (let ((s (aes128ecbkey-slot k)))
+      (cond
+        ((not (fx= (len block) 16)) (res/Err "crypto: aes128-ecb block must be 16 bytes"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes128-ecb key handle wiped"))
+        (t (res/Ok (secret-slot-aes128-ecb s block))))))
+
+  ;; Zero-allocation FBIP single-block encrypt from `src[0..16)` into `dst[0..16)` using pre-expanded AES-128-ECB key.
+  (def aes128-ecb-key-encrypt-into ((k Aes128EcbKey) (dst !u8-vec) (src u8-vec)) -> !u8-vec
+    (secret-slot-aes128-ecb-into dst (aes128ecbkey-slot k) src 16))
+
+  ;; Compute an RFC 9001 5-byte QUIC header protection mask from a 16-byte sample with a pre-expanded AES-128-ECB key.
+  (def aes128-ecb-key-hp-mask ((k Aes128EcbKey) (sample str)) -> (res/Result str str)
+    (let ((s (aes128ecbkey-slot k)))
+      (cond
+        ((not (fx= (len sample) 16)) (res/Err "crypto: aes128-ecb hp sample must be 16 bytes"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes128-ecb key handle wiped"))
+        (t (res/Ok (sub (secret-slot-aes128-ecb s sample) 0 5))))))
+
+  ;; Zero-allocation FBIP 5-byte QUIC HP mask from `sample[0..16)` into `dst[0..5)` with pre-expanded AES-128-ECB key.
+  (def aes128-ecb-key-hp-mask-into ((k Aes128EcbKey) (dst !u8-vec) (sample u8-vec)) -> !u8-vec
+    (secret-slot-aes128-ecb-into dst (aes128ecbkey-slot k) sample 5))
+
+  ;; Deterministically zeroize the SecretSlot and cached expanded schedule of an AES-128-ECB key handle.
+  (def aes128-ecb-key-wipe! ((k Aes128EcbKey)) -> bool
+    (secret-slot-wipe! (aes128ecbkey-slot k)))
+
+  ;; Create a SecretSlot-backed pre-expanded AES-256-ECB key handle from a 32-byte key.
+  (def aes256-ecb-key-new ((key str)) -> (res/Result Aes256EcbKey str)
+    (if (not (fx= (len key) 32))
+      (res/Err "crypto: aes256-ecb key must be 32 bytes")
+      (res/Ok (make-aes256ecbkey (secret-slot-from-bytes key)))))
+
+  ;; Encrypt one 16-byte block with a pre-expanded AES-256-ECB key handle.
+  (def aes256-ecb-key-encrypt ((k Aes256EcbKey) (block str)) -> (res/Result str str)
+    (let ((s (aes256ecbkey-slot k)))
+      (cond
+        ((not (fx= (len block) 16)) (res/Err "crypto: aes256-ecb block must be 16 bytes"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes256-ecb key handle wiped"))
+        (t (res/Ok (secret-slot-aes256-ecb s block))))))
+
+  ;; Zero-allocation FBIP single-block encrypt from `src[0..16)` into `dst[0..16)` using pre-expanded AES-256-ECB key.
+  (def aes256-ecb-key-encrypt-into ((k Aes256EcbKey) (dst !u8-vec) (src u8-vec)) -> !u8-vec
+    (secret-slot-aes256-ecb-into dst (aes256ecbkey-slot k) src 16))
+
+  ;; Compute an RFC 9001 5-byte QUIC header protection mask from a 16-byte sample with a pre-expanded AES-256-ECB key.
+  (def aes256-ecb-key-hp-mask ((k Aes256EcbKey) (sample str)) -> (res/Result str str)
+    (let ((s (aes256ecbkey-slot k)))
+      (cond
+        ((not (fx= (len sample) 16)) (res/Err "crypto: aes256-ecb hp sample must be 16 bytes"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes256-ecb key handle wiped"))
+        (t (res/Ok (sub (secret-slot-aes256-ecb s sample) 0 5))))))
+
+  ;; Zero-allocation FBIP 5-byte QUIC HP mask from `sample[0..16)` into `dst[0..5)` with pre-expanded AES-256-ECB key.
+  (def aes256-ecb-key-hp-mask-into ((k Aes256EcbKey) (dst !u8-vec) (sample u8-vec)) -> !u8-vec
+    (secret-slot-aes256-ecb-into dst (aes256ecbkey-slot k) sample 5))
+
+  ;; Deterministically zeroize the SecretSlot and cached expanded schedule of an AES-256-ECB key handle.
+  (def aes256-ecb-key-wipe! ((k Aes256EcbKey)) -> bool
+    (secret-slot-wipe! (aes256ecbkey-slot k)))
+
+  ;; Create a SecretSlot-backed pre-expanded AES-128-GCM key handle from a 16-byte key.
+  (def aes128-gcm-key-new ((key str)) -> (res/Result Aes128GcmKey str)
+    (if (not (fx= (len key) 16))
+      (res/Err "crypto: aes128-gcm key must be 16 bytes")
+      (res/Ok (make-aes128gcmkey (secret-slot-from-bytes key)))))
+
+  ;; Authenticated-encrypt plaintext with a pre-expanded AES-128-GCM key handle (returns `ct || tag(16)`).
+  (def aes128-gcm-key-seal ((k Aes128GcmKey) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (let ((s (aes128gcmkey-slot k)))
+      (cond
+        ((not (fx= (len nonce) 12)) (res/Err "crypto: aes128-gcm nonce must be 12 bytes"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes128-gcm key handle wiped"))
+        (t (res/Ok (secret-slot-aead-seal 1 s nonce aad pt))))))
+
+  ;; Authenticated-decrypt `ct || tag(16)` with a pre-expanded AES-128-GCM key handle.
+  (def aes128-gcm-key-open ((k Aes128GcmKey) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
+    (let ((s (aes128gcmkey-slot k)))
+      (cond
+        ((not (fx= (len nonce) 12)) (res/Err "crypto: aes128-gcm nonce must be 12 bytes"))
+        ((fx< (len ct-tag) 16) (res/Err "crypto: aes128-gcm ciphertext shorter than 16-byte tag"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes128-gcm key handle wiped"))
+        (t (let ((pt (secret-slot-aead-open 1 s nonce aad ct-tag)))
+             (if (null pt) (res/Err "crypto: aes128-gcm authentication failed") (res/Ok pt)))))))
+
+  ;; Zero-allocation FBIP AES-128-GCM seal from `src[0..src-len)` into `dst[0..src-len+16)`.
+  (def aes128-gcm-key-seal-into ((k Aes128GcmKey) (dst !u8-vec) (nonce str) (aad str)
+                                 (src u8-vec) (src-len i64)) -> !u8-vec
+    (secret-slot-aead-seal-into dst 1 (aes128gcmkey-slot k) nonce aad src src-len))
+
+  ;; Zero-allocation FBIP AES-128-GCM open from `src[0..src-len)` into `dst[0..src-len-16)`; nil on auth fail.
+  (def aes128-gcm-key-open-into ((k Aes128GcmKey) (dst !u8-vec) (nonce str) (aad str)
+                                 (src u8-vec) (src-len i64)) -> (? u8-vec)
+    (secret-slot-aead-open-into dst 1 (aes128gcmkey-slot k) nonce aad src src-len))
+
+  ;; Deterministically zeroize the SecretSlot and cached expanded schedule of an AES-128-GCM key handle.
+  (def aes128-gcm-key-wipe! ((k Aes128GcmKey)) -> bool
+    (secret-slot-wipe! (aes128gcmkey-slot k)))
+
+  ;; Create a SecretSlot-backed pre-expanded AES-256-GCM key handle from a 32-byte key.
+  (def aes256-gcm-key-new ((key str)) -> (res/Result Aes256GcmKey str)
+    (if (not (fx= (len key) 32))
+      (res/Err "crypto: aes256-gcm key must be 32 bytes")
+      (res/Ok (make-aes256gcmkey (secret-slot-from-bytes key)))))
+
+  ;; Authenticated-encrypt plaintext with a pre-expanded AES-256-GCM key handle (returns `ct || tag(16)`).
+  (def aes256-gcm-key-seal ((k Aes256GcmKey) (nonce str) (aad str) (pt str)) -> (res/Result str str)
+    (let ((s (aes256gcmkey-slot k)))
+      (cond
+        ((not (fx= (len nonce) 12)) (res/Err "crypto: aes256-gcm nonce must be 12 bytes"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes256-gcm key handle wiped"))
+        (t (res/Ok (secret-slot-aead-seal 2 s nonce aad pt))))))
+
+  ;; Authenticated-decrypt `ct || tag(16)` with a pre-expanded AES-256-GCM key handle.
+  (def aes256-gcm-key-open ((k Aes256GcmKey) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
+    (let ((s (aes256gcmkey-slot k)))
+      (cond
+        ((not (fx= (len nonce) 12)) (res/Err "crypto: aes256-gcm nonce must be 12 bytes"))
+        ((fx< (len ct-tag) 16) (res/Err "crypto: aes256-gcm ciphertext shorter than 16-byte tag"))
+        ((not (secret-slot-live-p s)) (res/Err "crypto: aes256-gcm key handle wiped"))
+        (t (let ((pt (secret-slot-aead-open 2 s nonce aad ct-tag)))
+             (if (null pt) (res/Err "crypto: aes256-gcm authentication failed") (res/Ok pt)))))))
+
+  ;; Zero-allocation FBIP AES-256-GCM seal from `src[0..src-len)` into `dst[0..src-len+16)`.
+  (def aes256-gcm-key-seal-into ((k Aes256GcmKey) (dst !u8-vec) (nonce str) (aad str)
+                                 (src u8-vec) (src-len i64)) -> !u8-vec
+    (secret-slot-aead-seal-into dst 2 (aes256gcmkey-slot k) nonce aad src src-len))
+
+  ;; Zero-allocation FBIP AES-256-GCM open from `src[0..src-len)` into `dst[0..src-len-16)`; nil on auth fail.
+  (def aes256-gcm-key-open-into ((k Aes256GcmKey) (dst !u8-vec) (nonce str) (aad str)
+                                 (src u8-vec) (src-len i64)) -> (? u8-vec)
+    (secret-slot-aead-open-into dst 2 (aes256gcmkey-slot k) nonce aad src src-len))
+
+  ;; Deterministically zeroize the SecretSlot and cached expanded schedule of an AES-256-GCM key handle.
+  (def aes256-gcm-key-wipe! ((k Aes256GcmKey)) -> bool
+    (secret-slot-wipe! (aes256gcmkey-slot k))))

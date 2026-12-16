@@ -343,6 +343,8 @@ private func xctUubLadder(_ u: Int64) -> Any? {
         return 65536
     } else if u <= 16777216 {
         return 16777216
+    } else if u <= 1073741825 {
+        return 1073741825
     } else if u <= 2147483649 {
         return 2147483649
     } else {
@@ -350,9 +352,8 @@ private func xctUubLadder(_ u: Int64) -> Any? {
     }
 }
 
-/// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`).
-/// Keeps slot 12 nil when neither side carries an explicit bound (known bits already capture `0|k`), adopts an explicit
-/// bound `sb`/`sa` verbatim when it covers the other side's known-bit bound, and ladders distinct explicit bounds.
+/// Join two optional exclusive unsigned upper bounds (`a`/`b` abstract values, `ua`/`ub` effective `xct-uub-of`);
+/// keeps slot 12 nil when neither carries an explicit bound, adopts a covering bound, and ladders distinct bounds.
 private func xctUubJoin(_ a: Any?, _ b: Any?, _ ua: Any?, _ ub: Any?) -> Any? {
     let sa = xctUub(a)
     let sb = xctUub(b)
@@ -894,7 +895,7 @@ func xctRgGet(_ c: XaiCfgMap, _ id: String) -> Any? {
     } else if id == "cstr" {
         return [nil, nil, true, "str"]
     } else if ((xavStrStartsWithP(id, "g:")) != nil &&
-        (xctConstCellP(sub(id, 2, Int64(id.count))) || !(c["unkst"] != nil))) {
+        (xctConstCellP(sub(id, 2, Int64(id.count))) || !(c["unkst"] != nil || c["unkglb"] != nil))) {
         return [nil, nil, true, "obj"]
     } else {
         return [true, true, nil, "obj"]
@@ -1609,6 +1610,8 @@ func xctRtKind(_ name: String) -> Any? {
         name == "rt_b_bytes_hmac_sha1" ||
         name == "rt_b_bytes_hmac_sha256_mac") {
         return "hmac"
+    } else if (name == "rt_b_bytes_hkdf_sha256_expand" || name == "rt_b_bytes_hkdf_sha256_expand_label") {
+        return "hkdf"
     } else if name == "rt_b_bytes_sha256_from_midstate" {
         return "sha256-mid"
     } else if (name == "rt_b_bytes_blake2b" || name == "rt_b_bytes_blake2b_param") {
@@ -1644,6 +1647,15 @@ func xctRtKind(_ name: String) -> Any? {
         return "sslot-seal-into"
     } else if (name == "rt_b_secret_slot_aead_open_into" || name == "rt_fbip_secret_slot_aead_open_into") {
         return "sslot-open-into"
+    } else if (name == "rt_b_secret_slot_aes128_ecb" || name == "rt_b_secret_slot_aes256_ecb") {
+        return "sslot-ecb"
+    } else if name == "rt_b_secret_slot_aes128_hp_mask5" {
+        return "sslot-ecb-word"
+    } else if (name == "rt_b_secret_slot_aes128_ecb_into" ||
+        name == "rt_fbip_secret_slot_aes128_ecb_into" ||
+        name == "rt_b_secret_slot_aes256_ecb_into" ||
+        name == "rt_fbip_secret_slot_aes256_ecb_into") {
+        return "sslot-ecb-into"
     } else if (name == "rt_b_secret_slot_quic_1rtt_seal_into" ||
         name == "rt_fbip_secret_slot_quic_1rtt_seal_into") {
         return "sslot-quic-seal"
@@ -1690,7 +1702,12 @@ func xctRtKind(_ name: String) -> Any? {
         return "box"
     } else if name == "rt_aead_hw_probe" {
         return "hw-probe"
-    } else if (name == "rt_aead_aes128_gcm_hw" || name == "rt_aead_aes256_gcm_hw") {
+    } else if (name == "rt_aead_aes128_ecb_hw" || name == "rt_aead_aes256_ecb_hw") {
+        return "zc-ecb-hw"
+    } else if (name == "rt_aead_aes128_gcm_hw" ||
+        name == "rt_aead_aes256_gcm_hw" ||
+        name == "rt_aead_aes128_gcm_fast_hw" ||
+        name == "rt_aead_aes256_gcm_fast_hw") {
         return "zc-gcm-hw"
     } else if (name == "rt_aead_chacha20_avx2" || name == "rt_aead_chacha20_avx512") {
         return "zc-cc-hw"
@@ -1700,21 +1717,8 @@ func xctRtKind(_ name: String) -> Any? {
         return "zc-cc-xor-hw"
     } else if name == "rt_sha256_blocks_shani" {
         return "zc-shani"
-    } else if (name == "rt_ffi_zc_sha256" ||
-        name == "rt_ffi_zc_hmac_sha256" ||
-        name == "rt_ffi_zc_chacha20_hp_mask") {
-        return "zc-ffi-hash"
-    } else if name == "rt_ffi_zc_chacha20_block" {
-        return "zc-ffi-cc7"
-    } else if name == "rt_ffi_zc_chacha20_xor" {
-        return "zc-ffi-cc9"
-    } else if (name == "rt_ffi_zc_aes128_gcm_seal" ||
-        name == "rt_ffi_zc_aes128_gcm_open" ||
-        name == "rt_ffi_zc_aes256_gcm_seal" ||
-        name == "rt_ffi_zc_aes256_gcm_open" ||
-        name == "rt_ffi_zc_chacha20_poly1305_seal" ||
-        name == "rt_ffi_zc_chacha20_poly1305_open") {
-        return "zc-ffi-aead"
+    } else if xavRtFfiZcPublicP(name) != nil {
+        return "zc-ffi"
     } else if xctRtAbortP(name) {
         return "abort"
     } else {
@@ -2786,7 +2790,14 @@ func xctHashLn(_ name: String, _ a3: Any?) -> Any? {
 func xctRtApply(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _ `where`: String) -> Any? {
     let kind = xctRtKind(name)
     if kind == nil {
-        return (c, xctTop(), nil)
+        if name == "rt_b_secret_slot_aes128_ecb_u64" {
+            return (xctViol(
+                c,
+                `where` + ": " + name + " performs secret-dependent BigInt boxing in rt_w1d_u64_to_val (fail closed)"
+            ), xctTop(), nil)
+        } else {
+            return (c, xctTop(), nil)
+        }
     } else if kind == "abort" {
         return (c, nil, true)
     } else if (kind == "len" || kind == "at" || kind == "bytes") {
@@ -2800,48 +2811,8 @@ func xctRtApply(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _
         return xctRtUnbox(c, xctArg(args, 0), name, `where`)
     } else if kind == "box" {
         return xctRtBox(c, xctArg(args, 0), name, `where`)
-    } else if kind == "hw-probe" {
-        if !(c["rt-mode"] != nil) {
-            return (xctViol(
-                c,
-                `where` + ": privileged HW probe " + name + " forbidden outside --ct-rt (fail closed)"
-            ), xctTop(), nil)
-        } else {
-            return (xctNeedPub(c, xctArg(args, 0), "argument passed to " + name, `where`), xctPub(), true)
-        }
-    } else if (kind == "zc-gcm-hw" || kind == "zc-cc-hw") {
-        if !(c["rt-mode"] != nil) {
-            return (xctViol(
-                c,
-                `where` + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
-            ), xctSec(), nil)
-        } else {
-            let (c2, r) = xctRtZcAeadHw(c, kind == "zc-gcm-hw", name, args, `where`)
-            return (c2, r, true)
-        }
-    } else if (kind == "zc-cc-blk-hw" || kind == "zc-cc-xor-hw") {
-        if !(c["rt-mode"] != nil) {
-            return (xctViol(
-                c,
-                `where` + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
-            ), xctSec(), nil)
-        } else {
-            let (c2, r) = xctRtZcCcHw(c, kind == "zc-cc-xor-hw", name, args, `where`)
-            return (c2, r, true)
-        }
-    } else if kind == "zc-shani" {
-        if !(c["rt-mode"] != nil) {
-            return (xctViol(
-                c,
-                `where` + ": privileged HW crypto leaf " + name + " forbidden outside --ct-rt (fail closed)"
-            ), xctSec(), nil)
-        } else {
-            let (c2, r) = xctRtZcShani(c, name, args, `where`)
-            return (c2, r, true)
-        }
-    } else if (kind == "zc-ffi-hash" || kind == "zc-ffi-cc7" || kind == "zc-ffi-cc9" || kind == "zc-ffi-aead") {
-        let (c2, r) = xctRtZcFfi(c, name, args, `where`)
-        return (c2, r, true)
+    } else if xctRtZcKindP(kind) != nil {
+        return xctRtApplyZc(c, kind, name, args, site, `where`)
     } else {
         let (c2, r) = xctRtWrite(c, kind, name, args, site, `where`)
         return (c2, r, true)
@@ -2935,7 +2906,7 @@ func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out:
     } else if (have &&
         (s[Int(i)] == 112 || s[Int(i)] == 80) &&
         (i + 1) < Int64(s.count) &&
-        s[Int(i + 1)] == 61) {
+        (s[Int(i + 1)] == 61 || s[Int(i + 1)] == 64)) {
         let r = xctParseSpanCap(s, i, acc)
         if (pairp(r) && !(ovr.index(forKey: acc) != nil) && !(inOut(acc) != nil)) {
             return xctParseIdxList(s, r.1, acc, have, out, ovr.merging([acc: r.0]) { _, new in new })
@@ -4448,6 +4419,7 @@ func xctDoCall(_ c: XaiCfgMap, _ op: String, _ args: [Any], _ dst: String) -> An
     let name = xctSymName(args.0)
     let avs = xctOpnds(c, args.1)
     let `where` = xctWhere(c)
+    let aerr = (stringp(name) ? xctRtAirArityErr(name, xavListLen(avs)) : nil)
     if !xctAllP(avs) {
         return (c, nil)
     } else if name == nil {
@@ -4467,6 +4439,8 @@ func xctDoCall(_ c: XaiCfgMap, _ op: String, _ args: [Any], _ dst: String) -> An
         return (xctResolveDizAu(c2, dst, args.1), r)
     } else if name == "rt_x64_wr_slow" {
         return (xctViol(c, `where` + ": direct AIR call to MIR-only private leaf rt_x64_wr_slow (fail closed)"), xctTop())
+    } else if aerr != nil {
+        return (xctViol(c, `where` + ": " + aerr), xctTop())
     } else {
         let (c2, r, handled) = xctRtApply(c, name, avs, c["fn"] + "@" + dst, `where`)
         if handled != nil {

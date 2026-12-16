@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 200 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -64,7 +64,7 @@ fn xa_word_bi_find(name: Val, tbl: Val) -> Val {
 /// Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 /// entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
 pub fn xa_word_builtin_info(name: Val) -> Val {
-    xa_word_bi_find(name, " bytes-u16-at:2 bytes-u56-at:2 bytes-u16be-at:2 bytes-u32be-at:2 fxmulhi:2 strbuf-push-u16!:2 strbuf-push-u32!:2 strbuf-push-u56!:2 strbuf-push-u64!:2 bytes-f64-at:2 bytes-f32-at:2 bytes-f64be-at:2 f64-vec-make:2 vec-make:2 bytes-ascii-upcase:1 bytes-ascii-downcase:1 bytes-xxh32:4 bytes-xxh64:4 bytes-xxh64-low:4 strbuf-push-f64!:2 strbuf-push-f32!:2 bytes-aes128-ecb-block:2 bytes-aes256-ecb-block:2 bytes-aes128-ecb-decrypt-block:2 bytes-aes256-ecb-decrypt-block:2 bytes-aes128-cbc-mac:3 bytes-aes128-ctr32be:3 bytes-chacha20-block:3 bytes-chacha20-xor:4 bytes-aes128-gcm-seal:4 bytes-aes128-gcm-open:4 bytes-aes256-gcm-seal:4 bytes-aes256-gcm-open:4 bytes-aes128-gcm-seal-iv:4 bytes-aes128-gcm-open-iv:4 bytes-aes256-gcm-seal-iv:4 bytes-aes256-gcm-open-iv:4 bytes-chacha20-poly1305-seal:4 bytes-chacha20-poly1305-open:4 bytes-aes256-gcm-siv-seal:4 bytes-aes256-gcm-siv-open:4 secret-slot-from-bytes:1 secret-slot-from-ffi:2 secret-slot-random:1 secret-slot-len:1 secret-slot-live-p:1 secret-slot-slice:3 secret-slot-concat:2 secret-slot-wipe!:1 secret-slot-aead-seal:5 secret-slot-aead-open:5 secret-slot-aead-seal-into:7 secret-slot-aead-open-into:7 secret-slot-tls13-seal:5 secret-slot-tls13-open:4 secret-slot-quic-1rtt-seal-into:8 secret-slot-quic-1rtt-open-into:7 secret-slot-hmac-into:3 secret-slot-hkdf-expand:4 secret-slot-hkdf-iv12:3 secret-slot-aes128-ecb:2 secret-slot-ct-eq:2 bytes-keccak-f1600:1 bytes-sha512:1 bytes-sha384:1 bytes-sha1:1 bytes-hmac-sha1:2 bytes-hmac-sha256-init:1 bytes-hmac-sha256-mac:2 bytes-sha256-midstate:1 bytes-sha256-from-midstate:5 bytes-sha256-slice:4 bytes-blake2b:3 bytes-blake2b-param:5 bytes-modexp-ct:3 bytes-keccak-absorb:3 bytes-keccak-sponge:4 bytes-keccak-f1600-4x:1 bytes-keccak-xof4x:4 f64->bits:1:f64_to_bits bits->f64:1:bits_to_f64 f16-bits->f32:1:f16_bits_to_f32 f32->f16-bits:1:f32_to_f16_bits i64-popcnt:1 i64-ctz:1 i64-clz:1 crc32-ieee-str:4 crc32-ieee-u8-vec:4 adler32-update:4 adler32-combine:3 u64:1 u64->i64:1:u64_to_i64 u64-not:1 u64-bswap:1 u64+:2:u64_add u64-:2:u64_sub u64*:2:u64_mul u64-mulhi:2 u64-div:2 u64-rem:2 u64-add-carry:2 u64-sub-borrow:2 u64-and:2 u64-or:2 u64-xor:2 u64-shl:2 u64-shr:2 u64-sar:2 u64-rotl:2 u64-rotr:2 u64=:2:u64_eq u64<:2:u64_lt u64<=:2:u64_le u64>:2:u64_gt u64>=:2:u64_ge ")
+    xa_word_bi_find(name, " bytes-u16-at:2 bytes-u56-at:2 bytes-u16be-at:2 bytes-u32be-at:2 fxmulhi:2 strbuf-push-u16!:2 strbuf-push-u32!:2 strbuf-push-u56!:2 strbuf-push-u64!:2 bytes-f64-at:2 bytes-f32-at:2 bytes-f64be-at:2 f64-vec-make:2 vec-make:2 bytes-ascii-upcase:1 bytes-ascii-downcase:1 bytes-xxh32:4 bytes-xxh64:4 bytes-xxh64-low:4 strbuf-push-f64!:2 strbuf-push-f32!:2 bytes-aes128-ecb-block:2 bytes-aes256-ecb-block:2 bytes-aes128-ecb-decrypt-block:2 bytes-aes256-ecb-decrypt-block:2 bytes-aes128-cbc-mac:3 bytes-aes128-ctr32be:3 bytes-chacha20-block:3 bytes-chacha20-xor:4 bytes-aes128-gcm-seal:4 bytes-aes128-gcm-open:4 bytes-aes256-gcm-seal:4 bytes-aes256-gcm-open:4 bytes-aes128-gcm-seal-iv:4 bytes-aes128-gcm-open-iv:4 bytes-aes256-gcm-seal-iv:4 bytes-aes256-gcm-open-iv:4 bytes-chacha20-poly1305-seal:4 bytes-chacha20-poly1305-open:4 bytes-aes256-gcm-siv-seal:4 bytes-aes256-gcm-siv-open:4 secret-slot-from-bytes:1 secret-slot-from-ffi:2 secret-slot-random:1 secret-slot-len:1 secret-slot-live-p:1 secret-slot-slice:3 secret-slot-concat:2 secret-slot-wipe!:1 secret-slot-aead-seal:5 secret-slot-aead-open:5 secret-slot-aead-seal-into:7 secret-slot-aead-open-into:7 secret-slot-tls13-seal:5 secret-slot-tls13-open:4 secret-slot-quic-1rtt-seal-into:8 secret-slot-quic-1rtt-open-into:7 secret-slot-hmac-into:3 secret-slot-hkdf-expand:4 secret-slot-hkdf-iv12:3 secret-slot-aes128-ecb:2 secret-slot-aes256-ecb:2 secret-slot-aes128-ecb-into:4 secret-slot-aes256-ecb-into:4 secret-slot-aes128-ecb-u64:3 secret-slot-aes128-hp-mask5:3 secret-slot-ct-eq:2 bytes-keccak-f1600:1 bytes-sha512:1 bytes-sha384:1 bytes-sha1:1 bytes-hmac-sha1:2 bytes-hmac-sha256-init:1 bytes-hmac-sha256-mac:2 bytes-hkdf-sha256-expand:3 bytes-hkdf-sha256-expand-label:4 bytes-sha256-midstate:1 bytes-sha256-from-midstate:5 bytes-sha256-slice:4 bytes-blake2b:3 bytes-blake2b-param:5 bytes-modexp-ct:3 bytes-keccak-absorb:3 bytes-keccak-sponge:4 bytes-keccak-f1600-4x:1 bytes-keccak-xof4x:4 f64->bits:1:f64_to_bits bits->f64:1:bits_to_f64 f16-bits->f32:1:f16_bits_to_f32 f32->f16-bits:1:f32_to_f16_bits i64-popcnt:1 i64-ctz:1 i64-clz:1 crc32-ieee-str:4 crc32-ieee-u8-vec:4 adler32-update:4 adler32-combine:3 u64:1 u64->i64:1:u64_to_i64 u64-not:1 u64-bswap:1 u64+:2:u64_add u64-:2:u64_sub u64*:2:u64_mul u64-mulhi:2 u64-div:2 u64-rem:2 u64-add-carry:2 u64-sub-borrow:2 u64-and:2 u64-or:2 u64-xor:2 u64-shl:2 u64-shr:2 u64-sar:2 u64-rotl:2 u64-rotr:2 u64=:2:u64_eq u64<:2:u64_lt u64<=:2:u64_le u64>:2:u64_gt u64>=:2:u64_ge ")
 }
 
 /// The strbuf integer appends: two arguments, builder first, returning the builder (an affine update for FBIP).
@@ -163,6 +163,10 @@ pub fn xa_word_hmac_keyed_p(hn: Val, argc: Val) -> Val {
         (argc == 1)
     } else if (hn == "bytes-hmac-sha256-mac") {
         (argc == 2)
+    } else if (hn == "bytes-hkdf-sha256-expand") {
+        (argc == 3)
+    } else if (hn == "bytes-hkdf-sha256-expand-label") {
+        (argc == 4)
     } else if (hn == "bytes-sha256-midstate") {
         (argc == 1)
     } else if (hn == "bytes-sha256-from-midstate") {
@@ -259,7 +263,7 @@ fn xa_word_ret_decode(tc: i64) -> Val {
 }
 
 pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
-    let tbl = " f64-vec-make:2a vec-make:2b bytes-aes128-ecb-block:2c bytes-aes256-ecb-block:2c bytes-aes128-ecb-decrypt-block:2c bytes-aes256-ecb-decrypt-block:2c bytes-aes128-cbc-mac:3c bytes-aes128-ctr32be:3c bytes-chacha20-block:3c bytes-chacha20-xor:4c bytes-aes128-gcm-seal:4c bytes-aes256-gcm-seal:4c bytes-aes128-gcm-seal-iv:4c bytes-aes256-gcm-seal-iv:4c bytes-chacha20-poly1305-seal:4c bytes-aes256-gcm-siv-seal:4c secret-slot-from-bytes:1d secret-slot-random:1d secret-slot-len:1d secret-slot-concat:2d secret-slot-from-ffi:2d secret-slot-slice:3d secret-slot-aead-seal:5c secret-slot-tls13-seal:5c secret-slot-aead-seal-into:7e secret-slot-aead-open-into:7f secret-slot-quic-1rtt-seal-into:8e secret-slot-quic-1rtt-open-into:7f i32-vec-argon2-fill-block:7g i32-vec-vp8l-xform:6g i32-vec-jpeg-idct8x8:5g i32-vec-simd-batch:5g i32-vec-cms3-add:5g i32-vec-cms3-sum:4d i64-vec-jpeg-fdct8x8:7h secret-slot-hmac-into:3d secret-slot-hkdf-expand:4d secret-slot-hkdf-iv12:3c secret-slot-aes128-ecb:2c f64->bits:1i bits->f64:1j f16-bits->f32:1j f32->f16-bits:1d f64-fma:3j f32-fma:3j i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h crc32-ieee-str:4d crc32-ieee-u8-vec:4d adler32-update:4d adler32-combine:3d u64:1i u64->i64:1i u64-not:1i u64-bswap:1i u64+:2i u64-:2i u64*:2i u64-mulhi:2i u64-div:2i u64-rem:2i u64-and:2i u64-or:2i u64-xor:2i u64-shl:2i u64-shr:2i u64-sar:2i u64-rotl:2i u64-rotr:2i u64-add-carry:2d u64-sub-borrow:2d u64=:2k u64<:2k u64<=:2k u64>:2k u64>=:2k ";
+    let tbl = " f64-vec-make:2a vec-make:2b bytes-aes128-ecb-block:2c bytes-aes256-ecb-block:2c bytes-aes128-ecb-decrypt-block:2c bytes-aes256-ecb-decrypt-block:2c bytes-aes128-cbc-mac:3c bytes-aes128-ctr32be:3c bytes-chacha20-block:3c bytes-chacha20-xor:4c bytes-aes128-gcm-seal:4c bytes-aes256-gcm-seal:4c bytes-aes128-gcm-seal-iv:4c bytes-aes256-gcm-seal-iv:4c bytes-chacha20-poly1305-seal:4c bytes-aes256-gcm-siv-seal:4c secret-slot-from-bytes:1d secret-slot-random:1d secret-slot-len:1d secret-slot-concat:2d secret-slot-from-ffi:2d secret-slot-slice:3d secret-slot-aead-seal:5c secret-slot-tls13-seal:5c secret-slot-aead-seal-into:7e secret-slot-aead-open-into:7f secret-slot-quic-1rtt-seal-into:8e secret-slot-quic-1rtt-open-into:7f i32-vec-argon2-fill-block:7g i32-vec-vp8l-xform:6g i32-vec-jpeg-idct8x8:5g i32-vec-simd-batch:5g i32-vec-cms3-add:5g i32-vec-cms3-sum:4d i64-vec-jpeg-fdct8x8:7h secret-slot-hmac-into:3d secret-slot-hkdf-expand:4d secret-slot-hkdf-iv12:3c secret-slot-aes128-ecb:2c secret-slot-aes256-ecb:2c secret-slot-aes128-ecb-into:4e secret-slot-aes256-ecb-into:4e secret-slot-aes128-ecb-u64:3i secret-slot-aes128-hp-mask5:3d f64->bits:1i bits->f64:1j f16-bits->f32:1j f32->f16-bits:1d f64-fma:3j f32-fma:3j i64-vec-ntt:4h i64-vec-pqmul:4h i64-vec-ecc:4h crc32-ieee-str:4d crc32-ieee-u8-vec:4d adler32-update:4d adler32-combine:3d u64:1i u64->i64:1i u64-not:1i u64-bswap:1i u64+:2i u64-:2i u64*:2i u64-mulhi:2i u64-div:2i u64-rem:2i u64-and:2i u64-or:2i u64-xor:2i u64-shl:2i u64-shr:2i u64-sar:2i u64-rotl:2i u64-rotr:2i u64-add-carry:2d u64-sub-borrow:2d u64=:2k u64<:2k u64<=:2k u64>:2k u64>=:2k ";
     let p = xa_kv_pos(hn, tbl);
     if ((p >= 0) && al_truthy(&(xa_word_ret_arity_ok(al_at(tbl, p), argc)))) {
         xa_word_ret_decode(al_at(tbl, al_wrap((p + 1))))
@@ -455,11 +459,25 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
-    } else if ((argc == 2) && (hn == "secret-slot-aes128-ecb")) {
+    } else if ((argc == 2) && al_truthy(&(xa_str_in(hn, "secret-slot-aes128-ecb", "secret-slot-aes256-ecb")))) {
         if (idx == 0) {
             1
         } else {
             "str"
+        }
+    } else if ((argc == 4) &&
+        al_truthy(&(xa_str_in(hn, "secret-slot-aes128-ecb-into", "secret-slot-aes256-ecb-into")))) {
+        if ((idx == 0) || (idx == 2)) {
+            "u8-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 3) &&
+        al_truthy(&(xa_str_in(hn, "secret-slot-aes128-ecb-u64", "secret-slot-aes128-hp-mask5")))) {
+        if (idx == 1) {
+            0
+        } else {
+            1
         }
     } else if ((argc == 2) && (hn == "secret-slot-ct-eq")) {
         1
@@ -483,7 +501,9 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         "str"
     } else if al_truthy(&(xa_word_hmac_keyed_p(hn, argc))) {
         if (((hn == "bytes-sha256-from-midstate") && (idx >= 3)) ||
-            ((hn == "bytes-sha256-slice") && (idx >= 2))) {
+            ((hn == "bytes-sha256-slice") && (idx >= 2)) ||
+            ((hn == "bytes-hkdf-sha256-expand") && (idx == 2)) ||
+            ((hn == "bytes-hkdf-sha256-expand-label") && (idx == 3))) {
             1
         } else {
             "str"
@@ -598,7 +618,7 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
     let c = if (stringp(rtn) && (rtn.len() >= 13)) {
         xa_kv_code(
             rtn,
-            " rt_b_bits_to_f64:a rt_b_f64_vec_make:b rt_b_vec_make:c rt_b_list_to_vec:c rt_b_bytes_ascii_upcase:d rt_b_bytes_ascii_downcase:d rt_b_bytes_aes128_ecb_block:d rt_b_bytes_aes256_ecb_block:d rt_b_bytes_aes128_ecb_decrypt_block:d rt_b_bytes_aes256_ecb_decrypt_block:d rt_b_bytes_aes128_cbc_mac:d rt_b_bytes_aes128_ctr32be:d rt_b_bytes_chacha20_block:d rt_b_bytes_chacha20_xor:d rt_b_bytes_aes128_gcm_seal:d rt_b_bytes_aes256_gcm_seal:d rt_b_bytes_aes128_gcm_seal_iv:d rt_b_bytes_aes256_gcm_seal_iv:d rt_b_bytes_chacha20_poly1305_seal:d rt_b_bytes_aes256_gcm_siv_seal:d rt_b_secret_slot_aead_seal:d rt_b_secret_slot_tls13_seal:d rt_b_secret_slot_aes128_ecb:d rt_b_secret_slot_hkdf_iv12:d rt_b_strbuf_to_str:d rt_fbip_strbuf_to_str:d rt_b_bytes_keccak_f1600:d rt_b_bytes_keccak_absorb:d rt_b_bytes_keccak_sponge:d rt_b_bytes_sha512:d rt_b_bytes_sha384:d rt_b_bytes_sha1:d rt_b_bytes_hmac_sha1:d rt_b_bytes_hmac_sha256_init:d rt_b_bytes_hmac_sha256_mac:d rt_b_bytes_sha256_midstate:d rt_b_bytes_sha256_from_midstate:d rt_b_bytes_sha256_slice:d rt_b_bytes_blake2b:d rt_b_bytes_blake2b_param:d rt_b_bytes_modexp_ct:d rt_b_bytes_keccak_f1600_4x:d rt_b_bytes_keccak_xof4x:d rt_b_bytes_xxh32:e rt_b_bytes_xxh64_low:e rt_b_crc32_ieee_str:e rt_b_crc32_ieee_u8_vec:e rt_b_adler32_update:e rt_b_adler32_combine:e rt_b_i32_vec_cms3_sum:e rt_b_secret_slot_from_bytes:e rt_b_secret_slot_from_ffi:e rt_b_secret_slot_random:e rt_b_secret_slot_len:e rt_b_secret_slot_slice:e rt_b_secret_slot_concat:e rt_b_secret_slot_hmac_into:e rt_b_secret_slot_hkdf_expand:e rt_b_u64_add_carry:e rt_b_u64_sub_borrow:e rt_b_u8_vec_set_u16:f rt_fbip_u8_vec_set_u16:f rt_b_u8_vec_set_u32:f rt_fbip_u8_vec_set_u32:f rt_b_u8_vec_set_u56:f rt_fbip_u8_vec_set_u56:f rt_b_u8_vec_copy:f rt_fbip_u8_vec_copy:f rt_b_u8_vec_fill:f rt_fbip_u8_vec_fill:f rt_b_secret_slot_aead_seal_into:f rt_fbip_secret_slot_aead_seal_into:f rt_b_secret_slot_quic_1rtt_seal_into:f rt_fbip_secret_slot_quic_1rtt_seal_into:f rt_b_u8_vec_byte_op:f rt_fbip_u8_vec_byte_op:f rt_b_u8_vec_lut256:f rt_fbip_u8_vec_lut256:f rt_b_u8_vec_swizzle4:f rt_fbip_u8_vec_swizzle4:f rt_b_u8_vec_deinterleave:f rt_fbip_u8_vec_deinterleave:f rt_b_u8_vec_interleave:f rt_fbip_u8_vec_interleave:f rt_b_u8_vec_macc_u8:f rt_fbip_u8_vec_macc_u8:f rt_b_u8_vec_resample_v16:f rt_fbip_u8_vec_resample_v16:f rt_b_u8_vec_png_unfilter_row:f rt_fbip_u8_vec_png_unfilter_row:f rt_b_u8_vec_vp8_lpf:f rt_fbip_u8_vec_vp8_lpf:f rt_b_u8_vec_resample_h:g rt_fbip_u8_vec_resample_h:g rt_b_i32_vec_argon2_fill_block:g rt_fbip_i32_vec_argon2_fill_block:g rt_b_i32_vec_vp8l_xform:g rt_fbip_i32_vec_vp8l_xform:g rt_b_i32_vec_jpeg_idct8x8:g rt_fbip_i32_vec_jpeg_idct8x8:g rt_b_i32_vec_simd_batch:g rt_fbip_i32_vec_simd_batch:g rt_b_i32_vec_cms3_add:g rt_fbip_i32_vec_cms3_add:g rt_b_i64_vec_jpeg_fdct8x8:h rt_fbip_i64_vec_jpeg_fdct8x8:h "
+            " rt_b_bits_to_f64:a rt_b_f64_vec_make:b rt_b_vec_make:c rt_b_list_to_vec:c rt_b_bytes_ascii_upcase:d rt_b_bytes_ascii_downcase:d rt_b_bytes_aes128_ecb_block:d rt_b_bytes_aes256_ecb_block:d rt_b_bytes_aes128_ecb_decrypt_block:d rt_b_bytes_aes256_ecb_decrypt_block:d rt_b_bytes_aes128_cbc_mac:d rt_b_bytes_aes128_ctr32be:d rt_b_bytes_chacha20_block:d rt_b_bytes_chacha20_xor:d rt_b_bytes_aes128_gcm_seal:d rt_b_bytes_aes256_gcm_seal:d rt_b_bytes_aes128_gcm_seal_iv:d rt_b_bytes_aes256_gcm_seal_iv:d rt_b_bytes_chacha20_poly1305_seal:d rt_b_bytes_aes256_gcm_siv_seal:d rt_b_secret_slot_aead_seal:d rt_b_secret_slot_tls13_seal:d rt_b_secret_slot_aes128_ecb:d rt_b_secret_slot_aes256_ecb:d rt_b_secret_slot_hkdf_iv12:d rt_b_strbuf_to_str:d rt_fbip_strbuf_to_str:d rt_b_bytes_keccak_f1600:d rt_b_bytes_keccak_absorb:d rt_b_bytes_keccak_sponge:d rt_b_bytes_sha512:d rt_b_bytes_sha384:d rt_b_bytes_sha1:d rt_b_bytes_hmac_sha1:d rt_b_bytes_hmac_sha256_init:d rt_b_bytes_hmac_sha256_mac:d rt_b_bytes_hkdf_sha256_expand:d rt_b_bytes_hkdf_sha256_expand_label:d rt_b_bytes_sha256_midstate:d rt_b_bytes_sha256_from_midstate:d rt_b_bytes_sha256_slice:d rt_b_bytes_blake2b:d rt_b_bytes_blake2b_param:d rt_b_bytes_modexp_ct:d rt_b_bytes_keccak_f1600_4x:d rt_b_bytes_keccak_xof4x:d rt_b_bytes_xxh32:e rt_b_bytes_xxh64_low:e rt_b_crc32_ieee_str:e rt_b_crc32_ieee_u8_vec:e rt_b_adler32_update:e rt_b_adler32_combine:e rt_b_i32_vec_cms3_sum:e rt_b_secret_slot_from_bytes:e rt_b_secret_slot_from_ffi:e rt_b_secret_slot_random:e rt_b_secret_slot_len:e rt_b_secret_slot_slice:e rt_b_secret_slot_concat:e rt_b_secret_slot_hmac_into:e rt_b_secret_slot_hkdf_expand:e rt_b_secret_slot_aes128_hp_mask5:e rt_b_u64_add_carry:e rt_b_u64_sub_borrow:e rt_b_u8_vec_set_u16:f rt_fbip_u8_vec_set_u16:f rt_b_u8_vec_set_u32:f rt_fbip_u8_vec_set_u32:f rt_b_u8_vec_set_u56:f rt_fbip_u8_vec_set_u56:f rt_b_u8_vec_copy:f rt_fbip_u8_vec_copy:f rt_b_u8_vec_fill:f rt_fbip_u8_vec_fill:f rt_b_secret_slot_aead_seal_into:f rt_fbip_secret_slot_aead_seal_into:f rt_b_secret_slot_aes128_ecb_into:f rt_fbip_secret_slot_aes128_ecb_into:f rt_b_secret_slot_aes256_ecb_into:f rt_fbip_secret_slot_aes256_ecb_into:f rt_b_secret_slot_quic_1rtt_seal_into:f rt_fbip_secret_slot_quic_1rtt_seal_into:f rt_b_u8_vec_byte_op:f rt_fbip_u8_vec_byte_op:f rt_b_u8_vec_lut256:f rt_fbip_u8_vec_lut256:f rt_b_u8_vec_swizzle4:f rt_fbip_u8_vec_swizzle4:f rt_b_u8_vec_deinterleave:f rt_fbip_u8_vec_deinterleave:f rt_b_u8_vec_interleave:f rt_fbip_u8_vec_interleave:f rt_b_u8_vec_macc_u8:f rt_fbip_u8_vec_macc_u8:f rt_b_u8_vec_resample_v16:f rt_fbip_u8_vec_resample_v16:f rt_b_u8_vec_png_unfilter_row:f rt_fbip_u8_vec_png_unfilter_row:f rt_b_u8_vec_vp8_lpf:f rt_fbip_u8_vec_vp8_lpf:f rt_b_u8_vec_resample_h:g rt_fbip_u8_vec_resample_h:g rt_b_i32_vec_argon2_fill_block:g rt_fbip_i32_vec_argon2_fill_block:g rt_b_i32_vec_vp8l_xform:g rt_fbip_i32_vec_vp8l_xform:g rt_b_i32_vec_jpeg_idct8x8:g rt_fbip_i32_vec_jpeg_idct8x8:g rt_b_i32_vec_simd_batch:g rt_fbip_i32_vec_simd_batch:g rt_b_i32_vec_cms3_add:g rt_fbip_i32_vec_cms3_add:g rt_b_i64_vec_jpeg_fdct8x8:h rt_fbip_i64_vec_jpeg_fdct8x8:h "
         )
     } else {
         0
@@ -712,6 +732,7 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
                     "rt_w1d_strbuf_writable",
                     "rt_aead_hw_probe",
                     "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes256_ecb_hw",
                     "rt_aead_aes_ecb_hw",
                     "rt_aead_aes128_cbcmac_hw",
                     "rt_aead_aes128_ctr_hw",
@@ -719,6 +740,8 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
                     "rt_aead_chacha20_xor_hw",
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
+                    "rt_aead_aes128_gcm_fast_hw",
+                    "rt_aead_aes256_gcm_fast_hw",
                     "rt_aead_chacha20_avx2",
                     "rt_aead_chacha20_avx512",
                     "rt_aead_aes256_gcm_siv_hw",
@@ -777,13 +800,41 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
                     "rt_ffi_zc_aes128_gcm_open",
                     "rt_ffi_zc_aes256_gcm_seal",
                     "rt_ffi_zc_aes256_gcm_open",
+                    "rt_ffi_zc_aes128_gcm_open_noclobb",
+                    "rt_ffi_zc_aes256_gcm_open_noclobb",
                     "rt_ffi_zc_chacha20_poly1305_seal",
                     "rt_ffi_zc_chacha20_poly1305_open",
+                    "rt_ffi_zc_chacha20_poly1305_open_noclobb",
                     "rt_ffi_zc_sha256",
                     "rt_ffi_zc_hmac_sha256",
+                    "rt_ffi_zc_hmac_sha256_trunc",
+                    "rt_ffi_zc_aes128_ecb_block",
+                    "rt_ffi_zc_aes256_ecb_block",
                     "rt_ffi_zc_chacha20_block",
                     "rt_ffi_zc_chacha20_hp_mask",
                     "rt_ffi_zc_chacha20_xor",
+                    "rt_ffi_zc_aes128_ecb_ctx_init",
+                    "rt_ffi_zc_aes128_ecb_ctx_encrypt_block",
+                    "rt_ffi_zc_aes128_ecb_ctx_hp_mask",
+                    "rt_ffi_zc_aes128_ecb_ctx_wipe",
+                    "rt_ffi_zc_aes256_ecb_ctx_init",
+                    "rt_ffi_zc_aes256_ecb_ctx_encrypt_block",
+                    "rt_ffi_zc_aes256_ecb_ctx_hp_mask",
+                    "rt_ffi_zc_aes256_ecb_ctx_wipe",
+                    "rt_ffi_zc_aes128_gcm_ctx_init",
+                    "rt_ffi_zc_aes128_gcm_ctx_seal",
+                    "rt_ffi_zc_aes128_gcm_ctx_open",
+                    "rt_ffi_zc_aes128_gcm_ctx_open_noclobb",
+                    "rt_ffi_zc_aes128_gcm_ctx_wipe",
+                    "rt_ffi_zc_aes256_gcm_ctx_init",
+                    "rt_ffi_zc_aes256_gcm_ctx_seal",
+                    "rt_ffi_zc_aes256_gcm_ctx_open",
+                    "rt_ffi_zc_aes256_gcm_ctx_open_noclobb",
+                    "rt_ffi_zc_aes256_gcm_ctx_wipe",
+                    "rt_ffi_zc_hkdf_sha256_extract",
+                    "rt_ffi_zc_hkdf_sha256_expand",
+                    "rt_ffi_zc_hkdf_sha256_expand_label",
+                    "rt_b_secret_slot_aes128_hp_mask5",
                     "rt_w1d_val_to_low_u64",
                     "rt_b_u64_add_carry",
                     "rt_b_u64_sub_borrow",
@@ -798,21 +849,20 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
     )
 }
 
-/// Runtime labels of the word builtins, their integer and float appends, the float loads, f64-vec-make, vec-make and
-/// AES-ECB, all of fixed arity two (backend ABI descriptors).
+/// Compact flat arity table for wave-2/3 word/crypto/media runtime labels (backend ABI descriptors).
 // local
 fn xa_word_rt_arity_code(rtn: Val) -> i64 {
     if (stringp(rtn) && (rtn.len() >= 11)) {
         xa_kv_code(
             rtn,
-            " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_chacha20_hp_mask:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 "
+            " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 "
         )
     } else {
         0
     }
 }
 
-/// Single-pass fixed arity (1..9) of any wave-2/3 word/crypto/media runtime label, or -1 if absent.
+/// Single-pass fixed arity (1..12) of any wave-2/3 word/crypto/media runtime label, or -1 if absent.
 pub fn xa_word_rt_arity(rtn: Val) -> i64 {
     let c = xa_word_rt_arity_code(rtn);
     if (c > 0) {
@@ -829,6 +879,8 @@ pub fn xa_word_rt_arity(rtn: Val) -> i64 {
         1
     } else if al_truthy(&(xa_word_rt_arity9_p(rtn))) {
         9
+    } else if al_truthy(&(xa_word_rt_arity11_p(rtn))) {
+        11
     } else if al_truthy(&(xa_word_rt_arity12_p(rtn))) {
         12
     } else {
@@ -932,61 +984,187 @@ pub fn xa_word_rt_arity9_p(rtn: Val) -> Val {
     }
 }
 
+/// Runtime labels taking exactly eleven arguments: pre-expanded AES-GCM ctx seal/open `!ffi` wrappers.
+pub fn xa_word_rt_arity11_p(rtn: Val) -> Val {
+    xa_str_in(
+        rtn,
+        "rt_ffi_zc_aes128_gcm_ctx_seal",
+        "rt_ffi_zc_aes128_gcm_ctx_open",
+        "rt_ffi_zc_aes128_gcm_ctx_open_noclobb",
+        "rt_ffi_zc_aes256_gcm_ctx_seal",
+        "rt_ffi_zc_aes256_gcm_ctx_open",
+        "rt_ffi_zc_aes256_gcm_ctx_open_noclobb"
+    )
+}
+
 /// Runtime labels taking exactly twelve arguments: zero-copy borrowed-buffer AEAD `!ffi` wrappers.
 pub fn xa_word_rt_arity12_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
         "rt_ffi_zc_aes128_gcm_seal",
         "rt_ffi_zc_aes128_gcm_open",
+        "rt_ffi_zc_aes128_gcm_open_noclobb",
         "rt_ffi_zc_aes256_gcm_seal",
         "rt_ffi_zc_aes256_gcm_open",
+        "rt_ffi_zc_aes256_gcm_open_noclobb",
         "rt_ffi_zc_chacha20_poly1305_seal",
-        "rt_ffi_zc_chacha20_poly1305_open"
+        "rt_ffi_zc_chacha20_poly1305_open",
+        "rt_ffi_zc_chacha20_poly1305_open_noclobb"
     )
 }
 
-/// True when `rtn` is one of the 11 zero-copy borrowed-buffer crypto `!ffi` wrappers (all nogc, fixnum-returning).
+/// True when `rtn` is one of the 38 zero-copy borrowed-buffer crypto `!ffi` wrappers (all nogc, fixnum-returning).
 pub fn xa_word_rt_zc_ffi_p(rtn: Val) -> Val {
-    al_or(
-        xa_word_rt_arity12_p(rtn),
-        || xa_str_in(
-            rtn,
-            "rt_ffi_zc_sha256",
-            "rt_ffi_zc_hmac_sha256",
-            "rt_ffi_zc_chacha20_block",
-            "rt_ffi_zc_chacha20_hp_mask",
-            "rt_ffi_zc_chacha20_xor"
-        )
-    )
-}
-
-/// Lowering descriptor `(min max rt-name cap)` for the 11 zero-copy crypto `!ffi` builtins, or nil.
-pub fn xa_word_zc_ffi_lower_builtin(hn: Val) -> Val {
-    if (hn == "ffi-aes128-gcm-seal") {
-        vec![12, 12, "rt_ffi_zc_aes128_gcm_seal", "ffi"]
-    } else if (hn == "ffi-aes128-gcm-open") {
-        vec![12, 12, "rt_ffi_zc_aes128_gcm_open", "ffi"]
-    } else if (hn == "ffi-aes256-gcm-seal") {
-        vec![12, 12, "rt_ffi_zc_aes256_gcm_seal", "ffi"]
-    } else if (hn == "ffi-aes256-gcm-open") {
-        vec![12, 12, "rt_ffi_zc_aes256_gcm_open", "ffi"]
-    } else if (hn == "ffi-chacha20-poly1305-seal") {
-        vec![12, 12, "rt_ffi_zc_chacha20_poly1305_seal", "ffi"]
-    } else if (hn == "ffi-chacha20-poly1305-open") {
-        vec![12, 12, "rt_ffi_zc_chacha20_poly1305_open", "ffi"]
-    } else if (hn == "ffi-sha256") {
-        vec![4, 4, "rt_ffi_zc_sha256", "ffi"]
-    } else if (hn == "ffi-hmac-sha256") {
-        vec![6, 6, "rt_ffi_zc_hmac_sha256", "ffi"]
-    } else if (hn == "ffi-chacha20-block") {
-        vec![7, 7, "rt_ffi_zc_chacha20_block", "ffi"]
-    } else if (hn == "ffi-chacha20-hp-mask") {
-        vec![6, 6, "rt_ffi_zc_chacha20_hp_mask", "ffi"]
-    } else if (hn == "ffi-chacha20-xor") {
-        vec![9, 9, "rt_ffi_zc_chacha20_xor", "ffi"]
+    if stringp(rtn) {
+        if (rtn.len() >= 16) {
+            if al_truthy(&(string_eq_at(rtn, 0, "rt_ffi_zc_"))) {
+                (
+                    (rtn == "rt_ffi_zc_aes128_gcm_seal") ||
+                    (
+                        (rtn == "rt_ffi_zc_aes128_gcm_open") ||
+                        (
+                            (rtn == "rt_ffi_zc_aes128_gcm_open_noclobb") ||
+                            (
+                                (rtn == "rt_ffi_zc_aes256_gcm_seal") ||
+                                (
+                                    (rtn == "rt_ffi_zc_aes256_gcm_open") ||
+                                    (
+                                        (rtn == "rt_ffi_zc_aes256_gcm_open_noclobb") ||
+                                        (
+                                            (rtn == "rt_ffi_zc_chacha20_poly1305_seal") ||
+                                            (
+                                                (rtn == "rt_ffi_zc_chacha20_poly1305_open") ||
+                                                (
+                                                    (rtn == "rt_ffi_zc_chacha20_poly1305_open_noclobb") ||
+                                                    (
+                                                        (rtn == "rt_ffi_zc_sha256") ||
+                                                        (
+                                                            (rtn == "rt_ffi_zc_hmac_sha256") ||
+                                                            (
+                                                                (rtn == "rt_ffi_zc_hmac_sha256_trunc") ||
+                                                                (
+                                                                    (rtn == "rt_ffi_zc_aes128_ecb_block") ||
+                                                                    (
+                                                                        (rtn == "rt_ffi_zc_aes256_ecb_block") ||
+                                                                        (
+                                                                            (rtn == "rt_ffi_zc_chacha20_block") ||
+                                                                            (
+                                                                                (rtn == "rt_ffi_zc_chacha20_hp_mask") ||
+                                                                                (
+                                                                                    (rtn == "rt_ffi_zc_chacha20_xor") ||
+                                                                                    (
+                                                                                        (rtn == "rt_ffi_zc_aes128_ecb_ctx_init") ||
+                                                                                        (
+                                                                                            (rtn == "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") ||
+                                                                                            (
+                                                                                                (rtn == "rt_ffi_zc_aes128_ecb_ctx_hp_mask") ||
+                                                                                                (
+                                                                                                    (rtn == "rt_ffi_zc_aes128_ecb_ctx_wipe") ||
+                                                                                                    (
+                                                                                                        (rtn == "rt_ffi_zc_aes256_ecb_ctx_init") ||
+                                                                                                        (
+                                                                                                            (rtn == "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") ||
+                                                                                                            (
+                                                                                                                (rtn == "rt_ffi_zc_aes256_ecb_ctx_hp_mask") ||
+                                                                                                                (
+                                                                                                                    (rtn == "rt_ffi_zc_aes256_ecb_ctx_wipe") ||
+                                                                                                                    (
+                                                                                                                        (rtn == "rt_ffi_zc_aes128_gcm_ctx_init") ||
+                                                                                                                        (
+                                                                                                                            (rtn == "rt_ffi_zc_aes128_gcm_ctx_seal") ||
+                                                                                                                            (
+                                                                                                                                (rtn == "rt_ffi_zc_aes128_gcm_ctx_open") ||
+                                                                                                                                (
+                                                                                                                                    (rtn == "rt_ffi_zc_aes128_gcm_ctx_open_noclobb") ||
+                                                                                                                                    (
+                                                                                                                                        (rtn == "rt_ffi_zc_aes128_gcm_ctx_wipe") ||
+                                                                                                                                        (
+                                                                                                                                            (rtn == "rt_ffi_zc_aes256_gcm_ctx_init") ||
+                                                                                                                                            (
+                                                                                                                                                (rtn == "rt_ffi_zc_aes256_gcm_ctx_seal") ||
+                                                                                                                                                (
+                                                                                                                                                    (rtn == "rt_ffi_zc_aes256_gcm_ctx_open") ||
+                                                                                                                                                    (
+                                                                                                                                                        (rtn == "rt_ffi_zc_aes256_gcm_ctx_open_noclobb") ||
+                                                                                                                                                        (
+                                                                                                                                                            (rtn == "rt_ffi_zc_aes256_gcm_ctx_wipe") ||
+                                                                                                                                                            (
+                                                                                                                                                                (rtn == "rt_ffi_zc_hkdf_sha256_extract") ||
+                                                                                                                                                                ((rtn == "rt_ffi_zc_hkdf_sha256_expand") || (rtn == "rt_ffi_zc_hkdf_sha256_expand_label"))
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     }
+}
+
+/// Zero-allocation arity code (`48 + arity`) for all 38 zero-copy crypto `!ffi` builtins, or 0 if absent.
+pub fn xa_word_zc_ffi_code(hn: Val) -> i64 {
+    if ((!stringp(hn)) || (hn.len() < 10) || (!(al_truthy(&(string_eq_at(hn, 0, "ffi-")))))) {
+        0
+    } else {
+        xa_kv_code(
+            hn,
+            " ffi-aes128-gcm-seal:< ffi-aes128-gcm-open:< ffi-aes128-gcm-open-noclobb:< ffi-aes256-gcm-seal:< ffi-aes256-gcm-open:< ffi-aes256-gcm-open-noclobb:< ffi-chacha20-poly1305-seal:< ffi-chacha20-poly1305-open:< ffi-chacha20-poly1305-open-noclobb:< ffi-sha256:4 ffi-hmac-sha256:6 ffi-hmac-sha256-trunc:6 ffi-aes128-ecb-block:6 ffi-aes256-ecb-block:6 ffi-chacha20-block:7 ffi-chacha20-hp-mask:6 ffi-chacha20-xor:9 ffi-aes128-ecb-ctx-init:3 ffi-aes128-ecb-ctx-encrypt-block:5 ffi-aes128-ecb-ctx-hp-mask:5 ffi-aes128-ecb-ctx-wipe:1 ffi-aes256-ecb-ctx-init:3 ffi-aes256-ecb-ctx-encrypt-block:5 ffi-aes256-ecb-ctx-hp-mask:5 ffi-aes256-ecb-ctx-wipe:1 ffi-aes128-gcm-ctx-init:3 ffi-aes128-gcm-ctx-seal:; ffi-aes128-gcm-ctx-open:; ffi-aes128-gcm-ctx-open-noclobb:; ffi-aes128-gcm-ctx-wipe:1 ffi-aes256-gcm-ctx-init:3 ffi-aes256-gcm-ctx-seal:; ffi-aes256-gcm-ctx-open:; ffi-aes256-gcm-ctx-open-noclobb:; ffi-aes256-gcm-ctx-wipe:1 ffi-hkdf-sha256-extract:6 ffi-hkdf-sha256-expand:6 ffi-hkdf-sha256-expand-label:8 "
+        )
+    }
+}
+
+/// Lowering descriptor `(min max rt-name cap)` for all 38 zero-copy crypto `!ffi` builtins, or nil.
+pub fn xa_word_zc_ffi_lower_builtin(hn: Val) -> Val {
+    let c = xa_word_zc_ffi_code(hn);
+    if (c == 0) {
+        None
+    } else {
+        let ar = al_wrap((c - 48));
+        vec![ar, ar, concat("rt_ffi_zc_", xa_bi_stem_u(hn, 4, hn.len(), None)), "ffi"]
+    }
+}
+
+/// True when `hn` is a zero-copy crypto `!ffi` builtin called with its exact required arity `argc` (zero-alloc).
+pub fn xa_word_zc_ffi_argc_ok_p(hn: Val, argc: Val) -> Val {
+    let c = xa_word_zc_ffi_code(hn);
+    ((c > 0) && (argc == al_wrap((c - 48))))
 }
 
 /// Byte width of an append routine (`rt_b_` or `rt_fbip_strbuf_push_uN`), or 0 for any other label.
@@ -2821,7 +2999,8 @@ pub fn xa_word_u64_cw_rt_kind(rtn: Val) -> Val {
             "rt_b_bytes_i64_at",
             "rt_b_f64_to_bits",
             "rt_b_bytes_xxh64",
-            "rt_b_i64_vec_ref"
+            "rt_b_i64_vec_ref",
+            "rt_b_secret_slot_aes128_ecb_u64"
         )))) {
         "int"
     } else {

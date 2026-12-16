@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 235 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 234 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2739,54 +2739,14 @@ def xcb_rt_self_check(c: XaiCfgMap, st, name: str, idx: int) -> XaiCfgMap:
             (xcb_where(c, idx) + ": runtime helper " + name + " called after a store that may have overwritten the TCB self-pointer gs:[0] (fail closed)")
         )
 
-# Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
-# transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
-def xcb_rt_write_av(name: str, args: list[Any]):
-    kind = xct_rt_kind(name)
-    if al_equal(kind, "vset"):
-        return xct_arg(args, 2)
-    elif al_equal(kind, "sbpush"):
-        return xct_arg(args, 1)
-    elif (al_truthy(xav_str_starts_with_p(name, "rt_fbip_")) and
-        (al_equal(kind, "vntt") or
-            al_equal(kind, "vpqmul") or
-            al_equal(kind, "vecc") or
-            al_equal(kind, "sbstr") or
-            al_equal(kind, "sbpush-str") or
-            al_equal(kind, "sbpush-slice") or
-            al_equal(kind, "argon2-fill") or
-            al_equal(kind, "sslot-seal-into") or
-            al_equal(kind, "sslot-open-into") or
-            al_equal(kind, "sslot-quic-seal") or
-            al_equal(kind, "sslot-quic-open"))):
-        return xct_sec()
-    else:
-        return None
-
-# Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
-# (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
+# Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds:
+# preserves active stack slots on proven-disjoint ZC spans, else runs `xcb-unk-store` (invalidating `tcself` too).
 def xcb_rt_unk_write(c: XaiCfgMap, st, name: str, args: list[Any], where: str):
     kind = xct_rt_kind(name)
     v = xcb_rt_write_av(name, args)
     a0 = xct_arg(args, 0)
-    if (al_equal(kind, "zc-ffi-hash") or
-        al_equal(kind, "zc-ffi-cc7") or
-        al_equal(kind, "zc-ffi-cc9") or
-        al_equal(kind, "zc-ffi-aead")):
-        d = xct_mk(True, 0, 0, None, None, xct_unk_rs(), None)
-        sp = xcb_cur_sp(c, st)
-        has_tc = xav_list_any_p((lambda a: xca_tc_p(a)), args)
-        disj = (xcb_zc_ffi_disjoint_p(c, name, args) if (not al_truthy(has_tc)) else None)
-        st2 = xcb_restore_a64_lr(c, st, xcb_drop_sv(xcb_taint_slots(st, sp, d)), sp, disj)
-        c1 = (
-            xcb_sticky(xcb_sticky(c, "unkptr", True), "unkstk", True)
-            if al_truthy(disj)
-            else xcb_sticky(xcb_sticky(xcb_sticky(c, "unkwr", True), "unkptr", True), "unkst", True)
-        )
-        if al_truthy(has_tc):
-            return xcb_unk_store(xcb_tc_store_check(c1, None, 8, d, where), st2, d)
-        else:
-            return (c1, st2)
+    if al_equal(kind, "zc-ffi"):
+        return xcb_rt_zc_ffi_unk_write(c, st, name, args, where)
     elif (v is None):
         return (c, st)
     elif al_truthy(xca_tc_p(a0)):
@@ -4927,7 +4887,7 @@ def xcb_secret_desc(idxs: list[Any], ovr: XctAmap) -> str:
                     (lambda acc, i: (
                         lambda k:
                             cons(
-                                ("#" + str(i) + ":" + ("auto" if (k is None) else (k if stringp(k) else ((nth(1, k) + "=" + str(nth(2, k))) if (pairp(k) and al_eq(head(k), sym("span"))) else "struct")))),
+                                ("#" + str(i) + ":" + ("auto" if (k is None) else (k if stringp(k) else ((nth(1, k) + "=" + str(nth(2, k))) if (pairp(k) and al_eq(head(k), sym("span"))) else ((nth(1, k) + "@" + str(nth(2, k))) if (pairp(k) and al_eq(head(k), sym("fspan"))) else "struct"))))),
                                 acc
                             )
                     )(ovr.get(i))),

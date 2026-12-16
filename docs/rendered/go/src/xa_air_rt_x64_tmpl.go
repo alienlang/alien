@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 67 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -768,21 +768,56 @@ func xaAirM4bTmplDataIns(lut any, s any, i any, j any, dict any, labels any) any
 	}
 }
 
+// Emit consecutive 8-byte little-endian signed i64 words from raw byte string `b[p..n)` as `(46 v)` data items.
+// local
+func xaAirM4bTmplEmitQs(b any, p any, n any, mod any) any {
+	if (p >= n) {
+		return mod
+	} else {
+		lo := (alAt(b, p) + (256 * (alAt(b, alWrap((p + 1))) + (256 * (alAt(b, alWrap((p + 2))) + (256 * alAt(b, alWrap((p + 3)))))))))
+		b7 := alAt(b, alWrap((p + 7)))
+		hi := (alAt(b, alWrap((p + 4))) + (256 * (alAt(b, alWrap((p + 5))) + (256 * (alAt(b, alWrap((p + 6))) + (256 * func() any { if (b7 >= 128) { return alWrap((b7 - 256)) }; return b7 }()))))))
+		return xaAirM4bTmplEmitQs(
+			b,
+			alWrap((p + 8)),
+			n,
+			xaCmodEmitData([]any{46, (lo + (hi * 4294967296))}, mod),
+		)
+	}
+}
+
 // Append a record's static data items to the module in order, as the live compile does. Returns (i . mod).
 func xaAirM4bTmplData(lut any, s any, i any, end any, dict any, labels any, mod any) any {
 	if ((i >= end) || (!(alAt(s, i) == 46))) {
 		return alCons(i, mod)
 	} else {
 		j := xaAirM4bTmplTokEnd(s, i, end)
-		return xaAirM4bTmplData(
-			lut,
-			s,
-			alWrap((j + 1)),
-			end,
-			dict,
-			labels,
-			xaCmodEmitData(xaAirM4bTmplDataIns(lut, s, i, j, dict, labels), mod),
-		)
+		if ((alWrap((i + 1)) < j) && (alAt(s, alWrap((i + 1))) == 81)) {
+			b := xaAirM4bTmplBytes(lut, s, alWrap((i + 2)), j)
+			if (!((alLen(b) & 7) == 0)) {
+				return xaAirM4bTmplCorrupt()
+			} else {
+				return xaAirM4bTmplData(
+					lut,
+					s,
+					alWrap((j + 1)),
+					end,
+					dict,
+					labels,
+					xaAirM4bTmplEmitQs(b, 0, alLen(b), mod),
+				)
+			}
+		} else {
+			return xaAirM4bTmplData(
+				lut,
+				s,
+				alWrap((j + 1)),
+				end,
+				dict,
+				labels,
+				xaCmodEmitData(xaAirM4bTmplDataIns(lut, s, i, j, dict, labels), mod),
+			)
+		}
 	}
 }
 

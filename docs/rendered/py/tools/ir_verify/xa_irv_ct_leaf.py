@@ -556,7 +556,13 @@ def xcl_store_pol(st, ea, w: int, v: int, sp: int, pol):
                 (
                     (
                         al_bool(al_num_eq(w, 8)) and
-                        (al_bool(al_num_eq(v, 14)) and al_bool(al_num_eq(xcl_rv(st, 84), 0)))
+                        (
+                            al_bool(al_num_eq(v, 14)) and
+                            (
+                                al_bool(al_num_eq(xcl_rv(st, 84), 0)) and
+                                (al_bool((not al_num_eq(xcl_k(sp), 5))) or al_bool((al_wrap((lo - xcl_splo(sp))) > 32)))
+                            )
+                        )
                     )
                     if al_truthy(exact)
                     else None
@@ -1480,7 +1486,14 @@ def xcl_ret(cx, i: int, st):
     rv = xcl_rv(st, 0)
     open_ok = (
         (
-            (xav_str_ends_with_p(nth(2, al_at(pol, 2)), "-open") if (not (al_at(pol, 2) is None)) else None)
+            (
+                (
+                    lambda enm:
+                        al_or(xav_str_ends_with_p(enm, "-open"), lambda: xav_str_ends_with_p(enm, "-open-noclobb"))
+                )(nth(2, al_at(pol, 2)))
+                if (not (al_at(pol, 2) is None))
+                else None
+            )
             if (al_len(pol) > 2)
             else None
         )
@@ -1705,7 +1718,8 @@ def xcl_policy(arch: str, name: str):
             ["rt_aead_hw_probe", 0, 0],
             ["rt_sha512_hw_probe", 0, 0],
             ["rt_pqc_hw_probe", 0, 0],
-            ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9]],
+            ["rt_aead_aes128_ecb_hw", 1, 0, [1, 2, 3, 4, 9, 14]],
+            ["rt_aead_aes256_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 14]],
             ["rt_aead_aes_ecb_hw", 1, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9]],
             ["rt_aead_aes128_cbcmac_hw", 1, 0, [1, 2, 3, 4, 9]],
             ["rt_aead_aes128_ctr_hw", 1, 0, [1, 2, 3, 4, 9, 13, 14]],
@@ -1739,6 +1753,7 @@ def xcl_policy(arch: str, name: str):
             ["rt_sha512_hw_probe", 0, 0],
             ["rt_pqc_hw_probe", 0, 0],
             ["rt_aead_aes128_ecb_hw", 1, 0],
+            ["rt_aead_aes256_ecb_hw", 1, 0],
             ["rt_aead_aes_ecb_hw", 1, 0],
             ["rt_aead_aes128_cbcmac_hw", 1, 0],
             ["rt_aead_aes128_ctr_hw", 1, 0],
@@ -1746,6 +1761,8 @@ def xcl_policy(arch: str, name: str):
             ["rt_aead_chacha20_xor_hw", 1, 0, [0, 1, 2, 6, 7, 8, 9, 10, 11, 80], sym("cc-xor")],
             ["rt_aead_aes128_gcm_hw", 1, 1],
             ["rt_aead_aes256_gcm_hw", 1, 1],
+            ["rt_aead_aes128_gcm_fast_hw", 1, 1],
+            ["rt_aead_aes256_gcm_fast_hw", 1, 1],
             ["rt_aead_chacha20_avx2", 1, 1],
             ["rt_aead_chacha20_avx512", 1, 1],
             ["rt_aead_aes256_gcm_siv_hw", 1, 1],
@@ -1799,6 +1816,7 @@ def xcl_known_leaves(arch: str):
                 "rt_sha512_hw_probe",
                 "rt_pqc_hw_probe",
                 "rt_aead_aes128_ecb_hw",
+                "rt_aead_aes256_ecb_hw",
                 "rt_aead_aes_ecb_hw",
                 "rt_aead_aes128_cbcmac_hw",
                 "rt_aead_aes128_ctr_hw",
@@ -1821,6 +1839,7 @@ def xcl_known_leaves(arch: str):
                     "rt_sha512_hw_probe",
                     "rt_pqc_hw_probe",
                     "rt_aead_aes128_ecb_hw",
+                    "rt_aead_aes256_ecb_hw",
                     "rt_aead_aes_ecb_hw",
                     "rt_aead_aes128_cbcmac_hw",
                     "rt_aead_aes128_ctr_hw",
@@ -1828,6 +1847,8 @@ def xcl_known_leaves(arch: str):
                     "rt_aead_chacha20_xor_hw",
                     "rt_aead_aes128_gcm_hw",
                     "rt_aead_aes256_gcm_hw",
+                    "rt_aead_aes128_gcm_fast_hw",
+                    "rt_aead_aes256_gcm_fast_hw",
                     "rt_aead_chacha20_avx2",
                     "rt_aead_chacha20_avx512",
                     "rt_aead_aes256_gcm_siv_hw",

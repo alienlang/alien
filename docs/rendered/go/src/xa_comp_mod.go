@@ -3065,11 +3065,7 @@ func xaAirM4bTailCallees(stk any, m any) any {
 // local
 func xaAirM4bSafeTailBiP(nm string, rtM any) bool {
 	bi := xaAirLRtBuiltin(nm)
-	return ((pairp(bi) &&
-			alTruthy(func() any {
-				rtn := nth(2, bi)
-				return alOr(xaBeX64PeepRtSvP(rtn), func() any { return alHas(rtM, rtn) })
-			}())) ||
+	return ((pairp(bi) && alTruthy(xaAirIpaSvnmX64RtOkP(nth(2, bi), rtM))) ||
 		alTruthy(xaSetHas(
 			nm,
 			" cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref ",

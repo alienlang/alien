@@ -20,13 +20,25 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
+/// Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 pub fn xcl_shim_ops() -> Val {
     vec![
         vec!["alien_aes128_gcm_seal", "rt_zc_aes128_gcm_seal_ctx", "crypto_cabi/alien-aes128-gcm-seal", 12],
         vec!["alien_aes128_gcm_open", "rt_zc_aes128_gcm_open_ctx", "crypto_cabi/alien-aes128-gcm-open", 12],
+        vec![
+            "alien_aes128_gcm_open_noclobb",
+            "rt_zc_aes128_gcm_open_noclobb_ctx",
+            "crypto_cabi/alien-aes128-gcm-open-noclobb",
+            12
+        ],
         vec!["alien_aes256_gcm_seal", "rt_zc_aes256_gcm_seal_ctx", "crypto_cabi/alien-aes256-gcm-seal", 12],
         vec!["alien_aes256_gcm_open", "rt_zc_aes256_gcm_open_ctx", "crypto_cabi/alien-aes256-gcm-open", 12],
+        vec![
+            "alien_aes256_gcm_open_noclobb",
+            "rt_zc_aes256_gcm_open_noclobb_ctx",
+            "crypto_cabi/alien-aes256-gcm-open-noclobb",
+            12
+        ],
         vec![
             "alien_chacha20_poly1305_seal",
             "rt_zc_chacha20_poly1305_seal_ctx",
@@ -39,8 +51,32 @@ pub fn xcl_shim_ops() -> Val {
             "crypto_cabi/alien-chacha20-poly1305-open",
             12
         ],
+        vec![
+            "alien_chacha20_poly1305_open_noclobb",
+            "rt_zc_chacha20_poly1305_open_noclobb_ctx",
+            "crypto_cabi/alien-chacha20-poly1305-open-noclobb",
+            12
+        ],
         vec!["alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", 4],
         vec!["alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", 6],
+        vec![
+            "alien_hmac_sha256_trunc",
+            "rt_zc_hmac_sha256_trunc_raw",
+            "crypto_cabi/alien-hmac-sha256-trunc",
+            6
+        ],
+        vec![
+            "alien_aes128_ecb_block",
+            "rt_zc_aes128_ecb_block_raw",
+            "crypto_cabi/alien-aes128-ecb-block",
+            6
+        ],
+        vec![
+            "alien_aes256_ecb_block",
+            "rt_zc_aes256_ecb_block_raw",
+            "crypto_cabi/alien-aes256-ecb-block",
+            6
+        ],
         vec!["alien_chacha20_block", "rt_zc_chacha20_block_raw", "crypto_cabi/alien-chacha20-block", 7],
         vec![
             "alien_chacha20_hp_mask",
@@ -48,7 +84,133 @@ pub fn xcl_shim_ops() -> Val {
             "crypto_cabi/alien-chacha20-hp-mask",
             6
         ],
-        vec!["alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9]
+        vec!["alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9],
+        vec![
+            "alien_aes128_ecb_ctx_init",
+            "rt_zc_aes128_ecb_ctx_init",
+            "crypto_cabi/alien-aes128-ecb-ctx-init",
+            3
+        ],
+        vec![
+            "alien_aes128_ecb_ctx_encrypt_block",
+            "rt_zc_aes128_ecb_ctx_encrypt_block",
+            "crypto_cabi/alien-aes128-ecb-ctx-encrypt-block",
+            5
+        ],
+        vec![
+            "alien_aes128_ecb_ctx_hp_mask",
+            "rt_zc_aes128_ecb_ctx_hp_mask",
+            "crypto_cabi/alien-aes128-ecb-ctx-hp-mask",
+            5
+        ],
+        vec![
+            "alien_aes128_ecb_ctx_wipe",
+            "rt_zc_aes128_ecb_ctx_wipe",
+            "crypto_cabi/alien-aes128-ecb-ctx-wipe",
+            1
+        ],
+        vec![
+            "alien_aes256_ecb_ctx_init",
+            "rt_zc_aes256_ecb_ctx_init",
+            "crypto_cabi/alien-aes256-ecb-ctx-init",
+            3
+        ],
+        vec![
+            "alien_aes256_ecb_ctx_encrypt_block",
+            "rt_zc_aes256_ecb_ctx_encrypt_block",
+            "crypto_cabi/alien-aes256-ecb-ctx-encrypt-block",
+            5
+        ],
+        vec![
+            "alien_aes256_ecb_ctx_hp_mask",
+            "rt_zc_aes256_ecb_ctx_hp_mask",
+            "crypto_cabi/alien-aes256-ecb-ctx-hp-mask",
+            5
+        ],
+        vec![
+            "alien_aes256_ecb_ctx_wipe",
+            "rt_zc_aes256_ecb_ctx_wipe",
+            "crypto_cabi/alien-aes256-ecb-ctx-wipe",
+            1
+        ],
+        vec![
+            "alien_aes128_gcm_ctx_init",
+            "rt_zc_aes128_gcm_ctx_init",
+            "crypto_cabi/alien-aes128-gcm-ctx-init",
+            3
+        ],
+        vec![
+            "alien_aes128_gcm_ctx_seal",
+            "rt_zc_aes128_gcm_ctx_seal_ctx",
+            "crypto_cabi/alien-aes128-gcm-ctx-seal",
+            11
+        ],
+        vec![
+            "alien_aes128_gcm_ctx_open",
+            "rt_zc_aes128_gcm_ctx_open_ctx",
+            "crypto_cabi/alien-aes128-gcm-ctx-open",
+            11
+        ],
+        vec![
+            "alien_aes128_gcm_ctx_open_noclobb",
+            "rt_zc_aes128_gcm_ctx_open_noclobb_ctx",
+            "crypto_cabi/alien-aes128-gcm-ctx-open-noclobb",
+            11
+        ],
+        vec![
+            "alien_aes128_gcm_ctx_wipe",
+            "rt_zc_aes128_gcm_ctx_wipe",
+            "crypto_cabi/alien-aes128-gcm-ctx-wipe",
+            1
+        ],
+        vec![
+            "alien_aes256_gcm_ctx_init",
+            "rt_zc_aes256_gcm_ctx_init",
+            "crypto_cabi/alien-aes256-gcm-ctx-init",
+            3
+        ],
+        vec![
+            "alien_aes256_gcm_ctx_seal",
+            "rt_zc_aes256_gcm_ctx_seal_ctx",
+            "crypto_cabi/alien-aes256-gcm-ctx-seal",
+            11
+        ],
+        vec![
+            "alien_aes256_gcm_ctx_open",
+            "rt_zc_aes256_gcm_ctx_open_ctx",
+            "crypto_cabi/alien-aes256-gcm-ctx-open",
+            11
+        ],
+        vec![
+            "alien_aes256_gcm_ctx_open_noclobb",
+            "rt_zc_aes256_gcm_ctx_open_noclobb_ctx",
+            "crypto_cabi/alien-aes256-gcm-ctx-open-noclobb",
+            11
+        ],
+        vec![
+            "alien_aes256_gcm_ctx_wipe",
+            "rt_zc_aes256_gcm_ctx_wipe",
+            "crypto_cabi/alien-aes256-gcm-ctx-wipe",
+            1
+        ],
+        vec![
+            "alien_hkdf_sha256_extract",
+            "rt_zc_hkdf_sha256_extract_raw",
+            "crypto_cabi/alien-hkdf-sha256-extract",
+            6
+        ],
+        vec![
+            "alien_hkdf_sha256_expand",
+            "rt_zc_hkdf_sha256_expand_raw",
+            "crypto_cabi/alien-hkdf-sha256-expand",
+            6
+        ],
+        vec![
+            "alien_hkdf_sha256_expand_label",
+            "rt_zc_hkdf_sha256_expand_label_raw",
+            "crypto_cabi/alien-hkdf-sha256-expand-label",
+            8
+        ]
     ]
 }
 
@@ -1086,7 +1248,7 @@ fn xcl_shim_rela_loop(relas: Val, text_idx: i64, im: Val, om: Val, n: i64, addr:
     }
 }
 
-/// Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+/// Arity (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
 pub fn xcl_shim_nargs(pol: Val) -> i64 {
     let pk = al_at(pol, 0);
     if (((pk == 5) || (pk == 6)) && (pol.len() > 2) && (!((al_at(pol, 2)).is_none()))) {
@@ -1194,7 +1356,8 @@ pub fn xcl_shim_call_kind(arch: String, pol: Val, tnm: Val) -> Val {
     } else if (tnm == "rt_ffi_val_to_i64") {
         sym("ffi-unbox")
     } else if ((!row.is_none()) && (tnm == nth(2, row))) {
-        if al_truthy(&(xav_str_ends_with_p(tnm, "-open"))) {
+        if (al_truthy(&(xav_str_ends_with_p(tnm, "-open"))) ||
+            al_truthy(&(xav_str_ends_with_p(tnm, "-open-noclobb")))) {
             sym("export-open")
         } else {
             sym("export")
@@ -1349,15 +1512,33 @@ fn xcl_shim_kill_below_sp(st: Val, sp_ok: bool, sp_off: i64) -> Val {
     vec![al_at(st, 0), cm1]
 }
 
-/// Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
+/// Exact argument register keys read by a C-ABI export (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}).
 // local
 fn xcl_shim_export_arg_regs(a64: bool, pol: Val) -> Val {
     let na = xcl_shim_nargs(pol);
-    if (na == 4) {
+    if (na == 1) {
+        if al_truthy(&(a64)) {
+            vec![0]
+        } else {
+            vec![7]
+        }
+    } else if (na == 3) {
+        if al_truthy(&(a64)) {
+            vec![0, 1, 2]
+        } else {
+            vec![7, 6, 2]
+        }
+    } else if (na == 4) {
         if al_truthy(&(a64)) {
             vec![0, 1, 2, 3]
         } else {
             vec![7, 6, 2, 1]
+        }
+    } else if (na == 5) {
+        if al_truthy(&(a64)) {
+            vec![0, 1, 2, 3, 4]
+        } else {
+            vec![7, 6, 2, 1, 8]
         }
     } else if (na == 6) {
         if al_truthy(&(a64)) {
@@ -1462,22 +1643,16 @@ pub fn xcl_shim_step_call(st: Val, ins: Val, cx: Val) -> Val {
             if (xcl_k(av) == 5) {
                 if (xcl_splo(av) == xcl_sphi(av)) {
                     if al_truthy(&(sp_ok)) {
-                        if (lo >= sp_off) {
-                            if (al_wrap((lo + csz)) <= 0) {
-                                if ((lo & 3) == 0) {
-                                    {
-                                        let cj = xcl_cjoin_range(st_k, xcl_ckey(lo), xcl_ckey(al_wrap((lo + al_wrap((csz - 1))))), 1);
-                                        ((!(cj == 2)) && ((!(cj == 15)) && (!al_truthy(&(xcl_verdict_p(cj))))))
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
+                        (
+                            (lo >= sp_off) &&
+                            (
+                                (al_wrap((lo + csz)) <= 0) &&
+                                (
+                                    ((lo & 3) == 0) &&
+                                    (xcl_k(xcl_cjoin_range(st_k, xcl_ckey(lo), xcl_ckey(al_wrap((lo + al_wrap((csz - 1))))), 1)) == 1)
+                                )
+                            )
+                        )
                     } else {
                         None
                     }
@@ -1494,13 +1669,14 @@ pub fn xcl_shim_step_call(st: Val, ins: Val, cx: Val) -> Val {
             e0
         } else {
             cons(
-                concat("untracked, out-of-frame, or uninitialized/secret ", csz.to_string(), "B ctx passed to rt_zc_*"),
+                concat("untracked, out-of-frame, frame-aliasing, or uninitialized/secret ", csz.to_string(), "B ctx passed to rt_zc_*"),
                 e0
             )
         };
         let rv = if ((pol.len() > 2) &&
                 (!((al_at(pol, 2)).is_none())) &&
-                al_truthy(&(xav_str_ends_with_p(nth(2, al_at(pol, 2)), "-open")))) {
+                (al_truthy(&(xav_str_ends_with_p(nth(2, al_at(pol, 2)), "-open"))) ||
+                    al_truthy(&(xav_str_ends_with_p(nth(2, al_at(pol, 2)), "-open-noclobb"))))) {
             22
         } else {
             1

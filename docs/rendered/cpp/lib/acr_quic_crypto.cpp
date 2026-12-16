@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 115 fns, 3 structs | 0 effectful]
+// [Alien pure view (cpp) | 119 fns, 3 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -433,7 +433,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 namespace acr_quic_crypto {
 
-// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
+// export: cipher-aes-128-gcm, cipher-aes-256-gcm, cipher-chacha20-poly1305, group-x25519, group-x25519-mlkem768, kex-pq-flag, kex-pq-only-flag, kex-classic-flag, aes128-ecb-block, aes256-ecb-block, aes128-hp-mask, aes256-hp-mask, quic-hp-mask, quic-hp-mask-for, quic-aead-encrypt, quic-aead-decrypt, quic-aead-seal, quic-aead-open, quic-key-len, quic-packet-keys, quic-ku-secret, quic-next-app-secret, quic-aead-conf-limit, quic-aead-integ-limit, quic-hkdf-label, quic-suite-for-key, quic-secret-len-ok, quic-transcript-hash, unprotect-raw-any-for, qslotkeys, make-qslotkeys, qslotkeys-cipher, qslotkeys-sec-slot, qslotkeys-key-slot, qslotkeys-iv, qslotkeys-hp-slot, quic-slot-keys-from-secret, quic-slot-ku-next!, quic-slot-aead-seal, quic-slot-aead-open, quic-slot-aes128-hp, quic-slot-aes256-hp, quic-slot-aes128-hp-into, quic-slot-aes256-hp-into, quic-slot-aes128-hp-mask5, quic-slot-keys-wipe!, unmaskedshort, make-unmaskedshort, unmaskedshort-pn, unmaskedshort-hdr, unmaskedshort-ct-off, unmaskedshort-b0, unmask-short-cipher, open-short-unmasked, unmask-short-slot-cipher, open-short-slot-unmasked, protect-short-slot-cipher, protect-short-raw, protect-long-raw, unprotect-raw, unprotect-raw-any, protect-short-cipher, protect-long-cipher, unprotect-cipher, quic-hybrid-client-share, quic-srv-kex, quic-cli-kex, quic-build-ch, quic-ed25519-cert, quic-mldsa-cert, quic-mldsa-id-blob, quic-id-mldsa-level, quic-server-cert, quic-server-scheme, quic-server-cv, tlschparsed, make-tlschparsed, tlschparsed-session-id, tlschparsed-cipher, tlschparsed-peer-pub, tlschparsed-alpn, tlschparsed-tp, tlschparsed-err, tls-build-ch, tls-parse-ch, tls-build-sh, tls-parse-sh, tls-build-ee, tls-parse-ee, tls-build-cert, tls-parse-cert, tls-build-cv, tls-parse-cv, sig-ed25519, sig-mldsa-for-key, tls-parse-cert-key, tls-build-cv-scheme, tls-ch-sig-offered, quic-cv-verify
 
 // namespace tls = acr_tls  (import acr_tls)
 // namespace tc = acr_tls_crypto  (import acr_tls_crypto)
@@ -792,6 +792,28 @@ struct TlsChParsed;
   return al_sub(secret_slot_aes128_ecb(sk.hp_slot, sample), int64_t{0}, int64_t{5});
 }
 
+/// Compute 5-byte AES-256-ECB QUIC header protection mask directly from QSlotKeys hp-slot.
+[[nodiscard]] std::string quic_slot_aes256_hp(QSlotKeys sk, std::string sample) {
+  return al_sub(secret_slot_aes256_ecb(sk.hp_slot, sample), int64_t{0}, int64_t{5});
+}
+
+/// Zero-allocation 40-bit QUIC header protection mask fixnum from `pkt[off..off+16)` via AES-128-ECB hp-slot.
+[[nodiscard]] int64_t quic_slot_aes128_hp_mask5(QSlotKeys sk, std::string pkt, int64_t off) {
+  return secret_slot_aes128_hp_mask5(sk.hp_slot, pkt, off);
+}
+
+/// Zero-allocation FBIP 5-byte AES-128-ECB QUIC header protection mask into `dst[0..5)`.
+// !unique: dst: !u8-vec, -> !u8-vec
+[[nodiscard]] std::vector<uint8_t> quic_slot_aes128_hp_into(QSlotKeys sk, std::vector<uint8_t> dst, std::vector<uint8_t> sample) {
+  return secret_slot_aes128_ecb_into(dst, sk.hp_slot, sample, int64_t{5});
+}
+
+/// Zero-allocation FBIP 5-byte AES-256-ECB QUIC header protection mask into `dst[0..5)`.
+// !unique: dst: !u8-vec, -> !u8-vec
+[[nodiscard]] std::vector<uint8_t> quic_slot_aes256_hp_into(QSlotKeys sk, std::vector<uint8_t> dst, std::vector<uint8_t> sample) {
+  return secret_slot_aes256_ecb_into(dst, sk.hp_slot, sample, int64_t{5});
+}
+
 /// Deterministically zeroize (store-rel + fence) all SecretSlots in QSlotKeys.
 [[nodiscard]] bool quic_slot_keys_wipe_bang(QSlotKeys sk) {
   [[maybe_unused]] const auto _1 = al_if((sk.key_slot > int64_t{0}), [&]() { return secret_slot_wipe_bang(sk.key_slot); }, [&]() { return nullptr; });
@@ -907,6 +929,10 @@ struct TlsChParsed;
     (hp_slot > int64_t{0}) &&
     al_truthy(secret_slot_live_p(hp_slot))) {
     return al_sub(secret_slot_aes128_ecb(hp_slot, sample), int64_t{0}, int64_t{5});
+  } else if ((cipher == cipher_aes_256_gcm()) &&
+    (hp_slot > int64_t{0}) &&
+    al_truthy(secret_slot_live_p(hp_slot))) {
+    return al_sub(secret_slot_aes256_ecb(hp_slot, sample), int64_t{0}, int64_t{5});
   } else if (al_len(hp) == quic_key_len(cipher)) {
     return quic_hp_mask_for(cipher, hp, sample);
   } else {
@@ -914,7 +940,7 @@ struct TlsChParsed;
   }
 }
 
-/// Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes.
+/// Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128/256) or hp bytes.
 [[nodiscard]] std::optional<UnmaskedShort> unmask_short_slot_cipher(int64_t cipher, std::string pkt, int64_t pnoff, int64_t end, int64_t hp_slot, std::string hp, int64_t largest) {
   if ((!((cipher == cipher_aes_128_gcm()) ||
       (cipher == cipher_aes_256_gcm()) ||
@@ -924,6 +950,41 @@ struct TlsChParsed;
     (end > al_len(pkt)) ||
     (!((al_at_c<0>(pkt) & int64_t{128}) == int64_t{0}))) {
     return std::nullopt;
+  } else if ((cipher == cipher_aes_128_gcm()) &&
+    (hp_slot > int64_t{0}) &&
+    al_truthy(secret_slot_live_p(hp_slot))) {
+    const auto m5 = secret_slot_aes128_hp_mask5(hp_slot, pkt, al_fx_add(pnoff, int64_t{4}));
+    const auto b0 = (al_at_c<0>(pkt) ^ (m5 & int64_t{31}));
+    const auto pnlen = al_fx_add((b0 & int64_t{3}), int64_t{1});
+    const auto p0 = (al_at(pkt, pnoff) ^ (al_shr(m5, int64_t{8}) & int64_t{255}));
+    const auto p1 = al_if((pnlen >= int64_t{2}), [&]() { return (al_at(pkt, al_fx_add(pnoff, int64_t{1})) ^ (al_shr(m5, int64_t{16}) & int64_t{255})); }, [&]() { return int64_t{0}; });
+    const auto p2 = al_if((pnlen >= int64_t{3}), [&]() { return (al_at(pkt, al_fx_add(pnoff, int64_t{2})) ^ (al_shr(m5, int64_t{24}) & int64_t{255})); }, [&]() { return int64_t{0}; });
+    const auto p3 = al_if((pnlen >= int64_t{4}), [&]() { return (al_at(pkt, al_fx_add(pnoff, int64_t{3})) ^ (al_shr(m5, int64_t{32}) & int64_t{255})); }, [&]() { return int64_t{0}; });
+    const auto pnraw = [&]() -> AlVal {
+      if (pnlen == int64_t{1}) {
+        return w::b1(p0);
+      } else if (pnlen == int64_t{2}) {
+        return al_cat(w::b1(p0), w::b1(p1));
+      } else if (pnlen == int64_t{3}) {
+        return al_cat(w::b1(p0), w::b1(p1), w::b1(p2));
+      } else {
+        return al_cat(w::b1(p0), w::b1(p1), w::b1(p2), w::b1(p3));
+      }
+    }();
+    const auto pn_be = [&]() -> AlVal {
+      if (pnlen == int64_t{1}) {
+        return p0;
+      } else if (pnlen == int64_t{2}) {
+        return (al_shl(p0, int64_t{8}) | p1);
+      } else if (pnlen == int64_t{3}) {
+        return (al_shl(p0, int64_t{16}) | (al_shl(p1, int64_t{8}) | p2));
+      } else {
+        return (al_shl(p0, int64_t{24}) | (al_shl(p1, int64_t{16}) | (al_shl(p2, int64_t{8}) | p3)));
+      }
+    }();
+    const auto pn = w::pn_decode(largest, pn_be, al_fx_mul(int64_t{8}, pnlen));
+    const auto hdr = al_cat(w::b1(b0), al_sub(pkt, int64_t{1}, pnoff), pnraw);
+    return make_unmaskedshort(pn, hdr, al_fx_add(pnoff, pnlen), b0);
   } else {
     const auto mask = hp_mask_slot_or_bytes(
       cipher,

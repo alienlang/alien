@@ -1367,7 +1367,7 @@ fun xcaTcP(b: Any?): Boolean {
 // value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 // as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 // and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-fun xcaSt(c: XaiCfgMap, st: Any?, idx: Long, b: Long, ix: Long, sc: Long, disp: Long, w: Long, v: Any?): Any? {
+fun xcaSt(c: XaiCfgMap, st: Any?, idx: Long, b: Long, ix: Long, sc: Long, disp: Long, w: Long, v: Any?, vn: Any?): Any? {
     val base = xcbReg(st, b)
     val tco = if (ix < 0L) xcaTcOff(base, disp) else null
     val tcP = (xcaTcP(base) || (ix >= 0L && xcaTcP(xcbReg(st, ix))))
@@ -1378,7 +1378,7 @@ fun xcaSt(c: XaiCfgMap, st: Any?, idx: Long, b: Long, ix: Long, sc: Long, disp: 
             return listOf(xcbTcGsStore(c2, tco, w, v), xcbTcStorePath(st, tco, w, v), 0L, null)
         }
         else -> {
-            val (c2, st2) = xcbStoreSc(c1, st, b, ix, sc, disp, w, v, idx)
+            val (c2, st2) = xcbStoreVnSc(c1, st, b, ix, sc, disp, w, v, vn, idx)
             return listOf(c2, if (tcP != null) xcbDropTc(st2) else st2, 0L, null)
         }
     }
@@ -1474,7 +1474,18 @@ fun xcaStepMem(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             val (c2, st2, ctl, tgt) = xcaLd(c, st, idx, xcaRtKey(rt, vecP), b, ix, sc, disp, w, nth(1L, sh), xcbFresh(idx))
             return listOf(c2, if (jtlbl == null) st2 else xcbMarkJtt(st2, rt, jtlbl), ctl, tgt)
         } else {
-            return xcaSt(c, st, idx, b, ix, sc, disp, w, xcaStVal(st, rt, vecP))
+            return xcaSt(
+                c,
+                st,
+                idx,
+                b,
+                ix,
+                sc,
+                disp,
+                w,
+                xcaStVal(st, rt, vecP),
+                if (vecP != null || rt == 31L) null else xcbVn(st, rt)
+            )
         }
     }
 }
@@ -1558,8 +1569,8 @@ fun xcaStepPair(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                         )
                     } else {
                         val st1 = xcbSet(st, b, nbv)
-                        val (c1, st2, k1, t1) = xcaSt(c, st1, idx, b, -1L, 1L, 0L, 8L, xcaRz(st, r1))
-                        val (c2, st3, k2, t2) = xcaSt(c1, st2, idx, b, -1L, 1L, 8L, 8L, xcaRz(st, r2))
+                        val (c1, st2, k1, t1) = xcaSt(c, st1, idx, b, -1L, 1L, 0L, 8L, xcaRz(st, r1), if (r1 == 31L) null else xcbVn(st, r1))
+                        val (c2, st3, k2, t2) = xcaSt(c1, st2, idx, b, -1L, 1L, 8L, 8L, xcaRz(st, r2), if (r2 == 31L) null else xcbVn(st, r2))
                         return listOf(c2, if (lrSave != null) xcbA64MarkLrSlot(st3) else st3, k2, t2)
                     }
                 }
@@ -1579,8 +1590,30 @@ fun xcaStepPair(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     }
                 }
                 (xavStrStartsWithP(s, "stp")) != null -> {
-                    val (c1, st1, k1, t1) = xcaSt(c, st, idx, b, -1L, 1L, off, w, xcaStVal(st, r1, vecP))
-                    return xcaSt(c1, st1, idx, b, -1L, 1L, off + w, w, xcaStVal(st, r2, vecP))
+                    val (c1, st1, k1, t1) = xcaSt(
+                        c,
+                        st,
+                        idx,
+                        b,
+                        -1L,
+                        1L,
+                        off,
+                        w,
+                        xcaStVal(st, r1, vecP),
+                        if (vecP != null || r1 == 31L) null else xcbVn(st, r1)
+                    )
+                    return xcaSt(
+                        c1,
+                        st1,
+                        idx,
+                        b,
+                        -1L,
+                        1L,
+                        off + w,
+                        w,
+                        xcaStVal(st, r2, vecP),
+                        if (vecP != null || r2 == 31L) null else xcbVn(st, r2)
+                    )
                 }
                 else -> {
                     val (c1, st1) = xcaLdPair(c, st, idx, xcaRtKey(r1, vecP), xcaRtKey(r2, vecP), b, off, w)
@@ -2306,7 +2339,10 @@ fun xcaStepCond(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 }
             }
         }
-        val sg = (!(secret != null) && tb != null && nth(2L, ins) == 63L && (xcbVn(st, nth(1L, ins))) != null)
+        val sg = (!(secret != null) && tb != null && nth(2L, ins) == 63L && !(nth(1L, ins) == 31L))
+        val sgnR = if (sg != null) nth(1L, ins) else -1L
+        val sgnVn = if (sg != null) ((xcbVn(st, sgnR)) != null || xcbFresh(idx) != null) else null
+        val stSg = if (sg != null && (xcbVn(st, sgnR)) == null) xcbSetVn(st, sgnR, v, sgnVn) else st
         val rvn = if (bc != null || tb != null || secret != null) null else xcbVn(st, nth(1L, ins))
         val sp = xcaSp(st)
         val sts = run {
@@ -2315,10 +2351,10 @@ fun xcaStepCond(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                     xcbEdgeStates(st, sp, xcaCc(nth(1L, ins)), fl)
                 }
                 (sg != null && op == "tbnz") -> {
-                    Pair(xcbSgnRefine(st, sp, xcbVn(st, nth(1L, ins))), st)
+                    Pair(xcbSgnRefine(stSg, sp, sgnVn), st)
                 }
                 sg != null -> {
-                    Pair(st, xcbSgnRefine(st, sp, xcbVn(st, nth(1L, ins))))
+                    Pair(st, xcbSgnRefine(stSg, sp, sgnVn))
                 }
                 (op == "cbz" && rvn != null) -> {
                     Pair(st, xcbApplyDiz(st, sp, rvn))

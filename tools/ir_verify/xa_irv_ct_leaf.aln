@@ -351,7 +351,8 @@
        (let ((lo (at ea 1)) (end (fx+ (at ea 2) w)))
          (if (fx> end 0) (cons st "stack store above the entry stack pointer")
            (let* ((exact (fx= lo (at ea 2)))
-                  (is-flag1 (and (fx= pk 6) exact (fx= w 8) (fx= v 14) (fx= (xcl-rv st 84) 0)))
+                  (is-flag1 (and (fx= pk 6) exact (fx= w 8) (fx= v 14) (fx= (xcl-rv st 84) 0)
+                                 (or (not (fx= (xcl-k sp) 5)) (fx> (fx- lo (xcl-splo sp)) 32))))
                   (st1 (xcl-cstore st (xcl-ckey lo) (xcl-ckey (fx- end 1)) lo end v exact))
                   (st2 (xcl-shim-inval-sb-tok st1 lo end)))
              (cons (if is-flag1 (xcl-set st2 84 2) st2) nil)))))
@@ -959,7 +960,8 @@
          (cc (xcl-cc-leaf-tag pol))
          (rv (xcl-rv st 0))
          (open-ok (and (or (fx= pk 5) (fx= pk 6)) (fx> (len pol) 2) (not (null (at pol 2)))
-                       (xav-str-ends-with-p (nth 2 (at pol 2)) "-open")))
+                       (let ((enm (nth 2 (at pol 2))))
+                         (or (xav-str-ends-with-p enm "-open") (xav-str-ends-with-p enm "-open-noclobb")))))
          (cx0 (xcl-ret-base (xcl-mark-exit cx 1) i st))
          (cx1 (cond
                 ((and (or (and (fx>= pk 4) (fx<= pk 6)) (not (null cc))) (fx= rv 15))
@@ -1127,7 +1129,8 @@
 (def xcl-policy ((arch str) (name str))
   (let ((tbl (if (equal arch "aarch64")
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0)
-                 ("rt_aead_aes128_ecb_hw" 1 0 (1 2 3 4 9))
+                 ("rt_aead_aes128_ecb_hw" 1 0 (1 2 3 4 9 14))
+                 ("rt_aead_aes256_ecb_hw" 1 0 (1 2 3 4 5 6 7 8 9 14))
                  ("rt_aead_aes_ecb_hw" 1 0 (1 2 3 4 5 6 7 8 9))
                  ("rt_aead_aes128_cbcmac_hw" 1 0 (1 2 3 4 9))
                  ("rt_aead_aes128_ctr_hw" 1 0 (1 2 3 4 9 13 14))
@@ -1137,11 +1140,12 @@
                  ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)
                  ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0))
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
-                 ("rt_aead_aes_ecb_hw" 1 0) ("rt_aead_aes128_cbcmac_hw" 1 0) ("rt_aead_aes128_ctr_hw" 1 0)
+                 ("rt_aead_aes256_ecb_hw" 1 0) ("rt_aead_aes_ecb_hw" 1 0) ("rt_aead_aes128_cbcmac_hw" 1 0) ("rt_aead_aes128_ctr_hw" 1 0)
                  ("rt_aead_chacha20_block_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-blk)
                  ("rt_aead_chacha20_xor_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-xor)
-                 ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1)
-                 ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
+                 ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1)
+                 ("rt_aead_aes128_gcm_fast_hw" 1 1) ("rt_aead_aes256_gcm_fast_hw" 1 1)
+                 ("rt_aead_chacha20_avx2" 1 1) ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
                  ("rt_argon2_fill_block_avx512" 2 0) ("rt_argon2_fill_block_avx2" 2 0)
                  ("rt_sha512_blocks_hw" 2 0) ("rt_sha512_blocks_avx512" 2 0) ("rt_keccak1x_hw" 2 0)
                  ("rt_keccak1x_avx512" 2 0) ("rt_keccak1x_absorb_avx512" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4)
@@ -1168,16 +1172,17 @@
 (def xcl-known-leaves ((arch str))
   (xav-append-fast
     (if (equal arch "aarch64")
-      '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw"
+      '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw"
         "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
         "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw" "rt_aead_aes128_gcm_hw"
         "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_sha256_blocks_shani"
         "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64")
       (xav-append-fast
-        '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw"
+        '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw"
           "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
           "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw" "rt_aead_aes128_gcm_hw"
-          "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+          "rt_aead_aes256_gcm_hw" "rt_aead_aes128_gcm_fast_hw" "rt_aead_aes256_gcm_fast_hw"
+          "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
           "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
           "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512" "rt_keccak1x_hw" "rt_keccak1x_avx512"
           "rt_keccak1x_absorb_avx512" "rt_keccak4x_hw"

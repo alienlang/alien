@@ -1614,25 +1614,7 @@ function xaCompRtLiveW1dSubs(visited: unknown, acc: unknown, em: unknown): unkno
       ? xaCompRtLiveFromForms(xaAirRtW1dHtmlData(), null, visited, null, acc, em)
       : cons(acc, em)
   );
-  const s1 = xaCompRtLiveFromForms((() => {
-    const da0 = cons([sym("data"), "rt_d_aead_hw_flags", "raw", [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]], null);
-    const ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|";
-    const da1 = xaAirRtParseStrDataRev(ds1, 0n, al_len(ds1), da0);
-    const da2 = cons([sym("data"), "rt_d_sha_hw_probed", "raw", [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]], da1);
-    const ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|";
-    const __th_1 = da2;
-    const __th_2 = xaAirRtParseStrDataRev(ds3, 0n, al_len(ds3), __th_1);
-    const __th_3 = cons(
-      [
-        sym("data"),
-        "rt_d_aes_rcon",
-        "raw",
-        [1n, 2n, 4n, 8n, 16n, 32n, 64n, 128n, 27n, 54n, 0n, 0n, 0n, 0n, 0n, 0n]
-      ],
-      __th_2
-    );
-    return reverse(__th_3);
-  })(), null, visited, null, head(s0), tail(s0));
+  const s1 = xaCompRtLiveFromForms(xaAirRtW1dAeadBaseData(), null, visited, null, head(s0), tail(s0));
   const s2 = (
     (visited.has("rt_d_keccak_rc") ||
       visited.has("rt_d_keccak_bad") ||
@@ -1681,7 +1663,8 @@ function xaCompRtLiveW1dSubs(visited: unknown, acc: unknown, em: unknown): unkno
       visited.has("rt_d_cc_bad_key") ||
       visited.has("rt_d_cc_bad_nonce") ||
       visited.has("rt_d_cc_bad_ctr") ||
-      visited.has("rt_d_cc_ctr_ovf"))
+      visited.has("rt_d_cc_ctr_ovf") ||
+      visited.has("rt_d_hkdf_bad_arg"))
       ? xaCompRtLiveFromForms(xaAirRtW1dHmacData(), null, visited, null, head(s7), tail(s7))
       : s7
   );
@@ -1701,17 +1684,7 @@ function xaCompRtLiveW1dSubs(visited: unknown, acc: unknown, em: unknown): unkno
 // local
 function xaCompRtLiveW1d(visited: unknown, acc: unknown, em: unknown): unknown {
   const s0 = xaCompRtLiveW1dRaws(visited, acc, em);
-  const s1 = xaCompRtLiveFromForms((() => {
-    const ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|";
-    const da0 = xaAirRtParseStrDataRev(ds0, 0n, al_len(ds0), null);
-    const da1 = cons([sym("data"), "rt_d_fmt_bar", "string", "|"], da0);
-    const ds2 = "rt_d_fmt_esc_nl\t\\n|";
-    const da2 = xaAirRtParseStrDataRev(ds2, 0n, al_len(ds2), da1);
-    const da3 = cons([sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"], da2);
-    const ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|";
-    const da4 = xaAirRtParseStrDataRev(ds4, 0n, al_len(ds4), da3);
-    return reverse(da4);
-  })(), null, visited, null, head(s0), tail(s0));
+  const s1 = xaCompRtLiveFromForms(xaAirRtW1dMsgData(), null, visited, null, head(s0), tail(s0));
   return xaCompRtLiveW1dSubs(visited, head(s1), tail(s1));
 }
 

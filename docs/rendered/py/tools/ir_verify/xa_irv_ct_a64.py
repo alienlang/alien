@@ -1016,7 +1016,7 @@ def xca_tc_p(b) -> bool:
 # value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 # as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 # and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, sc: int, disp: int, w: int, v):
+def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, sc: int, disp: int, w: int, v, vn):
     base = xcb_reg(st, b)
     tco = (xca_tc_off(base, disp) if (ix < 0) else None)
     tc_p = al_or(xca_tc_p(base), lambda: (xca_tc_p(xcb_reg(st, ix)) if (ix >= 0) else None))
@@ -1025,7 +1025,7 @@ def xca_st(c: XaiCfgMap, st, idx: int, b: int, ix: int, sc: int, disp: int, w: i
         c2 = xcb_addr_check(c1, st, b, ix, idx)
         return (xcb_tc_gs_store(c2, tco, w, v), xcb_tc_store_path(st, tco, w, v), 0, None)
     else:
-        c2, st2 = xcb_store_sc(c1, st, b, ix, sc, disp, w, v, idx)
+        c2, st2 = xcb_store_vn_sc(c1, st, b, ix, sc, disp, w, v, vn, idx)
         return (c2, (xcb_drop_tc(st2) if al_truthy(tc_p) else st2), 0, None)
 
 # True when single-register AArch64 memory mnemonic string s is a register-offset form (ldr-r* / str-r*).
@@ -1110,7 +1110,7 @@ def xca_step_mem(c: XaiCfgMap, st, ins, idx: int):
             c2, st2, ctl, tgt = xca_ld(c, st, idx, xca_rt_key(rt, vec_p), b, ix, sc, disp, w, nth(1, sh), xcb_fresh(idx))
             return (c2, (st2 if (jtlbl is None) else xcb_mark_jtt(st2, rt, jtlbl)), ctl, tgt)
         else:
-            return xca_st(c, st, idx, b, ix, sc, disp, w, xca_st_val(st, rt, vec_p))
+            return xca_st(c, st, idx, b, ix, sc, disp, w, xca_st_val(st, rt, vec_p), (None if (al_truthy(vec_p) or al_num_eq(rt, 31)) else xcb_vn(st, rt)))
 
 # Register pairs: ldp/stp with signed imm7 (-64..63) scaled by register size, stp-pre / ldp-post with writeback.
 def xca_step_pair(c: XaiCfgMap, st, ins, idx: int):
@@ -1163,8 +1163,8 @@ def xca_step_pair(c: XaiCfgMap, st, ins, idx: int):
                 return (xct_viol(c, (xcb_where(c, idx) + ": stp-pre stack offset overflow (fail closed)")), xcb_drop_sv(st), 3, None)
             else:
                 st1 = xcb_set(st, b, nbv)
-                c1, st2, k1, t1 = xca_st(c, st1, idx, b, -1, 1, 0, 8, xca_rz(st, r1))
-                c2, st3, k2, t2 = xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2))
+                c1, st2, k1, t1 = xca_st(c, st1, idx, b, -1, 1, 0, 8, xca_rz(st, r1), (None if al_num_eq(r1, 31) else xcb_vn(st, r1)))
+                c2, st3, k2, t2 = xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2), (None if al_num_eq(r2, 31) else xcb_vn(st, r2)))
                 return (c2, (xcb_a64_mark_lr_slot(st3) if al_truthy(lr_save) else st3), k2, t2)
         elif al_eq(op, sym("ldp-post")):
             c1, st1 = xca_ld_pair(c, st, idx, r1, r2, b, 0, 8)
@@ -1175,8 +1175,8 @@ def xca_step_pair(c: XaiCfgMap, st, ins, idx: int):
             else:
                 return (c1, xcb_set(st1, b, nbv), 0, None)
         elif al_truthy(xav_str_starts_with_p(s, "stp")):
-            c1, st1, k1, t1 = xca_st(c, st, idx, b, -1, 1, off, w, xca_st_val(st, r1, vec_p))
-            return xca_st(c1, st1, idx, b, -1, 1, al_wrap((off + w)), w, xca_st_val(st, r2, vec_p))
+            c1, st1, k1, t1 = xca_st(c, st, idx, b, -1, 1, off, w, xca_st_val(st, r1, vec_p), (None if (al_truthy(vec_p) or al_num_eq(r1, 31)) else xcb_vn(st, r1)))
+            return xca_st(c1, st1, idx, b, -1, 1, al_wrap((off + w)), w, xca_st_val(st, r2, vec_p), (None if (al_truthy(vec_p) or al_num_eq(r2, 31)) else xcb_vn(st, r2)))
         else:
             c1, st1 = xca_ld_pair(c, st, idx, xca_rt_key(r1, vec_p), xca_rt_key(r2, vec_p), b, off, w)
             return (c1, st1, 0, None)
@@ -1741,16 +1741,19 @@ def xca_step_cond(c: XaiCfgMap, st, ins, idx: int):
         )))
         sg = (
             (
-                (al_bool(al_num_eq(nth(2, ins), 63)) and al_bool((not (xcb_vn(st, nth(1, ins)) is None))))
+                (al_bool(al_num_eq(nth(2, ins), 63)) and al_bool((not al_num_eq(nth(1, ins), 31))))
                 if al_truthy(tb)
                 else None
             )
             if (not al_truthy(secret))
             else None
         )
+        sgn_r = (nth(1, ins) if al_truthy(sg) else -1)
+        sgn_vn = (al_or(xcb_vn(st, sgn_r), lambda: xcb_fresh(idx)) if al_truthy(sg) else None)
+        st_sg = (xcb_set_vn(st, sgn_r, v, sgn_vn) if (al_truthy(sg) and (xcb_vn(st, sgn_r) is None)) else st)
         rvn = (None if (al_truthy(bc) or al_truthy(tb) or al_truthy(secret)) else xcb_vn(st, nth(1, ins)))
         sp = xca_sp(st)
-        sts = (xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else (cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) if (al_truthy(sg) and al_eq(op, sym("tbnz"))) else (cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) if al_truthy(sg) else (cons(st, xcb_apply_diz(st, sp, rvn)) if (al_eq(op, sym("cbz")) and (not (rvn is None))) else (cons(xcb_apply_diz(st, sp, rvn), st) if (al_eq(op, sym("cbnz")) and (not (rvn is None))) else cons(st, st))))))
+        sts = (xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) if al_truthy(bc) else (cons(xcb_sgn_refine(st_sg, sp, sgn_vn), st) if (al_truthy(sg) and al_eq(op, sym("tbnz"))) else (cons(st, xcb_sgn_refine(st_sg, sp, sgn_vn)) if al_truthy(sg) else (cons(st, xcb_apply_diz(st, sp, rvn)) if (al_eq(op, sym("cbz")) and (not (rvn is None))) else (cons(xcb_apply_diz(st, sp, rvn), st) if (al_eq(op, sym("cbnz")) and (not (rvn is None))) else cons(st, st))))))
         return xca_cond_out(c1, sts, idx, dec, tgt)
 
 # Unconditional and indirect transfers: b (local or tail), ret (balanced sp), br through a public register to every

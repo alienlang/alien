@@ -979,7 +979,7 @@ function xaAirIpaSvnmLocalInstsOkP(insts, i, n, mvM, rtM) {
           ? al_str(xaAirVOpArg1(head(args)))
           : ""
       );
-      if (((!(al_equal(rtn, ""))) && (al_truthy(xaBeX64PeepRtSvP(rtn)) || rtM.has(rtn)))) {
+      if (((!(al_equal(rtn, ""))) && al_truthy(xaAirIpaSvnmX64RtOkP(rtn, rtM)))) {
         return xaAirIpaSvnmLocalInstsOkP(insts, al_wrap((i + 1n)), n, mvM, rtM);
       } else {
         return null;

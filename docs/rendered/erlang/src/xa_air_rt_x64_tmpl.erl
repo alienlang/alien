@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 66 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 67 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_link_at/3, xa_air_m4b_tmpl_read_fpre/4, xa_air_m4b_tmpl_shard/6, xa_air_m4b_tmpl_index_loop/7, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_fpre_table/1, xa_air_m4b_tmpl_fpre_only/2, xa_air_m4b_tmpl_fpre_p/2, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_kind/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_rt_align_pad/3, xa_air_m4b_tmpl_align_ak/3, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_tok_end_nl/2, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_start_deps/3, xa_air_m4b_tmpl_link_aliases/5, xa_air_m4b_tmpl_link_info/4, xa_air_m4b_tmpl_standalone_link_info_alts/2, xa_air_m4b_tmpl_standalone_link_info/2, xa_air_m4b_standalone_jit_stubs/3, xa_air_m4b_tmpl_err_roots/2, xa_air_m4b_tmpl_reach/6, xa_air_m4b_tmpl_kept/4, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/4]).
 
@@ -606,21 +606,59 @@ xa_air_m4b_tmpl_data_ins(Lut, S, I, J, Dict, Labels) ->
         end
     end.
 
+%% Emit consecutive 8-byte little-endian signed i64 words from raw byte string `b[p..n)` as `(46 v)` data items.
+% local
+xa_air_m4b_tmpl_emit_qs(B, P, N, Mod) ->
+    case (P >= N) of
+        true -> Mod;
+        false ->
+            Lo = (al_at(B, P) + (256 * (al_at(B, al_wrap((P + 1))) + (256 * (al_at(B, al_wrap((P + 2))) + (256 * al_at(B, al_wrap((P + 3))))))))),
+            B7 = al_at(B, al_wrap((P + 7))),
+            Hi = (al_at(B, al_wrap((P + 4))) + (256 * (al_at(B, al_wrap((P + 5))) + (256 * (al_at(B, al_wrap((P + 6))) + (256 * case (B7 >= 128) of
+    true -> al_wrap((B7 - 256));
+    false -> B7
+end)))))),
+            xa_air_m4b_tmpl_emit_qs(
+                B,
+                al_wrap((P + 8)),
+                N,
+                xa_cmod_emit_data([46, (Lo + (Hi * 4294967296))], Mod)
+            )
+    end.
+
 %% Append a record's static data items to the module in order, as the live compile does. Returns (i . mod).
 xa_air_m4b_tmpl_data(Lut, S, I, End, Dict, Labels, Mod) ->
     case ((I >= End) orelse (not (al_at(S, I) =:= 46))) of
         true -> al_cons(I, Mod);
         false ->
             J = xa_air_m4b_tmpl_tok_end(S, I, End),
-            xa_air_m4b_tmpl_data(
-                Lut,
-                S,
-                al_wrap((J + 1)),
-                End,
-                Dict,
-                Labels,
-                xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(Lut, S, I, J, Dict, Labels), Mod)
-            )
+            case ((al_wrap((I + 1)) < J) andalso (al_at(S, al_wrap((I + 1))) =:= 81)) of
+                true ->
+                    B = xa_air_m4b_tmpl_bytes(Lut, S, al_wrap((I + 2)), J),
+                    case (not ((al_len(B) band 7) =:= 0)) of
+                        true -> xa_air_m4b_tmpl_corrupt();
+                        false ->
+                            xa_air_m4b_tmpl_data(
+                                Lut,
+                                S,
+                                al_wrap((J + 1)),
+                                End,
+                                Dict,
+                                Labels,
+                                xa_air_m4b_tmpl_emit_qs(B, 0, al_len(B), Mod)
+                            )
+                    end;
+                false ->
+                    xa_air_m4b_tmpl_data(
+                        Lut,
+                        S,
+                        al_wrap((J + 1)),
+                        End,
+                        Dict,
+                        Labels,
+                        xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(Lut, S, I, J, Dict, Labels), Mod)
+                    )
+            end
     end.
 
 %% Locate the end of the optional dependency token at record offset i.

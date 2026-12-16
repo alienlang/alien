@@ -786,7 +786,7 @@ def xa_air_ipa_svnm_local_insts_ok_p(insts, i: int, n: int, mv_m, rt_m) -> bool:
                 if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
                 else ""
             )
-            if ((not al_equal(rtn, "")) and (al_truthy(xa_be_x64_peep_rt_sv_p(rtn)) or (rtn in rt_m))):
+            if ((not al_equal(rtn, "")) and al_truthy(xa_air_ipa_svnm_x64_rt_ok_p(rtn, rt_m))):
                 return xa_air_ipa_svnm_local_insts_ok_p(insts, al_wrap((i + 1)), n, mv_m, rt_m)
             else:
                 return None

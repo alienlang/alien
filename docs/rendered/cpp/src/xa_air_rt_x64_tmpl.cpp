@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 67 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1068,21 +1068,56 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
+/// Emit consecutive 8-byte little-endian signed i64 words from raw byte string `b[p..n)` as `(46 v)` data items.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tmpl_emit_qs(auto b, auto p, auto n, auto mod) {
+  if (p >= n) {
+    return mod;
+  } else {
+    const auto lo = (al_at(b, p) + (int64_t{256} * (al_at(b, al_fx_add(p, int64_t{1})) + (int64_t{256} * (al_at(b, al_fx_add(p, int64_t{2})) + (int64_t{256} * al_at(b, al_fx_add(p, int64_t{3}))))))));
+    const auto b7 = al_at(b, al_fx_add(p, int64_t{7}));
+    const auto hi = (al_at(b, al_fx_add(p, int64_t{4})) + (int64_t{256} * (al_at(b, al_fx_add(p, int64_t{5})) + (int64_t{256} * (al_at(b, al_fx_add(p, int64_t{6})) + (int64_t{256} * al_if((b7 >= int64_t{128}), [&]() { return al_fx_sub(b7, int64_t{256}); }, [&]() { return b7; })))))));
+    return xa_air_m4b_tmpl_emit_qs(
+      b,
+      al_fx_add(p, int64_t{8}),
+      n,
+      xa_cmod_emit_data(al_list(int64_t{46}, (lo + (hi * int64_t{4294967296LL}))), mod)
+    );
+  }
+}
+
 /// Append a record's static data items to the module in order, as the live compile does. Returns (i . mod).
 [[nodiscard]] AlVal xa_air_m4b_tmpl_data(auto lut, auto s, auto i, auto end, auto dict, auto labels, auto mod) {
   if ((i >= end) || (!(al_at(s, i) == int64_t{46}))) {
     return al_cons(i, mod);
   } else {
     const auto j = xa_air_m4b_tmpl_tok_end(s, i, end);
-    return xa_air_m4b_tmpl_data(
-      lut,
-      s,
-      al_fx_add(j, int64_t{1}),
-      end,
-      dict,
-      labels,
-      xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict, labels), mod)
-    );
+    if ((al_fx_add(i, int64_t{1}) < j) && (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{81})) {
+      const auto b = xa_air_m4b_tmpl_bytes(lut, s, al_fx_add(i, int64_t{2}), j);
+      if (!((al_len(b) & int64_t{7}) == int64_t{0})) {
+        return xa_air_m4b_tmpl_corrupt();
+      } else {
+        return xa_air_m4b_tmpl_data(
+          lut,
+          s,
+          al_fx_add(j, int64_t{1}),
+          end,
+          dict,
+          labels,
+          xa_air_m4b_tmpl_emit_qs(b, int64_t{0}, al_len(b), mod)
+        );
+      }
+    } else {
+      return xa_air_m4b_tmpl_data(
+        lut,
+        s,
+        al_fx_add(j, int64_t{1}),
+        end,
+        dict,
+        labels,
+        xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict, labels), mod)
+      );
+    }
   }
 }
 

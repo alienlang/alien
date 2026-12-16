@@ -2616,11 +2616,7 @@ private func xaAirM4bTailCallees(_ stk: Any?, _ m: Any?) -> Any? {
 /// True when `nm` is a verified non-closure builtin/inline primitive safe in tail position (never an indirect jump).
 private func xaAirM4bSafeTailBiP(_ nm: String, _ rtM: Any?) -> Bool {
     let bi = xaAirLRtBuiltin(nm)
-    return ((pairp(bi) &&
-            ({
-                let rtn = nth(2, bi)
-                return (xaBeX64PeepRtSvP(rtn) != nil || (rtM.index(forKey: rtn) != nil))
-            }()) != nil) ||
+    return ((pairp(bi) && (xaAirIpaSvnmX64RtOkP(nth(2, bi), rtM)) != nil) ||
         (xaSetHas(
             nm,
             " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "

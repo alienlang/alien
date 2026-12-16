@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -822,6 +822,122 @@ function xavAmirRtAcrAllowP(lbl: string): boolean {
   return al_bool((xavAmirRtArityAcr(lbl) >= 0n));
 }
 
+/** Exact allowlist of the 38 public boxed `rt_ffi_zc_*` zero-copy crypto wrappers (excludes internal helpers). */
+export function xavRtFfiZcPublicP(nm: string): boolean {
+  return (
+    al_equal(nm, "rt_ffi_zc_sha256") ||
+    (
+      al_equal(nm, "rt_ffi_zc_hmac_sha256") ||
+      (
+        al_equal(nm, "rt_ffi_zc_hmac_sha256_trunc") ||
+        (
+          al_equal(nm, "rt_ffi_zc_aes128_ecb_block") ||
+          (
+            al_equal(nm, "rt_ffi_zc_aes256_ecb_block") ||
+            (
+              al_equal(nm, "rt_ffi_zc_chacha20_block") ||
+              (
+                al_equal(nm, "rt_ffi_zc_chacha20_hp_mask") ||
+                (
+                  al_equal(nm, "rt_ffi_zc_chacha20_xor") ||
+                  (
+                    al_equal(nm, "rt_ffi_zc_aes128_gcm_seal") ||
+                    (
+                      al_equal(nm, "rt_ffi_zc_aes128_gcm_open") ||
+                      (
+                        al_equal(nm, "rt_ffi_zc_aes128_gcm_open_noclobb") ||
+                        (
+                          al_equal(nm, "rt_ffi_zc_aes256_gcm_seal") ||
+                          (
+                            al_equal(nm, "rt_ffi_zc_aes256_gcm_open") ||
+                            (
+                              al_equal(nm, "rt_ffi_zc_aes256_gcm_open_noclobb") ||
+                              (
+                                al_equal(nm, "rt_ffi_zc_chacha20_poly1305_seal") ||
+                                (
+                                  al_equal(nm, "rt_ffi_zc_chacha20_poly1305_open") ||
+                                  (
+                                    al_equal(nm, "rt_ffi_zc_chacha20_poly1305_open_noclobb") ||
+                                    (
+                                      al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_init") ||
+                                      (
+                                        al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") ||
+                                        (
+                                          al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_hp_mask") ||
+                                          (
+                                            al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_wipe") ||
+                                            (
+                                              al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_init") ||
+                                              (
+                                                al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") ||
+                                                (
+                                                  al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_hp_mask") ||
+                                                  (
+                                                    al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_wipe") ||
+                                                    (
+                                                      al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_init") ||
+                                                      (
+                                                        al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_seal") ||
+                                                        (
+                                                          al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_open") ||
+                                                          (
+                                                            al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_open_noclobb") ||
+                                                            (
+                                                              al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_wipe") ||
+                                                              (
+                                                                al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_init") ||
+                                                                (
+                                                                  al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_seal") ||
+                                                                  (
+                                                                    al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_open") ||
+                                                                    (
+                                                                      al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_open_noclobb") ||
+                                                                      (
+                                                                        al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_wipe") ||
+                                                                        (
+                                                                          al_equal(nm, "rt_ffi_zc_hkdf_sha256_extract") ||
+                                                                          (
+                                                                            al_equal(nm, "rt_ffi_zc_hkdf_sha256_expand") ||
+                                                                            al_equal(nm, "rt_ffi_zc_hkdf_sha256_expand_label")
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /**
  * Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
  * src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
@@ -1088,37 +1204,7 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
       }
       case 122n:
       {
-        return (
-          al_equal(lbl, "rt_ffi_zeroize") ||
-          (
-            al_equal(lbl, "rt_ffi_zc_aes128_gcm_seal") ||
-            (
-              al_equal(lbl, "rt_ffi_zc_aes128_gcm_open") ||
-              (
-                al_equal(lbl, "rt_ffi_zc_aes256_gcm_seal") ||
-                (
-                  al_equal(lbl, "rt_ffi_zc_aes256_gcm_open") ||
-                  (
-                    al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_seal") ||
-                    (
-                      al_equal(lbl, "rt_ffi_zc_chacha20_poly1305_open") ||
-                      (
-                        al_equal(lbl, "rt_ffi_zc_sha256") ||
-                        (
-                          al_equal(lbl, "rt_ffi_zc_hmac_sha256") ||
-                          (
-                            al_equal(lbl, "rt_ffi_zc_chacha20_block") ||
-                            (al_equal(lbl, "rt_ffi_zc_chacha20_hp_mask") || al_equal(lbl, "rt_ffi_zc_chacha20_xor"))
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        );
+        return (al_equal(lbl, "rt_ffi_zeroize") ? true : xavRtFfiZcPublicP(lbl));
       }
       default:
       {
@@ -1704,6 +1790,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_aes128_cbc_mac") ||
         al_equal(nm, "rt_b_bytes_aes128_ctr32be") ||
         al_equal(nm, "rt_b_bytes_chacha20_block") ||
+        al_equal(nm, "rt_b_bytes_hkdf_sha256_expand") ||
         al_equal(nm, "rt_b_bytes_modexp_ct"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_bytes_find_byte_in") ||
@@ -1725,7 +1812,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
         al_equal(nm, "rt_b_bytes_keccak_xof4x") ||
-        al_equal(nm, "rt_b_bytes_sha256_slice"))) {
+        al_equal(nm, "rt_b_bytes_sha256_slice") ||
+        al_equal(nm, "rt_b_bytes_hkdf_sha256_expand_label"))) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_bytes_blake2b_param") || al_equal(nm, "rt_b_bytes_sha256_from_midstate"))) {
         return 5n;
@@ -2066,7 +2154,9 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         return 5n;
       } else if ((al_equal(nm, "rt_b_sys_fd_write_bytes") ||
         al_equal(nm, "rt_b_secret_slot_hkdf_expand") ||
-        al_equal(nm, "rt_b_secret_slot_tls13_open"))) {
+        al_equal(nm, "rt_b_secret_slot_tls13_open") ||
+        al_equal(nm, "rt_b_secret_slot_aes128_ecb_into") ||
+        al_equal(nm, "rt_b_secret_slot_aes256_ecb_into"))) {
         return 4n;
       } else if (al_equal(nm, "rt_b_strbuf_push_slice")) {
         return 4n;
@@ -2081,7 +2171,9 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_strbuf_push_backref") ||
         al_equal(nm, "rt_b_secret_slot_hmac_into") ||
         al_equal(nm, "rt_b_secret_slot_hkdf_iv12") ||
-        al_equal(nm, "rt_b_secret_slot_slice"))) {
+        al_equal(nm, "rt_b_secret_slot_slice") ||
+        al_equal(nm, "rt_b_secret_slot_aes128_ecb_u64") ||
+        al_equal(nm, "rt_b_secret_slot_aes128_hp_mask5"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_string_ref") ||
         al_equal(nm, "rt_b_string_join") ||
@@ -2094,6 +2186,7 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_slice_eq") ||
         al_equal(nm, "rt_b_str_eq") ||
         al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
+        al_equal(nm, "rt_b_secret_slot_aes256_ecb") ||
         al_equal(nm, "rt_b_secret_slot_ct_eq") ||
         al_equal(nm, "rt_b_secret_slot_concat") ||
         al_equal(nm, "rt_b_secret_slot_from_ffi") ||
@@ -2494,18 +2587,24 @@ function xavAmirRtArityFfi(nm: string): bigint {
       {
         if (al_equal(nm, "rt_ffi_zeroize")) {
           return 2n;
+        } else if ((al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_wipe") ||
+          al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_wipe") ||
+          al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_wipe") ||
+          al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_wipe"))) {
+          return 1n;
+        } else if ((al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_init") ||
+          al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_init") ||
+          al_equal(nm, "rt_ffi_zc_aes128_gcm_ctx_init") ||
+          al_equal(nm, "rt_ffi_zc_aes256_gcm_ctx_init"))) {
+          return 3n;
         } else if (al_equal(nm, "rt_ffi_zc_sha256")) {
           return 4n;
-        } else if ((al_equal(nm, "rt_ffi_zc_hmac_sha256") ||
-          al_equal(nm, "rt_ffi_zc_chacha20_block") ||
-          al_equal(nm, "rt_ffi_zc_chacha20_hp_mask") ||
-          al_equal(nm, "rt_ffi_zc_chacha20_xor") ||
-          al_equal(nm, "rt_ffi_zc_aes128_gcm_seal") ||
-          al_equal(nm, "rt_ffi_zc_aes128_gcm_open") ||
-          al_equal(nm, "rt_ffi_zc_aes256_gcm_seal") ||
-          al_equal(nm, "rt_ffi_zc_aes256_gcm_open") ||
-          al_equal(nm, "rt_ffi_zc_chacha20_poly1305_seal") ||
-          al_equal(nm, "rt_ffi_zc_chacha20_poly1305_open"))) {
+        } else if ((al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") ||
+          al_equal(nm, "rt_ffi_zc_aes128_ecb_ctx_hp_mask") ||
+          al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") ||
+          al_equal(nm, "rt_ffi_zc_aes256_ecb_ctx_hp_mask"))) {
+          return 5n;
+        } else if (al_truthy(xavRtFfiZcPublicP(nm))) {
           return 6n;
         } else {
           return -1n;

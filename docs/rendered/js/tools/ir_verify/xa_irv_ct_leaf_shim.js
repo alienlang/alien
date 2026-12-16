@@ -65,13 +65,25 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs). */
+/** Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs). */
 function xclShimOps() {
   return [
     ["alien_aes128_gcm_seal", "rt_zc_aes128_gcm_seal_ctx", "crypto_cabi/alien-aes128-gcm-seal", 12n],
     ["alien_aes128_gcm_open", "rt_zc_aes128_gcm_open_ctx", "crypto_cabi/alien-aes128-gcm-open", 12n],
+    [
+      "alien_aes128_gcm_open_noclobb",
+      "rt_zc_aes128_gcm_open_noclobb_ctx",
+      "crypto_cabi/alien-aes128-gcm-open-noclobb",
+      12n
+    ],
     ["alien_aes256_gcm_seal", "rt_zc_aes256_gcm_seal_ctx", "crypto_cabi/alien-aes256-gcm-seal", 12n],
     ["alien_aes256_gcm_open", "rt_zc_aes256_gcm_open_ctx", "crypto_cabi/alien-aes256-gcm-open", 12n],
+    [
+      "alien_aes256_gcm_open_noclobb",
+      "rt_zc_aes256_gcm_open_noclobb_ctx",
+      "crypto_cabi/alien-aes256-gcm-open-noclobb",
+      12n
+    ],
     [
       "alien_chacha20_poly1305_seal",
       "rt_zc_chacha20_poly1305_seal_ctx",
@@ -84,11 +96,151 @@ function xclShimOps() {
       "crypto_cabi/alien-chacha20-poly1305-open",
       12n
     ],
+    [
+      "alien_chacha20_poly1305_open_noclobb",
+      "rt_zc_chacha20_poly1305_open_noclobb_ctx",
+      "crypto_cabi/alien-chacha20-poly1305-open-noclobb",
+      12n
+    ],
     ["alien_sha256", "rt_zc_sha256_raw", "crypto_cabi/alien-sha256", 4n],
     ["alien_hmac_sha256", "rt_zc_hmac_sha256_raw", "crypto_cabi/alien-hmac-sha256", 6n],
+    [
+      "alien_hmac_sha256_trunc",
+      "rt_zc_hmac_sha256_trunc_raw",
+      "crypto_cabi/alien-hmac-sha256-trunc",
+      6n
+    ],
+    ["alien_aes128_ecb_block", "rt_zc_aes128_ecb_block_raw", "crypto_cabi/alien-aes128-ecb-block", 6n],
+    ["alien_aes256_ecb_block", "rt_zc_aes256_ecb_block_raw", "crypto_cabi/alien-aes256-ecb-block", 6n],
     ["alien_chacha20_block", "rt_zc_chacha20_block_raw", "crypto_cabi/alien-chacha20-block", 7n],
     ["alien_chacha20_hp_mask", "rt_zc_chacha20_hp_mask_raw", "crypto_cabi/alien-chacha20-hp-mask", 6n],
-    ["alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9n]
+    ["alien_chacha20_xor", "rt_zc_chacha20_xor_raw", "crypto_cabi/alien-chacha20-xor", 9n],
+    [
+      "alien_aes128_ecb_ctx_init",
+      "rt_zc_aes128_ecb_ctx_init",
+      "crypto_cabi/alien-aes128-ecb-ctx-init",
+      3n
+    ],
+    [
+      "alien_aes128_ecb_ctx_encrypt_block",
+      "rt_zc_aes128_ecb_ctx_encrypt_block",
+      "crypto_cabi/alien-aes128-ecb-ctx-encrypt-block",
+      5n
+    ],
+    [
+      "alien_aes128_ecb_ctx_hp_mask",
+      "rt_zc_aes128_ecb_ctx_hp_mask",
+      "crypto_cabi/alien-aes128-ecb-ctx-hp-mask",
+      5n
+    ],
+    [
+      "alien_aes128_ecb_ctx_wipe",
+      "rt_zc_aes128_ecb_ctx_wipe",
+      "crypto_cabi/alien-aes128-ecb-ctx-wipe",
+      1n
+    ],
+    [
+      "alien_aes256_ecb_ctx_init",
+      "rt_zc_aes256_ecb_ctx_init",
+      "crypto_cabi/alien-aes256-ecb-ctx-init",
+      3n
+    ],
+    [
+      "alien_aes256_ecb_ctx_encrypt_block",
+      "rt_zc_aes256_ecb_ctx_encrypt_block",
+      "crypto_cabi/alien-aes256-ecb-ctx-encrypt-block",
+      5n
+    ],
+    [
+      "alien_aes256_ecb_ctx_hp_mask",
+      "rt_zc_aes256_ecb_ctx_hp_mask",
+      "crypto_cabi/alien-aes256-ecb-ctx-hp-mask",
+      5n
+    ],
+    [
+      "alien_aes256_ecb_ctx_wipe",
+      "rt_zc_aes256_ecb_ctx_wipe",
+      "crypto_cabi/alien-aes256-ecb-ctx-wipe",
+      1n
+    ],
+    [
+      "alien_aes128_gcm_ctx_init",
+      "rt_zc_aes128_gcm_ctx_init",
+      "crypto_cabi/alien-aes128-gcm-ctx-init",
+      3n
+    ],
+    [
+      "alien_aes128_gcm_ctx_seal",
+      "rt_zc_aes128_gcm_ctx_seal_ctx",
+      "crypto_cabi/alien-aes128-gcm-ctx-seal",
+      11n
+    ],
+    [
+      "alien_aes128_gcm_ctx_open",
+      "rt_zc_aes128_gcm_ctx_open_ctx",
+      "crypto_cabi/alien-aes128-gcm-ctx-open",
+      11n
+    ],
+    [
+      "alien_aes128_gcm_ctx_open_noclobb",
+      "rt_zc_aes128_gcm_ctx_open_noclobb_ctx",
+      "crypto_cabi/alien-aes128-gcm-ctx-open-noclobb",
+      11n
+    ],
+    [
+      "alien_aes128_gcm_ctx_wipe",
+      "rt_zc_aes128_gcm_ctx_wipe",
+      "crypto_cabi/alien-aes128-gcm-ctx-wipe",
+      1n
+    ],
+    [
+      "alien_aes256_gcm_ctx_init",
+      "rt_zc_aes256_gcm_ctx_init",
+      "crypto_cabi/alien-aes256-gcm-ctx-init",
+      3n
+    ],
+    [
+      "alien_aes256_gcm_ctx_seal",
+      "rt_zc_aes256_gcm_ctx_seal_ctx",
+      "crypto_cabi/alien-aes256-gcm-ctx-seal",
+      11n
+    ],
+    [
+      "alien_aes256_gcm_ctx_open",
+      "rt_zc_aes256_gcm_ctx_open_ctx",
+      "crypto_cabi/alien-aes256-gcm-ctx-open",
+      11n
+    ],
+    [
+      "alien_aes256_gcm_ctx_open_noclobb",
+      "rt_zc_aes256_gcm_ctx_open_noclobb_ctx",
+      "crypto_cabi/alien-aes256-gcm-ctx-open-noclobb",
+      11n
+    ],
+    [
+      "alien_aes256_gcm_ctx_wipe",
+      "rt_zc_aes256_gcm_ctx_wipe",
+      "crypto_cabi/alien-aes256-gcm-ctx-wipe",
+      1n
+    ],
+    [
+      "alien_hkdf_sha256_extract",
+      "rt_zc_hkdf_sha256_extract_raw",
+      "crypto_cabi/alien-hkdf-sha256-extract",
+      6n
+    ],
+    [
+      "alien_hkdf_sha256_expand",
+      "rt_zc_hkdf_sha256_expand_raw",
+      "crypto_cabi/alien-hkdf-sha256-expand",
+      6n
+    ],
+    [
+      "alien_hkdf_sha256_expand_label",
+      "rt_zc_hkdf_sha256_expand_label_raw",
+      "crypto_cabi/alien-hkdf-sha256-expand-label",
+      8n
+    ]
   ];
 }
 
@@ -1227,7 +1379,7 @@ function xclShimRelaLoop(relas, textIdx, im, om, n, addr, end, arch, pk, asym, c
   }
 }
 
-/** Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0. */
+/** Arity (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0. */
 /** @returns {bigint} */
 function xclShimNargs(pol) {
   const pk = al_at(pol, 0n);
@@ -1351,7 +1503,7 @@ function xclShimCallKind(arch, pol, tnm) {
   } else if (al_equal(tnm, "rt_ffi_val_to_i64")) {
     return sym("ffi-unbox");
   } else if (((!(row === null)) && al_equal(tnm, nth(2n, row)))) {
-    if (al_truthy(xavStrEndsWithP(tnm, "-open"))) {
+    if ((al_truthy(xavStrEndsWithP(tnm, "-open")) || al_truthy(xavStrEndsWithP(tnm, "-open-noclobb")))) {
       return sym("export-open");
     } else {
       return sym("export");
@@ -1510,16 +1662,34 @@ function xclShimKillBelowSp(st, spOk, spOff) {
   return [al_at(st, 0n), cm1];
 }
 
-/** Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args). */
+/** Exact argument register keys read by a C-ABI export (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}). */
 // local
 /** @param {boolean} a64 */
 function xclShimExportArgRegs(a64, pol) {
   const na = xclShimNargs(pol);
-  if ((na === 4n)) {
+  if ((na === 1n)) {
+    if (al_truthy(a64)) {
+      return [0n];
+    } else {
+      return [7n];
+    }
+  } else if ((na === 3n)) {
+    if (al_truthy(a64)) {
+      return [0n, 1n, 2n];
+    } else {
+      return [7n, 6n, 2n];
+    }
+  } else if ((na === 4n)) {
     if (al_truthy(a64)) {
       return [0n, 1n, 2n, 3n];
     } else {
       return [7n, 6n, 2n, 1n];
+    }
+  } else if ((na === 5n)) {
+    if (al_truthy(a64)) {
+      return [0n, 1n, 2n, 3n, 4n];
+    } else {
+      return [7n, 6n, 2n, 1n, 8n];
     }
   } else if ((na === 6n)) {
     if (al_truthy(a64)) {
@@ -1640,23 +1810,14 @@ function xclShimStepCall(st, ins, cx) {
                 ? (
                   al_truthy(spOk)
                     ? (
-                      (lo >= spOff)
-                        ? (
-                          (al_wrap((lo + csz)) <= 0n)
-                            ? (
-                              ((lo & 3n) === 0n)
-                                ? (() => {
-                                  const cj = xclCjoinRange(stK, xclCkey(lo), xclCkey(al_wrap((lo + al_wrap((csz - 1n))))), 1n);
-                                  return (
-                                    al_bool((!(cj === 2n))) &&
-                                    (al_bool((!(cj === 15n))) && al_bool((!al_truthy(xclVerdictP(cj)))))
-                                  );
-                                })()
-                                : null
-                            )
-                            : null
+                      al_bool((lo >= spOff)) &&
+                      (
+                        al_bool((al_wrap((lo + csz)) <= 0n)) &&
+                        (
+                          al_bool(((lo & 3n) === 0n)) &&
+                          al_bool((xclK(xclCjoinRange(stK, xclCkey(lo), xclCkey(al_wrap((lo + al_wrap((csz - 1n))))), 1n)) === 1n))
                         )
-                        : null
+                      )
                     )
                     : null
                 )
@@ -1670,14 +1831,15 @@ function xclShimStepCall(st, ins, cx) {
       al_truthy(ctxOk)
         ? e0
         : cons(
-          ("untracked, out-of-frame, or uninitialized/secret " + al_str(csz) + "B ctx passed to rt_zc_*"),
+          ("untracked, out-of-frame, frame-aliasing, or uninitialized/secret " + al_str(csz) + "B ctx passed to rt_zc_*"),
           e0
         )
     );
     const rv = (
       ((al_len(pol) > 2n) &&
         (!(al_at(pol, 2n) === null)) &&
-        al_truthy(xavStrEndsWithP(nth(2n, al_at(pol, 2n)), "-open")))
+        (al_truthy(xavStrEndsWithP(nth(2n, al_at(pol, 2n)), "-open")) ||
+          al_truthy(xavStrEndsWithP(nth(2n, al_at(pol, 2n)), "-open-noclobb"))))
         ? 22n
         : 1n
     );

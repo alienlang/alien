@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 288 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 305 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_aead_gcm_copy16/6, xa_aead_gcm_zhpow_to/2, xa_aead_gcm_zghash_k_pair/7, xa_aead_gcm_ztail11_stitched/4, xa_aead_gcm_ztail/3, xa_rt_aead_simd_needed_p/1, xa_rt_aead_simd_x64_ir/0, xa_rt_p384_x64_ir/0]).
 
@@ -229,6 +229,17 @@ xa_simd_punpcklqdq(Acc, Dst, Src) ->
 % local
 xa_simd_paddd(Acc, Dst, Src) ->
     xa_aead_sse2(Acc, 254, Dst, Src).
+
+%% Emit legacy SSE2 packed byte shift right `psrldq dst, imm` (`66 [REX.B] 0F 73 /3 ib`).
+% local
+xa_simd_psrldq(Acc, Dst, Imm) ->
+    xa_aead_emit_bytes(
+        Acc,
+        (case (Dst >= 8) of
+            true -> [102, 65, 15];
+            false -> [102, 15]
+        end ++ [115, xa_md_modrm(3, Dst), Imm])
+    ).
 
 % local
 xa_simd_mulx(Acc, Hi, Lo, Src) ->
@@ -5634,27 +5645,49 @@ xa_rt_aead_aes128_ctr_onto(Acc) ->
     ),
     xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(A9, 0, 15), 0), add_ri(4, 248), xor_rr(0, 0), ret()).
 
-%% True when any AES block-mode or SIMD ChaCha20 builtin is present in `rt-names`.
+%% True when any AES block-mode, pre-expanded ECB/GCM ctx, or SIMD ChaCha20 builtin is present in `rt-names`.
 xa_rt_aead_simd_needed_p(RtNames) ->
-    xa_aead_any_rt_p(
-        [
-            "rt_b_bytes_aes256_ecb_block",
-            "rt_b_bytes_aes128_ecb_decrypt_block",
-            "rt_b_bytes_aes256_ecb_decrypt_block",
-            "rt_b_bytes_aes128_cbc_mac",
-            "rt_b_bytes_aes128_ctr32be",
-            "rt_b_bytes_chacha20_block",
-            "rt_b_bytes_chacha20_xor",
-            "rt_zc_chacha20_block_raw",
-            "rt_zc_chacha20_hp_mask_raw",
-            "rt_zc_chacha20_xor_raw",
-            "rt_b_secret_slot_quic_1rtt_seal_into",
-            "rt_fbip_secret_slot_quic_1rtt_seal_into",
-            "rt_b_secret_slot_quic_1rtt_open_into",
-            "rt_fbip_secret_slot_quic_1rtt_open_into"
-        ],
-        RtNames
-    ).
+    ((not al_null(xa_sb_has_p("rt_b_bytes_aes256_ecb_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes128_ecb_decrypt_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes256_ecb_decrypt_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes128_cbc_mac", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes128_ctr32be", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_xor", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_chacha20_block_raw", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_chacha20_hp_mask_raw", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_chacha20_xor_raw", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_aes256_ecb", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_aes128_ecb_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_fbip_secret_slot_aes128_ecb_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_aes256_ecb_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_fbip_secret_slot_aes256_ecb_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_quic_1rtt_seal_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_seal_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_secret_slot_quic_1rtt_open_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_fbip_secret_slot_quic_1rtt_open_into", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_init", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_encrypt_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes128_ecb_ctx_hp_mask", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_init", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_encrypt_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_ecb_ctx_hp_mask", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_ecb_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_aes256_ecb_block_raw", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_init", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_seal", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_open", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes128_gcm_ctx_open_noclobb", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_init", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_seal", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_open", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_ffi_zc_aes256_gcm_ctx_open_noclobb", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_aes128_gcm_ctx_seal_ctx", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_aes128_gcm_ctx_open_ctx", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_aes128_gcm_ctx_open_noclobb_ctx", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_aes256_gcm_ctx_seal_ctx", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_aes256_gcm_ctx_open_ctx", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_zc_aes256_gcm_ctx_open_noclobb_ctx", RtNames)))).
 
 %% Legacy SSE2 `movq xmm, r64` (`66 REX.W 0F 6E /r`).
 % local
@@ -6864,6 +6897,576 @@ xa_rt_aead_chacha20_xor_onto(Acc) ->
     ),
     xa_simd_ccx_avx2(xa_simd_ccx_v512_z(xa_simd_ccx_v512_x4(A8))).
 
+%% Apply AES rounds to `blk` reading round keys directly from `[base + off..last]` (clobbers xmm15).
+% local
+xa_simd_enc1_base_lp(Acc, Base, Blk, Off, Last) ->
+    A0 = xa_asm(Acc, movdqu_xm(15, Base, Off)),
+    A1 = case (Off == Last) of
+        true -> xa_aead_aesenclast(A0, Blk, 15);
+        false -> xa_aead_aesenc(A0, Blk, 15)
+    end,
+    case (Off == Last) of
+        true -> A1;
+        false -> xa_simd_enc1_base_lp(A1, Base, Blk, (Off + 16), Last)
+    end.
+
+%% Encrypt 1 block in `blk` with `nr` rounds reading round keys directly from `[base + 64..64+16*nr]`.
+% local
+xa_simd_enc1_base(Acc, Base, Blk, Nr) ->
+    xa_simd_enc1_base_lp(
+        xa_asm(Acc, movdqu_xm(15, Base, 64), pxor_xx(Blk, 15)),
+        Base,
+        Blk,
+        80,
+        (64 + (Nr * 16))
+    ).
+
+%% Apply `nr` AES encryption rounds to 4 blocks in `xmm0..xmm3` reading round keys from `[base + off..last]`.
+% local
+xa_simd_enc4_base_lp(Acc, Base, Off, Last) ->
+    A0 = xa_asm(Acc, movdqu_xm(15, Base, Off)),
+    A1 = case (Off == Last) of
+        true ->
+            xa_aead_aesenclast(
+                xa_aead_aesenclast(xa_aead_aesenclast(xa_aead_aesenclast(A0, 0, 15), 1, 15), 2, 15),
+                3,
+                15
+            );
+        false -> xa_aead_aesenc(xa_aead_aesenc(xa_aead_aesenc(xa_aead_aesenc(A0, 0, 15), 1, 15), 2, 15), 3, 15)
+    end,
+    case (Off == Last) of
+        true -> A1;
+        false -> xa_simd_enc4_base_lp(A1, Base, (Off + 16), Last)
+    end.
+
+%% Encrypt 4 blocks in `xmm0..xmm3` with `nr` rounds reading round keys directly from `[base + 64..]`.
+% local
+xa_simd_enc4_base(Acc, Base, Nr) ->
+    xa_simd_enc4_base_lp(
+        xa_asm(Acc, movdqu_xm(15, Base, 64), pxor_xx(0, 15), pxor_xx(1, 15), pxor_xx(2, 15), pxor_xx(3, 15)),
+        Base,
+        80,
+        (64 + (Nr * 16))
+    ).
+
+%% Emit `rt_aead_aes256_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
+%% cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
+% local
+xa_rt_aead_aes256_ecb_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label("rt_aead_aes256_ecb_hw"),
+        mov_rr(8, 7),
+        mov_rm(0, 8, 32),
+        cmp_ri(0, 2),
+        jcc("e", ".Le256_hit"),
+        cmp_ri(0, 6),
+        jcc("ne", ".Le256_slow"),
+        label(".Le256_hit"),
+        mov_rm(10, 8, 24),
+        mov_rm(6, 8, 8),
+        mov_rm(2, 8, 16),
+        movdqu_xm(3, 6, 0)
+    ),
+    A1 = xa_asm(
+        xa_simd_enc1_base(A0, 10, 3, 14),
+        cmp_ri(0, 6),
+        jcc("e", ".Le256_hp5"),
+        movdqu_mx(2, 0, 3),
+        pxor_xx(3, 3),
+        pxor_xx(15, 15),
+        xor_rr(0, 0),
+        ret(),
+        label(".Le256_hp5"),
+        movq_rx(0, 3),
+        mov_mr32(2, 0, 0),
+        shr_ri(0, 32),
+        mov_mr8(2, 4, 0),
+        pxor_xx(3, 3),
+        pxor_xx(15, 15),
+        xor_rr(0, 0),
+        ret(),
+        label(".Le256_slow"),
+        sub_ri(4, 248),
+        mov_rm(6, 8, 0)
+    ),
+    A2 = xa_asm(
+        xa_simd_aes256_expand(A1, 6, 0),
+        mov_rm(0, 8, 32),
+        test_ri(0, 1),
+        jcc("e", ".Le256_enc"),
+        mov_rm(10, 8, 24)
+    ),
+    A3 = xa_asm(
+        xa_aead_gcm_copy16(A2, 10, 64, 4, 0, 15),
+        cmp_ri(0, 3),
+        jcc("e", ".Le256_wipe"),
+        label(".Le256_enc"),
+        mov_rm(6, 8, 8),
+        movdqu_xm(3, 6, 0)
+    ),
+    A4 = xa_simd_enc1_nr(A3, 3, 14),
+    xa_asm(
+        xa_simd_zero_xmms(
+            xa_simd_wipe16(
+                xa_asm(A4, mov_rm(2, 8, 16), movdqu_mx(2, 0, 3), label(".Le256_wipe"), pxor_xx(1, 1)),
+                0,
+                15
+            ),
+            0
+        ),
+        add_ri(4, 248),
+        xor_rr(0, 0),
+        ret()
+    ).
+
+%% Fold accumulated Karatsuba middle `xmm14` into `[xmm13:xmm12]` and reduce modulo `xmm7` into `xmm10`.
+% local
+xa_simd_gf_fold(Acc) ->
+    A0 = xa_asm(Acc, pxor_xx(14, 12), pxor_xx(14, 13), movdqa_xx(15, 14)),
+    A1 = xa_asm(xa_aead_pslldq(A0, 15, 8), pxor_xx(12, 15)),
+    A2 = xa_asm(xa_simd_psrldq(A1, 14, 8), pxor_xx(13, 14)),
+    xa_simd_pv_red(A2, 10, 12, 13, 14).
+
+%% Single-block GHASH multiply-reduce `xmm10 = ghash_mul(xmm10, xmm8=H1, xmm9=H1_k, xmm7=poly)`.
+% local
+xa_simd_gf_mul1(Acc) ->
+    A0 = xa_asm(Acc, movdqa_xx(12, 10), movdqa_xx(13, 10), pshufd_xxi(14, 10, 78), pxor_xx(14, 10)),
+    A1 = xa_aead_pclmul(xa_aead_pclmul(xa_aead_pclmul(A0, 12, 8, 0), 13, 8, 17), 14, 9, 0),
+    xa_simd_gf_fold(A1).
+
+%% Accumulate Karatsuba product of block `b` against `H` (`[r10+hoff]` or `xmm8`) and `Hk` (`[r10+koff]` or `xmm9`).
+% local
+xa_simd_gf_acc1(Acc, B, Hoff, Koff, Init) ->
+    A0 = case (Hoff >= 0) of
+        true -> xa_asm(Acc, movdqu_xm(15, 10, Hoff));
+        false -> Acc
+    end,
+    Hr = case (Hoff >= 0) of
+        true -> 15;
+        false -> 8
+    end,
+    A1 = case al_truthy(Init) of
+        true ->
+            xa_aead_pclmul(
+                xa_aead_pclmul(xa_asm(A0, movdqa_xx(12, B), movdqa_xx(13, B)), 12, Hr, 0),
+                13,
+                Hr,
+                17
+            );
+        false ->
+            T0 = xa_aead_pclmul(xa_asm(A0, movdqa_xx(4, B)), 4, Hr, 0),
+            T1 = xa_asm(T0, pxor_xx(12, 4), movdqa_xx(4, B)),
+            xa_asm(xa_aead_pclmul(T1, 4, Hr, 17), pxor_xx(13, 4))
+    end,
+    A2 = case (Koff >= 0) of
+        true -> xa_asm(A1, movdqu_xm(15, 10, Koff));
+        false -> A1
+    end,
+    Kr = case (Koff >= 0) of
+        true -> 15;
+        false -> 9
+    end,
+    case al_truthy(Init) of
+        true -> xa_aead_pclmul(xa_asm(A2, pshufd_xxi(14, B, 78), pxor_xx(14, B)), 14, Kr, 0);
+        false -> xa_asm(xa_aead_pclmul(xa_asm(A2, pshufd_xxi(4, B, 78), pxor_xx(4, B)), 4, Kr, 0), pxor_xx(14, 4))
+    end.
+
+%% 4-block aggregated Karatsuba GHASH of `xmm0..xmm3` reading H^2..4 / H^2..4_k directly from `[r10+320..447]`.
+% local
+xa_simd_gf_ghash4(Acc) ->
+    A0 = xa_asm(Acc, pshufb_xx(0, 6), pxor_xx(0, 10), pshufb_xx(1, 6), pshufb_xx(2, 6), pshufb_xx(3, 6)),
+    A1 = xa_simd_gf_acc1(A0, 0, 368, 432, true),
+    A2 = xa_simd_gf_acc1(A1, 1, 352, 416, nil),
+    A3 = xa_simd_gf_acc1(A2, 2, 336, 400, nil),
+    xa_simd_gf_fold(xa_simd_gf_acc1(A3, 3, -1, -1, nil)).
+
+%% Setup for fast cache-HIT GCM leaf (40B+16B = 56B frame): constants, J0, E(K,J0) in xmm5, and AAD GHASH.
+% local
+xa_simd_gcm_fast_setup(Acc, Nr, P) ->
+    A0 = xa_aead_store_u32s(xa_asm(Acc, sub_ri(4, 56), mov_rr(8, 7), mov_rm(10, 8, 88)), 0, 32, [1, 0, 0, 0]),
+    A1 = xa_asm(xa_aead_store_u32s(A0, 0, 0, [202182159, 134810123, 67438087, 66051]), movdqu_xm(6, 4, 0)),
+    A2 = xa_asm(
+        xa_aead_store_u32s(A1, 0, 0, [0, 3254779904, 0, 0]),
+        movdqu_xm(7, 4, 0),
+        movdqu_xm(8, 10, 320),
+        movdqu_xm(9, 10, 384),
+        mov_rm(6, 8, 8),
+        mov_rm(0, 6, 0),
+        mov_mr(4, 0, 0),
+        mov_rm32(0, 6, 8),
+        mov_mr32(4, 8, 0),
+        mov_ri(0, 16777216),
+        mov_mr32(4, 12, 0),
+        movdqu_xm(11, 4, 0),
+        movdqa_xx(5, 11)
+    ),
+    A3 = xa_asm(
+        xa_simd_enc1_base(A2, 10, 5, Nr),
+        pshufb_xx(11, 6),
+        pxor_xx(10, 10),
+        mov_rm(6, 8, 16),
+        mov_rm(1, 8, 24),
+        label((P ++ "_alp")),
+        cmp_ri(1, 16),
+        jcc("b", (P ++ "_arem")),
+        movdqu_xm(0, 6, 0),
+        pshufb_xx(0, 6),
+        pxor_xx(10, 0)
+    ),
+    A4 = xa_asm(
+        xa_simd_gf_mul1(A3),
+        add_ri(6, 16),
+        sub_ri(1, 16),
+        jmp((P ++ "_alp")),
+        label((P ++ "_arem")),
+        cmp_ri(1, 0),
+        jcc("e", (P ++ "_adn")),
+        pxor_xx(0, 0),
+        movdqu_mx(4, 0, 0),
+        xor_rr(7, 7),
+        label((P ++ "_acp")),
+        movzx_rm8(0, 6, 0),
+        mov_rr(11, 4),
+        add_rr(11, 7),
+        mov_mr8(11, 0, 0),
+        add_ri(6, 1),
+        add_ri(7, 1),
+        cmp_rr(7, 1),
+        jcc("b", (P ++ "_acp")),
+        movdqu_xm(0, 4, 0),
+        pshufb_xx(0, 6),
+        pxor_xx(10, 0)
+    ),
+    xa_asm(xa_simd_gf_mul1(A4), label((P ++ "_adn"))).
+
+%% Emit verify-only GHASH over `in[0..in_len)` for fast cache-HIT GCM leaf (`isdec == 2`, zero writes to `out`).
+% local
+xa_simd_gcm_fast_nc_gh(Acc, P) ->
+    A0 = xa_asm(
+        Acc,
+        label((P ++ "_nc_g4")),
+        cmp_ri(1, 64),
+        jcc("b", (P ++ "_nc_g1")),
+        movdqu_xm(0, 6, 0),
+        movdqu_xm(1, 6, 16),
+        movdqu_xm(2, 6, 32),
+        movdqu_xm(3, 6, 48)
+    ),
+    A1 = xa_asm(
+        xa_simd_gf_ghash4(A0),
+        add_ri(6, 64),
+        sub_ri(1, 64),
+        jmp((P ++ "_nc_g4")),
+        label((P ++ "_nc_g1")),
+        cmp_ri(1, 16),
+        jcc("b", (P ++ "_nc_gr")),
+        movdqu_xm(0, 6, 0),
+        pshufb_xx(0, 6),
+        pxor_xx(10, 0)
+    ),
+    A2 = xa_asm(
+        xa_simd_gf_mul1(A1),
+        add_ri(6, 16),
+        sub_ri(1, 16),
+        jmp((P ++ "_nc_g1")),
+        label((P ++ "_nc_gr")),
+        cmp_ri(1, 0),
+        jcc("e", (P ++ "_len")),
+        pxor_xx(0, 0),
+        movdqu_mx(4, 16, 0),
+        xor_rr(7, 7),
+        label((P ++ "_nc_cp")),
+        movzx_rm8(0, 6, 0),
+        mov_rr(11, 4),
+        add_ri(11, 16),
+        add_rr(11, 7),
+        mov_mr8(11, 0, 0),
+        add_ri(6, 1),
+        add_ri(7, 1),
+        cmp_rr(7, 1),
+        jcc("b", (P ++ "_nc_cp")),
+        movdqu_xm(0, 4, 16),
+        pshufb_xx(0, 6),
+        pxor_xx(10, 0)
+    ),
+    xa_asm(xa_simd_gf_mul1(A2), jmp((P ++ "_len"))).
+
+%% Emit post-verify pure CTR decryption `in -> out` for fast cache-HIT GCM leaf (`isdec == 2`, `r8=ctx`, `r10=cache_ptr`).
+% local
+xa_simd_gcm_fast_nc_ctr(Acc, Nr, P) ->
+    A0 = xa_asm(
+        Acc,
+        mov_rm(6, 8, 32),
+        mov_rm(1, 8, 40),
+        mov_rm(2, 8, 48),
+        label((P ++ "_ncc4")),
+        cmp_ri(1, 64),
+        jcc("b", (P ++ "_ncc1")),
+        movdqu_xm(12, 4, 32),
+        paddd_xx(11, 12),
+        movdqa_xx(0, 11),
+        pshufb_xx(0, 6),
+        paddd_xx(11, 12),
+        movdqa_xx(1, 11),
+        pshufb_xx(1, 6),
+        paddd_xx(11, 12),
+        movdqa_xx(2, 11),
+        pshufb_xx(2, 6),
+        paddd_xx(11, 12),
+        movdqa_xx(3, 11),
+        pshufb_xx(3, 6)
+    ),
+    A1 = xa_asm(
+        xa_simd_enc4_base(A0, 10, Nr),
+        movdqu_xm(4, 6, 0),
+        pxor_xx(0, 4),
+        movdqu_mx(2, 0, 0),
+        movdqu_xm(4, 6, 16),
+        pxor_xx(1, 4),
+        movdqu_mx(2, 16, 1),
+        movdqu_xm(4, 6, 32),
+        pxor_xx(2, 4),
+        movdqu_mx(2, 32, 2),
+        movdqu_xm(4, 6, 48),
+        pxor_xx(3, 4),
+        movdqu_mx(2, 48, 3),
+        add_ri(6, 64),
+        add_ri(2, 64),
+        sub_ri(1, 64),
+        jmp((P ++ "_ncc4")),
+        label((P ++ "_ncc1")),
+        cmp_ri(1, 16),
+        jcc("b", (P ++ "_nccr")),
+        movdqu_xm(12, 4, 32),
+        paddd_xx(11, 12),
+        movdqa_xx(0, 11),
+        pshufb_xx(0, 6)
+    ),
+    A2 = xa_asm(
+        xa_simd_enc1_base(A1, 10, 0, Nr),
+        movdqu_xm(4, 6, 0),
+        pxor_xx(0, 4),
+        movdqu_mx(2, 0, 0),
+        add_ri(6, 16),
+        add_ri(2, 16),
+        sub_ri(1, 16),
+        jmp((P ++ "_ncc1")),
+        label((P ++ "_nccr")),
+        cmp_ri(1, 0),
+        jcc("e", (P ++ "_ok")),
+        movdqu_xm(12, 4, 32),
+        paddd_xx(11, 12),
+        movdqa_xx(0, 11),
+        pshufb_xx(0, 6)
+    ),
+    xa_asm(
+        xa_simd_enc1_base(A2, 10, 0, Nr),
+        movdqu_mx(4, 0, 0),
+        xor_rr(7, 7),
+        label((P ++ "_nccrl")),
+        movzx_rm8(0, 6, 0),
+        mov_rr(11, 4),
+        add_rr(11, 7),
+        movzx_rm8(11, 11, 0),
+        xor_rr(11, 0),
+        mov_mr8(2, 0, 11),
+        add_ri(6, 1),
+        add_ri(2, 1),
+        add_ri(7, 1),
+        cmp_rr(7, 1),
+        jcc("b", (P ++ "_nccrl"))
+    ).
+
+%% Emit 4-block + 1-block + partial-tail CTR + GHASH body for fast cache-HIT GCM leaf (`r8=ctx, r10=cache_ptr`).
+%% Dispatches `isdec == 2` to verify-only GHASH (`_nc_g4`) leaving `out` untouched on tag mismatch.
+% local
+xa_simd_gcm_fast_body(Acc, Nr, P) ->
+    A0 = xa_asm(
+        Acc,
+        mov_rm(6, 8, 32),
+        mov_rm(1, 8, 40),
+        mov_rm(2, 8, 48),
+        mov_rm(9, 8, 64),
+        cmp_ri(9, 2),
+        jcc("e", (P ++ "_nc_g4")),
+        label((P ++ "_b4")),
+        cmp_ri(1, 64),
+        jcc("b", (P ++ "_b1")),
+        movdqu_xm(12, 4, 32),
+        paddd_xx(11, 12),
+        movdqa_xx(0, 11),
+        pshufb_xx(0, 6),
+        paddd_xx(11, 12),
+        movdqa_xx(1, 11),
+        pshufb_xx(1, 6),
+        paddd_xx(11, 12),
+        movdqa_xx(2, 11),
+        pshufb_xx(2, 6),
+        paddd_xx(11, 12),
+        movdqa_xx(3, 11),
+        pshufb_xx(3, 6)
+    ),
+    A1 = xa_asm(
+        xa_simd_enc4_base(A0, 10, Nr),
+        movdqu_xm(4, 6, 0),
+        pxor_xx(0, 4),
+        movdqu_mx(2, 0, 0),
+        movdqu_xm(12, 6, 16),
+        pxor_xx(1, 12),
+        movdqu_mx(2, 16, 1),
+        movdqu_xm(13, 6, 32),
+        pxor_xx(2, 13),
+        movdqu_mx(2, 32, 2),
+        movdqu_xm(14, 6, 48),
+        pxor_xx(3, 14),
+        movdqu_mx(2, 48, 3),
+        cmp_ri(9, 0),
+        jcc("e", (P ++ "_b4h")),
+        movdqa_xx(0, 4),
+        movdqa_xx(1, 12),
+        movdqa_xx(2, 13),
+        movdqa_xx(3, 14),
+        label((P ++ "_b4h"))
+    ),
+    A2 = xa_asm(
+        xa_simd_gf_ghash4(A1),
+        add_ri(6, 64),
+        add_ri(2, 64),
+        sub_ri(1, 64),
+        jmp((P ++ "_b4")),
+        label((P ++ "_b1")),
+        cmp_ri(1, 16),
+        jcc("b", (P ++ "_rem")),
+        movdqu_xm(12, 4, 32),
+        paddd_xx(11, 12),
+        movdqa_xx(0, 11),
+        pshufb_xx(0, 6)
+    ),
+    A3 = xa_asm(
+        xa_simd_enc1_base(A2, 10, 0, Nr),
+        movdqu_xm(4, 6, 0),
+        pxor_xx(0, 4),
+        movdqu_mx(2, 0, 0),
+        cmp_ri(9, 0),
+        jcc("e", (P ++ "_b1h")),
+        movdqa_xx(0, 4),
+        label((P ++ "_b1h")),
+        pshufb_xx(0, 6),
+        pxor_xx(10, 0)
+    ),
+    A4 = xa_asm(
+        xa_simd_gf_mul1(A3),
+        add_ri(6, 16),
+        add_ri(2, 16),
+        sub_ri(1, 16),
+        jmp((P ++ "_b1")),
+        label((P ++ "_rem")),
+        cmp_ri(1, 0),
+        jcc("e", (P ++ "_len")),
+        movdqu_xm(12, 4, 32),
+        paddd_xx(11, 12),
+        movdqa_xx(0, 11),
+        pshufb_xx(0, 6)
+    ),
+    A5 = xa_asm(
+        xa_simd_enc1_base(A4, 10, 0, Nr),
+        movdqu_mx(4, 0, 0),
+        pxor_xx(1, 1),
+        movdqu_mx(4, 16, 1),
+        xor_rr(7, 7),
+        label((P ++ "_rlp")),
+        movzx_rm8(0, 6, 0),
+        mov_rr(11, 4),
+        add_rr(11, 7),
+        movzx_rm8(11, 11, 0),
+        xor_rr(11, 0),
+        mov_mr8(2, 0, 11),
+        cmp_ri(9, 0),
+        cmovcc("ne", 11, 0),
+        mov_rr(0, 4),
+        add_ri(0, 16),
+        add_rr(0, 7),
+        mov_mr8(0, 0, 11),
+        add_ri(6, 1),
+        add_ri(2, 1),
+        add_ri(7, 1),
+        cmp_rr(7, 1),
+        jcc("b", (P ++ "_rlp")),
+        movdqu_xm(0, 4, 16),
+        pshufb_xx(0, 6),
+        pxor_xx(10, 0)
+    ),
+    xa_simd_gcm_fast_nc_gh(xa_asm(xa_simd_gf_mul1(A5), jmp((P ++ "_len"))), P).
+
+%% Emit fast small-payload cache-HIT AES-GCM leaf `name` (`nr` = 10 or 14, 56B frame, zero rk/H copies, zero vzeroupper).
+%% Supports `isdec` = 0 (seal), 1 (fused open, wipes `out` on fail), 2 (verify-first open, leaves `out` untouched on fail).
+% local
+xa_rt_aead_gcm_fast_onto(Acc, Nr, Name, P) ->
+    A0 = xa_simd_gcm_fast_body(xa_simd_gcm_fast_setup(xa_asm(Acc, label(Name)), Nr, P), Nr, P),
+    A1 = xa_asm(
+        A0,
+        label((P ++ "_len")),
+        mov_rm(0, 8, 40),
+        shl_ri(0, 3),
+        mov_mr(4, 0, 0),
+        mov_rm(0, 8, 24),
+        shl_ri(0, 3),
+        mov_mr(4, 8, 0),
+        movdqu_xm(0, 4, 0),
+        pxor_xx(10, 0)
+    ),
+    A2 = xa_asm(
+        xa_simd_gf_mul1(A1),
+        pshufb_xx(10, 6),
+        pxor_xx(10, 5),
+        mov_rm(2, 8, 56),
+        cmp_ri(9, 0),
+        jcc("e", (P ++ "_st")),
+        movdqu_xm(0, 2, 0),
+        pxor_xx(10, 0),
+        movdqu_mx(4, 0, 10),
+        mov_rm(0, 4, 0),
+        mov_rm(2, 4, 8),
+        or_rr(0, 2),
+        jcc("e", (P ++ "_tok")),
+        cmp_ri(9, 2),
+        jcc("e", (P ++ "_fnw")),
+        mov_rm(1, 8, 40),
+        mov_rm(7, 8, 48),
+        xor_rr(0, 0),
+        ascii(xa_md_bytes_loop([243, 170], nil)),
+        label((P ++ "_fnw")),
+        xor_rr(0, 0),
+        jmp((P ++ "_ex")),
+        label((P ++ "_st")),
+        movdqu_mx(2, 0, 10),
+        jmp((P ++ "_ok")),
+        label((P ++ "_tok")),
+        cmp_ri(9, 2),
+        jcc("ne", (P ++ "_ok"))
+    ),
+    A3 = xa_asm(
+        xa_simd_gcm_fast_nc_ctr(A2, Nr, P),
+        label((P ++ "_ok")),
+        mov_ri(0, 1),
+        label((P ++ "_ex")),
+        xor_rr(2, 2),
+        xor_rr(11, 11),
+        pxor_xx(1, 1)
+    ),
+    xa_asm(xa_simd_zero_xmms(xa_simd_wipe16(A3, 0, 3), 0), add_ri(4, 56), ret()).
+
+%% Emit `rt_aead_aes128_gcm_fast_hw` (10 rounds, cache_mode == 2 small-payload fast path; requires nlen=12, trailer=0).
+% local
+xa_rt_aead_gcm128_fast_onto(Acc) ->
+    xa_rt_aead_gcm_fast_onto(Acc, 10, "rt_aead_aes128_gcm_fast_hw", ".Lg128f").
+
+%% Emit `rt_aead_aes256_gcm_fast_hw` (14 rounds, cache_mode == 2 small-payload fast path; requires nlen=12, trailer=0).
+% local
+xa_rt_aead_gcm256_fast_onto(Acc) ->
+    xa_rt_aead_gcm_fast_onto(Acc, 14, "rt_aead_aes256_gcm_fast_hw", ".Lg256f").
+
 %% Collect the SIMD entrypoints so the linker can retain each leaf only when reachable.
 xa_rt_aead_simd_x64_ir() ->
     lists:reverse(begin
@@ -6876,10 +7479,13 @@ xa_rt_aead_simd_x64_ir() ->
     _Th7 = xa_rt_argon2_avx512_onto(_Th6),
     _Th8 = xa_rt_argon2_avx2_onto(_Th7),
     _Th9 = xa_rt_aead_aes_ecb_onto(_Th8),
-    _Th10 = xa_rt_aead_aes128_cbcmac_onto(_Th9),
-    _Th11 = xa_rt_aead_aes128_ctr_onto(_Th10),
-    _Th12 = xa_rt_aead_chacha20_block_onto(_Th11),
-    xa_rt_aead_chacha20_xor_onto(_Th12)
+    _Th10 = xa_rt_aead_aes256_ecb_onto(_Th9),
+    _Th11 = xa_rt_aead_gcm128_fast_onto(_Th10),
+    _Th12 = xa_rt_aead_gcm256_fast_onto(_Th11),
+    _Th13 = xa_rt_aead_aes128_cbcmac_onto(_Th12),
+    _Th14 = xa_rt_aead_aes128_ctr_onto(_Th13),
+    _Th15 = xa_rt_aead_chacha20_block_onto(_Th14),
+    xa_rt_aead_chacha20_xor_onto(_Th15)
 end).
 
 %% Emit REX.W group-1 `op r64, imm8` (`ext`: 0 add, 2 adc, 3 sbb, 5 sub; sign-extended imm8).

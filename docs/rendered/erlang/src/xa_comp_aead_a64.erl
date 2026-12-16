@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_a64_aead_leaf_ir/2, xa_a64_sha1_hw_ir/1]).
 
@@ -390,8 +390,8 @@ xa_a64ae_gcm_prologue(Acc, Nr, P) ->
         _Th1_3 = xa_a64ae_reduce(xa_a64ae_mul(al_cons(['v-mov', 0, 13], A4), 0, 11, true), 14),
         _Th2_3 = xa_a64_c4('ldr-x', 11, 15, 88, _Th1_3),
         _Th3_2 = xa_a64_c4('ldr-x', 12, 15, 96, _Th2_3),
-        _Th4_2 = xa_a64_c3('cmp-i', 12, 1, _Th3_2),
-        xa_a64_c3(bcond, "ne", (P ++ "_kdone"), _Th4_2)
+        _Th4_2 = xa_a64_c4('tst-bm', 12, 0, 0, _Th3_2),
+        xa_a64_c3(bcond, "eq", (P ++ "_kdone"), _Th4_2)
     end,
     A6 = begin
         _Th1_4 = xa_a64ae_store_keys_base(A5, 11, 64, 0, Nr),
@@ -399,7 +399,11 @@ xa_a64ae_gcm_prologue(Acc, Nr, P) ->
         _Th3_3 = xa_a64_c4('str-q', 12, 11, 320, _Th2_4),
         _Th4_3 = xa_a64_c4('str-q', 13, 11, 336, _Th3_3),
         _Th5_2 = xa_a64_c4('str-q', 14, 11, 352, _Th4_3),
-        xa_a64_c2(lbl, (P ++ "_kdone"), _Th5_2)
+        _Th6_2 = xa_a64_c3('cmp-i', 12, 3, _Th5_2),
+        _Th7_2 = xa_a64_c3(bcond, "ne", (P ++ "_kdone"), _Th6_2),
+        _Th8_1 = xa_a64ae_zero_gprs([1, 2, 3, 4, 5, 6, 7, 8, 9], _Th7_2),
+        _Th9_1 = xa_a64_c2(b, (P ++ "_ok"), _Th8_1),
+        xa_a64_c2(lbl, (P ++ "_kdone"), _Th9_1)
     end,
     A6.
 
@@ -943,35 +947,95 @@ xa_a64ae_ctr_ir(Lbl) ->
     xa_a64_c1(ret, _Th19_1)
 end).
 
-%% Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0`, wiping the scalar and vector schedule and its frame.
+%% Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0` for `nr` = 10 or 14.
+%% cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
+% local
+xa_a64ae_ecb_nr_ir(Lbl, Nr, P) ->
+    Fsz = case (Nr == 14) of
+        true -> 240;
+        false -> 176
+    end,
+    Vlist = case (Nr == 14) of
+        true -> [0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+        false -> [0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26]
+    end,
+    Glist = case (Nr == 14) of
+        true -> [1, 2, 3, 4, 5, 6, 7, 8, 9, 14];
+        false -> [1, 2, 3, 4, 9, 14]
+    end,
+    A0 = begin
+        _Th1 = [[lbl, Lbl]],
+        _Th2 = xa_a64_c4('ldr-x', 12, 0, 32, _Th1),
+        _Th3 = xa_a64_c3('cmp-i', 12, 2, _Th2),
+        _Th4 = xa_a64_c3(bcond, "eq", (P ++ "_hit"), _Th3),
+        _Th5 = xa_a64_c3('cmp-i', 12, 6, _Th4),
+        _Th6 = xa_a64_c3(bcond, "ne", (P ++ "_slow"), _Th5),
+        _Th7 = xa_a64_c2(lbl, (P ++ "_hit"), _Th6),
+        _Th8 = xa_a64_c4('ldr-x', 11, 0, 24, _Th7),
+        _Th9 = xa_a64_c4('ldr-x', 13, 0, 8, _Th8),
+        xa_a64_c4('ldr-q', 0, 13, 0, _Th9)
+    end,
+    A1 = begin
+        _Th1_2 = xa_a64ae_zero_vregs(
+            begin
+                _Th1_1 = xa_a64ae_enc1(xa_a64ae_load_keys_base(A0, 11, 64, 0, Nr), 0, Nr),
+                _Th2_1 = xa_a64_c4('ldr-x', 13, 0, 16, _Th1_1),
+                _Th3_1 = xa_a64_c3('cmp-i', 12, 6, _Th2_1),
+                _Th4_1 = xa_a64_c3(bcond, "eq", (P ++ "_hp5"), _Th3_1),
+                _Th5_1 = xa_a64_c4('str-q', 0, 13, 0, _Th4_1),
+                _Th6_1 = xa_a64_c2(b, (P ++ "_hret"), _Th5_1),
+                _Th7_1 = xa_a64_c2(lbl, (P ++ "_hp5"), _Th6_1),
+                _Th8_1 = xa_a64_c4('v-umov-d', 14, 0, 0, _Th7_1),
+                _Th9_1 = xa_a64_c4('str-w', 14, 13, 0, _Th8_1),
+                _Th10 = xa_a64_c5(ubfm, 14, 14, 32, 39, _Th9_1),
+                _Th11 = xa_a64_c4('str-b', 14, 13, 4, _Th10),
+                _Th12 = xa_a64_c4(movz, 14, 0, 0, _Th11),
+                xa_a64_c2(lbl, (P ++ "_hret"), _Th12)
+            end,
+            Vlist
+        ),
+        _Th2_2 = xa_a64_c4(movz, 0, 0, 0, _Th1_2),
+        _Th3_2 = xa_a64_c1(ret, _Th2_2),
+        _Th4_2 = xa_a64_c2(lbl, (P ++ "_slow"), _Th3_2),
+        _Th5_2 = xa_a64_c4('sub-i', 31, 31, Fsz, _Th4_2),
+        xa_a64_c4('ldr-x', 11, 0, 0, _Th5_2)
+    end,
+    A2 = begin
+        _Th1_3 = xa_a64ae_expand(A1, Nr),
+        _Th2_3 = xa_a64_c4('ldr-x', 12, 0, 32, _Th1_3),
+        _Th3_3 = xa_a64_c4('tst-bm', 12, 0, 0, _Th2_3),
+        _Th4_3 = xa_a64_c3(bcond, "eq", (P ++ "_enc"), _Th3_3),
+        xa_a64_c4('ldr-x', 11, 0, 24, _Th4_3)
+    end,
+    A3 = begin
+        _Th1_4 = xa_a64ae_store_keys_base(A2, 11, 64, 0, Nr),
+        _Th2_4 = xa_a64_c3('cmp-i', 12, 3, _Th1_4),
+        _Th3_4 = xa_a64_c3(bcond, "eq", (P ++ "_wipe"), _Th2_4),
+        _Th4_4 = xa_a64_c2(lbl, (P ++ "_enc"), _Th3_4),
+        _Th5_3 = xa_a64_c4('ldr-x', 12, 0, 8, _Th4_4),
+        xa_a64_c4('ldr-q', 0, 12, 0, _Th5_3)
+    end,
+    lists:reverse(begin
+    _Th1_5 = xa_a64ae_enc1(A3, 0, Nr),
+    _Th2_5 = xa_a64_c4('ldr-x', 13, 0, 16, _Th1_5),
+    _Th3_5 = xa_a64_c4('str-q', 0, 13, 0, _Th2_5),
+    _Th4_5 = xa_a64_c2(lbl, (P ++ "_wipe"), _Th3_5),
+    _Th5_4 = xa_a64ae_wipe_tail(Fsz, _Th4_5),
+    _Th6_2 = xa_a64ae_zero_gprs(Glist, _Th5_4),
+    _Th7_2 = xa_a64_c4('add-i', 31, 31, Fsz, _Th6_2),
+    _Th8_2 = xa_a64_c4(movz, 0, 0, 0, _Th7_2),
+    xa_a64_c1(ret, _Th8_2)
+end).
+
+%% Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3).
 % local
 xa_a64ae_ecb_ir(Lbl) ->
-    A0 = xa_a64ae_expand(
-        begin
-            _Th1 = [[lbl, Lbl]],
-            _Th2 = xa_a64_c4('sub-i', 31, 31, 176, _Th1),
-            xa_a64_c4('ldr-x', 11, 0, 0, _Th2)
-        end,
-        10
-    ),
-    lists:reverse(begin
-    _Th1_2 = xa_a64ae_enc1(
-        begin
-            _Th1_1 = A0,
-            _Th2_1 = xa_a64_c4('ldr-x', 12, 0, 8, _Th1_1),
-            xa_a64_c4('ldr-q', 0, 12, 0, _Th2_1)
-        end,
-        0,
-        10
-    ),
-    _Th2_2 = xa_a64_c4('ldr-x', 13, 0, 16, _Th1_2),
-    _Th3 = xa_a64_c4('str-q', 0, 13, 0, _Th2_2),
-    _Th4 = xa_a64ae_wipe_tail(176, _Th3),
-    _Th5 = xa_a64ae_zero_gprs([1, 2, 3, 4, 9], _Th4),
-    _Th6 = xa_a64_c4('add-i', 31, 31, 176, _Th5),
-    _Th7 = xa_a64_c4(movz, 0, 0, 0, _Th6),
-    xa_a64_c1(ret, _Th7)
-end).
+    xa_a64ae_ecb_nr_ir(Lbl, 10, ".La_e128").
+
+%% Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3).
+% local
+xa_a64ae_ecb256_ir(Lbl) ->
+    xa_a64ae_ecb_nr_ir(Lbl, 14, ".La_e256").
 
 %% Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.
 % local
@@ -2658,35 +2722,38 @@ xa_a64_aead_leaf_ir(Fname, Lbl) ->
         true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_AEAD=1", [[1, 65], [3, 65], [4, 67]]);
         false -> case (Fname =:= "rt_aead_aes128_ecb_hw") of
             true -> xa_a64ae_ecb_ir(Lbl);
-            false -> case (Fname =:= "rt_aead_aes_ecb_hw") of
-                true -> xa_a64ae_ecb_gen_ir(Lbl);
-                false -> case (Fname =:= "rt_aead_aes128_cbcmac_hw") of
-                    true -> xa_a64ae_cbcmac_ir(Lbl);
-                    false -> case (Fname =:= "rt_aead_aes128_ctr_hw") of
-                        true -> xa_a64ae_ctr_ir(Lbl);
-                        false -> case (Fname =:= "rt_aead_aes128_gcm_hw") of
-                            true -> xa_a64ae_gcm_ir(Lbl, 10, ".La_g128");
-                            false -> case (Fname =:= "rt_aead_aes256_gcm_hw") of
-                                true -> xa_a64ae_gcm_ir(Lbl, 14, ".La_g256");
-                                false -> case (Fname =:= "rt_aead_chacha20_avx2") of
-                                    true -> xa_a64cc_ir(Lbl);
-                                    false -> case (Fname =:= "rt_aead_chacha20_block_hw") of
-                                        true -> xa_a64cc_block_ir(Lbl);
-                                        false -> case (Fname =:= "rt_aead_chacha20_xor_hw") of
-                                            true -> xa_a64cc_xor_ir(Lbl);
-                                            false -> case (Fname =:= "rt_sha512_hw_probe") of
-                                                true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_SHA=1", [[21, 3]]);
-                                                false -> case (Fname =:= "rt_pqc_hw_probe") of
-                                                    true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_PQC=1", [[1, 3], [17, 7]]);
-                                                    false -> case (Fname =:= "rt_keccak1x_hw") of
-                                                        true -> xa_a64kk_ir(Lbl);
-                                                        false -> case (Fname =:= "rt_ntt_avx2") of
-                                                            true -> al_cons([lbl, "rt_ntt_a64"], xa_a64pq_ntt_ir(Lbl));
-                                                            false -> case (Fname =:= "rt_pqmul_avx2") of
-                                                                true -> al_cons([lbl, "rt_pqmul_a64"], xa_a64pq_mul_ir(Lbl));
-                                                                false -> case (Fname =:= "rt_sha512_blocks_hw") of
-                                                                    true -> xa_a64ae_sha512_ir(Lbl);
-                                                                    false -> error(("xa-a64-aead-leaf-ir: unknown AEAD leaf " ++ Fname))
+            false -> case (Fname =:= "rt_aead_aes256_ecb_hw") of
+                true -> xa_a64ae_ecb256_ir(Lbl);
+                false -> case (Fname =:= "rt_aead_aes_ecb_hw") of
+                    true -> xa_a64ae_ecb_gen_ir(Lbl);
+                    false -> case (Fname =:= "rt_aead_aes128_cbcmac_hw") of
+                        true -> xa_a64ae_cbcmac_ir(Lbl);
+                        false -> case (Fname =:= "rt_aead_aes128_ctr_hw") of
+                            true -> xa_a64ae_ctr_ir(Lbl);
+                            false -> case (Fname =:= "rt_aead_aes128_gcm_hw") of
+                                true -> xa_a64ae_gcm_ir(Lbl, 10, ".La_g128");
+                                false -> case (Fname =:= "rt_aead_aes256_gcm_hw") of
+                                    true -> xa_a64ae_gcm_ir(Lbl, 14, ".La_g256");
+                                    false -> case (Fname =:= "rt_aead_chacha20_avx2") of
+                                        true -> xa_a64cc_ir(Lbl);
+                                        false -> case (Fname =:= "rt_aead_chacha20_block_hw") of
+                                            true -> xa_a64cc_block_ir(Lbl);
+                                            false -> case (Fname =:= "rt_aead_chacha20_xor_hw") of
+                                                true -> xa_a64cc_xor_ir(Lbl);
+                                                false -> case (Fname =:= "rt_sha512_hw_probe") of
+                                                    true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_SHA=1", [[21, 3]]);
+                                                    false -> case (Fname =:= "rt_pqc_hw_probe") of
+                                                        true -> xa_a64ae_cap_probe(Lbl, "ALIEN_NO_HW_PQC=1", [[1, 3], [17, 7]]);
+                                                        false -> case (Fname =:= "rt_keccak1x_hw") of
+                                                            true -> xa_a64kk_ir(Lbl);
+                                                            false -> case (Fname =:= "rt_ntt_avx2") of
+                                                                true -> al_cons([lbl, "rt_ntt_a64"], xa_a64pq_ntt_ir(Lbl));
+                                                                false -> case (Fname =:= "rt_pqmul_avx2") of
+                                                                    true -> al_cons([lbl, "rt_pqmul_a64"], xa_a64pq_mul_ir(Lbl));
+                                                                    false -> case (Fname =:= "rt_sha512_blocks_hw") of
+                                                                        true -> xa_a64ae_sha512_ir(Lbl);
+                                                                        false -> error(("xa-a64-aead-leaf-ir: unknown AEAD leaf " ++ Fname))
+                                                                    end
                                                                 end
                                                             end
                                                         end

@@ -1849,24 +1849,7 @@ private func xaCompRtLiveW1dRaws(_ visited: Any?, _ acc: Any?, _ em: Any?) -> An
 /// Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order.
 private func xaCompRtLiveW1dSubs(_ visited: Any?, _ acc: Any?, _ em: Any?) -> Any? {
     let s0 = ((visited.index(forKey: "rt_d_simd_html") != nil) ? xaCompRtLiveFromForms(xaAirRtW1dHtmlData(), nil, visited, nil, acc, em) : (acc, em))
-    let s1 = xaCompRtLiveFromForms(
-        ({
-            let da0 = (["data", "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], nil)
-            let ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|"
-            let da1 = xaAirRtParseStrDataRev(ds1, 0, Int64(ds1.count), da0)
-            let da2 = (["data", "rt_d_sha_hw_probed", "raw", [0, 0, 0, 0, 0, 0, 0, 0]], da1)
-            let ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|"
-            let __th_1 = da2
-            let __th_2 = xaAirRtParseStrDataRev(ds3, 0, Int64(ds3.count), __th_1)
-            let __th_3 = (["data", "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]], __th_2)
-            return reverse(__th_3)
-        }()),
-        nil,
-        visited,
-        nil,
-        s0.0,
-        s0.1
-    )
+    let s1 = xaCompRtLiveFromForms(xaAirRtW1dAeadBaseData(), nil, visited, nil, s0.0, s0.1)
     let s2 = ({
         if ((visited.index(forKey: "rt_d_keccak_rc") != nil) ||
             (visited.index(forKey: "rt_d_keccak_bad") != nil) ||
@@ -1923,7 +1906,8 @@ private func xaCompRtLiveW1dSubs(_ visited: Any?, _ acc: Any?, _ em: Any?) -> An
             (visited.index(forKey: "rt_d_cc_bad_key") != nil) ||
             (visited.index(forKey: "rt_d_cc_bad_nonce") != nil) ||
             (visited.index(forKey: "rt_d_cc_bad_ctr") != nil) ||
-            (visited.index(forKey: "rt_d_cc_ctr_ovf") != nil)) {
+            (visited.index(forKey: "rt_d_cc_ctr_ovf") != nil) ||
+            (visited.index(forKey: "rt_d_hkdf_bad_arg") != nil)) {
             return xaCompRtLiveFromForms(xaAirRtW1dHmacData(), nil, visited, nil, s7.0, s7.1)
         } else {
             return s7
@@ -1948,24 +1932,7 @@ private func xaCompRtLiveW1dSubs(_ visited: Any?, _ acc: Any?, _ em: Any?) -> An
 /// Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order.
 private func xaCompRtLiveW1d(_ visited: Any?, _ acc: Any?, _ em: Any?) -> Any? {
     let s0 = xaCompRtLiveW1dRaws(visited, acc, em)
-    let s1 = xaCompRtLiveFromForms(
-        ({
-            let ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|"
-            let da0 = xaAirRtParseStrDataRev(ds0, 0, Int64(ds0.count), nil)
-            let da1 = (["data", "rt_d_fmt_bar", "string", "|"], da0)
-            let ds2 = "rt_d_fmt_esc_nl\t\\n|"
-            let da2 = xaAirRtParseStrDataRev(ds2, 0, Int64(ds2.count), da1)
-            let da3 = (["data", "rt_d_fmt_esc_tab", "string", "\\t"], da2)
-            let ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|"
-            let da4 = xaAirRtParseStrDataRev(ds4, 0, Int64(ds4.count), da3)
-            return reverse(da4)
-        }()),
-        nil,
-        visited,
-        nil,
-        s0.0,
-        s0.1
-    )
+    let s1 = xaCompRtLiveFromForms(xaAirRtW1dMsgData(), nil, visited, nil, s0.0, s0.1)
     return xaCompRtLiveW1dSubs(visited, s1.0, s1.1)
 }
 
