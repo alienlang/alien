@@ -2420,11 +2420,17 @@ function xaAirOptBrSelectLoop(fn: unknown, rem: bigint, anyChg: unknown): unknow
 
 /** Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`. */
 export function xaAirOptBrSelectFn(fn: unknown): unknown {
-  const r1 = xaAirOptBrSelectLoop(fn, 6n, null);
+  const r1 = xaAirOptBrSelectLoop(fn, 8n, null);
   if ((!al_truthy(head(r1)))) {
     return tail(r1);
   } else {
-    return tail(xaAirOptBrSelectLoop(xaAirOptLFnCore(tail(r1)), 2n, null));
+    const f2 = xaAirOptR12UnboxFixSelFn(tail(r1));
+    const r2 = xaAirOptBrSelectLoop(xaAirOptLFnCore(f2), 2n, null);
+    if (al_truthy(head(r2))) {
+      return xaAirOptR12UnboxFixSelFn(tail(r2));
+    } else {
+      return tail(r2);
+    }
   }
 }
 

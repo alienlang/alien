@@ -617,47 +617,20 @@ def xa_air_l_step_cond_clause(cls, env, in_tail, want_mv, jblk, jcnt, kstk, st):
 # Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 def xa_air_l_ffi_inline_p(rt_name):
     return (
-        al_equal(rt_name, "rt_ffi_ptr_add") or
         (
-            al_equal(rt_name, "rt_ffi_read_i64") or
             (
-                al_equal(rt_name, "rt_ffi_read_i64_fx") or
-                (
-                    al_equal(rt_name, "rt_ffi_read_u64") or
-                    (
-                        al_equal(rt_name, "rt_ffi_write_i64") or
-                        (
-                            al_equal(rt_name, "rt_ffi_read_i32") or
-                            (
-                                al_equal(rt_name, "rt_ffi_read_u32") or
-                                (
-                                    al_equal(rt_name, "rt_ffi_write_i32") or
-                                    (
-                                        al_equal(rt_name, "rt_ffi_read_u16") or
-                                        (
-                                            al_equal(rt_name, "rt_ffi_write_u16") or
-                                            (
-                                                al_equal(rt_name, "rt_ffi_read_u8") or
-                                                (
-                                                    al_equal(rt_name, "rt_ffi_write_u8") or
-                                                    (
-                                                        al_equal(rt_name, "rt_ffi_read_u32_be") or
-                                                        (
-                                                            al_equal(rt_name, "rt_ffi_write_u32_be") or
-                                                            (al_equal(rt_name, "rt_ffi_read_u64_be") or al_equal(rt_name, "rt_ffi_write_u64_be"))
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    rt_name,
+                    " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be "
                 )
+                if al_truthy(string_eq_at(rt_name, 0, "rt_ffi_"))
+                else None
             )
+            if (al_len(rt_name) >= 14)
+            else None
         )
+        if stringp(rt_name)
+        else None
     )
 
 # Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
@@ -1325,68 +1298,23 @@ def xa_air_l_finish_args_raw(tag, data, vnames, kstk, st):
 # local
 def xa_air_l_ext_bytes_nogc_rt_p(rt_name):
     return (
-        al_equal(rt_name, "rt_ext_bytes_len") or
         (
-            al_equal(rt_name, "rt_ext_bytes_u8_at") or
             (
-                al_equal(rt_name, "rt_ext_bytes_u16_at") or
-                (
-                    al_equal(rt_name, "rt_ext_bytes_u32_at") or
-                    (
-                        al_equal(rt_name, "rt_ext_bytes_eq") or
-                        (
-                            al_equal(rt_name, "rt_ext_bytes_eq_str_at") or
-                            (
-                                al_equal(rt_name, "rt_ext_bytes_cmp_str_range") or
-                                (
-                                    al_equal(rt_name, "rt_ext_bytes_crc32c") or
-                                    (
-                                        al_equal(rt_name, "rt_mut_bytes_len") or
-                                        (
-                                            al_equal(rt_name, "rt_mut_bytes_u8_at") or
-                                            (
-                                                al_equal(rt_name, "rt_mut_bytes_u16_at") or
-                                                (
-                                                    al_equal(rt_name, "rt_mut_bytes_u32_at") or
-                                                    (
-                                                        al_equal(rt_name, "rt_mut_bytes_set_u8") or
-                                                        (
-                                                            al_equal(rt_name, "rt_mut_bytes_set_u16") or
-                                                            (
-                                                                al_equal(rt_name, "rt_mut_bytes_set_u32") or
-                                                                (
-                                                                    al_equal(rt_name, "rt_mut_bytes_set_i64") or
-                                                                    (
-                                                                        al_equal(rt_name, "rt_mut_bytes_fill") or
-                                                                        (
-                                                                            al_equal(rt_name, "rt_mut_bytes_copy_from") or
-                                                                            (
-                                                                                al_equal(rt_name, "rt_mut_bytes_swizzle4") or
-                                                                                (
-                                                                                    al_equal(rt_name, "rt_mut_bytes_color_conv") or
-                                                                                    (
-                                                                                        al_equal(rt_name, "rt_mut_bytes_png_unfilter") or
-                                                                                        al_equal(rt_name, "rt_mut_bytes_yuv420_to_rgba")
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    rt_name,
+                    " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba "
                 )
+                if al_truthy(al_or(
+                    string_eq_at(rt_name, 0, "rt_ext_bytes_"),
+                    lambda: string_eq_at(rt_name, 0, "rt_mut_bytes_")
+                ))
+                else None
             )
+            if (al_len(rt_name) >= 15)
+            else None
         )
+        if stringp(rt_name)
+        else None
     )
 
 # Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.

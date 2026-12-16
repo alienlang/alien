@@ -8,23 +8,9 @@
 
 ;; Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 (def xa-air-rt-variadic-rt-p (nm)
-  (or (equal nm "rt_b_vec")
-      (equal nm "rt_b_list")
-      (equal nm "rt_b_append")
-      (equal nm "rt_b_string_append")
-      (equal nm "rt_b_print")
-      (equal nm "rt_b_print_err")
-      (equal nm "rt_b_error")
-      (equal nm "rt_b_add")
-      (equal nm "rt_b_sub")
-      (equal nm "rt_b_mul")
-      (equal nm "rt_b_funcall")
-      (equal nm "rt_b_apply")
-      (equal nm "rt_b_fx_sub_v")
-      (equal nm "rt_b_map_new")
-      (equal nm "rt_b_xa_jit_sandbox")
-      (equal nm "rt_b_xa_jit_sandbox_stats")
-      (equal nm "rt_b_xa_jit_sandbox_isolated")))
+  (and (stringp nm) (fx>= (len nm) 8) (string-eq-at nm 0 "rt_b_")
+       (xa-set-has nm
+         " rt_b_vec rt_b_list rt_b_append rt_b_string_append rt_b_print rt_b_print_err rt_b_error rt_b_add rt_b_sub rt_b_mul rt_b_funcall rt_b_apply rt_b_fx_sub_v rt_b_map_new rt_b_xa_jit_sandbox rt_b_xa_jit_sandbox_stats rt_b_xa_jit_sandbox_isolated ")))
 
 ;; Registers any extra (entry alias ...) labels from a routine's attributes into the label map.
 (def xa-air-rt-reg-entry-aliases (aliases arity acc)
@@ -1027,12 +1013,14 @@
             (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache acc)
             (let* ((lt (xa-air-rt-w1n-form-lazy-tag f))
                    (pre (if (or (null lt) (null exp-m)) nil (xa-sb-get-val nm exp-m))))
-              (if (not (null pre))
-                (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons pre acc))
-                (if (null lt)
-                  (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons f acc))
-                  (let ((ec (xa-air-rt-w1n-expand-lazy-tag-cached lt cache)))
-                    (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m (cdr ec) (cons (car ec) acc))))))))
+              (cond
+                ((not (null pre))
+                 (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons pre acc)))
+                ((null lt)
+                 (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons f acc)))
+                (t
+                 (let ((ec (xa-air-rt-w1n-expand-lazy-tag-cached lt cache)))
+                   (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m (cdr ec) (cons (car ec) acc))))))))
         (xa-air-rt-raw-filter-forms-cached (cdr forms) visited exp-m cache (cons f acc))))))
 
 ;; Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms.

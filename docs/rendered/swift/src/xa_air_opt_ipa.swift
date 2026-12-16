@@ -1431,20 +1431,13 @@ func xaAirOptHInlineInstsSiteP(_ insts: Any?, _ i: Int64, _ n: Int64, _ candMap:
 
 /// Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
 func xaAirSroaBxRtP(_ rtn: Any?) -> Any? {
-    return (rtn == "rt_b_f64_add" ||
-        rtn == "rt_b_f64_sub" ||
-        rtn == "rt_b_f64_mul" ||
-        rtn == "rt_b_f64_div" ||
-        rtn == "rt_b_f64_lt" ||
-        rtn == "rt_b_f64_gt" ||
-        rtn == "rt_b_f64_eq" ||
-        rtn == "rt_b_f64_sqrt" ||
-        rtn == "rt_b_f64_floor" ||
-        rtn == "rt_b_f64_ceil" ||
-        rtn == "rt_b_f64_trunc" ||
-        rtn == "rt_b_f64_to_bits" ||
-        rtn == "rt_b_f64_to_int" ||
-        rtn == "rt_b_f64_to_str")
+    return (stringp(rtn) &&
+        Int64(rtn.count) >= 11 &&
+        (stringEqAt(rtn, 0, "rt_b_f64_")) != nil &&
+        (xaSetHas(
+            rtn,
+            " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str "
+        )) != nil)
 }
 
 /// Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,

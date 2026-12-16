@@ -1439,42 +1439,9 @@ function xaXifParamsTypedP(ps) {
  * its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
  */
 function xaXifLenvecHeadP(hs) {
-  return (
-    al_equal(hs, "f64-vec") ||
-    (
-      al_equal(hs, "i64-vec") ||
-      (
-        al_equal(hs, "f32-vec") ||
-        (
-          al_equal(hs, "i32-vec") ||
-          (
-            al_equal(hs, "u8-vec") ||
-            (
-              al_equal(hs, "!f64-vec") ||
-              (
-                al_equal(hs, "!i64-vec") ||
-                (
-                  al_equal(hs, "!f32-vec") ||
-                  (
-                    al_equal(hs, "!i32-vec") ||
-                    (
-                      al_equal(hs, "!u8-vec") ||
-                      (
-                        al_equal(hs, "&f64-vec") ||
-                        (
-                          al_equal(hs, "&i64-vec") ||
-                          (al_equal(hs, "&f32-vec") || (al_equal(hs, "&i32-vec") || al_equal(hs, "&u8-vec")))
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    hs,
+    " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
   );
 }
 
@@ -2550,19 +2517,7 @@ function xaXifRawHasParamP(stk, stypes) {
       return true;
     } else if ((pairp(x) && symbolp(head(x)) && pairp(tail(x)))) {
       const hs = stringDowncase(al_str(head(x)));
-      if ((al_equal(hs, "vec") ||
-        al_equal(hs, "!vec") ||
-        al_equal(hs, "list") ||
-        al_equal(hs, "pvec") ||
-        al_equal(hs, "map") ||
-        al_equal(hs, "!map") ||
-        al_equal(hs, "pair") ||
-        al_equal(hs, "slice") ||
-        al_equal(hs, "fn") ||
-        al_equal(hs, "?") ||
-        al_equal(hs, "tuple") ||
-        al_equal(hs, "future") ||
-        al_equal(hs, "values"))) {
+      if (al_truthy(xaSetHas(hs, " vec !vec list pvec map !map pair slice fn ? tuple future values "))) {
         return true;
       } else if (al_truthy(xaXifLenvecHeadP(hs))) {
         return true;

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 202 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2990,6 +2990,16 @@ def xa_air_opt_l_sar_sel_arm_p(opnd, dst_nm, def_m, valtbl):
             if pairp(d)
             else None
         )
+    else:
+        return None
+
+# True when `l.shr` distributing into `opnd` simplifies directly (imm-i, `l.shl`, or nested `l.select`).
+def xa_air_opt_l_shr_sel_arm_p(opnd, def_m):
+    if al_eq(xa_air_v_op_tag(opnd), sym("imm-i")):
+        return True
+    elif al_eq(xa_air_v_op_tag(opnd), sym("var")):
+        d = def_m.get(xa_air_v_op_arg1(opnd))
+        return (pairp(d) and (al_eq(head(d), sym("shl")) or al_eq(head(d), sym("select-i64"))))
     else:
         return None
 

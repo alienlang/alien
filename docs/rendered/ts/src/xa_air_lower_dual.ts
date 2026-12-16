@@ -1644,78 +1644,9 @@ function xaAirLDualArgItems(ix: unknown, args: unknown, bd: unknown, stk: unknow
 /** True for a builtin whose every result is a newly boxed float, or that never returns (`error`). */
 // local
 function xaAirLDualFreshOpP(bn: unknown): unknown {
-  return (
-    stringp(bn) &&
-    (
-      al_equal(bn, "f64+") ||
-      (
-        al_equal(bn, "f64-") ||
-        (
-          al_equal(bn, "f64*") ||
-          (
-            al_equal(bn, "f64/") ||
-            (
-              al_equal(bn, "f64sqrt") ||
-              (
-                al_equal(bn, "f64-fma") ||
-                (
-                  al_equal(bn, "f32-fma") ||
-                  (
-                    al_equal(bn, "f64-floor") ||
-                    (
-                      al_equal(bn, "f64-ceil") ||
-                      (
-                        al_equal(bn, "f64-trunc") ||
-                        (
-                          al_equal(bn, "f64-vec-ref") ||
-                          (
-                            al_equal(bn, "f32-vec-ref") ||
-                            (
-                              al_equal(bn, "f64-vec-dot") ||
-                              (
-                                al_equal(bn, "f32-vec-dot") ||
-                                (
-                                  al_equal(bn, "f32-vec-dot-at") ||
-                                  (
-                                    al_equal(bn, "f64-vec-sum") ||
-                                    (
-                                      al_equal(bn, "f32-vec-sum") ||
-                                      (
-                                        al_equal(bn, "ext-bytes-f32-dot-at") ||
-                                        (
-                                          al_equal(bn, "ext-bytes-f32-l2-at") ||
-                                          (
-                                            al_equal(bn, "__xa_raw_f64_ref") ||
-                                            (
-                                              al_equal(bn, "bits->f64") ||
-                                              (
-                                                al_equal(bn, "bytes-f64-at") ||
-                                                (
-                                                  al_equal(bn, "ffi-read-f64") ||
-                                                  (al_equal(bn, "ffi-read-f32") || (al_equal(bn, "ffi-f64-dot-ptr") || al_equal(bn, "error")))
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    bn,
+    " f64+ f64- f64* f64/ f64sqrt f64-fma f32-fma f64-floor f64-ceil f64-trunc f64-vec-ref f32-vec-ref f64-vec-dot f32-vec-dot f32-vec-dot-at f64-vec-sum f32-vec-sum ext-bytes-f32-dot-at ext-bytes-f32-l2-at __xa_raw_f64_ref bits->f64 bytes-f64-at ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr error "
   );
 }
 

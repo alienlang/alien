@@ -35,21 +35,31 @@ xa_be_leaf_rw_rt_sym(Ins) ->
 xa_be_leaf_rw_arg(Ins, I) ->
     al_nth(I, xa_air_inst_args(Ins)).
 
-%% True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
-%% which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
-%% terminator and matching edges, and scans `order` on multi-pred joins).
+%% True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+%% via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+%% `pc[bn] == 1`, scans only pb's terminator to verify slot k.
 xa_be_leaf_rw_single_entry_p(Ref, Bn, Pb, K) ->
-    B = xa_be_leaf_rw_blk(Ref, Bn),
-    Rs = xa_be_leaf_rw_refs_to(Ref, Bn),
-    case al_truthy(B) of
-        true ->
-            (al_null(xa_be_leaf_rb_params(B)) andalso
-                (is_list(Rs) andalso Rs =/= []) andalso
-                al_null(al_cdr(Rs)) andalso
-                (al_nth(0, al_car(Rs)) =:= Pb) andalso
-                (al_nth(1, al_car(Rs)) =:= K));
+    Pc = maps:get("pc", Ref, nil),
+    B = case (maps:is_key(Bn, Pc) andalso (maps:get(Bn, Pc, nil) =:= 1)) of
+        true -> xa_be_leaf_rw_blk(Ref, Bn);
         false -> nil
-    end.
+    end,
+    Pr = case (al_truthy(B) andalso al_null(xa_be_leaf_rb_params(B))) of
+        true -> maps:get("preds", Ref, nil);
+        false -> nil
+    end,
+    Pm = case (al_truthy(Pr) andalso maps:is_key(Bn, Pr)) of
+        true -> maps:get(Bn, Pr, nil);
+        false -> nil
+    end,
+    Rs = case (al_truthy(Pm) andalso maps:is_key(Pb, Pm)) of
+        true -> xa_be_leaf_rw_refs_to(Ref, Bn);
+        false -> nil
+    end,
+    ((is_list(Rs) andalso Rs =/= []) andalso
+        al_null(al_cdr(Rs)) andalso
+        (al_nth(0, al_car(Rs)) =:= Pb) andalso
+        (al_nth(1, al_car(Rs)) =:= K)).
 
 %% Retype parameter pn to type ty in the function parameter list and in its defining block's parameter list.
 xa_be_leaf_rw_retype_param(Ref, Pn, Ty) ->

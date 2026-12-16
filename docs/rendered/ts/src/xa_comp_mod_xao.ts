@@ -1994,42 +1994,9 @@ export function xaXaoT21VecHeadP(hs: unknown): unknown {
 
 /** Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings. */
 export function xaXaoT21LenvecHeadP(hs: unknown): unknown {
-  return (
-    al_equal(hs, "f64-vec") ||
-    (
-      al_equal(hs, "i64-vec") ||
-      (
-        al_equal(hs, "f32-vec") ||
-        (
-          al_equal(hs, "i32-vec") ||
-          (
-            al_equal(hs, "u8-vec") ||
-            (
-              al_equal(hs, "!f64-vec") ||
-              (
-                al_equal(hs, "!i64-vec") ||
-                (
-                  al_equal(hs, "!f32-vec") ||
-                  (
-                    al_equal(hs, "!i32-vec") ||
-                    (
-                      al_equal(hs, "!u8-vec") ||
-                      (
-                        al_equal(hs, "&f64-vec") ||
-                        (
-                          al_equal(hs, "&i64-vec") ||
-                          (al_equal(hs, "&f32-vec") || (al_equal(hs, "&i32-vec") || al_equal(hs, "&u8-vec")))
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    hs,
+    " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
   );
 }
 

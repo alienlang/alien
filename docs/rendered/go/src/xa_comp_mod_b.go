@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -186,6 +186,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 // local
@@ -3531,6 +3532,776 @@ func xaUmacSymsInNext(forms any, cmap any, dups any, csym map[any]any, out any) 
 		} else {
 			return xaUmacSymsInWalk(alTail(forms), cmap, dups, f, nil, csym, out)
 		}
+	}
+}
+
+// Pure unsigned `(rem quot st)` for `rd / c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts.
+func xaAirOptLoopSemitUdivrem(st any, rd any, c int64, fx_2 any) any {
+	lp := xaAirOptCeilLog2Pair(c, 2, 1)
+	l := alHead(lp)
+	pL := alTail(lp)
+	s := alWrap((l - 1))
+	pS := alDiv(pL, 2)
+	w64 := alBigInt("18446744073709551616")
+	p64s := (w64 * pS)
+	r2 := (c - alMod(p64s, c))
+	nworst := ((w64 - 1) - alMod(w64, c))
+	q := func() any {
+		if ((nworst * r2) < p64s) {
+			t1 := xaAirOptLoopSemit(
+				st,
+				"lv_um",
+				"i64",
+				"l.umulh",
+				[]any{rd, []any{alSym("imm-i"), (alDiv(p64s, c) + 1)}},
+				fx_2,
+			)
+			return xaAirOptLoopSemit(
+				alTail(t1),
+				"lv_uq",
+				"i64",
+				"l.shr",
+				[]any{alHead(t1), []any{alSym("imm-i"), s}},
+				fx_2,
+			)
+		} else {
+			m1 := (alDiv((w64 * (pL - c)), c) + 1)
+			t1 := xaAirOptLoopSemit(st, "lv_um", "i64", "l.umulh", []any{rd, []any{alSym("imm-i"), m1}}, fx_2)
+			t2 := xaAirOptLoopSemit(alTail(t1), "lv_ud", "i64", "l.sub", []any{rd, alHead(t1)}, fx_2)
+			t3 := xaAirOptLoopSemit(
+				alTail(t2),
+				"lv_uh",
+				"i64",
+				"l.shr",
+				[]any{alHead(t2), []any{alSym("imm-i"), 1}},
+				fx_2,
+			)
+			t4 := xaAirOptLoopSemit(alTail(t3), "lv_ua", "i64", "l.add", []any{alHead(t1), alHead(t3)}, fx_2)
+			return xaAirOptLoopSemit(
+				alTail(t4),
+				"lv_uq",
+				"i64",
+				"l.shr",
+				[]any{alHead(t4), []any{alSym("imm-i"), s}},
+				fx_2,
+			)
+		}
+	}()
+	qd := xaAirOptLoopSemit(
+		alTail(q),
+		"lv_qd",
+		"i64",
+		"l.mul",
+		[]any{alHead(q), []any{alSym("imm-i"), c}},
+		fx_2,
+	)
+	rm := xaAirOptLoopSemit(alTail(qd), "lv_rm", "i64", "l.sub", []any{rd, alHead(qd)}, fx_2)
+	return []any{alHead(rm), alHead(q), alTail(rm)}
+}
+
+// Collect secondary affine IVs `(j pname pval dj slow-rs)` among non-primary header params of `lp` in strict `O(P)`.
+// local
+func xaAirOptLoopSivsLoop(hps any, j int64, pidx any, largs any, lp any, fx_2 any, acc any) any {
+	if ((hps == nil) || (largs == nil)) {
+		return reverse(acc)
+	} else {
+		p := alHead(hps)
+		pn := nth(0, p)
+		pty := nth(1, p)
+		pval := alEqual(pty, "val")
+		ok := alAnd(
+			(!(j == pidx)),
+			func() any {
+				return alOr(
+					alEqual(pty, "i64"),
+					func() any {
+						return alAnd(pval, func() any { return xaAirOptLicmTagP(nth(2, p), "fix") })
+					},
+				)
+			},
+		)
+		u := func() any { if alTruthy(ok) { return alHead(largs) }; return nil }()
+		c1 := func() any { if alTruthy(ok) { return xaAirOptLoopPlainStep(u, pn, pval, fx_2) }; return nil }()
+		c2 := func() any { if ((!alTruthy(ok)) || numberp(c1)) { return nil }; return xaAirOptLoopDownPlainStep(u, pn, pval, fx_2) }()
+		o1 := func() any { if ((!alTruthy(ok)) || (!alTruthy(pval)) || numberp(c1) || numberp(c2)) { return nil }; return xaAirOptLoopOvfStep(u, lp, pn, fx_2) }()
+		o2 := func() any { if ((!alTruthy(ok)) || (!alTruthy(pval)) || numberp(c1) || numberp(c2) || pairp(o1)) { return nil }; return xaAirOptLoopDownOvfStep(u, lp, pn, fx_2) }()
+		dj := func() any {
+			if numberp(c1) {
+				return c1
+			} else if numberp(c2) {
+				return c2
+			} else if pairp(o1) {
+				return nth(0, o1)
+			} else if pairp(o2) {
+				return nth(0, o2)
+			} else {
+				return nil
+			}
+		}()
+		rs := func() any {
+			if pairp(o1) {
+				return nth(1, o1)
+			} else if pairp(o2) {
+				return nth(1, o2)
+			} else {
+				return nil
+			}
+		}()
+		return xaAirOptLoopSivsLoop(
+			alTail(hps),
+			alWrap((j + 1)),
+			pidx,
+			alTail(largs),
+			lp,
+			fx_2,
+			func() any { if numberp(dj) { return alCons([]any{j, pn, pval, dj, rs}, acc) }; return acc }(),
+		)
+	}
+}
+
+// Precompute secondary affine IVs of `lp` once per `(lp, iv)` (`O(P)`).
+func xaAirOptLoopSivsOf(lp any, iv any, fx_2 any) any {
+	hps := xaAirBlkParams(alVecRef(alVecRef(fx_2, 0), alVecRef(lp, 0)))
+	return xaAirOptLoopSivsLoop(hps, 0, alVecRef(iv, 0), alVecRef(lp, 6), lp, fx_2, nil)
+}
+
+// Try matching bounds/FFI index `i` over precomputed secondary IVs `sivs` (returns `(lin base sar)` or nil).
+func xaAirOptLoopIdxSivList(i any, lp any, sivs any, fx_2 any) any {
+	if (sivs == nil) {
+		return nil
+	} else {
+		return xaAirOptLoopIdxSivTry(i, lp, sivs, fx_2)
+	}
+}
+
+// True when any non-header block of `lp` branches to a non-cold exit block outside `bset` (skip downward BCE on early-exit loops).
+func xaAirOptLoopDownEarlyExitP(bids any, h any, bset any, fx_2 any) any {
+	if (bids == nil) {
+		return nil
+	} else if (alHead(bids) == h) {
+		return xaAirOptLoopDownEarlyExitP(alTail(bids), h, bset, fx_2)
+	} else {
+		refs := xaAirOptLoopBlkRefs(alVecRef(alVecRef(fx_2, 0), alHead(bids)))
+		if alTruthy(xaAirOptLoopSuccOutP(refs, bset, alVecRef(fx_2, 1), alVecRef(fx_2, 0))) {
+			return true
+		} else {
+			return xaAirOptLoopDownEarlyExitP(alTail(bids), h, bset, fx_2)
+		}
+	}
+}
+
+// True when any `blk-ref` in `refs` targets a non-cold block outside `bset`.
+// local
+func xaAirOptLoopSuccOutP(refs any, bset any, blkidx any, blocks any) any {
+	if (refs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		sid := alGet(blkidx, nth(1, alHead(refs)))
+		return (numberp(sid) &&
+			(!(alHas(bset, sid))) &&
+			(!(alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(alVecRef(blocks, sid)), "cold")))))
+	}()) {
+		return true
+	} else {
+		return xaAirOptLoopSuccOutP(alTail(refs), bset, blkidx, blocks)
+	}
+}
+
+// Try each candidate secondary IV `(j pn pval dj rs)` in `sivs` via `xa-air-opt-loop-idx-one`.
+// local
+func xaAirOptLoopIdxSivTry(i any, lp any, sivs any, fx_2 any) any {
+	if (sivs == nil) {
+		return nil
+	} else {
+		sv := alHead(sivs)
+		miv := []any{nth(0, sv), nth(1, sv), nth(2, sv)}
+		r := xaAirOptLoopIdxOne(i, lp, miv, fx_2)
+		if (!(r == nil)) {
+			return []any{
+				nth(0, r),
+				[]any{alSym("siv"), nth(1, sv), nth(1, r), nth(0, sv), nth(2, sv), nth(3, sv), nth(4, sv)},
+				nth(2, r),
+			}
+		} else {
+			return xaAirOptLoopIdxSivTry(i, lp, alTail(sivs), fx_2)
+		}
+	}
+}
+
+// Endpoint lo/hi lookup supporting both primary (`'x`/`'u`) and secondary (`('siv pname base-ux ...)`) IV bases.
+func xaAirOptLoopEpLo(base any, ep any) any {
+	if pairp(base) {
+		return alVecRef(alGet(alVecRef(ep, 4), nth(1, base)), func() any { if alEq(nth(2, base), alSym("x")) { return 0 }; return 2 }())
+	} else {
+		return alVecRef(ep, func() any { if alEq(base, alSym("x")) { return 0 }; return 2 }())
+	}
+}
+
+// Upper endpoint lookup paired with `xa-air-opt-loop-ep-lo`.
+func xaAirOptLoopEpHi(base any, ep any) any {
+	if pairp(base) {
+		return alVecRef(alGet(alVecRef(ep, 4), nth(1, base)), func() any { if alEq(nth(2, base), alSym("x")) { return 1 }; return 3 }())
+	} else {
+		return alVecRef(ep, func() any { if alEq(base, alSym("x")) { return 1 }; return 3 }())
+	}
+}
+
+// Integer base-2 logarithm of a positive power of two `n`.
+// local
+func xaAirOptLoopLog2(n int64, acc int64) int64 {
+	if (n <= 1) {
+		return acc
+	} else {
+		return xaAirOptLoopLog2(alShr(n, 1), alWrap((acc + 1)))
+	}
+}
+
+// Collect unique secondary IV specs `('siv pname base-ux j pval dj rs)` referenced by bounds/FFI checks.
+// local
+func xaAirOptLoopSivAdd(base any, seen any, acc any) any {
+	if (pairp(base) && (!(alHas(seen, nth(1, base))))) {
+		return alCons(alPut(seen, nth(1, base), true), alCons(base, acc))
+	} else {
+		return alCons(seen, acc)
+	}
+}
+
+// Walk bounds checks `cks` collecting referenced secondary IV specs.
+// local
+func xaAirOptLoopSivCks(cks any, seen any, acc any) any {
+	if (cks == nil) {
+		return alCons(seen, acc)
+	} else {
+		r := xaAirOptLoopSivAdd(nth(1, nth(3, alHead(cks))), seen, acc)
+		return xaAirOptLoopSivCks(alTail(cks), alHead(r), alTail(r))
+	}
+}
+
+// Walk FFI checks `fcks` collecting referenced secondary IV specs.
+// local
+func xaAirOptLoopSivFcks(fcks any, seen any, acc any) any {
+	if (fcks == nil) {
+		return reverse(acc)
+	} else {
+		fc := alHead(fcks)
+		r := func() any { if alEq(nth(0, fc), alSym("sum")) { return xaAirOptLoopSivAdd(nth(1, nth(0, nth(4, fc))), seen, acc) }; return alCons(seen, acc) }()
+		return xaAirOptLoopSivFcks(alTail(fcks), alHead(r), alTail(r))
+	}
+}
+
+// Collect all unique secondary IVs referenced in `cks` and `fcks`.
+func xaAirOptLoopSivCollect(cks any, fcks any) any {
+	r := xaAirOptLoopSivCks(cks, map[any]any{}, nil)
+	return xaAirOptLoopSivFcks(fcks, alHead(r), alTail(r))
+}
+
+// Collect all overflow-slow block ids of secondary IVs referenced in `cks` and `fcks`.
+func xaAirOptLoopSivSlowRs(cks any, fcks any) any {
+	return xaAirOptLoopSivSrsLoop(xaAirOptLoopSivCollect(cks, fcks), nil)
+}
+
+// Worker of `xa-air-opt-loop-siv-slow-rs` over collected secondary IV records.
+// local
+func xaAirOptLoopSivSrsLoop(sivs any, acc any) any {
+	if (sivs == nil) {
+		return acc
+	} else {
+		rs := nth(6, alHead(sivs))
+		return xaAirOptLoopSivSrsLoop(
+			alTail(sivs),
+			func() any { if (rs == nil) { return acc }; return append(rs, acc) }(),
+		)
+	}
+}
+
+// Emit overflow-checked endpoint `[ylo, yhi, ulo, uhi]` for each secondary IV in `sivs` given exact `tm1 = T - 1`.
+func xaAirOptLoopSivBuild(sivs any, lp any, dk any, tm1 any, st any, fx_2 any, sm any) any {
+	if (sivs == nil) {
+		return alCons(sm, st)
+	} else {
+		sv := alHead(sivs)
+		pn := nth(1, sv)
+		j := nth(3, sv)
+		pval := nth(4, sv)
+		dj := nth(5, sv)
+		rs := nth(6, sv)
+		y0r := xaAirOptLoopB0Lp(lp, []any{j, pn, pval}, dk, alVecRef(st, 2), fx_2)
+		st0 := []any{alVecRef(st, 0), alVecRef(st, 1), alTail(y0r)}
+		y0 := alHead(y0r)
+		dl := xaAirOptLoopOvf("l.mul.ovf", tm1, []any{alSym("imm-i"), dj}, st0, fx_2)
+		y1 := xaAirOptLoopOvf("l.add.ovf", y0, alHead(dl), alTail(dl), fx_2)
+		st1 := func() any { if (rs == nil) { return alTail(y1) }; return alTail(xaAirOptLoopOvf("l.add.ovf", alHead(y1), []any{alSym("imm-i"), dj}, alTail(y1), fx_2)) }()
+		ylo := func() any { if (dj > 0) { return y0 }; return alHead(y1) }()
+		yhi := func() any { if (dj > 0) { return alHead(y1) }; return y0 }()
+		if alTruthy(pval) {
+			ul := xaAirOptLoopSemit(st1, "lv_sul", "i64", "l.sar", []any{ylo, []any{alSym("imm-i"), 3}}, fx_2)
+			uh := xaAirOptLoopSemit(
+				alTail(ul),
+				"lv_suh",
+				"i64",
+				"l.sar",
+				[]any{yhi, []any{alSym("imm-i"), 3}},
+				fx_2,
+			)
+			return xaAirOptLoopSivBuild(
+				alTail(sivs),
+				lp,
+				dk,
+				tm1,
+				alTail(uh),
+				fx_2,
+				alPut(sm, pn, []any{ylo, yhi, alHead(ul), alHead(uh)}),
+			)
+		} else {
+			return xaAirOptLoopSivBuild(
+				alTail(sivs),
+				lp,
+				dk,
+				tm1,
+				st1,
+				fx_2,
+				alPut(sm, pn, []any{ylo, yhi, ylo, yhi}),
+			)
+		}
+	}
+}
+
+// Build secondary-IV endpoint map for an upward loop (no-op with zero instructions when no secondary IV is used).
+func xaAirOptLoopSivEpsUp(cks any, fcks any, lp any, dk any, b0 any, xhi any, lm1 any, uq any, c int64, p2 any, np2 any, st any, fx_2 any) any {
+	sivs := xaAirOptLoopSivCollect(cks, fcks)
+	if (sivs == nil) {
+		return alCons(map[any]any{}, st)
+	} else {
+		sp := xaAirOptLoopOvf("l.sub.ovf", xhi, b0, st, fx_2)
+		tm1r := func() any {
+			if (c == 1) {
+				return sp
+			} else if (alTruthy(p2) || (c == 8)) {
+				return xaAirOptLoopSemit(
+					alTail(sp),
+					"lv_tm1",
+					"i64",
+					"l.shr",
+					[]any{alHead(sp), []any{alSym("imm-i"), xaAirOptLoopLog2(c, 0)}},
+					fx_2,
+				)
+			} else if (alTruthy(np2) && (!(uq == nil)) && (!(lm1 == nil))) {
+				return alCons(uq, alTail(xaAirOptLoopOvf("l.sub.ovf", lm1, b0, alTail(sp), fx_2)))
+			} else {
+				return nil
+			}
+		}()
+		if (tm1r == nil) {
+			return nil
+		} else {
+			return xaAirOptLoopSivBuild(sivs, lp, dk, alHead(tm1r), alTail(tm1r), fx_2, map[any]any{})
+		}
+	}
+}
+
+// Downward-counting loop BCE dispatch builder (`c < 0`, continue while `X > L` or `X >= L`, `step = c = -d`).
+func xaAirOptLoopBceDown(cks any, fcks any, wf any, lp any, iv any, fx_2 any, dk any, b0 any, mlOp any, mlMs any, mt int64) any {
+	am := alVecRef(dk, 2)
+	pval := alVecRef(iv, 2)
+	d := alWrap((0 - alVecRef(iv, 5)))
+	incl := alVecRef(iv, 13)
+	lv := xaAirOptLoopImm(mlOp)
+	stInit := []any{nil, nil, mlMs}
+	l0 := func() any {
+		if (!alTruthy(incl)) {
+			return alCons(mlOp, stInit)
+		} else if numberp(lv) {
+			if (lv <= -1152921504606846976) {
+				return nil
+			} else {
+				return alCons([]any{alSym("imm-i"), alWrap((lv - 1))}, stInit)
+			}
+		} else if alTruthy(xaAirOptLicmVarP(mlOp)) {
+			return xaAirOptLoopSemit(stInit, "lv_dl", "i64", "l.sub", []any{mlOp, []any{alSym("imm-i"), 1}}, fx_2)
+		} else {
+			return nil
+		}
+	}()
+	if (l0 == nil) {
+		return nil
+	} else {
+		tc := xaAirOptLoopSemit(alTail(l0), "lv_tc", "i64", "l.sub", []any{alHead(b0), alHead(l0)}, fx_2)
+		sm := xaAirOptLoopSemit(
+			alTail(tc),
+			"lv_sm",
+			"b1",
+			"l.lt",
+			[]any{alHead(tc), []any{alSym("imm-i"), alWrap((mt * d))}},
+			fx_2,
+		)
+		k := xaListLen(alVecRef(alVecRef(alTail(sm), 2), 0))
+		lck := func() any { if (alTruthy(incl) && (!numberp(lv))) { return xaAirOptLoopOvf("l.sub.ovf", mlOp, []any{alSym("imm-i"), 1}, alTail(sm), fx_2) }; return alCons(alHead(l0), alTail(sm)) }()
+		lim := alHead(lck)
+		limv := xaAirOptLoopImm(lim)
+		s0 := xaAirOptLoopGood("l.gt", alHead(b0), lim, alTail(lck), fx_2)
+		s1 := func() any { if numberp(limv) { return func() any { if (limv >= alWrap((-1152921504606846976 + d))) { return s0 }; return nil }() }; return alTail(xaAirOptLoopOvf("l.sub.ovf", lim, []any{alSym("imm-i"), d}, s0, fx_2)) }()
+		lp1 := func() any {
+			if (s1 == nil) {
+				return nil
+			} else if alTruthy(incl) {
+				return alCons(mlOp, s1)
+			} else if (numberp(limv) && (limv < 1152921504606846975)) {
+				return alCons([]any{alSym("imm-i"), alWrap((limv + 1))}, s1)
+			} else {
+				return xaAirOptLoopOvf("l.add.ovf", lim, []any{alSym("imm-i"), 1}, s1, fx_2)
+			}
+		}()
+		sp := func() any { if (lp1 == nil) { return nil }; return xaAirOptLoopOvf("l.sub.ovf", alHead(b0), alHead(lp1), alTail(lp1), fx_2) }()
+		limT0 := func() any { if numberp(lv) { return (alMod(lv, 8) == 0) }; return xaAirOptTag0LimP(alVecRef(iv, 4), alVecRef(iv, 12), fx_2) }()
+		b0T0 := alOr(
+			alEqual(alHead(b0), []any{alSym("imm-i"), 0}),
+			func() any {
+				return xaAirOptTagsHasP(xaAirOptLicmFactsOf(alVecRef(iv, 1), alVecRef(fx_2, 2)), "fix")
+			},
+		)
+		t0S8 := alAnd(
+			pval,
+			func() any {
+				return alAnd(
+					(d == 8),
+					func() any {
+						return alAnd((!alTruthy(incl)), func() any { return alAnd(b0T0, func() any { return limT0 }) })
+					},
+				)
+			},
+		)
+		p2 := ((!alTruthy(t0S8)) && (d > 1) && ((d & alWrap((d - 1))) == 0))
+		xr := func() any {
+			if (sp == nil) {
+				return nil
+			} else if alTruthy(t0S8) {
+				xl := func() any { if (numberp(limv) && (limv <= 1152921504606846967)) { return alCons([]any{alSym("imm-i"), alWrap((limv + 8))}, alTail(sp)) }; return xaAirOptLoopOvf("l.add.ovf", lim, []any{alSym("imm-i"), 8}, alTail(sp), fx_2) }()
+				xd := xaAirOptLoopOvf("l.sub.ovf", alHead(b0), alHead(xl), alTail(xl), fx_2)
+				tq := xaAirOptLoopSemit(
+					alTail(xd),
+					"lv_tm1",
+					"i64",
+					"l.shr",
+					[]any{alHead(xd), []any{alSym("imm-i"), 3}},
+					fx_2,
+				)
+				return []any{alHead(xl), alHead(tq), alTail(tq)}
+			} else if (d == 1) {
+				return []any{alHead(lp1), alHead(sp), alTail(sp)}
+			} else if alTruthy(p2) {
+				rm := xaAirOptLoopSemit(
+					alTail(sp),
+					"lv_rm",
+					"i64",
+					"l.and",
+					[]any{alHead(sp), []any{alSym("imm-i"), alWrap((d - 1))}},
+					fx_2,
+				)
+				xl := xaAirOptLoopOvf("l.add.ovf", alHead(lp1), alHead(rm), alTail(rm), fx_2)
+				xd := xaAirOptLoopSemit(alTail(xl), "lv_xd", "i64", "l.sub", []any{alHead(sp), alHead(rm)}, fx_2)
+				tq := xaAirOptLoopSemit(
+					alTail(xd),
+					"lv_tm1",
+					"i64",
+					"l.shr",
+					[]any{alHead(xd), []any{alSym("imm-i"), xaAirOptLoopLog2(d, 0)}},
+					fx_2,
+				)
+				return []any{alHead(xl), alHead(tq), alTail(tq)}
+			} else {
+				qr := xaAirOptLoopSemitUdivrem(alTail(sp), alHead(sp), d, fx_2)
+				xl := xaAirOptLoopOvf("l.add.ovf", alHead(lp1), nth(0, qr), nth(2, qr), fx_2)
+				return []any{alHead(xl), nth(1, qr), alTail(xl)}
+			}
+		}()
+		xlo := func() any { if (xr == nil) { return nil }; return nth(0, xr) }()
+		tm1 := func() any { if (xr == nil) { return nil }; return nth(1, xr) }()
+		stx := func() any { if (xr == nil) { return nil }; return nth(2, xr) }()
+		ulo := func() any {
+			if (xr == nil) {
+				return nil
+			} else if alTruthy(pval) {
+				return xaAirOptLoopSemit(stx, "lv_ul", "i64", "l.sar", []any{xlo, []any{alSym("imm-i"), 3}}, fx_2)
+			} else {
+				return alCons(xlo, stx)
+			}
+		}()
+		uhi := func() any {
+			if (ulo == nil) {
+				return nil
+			} else if alTruthy(pval) {
+				return xaAirOptLoopSemit(
+					alTail(ulo),
+					"lv_uh",
+					"i64",
+					"l.sar",
+					[]any{alHead(b0), []any{alSym("imm-i"), 3}},
+					fx_2,
+				)
+			} else {
+				return alCons(alHead(b0), alTail(ulo))
+			}
+		}()
+		sivs := func() any { if (uhi == nil) { return nil }; return xaAirOptLoopSivCollect(cks, fcks) }()
+		sr := func() any {
+			if (uhi == nil) {
+				return nil
+			} else if (sivs == nil) {
+				return alCons(map[any]any{}, alTail(uhi))
+			} else {
+				return xaAirOptLoopSivBuild(sivs, lp, dk, tm1, alTail(uhi), fx_2, map[any]any{})
+			}
+		}()
+		ep := func() any { if (sr == nil) { return nil }; return []any{xlo, alHead(b0), alHead(ulo), alHead(uhi), alHead(sr)} }()
+		gs := func() any { if (ep == nil) { return nil }; return xaAirOptLoopGroups(cks, lp, fx_2, am, alVecRef(alTail(sr), 2), nil) }()
+		st0 := func() any {
+			if (gs == nil) {
+				return nil
+			} else {
+				return xaAirOptLoopGconds(
+					alHead(gs),
+					ep,
+					[]any{alVecRef(alTail(sr), 0), alVecRef(alTail(sr), 1), alTail(gs)},
+					fx_2,
+				)
+			}
+		}()
+		st1 := func() any { if (st0 == nil) { return nil }; return xaAirOptLoopFfiConds(fcks, lp, iv, fx_2, am, ep, st0, map[any]any{}) }()
+		st := func() any { if (st1 == nil) { return nil }; return xaAirOptLoopNobad(st1, fx_2) }()
+		wc := func() any {
+			if (st == nil) {
+				return nil
+			} else if (wf == nil) {
+				return alCons(alVecRef(st, 0), alVecRef(st, 2))
+			} else {
+				return xaAirOptLoopWfConds(wf, am, alVecRef(st, 2), alVecRef(st, 0), fx_2)
+			}
+		}()
+		ok := func() any { if (wc == nil) { return nil }; return xaAirOptLoopAll(alHead(wc), alTail(wc), fx_2) }()
+		if (ok == nil) {
+			return nil
+		} else {
+			return []any{alHead(ok), alHead(sm), k, alTail(ok)}
+		}
+	}
+}
+
+// Build `(cons psyms pmap)` from parameter name strings `names` (`O(N)`).
+// local
+func xaAirLS1BuildPmap(names any, psyms any, pmap any) any {
+	if (names == nil) {
+		return alCons(reverse(psyms), pmap)
+	} else {
+		s := alSym(alHead(names))
+		return xaAirLS1BuildPmap(alTail(names), alCons(s, psyms), alPut(pmap, s, true))
+	}
+}
+
+// Push pair elements of `xs` paired with shadow map `sh` onto `stk` (`O(|xs|)`).
+// local
+func xaAirLS1PushSh(xs any, sh any, stk any) any {
+	if (!pairp(xs)) {
+		return stk
+	} else {
+		return xaAirLS1PushSh(
+			alTail(xs),
+			sh,
+			func() any { if pairp(alHead(xs)) { return alCons(alCons(alHead(xs), sh), stk) }; return stk }(),
+		)
+	}
+}
+
+// Push all pair expressions in `cond` clauses `cls` paired with `sh` onto `stk`.
+// local
+func xaAirLS1PushCond(cls any, sh any, stk any) any {
+	if (!pairp(cls)) {
+		return stk
+	} else {
+		return xaAirLS1PushCond(
+			alTail(cls),
+			sh,
+			func() any { if pairp(alHead(cls)) { return xaAirLS1PushSh(alHead(cls), sh, stk) }; return stk }(),
+		)
+	}
+}
+
+// Add any parameter symbols from `pmap` bound by binder list/sym `syms` (`x` or `(x T)`) into `sh`.
+// local
+func xaAirLS1AddSh(syms any, pmap any, sh any) any {
+	if (syms == nil) {
+		return sh
+	} else if symbolp(syms) {
+		if alHas(pmap, syms) {
+			return alPut(sh, syms, true)
+		} else {
+			return sh
+		}
+	} else if (!pairp(syms)) {
+		return sh
+	} else {
+		v := func() any { if pairp(alHead(syms)) { return alHead(alHead(syms)) }; return alHead(syms) }()
+		return xaAirLS1AddSh(
+			alTail(syms),
+			pmap,
+			func() any { if (symbolp(v) && (!(v == nil)) && alHas(pmap, v)) { return alPut(sh, v, true) }; return sh }(),
+		)
+	}
+}
+
+// Walk `let`/`let*` bindings `bnds`, pushing RHSs with `rsh` and accumulating shadowed params in `bsh`.
+// local
+func xaAirLS1PushBnds(bnds any, pmap any, rsh any, bsh any, seq any, stk any) any {
+	if (bnds == nil) {
+		return alCons(stk, bsh)
+	} else if (!pairp(bnds)) {
+		return alSym("all")
+	} else {
+		b := alHead(bnds)
+		bv := func() any { if pairp(b) { return xaMacBndVar(b) }; return nil }()
+		s1 := func() any { if (pairp(b) && pairp(alTail(b))) { return xaAirLS1PushSh(alTail(b), rsh, stk) }; return stk }()
+		b1 := func() any { if (symbolp(bv) && (!(bv == nil)) && alHas(pmap, bv)) { return alPut(bsh, bv, true) }; return bsh }()
+		return xaAirLS1PushBnds(
+			alTail(bnds),
+			pmap,
+			func() any { if alTruthy(seq) { return b1 }; return rsh }(),
+			b1,
+			seq,
+			s1,
+		)
+	}
+}
+
+// Check `(fsym args...)` against `psyms` under `sh`, marking varying params in `vmap` and pushing pair args.
+// local
+func xaAirLS1CallArgs(as any, psyms any, sh any, vmap any, stk any) any {
+	if ((as == nil) && (psyms == nil)) {
+		return alCons(vmap, stk)
+	} else if ((as == nil) || (psyms == nil)) {
+		return alSym("all")
+	} else {
+		a := alHead(as)
+		ps := alHead(psyms)
+		vm1 := func() any { if (alEq(a, ps) && (!(alHas(sh, ps)))) { return vmap }; return alPut(vmap, ps, true) }()
+		return xaAirLS1CallArgs(
+			alTail(as),
+			alTail(psyms),
+			sh,
+			vm1,
+			func() any { if pairp(a) { return alCons(alCons(a, sh), stk) }; return stk }(),
+		)
+	}
+}
+
+// Single-pass AST walk collecting all varying parameter symbols into a map (`'all` on improper/arity-mismatch forms).
+// local
+func xaAirLS1VarWalk(stk any, fsym any, psyms any, pmap any, vmap any, seen any) any {
+	if (stk == nil) {
+		if alTruthy(seen) {
+			return vmap
+		} else {
+			return alSym("all")
+		}
+	} else {
+		it := alHead(stk)
+		e := alHead(it)
+		sh := alTail(it)
+		rem := alTail(stk)
+		if (!pairp(e)) {
+			return xaAirLS1VarWalk(rem, fsym, psyms, pmap, vmap, seen)
+		} else if (!alTruthy(xaAirProperListP(e))) {
+			return alSym("all")
+		} else {
+			hd := alHead(e)
+			as := alTail(e)
+			if alEq(hd, alSym("quote")) {
+				return xaAirLS1VarWalk(rem, fsym, psyms, pmap, vmap, seen)
+			} else if alEq(hd, fsym) {
+				cr := xaAirLS1CallArgs(as, psyms, sh, vmap, rem)
+				if alEq(cr, alSym("all")) {
+					return alSym("all")
+				} else {
+					return xaAirLS1VarWalk(alTail(cr), fsym, psyms, pmap, alHead(cr), true)
+				}
+			} else if (alEq(hd, alSym("let")) || alEq(hd, alSym("let*"))) {
+				if (!pairp(as)) {
+					return xaAirLS1VarWalk(rem, fsym, psyms, pmap, vmap, seen)
+				} else {
+					br := xaAirLS1PushBnds(alHead(as), pmap, sh, sh, alEq(hd, alSym("let*")), rem)
+					if alEq(br, alSym("all")) {
+						return alSym("all")
+					} else {
+						return xaAirLS1VarWalk(
+							xaAirLS1PushSh(alTail(as), alTail(br), alHead(br)),
+							fsym,
+							psyms,
+							pmap,
+							vmap,
+							seen,
+						)
+					}
+				}
+			} else if alEq(hd, alSym("lambda")) {
+				s1 := func() any { if pairp(as) { return xaAirLS1PushSh(alTail(as), xaAirLS1AddSh(alHead(as), pmap, sh), rem) }; return rem }()
+				return xaAirLS1VarWalk(s1, fsym, psyms, pmap, vmap, seen)
+			} else if alEq(hd, alSym("mv-let")) {
+				sh1 := func() any { if pairp(as) { return xaAirLS1AddSh(alHead(as), pmap, sh) }; return sh }()
+				s1 := func() any { if (pairp(as) && pairp(alTail(as)) && pairp(alHead(alTail(as)))) { return alCons(alCons(alHead(alTail(as)), sh), rem) }; return rem }()
+				s2 := func() any { if (pairp(as) && pairp(alTail(as))) { return xaAirLS1PushSh(alTail(alTail(as)), sh1, s1) }; return s1 }()
+				return xaAirLS1VarWalk(s2, fsym, psyms, pmap, vmap, seen)
+			} else if alEq(hd, alSym("cond")) {
+				return xaAirLS1VarWalk(xaAirLS1PushCond(as, sh, rem), fsym, psyms, pmap, vmap, seen)
+			} else {
+				return xaAirLS1VarWalk(xaAirLS1PushSh(e, sh, rem), fsym, psyms, pmap, vmap, seen)
+			}
+		}
+	}
+}
+
+// True when any symbol in `vmap` occurs anywhere in the trees of worklist `stk` (`O(|stk|)` via `O(1)` lookup).
+// local
+func xaAirLS1MentionsSetP(stk any, vmap any) any {
+	if (stk == nil) {
+		return nil
+	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil)) && alHas(vmap, alHead(stk))) {
+		return true
+	} else if pairp(alHead(stk)) {
+		return xaAirLS1MentionsSetP(
+			alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))),
+			vmap,
+		)
+	} else {
+		return xaAirLS1MentionsSetP(alTail(stk), vmap)
+	}
+}
+
+// Partition parameter guards `gs` into `(cons inv-gs var-gs)` in single-pass `O(AST + N + G)`.
+func xaAirLS1PartGuards(fname any, names any, gs any, core any) any {
+	pm := xaAirLS1BuildPmap(names, nil, map[any]any{})
+	vr := xaAirLS1VarWalk(
+		[]any{alCons(core, map[any]any{})},
+		alSym(fname),
+		alHead(pm),
+		alTail(pm),
+		map[any]any{},
+		nil,
+	)
+	vmap := func() any { if alEq(vr, alSym("all")) { return alTail(pm) }; return vr }()
+	if (alLen(vmap) == 0) {
+		return alCons(gs, nil)
+	} else {
+		return xaAirLS1PartLoop(gs, vmap, nil, nil)
+	}
+}
+
+// Worker of `xa-air-l-s1-part-guards` preserving guard order inside both partitions.
+// local
+func xaAirLS1PartLoop(gs any, vmap any, inv any, var_ any) any {
+	if (gs == nil) {
+		return alCons(reverse(inv), reverse(var_))
+	} else if alTruthy(xaAirLS1MentionsSetP([]any{alHead(gs)}, vmap)) {
+		return xaAirLS1PartLoop(alTail(gs), vmap, inv, alCons(alHead(gs), var_))
+	} else {
+		return xaAirLS1PartLoop(alTail(gs), vmap, alCons(alHead(gs), inv), var_)
 	}
 }
 

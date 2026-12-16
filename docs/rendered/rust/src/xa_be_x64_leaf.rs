@@ -58,96 +58,9 @@ pub fn xa_be_x64_leaf_in_p(x: Val, xs: Val) -> Val {
 /// Report whether an AIR-L opcode may appear in a leaf body: constants, pinned refinements, tag/untag, select,
 /// integer ALU, bit counts and compares (no memory, TC, allocation, call, division, overflow branch or check).
 pub fn xa_be_x64_leaf_air_op_ok_p(op: Val) -> Val {
-    (
-        (op == "h.const") ||
-        (
-            (op == "h.refine") ||
-            (
-                (op == "l.val.bits") ||
-                (
-                    (op == "l.fix.word") ||
-                    (
-                        (op == "l.select") ||
-                        (
-                            (op == "l.add") ||
-                            (
-                                (op == "l.sub") ||
-                                (
-                                    (op == "l.mul") ||
-                                    (
-                                        (op == "l.and") ||
-                                        (
-                                            (op == "l.or") ||
-                                            (
-                                                (op == "l.xor") ||
-                                                (
-                                                    (op == "l.shl") ||
-                                                    (
-                                                        (op == "l.shr") ||
-                                                        (
-                                                            (op == "l.sar") ||
-                                                            (
-                                                                (op == "l.neg") ||
-                                                                (
-                                                                    (op == "l.not") ||
-                                                                    (
-                                                                        (op == "l.clz") ||
-                                                                        (
-                                                                            (op == "l.ctz") ||
-                                                                            (
-                                                                                (op == "l.popcnt") ||
-                                                                                (
-                                                                                    (op == "l.bswap") ||
-                                                                                    (
-                                                                                        (op == "l.rotr32") ||
-                                                                                        (
-                                                                                            (op == "l.eq") ||
-                                                                                            (
-                                                                                                (op == "l.ne") ||
-                                                                                                (
-                                                                                                    (op == "l.lt") ||
-                                                                                                    (
-                                                                                                        (op == "l.le") ||
-                                                                                                        (
-                                                                                                            (op == "l.gt") ||
-                                                                                                            (
-                                                                                                                (op == "l.ge") ||
-                                                                                                                (
-                                                                                                                    (op == "l.ult") ||
-                                                                                                                    (
-                                                                                                                        (op == "l.ule") ||
-                                                                                                                        (
-                                                                                                                            (op == "l.ugt") ||
-                                                                                                                            ((op == "l.uge") || ((op == "l.zext") || ((op == "l.sext") || (op == "l.trunc"))))
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        op,
+        " h.const h.refine l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.clz l.ctz l.popcnt l.bswap l.rotr32 l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "
     )
 }
 

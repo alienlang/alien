@@ -3079,21 +3079,10 @@ template <typename V = AlVal>
 
 /// Recognizes the five packed length-indexed vector heads in bare, unique `!`, and borrowed `&` spellings.
 [[nodiscard]] AlVal xa_xao_t21_lenvec_head_p(auto hs) {
-  return (al_equal(hs, "f64-vec") ||
-    al_equal(hs, "i64-vec") ||
-    al_equal(hs, "f32-vec") ||
-    al_equal(hs, "i32-vec") ||
-    al_equal(hs, "u8-vec") ||
-    al_equal(hs, "!f64-vec") ||
-    al_equal(hs, "!i64-vec") ||
-    al_equal(hs, "!f32-vec") ||
-    al_equal(hs, "!i32-vec") ||
-    al_equal(hs, "!u8-vec") ||
-    al_equal(hs, "&f64-vec") ||
-    al_equal(hs, "&i64-vec") ||
-    al_equal(hs, "&f32-vec") ||
-    al_equal(hs, "&i32-vec") ||
-    al_equal(hs, "&u8-vec"));
+  return xa_set_has(
+    hs,
+    " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
+  );
 }
 
 /// Recognizes structural record type heads (bare, unique `!`, borrowed `&`).

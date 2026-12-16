@@ -4007,14 +4007,14 @@ def xa_air_opt_loop_ffi_sb_op_p(a, fx):
 
 # Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
 # local
-def xa_air_opt_loop_ffi_sum_parts(a0, a1, lp, iv, fx):
+def xa_air_opt_loop_ffi_sum_parts(a0, a1, lp, iv, sivs, fx):
     w0 = xa_air_opt_loop_ffi_inv_wp(a0, lp, fx)
-    s1 = (None if (w0 is None) else xa_air_opt_loop_idx(a1, lp, iv, fx))
+    s1 = (None if (w0 is None) else xa_air_opt_loop_idx(a1, lp, iv, sivs, fx))
     if ((not (s1 is None)) and (not al_truthy(nth(2, s1))) and (xa_list_len(nth(2, nth(0, s1))) <= 1)):
         return cons(w0, s1)
     else:
         w1 = xa_air_opt_loop_ffi_inv_wp(a1, lp, fx)
-        s0 = (None if (w1 is None) else xa_air_opt_loop_idx(a0, lp, iv, fx))
+        s0 = (None if (w1 is None) else xa_air_opt_loop_idx(a0, lp, iv, sivs, fx))
         if ((not (s0 is None)) and (not al_truthy(nth(2, s0))) and (xa_list_len(nth(2, nth(0, s0))) <= 1)):
             return cons(w1, s0)
         else:
@@ -4023,7 +4023,7 @@ def xa_air_opt_loop_ffi_sum_parts(a0, a1, lp, iv, fx):
 # Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 # wp-spec extra)` or nil.
 # local
-def xa_air_opt_loop_ffi_check(b, lp, iv, fx):
+def xa_air_opt_loop_ffi_check(b, lp, iv, sivs, fx):
     blocks = fx[0]
     blkidx = fx[1]
     term = xa_air_blk_term(al_vec_ref(blocks, b))
@@ -4076,7 +4076,7 @@ def xa_air_opt_loop_ffi_check(b, lp, iv, fx):
         elif (al_equal(xa_air_opt_loop_def_op(lhs, fx), "l.add") and
             al_num_eq(xa_list_len(xa_air_opt_loop_def_args(lhs, fx)), 2)):
             la = xa_air_opt_loop_def_args(lhs, fx)
-            sp = xa_air_opt_loop_ffi_sum_parts(nth(0, la), nth(1, la), lp, iv, fx)
+            sp = xa_air_opt_loop_ffi_sum_parts(nth(0, la), nth(1, la), lp, iv, sivs, fx)
             if (sp is None):
                 return None
             else:
@@ -4087,16 +4087,16 @@ def xa_air_opt_loop_ffi_check(b, lp, iv, fx):
         return None
 
 # Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-def xa_air_opt_loop_ffi_checks(bids, lp, iv, fx, acc):
+def xa_air_opt_loop_ffi_checks(bids, lp, iv, sivs, fx, acc):
     if ((bids is None) or (xa_list_len(acc) >= 64)):
         return reverse(acc)
     elif (al_num_eq(head(bids), lp[0]) or
         al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(fx[0], head(bids))), "cold")) or
         (not al_truthy(xa_air_v_dom_p(fx[1].get(nth(1, iv[6])), head(bids), fx[5])))):
-        return xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, fx, acc)
+        return xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, sivs, fx, acc)
     else:
-        ck = xa_air_opt_loop_ffi_check(head(bids), lp, iv, fx)
-        return xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, fx, (acc if (ck is None) else cons(ck, acc)))
+        ck = xa_air_opt_loop_ffi_check(head(bids), lp, iv, sivs, fx)
+        return xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, sivs, fx, (acc if (ck is None) else cons(ck, acc)))
 
 # Record each FFI guard's forced pass arm in forcing map `m`.
 def xa_air_opt_loop_ffi_fmap(fcks, m):
@@ -4187,17 +4187,14 @@ def xa_air_opt_loop_ffi_cond1(fc, lp, iv, fx, am, ep, st, seen):
             st0 = [tail(mw)[0], tail(mw)[1], tail(rt)]
             sv = head(rs)
             s = nth(0, l)
-            bx = al_eq(nth(1, sp), sym("x"))
+            elo = xa_air_opt_loop_ep_lo(nth(1, sp), ep)
+            ehi = xa_air_opt_loop_ep_hi(nth(1, sp), ep)
             st1 = (st0 if (sv is None) else xa_air_opt_loop_good("l.ge", sv, [sym("imm-i"), 0], st0, fx))
-            w0 = (
-                cons(al_vec_ref(ep, (0 if al_truthy(bx) else 2)), st1)
-                if (sv is None)
-                else xa_air_opt_loop_ovf("l.mul.ovf", al_vec_ref(ep, (0 if al_truthy(bx) else 2)), sv, st1, fx)
-            )
+            w0 = (cons(elo, st1) if (sv is None) else xa_air_opt_loop_ovf("l.mul.ovf", elo, sv, st1, fx))
             w1 = (
-                cons(al_vec_ref(ep, (1 if al_truthy(bx) else 3)), tail(w0))
+                cons(ehi, tail(w0))
                 if (sv is None)
-                else xa_air_opt_loop_ovf("l.mul.ovf", al_vec_ref(ep, (1 if al_truthy(bx) else 3)), sv, tail(w0), fx)
+                else xa_air_opt_loop_ovf("l.mul.ovf", ehi, sv, tail(w0), fx)
             )
             tt = xa_air_opt_loop_tsum(head(rt), None, tail(w1), fx)
             lo = xa_air_opt_loop_gend(head((w1 if (s < 0) else w0)), s, head(tt), nth(3, l), None, tail(tt), fx)

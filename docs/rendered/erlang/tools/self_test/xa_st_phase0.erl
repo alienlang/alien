@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 182 fns, 0 structs | 25 effectful]
+% [Alien pure view (erlang) | 183 fns, 0 structs | 25 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_r2_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_irv_parity/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix_host_p/1, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0, xat_phase0_forward_macro_guard/1, xat_phase0_forward_macro_guard_compiler/1, xat_phase0_forward_macro_selfcheck/0]).
@@ -2700,7 +2700,30 @@ xat_irvp_defs(Forms, Names, Acc) ->
             )
     end.
 
-%% Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+%% Extract space-delimited tokens from flat `xa-set-has` table `s` matching `pred` into set map `acc`.
+% local
+% -spec xat_irvp_set_toks(any(), integer(), integer(), any(), any()) -> any().
+xat_irvp_set_toks(S, I, N, Pred, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Sp = string_find(S, " ", I),
+            End = case (Sp < 0) of
+                true -> N;
+                false -> Sp
+            end,
+            Tok = case (End > I) of
+                true -> al_sub(S, I, End);
+                false -> ""
+            end,
+            Acc1 = case ((al_len(Tok) > 0) andalso al_truthy(Pred(Tok))) of
+                true -> al_put(Acc, Tok, true);
+                false -> Acc
+            end,
+            xat_irvp_set_toks(S, al_wrap((End + 1)), N, Pred, Acc1)
+    end.
+
+%% Collect string literals (and `xa-set-has` flat-set tokens) inside S-expression worklist `todo` matching `pred` into `acc`.
 % local
 xat_irvp_strs(Todo, Pred, Acc) ->
     case (Todo =:= nil orelse Todo =:= []) of
@@ -2717,9 +2740,15 @@ xat_irvp_strs(Todo, Pred, Acc) ->
                         false -> Acc
                     end
                 );
-                false -> case (is_list(X) andalso X =/= []) of
-                    true -> xat_irvp_strs([al_car(X) | al_cons(al_cdr(X), R)], Pred, Acc);
-                    false -> xat_irvp_strs(R, Pred, Acc)
+                false -> case ((is_list(X) andalso X =/= []) andalso
+                    (al_car(X) =:= 'xa-set-has') andalso
+                    (xat_list_len(X) =:= 3) andalso
+                    is_list(al_nth(2, X))) of
+                    true -> xat_irvp_strs(R, Pred, xat_irvp_set_toks(al_nth(2, X), 0, al_len(al_nth(2, X)), Pred, Acc));
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xat_irvp_strs([al_car(X) | al_cons(al_cdr(X), R)], Pred, Acc);
+                        false -> xat_irvp_strs(R, Pred, Acc)
+                    end
                 end
             end
     end.
@@ -3057,7 +3086,7 @@ xat_phase0_irv_parity(Root) ->
                         (xat_irvp_read_defs(Root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]) ++ (xat_irvp_read_defs(Root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]) ++ xat_irvp_read_defs(
                             Root,
                             "src/xa_comp_word.aln",
-                            ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"]
+                            ["xa-word-rt-nogc-p", "xa-word-rt-zc-ffi-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"]
                         ))),
                         fun xat_irvp_rt_p/1,
                         #{}

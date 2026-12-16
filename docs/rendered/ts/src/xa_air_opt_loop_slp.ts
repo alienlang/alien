@@ -4607,14 +4607,14 @@ function xaAirOptLoopFfiSbOpP(a: unknown, fx: unknown): unknown {
 
 /** Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term). */
 // local
-function xaAirOptLoopFfiSumParts(a0: unknown, a1: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
+function xaAirOptLoopFfiSumParts(a0: unknown, a1: unknown, lp: unknown, iv: unknown, sivs: unknown, fx: unknown): unknown {
   const w0 = xaAirOptLoopFfiInvWp(a0, lp, fx);
-  const s1 = ((w0 === null) ? null : xaAirOptLoopIdx(a1, lp, iv, fx));
+  const s1 = ((w0 === null) ? null : xaAirOptLoopIdx(a1, lp, iv, sivs, fx));
   if (((!(s1 === null)) && (!(al_truthy(nth(2n, s1)))) && (xaListLen(nth(2n, nth(0n, s1))) <= 1n))) {
     return cons(w0, s1);
   } else {
     const w1 = xaAirOptLoopFfiInvWp(a1, lp, fx);
-    const s0 = ((w1 === null) ? null : xaAirOptLoopIdx(a0, lp, iv, fx));
+    const s0 = ((w1 === null) ? null : xaAirOptLoopIdx(a0, lp, iv, sivs, fx));
     if (((!(s0 === null)) && (!(al_truthy(nth(2n, s0)))) && (xaListLen(nth(2n, nth(0n, s0))) <= 1n))) {
       return cons(w1, s0);
     } else {
@@ -4628,7 +4628,7 @@ function xaAirOptLoopFfiSumParts(a0: unknown, a1: unknown, lp: unknown, iv: unkn
  * wp-spec extra)` or nil.
  */
 // local
-function xaAirOptLoopFfiCheck(b: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
+function xaAirOptLoopFfiCheck(b: unknown, lp: unknown, iv: unknown, sivs: unknown, fx: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const blkidx = al_vec_ref(fx, 1n);
   const term = xaAirBlkTerm(al_vec_ref(blocks, b));
@@ -4681,7 +4681,7 @@ function xaAirOptLoopFfiCheck(b: unknown, lp: unknown, iv: unknown, fx: unknown)
     } else if ((al_equal(xaAirOptLoopDefOp(lhs, fx), "l.add") &&
       (xaListLen(xaAirOptLoopDefArgs(lhs, fx)) === 2n))) {
       const la = xaAirOptLoopDefArgs(lhs, fx);
-      const sp = xaAirOptLoopFfiSumParts(nth(0n, la), nth(1n, la), lp, iv, fx);
+      const sp = xaAirOptLoopFfiSumParts(nth(0n, la), nth(1n, la), lp, iv, sivs, fx);
       if ((sp === null)) {
         return null;
       } else {
@@ -4696,7 +4696,7 @@ function xaAirOptLoopFfiCheck(b: unknown, lp: unknown, iv: unknown, fx: unknown)
 }
 
 /** Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64). */
-export function xaAirOptLoopFfiChecks(bids: unknown, lp: unknown, iv: unknown, fx: unknown, acc: unknown): unknown {
+export function xaAirOptLoopFfiChecks(bids: unknown, lp: unknown, iv: unknown, sivs: unknown, fx: unknown, acc: unknown): unknown {
   if (((bids === null) || (xaListLen(acc) >= 64n))) {
     return reverse(acc);
   } else if (((head(bids) === al_vec_ref(lp, 0n)) ||
@@ -4706,10 +4706,10 @@ export function xaAirOptLoopFfiChecks(bids: unknown, lp: unknown, iv: unknown, f
       head(bids),
       al_vec_ref(fx, 5n)
     )))))) {
-    return xaAirOptLoopFfiChecks(tail(bids), lp, iv, fx, acc);
+    return xaAirOptLoopFfiChecks(tail(bids), lp, iv, sivs, fx, acc);
   } else {
-    const ck = xaAirOptLoopFfiCheck(head(bids), lp, iv, fx);
-    return xaAirOptLoopFfiChecks(tail(bids), lp, iv, fx, ((ck === null) ? acc : cons(ck, acc)));
+    const ck = xaAirOptLoopFfiCheck(head(bids), lp, iv, sivs, fx);
+    return xaAirOptLoopFfiChecks(tail(bids), lp, iv, sivs, fx, ((ck === null) ? acc : cons(ck, acc)));
   }
 }
 
@@ -4814,18 +4814,11 @@ function xaAirOptLoopFfiCond1(fc: unknown, lp: unknown, iv: unknown, fx: unknown
       const st0 = [al_vec_ref(tail(mw), 0n), al_vec_ref(tail(mw), 1n), tail(rt)];
       const sv = head(rs);
       const s = nth(0n, l);
-      const bx = al_eq(nth(1n, sp), sym("x"));
+      const elo = xaAirOptLoopEpLo(nth(1n, sp), ep);
+      const ehi = xaAirOptLoopEpHi(nth(1n, sp), ep);
       const st1 = ((sv === null) ? st0 : xaAirOptLoopGood("l.ge", sv, [sym("imm-i"), 0n], st0, fx));
-      const w0 = (
-        (sv === null)
-          ? cons(al_vec_ref(ep, (al_truthy(bx) ? 0n : 2n)), st1)
-          : xaAirOptLoopOvf("l.mul.ovf", al_vec_ref(ep, (al_truthy(bx) ? 0n : 2n)), sv, st1, fx)
-      );
-      const w1 = (
-        (sv === null)
-          ? cons(al_vec_ref(ep, (al_truthy(bx) ? 1n : 3n)), tail(w0))
-          : xaAirOptLoopOvf("l.mul.ovf", al_vec_ref(ep, (al_truthy(bx) ? 1n : 3n)), sv, tail(w0), fx)
-      );
+      const w0 = ((sv === null) ? cons(elo, st1) : xaAirOptLoopOvf("l.mul.ovf", elo, sv, st1, fx));
+      const w1 = ((sv === null) ? cons(ehi, tail(w0)) : xaAirOptLoopOvf("l.mul.ovf", ehi, sv, tail(w0), fx));
       const tt = xaAirOptLoopTsum(head(rt), null, tail(w1), fx);
       const lo = xaAirOptLoopGend(head(((s < 0n) ? w1 : w0)), s, head(tt), nth(3n, l), null, tail(tt), fx);
       const hi = xaAirOptLoopGend(head(((s < 0n) ? w0 : w1)), s, head(tt), nth(3n, l), null, tail(lo), fx);

@@ -738,22 +738,22 @@ xa_air_l_step_cond_clause(Cls, Env, InTail, WantMv, Jblk, Jcnt, Kstk, St) ->
 
 %% Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 xa_air_l_ffi_inline_p(RtName) ->
-    ((RtName =:= "rt_ffi_ptr_add") orelse
-        (RtName =:= "rt_ffi_read_i64") orelse
-        (RtName =:= "rt_ffi_read_i64_fx") orelse
-        (RtName =:= "rt_ffi_read_u64") orelse
-        (RtName =:= "rt_ffi_write_i64") orelse
-        (RtName =:= "rt_ffi_read_i32") orelse
-        (RtName =:= "rt_ffi_read_u32") orelse
-        (RtName =:= "rt_ffi_write_i32") orelse
-        (RtName =:= "rt_ffi_read_u16") orelse
-        (RtName =:= "rt_ffi_write_u16") orelse
-        (RtName =:= "rt_ffi_read_u8") orelse
-        (RtName =:= "rt_ffi_write_u8") orelse
-        (RtName =:= "rt_ffi_read_u32_be") orelse
-        (RtName =:= "rt_ffi_write_u32_be") orelse
-        (RtName =:= "rt_ffi_read_u64_be") orelse
-        (RtName =:= "rt_ffi_write_u64_be")).
+    case is_list(RtName) of
+        true ->
+            case (al_len(RtName) >= 14) of
+                true ->
+                    case al_truthy(string_eq_at(RtName, 0, "rt_ffi_")) of
+                        true ->
+                            xa_set_has(
+                                RtName,
+                                " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
 % local
@@ -1415,28 +1415,23 @@ xa_air_l_finish_args_raw(Tag, Data, Vnames, Kstk, St) ->
 %% True when `rt-name` is a provably non-allocating `ext-bytes` or `mut-bytes` runtime leaf eligible for `(attr nogc t)`.
 % local
 xa_air_l_ext_bytes_nogc_rt_p(RtName) ->
-    ((RtName =:= "rt_ext_bytes_len") orelse
-        (RtName =:= "rt_ext_bytes_u8_at") orelse
-        (RtName =:= "rt_ext_bytes_u16_at") orelse
-        (RtName =:= "rt_ext_bytes_u32_at") orelse
-        (RtName =:= "rt_ext_bytes_eq") orelse
-        (RtName =:= "rt_ext_bytes_eq_str_at") orelse
-        (RtName =:= "rt_ext_bytes_cmp_str_range") orelse
-        (RtName =:= "rt_ext_bytes_crc32c") orelse
-        (RtName =:= "rt_mut_bytes_len") orelse
-        (RtName =:= "rt_mut_bytes_u8_at") orelse
-        (RtName =:= "rt_mut_bytes_u16_at") orelse
-        (RtName =:= "rt_mut_bytes_u32_at") orelse
-        (RtName =:= "rt_mut_bytes_set_u8") orelse
-        (RtName =:= "rt_mut_bytes_set_u16") orelse
-        (RtName =:= "rt_mut_bytes_set_u32") orelse
-        (RtName =:= "rt_mut_bytes_set_i64") orelse
-        (RtName =:= "rt_mut_bytes_fill") orelse
-        (RtName =:= "rt_mut_bytes_copy_from") orelse
-        (RtName =:= "rt_mut_bytes_swizzle4") orelse
-        (RtName =:= "rt_mut_bytes_color_conv") orelse
-        (RtName =:= "rt_mut_bytes_png_unfilter") orelse
-        (RtName =:= "rt_mut_bytes_yuv420_to_rgba")).
+    case is_list(RtName) of
+        true ->
+            case (al_len(RtName) >= 15) of
+                true ->
+                    case (al_truthy(string_eq_at(RtName, 0, "rt_ext_bytes_")) orelse
+                        al_truthy(string_eq_at(RtName, 0, "rt_mut_bytes_"))) of
+                        true ->
+                            xa_set_has(
+                                RtName,
+                                " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 % local

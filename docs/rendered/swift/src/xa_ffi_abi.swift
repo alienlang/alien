@@ -188,19 +188,7 @@ func xaFfiTypeTok(_ x: Any?) -> Any? {
 
 /// Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 func xaFfiAtomicParamTypeValidP(_ ty: Any?) -> Any? {
-    return (stringp(ty) &&
-        (ty == "i64" ||
-            ty == "u64" ||
-            ty == "i32" ||
-            ty == "u32" ||
-            ty == "f64" ||
-            ty == "f32" ||
-            ty == "bool" ||
-            ty == "c-ptr" ||
-            ty == "c-str" ||
-            ty == "c-bytes" ||
-            ty == "c-bytes-view" ||
-            ty == "c-mut-bytes"))
+    return xaSetHas(ty, " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes ")
 }
 
 /// Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
@@ -513,7 +501,15 @@ func xaFfiParseExportOpts(_ form: Any?, _ strictP: Any?) -> Any? {
             } else if xaFfiRetTypeValidP(rty) == nil {
                 fatalError("FFI error in " + ctx + ": invalid FFI return type " + String(rawRet))
             } else {
-                let onErr = (flen == 8 ? xaFfiParseExportOnError(form, ctx, rty) : (strictP != nil ? xaFfiStrictDefaultOnError(rty) : 0))
+                let onErr = ({
+                    if flen == 8 {
+                        return xaFfiParseExportOnError(form, ctx, rty)
+                    } else if strictP != nil {
+                        return xaFfiStrictDefaultOnError(rty)
+                    } else {
+                        return 0
+                    }
+                }())
                 return xaFfiMkExportErr(cSym, String(afnSym), params, rty, onErr)
             }
         }

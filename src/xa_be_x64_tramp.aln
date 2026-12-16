@@ -1859,22 +1859,9 @@
 ;; Explicit allowlist of strictly 0-argument non-returning runtime traps (excludes returning `rt_err_i64_msg`,
 ;; `rt_err_user`, and all argument-taking `rt_err_*` routines).
 (def xa-be-x64-pp-sld-trap-call-p (tgt) -> bool
-  (and (stringp tgt)
-       (or (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val") (equal tgt "rt_div_zero")
-           (equal tgt "rt_gc_oom") (equal tgt "rt_sb_stack_err") (equal tgt "rt_sandbox_fuel_err")
-           (equal tgt "rt_err_pair") (equal tgt "rt_err_pair_val")
-           (equal tgt "rt_err_not_num") (equal tgt "rt_err_not_num_val")
-           (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_str_val")
-           (equal tgt "rt_err_not_vec") (equal tgt "rt_err_str_big") (equal tgt "rt_err_str_big_val")
-           (equal tgt "rt_err_arity") (equal tgt "rt_err_notfn")
-           (equal tgt "rt_err_type") (equal tgt "rt_err_type_val")
-           (equal tgt "rt_err_match_arity") (equal tgt "rt_err_match_fail")
-           (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_err_catch_depth")
-           (equal tgt "rt_err_not_map") (equal tgt "rt_err_not_slice") (equal tgt "rt_err_depth")
-           (equal tgt "rt_err_i32_rng") (equal tgt "rt_err_u8_rng")
-           (equal tgt "rt_err_f32add_len") (equal tgt "rt_err_i32add_len")
-           (equal tgt "rt_err_nul") (equal tgt "rt_err_io")
-           (equal tgt "rt_err_f64_int") (equal tgt "rt_err_arena_depth"))))
+  (and (stringp tgt) (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_")
+       (xa-set-has tgt
+         " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_str_big rt_err_str_big_val rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_i64raw_ovf rt_err_catch_depth rt_err_not_map rt_err_not_slice rt_err_depth rt_err_i32_rng rt_err_u8_rng rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth ")))
 
 ;; Stage-0 tail-recursive CFG deadness proof for non-pointer-proven `d` (treats strictly 0-arg noreturn runtime
 ;; traps as dead exits; treats `op 75` (`pause`) as fallthrough; fails closed on all other calls or budget exhaustion).

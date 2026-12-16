@@ -4771,7 +4771,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return hmod2;
     }
   }();
-  const auto hmod3 = al_if(al_eq(o2_real, al_sym("size")), [&]() { return xa_obj_add_fn_attr_mod(hmod2b, "opt-size"); }, [&]() { return hmod2b; });
+  const auto hmod2c = al_if((al_is_pair(exps) && (!al_truthy(xa_tgt_wasm_p(td)))), [&]() { return xa_obj_add_fn_attr_mod(hmod2b, "ffi-lib"); }, [&]() { return hmod2b; });
+  const auto hmod3 = al_if(al_eq(o2_real, al_sym("size")), [&]() { return xa_obj_add_fn_attr_mod(hmod2c, "opt-size"); }, [&]() { return hmod2c; });
   const auto hmod4 = [&]() -> AlVal {
     if (al_truthy(o0_p)) {
       return xa_air_mk_mod(

@@ -923,19 +923,10 @@ fun xaPurePushMatch(cls: Any?, bnd: Any?, isrecv: Any?, stk: Any?): Any? {
 // Recognizes declarative top-level forms (`import`, `export`, `struct`, `data`, internal metas) skipped by
 // `--pure` checking.
 fun xaPureTopSkipP(hn: Any?): Any? {
-    return (hn == "import" ||
-        hn == "export" ||
-        hn == "extern-c" ||
-        hn == "export-c" ||
-        hn == "defstruct" ||
-        hn == "struct" ||
-        hn == "data" ||
-        hn == "type" ||
-        hn == "__xa_struct_meta" ||
-        hn == "__xa_data_meta" ||
-        hn == "__xa_type_meta" ||
-        hn == "__xa_newtype_meta" ||
-        hn == "__xa_mod_priv_meta")
+    return xaSetHas(
+        hn,
+        " import export extern-c export-c defstruct struct data type __xa_struct_meta __xa_data_meta __xa_type_meta __xa_newtype_meta __xa_mod_priv_meta "
+    )
 }
 
 // Explicit-stack `--pure` syntax gate rejecting imperative forms (`defvar`, `setq`, `while`) and typed

@@ -2007,15 +2007,9 @@
 
 ;; True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
 (def xa-be-a64-compact-exit-trap-p (tgt)
-  (and (stringp tgt)
-       (or (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
-           (equal tgt "rt_div_zero") (equal tgt "rt_fx_ovf")
-           (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_err_type")
-           (equal tgt "rt_err_match_arity") (equal tgt "rt_err_match_fail")
-           (equal tgt "rt_err_pair") (equal tgt "rt_err_not_num")
-           (equal tgt "rt_err_i64_val") (equal tgt "rt_err_arity")
-           (equal tgt "rt_sb_stack_err") (equal tgt "rt_sb_cap_err")
-           (equal tgt "rt_sandbox_fuel_err") (equal tgt "rt_gc_oom"))))
+  (and (stringp tgt) (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_")
+       (xa-set-has tgt
+         " rt_prim_oob rt_prim_oob_val rt_div_zero rt_fx_ovf rt_err_i64raw_ovf rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_err_not_num rt_err_i64_val rt_err_arity rt_sb_stack_err rt_sb_cap_err rt_sandbox_fuel_err rt_gc_oom ")))
 
 ;; Validate a spill-free `no-tc` + `noguard` AArch64 IR list for empty 16B GC-header compaction:
 ;; requires exactly one paired `(sub-i 31 31 16); (stur-x 31 29 -8)` prologue, zero other `sp`/`x29` uses,

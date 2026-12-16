@@ -786,23 +786,10 @@ func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
         bn == "i32-vec-simd-batch" ||
         bn == "i32-vec-cms3-add") {
         return "i32-vec"
-    } else if (bn == "u8-vec-blit-2d" ||
-        bn == "u8-vec-copy" ||
-        bn == "u8-vec-byte-op" ||
-        bn == "u8-vec-lut256" ||
-        bn == "u8-vec-swizzle4" ||
-        bn == "u8-vec-deinterleave" ||
-        bn == "u8-vec-interleave" ||
-        bn == "u8-vec-macc-u8" ||
-        bn == "u8-vec-resample-v16" ||
-        bn == "u8-vec-png-unfilter-row" ||
-        bn == "u8-vec-vp8-lpf" ||
-        bn == "secret-slot-aead-seal-into" ||
-        bn == "secret-slot-aead-open-into" ||
-        bn == "secret-slot-aes128-ecb-into" ||
-        bn == "secret-slot-aes256-ecb-into" ||
-        bn == "secret-slot-quic-1rtt-seal-into" ||
-        bn == "secret-slot-quic-1rtt-open-into") {
+    } else if (xaSetHas(
+        bn,
+        " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into "
+    )) != nil {
         return "u8-vec"
     } else if (bn == "i64-vec-ntt" ||
         bn == "i64-vec-pqmul" ||
@@ -823,21 +810,10 @@ func xaAirLUniqUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
     } else if xaAirLRoUpdIdx(bn, argc) >= 0 {
         return xaAirLRoUpdIdx(bn, argc)
     } else if (argc == 3 &&
-        (bn == "put" ||
-            bn == "vec-set" ||
-            bn == "i64-vec-set" ||
-            bn == "f64-vec-set" ||
-            bn == "f32-vec-set" ||
-            bn == "i32-vec-set" ||
-            bn == "u8-vec-set" ||
-            bn == "u8-vec-set-u16" ||
-            bn == "u8-vec-set-u32" ||
-            bn == "u8-vec-set-u56" ||
-            bn == "u8-vec-copy-str" ||
-            bn == "map-put" ||
-            bn == "ffi-read-f64-vec-into!" ||
-            bn == "ffi-read-bytes-into!" ||
-            bn == "ffi-read-i32-vec-into!")) {
+        (xaSetHas(
+            bn,
+            " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+        )) != nil) {
         return 0
     } else if (argc == 4 && bn == "u8-vec-fill") {
         return 0
@@ -3285,7 +3261,12 @@ func xaAirLS1Plan(_ fname: Any?, _ body: Any?, _ params: Any?, _ rawPnames: Any?
             !((xaAirLS1MentionsP([pc.1], stringToSymbol(fname))) != nil)) {
             return nil
         } else {
-            return ([xaAirLS1Wrap(reverse(gs), ["__xa_self_hdr", pc.1])], ["self1", gmask, names, ptys, xaAirLS1Col(params, 2, nil), nil, nil, nil])
+            let pt = xaAirLS1PartGuards(fname, names, gs, pc.1)
+            let igs = (pt.0 == nil ? gs : pt.0)
+            let vgs = (pt.0 == nil ? nil : pt.1)
+            let imask = (pt.0 == nil ? gmask : xaAirLS1Mask(names, igs, nil))
+            let inner = xaAirLS1Wrap(reverse(vgs), pc.1)
+            return ([xaAirLS1Wrap(reverse(igs), ["__xa_self_hdr", inner])], ["self1", imask, names, ptys, xaAirLS1Col(params, 2, nil), nil, nil, nil])
         }
     }
 }

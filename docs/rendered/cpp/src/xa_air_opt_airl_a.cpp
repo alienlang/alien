@@ -3840,7 +3840,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true),
       true
     );
-  } else if (al_equal(opstr, "l.sar") &&
+  } else if ((al_equal(opstr, "l.sar") || al_equal(opstr, "l.shr")) &&
     (!al_is_null(cb)) &&
     al_truthy(xa_air_l_fixnum_fits(al_tail(cb))) &&
     (al_tail(cb) >= int64_t{1}) &&
@@ -3855,12 +3855,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return al_and(
             al_eq(al_head(da0), al_sym("select-i64")),
             [&]() -> AlVal {
-              return al_and(
-                xa_air_opt_l_sar_sel_arm_p(al_nth(int64_t{2}, da0), d0, def_m, valtbl),
-                [&]() -> AlVal {
-                  return xa_air_opt_l_sar_sel_arm_p(al_nth(int64_t{3}, da0), d0, def_m, valtbl);
+              return [&]() -> AlVal {
+                if (al_equal(opstr, "l.sar")) {
+                  return al_and(
+                    xa_air_opt_l_sar_sel_arm_p(al_nth(int64_t{2}, da0), d0, def_m, valtbl),
+                    [&]() -> AlVal {
+                      return xa_air_opt_l_sar_sel_arm_p(al_nth(int64_t{3}, da0), d0, def_m, valtbl);
+                    }
+                  );
+                } else {
+                  return al_and(
+                    xa_air_opt_l_shr_sel_arm_p(al_nth(int64_t{2}, da0), def_m),
+                    [&]() -> AlVal {
+                      return xa_air_opt_l_shr_sel_arm_p(al_nth(int64_t{3}, da0), def_m);
+                    }
+                  );
                 }
-              );
+              }();
             }
           );
         }
@@ -3877,7 +3888,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto t2 = al_head(tr2);
     const auto i1 = xa_air_mk_inst(
       al_list(al_list(t1, "i64")),
-      "l.sar",
+      opstr,
       al_list(sa, al_list(al_sym("imm-i"), k)),
       nullptr,
       isrc,
@@ -3885,7 +3896,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto i2 = xa_air_mk_inst(
       al_list(al_list(t2, "i64")),
-      "l.sar",
+      opstr,
       al_list(sb, al_list(al_sym("imm-i"), k)),
       nullptr,
       isrc,
@@ -3901,7 +3912,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto acc0 = al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); });
     const auto nacc = al_cons(i3, al_cons(i2, al_cons(i1, acc0)));
-    const auto nfit = al_if((k >= int64_t{3}), [&]() { return al_put(al_put(al_put(fit61_m, t1, true), t2, true), d0, true); }, [&]() { return fit61_m; });
+    const auto nfit = al_if((k >= (al_equal(opstr, "l.sar") ? int64_t{3} : int64_t{4})), [&]() { return al_put(al_put(al_put(fit61_m, t1, true), t2, true), d0, true); }, [&]() { return fit61_m; });
     const auto ndef = al_put(def_m, d0, al_list(
       al_sym("select-i64"),
       c_op,

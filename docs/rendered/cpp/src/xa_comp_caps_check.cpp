@@ -1889,21 +1889,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "f64-vec-axpy")) {
     return int64_t{2};
   } else if ((al_equal(argc, int64_t{3}) &&
-      (al_equal(hn, "put") ||
-        al_equal(hn, "vec-set") ||
-        al_equal(hn, "i64-vec-set") ||
-        al_equal(hn, "f64-vec-set") ||
-        al_equal(hn, "f32-vec-set") ||
-        al_equal(hn, "i32-vec-set") ||
-        al_equal(hn, "u8-vec-set") ||
-        al_equal(hn, "u8-vec-set-u16") ||
-        al_equal(hn, "u8-vec-set-u32") ||
-        al_equal(hn, "u8-vec-set-u56") ||
-        al_equal(hn, "u8-vec-copy-str") ||
-        al_equal(hn, "map-put") ||
-        al_equal(hn, "ffi-read-f64-vec-into!") ||
-        al_equal(hn, "ffi-read-bytes-into!") ||
-        al_equal(hn, "ffi-read-i32-vec-into!"))) ||
+      al_truthy(xa_set_has(
+        hn,
+        " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+      ))) ||
     (al_equal(argc, int64_t{4}) && al_equal(hn, "u8-vec-fill")) ||
     (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy-str-2d")) ||
     (al_equal(argc, int64_t{2}) && (al_equal(hn, "map-del") || al_equal(hn, "del")))) {

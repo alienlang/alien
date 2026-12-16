@@ -3884,23 +3884,22 @@ xa_be_a64_post_peep_loop(Xs, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, Ac
 
 %% True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
 xa_be_a64_compact_exit_trap_p(Tgt) ->
-    (is_list(Tgt) andalso
-        ((Tgt =:= "rt_prim_oob") orelse
-            (Tgt =:= "rt_prim_oob_val") orelse
-            (Tgt =:= "rt_div_zero") orelse
-            (Tgt =:= "rt_fx_ovf") orelse
-            (Tgt =:= "rt_err_i64raw_ovf") orelse
-            (Tgt =:= "rt_err_type") orelse
-            (Tgt =:= "rt_err_match_arity") orelse
-            (Tgt =:= "rt_err_match_fail") orelse
-            (Tgt =:= "rt_err_pair") orelse
-            (Tgt =:= "rt_err_not_num") orelse
-            (Tgt =:= "rt_err_i64_val") orelse
-            (Tgt =:= "rt_err_arity") orelse
-            (Tgt =:= "rt_sb_stack_err") orelse
-            (Tgt =:= "rt_sb_cap_err") orelse
-            (Tgt =:= "rt_sandbox_fuel_err") orelse
-            (Tgt =:= "rt_gc_oom"))).
+    case is_list(Tgt) of
+        true ->
+            case (al_len(Tgt) >= 9) of
+                true ->
+                    case al_truthy(string_eq_at(Tgt, 0, "rt_")) of
+                        true ->
+                            xa_set_has(
+                                Tgt,
+                                " rt_prim_oob rt_prim_oob_val rt_div_zero rt_fx_ovf rt_err_i64raw_ovf rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_err_not_num rt_err_i64_val rt_err_arity rt_sb_stack_err rt_sb_cap_err rt_sandbox_fuel_err rt_gc_oom "
+                            );
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Validate a spill-free `no-tc` + `noguard` AArch64 IR list for empty 16B GC-header compaction:
 %% requires exactly one paired `(sub-i 31 31 16); (stur-x 31 29 -8)` prologue, zero other `sp`/`x29` uses,

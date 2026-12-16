@@ -3155,7 +3155,7 @@ xa_air_opt_l_sr_binop_bits(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB
                         xa_air_opt_l_sr_acc(Insts, I, Nins_2, Acc, Chg, true),
                         true
                     );
-                    false -> case ((Opstr =:= "l.sar") andalso
+                    false -> case (((Opstr =:= "l.sar") orelse (Opstr =:= "l.shr")) andalso
                         (not (Cb =:= nil orelse Cb =:= [])) andalso
                         al_truthy(xa_air_l_fixnum_fits(al_cdr(Cb))) andalso
                         (al_cdr(Cb) >= 1) andalso
@@ -3168,10 +3168,19 @@ xa_air_opt_l_sr_binop_bits(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB
                                 true ->
                                     case (al_car(Da0_1) =:= 'select-i64') of
                                         true ->
-                                            case al_truthy(xa_air_opt_l_sar_sel_arm_p(al_nth(2, Da0_1), D0, DefM, Valtbl)) of
+                                            case (Opstr =:= "l.sar") of
                                                 true ->
-                                                    xa_air_opt_l_sar_sel_arm_p(al_nth(3, Da0_1), D0, DefM, Valtbl);
-                                                false -> nil
+                                                    case al_truthy(xa_air_opt_l_sar_sel_arm_p(al_nth(2, Da0_1), D0, DefM, Valtbl)) of
+                                                        true ->
+                                                            xa_air_opt_l_sar_sel_arm_p(al_nth(3, Da0_1), D0, DefM, Valtbl);
+                                                        false -> nil
+                                                    end;
+                                                false ->
+                                                    case al_truthy(xa_air_opt_l_shr_sel_arm_p(al_nth(2, Da0_1), DefM)) of
+                                                        true ->
+                                                            xa_air_opt_l_shr_sel_arm_p(al_nth(3, Da0_1), DefM);
+                                                        false -> nil
+                                                    end
                                             end;
                                         false -> nil
                                     end;
@@ -3187,15 +3196,18 @@ xa_air_opt_l_sr_binop_bits(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB
                         T1 = al_car(Tr1),
                         Tr2 = xa_air_opt_fresh_var("_sr_ss_", al_cdr(Tr1), Valtbl),
                         T2 = al_car(Tr2),
-                        I1 = xa_air_mk_inst([[T1, "i64"]], "l.sar", [Sa, ['imm-i', K]], nil, Isrc, nil),
-                        I2 = xa_air_mk_inst([[T2, "i64"]], "l.sar", [Sb, ['imm-i', K]], nil, Isrc, nil),
+                        I1 = xa_air_mk_inst([[T1, "i64"]], Opstr, [Sa, ['imm-i', K]], nil, Isrc, nil),
+                        I2 = xa_air_mk_inst([[T2, "i64"]], Opstr, [Sb, ['imm-i', K]], nil, Isrc, nil),
                         I3 = xa_air_mk_inst(Dsts, "l.select", [COp, [var, T1], [var, T2]], Facts, Isrc, nil),
                         Acc0 = case al_truthy(Chg) of
                             true -> Acc;
                             false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
                         end,
                         Nacc = [I3 | [I2 | al_cons(I1, Acc0)]],
-                        Nfit_2 = case (K >= 3) of
+                        Nfit_2 = case (K >= case (Opstr =:= "l.sar") of
+                            true -> 3;
+                            false -> 4
+                        end) of
                             true -> al_put(al_put(al_put(Fit61M, T1, true), T2, true), D0, true);
                             false -> Fit61M
                         end,

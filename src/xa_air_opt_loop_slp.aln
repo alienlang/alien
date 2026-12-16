@@ -2210,15 +2210,15 @@
          (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins)))))
 
 ;; Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
-(def- xa-air-opt-loop-ffi-sum-parts (a0 a1 lp iv fx)
-  (let* ((w0 (xa-air-opt-loop-ffi-inv-wp a0 lp fx)) (s1 (if (null w0) nil (xa-air-opt-loop-idx a1 lp iv fx))))
+(def- xa-air-opt-loop-ffi-sum-parts (a0 a1 lp iv sivs fx)
+  (let* ((w0 (xa-air-opt-loop-ffi-inv-wp a0 lp fx)) (s1 (if (null w0) nil (xa-air-opt-loop-idx a1 lp iv sivs fx))))
     (if (and (not (null s1)) (not (nth 2 s1)) (fx<= (xa-list-len (nth 2 (nth 0 s1))) 1)) (cons w0 s1)
-      (let* ((w1 (xa-air-opt-loop-ffi-inv-wp a1 lp fx)) (s0 (if (null w1) nil (xa-air-opt-loop-idx a0 lp iv fx))))
+      (let* ((w1 (xa-air-opt-loop-ffi-inv-wp a1 lp fx)) (s0 (if (null w1) nil (xa-air-opt-loop-idx a0 lp iv sivs fx))))
         (if (and (not (null s0)) (not (nth 2 s0)) (fx<= (xa-list-len (nth 2 (nth 0 s0))) 1)) (cons w1 s0) nil)))))
 
 ;; Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 ;; wp-spec extra)` or nil.
-(def- xa-air-opt-loop-ffi-check (b lp iv fx)
+(def- xa-air-opt-loop-ffi-check (b lp iv sivs fx)
   (let* ((blocks (vec-ref fx 0)) (blkidx (vec-ref fx 1))
          (term (xa-air-blk-term (vec-ref blocks b))) (targs (if (null term) nil (xa-air-term-args term)))
          (c (if (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
@@ -2250,22 +2250,22 @@
            ((and (equal (xa-air-opt-loop-def-op lhs fx) "l.add")
                  (fx= (xa-list-len (xa-air-opt-loop-def-args lhs fx)) 2))
             (let* ((la (xa-air-opt-loop-def-args lhs fx))
-                   (sp (xa-air-opt-loop-ffi-sum-parts (nth 0 la) (nth 1 la) lp iv fx)))
+                   (sp (xa-air-opt-loop-ffi-sum-parts (nth 0 la) (nth 1 la) lp iv sivs fx)))
               (if (null sp) nil (list 'sum b 1 (car sp) (list (cdr sp) ge-p)))))
            (t nil))))
       (t nil))))
 
 ;; Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-(def xa-air-opt-loop-ffi-checks (bids lp iv fx acc)
+(def xa-air-opt-loop-ffi-checks (bids lp iv sivs fx acc)
   (cond
     ((or (null bids) (fx>= (xa-list-len acc) 64)) (reverse acc))
     ((or (fx= (car bids) (vec-ref lp 0))
          (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) (car bids))) "cold")
          (not (xa-air-v-dom-p (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))) (car bids) (vec-ref fx 5))))
-     (xa-air-opt-loop-ffi-checks (cdr bids) lp iv fx acc))
+     (xa-air-opt-loop-ffi-checks (cdr bids) lp iv sivs fx acc))
     (t
-     (let ((ck (xa-air-opt-loop-ffi-check (car bids) lp iv fx)))
-       (xa-air-opt-loop-ffi-checks (cdr bids) lp iv fx (if (null ck) acc (cons ck acc)))))))
+     (let ((ck (xa-air-opt-loop-ffi-check (car bids) lp iv sivs fx)))
+       (xa-air-opt-loop-ffi-checks (cdr bids) lp iv sivs fx (if (null ck) acc (cons ck acc)))))))
 
 ;; Record each FFI guard's forced pass arm in forcing map `m`.
 (def xa-air-opt-loop-ffi-fmap (fcks m)
@@ -2322,10 +2322,11 @@
               (rt (if (null rs) nil (xa-air-opt-loop-mat-ts (nth 2 l) lp fx am (cdr rs) nil))))
          (if (null rt) nil
            (let* ((st0 (vec (vec-ref (cdr mw) 0) (vec-ref (cdr mw) 1) (cdr rt))) (sv (car rs))
-                  (s (nth 0 l)) (bx (eq (nth 1 sp) 'x))
+                  (s (nth 0 l))
+                  (elo (xa-air-opt-loop-ep-lo (nth 1 sp) ep)) (ehi (xa-air-opt-loop-ep-hi (nth 1 sp) ep))
                   (st1 (if (null sv) st0 (xa-air-opt-loop-good "l.ge" sv (list 'imm-i 0) st0 fx)))
-                  (w0 (if (null sv) (cons (vec-ref ep (if bx 0 2)) st1) (xa-air-opt-loop-ovf "l.mul.ovf" (vec-ref ep (if bx 0 2)) sv st1 fx)))
-                  (w1 (if (null sv) (cons (vec-ref ep (if bx 1 3)) (cdr w0)) (xa-air-opt-loop-ovf "l.mul.ovf" (vec-ref ep (if bx 1 3)) sv (cdr w0) fx)))
+                  (w0 (if (null sv) (cons elo st1) (xa-air-opt-loop-ovf "l.mul.ovf" elo sv st1 fx)))
+                  (w1 (if (null sv) (cons ehi (cdr w0)) (xa-air-opt-loop-ovf "l.mul.ovf" ehi sv (cdr w0) fx)))
                   (tt (xa-air-opt-loop-tsum (car rt) nil (cdr w1) fx))
                   (lo (xa-air-opt-loop-gend (car (if (fx< s 0) w1 w0)) s (car tt) (nth 3 l) nil (cdr tt) fx))
                   (hi (xa-air-opt-loop-gend (car (if (fx< s 0) w0 w1)) s (car tt) (nth 3 l) nil (cdr lo) fx))

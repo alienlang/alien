@@ -2452,6 +2452,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym"))) {
       const auto rtn = al_str(xa_air_v_op_arg1(al_head(args)));
       const auto nz1 = xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_v);
+      const auto int_v1 = [&]() -> AlVal {
+        if ((al_equal(rtn, "rt_add2") || al_equal(rtn, "rt_sub2") || al_equal(rtn, "rt_mul2")) &&
+          (xa_list_len(args) == int64_t{3}) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, args)), al_sym("var")) &&
+          al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v_2, xa_air_v_op_arg1(al_nth(int64_t{1}, args)))) &&
+          al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v_2, xa_air_v_op_arg1(al_nth(int64_t{2}, args))))) {
+          return xa_air_opt_l_sbpos_set_put(int_v_2, d0);
+        } else {
+          return int_v_2;
+        }
+      }();
       if (al_truthy(xa_air_opt_l_sbpos_rt_gated_p(rtn))) {
         return xa_air_opt_l_sbpos_xfer_insts(
           insts,
@@ -2462,7 +2474,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           pos_v,
           nz1,
           fix_v_2,
-          int_v_2,
+          int_v1,
           bg_v,
           sb_loads,
           sb_eq2s,
@@ -2478,7 +2490,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           pos_v,
           nz1,
           fix_v_2,
-          int_v_2,
+          int_v1,
           bg_v,
           sb_loads,
           sb_eq2s,
@@ -2494,7 +2506,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           pos_v,
           nz1,
           fix_v_2,
-          int_v_2,
+          int_v1,
           bg_v,
           AlMap{},
           AlMap{},

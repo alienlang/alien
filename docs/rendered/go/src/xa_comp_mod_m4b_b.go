@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 202 fns, 0 structs | 27 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3431,6 +3431,18 @@ func xaAirOptLSarSelArmP(opnd any, dstNm any, defM any, valtbl any) any {
 				)
 			},
 		)
+	} else {
+		return nil
+	}
+}
+
+// True when `l.shr` distributing into `opnd` simplifies directly (imm-i, `l.shl`, or nested `l.select`).
+func xaAirOptLShrSelArmP(opnd any, defM any) any {
+	if alEq(xaAirVOpTag(opnd), alSym("imm-i")) {
+		return true
+	} else if alEq(xaAirVOpTag(opnd), alSym("var")) {
+		d := alGet(defM, xaAirVOpArg1(opnd))
+		return (pairp(d) && (alEq(alHead(d), alSym("shl")) || alEq(alHead(d), alSym("select-i64"))))
 	} else {
 		return nil
 	}

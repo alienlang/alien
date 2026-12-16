@@ -4573,7 +4573,19 @@ func xaAirOptLvTryU8Mred(fn any, fx_2 any, lp any, iv any) any {
 		dk := xaAirOptLoopDisp(lp, fx_2, map[any]any{})
 		am := alVecRef(dk, 2)
 		pr := xaAirOptLvPreRange(lp, iv, fx_2, dk, 16)
-		b0 := func() any { if (pr == nil) { return nil }; return xaAirOptLoopB0(iv, dk, alVecRef(pr, 4), fx_2) }()
+		limC := func() any { if (pr == nil) { return nil }; return xaAirOptLoopImm(alVecRef(pr, 2)) }()
+		leafSkip := alAnd(
+			numberp(limC),
+			func() any {
+				return alAnd(
+					(limC <= func() any { if alTruthy(alVecRef(iv, 2)) { return 16384 }; return 2048 }()),
+					func() any {
+						return xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-lib")
+					},
+				)
+			},
+		)
+		b0 := func() any { if ((pr == nil) || alTruthy(leafSkip)) { return nil }; return xaAirOptLoopB0(iv, dk, alVecRef(pr, 4), fx_2) }()
 		lm1 := func() any {
 			if (b0 == nil) {
 				return nil

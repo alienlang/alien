@@ -1785,12 +1785,30 @@ func xaBeLeafIvBase(_ st: Any?, _ k: Any?) -> Any? {
 
 /// AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 private func xaBeLeafIvVarAvEnv(_ st: Any?, _ env: Any?, _ nm: Any?) -> Any? {
-    let k = xaBeLeafIvCkey(st["cfg"], nm)
+    let cfg = st["cfg"]
+    let k = xaBeLeafIvCkey(cfg, nm)
     let b = xaBeLeafIvBase(st, k)
-    if (env != nil && (env.index(forKey: k) != nil)) {
-        return xaBeLeafIvMeet(b, env[k])
+    let r0 = ((env != nil && (env.index(forKey: k) != nil)) ? xaBeLeafIvMeet(b, env[k]) : b)
+    let ins = ((env != nil && !(r0 == "bot")) ? xaBeLeafIvDef(cfg, nm) : nil)
+    let `as` = ((ins != nil && String(xaAirInstOp(ins)) == "l.shl") ? xaAirInstArgs(ins) : nil)
+    if (pairp(`as`) &&
+        pairp(`as`.1) &&
+        pairp(`as`.0) &&
+        `as`.0.0 == "var" &&
+        nth(1, `as`) == ["imm-i", 3]) {
+        let xk = xaBeLeafIvCkey(cfg, nth(1, `as`.0))
+        if (env.index(forKey: xk) != nil) {
+            let xv = xaBeLeafIvMeet(xaBeLeafIvBase(st, xk), env[xk])
+            if xv == "bot" {
+                return "bot"
+            } else {
+                return xaBeLeafIvMeet(r0, xaBeLeafIvShift2("l.shl", xv, xaBeLeafIvConst(3), ["imm-i", 3]))
+            }
+        } else {
+            return r0
+        }
     } else {
-        return b
+        return r0
     }
 }
 

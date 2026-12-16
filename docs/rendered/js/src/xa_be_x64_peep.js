@@ -4764,77 +4764,20 @@ function xaBeX64PpR2FlagsDeadP(xs, fuel) {
 // local
 function xaBeX64NoreturnRt0P(nm) {
   return (
-    stringp(nm) &&
-    (
-      al_equal(nm, "rt_err_i32_rng") ||
-      (
-        al_equal(nm, "rt_err_u8_rng") ||
-        (
-          al_equal(nm, "rt_prim_oob") ||
-          (
-            al_equal(nm, "rt_prim_oob_val") ||
-            (
-              al_equal(nm, "rt_div_zero") ||
-              (
-                al_equal(nm, "rt_sb_stack_err") ||
-                (
-                  al_equal(nm, "rt_gc_oom") ||
-                  (
-                    al_equal(nm, "rt_err_i64raw_ovf") ||
-                    (
-                      al_equal(nm, "rt_err_type") ||
-                      (
-                        al_equal(nm, "rt_err_type_val") ||
-                        (
-                          al_equal(nm, "rt_err_match_arity") ||
-                          (
-                            al_equal(nm, "rt_err_match_fail") ||
-                            (
-                              al_equal(nm, "rt_err_not_num") ||
-                              (
-                                al_equal(nm, "rt_err_not_num_val") ||
-                                (
-                                  al_equal(nm, "rt_err_pair") ||
-                                  (
-                                    al_equal(nm, "rt_err_pair_val") ||
-                                    (
-                                      al_equal(nm, "rt_err_not_str") ||
-                                      (
-                                        al_equal(nm, "rt_err_not_str_val") ||
-                                        (
-                                          al_equal(nm, "rt_err_not_vec") ||
-                                          (
-                                            al_equal(nm, "rt_err_arity") ||
-                                            (
-                                              al_equal(nm, "rt_err_notfn") ||
-                                              (
-                                                al_equal(nm, "rt_err_str_big") ||
-                                                (
-                                                  al_equal(nm, "rt_err_str_big_val") ||
-                                                  (al_equal(nm, "rt_sb_cap_err") || al_equal(nm, "rt_sandbox_fuel_err"))
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(nm)
+      ? (
+        (al_len(nm) >= 9n)
+          ? (
+            al_truthy(stringEqAt(nm, 0n, "rt_"))
+              ? xaSetHas(
+                nm,
+                " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_prim_oob_val rt_div_zero rt_sb_stack_err rt_gc_oom rt_err_i64raw_ovf rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_not_num rt_err_not_num_val rt_err_pair rt_err_pair_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_str_big rt_err_str_big_val rt_sb_cap_err rt_sandbox_fuel_err "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

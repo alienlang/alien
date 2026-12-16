@@ -2870,3 +2870,85 @@
 ;; Substitute uses of `d = (call g a0..ak..)` with `a_k` for no-alloc `sv-nomv` leaves always returning invariant param `k`.
 (def xa-air-opt-r17-ret-param-fns (fns)
   (let ((rp-m (xa-air-r17rp-scan-fns fns (map)))) (if (fx= (map-len rp-m) 0) fns (xa-air-r17rp-apply-fns fns rp-m nil))))
+
+;;; ============================================================================
+;;; Downward-Counting IV & Secondary Affine IV Helpers for Loop BCE Versioning
+;;; ============================================================================
+
+;; Negative step `-c` (`-2^20 < -c < 0`, multiple of 8 when `pval`) of `(l.sub[.ovf] X c)` or `(l.add[.ovf] X -c)`, else nil.
+(def xa-air-opt-loop-sub-step (op args p pval fx)
+  (if (not (fx= (xa-list-len args) 2))
+    nil
+    (let* ((a0 (nth 0 args)) (a1 (nth 1 args))
+           (c0 (xa-air-opt-loop-imm a1)) (c1 (xa-air-opt-loop-imm a0))
+           (d (cond
+                ((and (or (equal op "l.sub") (equal op "l.sub.ovf")) (numberp c0) (fx> c0 0)
+                      (xa-air-opt-loop-x-p a0 p pval fx))
+                 (fx- 0 c0))
+                ((and (or (equal op "l.add") (equal op "l.add.ovf")) (numberp c0) (fx< c0 0)
+                      (xa-air-opt-loop-x-p a0 p pval fx))
+                 c0)
+                ((and (or (equal op "l.add") (equal op "l.add.ovf")) (numberp c1) (fx< c1 0)
+                      (xa-air-opt-loop-x-p a1 p pval fx))
+                 c1)
+                (t nil))))
+      (if (and (numberp d) (fx< d 0) (fx> d -1048576) (or (not pval) (fx= (fxand d 7) 0))) d nil))))
+
+;; Negative plain-latch step of downward IV `p` (raw `i64` or tagged `l.fix.word`), else nil.
+(def xa-air-opt-loop-down-plain-step (u p pval fx)
+  (cond
+    ((not (xa-air-opt-licm-var-p u)) nil)
+    ((not pval)
+     (let ((op (xa-air-opt-loop-def-op u fx)))
+       (if (or (equal op "l.sub") (equal op "l.add"))
+         (xa-air-opt-loop-sub-step op (xa-air-opt-loop-def-args u fx) p nil fx)
+         nil)))
+    ((equal (xa-air-opt-loop-def-op u fx) "l.fix.word")
+     (let* ((w (car (xa-air-opt-loop-def-args u fx))) (op (xa-air-opt-loop-def-op w fx)))
+       (if (or (equal op "l.sub") (equal op "l.add"))
+         (xa-air-opt-loop-sub-step op (xa-air-opt-loop-def-args w fx) p t fx)
+         nil)))
+    (t nil)))
+
+;; Classify one incoming edge `q -> M` of a downward overflow-merge latch value (`l.sub.ovf` or `l.add.ovf`).
+(def- xa-air-opt-loop-dovf-edge (q mname j lp p fx)
+  (let* ((blocks (vec-ref fx 0)) (al (xa-air-opt-loop-edge-args (vec-ref blocks q) mname))
+         (a (if (or (eq al 'no) (fx>= j (xa-list-len al))) nil (nth j al)))
+         (w (if (equal (xa-air-opt-loop-def-op a fx) "l.fix.word") (car (xa-air-opt-loop-def-args a fx)) nil))
+         (wi (if (xa-air-opt-licm-var-p w) (xa-air-opt-loop-def (nth 1 w) fx) nil))
+         (wds (if (null wi) nil (xa-air-inst-dsts wi)))
+         (wop (if (null wi) "" (xa-air-opt-licm-opstr (xa-air-inst-op wi))))
+         (qps (get (vec-ref fx 3) q)))
+    (cond
+      ((and (not (null wi)) (fx= (xa-list-len wds) 2) (equal (nth 0 (car wds)) (nth 1 w))
+            (or (equal wop "l.sub.ovf") (equal wop "l.add.ovf"))
+            (numberp (xa-air-opt-loop-sub-step wop (xa-air-inst-args wi) p t fx)))
+       (list 'fast (xa-air-opt-loop-sub-step wop (xa-air-inst-args wi) p t fx) (nth 0 (nth 1 wds))))
+      ((and (pairp qps) (null (cdr qps)) (has (vec-ref lp 1) (car qps)) (not (fx= (car qps) (vec-ref lp 0))))
+       (xa-air-opt-loop-slow-edge q (car qps) blocks))
+      (t nil))))
+
+;; Fold incoming edges of a downward overflow-merge latch value into `(c flag slow-rs)`, else nil.
+(def- xa-air-opt-loop-dovf-fold (qs mname j lp p fx c flag rs)
+  (if (null qs)
+    (if (and (numberp c) (not (null flag))) (list c flag rs) nil)
+    (let ((e (if (has (vec-ref lp 1) (car qs)) (xa-air-opt-loop-dovf-edge (car qs) mname j lp p fx) nil)))
+      (cond
+        ((null e) nil)
+        ((eq (nth 0 e) 'fast)
+         (if (and (or (null c) (equal c (nth 1 e))) (or (null flag) (equal flag (nth 2 e))))
+           (xa-air-opt-loop-dovf-fold (cdr qs) mname j lp p fx (nth 1 e) (nth 2 e) rs) nil))
+        ((or (null flag) (equal flag (nth 2 e)))
+         (xa-air-opt-loop-dovf-fold (cdr qs) mname j lp p fx c (nth 2 e) (cons (nth 1 e) rs)))
+        (t nil)))))
+
+;; Downward overflow-merge step `(c slow-rs)` (`c < 0`) of a tagged latch value `u`, else nil.
+(def xa-air-opt-loop-down-ovf-step (u lp p fx)
+  (let* ((site (if (xa-air-opt-licm-var-p u) (xa-air-opt-licm-site (nth 1 u) (vec-ref fx 2) (vec-ref fx 0)) nil))
+         (m (if (and (pairp site) (null (nth 1 site))) (nth 0 site) nil)))
+    (if (or (null m) (fx= m (vec-ref lp 0)) (not (has (vec-ref lp 1) m)))
+      nil
+      (let* ((mblk (vec-ref (vec-ref fx 0) m))
+             (j (xa-air-opt-loop-param-idx (xa-air-blk-params mblk) (nth 1 u) 0))
+             (r (xa-air-opt-loop-dovf-fold (get (vec-ref fx 3) m) (xa-air-blk-name mblk) j lp p fx nil nil nil)))
+        (if (null r) nil (list (nth 0 r) (nth 2 r)))))))

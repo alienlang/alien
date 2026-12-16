@@ -4131,20 +4131,25 @@ func xaBeX64FpxScratch(ins any, ds any, ptr any, raw any, ret any, nm any) any {
 // Exact software helpers neither allocate nor use the moving heap.
 // local
 func xaBeX64FpxSoftNogcP(nm any) any {
-	return (alEqual(nm, "rt_fma_soft_f64") ||
-		alEqual(nm, "rt_fma_soft_f32") ||
-		alEqual(nm, "rt_fmsub_soft_f64") ||
-		alEqual(nm, "rt_fmsub_soft_f32") ||
-		alEqual(nm, "rt_fma_soft_v2f64") ||
-		alEqual(nm, "rt_fma_soft_v4f32") ||
-		alEqual(nm, "rt_f16_to_f32") ||
-		alEqual(nm, "rt_f32_to_f16") ||
-		alEqual(nm, "rt_f16_widen_v") ||
-		alEqual(nm, "rt_f16_narrow_v") ||
-		alEqual(nm, "rt_soft_f64_floor") ||
-		alEqual(nm, "rt_soft_f64_ceil") ||
-		alEqual(nm, "rt_soft_f64_trunc") ||
-		alEqual(nm, "rt_soft_f64_round"))
+	return alAnd(
+		stringp(nm),
+		func() any {
+			return alAnd(
+				(alLen(nm) >= 13),
+				func() any {
+					return alAnd(
+						(alAt(nm, 0) == 114),
+						func() any {
+							return xaSetHas(
+								nm,
+								" rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow

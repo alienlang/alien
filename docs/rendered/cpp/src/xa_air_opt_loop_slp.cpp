@@ -7022,16 +7022,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
 // local
-[[nodiscard]] AlVal xa_air_opt_loop_ffi_sum_parts(auto a0, auto a1, auto lp, auto iv, auto fx) {
+[[nodiscard]] AlVal xa_air_opt_loop_ffi_sum_parts(auto a0, auto a1, auto lp, auto iv, auto sivs, auto fx) {
   const auto w0 = xa_air_opt_loop_ffi_inv_wp(a0, lp, fx);
-  const auto s1 = al_if(al_is_null(w0), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_idx(a1, lp, iv, fx); });
+  const auto s1 = al_if(al_is_null(w0), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_idx(a1, lp, iv, sivs, fx); });
   if ((!al_is_null(s1)) &&
     (!(al_truthy(al_nth(int64_t{2}, s1)))) &&
     (xa_list_len(al_nth(int64_t{2}, al_nth(int64_t{0}, s1))) <= int64_t{1})) {
     return al_cons(w0, s1);
   } else {
     const auto w1 = xa_air_opt_loop_ffi_inv_wp(a1, lp, fx);
-    const auto s0 = al_if(al_is_null(w1), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_idx(a0, lp, iv, fx); });
+    const auto s0 = al_if(al_is_null(w1), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_idx(a0, lp, iv, sivs, fx); });
     if ((!al_is_null(s0)) &&
       (!(al_truthy(al_nth(int64_t{2}, s0)))) &&
       (xa_list_len(al_nth(int64_t{2}, al_nth(int64_t{0}, s0))) <= int64_t{1})) {
@@ -7045,7 +7045,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 /// wp-spec extra)` or nil.
 // local
-[[nodiscard]] AlVal xa_air_opt_loop_ffi_check(auto b, auto lp, auto iv, auto fx) {
+[[nodiscard]] AlVal xa_air_opt_loop_ffi_check(auto b, auto lp, auto iv, auto sivs, auto fx) {
   const auto blocks = al_at_c<0>(fx);
   const auto blkidx = al_at_c<1>(fx);
   const auto term = xa_air_blk_term(al_vec_ref(blocks, b));
@@ -7111,6 +7111,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_nth(int64_t{1}, la),
         lp,
         iv,
+        sivs,
         fx
       );
       if (al_is_null(sp)) {
@@ -7127,7 +7128,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-[[nodiscard]] AlVal xa_air_opt_loop_ffi_checks(auto bids, auto lp, auto iv, auto fx, auto acc) {
+[[nodiscard]] AlVal xa_air_opt_loop_ffi_checks(auto bids, auto lp, auto iv, auto sivs, auto fx, auto acc) {
   if (al_is_null(bids) || (xa_list_len(acc) >= int64_t{64})) {
     return al_reverse(acc);
   } else if ((al_head(bids) == al_at_c<0>(lp)) ||
@@ -7140,13 +7141,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_head(bids),
       al_at_c<5>(fx)
     ))))) {
-    return xa_air_opt_loop_ffi_checks(al_tail(bids), lp, iv, fx, acc);
+    return xa_air_opt_loop_ffi_checks(al_tail(bids), lp, iv, sivs, fx, acc);
   } else {
-    const auto ck = xa_air_opt_loop_ffi_check(al_head(bids), lp, iv, fx);
+    const auto ck = xa_air_opt_loop_ffi_check(al_head(bids), lp, iv, sivs, fx);
     return xa_air_opt_loop_ffi_checks(
       al_tail(bids),
       lp,
       iv,
+      sivs,
       fx,
       al_if(al_is_null(ck), [&]() { return acc; }, [&]() { return al_cons(ck, acc); })
     );
@@ -7319,34 +7321,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto st0 = std::vector<AlVal>{al_at_c<0>(al_tail(mw)), al_at_c<1>(al_tail(mw)), al_tail(rt)};
       const auto sv = al_head(rs);
       const auto s = al_nth(int64_t{0}, l);
-      const auto bx = al_eq(al_nth(int64_t{1}, sp), al_sym("x"));
+      const auto elo = xa_air_opt_loop_ep_lo(al_nth(int64_t{1}, sp), ep);
+      const auto ehi = xa_air_opt_loop_ep_hi(al_nth(int64_t{1}, sp), ep);
       const auto st1 = al_if(al_is_null(sv), [&]() { return st0; }, [&]() { return xa_air_opt_loop_good("l.ge", sv, al_list(al_sym("imm-i"), int64_t{0}), st0, fx); });
-      const auto w0 = [&]() -> AlVal {
-        if (al_is_null(sv)) {
-          return al_cons(al_vec_ref(ep, (al_truthy(bx) ? int64_t{0} : int64_t{2})), st1);
-        } else {
-          return xa_air_opt_loop_ovf(
-            "l.mul.ovf",
-            al_vec_ref(ep, (al_truthy(bx) ? int64_t{0} : int64_t{2})),
-            sv,
-            st1,
-            fx
-          );
-        }
-      }();
-      const auto w1 = [&]() -> AlVal {
-        if (al_is_null(sv)) {
-          return al_cons(al_vec_ref(ep, (al_truthy(bx) ? int64_t{1} : int64_t{3})), al_tail(w0));
-        } else {
-          return xa_air_opt_loop_ovf(
-            "l.mul.ovf",
-            al_vec_ref(ep, (al_truthy(bx) ? int64_t{1} : int64_t{3})),
-            sv,
-            al_tail(w0),
-            fx
-          );
-        }
-      }();
+      const auto w0 = al_if(al_is_null(sv), [&]() { return al_cons(elo, st1); }, [&]() { return xa_air_opt_loop_ovf("l.mul.ovf", elo, sv, st1, fx); });
+      const auto w1 = al_if(al_is_null(sv), [&]() { return al_cons(ehi, al_tail(w0)); }, [&]() { return xa_air_opt_loop_ovf("l.mul.ovf", ehi, sv, al_tail(w0), fx); });
       const auto tt = xa_air_opt_loop_tsum(al_head(rt), nullptr, al_tail(w1), fx);
       const auto lo = xa_air_opt_loop_gend(
         al_head(al_if((s < int64_t{0}), [&]() { return w1; }, [&]() { return w0; })),

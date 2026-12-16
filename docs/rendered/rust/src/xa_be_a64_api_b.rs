@@ -3359,49 +3359,22 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
 
 /// True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
 pub fn xa_be_a64_compact_exit_trap_p(tgt: Val) -> Val {
-    (
-        stringp(tgt) &&
-        (
-            (tgt == "rt_prim_oob") ||
-            (
-                (tgt == "rt_prim_oob_val") ||
-                (
-                    (tgt == "rt_div_zero") ||
-                    (
-                        (tgt == "rt_fx_ovf") ||
-                        (
-                            (tgt == "rt_err_i64raw_ovf") ||
-                            (
-                                (tgt == "rt_err_type") ||
-                                (
-                                    (tgt == "rt_err_match_arity") ||
-                                    (
-                                        (tgt == "rt_err_match_fail") ||
-                                        (
-                                            (tgt == "rt_err_pair") ||
-                                            (
-                                                (tgt == "rt_err_not_num") ||
-                                                (
-                                                    (tgt == "rt_err_i64_val") ||
-                                                    (
-                                                        (tgt == "rt_err_arity") ||
-                                                        (
-                                                            (tgt == "rt_sb_stack_err") ||
-                                                            ((tgt == "rt_sb_cap_err") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(tgt) {
+        if (tgt.len() >= 9) {
+            if al_truthy(&(string_eq_at(tgt, 0, "rt_"))) {
+                xa_set_has(
+                    tgt,
+                    " rt_prim_oob rt_prim_oob_val rt_div_zero rt_fx_ovf rt_err_i64raw_ovf rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_err_not_num rt_err_i64_val rt_err_arity rt_sb_stack_err rt_sb_cap_err rt_sandbox_fuel_err rt_gc_oom "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Validate a spill-free `no-tc` + `noguard` AArch64 IR list for empty 16B GC-header compaction:

@@ -978,23 +978,10 @@ xa_air_l_ro_upd_base(Bn) ->
         (Bn =:= "i32-vec-simd-batch") orelse
         (Bn =:= "i32-vec-cms3-add")) of
         true -> "i32-vec";
-        false -> case ((Bn =:= "u8-vec-blit-2d") orelse
-            (Bn =:= "u8-vec-copy") orelse
-            (Bn =:= "u8-vec-byte-op") orelse
-            (Bn =:= "u8-vec-lut256") orelse
-            (Bn =:= "u8-vec-swizzle4") orelse
-            (Bn =:= "u8-vec-deinterleave") orelse
-            (Bn =:= "u8-vec-interleave") orelse
-            (Bn =:= "u8-vec-macc-u8") orelse
-            (Bn =:= "u8-vec-resample-v16") orelse
-            (Bn =:= "u8-vec-png-unfilter-row") orelse
-            (Bn =:= "u8-vec-vp8-lpf") orelse
-            (Bn =:= "secret-slot-aead-seal-into") orelse
-            (Bn =:= "secret-slot-aead-open-into") orelse
-            (Bn =:= "secret-slot-aes128-ecb-into") orelse
-            (Bn =:= "secret-slot-aes256-ecb-into") orelse
-            (Bn =:= "secret-slot-quic-1rtt-seal-into") orelse
-            (Bn =:= "secret-slot-quic-1rtt-open-into")) of
+        false -> case al_truthy(xa_set_has(
+            Bn,
+            " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into "
+        )) of
             true -> "u8-vec";
             false -> case ((Bn =:= "i64-vec-ntt") orelse
                 (Bn =:= "i64-vec-pqmul") orelse
@@ -1015,21 +1002,10 @@ xa_air_l_uniq_upd_idx(Bn, Argc) ->
             false -> case (xa_air_l_ro_upd_idx(Bn, Argc) >= 0) of
                 true -> xa_air_l_ro_upd_idx(Bn, Argc);
                 false -> case ((Argc =:= 3) andalso
-                    ((Bn =:= "put") orelse
-                        (Bn =:= "vec-set") orelse
-                        (Bn =:= "i64-vec-set") orelse
-                        (Bn =:= "f64-vec-set") orelse
-                        (Bn =:= "f32-vec-set") orelse
-                        (Bn =:= "i32-vec-set") orelse
-                        (Bn =:= "u8-vec-set") orelse
-                        (Bn =:= "u8-vec-set-u16") orelse
-                        (Bn =:= "u8-vec-set-u32") orelse
-                        (Bn =:= "u8-vec-set-u56") orelse
-                        (Bn =:= "u8-vec-copy-str") orelse
-                        (Bn =:= "map-put") orelse
-                        (Bn =:= "ffi-read-f64-vec-into!") orelse
-                        (Bn =:= "ffi-read-bytes-into!") orelse
-                        (Bn =:= "ffi-read-i32-vec-into!"))) of
+                    al_truthy(xa_set_has(
+                        Bn,
+                        " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+                    ))) of
                     true -> 0;
                     false -> case ((Argc =:= 4) andalso (Bn =:= "u8-vec-fill")) of
                         true -> 0;
@@ -4011,7 +3987,22 @@ xa_air_l_s1_plan(Fname, Body, Params, RawPnames, Ptys, Sq, IsMain) ->
                 (not al_truthy(xa_air_l_s1_pure_p(Gs))) orelse
                 (not al_truthy(xa_air_l_s1_mentions_p([al_cdr(Pc)], al_sym(Fname))))) of
                 true -> nil;
-                false -> [[xa_air_l_s1_wrap(lists:reverse(Gs), ['__xa_self_hdr', al_cdr(Pc)])] | [self1, Gmask, Names, Ptys, xa_air_l_s1_col(Params, 2, nil), nil, nil, nil]]
+                false ->
+                    Pt = xa_air_l_s1_part_guards(Fname, Names, Gs, al_cdr(Pc)),
+                    Igs = case al_null(al_car(Pt)) of
+                        true -> Gs;
+                        false -> al_car(Pt)
+                    end,
+                    Vgs = case al_null(al_car(Pt)) of
+                        true -> nil;
+                        false -> al_cdr(Pt)
+                    end,
+                    Imask = case al_null(al_car(Pt)) of
+                        true -> Gmask;
+                        false -> xa_air_l_s1_mask(Names, Igs, nil)
+                    end,
+                    Inner = xa_air_l_s1_wrap(lists:reverse(Vgs), al_cdr(Pc)),
+                    [[xa_air_l_s1_wrap(lists:reverse(Igs), ['__xa_self_hdr', Inner])] | [self1, Imask, Names, Ptys, xa_air_l_s1_col(Params, 2, nil), nil, nil, nil]]
             end
     end.
 

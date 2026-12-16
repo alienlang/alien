@@ -3329,7 +3329,12 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
         hmod1
     };
     let hmod2b = (if al_truthy(&(xa_tgt_wasm_p(td))) { xa_obj_add_fn_attr_mod(hmod2, "tgt-wasm") } else { (if al_truthy(&(xa_tgt_a64_p(td))) { xa_obj_add_fn_attr_mod(hmod2, "tgt-a64") } else { hmod2 }) });
-    let hmod3 = (if al_eq(o2_real, sym("size")) { xa_obj_add_fn_attr_mod(hmod2b, "opt-size") } else { hmod2b });
+    let hmod2c = if (pairp(exps) && (!al_truthy(&(xa_tgt_wasm_p(td))))) {
+        xa_obj_add_fn_attr_mod(hmod2b, "ffi-lib")
+    } else {
+        hmod2b
+    };
+    let hmod3 = (if al_eq(o2_real, sym("size")) { xa_obj_add_fn_attr_mod(hmod2c, "opt-size") } else { hmod2c });
     let hmod4 = if al_truthy(&(o0_p)) {
         xa_air_mk_mod(
             xa_air_mod_name(hmod3),

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 211 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_vt_eq/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_press_ok_p/7, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_try/3, xa_air_opt_loop_ffi_checks/5, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8, xa_air_opt_lv_any_tramp_p/3, xa_air_opt_lv_id_tramp_fn/1, xa_air_opt_lv_try_f64_red/4, xa_air_opt_lv_cache_sel_match_p/6, xa_air_opt_lv_fmm_cache_la_ok_p/5, xa_air_opt_lv_fmm_cidxs_ok_p/2, xa_air_opt_lv_sv_ic/4]).
+-export([xa_air_opt_lv_u_res/3, xa_air_opt_lv_u_noflags/4, xa_air_opt_lv_vt_eq/3, xa_air_opt_lv_ms_trees/2, xa_air_opt_lv_ms_early/3, xa_air_opt_lv_sv_boff/7, xa_air_opt_lv_u_sink/2, xa_air_opt_lv_u_dual_names/3, xa_air_opt_lv_w4_ety_p/2, xa_air_opt_lv_press_ok_p/7, xa_air_opt_lv_s_try/4, xa_air_opt_lv_u_try/3, xa_air_opt_loop_ffi_checks/6, xa_air_opt_loop_ffi_fmap/2, xa_air_opt_loop_ffi_force/4, xa_air_opt_loop_ffi_conds/8, xa_air_opt_lv_any_tramp_p/3, xa_air_opt_lv_id_tramp_fn/1, xa_air_opt_lv_try_f64_red/4, xa_air_opt_lv_cache_sel_match_p/6, xa_air_opt_lv_fmm_cache_la_ok_p/5, xa_air_opt_lv_fmm_cidxs_ok_p/2, xa_air_opt_lv_sv_ic/4]).
 
 %% Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 %% its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
@@ -5729,11 +5729,11 @@ xa_air_opt_loop_ffi_sb_op_p(A, Fx) ->
 
 %% Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
 % local
-xa_air_opt_loop_ffi_sum_parts(A0, A1, Lp, Iv, Fx) ->
+xa_air_opt_loop_ffi_sum_parts(A0, A1, Lp, Iv, Sivs, Fx) ->
     W0 = xa_air_opt_loop_ffi_inv_wp(A0, Lp, Fx),
     S1 = case (W0 =:= nil orelse W0 =:= []) of
         true -> nil;
-        false -> xa_air_opt_loop_idx(A1, Lp, Iv, Fx)
+        false -> xa_air_opt_loop_idx(A1, Lp, Iv, Sivs, Fx)
     end,
     case ((not (S1 =:= nil orelse S1 =:= [])) andalso
         (not al_truthy(al_nth(2, S1))) andalso
@@ -5743,7 +5743,7 @@ xa_air_opt_loop_ffi_sum_parts(A0, A1, Lp, Iv, Fx) ->
             W1 = xa_air_opt_loop_ffi_inv_wp(A1, Lp, Fx),
             S0 = case (W1 =:= nil orelse W1 =:= []) of
                 true -> nil;
-                false -> xa_air_opt_loop_idx(A0, Lp, Iv, Fx)
+                false -> xa_air_opt_loop_idx(A0, Lp, Iv, Sivs, Fx)
             end,
             case ((not (S0 =:= nil orelse S0 =:= [])) andalso
                 (not al_truthy(al_nth(2, S0))) andalso
@@ -5756,7 +5756,7 @@ xa_air_opt_loop_ffi_sum_parts(A0, A1, Lp, Iv, Fx) ->
 %% Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 %% wp-spec extra)` or nil.
 % local
-xa_air_opt_loop_ffi_check(B, Lp, Iv, Fx) ->
+xa_air_opt_loop_ffi_check(B, Lp, Iv, Sivs, Fx) ->
     Blocks = al_at(Fx, 0),
     Blkidx = al_at(Fx, 1),
     Term = xa_air_blk_term(al_at(Blocks, B)),
@@ -5822,7 +5822,7 @@ xa_air_opt_loop_ffi_check(B, Lp, Iv, Fx) ->
                                 false -> case ((xa_air_opt_loop_def_op(Lhs, Fx) =:= "l.add") andalso
                                     (xa_list_len(xa_air_opt_loop_def_args(Lhs, Fx)) =:= 2)) of
                                     true -> La = xa_air_opt_loop_def_args(Lhs, Fx),
-                                    Sp = xa_air_opt_loop_ffi_sum_parts(al_nth(0, La), al_nth(1, La), Lp, Iv, Fx),
+                                    Sp = xa_air_opt_loop_ffi_sum_parts(al_nth(0, La), al_nth(1, La), Lp, Iv, Sivs, Fx),
                                     case (Sp =:= nil orelse Sp =:= []) of
                                         true -> nil;
                                         false -> [sum, B, 1, al_car(Sp), [al_cdr(Sp), GeP]]
@@ -5839,18 +5839,19 @@ xa_air_opt_loop_ffi_check(B, Lp, Iv, Fx) ->
     end.
 
 %% Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-xa_air_opt_loop_ffi_checks(Bids, Lp, Iv, Fx, Acc) ->
+xa_air_opt_loop_ffi_checks(Bids, Lp, Iv, Sivs, Fx, Acc) ->
     case ((Bids =:= nil orelse Bids =:= []) orelse (xa_list_len(Acc) >= 64)) of
         true -> lists:reverse(Acc);
         false -> case ((al_car(Bids) =:= al_at(Lp, 0)) orelse
             al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_at(al_at(Fx, 0), al_car(Bids))), "cold")) orelse
             (not al_truthy(xa_air_v_dom_p(maps:get(al_nth(1, al_at(Iv, 6)), al_at(Fx, 1), nil), al_car(Bids), al_at(Fx, 5))))) of
-            true -> xa_air_opt_loop_ffi_checks(al_cdr(Bids), Lp, Iv, Fx, Acc);
-            false -> Ck = xa_air_opt_loop_ffi_check(al_car(Bids), Lp, Iv, Fx),
+            true -> xa_air_opt_loop_ffi_checks(al_cdr(Bids), Lp, Iv, Sivs, Fx, Acc);
+            false -> Ck = xa_air_opt_loop_ffi_check(al_car(Bids), Lp, Iv, Sivs, Fx),
             xa_air_opt_loop_ffi_checks(
                 al_cdr(Bids),
                 Lp,
                 Iv,
+                Sivs,
                 Fx,
                 case (Ck =:= nil orelse Ck =:= []) of
                     true -> Acc;
@@ -5969,46 +5970,19 @@ xa_air_opt_loop_ffi_cond1(Fc, Lp, Iv, Fx, Am, Ep, St, Seen) ->
                         St0 = al_vec([al_at(al_cdr(Mw_2), 0), al_at(al_cdr(Mw_2), 1), al_cdr(Rt)]),
                         Sv = al_car(Rs),
                         S = al_nth(0, L),
-                        Bx = (al_nth(1, Sp) =:= x),
+                        Elo = xa_air_opt_loop_ep_lo(al_nth(1, Sp), Ep),
+                        Ehi = xa_air_opt_loop_ep_hi(al_nth(1, Sp), Ep),
                         St1_2 = case (Sv =:= nil orelse Sv =:= []) of
                             true -> St0;
                             false -> xa_air_opt_loop_good("l.ge", Sv, ['imm-i', 0], St0, Fx)
                         end,
                         W0 = case (Sv =:= nil orelse Sv =:= []) of
-                            true ->
-                                al_cons(al_at(Ep, case al_truthy(Bx) of
-    true -> 0;
-    false -> 2
-end), St1_2);
-                            false ->
-                                xa_air_opt_loop_ovf(
-                                    "l.mul.ovf",
-                                    al_at(Ep, case al_truthy(Bx) of
-                                        true -> 0;
-                                        false -> 2
-                                    end),
-                                    Sv,
-                                    St1_2,
-                                    Fx
-                                )
+                            true -> al_cons(Elo, St1_2);
+                            false -> xa_air_opt_loop_ovf("l.mul.ovf", Elo, Sv, St1_2, Fx)
                         end,
                         W1 = case (Sv =:= nil orelse Sv =:= []) of
-                            true ->
-                                al_cons(al_at(Ep, case al_truthy(Bx) of
-    true -> 1;
-    false -> 3
-end), al_cdr(W0));
-                            false ->
-                                xa_air_opt_loop_ovf(
-                                    "l.mul.ovf",
-                                    al_at(Ep, case al_truthy(Bx) of
-                                        true -> 1;
-                                        false -> 3
-                                    end),
-                                    Sv,
-                                    al_cdr(W0),
-                                    Fx
-                                )
+                            true -> al_cons(Ehi, al_cdr(W0));
+                            false -> xa_air_opt_loop_ovf("l.mul.ovf", Ehi, Sv, al_cdr(W0), Fx)
                         end,
                         Tt = xa_air_opt_loop_tsum(al_car(Rt), nil, al_cdr(W1), Fx),
                         Lo = xa_air_opt_loop_gend(

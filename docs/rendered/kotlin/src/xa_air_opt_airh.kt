@@ -2487,23 +2487,13 @@ fun xaAirOptHInlineDirCallOkP(opstr: Any?, calleeName: Any?, valtbl: Any?, dataK
 private fun xaAirOptHInlineO2RtP(rtName: Any?, dataKinds: Any?): Any? {
     return (dataKinds["rt-ok"] != null &&
         dataKinds["mv-rt"] != null &&
-        (rtName == "rt_b_len" ||
-            rtName == "rt_b_string_length" ||
-            rtName == "rt_b_vec_len" ||
-            rtName == "rt_b_i64_vec_len" ||
-            rtName == "rt_b_i32_vec_len" ||
-            rtName == "rt_b_u8_vec_len" ||
-            rtName == "rt_b_f64_vec_len" ||
-            rtName == "rt_b_f32_vec_len" ||
-            rtName == "rt_b_bytes_find_byte" ||
-            rtName == "rt_b_bytes_find_byte_in" ||
-            rtName == "rt_b_bytes_skip_ws" ||
-            rtName == "rt_b_bytes_find_json_special" ||
-            rtName == "rt_b_bytes_byte" ||
-            rtName == "rt_b_bytes_scan_atom" ||
-            rtName == "rt_b_char_code_at" ||
-            rtName == "rt_b_string_eq_at" ||
-            rtName == "rt_b_string_find"))
+        stringp(rtName) &&
+        rtName.size >= 8L &&
+        (stringEqAt(rtName, 0L, "rt_b_")) != null &&
+        (xaSetHas(
+            rtName,
+            " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find "
+        )) != null)
 }
 
 // True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/

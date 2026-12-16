@@ -1381,40 +1381,22 @@ pub fn xa_air_opt_h_inline_insts_site_p(insts: Val, i: i64, n: i64, cand_map: Va
 
 /// Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
 pub fn xa_air_sroa_bx_rt_p(rtn: Val) -> Val {
-    (
-        (rtn == "rt_b_f64_add") ||
-        (
-            (rtn == "rt_b_f64_sub") ||
-            (
-                (rtn == "rt_b_f64_mul") ||
-                (
-                    (rtn == "rt_b_f64_div") ||
-                    (
-                        (rtn == "rt_b_f64_lt") ||
-                        (
-                            (rtn == "rt_b_f64_gt") ||
-                            (
-                                (rtn == "rt_b_f64_eq") ||
-                                (
-                                    (rtn == "rt_b_f64_sqrt") ||
-                                    (
-                                        (rtn == "rt_b_f64_floor") ||
-                                        (
-                                            (rtn == "rt_b_f64_ceil") ||
-                                            (
-                                                (rtn == "rt_b_f64_trunc") ||
-                                                ((rtn == "rt_b_f64_to_bits") || ((rtn == "rt_b_f64_to_int") || (rtn == "rt_b_f64_to_str")))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(rtn) {
+        if (rtn.len() >= 11) {
+            if al_truthy(&(string_eq_at(rtn, 0, "rt_b_f64_"))) {
+                xa_set_has(
+                    rtn,
+                    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,

@@ -686,123 +686,26 @@ xa_word_rt_nogc_p(Rtn) ->
                     case (Rtn =:= "rt_b_i64_bit_raw") of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            xa_str_in(
-                                Rtn,
-                                "rt_w1d_strbuf_writable",
-                                "rt_aead_hw_probe",
-                                "rt_aead_aes128_ecb_hw",
-                                "rt_aead_aes256_ecb_hw",
-                                "rt_aead_aes_ecb_hw",
-                                "rt_aead_aes128_cbcmac_hw",
-                                "rt_aead_aes128_ctr_hw",
-                                "rt_aead_chacha20_block_hw",
-                                "rt_aead_chacha20_xor_hw",
-                                "rt_aead_aes128_gcm_hw",
-                                "rt_aead_aes256_gcm_hw",
-                                "rt_aead_aes128_gcm_fast_hw",
-                                "rt_aead_aes256_gcm_fast_hw",
-                                "rt_aead_chacha20_avx2",
-                                "rt_aead_chacha20_avx512",
-                                "rt_aead_aes256_gcm_siv_hw",
-                                "rt_argon2_fill_block_avx512",
-                                "rt_argon2_fill_block_avx2",
-                                "rt_media_hw_probe",
-                                "rt_crc32_ieee_hw",
-                                "rt_adler32_hw",
-                                "rt_r4_byte_op_hw",
-                                "rt_r4_swizzle4_hw",
-                                "rt_r4_deinterleave_hw",
-                                "rt_r4_interleave_hw",
-                                "rt_r4_macc_u8_hw",
-                                "rt_r4_resample_h_hw",
-                                "rt_r4_resample_v16_hw",
-                                "rt_r5_png_unfilter_hw",
-                                "rt_r5_media_ext_hw",
-                                "rt_r5_inflate_hw",
-                                "rt_r5_color_hw",
-                                "rt_r5_jdec_hw",
-                                "rt_r5_jenc_hw",
-                                "rt_r5_vp8l_xform_hw",
-                                "rt_r5_idct8x8_hw",
-                                "rt_r5_fdct8x8_hw",
-                                "rt_r5_vp8_lpf_hw",
-                                "rt_simd_batch_hw",
-                                "rt_b_crc32_ieee_str",
-                                "rt_b_crc32_ieee_u8_vec",
-                                "rt_b_adler32_update",
-                                "rt_b_adler32_combine",
-                                "rt_ext_bytes_len",
-                                "rt_ext_bytes_u8_at",
-                                "rt_ext_bytes_u16_at",
-                                "rt_ext_bytes_u32_at",
-                                "rt_ext_bytes_eq",
-                                "rt_ext_bytes_eq_str_at",
-                                "rt_ext_bytes_cmp_str_range",
-                                "rt_ext_bytes_crc32c",
-                                "rt_ext_bytes_f32_dot_at_u",
-                                "rt_ext_bytes_f32_l2_at_u",
-                                "rt_mut_bytes_len",
-                                "rt_mut_bytes_u8_at",
-                                "rt_mut_bytes_u16_at",
-                                "rt_mut_bytes_u32_at",
-                                "rt_mut_bytes_set_u8",
-                                "rt_mut_bytes_set_u16",
-                                "rt_mut_bytes_set_u32",
-                                "rt_mut_bytes_set_i64",
-                                "rt_mut_bytes_fill",
-                                "rt_mut_bytes_copy_from",
-                                "rt_mut_bytes_swizzle4",
-                                "rt_mut_bytes_color_conv",
-                                "rt_mut_bytes_png_unfilter",
-                                "rt_mut_bytes_yuv420_to_rgba",
-                                "rt_ffi_zc_aes128_gcm_seal",
-                                "rt_ffi_zc_aes128_gcm_open",
-                                "rt_ffi_zc_aes256_gcm_seal",
-                                "rt_ffi_zc_aes256_gcm_open",
-                                "rt_ffi_zc_aes128_gcm_open_noclobb",
-                                "rt_ffi_zc_aes256_gcm_open_noclobb",
-                                "rt_ffi_zc_chacha20_poly1305_seal",
-                                "rt_ffi_zc_chacha20_poly1305_open",
-                                "rt_ffi_zc_chacha20_poly1305_open_noclobb",
-                                "rt_ffi_zc_sha256",
-                                "rt_ffi_zc_hmac_sha256",
-                                "rt_ffi_zc_hmac_sha256_trunc",
-                                "rt_ffi_zc_aes128_ecb_block",
-                                "rt_ffi_zc_aes256_ecb_block",
-                                "rt_ffi_zc_chacha20_block",
-                                "rt_ffi_zc_chacha20_hp_mask",
-                                "rt_ffi_zc_chacha20_xor",
-                                "rt_ffi_zc_aes128_ecb_ctx_init",
-                                "rt_ffi_zc_aes128_ecb_ctx_encrypt_block",
-                                "rt_ffi_zc_aes128_ecb_ctx_hp_mask",
-                                "rt_ffi_zc_aes128_ecb_ctx_wipe",
-                                "rt_ffi_zc_aes256_ecb_ctx_init",
-                                "rt_ffi_zc_aes256_ecb_ctx_encrypt_block",
-                                "rt_ffi_zc_aes256_ecb_ctx_hp_mask",
-                                "rt_ffi_zc_aes256_ecb_ctx_wipe",
-                                "rt_ffi_zc_aes128_gcm_ctx_init",
-                                "rt_ffi_zc_aes128_gcm_ctx_seal",
-                                "rt_ffi_zc_aes128_gcm_ctx_open",
-                                "rt_ffi_zc_aes128_gcm_ctx_open_noclobb",
-                                "rt_ffi_zc_aes128_gcm_ctx_wipe",
-                                "rt_ffi_zc_aes256_gcm_ctx_init",
-                                "rt_ffi_zc_aes256_gcm_ctx_seal",
-                                "rt_ffi_zc_aes256_gcm_ctx_open",
-                                "rt_ffi_zc_aes256_gcm_ctx_open_noclobb",
-                                "rt_ffi_zc_aes256_gcm_ctx_wipe",
-                                "rt_ffi_zc_hkdf_sha256_extract",
-                                "rt_ffi_zc_hkdf_sha256_expand",
-                                "rt_ffi_zc_hkdf_sha256_expand_label",
-                                "rt_b_secret_slot_aes128_hp_mask5",
-                                "rt_w1d_val_to_low_u64",
-                                "rt_b_u64_add_carry",
-                                "rt_b_u64_sub_borrow",
-                                "rt_b_u64_eq",
-                                "rt_b_u64_lt",
-                                "rt_b_u64_le",
-                                "rt_b_u64_gt",
-                                "rt_b_u64_ge"
-                            )
+                            case xa_word_rt_zc_ffi_p(Rtn) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case is_list(Rtn) of
+                                        true ->
+                                            case (al_len(Rtn) >= 11) of
+                                                true ->
+                                                    case (al_at(Rtn, 0) =:= 114) of
+                                                        true ->
+                                                            xa_set_has(
+                                                                Rtn,
+                                                                " rt_w1d_strbuf_writable rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes256_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_chacha20_block_hw rt_aead_chacha20_xor_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_aes128_gcm_fast_hw rt_aead_aes256_gcm_fast_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_media_hw_probe rt_crc32_ieee_hw rt_adler32_hw rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_macc_u8_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_png_unfilter_hw rt_r5_media_ext_hw rt_r5_inflate_hw rt_r5_color_hw rt_r5_jdec_hw rt_r5_jenc_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw rt_simd_batch_hw rt_b_crc32_ieee_str rt_b_crc32_ieee_u8_vec rt_b_adler32_update rt_b_adler32_combine rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_ext_bytes_f32_dot_at_u rt_ext_bytes_f32_l2_at_u rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba rt_b_secret_slot_aes128_hp_mask5 rt_w1d_val_to_low_u64 rt_b_u64_add_carry rt_b_u64_sub_borrow rt_b_u64_eq rt_b_u64_lt rt_b_u64_le rt_b_u64_gt rt_b_u64_ge "
+                                                            );
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end
+                            end
                     end
             end
     end.
@@ -980,46 +883,16 @@ xa_word_rt_zc_ffi_p(Rtn) ->
         true ->
             case (al_len(Rtn) >= 16) of
                 true ->
-                    case al_truthy(string_eq_at(Rtn, 0, "rt_ffi_zc_")) of
+                    case (al_at(Rtn, 0) =:= 114) of
                         true ->
-                            ((Rtn =:= "rt_ffi_zc_aes128_gcm_seal") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_gcm_open") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_gcm_open_noclobb") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_seal") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_open") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_open_noclobb") orelse
-                                (Rtn =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
-                                (Rtn =:= "rt_ffi_zc_chacha20_poly1305_open") orelse
-                                (Rtn =:= "rt_ffi_zc_chacha20_poly1305_open_noclobb") orelse
-                                (Rtn =:= "rt_ffi_zc_sha256") orelse
-                                (Rtn =:= "rt_ffi_zc_hmac_sha256") orelse
-                                (Rtn =:= "rt_ffi_zc_hmac_sha256_trunc") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_ecb_block") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_ecb_block") orelse
-                                (Rtn =:= "rt_ffi_zc_chacha20_block") orelse
-                                (Rtn =:= "rt_ffi_zc_chacha20_hp_mask") orelse
-                                (Rtn =:= "rt_ffi_zc_chacha20_xor") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_init") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_hp_mask") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_ecb_ctx_wipe") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_init") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_hp_mask") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_ecb_ctx_wipe") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_init") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_seal") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_open") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_open_noclobb") orelse
-                                (Rtn =:= "rt_ffi_zc_aes128_gcm_ctx_wipe") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_init") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_seal") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_open") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_open_noclobb") orelse
-                                (Rtn =:= "rt_ffi_zc_aes256_gcm_ctx_wipe") orelse
-                                (Rtn =:= "rt_ffi_zc_hkdf_sha256_extract") orelse
-                                (Rtn =:= "rt_ffi_zc_hkdf_sha256_expand") orelse
-                                (Rtn =:= "rt_ffi_zc_hkdf_sha256_expand_label"));
+                            case (al_at(Rtn, 7) =:= 122) of
+                                true ->
+                                    xa_set_has(
+                                        Rtn,
+                                        " rt_ffi_zc_aes128_gcm_seal rt_ffi_zc_aes128_gcm_open rt_ffi_zc_aes128_gcm_open_noclobb rt_ffi_zc_aes256_gcm_seal rt_ffi_zc_aes256_gcm_open rt_ffi_zc_aes256_gcm_open_noclobb rt_ffi_zc_chacha20_poly1305_seal rt_ffi_zc_chacha20_poly1305_open rt_ffi_zc_chacha20_poly1305_open_noclobb rt_ffi_zc_sha256 rt_ffi_zc_hmac_sha256 rt_ffi_zc_hmac_sha256_trunc rt_ffi_zc_aes128_ecb_block rt_ffi_zc_aes256_ecb_block rt_ffi_zc_chacha20_block rt_ffi_zc_chacha20_hp_mask rt_ffi_zc_chacha20_xor rt_ffi_zc_aes128_ecb_ctx_init rt_ffi_zc_aes128_ecb_ctx_encrypt_block rt_ffi_zc_aes128_ecb_ctx_hp_mask rt_ffi_zc_aes128_ecb_ctx_wipe rt_ffi_zc_aes256_ecb_ctx_init rt_ffi_zc_aes256_ecb_ctx_encrypt_block rt_ffi_zc_aes256_ecb_ctx_hp_mask rt_ffi_zc_aes256_ecb_ctx_wipe rt_ffi_zc_aes128_gcm_ctx_init rt_ffi_zc_aes128_gcm_ctx_seal rt_ffi_zc_aes128_gcm_ctx_open rt_ffi_zc_aes128_gcm_ctx_open_noclobb rt_ffi_zc_aes128_gcm_ctx_wipe rt_ffi_zc_aes256_gcm_ctx_init rt_ffi_zc_aes256_gcm_ctx_seal rt_ffi_zc_aes256_gcm_ctx_open rt_ffi_zc_aes256_gcm_ctx_open_noclobb rt_ffi_zc_aes256_gcm_ctx_wipe rt_ffi_zc_hkdf_sha256_extract rt_ffi_zc_hkdf_sha256_expand rt_ffi_zc_hkdf_sha256_expand_label "
+                                    );
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil

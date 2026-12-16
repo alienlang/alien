@@ -1392,78 +1392,9 @@ def xa_air_l_dual_arg_items(ix, args, bd, stk):
 # True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
 # local
 def xa_air_l_dual_fresh_op_p(bn):
-    return (
-        stringp(bn) and
-        (
-            al_equal(bn, "f64+") or
-            (
-                al_equal(bn, "f64-") or
-                (
-                    al_equal(bn, "f64*") or
-                    (
-                        al_equal(bn, "f64/") or
-                        (
-                            al_equal(bn, "f64sqrt") or
-                            (
-                                al_equal(bn, "f64-fma") or
-                                (
-                                    al_equal(bn, "f32-fma") or
-                                    (
-                                        al_equal(bn, "f64-floor") or
-                                        (
-                                            al_equal(bn, "f64-ceil") or
-                                            (
-                                                al_equal(bn, "f64-trunc") or
-                                                (
-                                                    al_equal(bn, "f64-vec-ref") or
-                                                    (
-                                                        al_equal(bn, "f32-vec-ref") or
-                                                        (
-                                                            al_equal(bn, "f64-vec-dot") or
-                                                            (
-                                                                al_equal(bn, "f32-vec-dot") or
-                                                                (
-                                                                    al_equal(bn, "f32-vec-dot-at") or
-                                                                    (
-                                                                        al_equal(bn, "f64-vec-sum") or
-                                                                        (
-                                                                            al_equal(bn, "f32-vec-sum") or
-                                                                            (
-                                                                                al_equal(bn, "ext-bytes-f32-dot-at") or
-                                                                                (
-                                                                                    al_equal(bn, "ext-bytes-f32-l2-at") or
-                                                                                    (
-                                                                                        al_equal(bn, "__xa_raw_f64_ref") or
-                                                                                        (
-                                                                                            al_equal(bn, "bits->f64") or
-                                                                                            (
-                                                                                                al_equal(bn, "bytes-f64-at") or
-                                                                                                (
-                                                                                                    al_equal(bn, "ffi-read-f64") or
-                                                                                                    (al_equal(bn, "ffi-read-f32") or (al_equal(bn, "ffi-f64-dot-ptr") or al_equal(bn, "error")))
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        bn,
+        " f64+ f64- f64* f64/ f64sqrt f64-fma f32-fma f64-floor f64-ceil f64-trunc f64-vec-ref f32-vec-ref f64-vec-dot f32-vec-dot f32-vec-dot-at f64-vec-sum f32-vec-sum ext-bytes-f32-dot-at ext-bytes-f32-l2-at __xa_raw_f64_ref bits->f64 bytes-f64-at ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr error "
     )
 
 # True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
