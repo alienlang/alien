@@ -629,9 +629,151 @@
                        (pgc/member-str "bench/leaf_cabi/kernels.aln" fws))
                   "v3.0.4 anti-bloat catalog registers size.lib.loc, size.rt_templates.bytes, leaf_cabi_* sections, and frozen kernels.aln"))))
 
+  ;; Builds a synthetic config map for test-solo-stage2.
+  (def- mk-stage2-cfg ((td str) (work str) (comp str) (rss-h str) (tb str) (cs (list any))) -> any
+    (map "root" td "work" work "compiler" comp "stage2" t "reps" 3
+         "perf" nil "perf-full" nil "perf-bin" "" "rss-helper" rss-h
+         "taskset-bin" tb "cpus" cs "timeout-secs" 30))
+
+  ;; Writes an executable stub compiler for test-solo-stage2: appends rep tag to trace, logs env + Cpus_allowed_list
+  ;; to envlog, and writes deterministic or rep-2-divergent payload to --out-elf (or exits 7 on rep 1 for "fail1").
+  (def- write-stage2-stub ((path str) (trace str) (envlog str) (mode str)) -> bool (!io !fs-ro !fs !exec !try)
+    (let* ((body (cat "#!/bin/sh\n"
+                      "out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out-elf\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
+                      "case \"$out\" in *.r1.elf) rep=1;; *.r2.elf) rep=2;; *.r3.elf) rep=3;; *) rep=0;; esac\n"
+                      "printf '%s\\n' \"$rep\" >> \"" trace "\"\n"
+                      "cpus=$(awk -F':\\t*' '/^Cpus_allowed_list:/{print $2}' /proc/self/status 2>/dev/null || true)\n"
+                      "printf '%s:%s:%s:%s:%s:%s:%s|%s\\n' \"$ALIEN_POOL_MAX_WORKERS\" \"$ALIEN_PAR_WORKERS\" "
+                      "\"$NO_CACHE\" \"$ALIEN_NO_MACRO_CACHE\" \"$ALIEN_NO_MOD_CACHE\" \"$ALIEN_NO_DERIVED_CACHE\" "
+                      "\"$ALIEN_SCRIPT_NO_CACHE\" \"$cpus\" > \"" envlog "\"\n"
+                      (cond
+                        ((equal mode "fail1") "if [ \"$rep\" = 1 ]; then exit 7; fi\nprintf 'same' > \"$out\"\n")
+                        ((equal mode "diff2") "if [ \"$rep\" = 2 ]; then printf 'DIFF' > \"$out\"; else printf 'same' > \"$out\"; fi\n")
+                        (t "printf 'same' > \"$out\"\n"))))
+           (_w (sh/write-atomic path body nil))
+           (cr (sh/exec-cmd (list "chmod" "755" path) "")))
+      (fx= (at cr 0) 0)))
+
+  ;; True when s is non-empty and consists strictly of ASCII decimal digits '0'..'9' (handles 19-digit ns epochs).
+  (def- ascii-digits-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (ascii-digits-loop s (fx+ i 1) n))
+      (t nil)))
+
+  (def- ascii-digits-only-p ((s str)) -> bool
+    (let ((t0 (s/trim s)))
+      (and (fx> (len t0) 0) (ascii-digits-loop t0 0 (len t0)))))
+
+  ;; True when /usr/bin/env -i PATH=/usr/bin:/bin date +%s%N emits pure ASCII digits (GNU coreutils %N support).
+  (def- date-ns-ok-p () -> bool (!io !fs-ro !exec !try)
+    (let ((dr (sh/exec-cmd (list "/usr/bin/env" "-i" "LC_ALL=C" "PATH=/usr/bin:/bin" "date" "+%s%N") "")))
+      (and (fx= (at dr 0) 0) (ascii-digits-only-p (at dr 1)))))
+
+  ;; Exercises production stage2 solo orchestration (stage2-rep-count, stage2-pin-ready-p, stage2-task-spec,
+  ;; parse-rss-kb, perf-sample-ok-p, run-stage2-solo): real CPU affinity on an allowed physical core, all 7
+  ;; single-compile-env vars, portable .ns timing check, 3-rep solo path, 1-rep no-RSS path, unpinned fail-closed,
+  ;; rep-1 rc / missing-RSS / malformed-RSS / incomplete-4pmu early stop, and rep-2 output mismatch.
+  (def- test-solo-stage2 ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (let* ((td (sh/mktemp-dir "pg-st-solo"))
+           (pcpus (pgm/all-phys-cpus))
+           (tbin0 (sh/which "taskset"))
+           (tbin (if (stringp tbin0) tbin0 ""))
+           (can-pin (and (pairp pcpus) (not (equal tbin ""))))
+           (cpu (if (pairp pcpus) (car pcpus) 0))
+           (st0 (map "samples" (make-map) "errors" nil))
+           (w0 (cat td "/w0")) (_m0 (sh/mkdir-p w0))
+           (s-unpin (pgm/run-stage2-solo (mk-stage2-cfg td w0 "/bin/false" "" "" nil) st0))
+           (s-nopin (pgm/run-stage2-solo (mk-stage2-cfg td w0 "/bin/false" "" "" (list cpu)) st0))
+           (cpu2 (if (and (pairp pcpus) (pairp (cdr pcpus))) (car (cdr pcpus)) cpu))
+           (cpu2-non0-core (fx= (len (pgm/one-per-core (list 0 cpu2) nil nil)) 2))
+           (bm-cpu0 (put (put (put (make-map) 0 50) cpu 60) cpu2 80))
+           (sq-only0 (pgm/select-quiet-cpus (list 0) bm-cpu0 4))
+           (sq-only1 (pgm/select-quiet-cpus (list cpu) bm-cpu0 4))
+           (sq-pref (if cpu2-non0-core (pgm/select-quiet-cpus (list 0 cpu2) bm-cpu0 4) sq-only1))
+           (tk-spec (pgm/stage2-task-spec (mk-stage2-cfg td w0 "/bin/true" "" tbin (list cpu)) 2))
+           (f1 (->> f
+                 (st-check (and (not (pgc/member-str "stage2_self" (pgc/compile-ids (pgc/compile-catalog))))
+                                (eq (at tk-spec 5) t) (eq (at tk-spec 6) t)
+                                (equal (at tk-spec 1) "c:stage2_self:2")
+                                (equal (at tk-spec 3) (pgm/single-compile-env))
+                                (fx= (pgm/stage2-rep-count (mk-stage2-cfg td w0 "" "" "" nil)) 1)
+                                (equal (at sq-only0 0) (list 0))
+                                (equal (at sq-only1 0) (list cpu))
+                                (equal (at sq-pref 0) (list (if cpu2-non0-core cpu2 cpu)))
+                                (fx= (pgm/parse-rss-kb "900000\n") 900000)
+                                (fx= (pgm/parse-rss-kb "900000junk\n") -1)
+                                (fx= (pgm/parse-rss-kb "9,00,000\n") -1)
+                                (fx= (pgm/parse-rss-kb "0") -1)
+                                (ascii-digits-only-p "1797390482900491328\n")
+                                (not (ascii-digits-only-p "1797390482%N\n"))
+                                (not (ascii-digits-only-p ""))
+                                (not (pgm/perf-sample-ok-p (map "perf-full" t) (vec 100 50 -1 0 1000)))
+                                (pgm/perf-sample-ok-p (map "perf-full" nil) (vec 100 -1 -1 -1 1000))
+                                (pairp (get (at s-unpin 0) "errors")) (fx= (at s-unpin 2) 0) (not (equal (at s-unpin 3) ""))
+                                (pairp (get (at s-nopin 0) "errors")) (fx= (at s-nopin 2) 0) (not (equal (at s-nopin 3) "")))
+                           "stage2_self orchestration enforces strict RSS/4-PMU parsers, pinned single-compile-env, catalog exclusion, and unpinned fail-closed"))))
+      (if (not can-pin)
+        (progn (print "[SKIP] perf_guard test-solo-stage2: taskset or allowed physical CPU unavailable")
+               (sh/rm-rf td) f1)
+        (let* ((w3 (cat td "/w3")) (w1 (cat td "/w1")) (wf (cat td "/wf")) (wt (cat td "/wt"))
+               (wj (cat td "/wj")) (wp (cat td "/wp")) (wd (cat td "/wd"))
+               (_m (progn (sh/mkdir-p w3) (sh/mkdir-p w1) (sh/mkdir-p wf) (sh/mkdir-p wt)
+                          (sh/mkdir-p wj) (sh/mkdir-p wp) (sh/mkdir-p wd)))
+               (st-ok (cat td "/stub_ok.sh")) (st-f1 (cat td "/stub_f1.sh")) (st-d2 (cat td "/stub_d2.sh"))
+               (rss-ok (cat td "/rss_ok.sh")) (rss-bad (cat td "/rss_bad.sh"))
+               (rss-junk (cat td "/rss_junk.sh")) (perf-inc (cat td "/perf_inc.sh"))
+               (_wr (progn (sh/write-atomic rss-ok "#!/bin/sh\nrf=\"$1\"; shift; \"$@\"; rc=$?; printf '12345\\n' > \"$rf\"; exit $rc\n" nil)
+                           (sh/write-atomic rss-bad "#!/bin/sh\nshift; exec \"$@\"\n" nil)
+                           (sh/write-atomic rss-junk "#!/bin/sh\nrf=\"$1\"; shift; \"$@\"; rc=$?; printf '900000junk\\n' > \"$rf\"; exit $rc\n" nil)
+                           (sh/write-atomic perf-inc "#!/bin/sh\nof=\"\"; while [ $# -gt 0 ]; do case \"$1\" in -o) of=\"$2\"; shift 2;; --) shift; break;; *) shift;; esac; done\n\"$@\"; rc=$?\nprintf '1000 instructions:u\\n500 cycles:u\\n<not counted> branches:u\\n0 branch-misses:u\\n0.01 seconds time elapsed\\n' > \"$of\"; exit $rc\n" nil)
+                           (sh/exec-cmd (list "chmod" "755" rss-ok rss-bad rss-junk perf-inc) "")))
+               (tr3 (cat td "/tr3")) (el3 (cat td "/el3"))
+               (tr1 (cat td "/tr1")) (el1 (cat td "/el1"))
+               (trf (cat td "/trf")) (elf (cat td "/elf"))
+               (trt (cat td "/trt")) (elt (cat td "/elt"))
+               (trj (cat td "/trj")) (elj (cat td "/elj"))
+               (trp (cat td "/trp")) (elp (cat td "/elp"))
+               (trd (cat td "/trd")) (eld (cat td "/eld"))
+               (o1 (write-stage2-stub st-ok tr3 el3 "ok"))
+               (o2 (write-stage2-stub st-f1 trf elf "fail1"))
+               (o3 (write-stage2-stub st-d2 trd eld "diff2"))
+               (r3 (pgm/run-stage2-solo (mk-stage2-cfg td w3 st-ok rss-ok tbin (list cpu)) st0))
+               (_w1s (write-stage2-stub st-ok tr1 el1 "ok"))
+               (r1 (pgm/run-stage2-solo (mk-stage2-cfg td w1 st-ok "" tbin (list cpu)) st0))
+               (rf (pgm/run-stage2-solo (mk-stage2-cfg td wf st-f1 rss-ok tbin (list cpu)) st0))
+               (_wts (write-stage2-stub st-ok trt elt "ok"))
+               (rt (pgm/run-stage2-solo (mk-stage2-cfg td wt st-ok rss-bad tbin (list cpu)) st0))
+               (_wjs (write-stage2-stub st-ok trj elj "ok"))
+               (rj (pgm/run-stage2-solo (mk-stage2-cfg td wj st-ok rss-junk tbin (list cpu)) st0))
+               (_wps (write-stage2-stub st-ok trp elp "ok"))
+               (cfg-p (put (put (put (mk-stage2-cfg td wp st-ok rss-ok tbin (list cpu)) "perf" t) "perf-full" t) "perf-bin" perf-inc))
+               (rp (pgm/run-stage2-solo cfg-p st0))
+               (rd (pgm/run-stage2-solo (mk-stage2-cfg td wd st-d2 rss-ok tbin (list cpu)) st0))
+               (env-line (if (sh/file-p el3) (s/trim (read-file el3)) ""))
+               (have-ns (date-ns-ok-p))
+               (_skn (if have-ns nil (print "[SKIP] perf_guard test-solo-stage2 .ns check: date +%s%N unavailable")))
+               (ns1-raw (if (sh/file-p (cat w3 "/c_stage2_self_1.ns")) (s/trim (read-file (cat w3 "/c_stage2_self_1.ns"))) ""))
+               (ns1-u (pgm/scan-uint ns1-raw 0 0 0))
+               (ns-ok (or (not have-ns) (and (fx> (at ns1-u 2) 0) (fx= (at ns1-u 1) (len ns1-raw)) (fx> (at ns1-u 0) 0))))
+               (want-env (cat "1:1:1:1:1:1:1|" (str cpu)))
+               (ok-tr3 (and (fx= (at r3 2) 3) (equal (at r3 3) "") (sh/file-p tr3) (equal (read-file tr3) "1\n2\n3\n")))
+               (ok-tr1 (and (fx= (at r1 2) 1) (equal (at r1 3) "") (sh/file-p tr1) (equal (read-file tr1) "1\n")))
+               (ok-trf (and (fx= (at rf 2) 1) (not (equal (at rf 3) "")) (sh/file-p trf) (equal (read-file trf) "1\n")))
+               (ok-trt (and (fx= (at rt 2) 1) (not (equal (at rt 3) "")) (sh/file-p trt) (equal (read-file trt) "1\n")))
+               (ok-trj (and (fx= (at rj 2) 1) (not (equal (at rj 3) "")) (sh/file-p trj) (equal (read-file trj) "1\n")))
+               (ok-trp (and (fx= (at rp 2) 1) (not (equal (at rp 3) "")) (sh/file-p trp) (equal (read-file trp) "1\n")))
+               (ok-trd (and (fx= (at rd 2) 2) (not (equal (at rd 3) "")) (sh/file-p trd) (equal (read-file trd) "1\n2\n")))
+               (_rm (sh/rm-rf td)))
+          (->> f1
+            (st-check (and o1 o2 o3 (null (get (at r3 0) "errors")) ok-tr3 (equal env-line want-env) ns-ok)
+                      "run-stage2-solo executes 3 sequential reps pinned to an allowed CPU with all 7 single-compile-env vars and valid .ns timing")
+            (st-check (and (null (get (at r1 0) "errors")) ok-tr1 ok-trf ok-trt ok-trj ok-trp ok-trd)
+                      "run-stage2-solo runs 1 rep without RSS helper and stops early on rep-1 rc, missing/malformed RSS, incomplete 4-PMU, or rep-2 mismatch"))))))
+
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !try)
-    (let ((f (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0))))))))))
+    (let ((f (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))
       (print (if (fx= f 0)
                "check_perf_guard self-test: ALL PASSED"
                (cat "check_perf_guard self-test: " (str f) " FAILED")))
