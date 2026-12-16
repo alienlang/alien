@@ -218,6 +218,10 @@
            (match (flatten-int-col sts ci nl 0 ns 0 0 tot (i64-vec-make tot 0) nil)
              ((res/Err e) (res/Err e))
              ((res/Ok pr) (build-pq-cols sc sts tot (fx+ ci 1) nc (cons (pqw/int32-column nm (car pr) (cdr pr)) acc)))))
+          (s/DwDate32
+           (match (flatten-int-col sts ci nl 0 ns 0 0 tot (i64-vec-make tot 0) nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr) (build-pq-cols sc sts tot (fx+ ci 1) nc (cons (pqw/int32-column nm (car pr) (cdr pr)) acc)))))
           (s/DwF64
            (match (flatten-flt-col sts ci nl 0 ns 0 0 tot (s/dw-make-f64-vec-mut tot 0.0) nil)
              ((res/Err e) (res/Err e))
@@ -461,6 +465,32 @@
   (def- col-var-bytes ((cc c/DwColChunk)) -> i64
     (match cc ((c/ChunkStrView _ bs _ _) (len bs)) ((c/ChunkBytes _ bs _) (len bs)) (_ 0)))
 
+  ;; Verify every non-null lane in iv[i..n) satisfies the symmetric DwDec64 domain [-(2^60-1), +(2^60-1)].
+  (def- check-dec64-valid-lp ((iv i64-vec) (bm (? i64-vec)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (c/dw-valid-get bm i) (not (s/dw-dec-valid-p (i64-vec-ref iv i)))) nil)
+      (t (check-dec64-valid-lp iv bm (fx+ i 1) n))))
+
+  ;; Materialize a Parquet INT64 slice [off..off+n) into a validated ChunkI64 (enforcing symmetric DwDec64 when is-dec).
+  (def- pq-slice-i64-chunk ((col pq/Column) (vs pqv/Vals) (bm (? i64-vec)) (off i64) (n i64) (is-dec bool))
+                           -> (res/Result c/DwColChunk s/DwErr)
+    (match (if (null bm)
+             (match vs ((pqv/Ints a) (copy-raw-i64-nn a off 0 n (i64-vec-make n 0))) (_ (pq-fill-i64 col off 0 n (i64-vec-make n 0))))
+             (pq-fill-i64 col off 0 n (i64-vec-make n 0)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok iv)
+       (if (and is-dec (not (check-dec64-valid-lp iv bm 0 n)))
+         (res/Err (s/DwErrOverflow "parquet decimal value outside symmetric DwDec64 domain"))
+         (res/Ok (c/ChunkI64 iv bm))))))
+
+  ;; Materialize a Parquet INT32 slice [off..off+n) into a ChunkI32 (used by DwI32 and DwDate32).
+  (def- pq-slice-i32-chunk ((col pq/Column) (vs pqv/Vals) (bm (? i64-vec)) (off i64) (n i64)) -> (res/Result c/DwColChunk s/DwErr)
+    (let ((iv (if (null bm)
+                (match vs ((pqv/Ints a) (copy-raw-i32-nn a off 0 n (i32-vec-make n 0))) (_ (pq-fill-i32 col off 0 n (i32-vec-make n 0))))
+                (pq-fill-i32 col off 0 n (i32-vec-make n 0)))))
+      (res/Ok (c/ChunkI32 iv bm))))
+
   ;; Convert one decoded Parquet Column slice [off..off+n) into an AlienDW DwColChunk enforcing string/bytes cap.
   (def- pq-col-slice->dw-chunk-cap ((ty s/DwType) (col pq/Column) (off i64) (n i64) (str-cap i64))
                                    -> (res/Result c/DwColChunk s/DwErr)
@@ -471,17 +501,11 @@
               (vs (pq/column-values col))
               (cap (if (fx< str-cap (s/DW-MAX-COL-UNCOMP)) str-cap (s/DW-MAX-COL-UNCOMP))))
           (match ty
-            (s/DwI64
-             (match (if (null bm)
-                      (match vs ((pqv/Ints a) (copy-raw-i64-nn a off 0 n (i64-vec-make n 0))) (_ (pq-fill-i64 col off 0 n (i64-vec-make n 0))))
-                      (pq-fill-i64 col off 0 n (i64-vec-make n 0)))
-               ((res/Err e) (res/Err e))
-               ((res/Ok iv) (res/Ok (c/ChunkI64 iv bm)))))
-            (s/DwI32
-             (let ((iv (if (null bm)
-                         (match vs ((pqv/Ints a) (copy-raw-i32-nn a off 0 n (i32-vec-make n 0))) (_ (pq-fill-i32 col off 0 n (i32-vec-make n 0))))
-                         (pq-fill-i32 col off 0 n (i32-vec-make n 0)))))
-               (res/Ok (c/ChunkI32 iv bm))))
+            (s/DwI64 (pq-slice-i64-chunk col vs bm off n nil))
+            (s/DwTsUs (pq-slice-i64-chunk col vs bm off n nil))
+            ((s/DwDec64 _) (pq-slice-i64-chunk col vs bm off n t))
+            (s/DwI32 (pq-slice-i32-chunk col vs bm off n))
+            (s/DwDate32 (pq-slice-i32-chunk col vs bm off n))
             (s/DwF64
              (let ((fv (if (null bm)
                          (match vs ((pqv/Floats a _) (copy-raw-f64-nn a off 0 n (s/dw-make-f64-vec-mut n 0.0))) (_ (pq-fill-f64 col off 0 n (s/dw-make-f64-vec-mut n 0.0))))
@@ -743,12 +767,21 @@
     (let ((ng (pq/group-count pf)))
       (if (null pred) (_cu/iota 0 ng nil) (prune-rgs-lp sc pf pred 0 ng nil))))
 
-  ;; True iff x fits inside the signed 32-bit integer domain for DwI32 / DwDate32 footer stats.
+  ;; True iff x fits inside the declared integer/decimal domain for footer statistics.
   (def- footer-i32-ok-p ((ty s/DwType) (x i64)) -> bool
     (match ty
       (s/DwI32 (and (fx>= x -2147483648) (fx<= x 2147483647)))
       (s/DwDate32 (and (fx>= x -2147483648) (fx<= x 2147483647)))
+      ((s/DwDec64 _) (s/dw-dec-valid-p x))
       (_ t)))
+
+  ;; Wrap a validated footer integer statistic into its exact DwVal variant for column type ty.
+  (def- footer-int-val ((ty s/DwType) (x i64)) -> s/DwVal
+    (match ty
+      (s/DwI32 (s/DwValI32 x))
+      (s/DwDate32 (s/DwValI32 x))
+      ((s/DwDec64 sc) (s/DwValDec64 x sc))
+      (_ (s/DwValI64 x))))
 
   ;; O(row_groups) Footer-Only Metadata Global Aggregation (COUNT(*), COUNT(col), MIN(col), MAX(col))!
   (def- footer-col-stat-lp ((sc s/DwSchema) (pf pq/File) (op p/DwAggOp) (ci i64) (rg i64) (ng i64)
@@ -778,7 +811,7 @@
                 ((pq/Int lo)
                  (if (or (not (fixnump lo)) (not (footer-i32-ok-p ty (fx+ lo 0)))) nil
                    (let* ((lo64 (fx+ lo 0))
-                          (v (match ty (s/DwI32 (s/DwValI32 lo64)) (s/DwDate32 (s/DwValI32 lo64)) (_ (s/DwValI64 lo64))))
+                          (v (footer-int-val ty lo64))
                           (b2 (if (or (s/dw-val-null-p best) (fx< (s/dw-val-cmp v best) 0)) v best)))
                      (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
                 ((pq/Float lo)
@@ -793,7 +826,7 @@
                 ((pq/Int hi)
                  (if (or (not (fixnump hi)) (not (footer-i32-ok-p ty (fx+ hi 0)))) nil
                    (let* ((hi64 (fx+ hi 0))
-                          (v (match ty (s/DwI32 (s/DwValI32 hi64)) (s/DwDate32 (s/DwValI32 hi64)) (_ (s/DwValI64 hi64))))
+                          (v (footer-int-val ty hi64))
                           (b2 (if (or (s/dw-val-null-p best) (fx> (s/dw-val-cmp v best) 0)) v best)))
                      (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
                 ;; Decline footer float MAX because Parquet stats omit NaNs, which sort above finite floats in DW total order!

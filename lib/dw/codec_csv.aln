@@ -130,6 +130,129 @@
          (res/Err (s/DwErrOverflow (cat "i32 out of range: " cell)))
          (res/Ok (s/DwValI32 x))))))
 
+  ;; Parse one ASCII hex nibble (0..15) or -1.
+  (def- hex-nibble ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
+      ((and (fx>= b 65) (fx<= b 70)) (fx+ 10 (fx- b 65)))
+      (t -1)))
+
+  ;; Decode an even-length hex string into raw bytes, failing closed on odd length or non-hex bytes.
+  (def- hex-decode-loop ((st str) (i i64) (n i64) (sb !strbuf)) -> (res/Result s/DwVal s/DwErr)
+    (if (fx>= i n)
+      (res/Ok (s/DwValBytes (strbuf-to-str sb)))
+      (let ((hi (hex-nibble (byte st i)))
+            (lo (hex-nibble (byte st (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (res/Err (s/DwErrTypeError (cat "invalid hex bytes: " st)))
+          (hex-decode-loop st (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo)))))))
+
+  ;; Parse a hex-encoded DwBytes CSV cell matching s/dw-val-to-str (cell length is already capped by parse-fields-loop).
+  (def- parse-bytes-cell ((cell str)) -> (res/Result s/DwVal s/DwErr)
+    (let ((n (len cell)))
+      (if (not (fx= (fxand n 1) 0))
+        (res/Err (s/DwErrTypeError (cat "odd-length hex bytes: " cell)))
+        (hex-decode-loop cell 0 n (strbuf-new (fxshr n 1))))))
+
+  ;; Check that every byte in st[i..n) is ASCII '0'.
+  (def- all-zero-digits-p ((st str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte st i) 48) (all-zero-digits-p st (fx+ i 1) n))
+      (t nil)))
+
+  ;; Accumulate decimal digits st[i..end) into negative symmetric DwDec64 magnitude acc (bounds [-(2^60-1), 0]).
+  (def- dec-accum-digits ((st str) (i i64) (end i64) (acc i64)) -> (res/Result i64 s/DwErr)
+    (if (fx>= i end)
+      (res/Ok acc)
+      (let ((b (byte st i)))
+        (if (or (fx< b 48) (fx> b 57))
+          (res/Err (s/DwErrTypeError (cat "non-digit in decimal: " st)))
+          (let ((d (fx- b 48)))
+            (if (or (fx< acc -115292150460684697) (and (fx= acc -115292150460684697) (fx> d 5)))
+              (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " st)))
+              (dec-accum-digits st (fx+ i 1) end (fx- (fx* acc 10) d))))))))
+
+  ;; Scale negative symmetric DwDec64 magnitude acc by 10^pad with checked overflow.
+  (def- dec-pad-zeros ((st str) (acc i64) (pad i64)) -> (res/Result i64 s/DwErr)
+    (cond
+      ((fx<= pad 0) (res/Ok acc))
+      ((fx< acc -115292150460684697)
+       (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " st))))
+      (t (dec-pad-zeros st (fx* acc 10) (fx- pad 1)))))
+
+  ;; Rescale unscaled decimal mantissa m from source scale from-sc to target scale sc without silent truncation.
+  (def- dec-rescale-exact ((cell str) (m i64) (from-sc i64) (sc i64)) -> (res/Result s/DwVal s/DwErr)
+    (cond
+      ((fx= from-sc sc)
+       (if (s/dw-dec-valid-p m)
+         (res/Ok (s/DwValDec64 m sc))
+         (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " cell)))))
+      ((fx< from-sc sc)
+       (let ((v (* m (s/dw-dec-scale-pow10 (fx- sc from-sc)))))
+         (if (and (fixnump v) (s/dw-dec-valid-p v))
+           (res/Ok (s/DwValDec64 v sc))
+           (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " cell))))))
+      (t
+       (let ((p (s/dw-dec-scale-pow10 (fx- from-sc sc))))
+         (if (not (fx= (fxmod m p) 0))
+           (res/Err (s/DwErrTypeError (cat "decimal scale exceeds column scale: " cell)))
+           (res/Ok (s/DwValDec64 (fx/ m p) sc)))))))
+
+  ;; Parse decimal cell with '.' at di into symmetric DwDec64(sc), rejecting non-zero digits past sc.
+  (def- parse-dec64-dotted ((cell str) (di i64) (n i64) (sc i64)) -> (res/Result s/DwVal s/DwErr)
+    (let* ((neg (fx= (byte cell 0) 45))
+           (start (if (or neg (fx= (byte cell 0) 43)) 1 0))
+           (fstart (fx+ di 1))
+           (flen (fx- n fstart))
+           (ilen (fx- di start)))
+      (if (and (fx= ilen 0) (fx= flen 0))
+        (res/Err (s/DwErrTypeError (cat "invalid decimal: " cell)))
+        (let* ((fkeep (if (fx< flen sc) flen sc))
+               (fend (fx+ fstart fkeep)))
+          (if (and (fx> flen sc) (not (all-zero-digits-p cell fend n)))
+            (res/Err (s/DwErrTypeError (cat "decimal scale exceeds column scale: " cell)))
+            (match (dec-accum-digits cell start di 0)
+              ((res/Err e) (res/Err e))
+              ((res/Ok a1)
+               (match (dec-accum-digits cell fstart fend a1)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok a2)
+                  (match (dec-pad-zeros cell a2 (fx- sc fkeep))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok a3) (res/Ok (s/DwValDec64 (if neg a3 (fx- 0 a3)) sc)))))))))))))
+
+  ;; Parse a DwDec64 CSV cell supporting raw unscaled integers, canonical "<m>e-<k>", and dotted "<int>.<frac>".
+  (def- parse-dec64-cell ((cell str) (sc i64)) -> (res/Result s/DwVal s/DwErr)
+    (let* ((n (len cell))
+           (el (bytes-find-byte cell 0 101))
+           (ei (if (fx>= el 0) el (bytes-find-byte cell 0 69)))
+           (di (bytes-find-byte cell 0 46)))
+      (cond
+        ((fx= n 0) (res/Err (s/DwErrTypeError "empty decimal cell")))
+        ((and (fx>= ei 0) (fx< di 0))
+         (if (or (fx>= (fx+ ei 2) n) (not (fx= (byte cell (fx+ ei 1)) 45)))
+           (res/Err (s/DwErrTypeError (cat "invalid decimal exponent: " cell)))
+           (match (parse-i64-str (sub cell 0 ei))
+             ((res/Err e) (res/Err e))
+             ((res/Ok m)
+              (let ((kstr (sub cell (fx+ ei 2) n)))
+                (match (parse-i64-digits kstr 0 (len kstr) 0 nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok k)
+                   (if (fx> k 9)
+                     (res/Err (s/DwErrTypeError (cat "decimal exponent out of 0..9 range: " cell)))
+                     (dec-rescale-exact cell m k sc)))))))))
+        ((and (fx>= di 0) (fx< ei 0)) (parse-dec64-dotted cell di n sc))
+        (t
+         (match (parse-i64-str cell)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (s/dw-dec-valid-p x)
+              (res/Ok (s/DwValDec64 x sc))
+              (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " cell))))))))))
+
   ;; Parse one CSV cell according to DwColDef, enforcing symmetric DwDec64, finite DwF32, and DW-MAX-CELL-BYTES caps.
   (def- parse-cell ((cd s/DwColDef) (cell str)) -> (res/Result s/DwVal s/DwErr)
     (if (and (s/dwcoldef-nullable cd) (or (fx= (len cell) 0) (equal cell "NULL") (equal cell "\\N")))
@@ -137,13 +260,7 @@
       (match (s/dwcoldef-type cd)
         (s/DwI64 (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValI64 x)))))
         (s/DwTsUs (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValI64 x)))))
-        ((s/DwDec64 sc)
-         (match (parse-i64-str cell)
-           ((res/Err e) (res/Err e))
-           ((res/Ok x)
-            (if (s/dw-dec-valid-p x)
-              (res/Ok (s/DwValDec64 x sc))
-              (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " cell)))))))
+        ((s/DwDec64 sc) (parse-dec64-cell cell sc))
         (s/DwI32 (parse-i32-cell cell))
         (s/DwDate32 (parse-i32-cell cell))
         (s/DwF64 (match (parse-f64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValF64 x)))))
@@ -168,10 +285,7 @@
          (if (fx> (len cell) (s/DW-MAX-CELL-BYTES))
            (res/Err (s/DwErrValueTooLarge "CSV string cell exceeds DW-MAX-CELL-BYTES"))
            (res/Ok (s/DwValStr cell))))
-        (s/DwBytes
-         (if (fx> (len cell) (s/DW-MAX-CELL-BYTES))
-           (res/Err (s/DwErrValueTooLarge "CSV bytes cell exceeds DW-MAX-CELL-BYTES"))
-           (res/Ok (s/DwValBytes cell))))
+        (s/DwBytes (parse-bytes-cell cell))
         (_ (res/Err (s/DwErrUnsupported "CSV unsupported for composite ML column"))))))
 
   ;; Convert string fields into typed row (pvec DwVal).
