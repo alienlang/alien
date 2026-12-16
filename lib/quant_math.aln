@@ -141,8 +141,11 @@
     (if (f64> x y) x y))
 
   ;; Limits x to [lo, hi]; a NaN x maps to lo so a clamped index or weight is always usable, and lo > hi returns lo for x <= lo.
+  ;; When lo is +0.0 and hi > 0.0, one unsigned bit compare checks x in [+0.0, hi] with zero serial minsd/maxsd FP latency.
   (def clamp-f ((x f64) (lo f64) (hi f64)) -> f64
-    (cond ((not (f64> x lo)) lo) ((f64> x hi) hi) (t x)))
+    (if (and (u64= (f64->bits lo) 0) (f64> hi 0.0))
+      (if (u64< (f64->bits hi) (f64->bits x)) (if (f64> x hi) hi lo) x)
+      (let ((ok (f64> x lo))) (cond ((not ok) lo) ((f64> x hi) hi) (t x)))))
 
   ;; Builds +infinity at run time (there is no reader literal for it).
   (def inf () -> f64
@@ -328,9 +331,8 @@
                                                 (u64-shl (u64- 2045 (u64-shr hr 20)) 52))))
                        (r (f64* (f64+ (f64- y ci-k) err) invc-k))
                        (r2 (f64* r r))
-                       (p (f64* (f64+ (f64+ -0.5 (f64* 0.3333333333333333 r))
-                                      (f64* (f64+ (f64+ -0.25 (f64* 0.2 r)) (f64* -0.16666666666666666 r2)) r2))
-                                r2))
+                       (p (f64+ (f64* (f64+ -0.5 (f64* 0.3333333333333333 r)) r2)
+                                (f64* (f64+ (f64+ -0.25 (f64* 0.2 r)) (f64* -0.16666666666666666 r2)) (f64* r2 r2))))
                        (dk (f64 (fx- (u64->fx (u64-shr (u64+ h 436224) 20)) 1023)))
                        (t1 (f64+ (f64* 0.6931471803691238 dk)
                                  (bits->f64 (u64-shl (u64->fx (vec-ref htab idx)) 32))))
