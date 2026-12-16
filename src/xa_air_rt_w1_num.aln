@@ -510,7 +510,11 @@
 (def xa-air-rt-w1n-expand-lazy-tag (ltag)
   (let* ((kind (car (cdr ltag)))
          (it (car (cdr (cdr ltag))))
-         (ntbl (if (eq kind 'w1n) (xa-air-rt-w1n-ntbl) (xa-air-rt-w1d-bytes-ntbl)))
+         (ntbl (cond
+                 ((eq kind 'w1n) (xa-air-rt-w1n-ntbl))
+                 ((eq kind 'w1d) (xa-air-rt-w1d-bytes-ntbl))
+                 ((eq kind 'w2p) nil)
+                 (t (error "xa-air-rt-w1n: unknown lazy routine kind"))))
          (nvec (xa-air-rt-w1n-fill-nmap ntbl (map)))
          (smap (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl))))
     (xa-air-rt-w1n-expand-one it nvec smap)))

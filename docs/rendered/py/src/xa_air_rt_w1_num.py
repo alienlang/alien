@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -964,7 +966,7 @@ def xa_air_rt_w1n_lazy_list(rs, kind, ntbl, acc):
 def xa_air_rt_w1n_expand_lazy_tag(ltag):
     kind = head(tail(ltag))
     it = head(tail(tail(ltag)))
-    ntbl = (xa_air_rt_w1n_ntbl() if al_eq(kind, sym("w1n")) else xa_air_rt_w1d_bytes_ntbl())
+    ntbl = (xa_air_rt_w1n_ntbl() if al_eq(kind, sym("w1n")) else (xa_air_rt_w1d_bytes_ntbl() if al_eq(kind, sym("w1d")) else (None if al_eq(kind, sym("w2p")) else raise_err("xa-air-rt-w1n: unknown lazy routine kind"))))
     nvec = xa_air_rt_w1n_fill_nmap(ntbl, {})
     smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl())
     return xa_air_rt_w1n_expand_one(it, nvec, smap)

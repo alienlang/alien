@@ -2223,3 +2223,16 @@
           (xa-air-rt-w2p-pool-grow-routines)
           (xa-air-rt-w2p-sym-sweep-routines)
           (xa-air-rt-w2p-st-sym-core))))
+
+;; Lazy Wave 2 Parallel routine aggregator keeping lock/xfer/pool/tcp/grow bodies unexpanded until reachable.
+(def xa-air-rt-w2p-routines-lazy ()
+  (xa-air-rt-w2p-concat
+    (list (xa-air-rt-w2p-lock-codec-routines-lazy)
+          (xa-air-rt-w2p-xfer-routines-lazy)
+          (xa-air-rt-w2p-sym-routines)
+          (xa-air-rt-w2p-pool-routines-lazy)
+          (xa-air-rt-w2p-actor-routines)
+          (xa-air-rt-w2p-tcp-routines-lazy)
+          (xa-air-rt-w2p-pool-grow-routines-lazy)
+          (xa-air-rt-w2p-sym-sweep-routines)
+          (xa-air-rt-w2p-st-sym-core))))
