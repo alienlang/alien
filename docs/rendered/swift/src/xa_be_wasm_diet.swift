@@ -5846,7 +5846,7 @@ private func xaBeWasmRawHasF64ProdP(_ ks: Any?, _ bodyM: Any?, _ td: Any?, _ bcl
     } else {
         let nm = ks.0
         let bh = (xaBeWasmGenericF64HubP(nm) != nil ? nil : xaSbGet(nm, bodyM))
-        let refs = (bh == nil ? nil : xaAirRtRawScanBody(bh.1, td, bcloTbl, nil))
+        let refs = (bh == nil ? nil : xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(bh.1), td, bcloTbl, nil))
         if ((xaAirVInListP("rt_f64_box", refs)) != nil || (xaAirVInListP("rt_w1d_f64_box", refs)) != nil) {
             return true
         } else {
@@ -6245,7 +6245,13 @@ private func xaBeWasmPickForms(_ forms: Any?, _ vis: Any?, _ ovrSet: Any?, _ wan
         if (pairp(f) && xaAirRtKwStr(f.0) == "routine") {
             let nm = xaAirRtRoutineName(f)
             let keep = (vis[nm] != nil && ovrSet[nm] != nil == wantOvr)
-            return xaBeWasmPickForms(forms.1, vis, ovrSet, wantOvr, (keep != nil ? (f, acc) : acc))
+            return xaBeWasmPickForms(
+                forms.1,
+                vis,
+                ovrSet,
+                wantOvr,
+                (keep != nil ? (xaAirRtW1nExpandIfLazy(f), acc) : acc)
+            )
         } else {
             return xaBeWasmPickForms(forms.1, vis, ovrSet, wantOvr, acc)
         }
@@ -6762,7 +6768,7 @@ func xaBeWasmBuildRtMode(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ b
 private func xaBeWasmBuildRtGeneral(_ td: Any?, _ cmod: Any?, _ roots: Any?, _ ownBase: Any?, _ bcloRefs0: Any?, _ bcloTbl: Any?, _ caps0: Any?, _ ffiFixP: Any?, _ mcuP: Any?) -> Any? {
     let wo = nth(8, td)
     let compactP = (wo != nil && wo["compact"] != nil)
-    let forms = xaAirRtFullMergedFormsFor(td)
+    let forms = xaAirRtFullMergedFormsForLazy(td)
     let maps = xaAirRtRawBuildMapsAndLbls(
         forms,
         [:],

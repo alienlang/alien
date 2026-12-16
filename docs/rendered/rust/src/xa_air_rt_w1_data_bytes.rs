@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 35 fns, 0 structs | 0 effectful]
 
 /// Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 /// canonical order (x86-64 form), emitting `vzeroupper` before 128-bit SSE `vadd`/`fadd` to avoid AVX-SSE stalls.
@@ -12199,9 +12199,8 @@ fn xa_air_rt_w1d_mgrp_1() -> Val {
     ]
 }
 
-/// Combined numeric template table for w1_data_bytes routines.
-// local
-fn xa_air_rt_w1d_bytes_ntbl() -> Val {
+/// Combined numeric template table for w1_data_bytes routines (exported for lazy on-demand expansion).
+pub fn xa_air_rt_w1d_bytes_ntbl() -> Val {
     append(
         xa_air_rt_w1d_bntmpl_1(),
         append(
@@ -12211,61 +12210,50 @@ fn xa_air_rt_w1d_bytes_ntbl() -> Val {
     )
 }
 
-/// SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
-pub fn xa_air_rt_w1d_simd_mask_f64() -> Val {
-    xa_air_rt_w1n_expand_list(
-        xa_air_rt_w1d_mgrp_1(),
-        xa_air_rt_w1d_bytes_ntbl(),
-        xa_air_rt_w1n_stmpl(),
-        None
-    )
-}
-
-/// Public export returning the Group E bytes, typed-vector, and SIMD routine bundle.
-pub fn xa_air_rt_w1d_bytes_routines() -> Val {
-    xa_air_rt_w1n_expand_list(
+/// Raw compact Group E bytes, typed-vector, and SIMD routine list.
+// local
+fn xa_air_rt_w1d_bgrp_all() -> Val {
+    append(
+        xa_air_rt_w1d_bgrp_1(),
         append(
-            xa_air_rt_w1d_bgrp_1(),
+            xa_air_rt_w1d_bgrp_2(),
             append(
-                xa_air_rt_w1d_bgrp_2(),
+                xa_air_rt_w1d_bgrp_3(),
                 append(
-                    xa_air_rt_w1d_bgrp_3(),
+                    xa_air_rt_w1d_bgrp_4(),
                     append(
-                        xa_air_rt_w1d_bgrp_4(),
+                        xa_air_rt_w1d_bgrp_5(),
                         append(
-                            xa_air_rt_w1d_bgrp_5(),
+                            xa_air_rt_w1d_bgrp_6(),
                             append(
-                                xa_air_rt_w1d_bgrp_6(),
+                                xa_air_rt_w1d_bgrp_7(),
                                 append(
-                                    xa_air_rt_w1d_bgrp_7(),
+                                    xa_air_rt_w1d_bgrp_8(),
                                     append(
-                                        xa_air_rt_w1d_bgrp_8(),
+                                        xa_air_rt_w1d_bgrp_9(),
                                         append(
-                                            xa_air_rt_w1d_bgrp_9(),
+                                            xa_air_rt_w1d_bgrp_10(),
                                             append(
-                                                xa_air_rt_w1d_bgrp_10(),
+                                                xa_air_rt_w1d_bgrp_11(),
                                                 append(
-                                                    xa_air_rt_w1d_bgrp_11(),
+                                                    xa_air_rt_w1d_bgrp_12(),
                                                     append(
-                                                        xa_air_rt_w1d_bgrp_12(),
+                                                        xa_air_rt_w1d_bgrp_13(),
                                                         append(
-                                                            xa_air_rt_w1d_bgrp_13(),
+                                                            xa_air_rt_w1d_bgrp_14(),
                                                             append(
-                                                                xa_air_rt_w1d_bgrp_14(),
+                                                                xa_air_rt_w1d_bgrp_15(),
                                                                 append(
-                                                                    xa_air_rt_w1d_bgrp_15(),
+                                                                    xa_air_rt_w1d_bgrp_16(),
                                                                     append(
-                                                                        xa_air_rt_w1d_bgrp_16(),
+                                                                        xa_air_rt_w1d_bgrp_17(),
                                                                         append(
-                                                                            xa_air_rt_w1d_bgrp_17(),
+                                                                            xa_air_rt_w1d_bgrp_18(),
                                                                             append(
-                                                                                xa_air_rt_w1d_bgrp_18(),
+                                                                                xa_air_rt_w1d_bgrp_19(),
                                                                                 append(
-                                                                                    xa_air_rt_w1d_bgrp_19(),
-                                                                                    append(
-                                                                                        xa_air_rt_w1d_bgrp_20(),
-                                                                                        append(xa_air_rt_w1d_bgrp_21(), append(xa_air_rt_w1d_bgrp_22(), xa_air_rt_w1d_bgrp_23()))
-                                                                                    )
+                                                                                    xa_air_rt_w1d_bgrp_20(),
+                                                                                    append(xa_air_rt_w1d_bgrp_21(), append(xa_air_rt_w1d_bgrp_22(), xa_air_rt_w1d_bgrp_23()))
                                                                                 )
                                                                             )
                                                                         )
@@ -12284,10 +12272,32 @@ pub fn xa_air_rt_w1d_bytes_routines() -> Val {
                     )
                 )
             )
-        ),
+        )
+    )
+}
+
+/// SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
+pub fn xa_air_rt_w1d_simd_mask_f64() -> Val {
+    xa_air_rt_w1n_expand_list(
+        xa_air_rt_w1d_mgrp_1(),
         xa_air_rt_w1d_bytes_ntbl(),
         xa_air_rt_w1n_stmpl(),
         None
     )
+}
+
+/// Public export returning the Group E bytes, typed-vector, and SIMD routine bundle (eagerly expanded).
+pub fn xa_air_rt_w1d_bytes_routines() -> Val {
+    xa_air_rt_w1n_expand_list(
+        xa_air_rt_w1d_bgrp_all(),
+        xa_air_rt_w1d_bytes_ntbl(),
+        xa_air_rt_w1n_stmpl(),
+        None
+    )
+}
+
+/// Lazy Group E bytes, typed-vector, and SIMD routines expanded on demand only when reachable.
+pub fn xa_air_rt_w1d_bytes_routines_lazy() -> Val {
+    xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_bgrp_all(), sym("w1d"), xa_air_rt_w1d_bytes_ntbl(), None)
 }
 

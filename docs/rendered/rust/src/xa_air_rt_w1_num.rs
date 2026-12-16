@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -717,28 +717,43 @@ fn xa_air_rt_w1n_zip(keys: Val, vals: Val, acc: Val) -> Val {
     }
 }
 
-/// Look up an integer template id in the numeric template table (fail-closed on unknown id).
+/// Populate an O(1) hash map from a numeric template alist.
 // local
-fn xa_air_rt_w1n_num_lookup(tid: Val, tbl: Val) -> Val {
+fn xa_air_rt_w1n_fill_nmap(tbl: Val, m: Val) -> Val {
     if tbl.is_none() {
-        panic!("{}", "xa-air-rt-w1n: unknown numeric template");
-    } else if (head(head(tbl)) == tid) {
-        tail(head(tbl))
+        m
     } else {
-        xa_air_rt_w1n_num_lookup(tid, tail(tbl))
+        let e = head(tbl);
+        xa_air_rt_w1n_fill_nmap(tail(tbl), map_put(m, head(e), tail(e)))
     }
 }
 
-/// Look up a symbol shorthand in the symbol template table (returns nil if absent).
+/// Look up an integer template id in the O(1) numeric template map (fail-closed on unknown id).
 // local
-fn xa_air_rt_w1n_sym_lookup(sym_2: Val, tbl: Val) -> Val {
-    if tbl.is_none() {
-        None
-    } else if al_eq(head(head(tbl)), sym_2) {
-        tail(head(tbl))
+fn xa_air_rt_w1n_num_lookup(tid: Val, nmap: Val) -> Val {
+    let e = nmap.get(tid);
+    if e.is_none() {
+        panic!("{}", "xa-air-rt-w1n: unknown numeric template");
     } else {
-        xa_air_rt_w1n_sym_lookup(sym_2, tail(tbl))
+        e
     }
+}
+
+/// Populate a hash map from the symbol shorthand table plus built-in $x0..$x16 tags (O(1) lookup).
+// local
+fn xa_air_rt_w1n_fill_smap(tbl: Val, m: Val) -> Val {
+    if tbl.is_none() {
+        m
+    } else {
+        let e = head(tbl);
+        xa_air_rt_w1n_fill_smap(tail(tbl), map_put(m, head(e), tail(e)))
+    }
+}
+
+/// Build the combined O(1) symbol dispatch map (built-in $x* -> fixnum tag, stbl -> (keys body)).
+// local
+fn xa_air_rt_w1n_make_smap(stbl: Val) -> Val {
+    xa_air_rt_w1n_fill_smap(stbl, map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(HashMap::new(), sym("$x0"), 0), sym("$x1"), 1), sym("$x2"), 2), sym("$x3"), 3), sym("$x7"), 7), sym("$x8"), 8), sym("$x9"), 9), sym("$x10"), 10), sym("$x11"), 11), sym("$x12"), 12), sym("$x13"), 13), sym("$x16"), 16))
 }
 
 /// Prepend reversed acc onto tail in tail position.
@@ -843,89 +858,92 @@ fn xa_air_rt_w1n_exp_chunks(keys: Val, body: Val, args: Val, acc: Val, rest: Val
 ///   ($x12 x b...) -> (if (!= x 0) b...) | ($x13 x b...) -> (if (== x 0) b...) | ($x16 c a...) -> (if c (tailcall a...))
 ///   (tid a...) [tid > 0] -> numeric template tid | (-tid a...) [tid > 0] -> chunk-splice tid
 ///   (-101 x) -> w1n-dlen8 | (-102 dst x d) -> w1n-put-d8 | (-103 r out) -> w1n-swar8-binds
-/// Expand one macro-head form (hd . args) onto pend as (t . new-pend), or nil if not a shorthand head.
+/// Expand one numeric-headed form (hd . args) onto pend.
 // local
-fn xa_air_rt_w1n_expand_hd(hd: Val, args: Val, pend: Val, ntbl: Val, stbl: Val) -> Val {
-    if numberp(hd) {
-        if (hd == -101) {
-            cons(true, cons(xa_air_rt_w1n_dlen8(head(args)), pend))
-        } else if (hd == -102) {
-            cons(true, cons(xa_air_rt_w1n_put_d8(head(args), head(tail(args)), head(tail(tail(args)))), pend))
-        } else if (hd == -103) {
-            cons(true, cons(xa_air_rt_w1n_swar8_binds(head(args), head(tail(args))), pend))
-        } else if (hd > 0) {
-            let e = xa_air_rt_w1n_num_lookup(hd, ntbl);
-            cons(true, cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), args, None)), pend))
-        } else if (hd < 0) {
-            let e = xa_air_rt_w1n_num_lookup(al_wrap((0 - hd)), ntbl);
-            cons(true, xa_air_rt_w1n_exp_chunks(head(e), head(tail(e)), args, None, pend))
-        } else {
-            panic!("{}", "xa-air-rt-w1n-expand-hd: template id 0 not allowed in body");
-        }
-    } else if al_eq(hd, sym("$x0")) {
-        let e = xa_air_rt_w1n_num_lookup(head(args), ntbl);
-        cons(
-            true,
-            cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), tail(args), None)), pend)
-        )
-    } else if al_eq(hd, sym("$x1")) {
-        let e = xa_air_rt_w1n_num_lookup(head(args), ntbl);
-        cons(true, xa_air_rt_w1n_exp_rows(head(e), head(tail(e)), head(tail(args)), None, pend))
-    } else if al_eq(hd, sym("$x2")) {
-        cons(true, xa_air_rt_w1n_exp_i64_binds(args, None, pend))
-    } else if al_eq(hd, sym("$x3")) {
-        cons(true, xa_air_rt_w1n_exp_stores(head(args), tail(args), None, pend))
-    } else if al_eq(hd, sym("$x7")) {
-        cons(true, xa_air_rt_w1n_exp_params(args, None, pend))
-    } else if al_eq(hd, sym("$x8")) {
-        cons(true, cons(cons(sym("let*"), cons(vec![cons(sym("$x2"), head(args))], tail(args))), pend))
-    } else if al_eq(hd, sym("$x9")) {
-        cons(true, cons(cons(sym("let"), cons(vec![cons(sym("$x2"), head(args))], tail(args))), pend))
-    } else if al_eq(hd, sym("$x10")) {
-        cons(true, xa_air_rt_w1n_exp_sets(args, None, pend))
-    } else if al_eq(hd, sym("$x11")) {
-        cons(true, cons(vec![sym("if"), head(args), cons(sym("progn"), tail(args))], pend))
-    } else if al_eq(hd, sym("$x12")) {
-        cons(true, cons(cons(sym("if"), cons(vec![sym("!="), head(args), 0], tail(args))), pend))
-    } else if al_eq(hd, sym("$x13")) {
-        cons(true, cons(cons(sym("if"), cons(vec![sym("=="), head(args), 0], tail(args))), pend))
-    } else if al_eq(hd, sym("$x16")) {
-        cons(true, cons(vec![sym("if"), head(args), cons(sym("tailcall"), tail(args))], pend))
-    } else if symbolp(hd) {
-        let e = xa_air_rt_w1n_sym_lookup(hd, stbl);
-        if e.is_none() {
-            None
-        } else {
-            cons(true, cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), args, None)), pend))
-        }
+fn xa_air_rt_w1n_expand_num(hd: Val, args: Val, pend: Val, nvec: Val) -> Val {
+    if (hd == -101) {
+        cons(xa_air_rt_w1n_dlen8(head(args)), pend)
+    } else if (hd == -102) {
+        cons(xa_air_rt_w1n_put_d8(head(args), head(tail(args)), head(tail(tail(args)))), pend)
+    } else if (hd == -103) {
+        cons(xa_air_rt_w1n_swar8_binds(head(args), head(tail(args))), pend)
+    } else if (hd > 0) {
+        let e = xa_air_rt_w1n_num_lookup(hd, nvec);
+        cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), args, None)), pend)
+    } else if (hd < 0) {
+        let e = xa_air_rt_w1n_num_lookup(al_wrap((0 - hd)), nvec);
+        xa_air_rt_w1n_exp_chunks(head(e), head(tail(e)), args, None, pend)
     } else {
-        None
+        panic!("{}", "xa-air-rt-w1n-expand-hd: template id 0 not allowed in body");
     }
 }
 
-/// Iterative tail-recursive S-expression walker expanding w1n template shorthands.
+/// Expand one symbol-shorthand hit (fixnum tag for built-in $x* or (keys body) pair from stbl) onto pend.
 // local
-fn xa_air_rt_w1n_walk(pend: Val, done: Val, stk: Val, ntbl: Val, stbl: Val) -> Val {
+fn xa_air_rt_w1n_expand_sym(hit: Val, args: Val, pend: Val, nvec: Val) -> Val {
+    if pairp(hit) {
+        cons(xa_air_rt_pal_ffi_sub(head(tail(hit)), xa_air_rt_w1n_zip(head(hit), args, None)), pend)
+    } else {
+        if (hit == 0) {
+            let e = xa_air_rt_w1n_num_lookup(head(args), nvec);
+            cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), tail(args), None)), pend)
+        } else if (hit == 1) {
+            let e = xa_air_rt_w1n_num_lookup(head(args), nvec);
+            xa_air_rt_w1n_exp_rows(head(e), head(tail(e)), head(tail(args)), None, pend)
+        } else if (hit == 2) {
+            xa_air_rt_w1n_exp_i64_binds(args, None, pend)
+        } else if (hit == 3) {
+            xa_air_rt_w1n_exp_stores(head(args), tail(args), None, pend)
+        } else if (hit == 7) {
+            xa_air_rt_w1n_exp_params(args, None, pend)
+        } else if (hit == 8) {
+            cons(cons(sym("let*"), cons(vec![cons(sym("$x2"), head(args))], tail(args))), pend)
+        } else if (hit == 9) {
+            cons(cons(sym("let"), cons(vec![cons(sym("$x2"), head(args))], tail(args))), pend)
+        } else if (hit == 10) {
+            xa_air_rt_w1n_exp_sets(args, None, pend)
+        } else if (hit == 11) {
+            cons(vec![sym("if"), head(args), cons(sym("progn"), tail(args))], pend)
+        } else if (hit == 12) {
+            cons(cons(sym("if"), cons(vec![sym("!="), head(args), 0], tail(args))), pend)
+        } else if (hit == 13) {
+            cons(cons(sym("if"), cons(vec![sym("=="), head(args), 0], tail(args))), pend)
+        } else {
+            cons(vec![sym("if"), head(args), cons(sym("tailcall"), tail(args))], pend)
+        }
+    }
+}
+
+/// Iterative tail-recursive S-expression walker expanding w1n template shorthands (O(1) dispatch).
+// local
+fn xa_air_rt_w1n_walk(pend: Val, done: Val, stk: Val, nvec: Val, smap: Val) -> Val {
     if pend.is_none() {
         let res = reverse(done);
         if stk.is_none() {
             res
         } else {
             let fr = head(stk);
-            xa_air_rt_w1n_walk(head(fr), cons(res, tail(fr)), tail(stk), ntbl, stbl)
+            xa_air_rt_w1n_walk(head(fr), cons(res, tail(fr)), tail(stk), nvec, smap)
         }
     } else {
         let el = head(pend);
         let rest = tail(pend);
         if pairp(el) {
-            let exp = xa_air_rt_w1n_expand_hd(head(el), tail(el), rest, ntbl, stbl);
-            if (!exp.is_none()) {
-                xa_air_rt_w1n_walk(tail(exp), done, stk, ntbl, stbl)
+            let hd = head(el);
+            if numberp(hd) {
+                xa_air_rt_w1n_walk(xa_air_rt_w1n_expand_num(hd, tail(el), rest, nvec), done, stk, nvec, smap)
+            } else if symbolp(hd) {
+                let hit = smap.get(hd);
+                if hit.is_none() {
+                    xa_air_rt_w1n_walk(el, None, cons(cons(rest, done), stk), nvec, smap)
+                } else {
+                    xa_air_rt_w1n_walk(xa_air_rt_w1n_expand_sym(hit, tail(el), rest, nvec), done, stk, nvec, smap)
+                }
             } else {
-                xa_air_rt_w1n_walk(el, None, cons(cons(rest, done), stk), ntbl, stbl)
+                xa_air_rt_w1n_walk(el, None, cons(cons(rest, done), stk), nvec, smap)
             }
         } else {
-            xa_air_rt_w1n_walk(rest, cons(el, done), stk, ntbl, stbl)
+            xa_air_rt_w1n_walk(rest, cons(el, done), stk, nvec, smap)
         }
     }
 }
@@ -952,22 +970,175 @@ fn xa_air_rt_w1n_norm_hdr(r: Val) -> Val {
 
 /// Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR.
 // local
-fn xa_air_rt_w1n_expand_one(it: Val, ntbl: Val, stbl: Val) -> Val {
+fn xa_air_rt_w1n_expand_one(it: Val, nvec: Val, smap: Val) -> Val {
     let a2 = head(tail(tail(it)));
     let a3 = tail(tail(tail(it)));
     let r = (if (pairp(a3) && al_eq(head(a3), sym("->"))) { it } else { (if numberp(a2) { {
-        let e = xa_air_rt_w1n_num_lookup(a2, ntbl);
+        let e = xa_air_rt_w1n_num_lookup(a2, nvec);
         xa_air_rt_w1n_norm_hdr(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), cons(head(tail(it)), a3), None)))
     } } else { xa_air_rt_w1n_norm_hdr(it) }) });
-    xa_air_rt_w1n_walk(r, None, None, ntbl, stbl)
+    xa_air_rt_w1n_walk(r, None, None, nvec, smap)
+}
+
+/// Tail-recursive inner loop over compact routine entries using prebuilt O(1) nvec and smap.
+// local
+fn xa_air_rt_w1n_expand_loop(rs: Val, nvec: Val, smap: Val, acc: Val) -> Val {
+    if rs.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_w1n_expand_loop(tail(rs), nvec, smap, cons(xa_air_rt_w1n_expand_one(head(rs), nvec, smap), acc))
+    }
 }
 
 /// Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
 pub fn xa_air_rt_w1n_expand_list(rs: Val, ntbl: Val, stbl: Val, acc: Val) -> Val {
+    let nvec = xa_air_rt_w1n_fill_nmap(ntbl, HashMap::new());
+    let smap = xa_air_rt_w1n_make_smap(stbl);
+    xa_air_rt_w1n_expand_loop(rs, nvec, smap, acc)
+}
+
+/// Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
+// local
+fn xa_air_rt_w1n_exp_param_list(ps: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        if (pairp(p) && al_eq(head(p), sym("$x7"))) {
+            xa_air_rt_w1n_exp_param_list(tail(ps), xa_air_rt_w1n_rev_prepend(xa_air_rt_w1n_exp_params(tail(p), None, None), acc))
+        } else {
+            xa_air_rt_w1n_exp_param_list(tail(ps), cons(p, acc))
+        }
+    }
+}
+
+/// Build a valid lazy AIR routine header form (routine name params -> rets [attrs] (xa-lazy-rt kind it)) with zero body walk.
+// local
+fn xa_air_rt_w1n_lazy_one(it: Val, kind: Val, nvec: Val) -> Val {
+    let nm = head(tail(it));
+    let a2 = head(tail(tail(it)));
+    let a3 = tail(tail(tail(it)));
+    let hdr3 = (if (pairp(a3) && al_eq(head(a3), sym("->"))) { {
+        let rets = head(tail(a3));
+        let r5 = tail(tail(a3));
+        let at = if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
+            head(r5)
+        } else {
+            None
+        };
+        vec![a2, rets, at]
+    } } else { (if numberp(a2) { {
+        let e = xa_air_rt_w1n_num_lookup(a2, nvec);
+        let b = head(tail(e));
+        let b2 = head(tail(tail(b)));
+        let b3 = tail(tail(tail(b)));
+        let raw3 = if (pairp(b3) && al_eq(head(b3), sym("->"))) {
+            {
+                let r5 = tail(tail(b3));
+                let at = if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
+                    head(r5)
+                } else {
+                    None
+                };
+                vec![b2, head(tail(b3)), at]
+            }
+        } else {
+            vec![b2, vec![head(b3)], vec![sym("attrs"), sym("noguard")]]
+        };
+        xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(head(e), cons(nm, a3), None))
+    } } else { vec![a2, vec![head(a3)], vec![sym("attrs"), sym("noguard")]] }) });
+    let ps = xa_air_rt_w1n_exp_param_list(head(hdr3), None);
+    let rets = head(tail(hdr3));
+    let at = head(tail(tail(hdr3)));
+    let ltag = vec![sym("xa-lazy-rt"), kind, it];
+    if at.is_none() {
+        vec![sym("routine"), nm, ps, sym("->"), rets, ltag]
+    } else {
+        vec![sym("routine"), nm, ps, sym("->"), rets, at, ltag]
+    }
+}
+
+/// Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
+// local
+fn xa_air_rt_w1n_lazy_loop(rs: Val, kind: Val, nvec: Val, acc: Val) -> Val {
     if rs.is_none() {
         reverse(acc)
     } else {
-        xa_air_rt_w1n_expand_list(tail(rs), ntbl, stbl, cons(xa_air_rt_w1n_expand_one(head(rs), ntbl, stbl), acc))
+        xa_air_rt_w1n_lazy_loop(tail(rs), kind, nvec, cons(xa_air_rt_w1n_lazy_one(head(rs), kind, nvec), acc))
+    }
+}
+
+/// Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
+pub fn xa_air_rt_w1n_lazy_list(rs: Val, kind: Val, ntbl: Val, acc: Val) -> Val {
+    let nvec = xa_air_rt_w1n_fill_nmap(ntbl, HashMap::new());
+    xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
+}
+
+/// Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+pub fn xa_air_rt_w1n_expand_lazy_tag(ltag: Val) -> Val {
+    let kind = head(tail(ltag));
+    let it = head(tail(tail(ltag)));
+    let ntbl = (if al_eq(kind, sym("w1n")) { xa_air_rt_w1n_ntbl() } else { xa_air_rt_w1d_bytes_ntbl() });
+    let nvec = xa_air_rt_w1n_fill_nmap(ntbl, HashMap::new());
+    let smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
+    xa_air_rt_w1n_expand_one(it, nvec, smap)
+}
+
+/// Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
+// local
+fn xa_air_rt_w1n_form_lazy_tag(f: Val) -> Val {
+    if (pairp(f) && al_eq(head(f), sym("routine"))) {
+        let r5 = tail(tail(tail(tail(tail(f)))));
+        if r5.is_none() {
+            None
+        } else {
+            let b0 = if (pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
+                (if pairp(tail(r5)) { head(tail(r5)) } else { None })
+            } else {
+                head(r5)
+            };
+            if (pairp(b0) && al_eq(head(b0), sym("xa-lazy-rt"))) {
+                b0
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+pub fn xa_air_rt_w1n_expand_if_lazy(f: Val) -> Val {
+    let lt = xa_air_rt_w1n_form_lazy_tag(f);
+    if lt.is_none() {
+        f
+    } else {
+        xa_air_rt_w1n_expand_lazy_tag(lt)
+    }
+}
+
+/// If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
+pub fn xa_air_rt_w1n_expand_lazy_body(b: Val) -> Val {
+    if (pairp(b) && pairp(head(b)) && al_eq(head(head(b)), sym("xa-lazy-rt"))) {
+        let full = xa_air_rt_w1n_expand_lazy_tag(head(b));
+        let r5 = tail(tail(tail(tail(tail(full)))));
+        if (pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) {
+            tail(r5)
+        } else {
+            r5
+        }
+    } else {
+        b
+    }
+}
+
+/// Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
+pub fn xa_air_rt_w1n_expand_lazy_forms(fs: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_w1n_expand_lazy_forms(tail(fs), cons(xa_air_rt_w1n_expand_if_lazy(head(fs)), acc))
     }
 }
 
@@ -8930,57 +9101,100 @@ fn xa_air_rt_w1n_grpc_13() -> Val {
     ]]]
 }
 
+/// Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
+pub fn xa_air_rt_w1n_ntbl() -> Val {
+    append(xa_air_rt_w1n_ntmpl_1(), xa_air_rt_w1n_ntmpl_2())
+}
+
 /// Public shared symbol shorthand AIR template table reused across w1_num and w1_data_bytes.
 pub fn xa_air_rt_w1n_stmpl() -> Val {
     xa_air_rt_w1n_stmpl_1()
 }
 
-/// Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
-/// fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
-pub fn xa_air_rt_w1n_routines() -> Val {
-    let ntbl = append(xa_air_rt_w1n_ntmpl_1(), xa_air_rt_w1n_ntmpl_2());
-    let stbl = xa_air_rt_w1n_stmpl();
+/// Raw compact f64 ops and u64 format routine group for w1_num.
+// local
+fn xa_air_rt_w1n_grpa_all() -> Val {
+    append(xa_air_rt_w1n_grpa_1(), append(xa_air_rt_w1n_grpa_2(), xa_air_rt_w1n_grpa_3()))
+}
+
+/// Raw compact Ryu formatting routine group for w1_num.
+// local
+fn xa_air_rt_w1n_grpb_all() -> Val {
+    append(xa_air_rt_w1n_grpb_1(), append(xa_air_rt_w1n_grpb_2(), xa_air_rt_w1n_grpb_3()))
+}
+
+/// Raw compact float, vector reduction, BLAS, and diet routine group for w1_num.
+// local
+fn xa_air_rt_w1n_grpc_all() -> Val {
     append(
-        xa_air_rt_w1n_expand_list(append(xa_air_rt_w1n_grpa_1(), append(xa_air_rt_w1n_grpa_2(), xa_air_rt_w1n_grpa_3())), ntbl, stbl, None),
+        xa_air_rt_w1n_grpc_1(),
+        append(
+            xa_air_rt_w1n_grpc_2(),
+            append(
+                xa_air_rt_w1n_grpc_3(),
+                append(
+                    xa_air_rt_w1n_grpc_4(),
+                    append(
+                        xa_air_rt_w1n_grpc_5(),
+                        append(
+                            xa_air_rt_w1n_grpc_6(),
+                            append(
+                                xa_air_rt_w1n_grpc_7(),
+                                append(
+                                    xa_air_rt_w1n_grpc_8(),
+                                    append(
+                                        xa_air_rt_w1n_grpc_9(),
+                                        append(
+                                            xa_air_rt_w1n_grpc_10(),
+                                            append(xa_air_rt_w1n_grpc_11(), append(xa_air_rt_w1n_grpc_12(), xa_air_rt_w1n_grpc_13()))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Public export returning Wave 1 Numerics Alien-S v2 routines (eagerly expanded).
+pub fn xa_air_rt_w1n_routines() -> Val {
+    let nvec = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), HashMap::new());
+    let smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
+    append(
+        xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpa_all(), nvec, smap, None),
         cons(
             xa_air_rt_w1n_parse_fixnum_fast_routine(),
             cons(
                 xa_air_rt_w1n_scan_dec_exp_routine(),
                 append(
-                    xa_air_rt_w1n_expand_list(append(xa_air_rt_w1n_grpb_1(), append(xa_air_rt_w1n_grpb_2(), xa_air_rt_w1n_grpb_3())), ntbl, stbl, None),
+                    xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpb_all(), nvec, smap, None),
                     append(
                         xa_air_rt_w1n_big_routines(),
-                        xa_air_rt_w1n_expand_list(append(
-                            xa_air_rt_w1n_grpc_1(),
-                            append(
-                                xa_air_rt_w1n_grpc_2(),
-                                append(
-                                    xa_air_rt_w1n_grpc_3(),
-                                    append(
-                                        xa_air_rt_w1n_grpc_4(),
-                                        append(
-                                            xa_air_rt_w1n_grpc_5(),
-                                            append(
-                                                xa_air_rt_w1n_grpc_6(),
-                                                append(
-                                                    xa_air_rt_w1n_grpc_7(),
-                                                    append(
-                                                        xa_air_rt_w1n_grpc_8(),
-                                                        append(
-                                                            xa_air_rt_w1n_grpc_9(),
-                                                            append(
-                                                                xa_air_rt_w1n_grpc_10(),
-                                                                append(xa_air_rt_w1n_grpc_11(), append(xa_air_rt_w1n_grpc_12(), xa_air_rt_w1n_grpc_13()))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        ), ntbl, stbl, None)
+                        xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpc_all(), nvec, smap, None)
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Lazy Wave 1 Numerics routines: valid AIR headers with (xa-lazy-rt w1n it) bodies expanded only when reachable.
+pub fn xa_air_rt_w1n_routines_lazy() -> Val {
+    let nvec = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), HashMap::new());
+    append(
+        xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpa_all(), sym("w1n"), nvec, None),
+        cons(
+            xa_air_rt_w1n_parse_fixnum_fast_routine(),
+            cons(
+                xa_air_rt_w1n_scan_dec_exp_routine(),
+                append(
+                    xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpb_all(), sym("w1n"), nvec, None),
+                    append(
+                        xa_air_rt_w1n_big_routines(),
+                        xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpc_all(), sym("w1n"), nvec, None)
                     )
                 )
             )

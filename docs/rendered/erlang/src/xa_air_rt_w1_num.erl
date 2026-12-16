@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0]).
+-export([xa_air_rt_w1n_ryu_bsp_list/0, xa_air_rt_w1n_ryu_binv_list/0, xa_air_rt_w1n_ryu_csp_list/0, xa_air_rt_w1n_ryu_cinv_list/0, xa_air_rt_w1n_p5_list_loop/3, xa_air_rt_w1n_ryu_hot/5, xa_air_rt_w1n_p5div_list/4, xa_air_rt_w1n_f64_pow10_list/0, xa_air_rt_w1n_pow10_u64_list/0, xa_air_rt_w1n_i100_strs_rev/2, xa_air_rt_w1n_data/0, xa_air_rt_w1n_parse_fixnum_fast_routine/0, xa_air_rt_w1n_scan_dec_exp_routine/0, xa_air_rt_w1n_swar8_binds/2, xa_air_rt_w1n_dlen8/1, xa_air_rt_w1n_put_d8/3, xa_air_rt_w1n_expand_list/4, xa_air_rt_w1n_lazy_list/4, xa_air_rt_w1n_expand_lazy_tag/1, xa_air_rt_w1n_expand_if_lazy/1, xa_air_rt_w1n_expand_lazy_body/1, xa_air_rt_w1n_expand_lazy_forms/2, xa_air_rt_w1n_ntbl/0, xa_air_rt_w1n_stmpl/0, xa_air_rt_w1n_routines/0, xa_air_rt_w1n_routines_lazy/0]).
 
 %% Returns the Ryu compressed 128-bit positive power-of-5 base table (26 u64 words) for f64 formatting.
 xa_air_rt_w1n_ryu_bsp_list() ->
@@ -504,27 +504,42 @@ xa_air_rt_w1n_zip(Keys, Vals, Acc) ->
         end
     end.
 
-%% Look up an integer template id in the numeric template table (fail-closed on unknown id).
+%% Populate an O(1) hash map from a numeric template alist.
 % local
-xa_air_rt_w1n_num_lookup(Tid, Tbl) ->
+xa_air_rt_w1n_fill_nmap(Tbl, M) ->
     case (Tbl =:= nil orelse Tbl =:= []) of
-        true -> error("xa-air-rt-w1n: unknown numeric template");
-        false -> case (al_car(al_car(Tbl)) =:= Tid) of
-            true -> al_cdr(al_car(Tbl));
-            false -> xa_air_rt_w1n_num_lookup(Tid, al_cdr(Tbl))
-        end
+        true -> M;
+        false ->
+            E = al_car(Tbl),
+            xa_air_rt_w1n_fill_nmap(al_cdr(Tbl), al_put(M, al_car(E), al_cdr(E)))
     end.
 
-%% Look up a symbol shorthand in the symbol template table (returns nil if absent).
+%% Look up an integer template id in the O(1) numeric template map (fail-closed on unknown id).
 % local
-xa_air_rt_w1n_sym_lookup(Sym, Tbl) ->
-    case (Tbl =:= nil orelse Tbl =:= []) of
-        true -> nil;
-        false -> case (al_car(al_car(Tbl)) =:= Sym) of
-            true -> al_cdr(al_car(Tbl));
-            false -> xa_air_rt_w1n_sym_lookup(Sym, al_cdr(Tbl))
-        end
+xa_air_rt_w1n_num_lookup(Tid, Nmap) ->
+    E = maps:get(Tid, Nmap, nil),
+    case (E =:= nil orelse E =:= []) of
+        true -> error("xa-air-rt-w1n: unknown numeric template");
+        false -> E
     end.
+
+%% Populate a hash map from the symbol shorthand table plus built-in $x0..$x16 tags (O(1) lookup).
+% local
+xa_air_rt_w1n_fill_smap(Tbl, M) ->
+    case (Tbl =:= nil orelse Tbl =:= []) of
+        true -> M;
+        false ->
+            E = al_car(Tbl),
+            xa_air_rt_w1n_fill_smap(al_cdr(Tbl), al_put(M, al_car(E), al_cdr(E)))
+    end.
+
+%% Build the combined O(1) symbol dispatch map (built-in $x* -> fixnum tag, stbl -> (keys body)).
+% local
+xa_air_rt_w1n_make_smap(Stbl) ->
+    xa_air_rt_w1n_fill_smap(
+        Stbl,
+        al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(#{}, '$x0', 0), '$x1', 1), '$x2', 2), '$x3', 3), '$x7', 7), '$x8', 8), '$x9', 9), '$x10', 10), '$x11', 11), '$x12', 12), '$x13', 13), '$x16', 16)
+    ).
 
 %% Prepend reversed acc onto tail in tail position.
 % local
@@ -635,62 +650,59 @@ xa_air_rt_w1n_exp_chunks(Keys, Body, Args, Acc, Rest) ->
 %%   ($x12 x b...) -> (if (!= x 0) b...) | ($x13 x b...) -> (if (== x 0) b...) | ($x16 c a...) -> (if c (tailcall a...))
 %%   (tid a...) [tid > 0] -> numeric template tid | (-tid a...) [tid > 0] -> chunk-splice tid
 %%   (-101 x) -> w1n-dlen8 | (-102 dst x d) -> w1n-put-d8 | (-103 r out) -> w1n-swar8-binds
-%% Expand one macro-head form (hd . args) onto pend as (t . new-pend), or nil if not a shorthand head.
+%% Expand one numeric-headed form (hd . args) onto pend.
 % local
-xa_air_rt_w1n_expand_hd(Hd, Args, Pend, Ntbl, Stbl) ->
-    case is_number(Hd) of
-        true -> case (Hd =:= -101) of
-            true -> [true | al_cons(xa_air_rt_w1n_dlen8(al_car(Args)), Pend)];
-            false -> case (Hd =:= -102) of
-                true -> [true | al_cons(xa_air_rt_w1n_put_d8(al_car(Args), al_car(al_cdr(Args)), al_car(al_cdr(al_cdr(Args)))), Pend)];
-                false -> case (Hd =:= -103) of
-                    true -> [true | al_cons(xa_air_rt_w1n_swar8_binds(al_car(Args), al_car(al_cdr(Args))), Pend)];
-                    false -> case (Hd > 0) of
-                        true -> E = xa_air_rt_w1n_num_lookup(Hd, Ntbl),
-                        [true | al_cons(xa_air_rt_pal_ffi_sub(al_car(al_cdr(E)), xa_air_rt_w1n_zip(al_car(E), Args, nil)), Pend)];
-                        false -> case (Hd < 0) of
-                            true -> E_1 = xa_air_rt_w1n_num_lookup(al_wrap((0 - Hd)), Ntbl),
-                            al_cons(true, xa_air_rt_w1n_exp_chunks(al_car(E_1), al_car(al_cdr(E_1)), Args, nil, Pend));
-                            false -> error("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body")
-                        end
+xa_air_rt_w1n_expand_num(Hd, Args, Pend, Nvec) ->
+    case (Hd =:= -101) of
+        true -> al_cons(xa_air_rt_w1n_dlen8(al_car(Args)), Pend);
+        false -> case (Hd =:= -102) of
+            true -> al_cons(xa_air_rt_w1n_put_d8(al_car(Args), al_car(al_cdr(Args)), al_car(al_cdr(al_cdr(Args)))), Pend);
+            false -> case (Hd =:= -103) of
+                true -> al_cons(xa_air_rt_w1n_swar8_binds(al_car(Args), al_car(al_cdr(Args))), Pend);
+                false -> case (Hd > 0) of
+                    true -> E = xa_air_rt_w1n_num_lookup(Hd, Nvec),
+                    al_cons(xa_air_rt_pal_ffi_sub(al_car(al_cdr(E)), xa_air_rt_w1n_zip(al_car(E), Args, nil)), Pend);
+                    false -> case (Hd < 0) of
+                        true -> E_1 = xa_air_rt_w1n_num_lookup(al_wrap((0 - Hd)), Nvec),
+                        xa_air_rt_w1n_exp_chunks(al_car(E_1), al_car(al_cdr(E_1)), Args, nil, Pend);
+                        false -> error("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body")
                     end
                 end
             end
-        end;
-        false -> case (Hd =:= '$x0') of
-            true -> E_2 = xa_air_rt_w1n_num_lookup(al_car(Args), Ntbl),
-            [true | al_cons(xa_air_rt_pal_ffi_sub(al_car(al_cdr(E_2)), xa_air_rt_w1n_zip(al_car(E_2), al_cdr(Args), nil)), Pend)];
-            false -> case (Hd =:= '$x1') of
-                true -> E_3 = xa_air_rt_w1n_num_lookup(al_car(Args), Ntbl),
-                al_cons(true, xa_air_rt_w1n_exp_rows(al_car(E_3), al_car(al_cdr(E_3)), al_car(al_cdr(Args)), nil, Pend));
-                false -> case (Hd =:= '$x2') of
-                    true -> al_cons(true, xa_air_rt_w1n_exp_i64_binds(Args, nil, Pend));
-                    false -> case (Hd =:= '$x3') of
-                        true -> al_cons(true, xa_air_rt_w1n_exp_stores(al_car(Args), al_cdr(Args), nil, Pend));
-                        false -> case (Hd =:= '$x7') of
-                            true -> al_cons(true, xa_air_rt_w1n_exp_params(Args, nil, Pend));
-                            false -> case (Hd =:= '$x8') of
-                                true -> [true | al_cons(['let*' | al_cons([al_cons('$x2', al_car(Args))], al_cdr(Args))], Pend)];
-                                false -> case (Hd =:= '$x9') of
-                                    true -> [true | al_cons(['let' | al_cons([al_cons('$x2', al_car(Args))], al_cdr(Args))], Pend)];
-                                    false -> case (Hd =:= '$x10') of
-                                        true -> al_cons(true, xa_air_rt_w1n_exp_sets(Args, nil, Pend));
-                                        false -> case (Hd =:= '$x11') of
-                                            true -> [true | al_cons(['if', al_car(Args), al_cons(progn, al_cdr(Args))], Pend)];
-                                            false -> case (Hd =:= '$x12') of
-                                                true -> [true | al_cons(['if' | al_cons(['!=', al_car(Args), 0], al_cdr(Args))], Pend)];
-                                                false -> case (Hd =:= '$x13') of
-                                                    true -> [true | al_cons(['if' | al_cons(['==', al_car(Args), 0], al_cdr(Args))], Pend)];
-                                                    false -> case (Hd =:= '$x16') of
-                                                        true -> [true | al_cons(['if', al_car(Args), al_cons(tailcall, al_cdr(Args))], Pend)];
-                                                        false -> case is_atom(Hd) of
-                                                            true -> E_4 = xa_air_rt_w1n_sym_lookup(Hd, Stbl),
-                                                            case (E_4 =:= nil orelse E_4 =:= []) of
-                                                                true -> nil;
-                                                                false -> [true | al_cons(xa_air_rt_pal_ffi_sub(al_car(al_cdr(E_4)), xa_air_rt_w1n_zip(al_car(E_4), Args, nil)), Pend)]
-                                                            end;
-                                                            false -> nil
-                                                        end
+        end
+    end.
+
+%% Expand one symbol-shorthand hit (fixnum tag for built-in $x* or (keys body) pair from stbl) onto pend.
+% local
+xa_air_rt_w1n_expand_sym(Hit, Args, Pend, Nvec) ->
+    case (is_list(Hit) andalso Hit =/= []) of
+        true -> al_cons(xa_air_rt_pal_ffi_sub(al_car(al_cdr(Hit)), xa_air_rt_w1n_zip(al_car(Hit), Args, nil)), Pend);
+        false ->
+            case (Hit =:= 0) of
+                true -> E = xa_air_rt_w1n_num_lookup(al_car(Args), Nvec),
+                al_cons(xa_air_rt_pal_ffi_sub(al_car(al_cdr(E)), xa_air_rt_w1n_zip(al_car(E), al_cdr(Args), nil)), Pend);
+                false -> case (Hit =:= 1) of
+                    true -> E_1 = xa_air_rt_w1n_num_lookup(al_car(Args), Nvec),
+                    xa_air_rt_w1n_exp_rows(al_car(E_1), al_car(al_cdr(E_1)), al_car(al_cdr(Args)), nil, Pend);
+                    false -> case (Hit =:= 2) of
+                        true -> xa_air_rt_w1n_exp_i64_binds(Args, nil, Pend);
+                        false -> case (Hit =:= 3) of
+                            true -> xa_air_rt_w1n_exp_stores(al_car(Args), al_cdr(Args), nil, Pend);
+                            false -> case (Hit =:= 7) of
+                                true -> xa_air_rt_w1n_exp_params(Args, nil, Pend);
+                                false -> case (Hit =:= 8) of
+                                    true -> al_cons(['let*' | al_cons([al_cons('$x2', al_car(Args))], al_cdr(Args))], Pend);
+                                    false -> case (Hit =:= 9) of
+                                        true -> al_cons(['let' | al_cons([al_cons('$x2', al_car(Args))], al_cdr(Args))], Pend);
+                                        false -> case (Hit =:= 10) of
+                                            true -> xa_air_rt_w1n_exp_sets(Args, nil, Pend);
+                                            false -> case (Hit =:= 11) of
+                                                true -> al_cons(['if', al_car(Args), al_cons(progn, al_cdr(Args))], Pend);
+                                                false -> case (Hit =:= 12) of
+                                                    true -> al_cons(['if' | al_cons(['!=', al_car(Args), 0], al_cdr(Args))], Pend);
+                                                    false -> case (Hit =:= 13) of
+                                                        true -> al_cons(['if' | al_cons(['==', al_car(Args), 0], al_cdr(Args))], Pend);
+                                                        false -> al_cons(['if', al_car(Args), al_cons(tailcall, al_cdr(Args))], Pend)
                                                     end
                                                 end
                                             end
@@ -702,12 +714,11 @@ xa_air_rt_w1n_expand_hd(Hd, Args, Pend, Ntbl, Stbl) ->
                     end
                 end
             end
-        end
     end.
 
-%% Iterative tail-recursive S-expression walker expanding w1n template shorthands.
+%% Iterative tail-recursive S-expression walker expanding w1n template shorthands (O(1) dispatch).
 % local
-xa_air_rt_w1n_walk(Pend, Done, Stk, Ntbl, Stbl) ->
+xa_air_rt_w1n_walk(Pend, Done, Stk, Nvec, Smap) ->
     case (Pend =:= nil orelse Pend =:= []) of
         true ->
             Res = lists:reverse(Done),
@@ -715,19 +726,26 @@ xa_air_rt_w1n_walk(Pend, Done, Stk, Ntbl, Stbl) ->
                 true -> Res;
                 false ->
                     Fr = al_car(Stk),
-                    xa_air_rt_w1n_walk(al_car(Fr), al_cons(Res, al_cdr(Fr)), al_cdr(Stk), Ntbl, Stbl)
+                    xa_air_rt_w1n_walk(al_car(Fr), al_cons(Res, al_cdr(Fr)), al_cdr(Stk), Nvec, Smap)
             end;
         false ->
             El = al_car(Pend),
             Rest = al_cdr(Pend),
             case (is_list(El) andalso El =/= []) of
                 true ->
-                    Exp = xa_air_rt_w1n_expand_hd(al_car(El), al_cdr(El), Rest, Ntbl, Stbl),
-                    case (not (Exp =:= nil orelse Exp =:= [])) of
-                        true -> xa_air_rt_w1n_walk(al_cdr(Exp), Done, Stk, Ntbl, Stbl);
-                        false -> xa_air_rt_w1n_walk(El, nil, al_cons(al_cons(Rest, Done), Stk), Ntbl, Stbl)
+                    Hd = al_car(El),
+                    case is_number(Hd) of
+                        true -> xa_air_rt_w1n_walk(xa_air_rt_w1n_expand_num(Hd, al_cdr(El), Rest, Nvec), Done, Stk, Nvec, Smap);
+                        false -> case is_atom(Hd) of
+                            true -> Hit = maps:get(Hd, Smap, nil),
+                            case (Hit =:= nil orelse Hit =:= []) of
+                                true -> xa_air_rt_w1n_walk(El, nil, al_cons(al_cons(Rest, Done), Stk), Nvec, Smap);
+                                false -> xa_air_rt_w1n_walk(xa_air_rt_w1n_expand_sym(Hit, al_cdr(El), Rest, Nvec), Done, Stk, Nvec, Smap)
+                            end;
+                            false -> xa_air_rt_w1n_walk(El, nil, al_cons(al_cons(Rest, Done), Stk), Nvec, Smap)
+                        end
                     end;
-                false -> xa_air_rt_w1n_walk(Rest, al_cons(El, Done), Stk, Ntbl, Stbl)
+                false -> xa_air_rt_w1n_walk(Rest, al_cons(El, Done), Stk, Nvec, Smap)
             end
     end.
 
@@ -742,13 +760,13 @@ xa_air_rt_w1n_norm_hdr(R) ->
 
 %% Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR.
 % local
-xa_air_rt_w1n_expand_one(It, Ntbl, Stbl) ->
+xa_air_rt_w1n_expand_one(It, Nvec, Smap) ->
     A2 = al_car(al_cdr(al_cdr(It))),
     A3 = al_cdr(al_cdr(al_cdr(It))),
     R = case ((is_list(A3) andalso A3 =/= []) andalso (al_car(A3) =:= '->')) of
         true -> It;
         false -> case is_number(A2) of
-            true -> E = xa_air_rt_w1n_num_lookup(A2, Ntbl),
+            true -> E = xa_air_rt_w1n_num_lookup(A2, Nvec),
             xa_air_rt_w1n_norm_hdr(
                 xa_air_rt_pal_ffi_sub(
                     al_car(al_cdr(E)),
@@ -758,19 +776,177 @@ xa_air_rt_w1n_expand_one(It, Ntbl, Stbl) ->
             false -> xa_air_rt_w1n_norm_hdr(It)
         end
     end,
-    xa_air_rt_w1n_walk(R, nil, nil, Ntbl, Stbl).
+    xa_air_rt_w1n_walk(R, nil, nil, Nvec, Smap).
 
-%% Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
-xa_air_rt_w1n_expand_list(Rs, Ntbl, Stbl, Acc) ->
+%% Tail-recursive inner loop over compact routine entries using prebuilt O(1) nvec and smap.
+% local
+xa_air_rt_w1n_expand_loop(Rs, Nvec, Smap, Acc) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            xa_air_rt_w1n_expand_list(
+            xa_air_rt_w1n_expand_loop(
                 al_cdr(Rs),
-                Ntbl,
-                Stbl,
-                al_cons(xa_air_rt_w1n_expand_one(al_car(Rs), Ntbl, Stbl), Acc)
+                Nvec,
+                Smap,
+                al_cons(xa_air_rt_w1n_expand_one(al_car(Rs), Nvec, Smap), Acc)
             )
+    end.
+
+%% Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
+xa_air_rt_w1n_expand_list(Rs, Ntbl, Stbl, Acc) ->
+    Nvec = xa_air_rt_w1n_fill_nmap(Ntbl, #{}),
+    Smap = xa_air_rt_w1n_make_smap(Stbl),
+    xa_air_rt_w1n_expand_loop(Rs, Nvec, Smap, Acc).
+
+%% Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
+% local
+xa_air_rt_w1n_exp_param_list(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            case ((is_list(P) andalso P =/= []) andalso (al_car(P) =:= '$x7')) of
+                true ->
+                    xa_air_rt_w1n_exp_param_list(
+                        al_cdr(Ps),
+                        xa_air_rt_w1n_rev_prepend(xa_air_rt_w1n_exp_params(al_cdr(P), nil, nil), Acc)
+                    );
+                false -> xa_air_rt_w1n_exp_param_list(al_cdr(Ps), al_cons(P, Acc))
+            end
+    end.
+
+%% Build a valid lazy AIR routine header form (routine name params -> rets [attrs] (xa-lazy-rt kind it)) with zero body walk.
+% local
+xa_air_rt_w1n_lazy_one(It, Kind, Nvec) ->
+    Nm = al_car(al_cdr(It)),
+    A2 = al_car(al_cdr(al_cdr(It))),
+    A3 = al_cdr(al_cdr(al_cdr(It))),
+    Hdr3 = case ((is_list(A3) andalso A3 =/= []) andalso (al_car(A3) =:= '->')) of
+        true -> Rets = al_car(al_cdr(A3)),
+        R5 = al_cdr(al_cdr(A3)),
+        At = case ((is_list(R5) andalso R5 =/= []) andalso
+            al_pairp(al_car(R5)) andalso
+            (al_car(al_car(R5)) =:= attrs)) of
+            true -> al_car(R5);
+            false -> nil
+        end,
+        [A2, Rets, At];
+        false -> case is_number(A2) of
+            true -> E = xa_air_rt_w1n_num_lookup(A2, Nvec),
+            B = al_car(al_cdr(E)),
+            B2 = al_car(al_cdr(al_cdr(B))),
+            B3 = al_cdr(al_cdr(al_cdr(B))),
+            Raw3 = case ((is_list(B3) andalso B3 =/= []) andalso (al_car(B3) =:= '->')) of
+                true ->
+                    R5_1 = al_cdr(al_cdr(B3)),
+                    At_1 = case ((is_list(R5_1) andalso R5_1 =/= []) andalso
+                        al_pairp(al_car(R5_1)) andalso
+                        (al_car(al_car(R5_1)) =:= attrs)) of
+                        true -> al_car(R5_1);
+                        false -> nil
+                    end,
+                    [B2, al_car(al_cdr(B3)), At_1];
+                false -> [B2, [al_car(B3)], [attrs, noguard]]
+            end,
+            xa_air_rt_pal_ffi_sub(Raw3, xa_air_rt_w1n_zip(al_car(E), al_cons(Nm, A3), nil));
+            false -> [A2, [al_car(A3)], [attrs, noguard]]
+        end
+    end,
+    Ps = xa_air_rt_w1n_exp_param_list(al_car(Hdr3), nil),
+    Rets_1 = al_car(al_cdr(Hdr3)),
+    At_2 = al_car(al_cdr(al_cdr(Hdr3))),
+    Ltag = ['xa-lazy-rt', Kind, It],
+    case (At_2 =:= nil orelse At_2 =:= []) of
+        true -> [routine, Nm, Ps, '->', Rets_1, Ltag];
+        false -> [routine, Nm, Ps, '->', Rets_1, At_2, Ltag]
+    end.
+
+%% Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
+% local
+xa_air_rt_w1n_lazy_loop(Rs, Kind, Nvec, Acc) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_rt_w1n_lazy_loop(
+                al_cdr(Rs),
+                Kind,
+                Nvec,
+                al_cons(xa_air_rt_w1n_lazy_one(al_car(Rs), Kind, Nvec), Acc)
+            )
+    end.
+
+%% Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
+xa_air_rt_w1n_lazy_list(Rs, Kind, Ntbl, Acc) ->
+    Nvec = xa_air_rt_w1n_fill_nmap(Ntbl, #{}),
+    xa_air_rt_w1n_lazy_loop(Rs, Kind, Nvec, Acc).
+
+%% Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+xa_air_rt_w1n_expand_lazy_tag(Ltag) ->
+    Kind = al_car(al_cdr(Ltag)),
+    It = al_car(al_cdr(al_cdr(Ltag))),
+    Ntbl = case (Kind =:= w1n) of
+        true -> xa_air_rt_w1n_ntbl();
+        false -> xa_air_rt_w1d_bytes_ntbl()
+    end,
+    Nvec = xa_air_rt_w1n_fill_nmap(Ntbl, #{}),
+    Smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()),
+    xa_air_rt_w1n_expand_one(It, Nvec, Smap).
+
+%% Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
+% local
+xa_air_rt_w1n_form_lazy_tag(F) ->
+    case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= routine)) of
+        true ->
+            R5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F))))),
+            case (R5 =:= nil orelse R5 =:= []) of
+                true -> nil;
+                false ->
+                    B0 = case (al_pairp(al_car(R5)) andalso (al_car(al_car(R5)) =:= attrs)) of
+                        true ->
+                            case al_pairp(al_cdr(R5)) of
+                                true -> al_car(al_cdr(R5));
+                                false -> nil
+                            end;
+                        false -> al_car(R5)
+                    end,
+                    case ((is_list(B0) andalso B0 =/= []) andalso (al_car(B0) =:= 'xa-lazy-rt')) of
+                        true -> B0;
+                        false -> nil
+                    end
+            end;
+        false -> nil
+    end.
+
+%% If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+xa_air_rt_w1n_expand_if_lazy(F) ->
+    Lt = xa_air_rt_w1n_form_lazy_tag(F),
+    case (Lt =:= nil orelse Lt =:= []) of
+        true -> F;
+        false -> xa_air_rt_w1n_expand_lazy_tag(Lt)
+    end.
+
+%% If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
+xa_air_rt_w1n_expand_lazy_body(B) ->
+    case ((is_list(B) andalso B =/= []) andalso
+        al_pairp(al_car(B)) andalso
+        (al_car(al_car(B)) =:= 'xa-lazy-rt')) of
+        true ->
+            Full = xa_air_rt_w1n_expand_lazy_tag(al_car(B)),
+            R5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Full))))),
+            case ((is_list(R5) andalso R5 =/= []) andalso
+                al_pairp(al_car(R5)) andalso
+                (al_car(al_car(R5)) =:= attrs)) of
+                true -> al_cdr(R5);
+                false -> R5
+            end;
+        false -> B
+    end.
+
+%% Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
+xa_air_rt_w1n_expand_lazy_forms(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_rt_w1n_expand_lazy_forms(al_cdr(Fs), al_cons(xa_air_rt_w1n_expand_if_lazy(al_car(Fs)), Acc))
     end.
 
 %% Numeric AIR routine/sub-form templates (part 1).
@@ -5542,31 +5718,39 @@ xa_air_rt_w1n_grpc_13() ->
         ]
     ].
 
+%% Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
+xa_air_rt_w1n_ntbl() ->
+    (xa_air_rt_w1n_ntmpl_1() ++ xa_air_rt_w1n_ntmpl_2()).
+
 %% Public shared symbol shorthand AIR template table reused across w1_num and w1_data_bytes.
 xa_air_rt_w1n_stmpl() ->
     xa_air_rt_w1n_stmpl_1().
 
-%% Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
-%% fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
+%% Raw compact f64 ops and u64 format routine group for w1_num.
+% local
+xa_air_rt_w1n_grpa_all() ->
+    (xa_air_rt_w1n_grpa_1() ++ (xa_air_rt_w1n_grpa_2() ++ xa_air_rt_w1n_grpa_3())).
+
+%% Raw compact Ryu formatting routine group for w1_num.
+% local
+xa_air_rt_w1n_grpb_all() ->
+    (xa_air_rt_w1n_grpb_1() ++ (xa_air_rt_w1n_grpb_2() ++ xa_air_rt_w1n_grpb_3())).
+
+%% Raw compact float, vector reduction, BLAS, and diet routine group for w1_num.
+% local
+xa_air_rt_w1n_grpc_all() ->
+    (xa_air_rt_w1n_grpc_1() ++ (xa_air_rt_w1n_grpc_2() ++ (xa_air_rt_w1n_grpc_3() ++ (xa_air_rt_w1n_grpc_4() ++ (xa_air_rt_w1n_grpc_5() ++ (xa_air_rt_w1n_grpc_6() ++ (xa_air_rt_w1n_grpc_7() ++ (xa_air_rt_w1n_grpc_8() ++ (xa_air_rt_w1n_grpc_9() ++ (xa_air_rt_w1n_grpc_10() ++ (xa_air_rt_w1n_grpc_11() ++ (xa_air_rt_w1n_grpc_12() ++ xa_air_rt_w1n_grpc_13())))))))))))).
+
+%% Public export returning Wave 1 Numerics Alien-S v2 routines (eagerly expanded).
 xa_air_rt_w1n_routines() ->
-    Ntbl = (xa_air_rt_w1n_ntmpl_1() ++ xa_air_rt_w1n_ntmpl_2()),
-    Stbl = xa_air_rt_w1n_stmpl(),
-    (xa_air_rt_w1n_expand_list(
-    (xa_air_rt_w1n_grpa_1() ++ (xa_air_rt_w1n_grpa_2() ++ xa_air_rt_w1n_grpa_3())),
-    Ntbl,
-    Stbl,
-    nil
-) ++ [xa_air_rt_w1n_parse_fixnum_fast_routine() | al_cons(xa_air_rt_w1n_scan_dec_exp_routine(), (xa_air_rt_w1n_expand_list(
-    (xa_air_rt_w1n_grpb_1() ++ (xa_air_rt_w1n_grpb_2() ++ xa_air_rt_w1n_grpb_3())),
-    Ntbl,
-    Stbl,
-    nil
-) ++ (xa_air_rt_w1n_big_routines() ++ xa_air_rt_w1n_expand_list(
-    (xa_air_rt_w1n_grpc_1() ++ (xa_air_rt_w1n_grpc_2() ++ (xa_air_rt_w1n_grpc_3() ++ (xa_air_rt_w1n_grpc_4() ++ (xa_air_rt_w1n_grpc_5() ++ (xa_air_rt_w1n_grpc_6() ++ (xa_air_rt_w1n_grpc_7() ++ (xa_air_rt_w1n_grpc_8() ++ (xa_air_rt_w1n_grpc_9() ++ (xa_air_rt_w1n_grpc_10() ++ (xa_air_rt_w1n_grpc_11() ++ (xa_air_rt_w1n_grpc_12() ++ xa_air_rt_w1n_grpc_13())))))))))))),
-    Ntbl,
-    Stbl,
-    nil
-))))]).
+    Nvec = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), #{}),
+    Smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()),
+    (xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpa_all(), Nvec, Smap, nil) ++ [xa_air_rt_w1n_parse_fixnum_fast_routine() | al_cons(xa_air_rt_w1n_scan_dec_exp_routine(), (xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpb_all(), Nvec, Smap, nil) ++ (xa_air_rt_w1n_big_routines() ++ xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpc_all(), Nvec, Smap, nil))))]).
+
+%% Lazy Wave 1 Numerics routines: valid AIR headers with (xa-lazy-rt w1n it) bodies expanded only when reachable.
+xa_air_rt_w1n_routines_lazy() ->
+    Nvec = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), #{}),
+    (xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpa_all(), w1n, Nvec, nil) ++ [xa_air_rt_w1n_parse_fixnum_fast_routine() | al_cons(xa_air_rt_w1n_scan_dec_exp_routine(), (xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpb_all(), w1n, Nvec, nil) ++ (xa_air_rt_w1n_big_routines() ++ xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpc_all(), w1n, Nvec, nil))))]).
 
 %% Alien semantics helpers
 
@@ -5593,6 +5777,13 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
 
@@ -5601,6 +5792,9 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

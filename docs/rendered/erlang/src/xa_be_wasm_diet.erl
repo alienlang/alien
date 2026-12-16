@@ -5061,7 +5061,7 @@ xa_be_wasm_raw_has_f64_prod_p(Ks, BodyM, Td, BcloTbl) ->
             end,
             Refs = case (Bh =:= nil orelse Bh =:= []) of
                 true -> nil;
-                false -> xa_air_rt_raw_scan_body(al_cdr(Bh), Td, BcloTbl, nil)
+                false -> xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(al_cdr(Bh)), Td, BcloTbl, nil)
             end,
             case (al_truthy(xa_air_v_in_list_p("rt_f64_box", Refs)) orelse
                 al_truthy(xa_air_v_in_list_p("rt_w1d_f64_box", Refs))) of
@@ -5517,7 +5517,7 @@ xa_be_wasm_pick_forms(Forms, Vis, OvrSet, WantOvr, Acc) ->
                         OvrSet,
                         WantOvr,
                         case al_truthy(Keep) of
-                            true -> al_cons(F, Acc);
+                            true -> al_cons(xa_air_rt_w1n_expand_if_lazy(F), Acc);
                             false -> Acc
                         end
                     );
@@ -6175,7 +6175,7 @@ xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, C
 xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0, FfiFixP, McuP) ->
     Wo = al_nth(8, Td),
     CompactP = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("compact", Wo, nil)))),
-    Forms = xa_air_rt_full_merged_forms_for(Td),
+    Forms = xa_air_rt_full_merged_forms_for_lazy(Td),
     Maps = xa_air_rt_raw_build_maps_and_lbls(
         Forms,
         #{},

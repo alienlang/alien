@@ -1015,13 +1015,13 @@ fun xaCompRtParFullWorker(task: Any?): Any? {
         if (starts != null) {
             xaCompRtTmplChunkLoop(starts, xaCmodXcmid(m0), m0, 0L, null, null, null, null, tmpl)
         } else {
-            val fullForms = xaAirRtFullMergedForms()
+            val fullForms = xaAirRtFullMergedFormsLazy()
             val sigs = xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs())
             val fullLblMap = xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, emptyMap()))
             val rtDm = xaBeX64BuildDataMapLoop(rtData, emptyMap())
             val target = xaAirRaTargetX64()
             xaAirParRtLowerCompileLoop(
-                rtRforms,
+                xaAirRtW1nExpandLazyForms(rtRforms, null),
                 "x86-64",
                 sigs,
                 null,

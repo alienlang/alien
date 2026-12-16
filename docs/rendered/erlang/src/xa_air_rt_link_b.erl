@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 64 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 65 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_refs_use_try_p/1, xa_air_rt_refs_use_sym_p/1, xa_air_rt_compact_elf_alts_ext/8, xa_air_rt_compact_obj_alts_ext/7, xa_air_rt_refs_use_par_p/1, xa_air_rt_alts_has_target_p/2, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_fpre_table/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_syms_x64/2, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_m4b_str_in_p/2, xa_air_rt_find_fn/2, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
@@ -966,7 +966,7 @@ xa_air_rt_standalone_jit_aliases(Alts, Recs, Aliases) ->
 %% alternatives, and `compact-lib` (or `(compact-lib . alts)`) additionally drops unused error/arena/concurrency roots
 %% for `--lib` objects. Always preserve complete signatures and the original ABI labels.
 xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, LinkMode, Index) ->
-    Forms = xa_air_rt_full_merged_forms_for(Target),
+    Forms = xa_air_rt_full_merged_forms_for_lazy(Target),
     Maps = xa_air_rt_raw_build_maps_and_lbls(Forms, #{}, #{}, xa_air_rt_default_sigs(), nil, #{}),
     BodyM = al_nth(0, Maps),
     AliasM0 = al_nth(1, Maps),
@@ -1508,192 +1508,25 @@ xa_air_rt_jit_filter_keys(Xs, Acc) ->
 
 %% Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
 %% every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
+% local
+% -spec xa_air_rt_split_sp(any(), integer(), integer(), any()) -> any().
+xa_air_rt_split_sp(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Sp = string_find(S, " ", I),
+            End = case (Sp < 0) of
+                true -> N;
+                false -> Sp
+            end,
+            xa_air_rt_split_sp(S, al_wrap((End + 1)), N, al_cons(al_sub(S, I, End), Acc))
+    end.
+
 xa_air_rt_jit_syms_from(Lmap) ->
     Bclo = xa_air_rt_bclo_table(),
-    Tramps = [
-        "_start",
-        "rt_gc_entry",
-        "rt_x64_wr_slow",
-        "rt_call_clo",
-        "rt_call_clo_vec",
-        "rt_tail_guard",
-        "rt_tail_guard_chk",
-        "rt_b_xa_try",
-        "rt_unwind_return",
-        "rt_bad_ret",
-        "rt_try_catch",
-        "rt_clone_thread",
-        "rt_jit_invoke_tramp",
-        "rt_sb_longjmp",
-        "rt_sha256_blocks_shani",
-        "rt_crc32c_hw",
-        "rt_x64_detect_avx2_fma",
-        "rt_x64_detect_avx512vl_dq",
-        "rt_x64_detect_sse41",
-        "rt_x64_detect_sha_ni",
-        "rt_aead_hw_probe",
-        "rt_aead_aes128_ecb_hw",
-        "rt_aead_aes_ecb_hw",
-        "rt_aead_aes128_cbcmac_hw",
-        "rt_aead_aes128_ctr_hw",
-        "rt_aead_aes128_gcm_hw",
-        "rt_aead_aes256_gcm_hw",
-        "rt_aead_chacha20_avx2",
-        "rt_aead_chacha20_avx512",
-        "rt_aead_aes256_gcm_siv_hw",
-        "rt_argon2_fill_block_avx512",
-        "rt_argon2_fill_block_avx2",
-        "rt_sha512_hw_probe",
-        "rt_sha512_blocks_hw",
-        "rt_sha512_blocks_avx512",
-        "rt_pqc_hw_probe",
-        "rt_keccak4x_hw",
-        "rt_keccak1x_hw",
-        "rt_keccak1x_avx512",
-        "rt_keccak1x_absorb_avx512",
-        "rt_ntt_avx2",
-        "rt_pqmul_avx2",
-        "rt_ecc_hw_probe",
-        "rt_fe25519_mul_hw",
-        "rt_fe25519_sq_hw",
-        "rt_p256_mont_mul_hw",
-        "rt_p256_mont_sq_hw",
-        "rt_fe25519_add_hw",
-        "rt_fe25519_sub_hw",
-        "rt_p256_add_hw",
-        "rt_p256_sub_hw",
-        "rt_p256_dbl_hw",
-        "rt_p256_madd_hw",
-        "rt_fe25519_ed_dbl_hw",
-        "rt_fe25519_ed_add_hw",
-        "rt_ecc_lookup_hw",
-        "rt_p384_mont_mul_hw",
-        "rt_p384_mont_sq_hw",
-        "rt_p384_add_hw",
-        "rt_p384_sub_hw",
-        "rt_p384_lookup_hw",
-        "rt_modexp_hw_probe",
-        "rt_mont_mul_hw",
-        "rt_mont_sqr_hw",
-        "rt_mont_gather_hw",
-        "rt_mont_rmodn_hw",
-        "rt_cons_slow",
-        "rt_f64_xmm0_to_int",
-        "rt_bytes_notstr",
-        "rt_err_i64_r0",
-        "rt_err_i64_r1",
-        "rt_err_i64_r2",
-        "rt_err_i64_r3",
-        "rt_err_i64_r4",
-        "rt_err_i64_r5",
-        "rt_err_i64_r6",
-        "rt_err_i64_r7",
-        "rt_err_i64_r8",
-        "rt_err_i64_r9",
-        "rt_err_i64_r10",
-        "rt_err_i64_r11",
-        "rt_err_i64_r12",
-        "rt_err_i64_r13",
-        "rt_err_i64_r14",
-        "rt_err_i64_r15"
-    ],
-    Globals = [
-        "xa_bss_base",
-        "rt_static_roots_start",
-        "rt_val_t",
-        "rt_val_empty_str",
-        "rt_user_cli_list",
-        "rt_cli_call_args",
-        "rt_static_roots_end",
-        "rt_str_empty",
-        "rt_jit_symtab",
-        "rt_opt_sbworker",
-        "rt_dyn_roots_head",
-        "rt_mut_roots_head",
-        "rt_const_roots_head",
-        "rt_arena_stack",
-        "rt_rem_head",
-        "rt_arena_epoch_gen",
-        "rt_cli_argc",
-        "rt_cli_argv",
-        "rt_cli_envp",
-        "rt_main_stk_limit",
-        "rt_const_frozen",
-        "rt_perm_lock",
-        "rt_perm_ptr",
-        "rt_perm_end",
-        "rt_sym_lock",
-        "rt_sym_buckets",
-        "rt_hash_seed",
-        "rt_semi_size",
-        "rt_multicore_active",
-        "rt_weak_swept",
-        "rt_node_id",
-        "rt_next_local_id",
-        "rt_ffi_handle_next_gen",
-        "rt_actor_lock",
-        "rt_actor_buckets",
-        "rt_mon_fl_lock",
-        "rt_mon_freelist",
-        "rt_msg_slab_lock",
-        "rt_msg_slab_head",
-        "rt_msg_slab_cnt",
-        "rt_xf_blk_lock",
-        "rt_xf_blk_head",
-        "rt_xf_blk_cnt",
-        "rt_dead_thr_lock",
-        "rt_dead_thr_head",
-        "rt_pool_lock",
-        "rt_pool_inited",
-        "rt_pool_nworkers",
-        "rt_pool_wake_seq",
-        "rt_pool_l0_lock",
-        "rt_pool_l0_job",
-        "rt_pool_l0_gen",
-        "rt_pool_l0_done",
-        "rt_pool_l0_scratch",
-        "rt_pool_l0_inline_job",
-        "rt_pool_l1_lock",
-        "rt_pool_l1_job",
-        "rt_pool_l1_done",
-        "rt_pool_l1_helpers",
-        "rt_pool_l1_inline_job",
-        "rt_pool_fut_lock",
-        "rt_pool_fut_ring",
-        "rt_pool_fut_head",
-        "rt_pool_fut_tail",
-        "rt_peer_lock",
-        "rt_peer_buckets",
-        "rt_listen_fd",
-        "rt_listen_port",
-        "rt_tcp_conn_cnt",
-        "rt_remote_pend",
-        "rt_cpend_next",
-        "rt_conn_pend",
-        "rt_hs_next",
-        "rt_hs_slots",
-        "rt_ux_fd_lock",
-        "rt_ux_fd_generation",
-        "rt_unix_fd_tab",
-        "rt_shm_generation",
-        "rt_shm_tab",
-        "rt_proc_lock",
-        "rt_proc_generation",
-        "rt_rl_stdin_poison",
-        "rt_media_hw_flags",
-        "rt_proc_tab",
-        "rt_has_avx2_fma",
-        "rt_has_f16c",
-        "rt_has_sse41",
-        "rt_has_avx512vl_dq",
-        "rt_has_sha_ni",
-        "rt_has_sse42",
-        "rt_mmap_tab",
-        "rt_uring_tab",
-        "rt_slab_pool",
-        "rt_bss_str_cache"
-    ],
-    All = xa_append_fast(maps:keys(Lmap), xa_append_fast(Tramps, xa_append_fast(Globals, maps:keys(Bclo)))),
+    Ts = "_start rt_gc_entry rt_x64_wr_slow rt_call_clo rt_call_clo_vec rt_tail_guard rt_tail_guard_chk rt_b_xa_try rt_unwind_return rt_bad_ret rt_try_catch rt_clone_thread rt_jit_invoke_tramp rt_sb_longjmp rt_sha256_blocks_shani rt_crc32c_hw rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_aead_aes256_gcm_siv_hw rt_argon2_fill_block_avx512 rt_argon2_fill_block_avx2 rt_sha512_hw_probe rt_sha512_blocks_hw rt_sha512_blocks_avx512 rt_pqc_hw_probe rt_keccak4x_hw rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak1x_absorb_avx512 rt_ntt_avx2 rt_pqmul_avx2 rt_ecc_hw_probe rt_fe25519_mul_hw rt_fe25519_sq_hw rt_p256_mont_mul_hw rt_p256_mont_sq_hw rt_fe25519_add_hw rt_fe25519_sub_hw rt_p256_add_hw rt_p256_sub_hw rt_p256_dbl_hw rt_p256_madd_hw rt_fe25519_ed_dbl_hw rt_fe25519_ed_add_hw rt_ecc_lookup_hw rt_p384_mont_mul_hw rt_p384_mont_sq_hw rt_p384_add_hw rt_p384_sub_hw rt_p384_lookup_hw rt_modexp_hw_probe rt_mont_mul_hw rt_mont_sqr_hw rt_mont_gather_hw rt_mont_rmodn_hw rt_cons_slow rt_f64_xmm0_to_int rt_bytes_notstr rt_err_i64_r0 rt_err_i64_r1 rt_err_i64_r2 rt_err_i64_r3 rt_err_i64_r4 rt_err_i64_r5 rt_err_i64_r6 rt_err_i64_r7 rt_err_i64_r8 rt_err_i64_r9 rt_err_i64_r10 rt_err_i64_r11 rt_err_i64_r12 rt_err_i64_r13 rt_err_i64_r14 rt_err_i64_r15 xa_bss_base rt_static_roots_start rt_val_t rt_val_empty_str rt_user_cli_list rt_cli_call_args rt_static_roots_end rt_str_empty rt_jit_symtab rt_opt_sbworker rt_dyn_roots_head rt_mut_roots_head rt_const_roots_head rt_arena_stack rt_rem_head rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_sym_buckets rt_hash_seed rt_semi_size rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id rt_ffi_handle_next_gen rt_actor_lock rt_actor_buckets rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head rt_xf_blk_cnt rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_done rt_pool_l0_scratch rt_pool_l0_inline_job rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_l1_inline_job rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_peer_buckets rt_listen_fd rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_conn_pend rt_hs_next rt_hs_slots rt_ux_fd_lock rt_ux_fd_generation rt_unix_fd_tab rt_shm_generation rt_shm_tab rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_proc_tab rt_has_avx2_fma rt_has_f16c rt_has_sse41 rt_has_avx512vl_dq rt_has_sha_ni rt_has_sse42 rt_mmap_tab rt_uring_tab rt_slab_pool rt_bss_str_cache ",
+    Tg = xa_air_rt_split_sp(Ts, 0, al_len(Ts), nil),
+    All = xa_append_fast(maps:keys(Lmap), xa_append_fast(Tg, maps:keys(Bclo))),
     xa_air_rt_jit_syms_dedup(xa_air_rt_jit_filter_keys(All, nil), #{}, nil).
 
 %% Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
@@ -1891,7 +1724,12 @@ xa_air_rt_raw_worklist_indexed(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Inde
                         end;
                         false -> case al_truthy(Deps) of
                             true -> al_cdr(Deps);
-                            false -> xa_air_rt_raw_scan_body(xa_sb_get_val(Canon, BodyM), Target, BcloTbl, Rest)
+                            false -> xa_air_rt_raw_scan_body(
+                                xa_air_rt_w1n_expand_lazy_body(xa_sb_get_val(Canon, BodyM)),
+                                Target,
+                                BcloTbl,
+                                Rest
+                            )
                         end
                     end,
                     xa_air_rt_raw_worklist_indexed(Next, Visited1, AliasM, BodyM, Target, BcloTbl, Index)
@@ -2049,6 +1887,9 @@ xa_air_rt_names_to_forms(Names, M, Acc) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

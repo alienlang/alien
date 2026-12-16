@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 85 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -6996,8 +6996,9 @@ def xa_air_rt_w1d_beam():
         xa_air_rt_w1d_code_scan_routines()
     ])
 
-# Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
-def xa_air_rt_w1d_routines():
+# Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
+# local
+def xa_air_rt_w1d_routines_with(bytes_rs):
     __th_1 = xa_air_rt_w1d_helper_routines()
     __th_2 = xa_append_fast(xa_air_rt_w1d_map_routines(), __th_1)
     __th_3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), __th_2)
@@ -7006,7 +7007,7 @@ def xa_air_rt_w1d_routines():
     __th_6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), __th_5)
     __th_7 = xa_append_fast(xa_air_rt_w1d_u8_2d_routines(), __th_6)
     __th_8 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), __th_7)
-    __th_9 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), __th_8)
+    __th_9 = xa_append_fast(bytes_rs, __th_8)
     __th_10 = xa_append_fast(xa_air_rt_w1d_html_scan_routines(), __th_9)
     __th_11 = xa_append_fast(xa_air_rt_w1d_beam(), __th_10)
     __th_12 = xa_append_fast(xa_air_rt_w1d_rng(), __th_11)
@@ -7023,4 +7024,12 @@ def xa_air_rt_w1d_routines():
         ),
         __th_15
     )
+
+# Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
+def xa_air_rt_w1d_routines():
+    return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines())
+
+# Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+def xa_air_rt_w1d_routines_lazy():
+    return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines_lazy())
 
