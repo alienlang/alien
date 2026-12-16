@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 255 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4759,6 +4759,1033 @@ function xaAirOptKdStampFixFn(fn, tup) {
         xaAirFnAttrs(fn)
       );
       return xaAirOptRebuildFn(fn1, nblks);
+    }
+  }
+}
+
+/** Return runtime callee symbol name for 1-arg `call.rt` instructions, or `""` otherwise. */
+// local
+function xaAirOptHBigoRtName(ins) {
+  if ((al_equal(al_str(xaAirInstOp(ins)), "call.rt") &&
+    al_truthy((() => {
+      const as = xaAirInstArgs(ins);
+      return (
+        pairp(as) &&
+        (
+          pairp(tail(as)) &&
+          (al_bool((tail(tail(as)) === null)) && al_eq(xaAirVOpTag(head(as)), sym("imm-sym")))
+        )
+      );
+    })()))) {
+    return al_str(xaAirVOpArg1(head(xaAirInstArgs(ins))));
+  } else {
+    return "";
+  }
+}
+
+/** True when `insts[i..n)` contains any `rt_b_map_keys`, `rt_b_len`, or `rt_b_length` candidate call. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @returns {boolean} */
+function xaAirOptHBigoHasCandInsts(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const rn = xaAirOptHBigoRtName(al_vec_ref(insts, i));
+    if ((al_equal(rn, "rt_b_map_keys") || al_equal(rn, "rt_b_len") || al_equal(rn, "rt_b_length"))) {
+      return true;
+    } else {
+      return xaAirOptHBigoHasCandInsts(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Fast zero-allocation pre-check scanning `blocks[b..nb)` for Big-O rewrite candidates. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @returns {boolean} */
+function xaAirOptHBigoHasCandP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const iv = xaAirBlkInsts(al_vec_ref(blocks, b));
+    if (al_truthy(xaAirOptHBigoHasCandInsts(iv, 0n, al_len(iv)))) {
+      return true;
+    } else {
+      return xaAirOptHBigoHasCandP(blocks, al_wrap((b + 1n)), nb);
+    }
+  }
+}
+
+/** Increment SSA variable use counts across operand list `ops` (including `blk-ref` args and `sw-arm` targets). */
+// local
+function xaAirOptHBigoIncOps(ops, um) {
+  if ((ops === null)) {
+    return um;
+  } else {
+    const op = head(ops);
+    const tg = xaAirVOpTag(op);
+    if (al_eq(tg, sym("var"))) {
+      const vn = xaAirVOpArg1(op);
+      return xaAirOptHBigoIncOps(tail(ops), mapPut(um, vn, al_wrap(((um.has(vn) ? (um.get(vn) ?? null) : 0n) + 1n))));
+    } else if (al_eq(tg, sym("blk-ref"))) {
+      return xaAirOptHBigoIncOps(xaRevPrepend(xaAirVOpArg2(op), tail(ops)), um);
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      return xaAirOptHBigoIncOps(cons(nth(2n, op), tail(ops)), um);
+    } else {
+      return xaAirOptHBigoIncOps(tail(ops), um);
+    }
+  }
+}
+
+/** Increment SSA variable use counts for `"len-of"` fact references in `fs`. */
+// local
+function xaAirOptHBigoIncFacts(fs, um) {
+  if ((fs === null)) {
+    return um;
+  } else {
+    const f = head(fs);
+    return xaAirOptHBigoIncFacts(tail(fs), (
+      (pairp(f) && pairp(tail(f)) && stringp(nth(1n, f)) && al_equal(head(f), "len-of"))
+        ? (() => {
+          const vn = nth(1n, f);
+          return mapPut(um, vn, al_wrap(((um.has(vn) ? (um.get(vn) ?? null) : 0n) + 1n)));
+        })()
+        : um
+    ));
+  }
+}
+
+/** True when fact list `fs` proves a list-compatible value (`list`, `pair`, or `nil`). */
+// local
+/** @returns {boolean} */
+function xaAirOptHBigoListFactsP(fs) {
+  return al_or(
+    xaAirOptHFactsSatisfyP(fs, "list"),
+    () => al_or(xaAirOptHFactsSatisfyP(fs, "pair"), () => xaAirOptHFactsSatisfyP(fs, "nil"))
+  );
+}
+
+/** Record proven-list parameters and `"len-of"` fact uses across block parameter list `ps`. */
+// local
+function xaAirOptHBigoScanParams(ps, lm, um) {
+  if ((ps === null)) {
+    return cons(lm, um);
+  } else {
+    const p = head(ps);
+    const pn = xaAirVParamName(p);
+    const pfs = xaAirVParamFacts(p);
+    return xaAirOptHBigoScanParams(tail(ps), (al_truthy(xaAirOptHBigoListFactsP(pfs)) ? mapPut(lm, pn, true) : lm), xaAirOptHBigoIncFacts(pfs, um));
+  }
+}
+
+/** Return `(kind . kv)` (`'len`, `'null`, or `'pair`) when `ins` is a pure size/emptiness consumer of SSA variable `kv`, else nil. */
+// local
+function xaAirOptHBigoMkUseKind(op, rn, args) {
+  if (((al_equal(rn, "rt_b_len") || al_equal(rn, "rt_b_length")) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")))) {
+    return cons(sym("len"), xaAirVOpArg1(nth(1n, args)));
+  } else if ((al_equal(op, "h.null?") &&
+    pairp(args) &&
+    (tail(args) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("var")))) {
+    return cons(sym("null"), xaAirVOpArg1(head(args)));
+  } else if ((al_equal(op, "h.is") &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    (tail(tail(args)) === null) &&
+    al_eq(xaAirVOpTag(head(args)), sym("imm-kind")) &&
+    al_equal(xaAirVOpArg1(head(args)), "pair") &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")))) {
+    return cons(sym("pair"), xaAirVOpArg1(nth(1n, args)));
+  } else {
+    return null;
+  }
+}
+
+/** True when operand list `ops` contains any `blk-ref` or `sw-arm` CFG edge operand. */
+// local
+/** @returns {boolean} */
+function xaAirOptHBigoHasBrefP(ops) {
+  if ((ops === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const tg = xaAirVOpTag(head(ops));
+    return (al_eq(tg, sym("blk-ref")) || al_eq(tg, sym("sw-arm")));
+  })())) {
+    return true;
+  } else {
+    return xaAirOptHBigoHasBrefP(tail(ops));
+  }
+}
+
+/**
+ * Mark parameters `ps` from index `idx` up to watermark `lim` (`-1` = none) bad, stopping in O(1) once `idx >= lim`
+ * so K catch or omitted-arg edges into one P-parameter block do O(K+P) total work, never O(K*P).
+ */
+// local
+/** @param {bigint} idx @param {bigint} lim */
+function xaAirOptHBigoMarkBadParams(ps, idx, lim, pbadM) {
+  if (((ps === null) || ((lim >= 0n) && (idx >= lim)))) {
+    return pbadM;
+  } else {
+    return xaAirOptHBigoMarkBadParams(tail(ps), al_wrap((idx + 1n)), lim, mapPut(pbadM, xaAirVParamName(head(ps)), true));
+  }
+}
+
+/** Mark suffix `[idx..P)` of block `tb`'s params bad, caching min marked index under integer key `tb` in `pbad-m`. */
+// local
+/** @param {bigint} tb @param {bigint} idx */
+function xaAirOptHBigoMarkBlkBad(tb, ps, idx, pbadM) {
+  const lim = (pbadM.has(tb) ? (pbadM.get(tb) ?? null) : -1n);
+  if (((lim >= 0n) && (lim <= idx))) {
+    return pbadM;
+  } else {
+    return mapPut(xaAirOptHBigoMarkBadParams(ps, idx, lim, pbadM), tb, idx);
+  }
+}
+
+/** Mark every parameter of every block referenced by `blk-ref`/`sw-arm` in `ops` as bad in O(1) amortized per edge. */
+// local
+function xaAirOptHBigoMarkBrefBad(ops, blocks, blkidx, pbadM) {
+  if ((ops === null)) {
+    return pbadM;
+  } else {
+    const op = head(ops);
+    const tg = xaAirVOpTag(op);
+    if (al_eq(tg, sym("blk-ref"))) {
+      const tb = (blkidx.get(xaAirVOpArg1(op)) ?? null);
+      return xaAirOptHBigoMarkBrefBad(tail(ops), blocks, blkidx, (
+        (tb === null)
+          ? pbadM
+          : xaAirOptHBigoMarkBlkBad(tb, xaAirBlkParams(al_vec_ref(blocks, tb)), 0n, pbadM)
+      ));
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      return xaAirOptHBigoMarkBrefBad(cons(nth(2n, op), tail(ops)), blocks, blkidx, pbadM);
+    } else {
+      return xaAirOptHBigoMarkBrefBad(tail(ops), blocks, blkidx, pbadM);
+    }
+  }
+}
+
+/** Record incoming/outgoing `blk-ref` parameter forwarding edges for `(args, params)` of block `tb` at index `idx`. */
+// local
+/** @param {bigint} tb @param {bigint} idx */
+function xaAirOptHBigoAddBrefArgs(tb, args, params, idx, pinM, poutM, pbadM) {
+  if ((params === null)) {
+    return [pinM, poutM, pbadM];
+  } else if ((args === null)) {
+    return [pinM, poutM, xaAirOptHBigoMarkBlkBad(tb, params, idx, pbadM)];
+  } else {
+    const a = head(args);
+    const p = head(params);
+    const pn = xaAirVParamName(p);
+    const tg = xaAirVOpTag(a);
+    const iv = al_equal(xaAirVParamType(p), "val");
+    if ((al_truthy(iv) && al_eq(tg, sym("var")))) {
+      const an = xaAirVOpArg1(a);
+      return xaAirOptHBigoAddBrefArgs(tb, tail(args), tail(params), al_wrap((idx + 1n)), mapPut(pinM, pn, cons(an, (pinM.has(pn) ? (pinM.get(pn) ?? null) : null))), mapPut(poutM, an, cons(pn, (poutM.has(an) ? (poutM.get(an) ?? null) : null))), pbadM);
+    } else if ((al_truthy(iv) && al_eq(tg, sym("imm-nil")))) {
+      return xaAirOptHBigoAddBrefArgs(tb, tail(args), tail(params), al_wrap((idx + 1n)), mapPut(pinM, pn, cons(sym("imm-nil"), (pinM.has(pn) ? (pinM.get(pn) ?? null) : null))), poutM, pbadM);
+    } else if ((al_truthy(iv) && al_eq(tg, sym("imm-i")) && al_equal(xaAirVOpArg1(a), 0n))) {
+      return xaAirOptHBigoAddBrefArgs(tb, tail(args), tail(params), al_wrap((idx + 1n)), mapPut(pinM, pn, cons(sym("imm-z0"), (pinM.has(pn) ? (pinM.get(pn) ?? null) : null))), poutM, pbadM);
+    } else {
+      return xaAirOptHBigoAddBrefArgs(tb, tail(args), tail(params), al_wrap((idx + 1n)), pinM, poutM, mapPut(pbadM, pn, true));
+    }
+  }
+}
+
+/** Scan operand list `ops` recording `blk-ref` and `sw-arm` block-parameter edges in `(pin-m pout-m pbad-m)`. */
+// local
+function xaAirOptHBigoScanEdges(ops, blocks, blkidx, pinM, poutM, pbadM) {
+  if ((ops === null)) {
+    return [pinM, poutM, pbadM];
+  } else {
+    const op = head(ops);
+    const tg = xaAirVOpTag(op);
+    if (al_eq(tg, sym("blk-ref"))) {
+      const tb = (blkidx.get(xaAirVOpArg1(op)) ?? null);
+      if ((tb === null)) {
+        return xaAirOptHBigoScanEdges(tail(ops), blocks, blkidx, pinM, poutM, pbadM);
+      } else {
+        const r = xaAirOptHBigoAddBrefArgs(tb, xaAirVOpArg2(op), xaAirBlkParams(al_vec_ref(blocks, tb)), 0n, pinM, poutM, pbadM);
+        return xaAirOptHBigoScanEdges(tail(ops), blocks, blkidx, nth(0n, r), nth(1n, r), nth(2n, r));
+      }
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      return xaAirOptHBigoScanEdges(cons(nth(2n, op), tail(ops)), blocks, blkidx, pinM, poutM, pbadM);
+    } else {
+      return xaAirOptHBigoScanEdges(tail(ops), blocks, blkidx, pinM, poutM, pbadM);
+    }
+  }
+}
+
+/**
+ * Scan `insts[i..n)` collecting zero/nil constants, proven-list vars, total uses, `map-keys` defs/keys, size-only uses,
+ * candidate `len`/`length` defs, binary comparisons, and instruction-level `blk-ref` edges in O(N).
+ */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirOptHBigoScanInsts(insts, i, n, blocks, blkidx, st) {
+  if ((i >= n)) {
+    return st;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const dsts = xaAirInstDsts(ins);
+    const args = xaAirInstArgs(ins);
+    const fs = xaAirInstFacts(ins);
+    const rn = xaAirOptHBigoRtName(ins);
+    const d0 = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstName(head(dsts)) : null);
+    const zm = al_at(st, 0n);
+    const lm = al_at(st, 1n);
+    const um = al_at(st, 2n);
+    const mkM = al_at(st, 3n);
+    const mkKs = al_at(st, 4n);
+    const suM = al_at(st, 5n);
+    const llRaw = al_at(st, 6n);
+    const cmps = al_at(st, 7n);
+    const pinM = al_at(st, 8n);
+    const poutM = al_at(st, 9n);
+    const pbadM = al_at(st, 10n);
+    const nilm = al_at(st, 11n);
+    const isHc = (stringp(d0) && (al_equal(op, "h.const") && pairp(args)));
+    const zm1 = (
+      (al_truthy(isHc) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-i")) &&
+        al_equal(xaAirVOpArg1(head(args)), 0n))
+        ? mapPut(zm, d0, true)
+        : zm
+    );
+    const nilm1 = (
+      (al_truthy(isHc) && al_eq(xaAirVOpTag(head(args)), sym("imm-nil")))
+        ? mapPut(nilm, d0, true)
+        : nilm
+    );
+    const lm1 = (
+      (stringp(d0) &&
+        (al_truthy(xaAirOptHBigoListFactsP(fs)) ||
+          (al_equal(op, "h.check") &&
+            pairp(args) &&
+            al_eq(xaAirVOpTag(head(args)), sym("imm-kind")) &&
+            al_truthy((() => {
+              const k = xaAirVOpArg1(head(args));
+              return (al_equal(k, "list") || (al_equal(k, "pair") || al_equal(k, "nil")));
+            })()))))
+        ? mapPut(lm, d0, true)
+        : lm
+    );
+    const isMk = (stringp(d0) && al_equal(rn, "rt_b_map_keys"));
+    const mk1 = (al_truthy(isMk) ? mapPut(mkM, d0, nth(1n, args)) : mkM);
+    const mks1 = (al_truthy(isMk) ? cons(d0, mkKs) : mkKs);
+    const uk = (stringp(d0) ? xaAirOptHBigoMkUseKind(op, rn, args) : null);
+    const su1 = (
+      (uk === null)
+        ? suM
+        : (() => {
+          const kv = tail(uk);
+          return mapPut(suM, kv, al_wrap(((suM.has(kv) ? (suM.get(kv) ?? null) : 0n) + 1n)));
+        })()
+    );
+    const ll1 = (
+      (stringp(d0) &&
+        (al_equal(rn, "rt_b_len") || al_equal(rn, "rt_b_length")) &&
+        al_eq(xaAirVOpTag(nth(1n, args)), sym("var")))
+        ? (() => {
+          const k1 = xaAirVGetAttr(xaAirInstAttrs(ins), "k1");
+          const k1l = (
+            pairp(k1) &&
+            (al_equal(tail(k1), "list") || (al_equal(tail(k1), "pair") || al_equal(tail(k1), "nil")))
+          );
+          return cons([d0, nth(1n, args), k1l], llRaw);
+        })()
+        : llRaw
+    );
+    const cmps1 = (
+      (stringp(d0) && pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))
+        ? cons([op, head(args), nth(1n, args)], cmps)
+        : cmps
+    );
+    const um1 = xaAirOptHBigoIncFacts(fs, xaAirOptHBigoIncOps(args, um));
+    const er = (al_equal(op, "h.catch.enter") ? [pinM, poutM, xaAirOptHBigoMarkBrefBad(args, blocks, blkidx, pbadM)] : (al_truthy(xaAirOptHBigoHasBrefP(args)) ? xaAirOptHBigoScanEdges(args, blocks, blkidx, pinM, poutM, pbadM) : null));
+    return xaAirOptHBigoScanInsts(insts, al_wrap((i + 1n)), n, blocks, blkidx, [
+      zm1,
+      lm1,
+      um1,
+      mk1,
+      mks1,
+      su1,
+      ll1,
+      cmps1,
+      ((er === null) ? pinM : nth(0n, er)),
+      ((er === null) ? poutM : nth(1n, er)),
+      ((er === null) ? pbadM : nth(2n, er)),
+      nilm1
+    ]);
+  }
+}
+
+/** Scan all blocks `[b..nb)` in O(N) to build the complete Big-O analysis state vector. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirOptHBigoScanBlks(blocks, b, nb, blkidx, st) {
+  if ((b >= nb)) {
+    return st;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const ps = xaAirBlkParams(blk);
+    const pr = xaAirOptHBigoScanParams(ps, al_at(st, 1n), al_at(st, 2n));
+    const pbad0 = (
+      ((b === 0n) || al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")))
+        ? xaAirOptHBigoMarkBlkBad(b, ps, 0n, al_at(st, 10n))
+        : al_at(st, 10n)
+    );
+    const st1 = xaAirOptHBigoScanInsts(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), blocks, blkidx, [
+      al_at(st, 0n),
+      head(pr),
+      tail(pr),
+      al_at(st, 3n),
+      al_at(st, 4n),
+      al_at(st, 5n),
+      al_at(st, 6n),
+      al_at(st, 7n),
+      al_at(st, 8n),
+      al_at(st, 9n),
+      pbad0,
+      al_at(st, 11n)
+    ]);
+    const tm = xaAirBlkTerm(blk);
+    const um2 = ((tm === null) ? al_at(st1, 2n) : xaAirOptHBigoIncOps(xaAirTermArgs(tm), al_at(st1, 2n)));
+    const er = (
+      (tm === null)
+        ? null
+        : xaAirOptHBigoScanEdges(xaAirTermArgs(tm), blocks, blkidx, al_at(st1, 8n), al_at(st1, 9n), al_at(st1, 10n))
+    );
+    return xaAirOptHBigoScanBlks(blocks, al_wrap((b + 1n)), nb, blkidx, [
+      al_at(st1, 0n),
+      al_at(st1, 1n),
+      um2,
+      al_at(st1, 3n),
+      al_at(st1, 4n),
+      al_at(st1, 5n),
+      al_at(st1, 6n),
+      al_at(st1, 7n),
+      ((er === null) ? al_at(st1, 8n) : nth(0n, er)),
+      ((er === null) ? al_at(st1, 9n) : nth(1n, er)),
+      ((er === null) ? al_at(st1, 10n) : nth(2n, er)),
+      al_at(st1, 11n)
+    ]);
+  }
+}
+
+/** Push every unvisited non-bad param target in `ps` into BFS `live`, `cand`, and `q`. */
+// local
+function xaAirOptHBigoBfsPush(ps, pbadM, live, cand, q) {
+  if ((ps === null)) {
+    return [live, cand, q];
+  } else {
+    const p = head(ps);
+    if ((live.has(p) || pbadM.has(p))) {
+      return xaAirOptHBigoBfsPush(tail(ps), pbadM, live, cand, q);
+    } else {
+      return xaAirOptHBigoBfsPush(tail(ps), pbadM, mapPut(live, p, true), cons(p, cand), cons(p, q));
+    }
+  }
+}
+
+/** Discover all candidates and reachable forwarding block parameters via O(V+E) BFS. */
+// local
+function xaAirOptHBigoBfsMk(q, poutM, pbadM, live, cand) {
+  if ((q === null)) {
+    return cons(live, cand);
+  } else {
+    const v = head(q);
+    const ps = (poutM.has(v) ? (poutM.get(v) ?? null) : null);
+    const r = xaAirOptHBigoBfsPush(ps, pbadM, live, cand, tail(q));
+    return xaAirOptHBigoBfsMk(nth(2n, r), poutM, pbadM, nth(0n, r), nth(1n, r));
+  }
+}
+
+/** Seed `live` map with initial producer keys `ks` in O(K). */
+// local
+function xaAirOptHBigoSeedLive(ks, live) {
+  if ((ks === null)) {
+    return live;
+  } else {
+    return xaAirOptHBigoSeedLive(tail(ks), mapPut(live, head(ks), true));
+  }
+}
+
+/** Count how many targets in `ps` are currently present in `live`. */
+// local
+/** @param {bigint} acc @returns {bigint} */
+function xaAirOptHBigoCntLive(ps, live, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    return xaAirOptHBigoCntLive(tail(ps), live, (live.has(head(ps)) ? al_wrap((acc + 1n)) : acc));
+  }
+}
+
+/** True when every incoming arm in `ins` is either live, in `cm` (constant-zero/nil map), or `ctag` literal. */
+// local
+/** @returns {boolean} */
+function xaAirOptHBigoAllLiveP(ins, live, cm, ctag) {
+  if ((ins === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const s = head(ins);
+    return (al_eq(s, ctag) || (stringp(s) && (al_bool(live.has(s)) || al_bool(cm.has(s)))));
+  })())) {
+    return xaAirOptHBigoAllLiveP(tail(ins), live, cm, ctag);
+  } else {
+    return null;
+  }
+}
+
+/** Initialize `eu-m` (live outgoing edge count) and initial prune worklist `wl` across `cand` in O(V+E). */
+// local
+function xaAirOptHBigoInitWl(cand, defM, um, suM, pinM, poutM, live, euM, wl, cm, ctag) {
+  if ((cand === null)) {
+    return [live, euM, wl];
+  } else {
+    const v = head(cand);
+    const tu = (um.has(v) ? (um.get(v) ?? null) : 0n);
+    const su = (suM.has(v) ? (suM.get(v) ?? null) : 0n);
+    const eu = xaAirOptHBigoCntLive((poutM.has(v) ? (poutM.get(v) ?? null) : null), live, 0n);
+    const ins = (pinM.has(v) ? (pinM.get(v) ?? null) : null);
+    const inOk = (defM.has(v) ? true : (pairp(ins) ? xaAirOptHBigoAllLiveP(ins, live, cm, ctag) : null));
+    const ok = (al_truthy(inOk) ? (al_bool((tu > 0n)) && al_bool((tu === al_wrap((su + eu))))) : null);
+    return xaAirOptHBigoInitWl(tail(cand), defM, um, suM, pinM, poutM, (al_truthy(ok) ? live : mapDel(live, v)), mapPut(euM, v, eu), (al_truthy(ok) ? wl : cons(v, wl)), cm, ctag);
+  }
+}
+
+/** Kill any live downstream forwarding param in `ps` that depended on dead incoming var `x`. */
+// local
+function xaAirOptHBigoKillOut(ps, live, wl) {
+  if ((ps === null)) {
+    return cons(live, wl);
+  } else {
+    const p = head(ps);
+    if (live.has(p)) {
+      return xaAirOptHBigoKillOut(tail(ps), mapDel(live, p), cons(p, wl));
+    } else {
+      return xaAirOptHBigoKillOut(tail(ps), live, wl);
+    }
+  }
+}
+
+/** Decrement `eu-m` on live-candidate incoming producers `ins` of dead param `x`, killing any whose uses no longer match. */
+// local
+function xaAirOptHBigoDecIn(ins, um, suM, live, euM, wl) {
+  if ((ins === null)) {
+    return [live, euM, wl];
+  } else {
+    const s = head(ins);
+    if ((!(stringp(s) && euM.has(s)))) {
+      return xaAirOptHBigoDecIn(tail(ins), um, suM, live, euM, wl);
+    } else {
+      const eu1 = al_wrap(((euM.get(s) ?? null) - 1n));
+      const em1 = mapPut(euM, s, eu1);
+      if ((live.has(s) &&
+        (!((um.has(s) ? (um.get(s) ?? null) : 0n) === al_wrap(((suM.has(s) ? (suM.get(s) ?? null) : 0n) + eu1)))))) {
+        return xaAirOptHBigoDecIn(tail(ins), um, suM, mapDel(live, s), em1, cons(s, wl));
+      } else {
+        return xaAirOptHBigoDecIn(tail(ins), um, suM, live, em1, wl);
+      }
+    }
+  }
+}
+
+/** Run O(V+E) worklist pruning to compute exact greatest fixed point of forwarding-closed candidates. */
+// local
+function xaAirOptHBigoWlMk(wl, defM, um, suM, pinM, poutM, live, euM) {
+  if ((wl === null)) {
+    return live;
+  } else {
+    const x = head(wl);
+    const r1 = xaAirOptHBigoKillOut((poutM.has(x) ? (poutM.get(x) ?? null) : null), live, tail(wl));
+    const r2 = (
+      defM.has(x)
+        ? [head(r1), euM, tail(r1)]
+        : xaAirOptHBigoDecIn((pinM.has(x) ? (pinM.get(x) ?? null) : null), um, suM, head(r1), euM, tail(r1))
+    );
+    return xaAirOptHBigoWlMk(nth(2n, r2), defM, um, suM, pinM, poutM, nth(0n, r2), nth(1n, r2));
+  }
+}
+
+/** Compute `(mk-ok . mk-cand)` for size-only `map-keys` defs and forwarding join params (incl. `nil` arms) in O(V+E). */
+// local
+function xaAirOptHBigoSolveMk(mkKs, mkM, um, suM, pinM, poutM, pbadM, nilm) {
+  if ((mkKs === null)) {
+    return cons(new Map(), null);
+  } else {
+    const l0 = xaAirOptHBigoSeedLive(mkKs, new Map());
+    const br = xaAirOptHBigoBfsMk(mkKs, poutM, pbadM, l0, mkKs);
+    const ir = xaAirOptHBigoInitWl(tail(br), mkM, um, suM, pinM, poutM, head(br), new Map(), null, nilm, sym("imm-nil"));
+    return cons(xaAirOptHBigoWlMk(nth(2n, ir), mkM, um, suM, pinM, poutM, nth(0n, ir), nth(1n, ir)), tail(br));
+  }
+}
+
+/** Mark all live keys from `cand` present in `ok-m` into `pbad-m` in O(|cand|) without sorting. */
+// local
+function xaAirOptHBigoMarkOkBad(cand, okM, pbadM) {
+  if ((cand === null)) {
+    return pbadM;
+  } else {
+    const v = head(cand);
+    return xaAirOptHBigoMarkOkBad(tail(cand), okM, (okM.has(v) ? mapPut(pbadM, v, true) : pbadM));
+  }
+}
+
+/** Build candidate operand map `v -> (if direct xs-op else (var v))` over BFS candidates `cand`. */
+// local
+function xaAirOptHBigoLlCandMap(cand, llM, acc) {
+  if ((cand === null)) {
+    return acc;
+  } else {
+    const v = head(cand);
+    return xaAirOptHBigoLlCandMap(tail(cand), llM, mapPut(acc, v, (llM.has(v) ? (llM.get(v) ?? null) : [sym("var"), v])));
+  }
+}
+
+/** Project `ll-cand` filtered by `ll-live` into `ll-ok` (`v -> list-op`) in O(|cand|). */
+// local
+function xaAirOptHBigoLlProject(cand, llLive, llCm, acc) {
+  if ((cand === null)) {
+    return acc;
+  } else {
+    const v = head(cand);
+    return xaAirOptHBigoLlProject(tail(cand), llLive, llCm, (llLive.has(v) ? mapPut(acc, v, (llCm.get(v) ?? null)) : acc));
+  }
+}
+
+/** Compute `ll-ok` (`v -> list-op`) for direct and CFG-join-forwarded proven-list `len`/`length` zero-comparisons in O(V+E+C). */
+// local
+function xaAirOptHBigoSolveLl(llKs, llM, cmps, zm, um, pinM, poutM, pbadLl) {
+  if ((llKs === null)) {
+    return new Map();
+  } else {
+    const l0 = xaAirOptHBigoSeedLive(llKs, new Map());
+    const br = xaAirOptHBigoBfsMk(llKs, poutM, pbadLl, l0, llKs);
+    const cand = tail(br);
+    const llCm = xaAirOptHBigoLlCandMap(cand, llM, new Map());
+    const zcu = xaAirOptHBigoCountZc(cmps, llCm, zm, new Map());
+    const ir = xaAirOptHBigoInitWl(cand, llM, um, zcu, pinM, poutM, head(br), new Map(), null, zm, sym("imm-z0"));
+    const live = xaAirOptHBigoWlMk(nth(2n, ir), llM, um, zcu, pinM, poutM, nth(0n, ir), nth(1n, ir));
+    return xaAirOptHBigoLlProject(cand, live, llCm, new Map());
+  }
+}
+
+/** True when operand `op` is the integer constant 0 or an SSA variable bound to `(h.const 0)`. */
+// local
+/** @returns {boolean} */
+function xaAirOptHBigoZeroOpP(op, zm) {
+  const tg = xaAirVOpTag(op);
+  return (
+    (al_eq(tg, sym("imm-i")) && al_equal(xaAirVOpArg1(op), 0n)) ||
+    (al_eq(tg, sym("var")) && al_bool(zm.has(xaAirVOpArg1(op))))
+  );
+}
+
+/** Classify `(cmp a0 a1)` (fixnum, numeric, or generic) comparing non-negative list length `v` against `0` -> `'null`, `'pair`, `'t`, `'f`, or nil. */
+// local
+function xaAirOptHBigoLenCmp(op, a0, a1, llM, zm) {
+  const v0 = (al_eq(xaAirVOpTag(a0), sym("var")) ? (llM.get(xaAirVOpArg1(a0)) ?? null) : null);
+  const v1 = (al_eq(xaAirVOpTag(a1), sym("var")) ? (llM.get(xaAirVOpArg1(a1)) ?? null) : null);
+  const l0 = ((!(v0 === null)) ? xaAirOptHBigoZeroOpP(a1, zm) : null);
+  const l1 = ((!al_truthy(l0)) ? ((!(v1 === null)) ? xaAirOptHBigoZeroOpP(a0, zm) : null) : null);
+  if (al_truthy(l0)) {
+    const k = ((al_equal(op, "h.fx.eq") ||
+      al_equal(op, "h.fx.le") ||
+      al_equal(op, "h.num.eq") ||
+      al_equal(op, "h.num.le") ||
+      al_equal(op, "h.eq") ||
+      al_equal(op, "h.le")) ? sym("null") : ((al_equal(op, "h.fx.gt") ||
+      al_equal(op, "h.fx.ne") ||
+      al_equal(op, "h.num.gt") ||
+      al_equal(op, "h.num.ne") ||
+      al_equal(op, "h.gt") ||
+      al_equal(op, "h.ne")) ? sym("pair") : ((al_equal(op, "h.fx.ge") || al_equal(op, "h.num.ge") || al_equal(op, "h.ge")) ? true : ((al_equal(op, "h.fx.lt") || al_equal(op, "h.num.lt") || al_equal(op, "h.lt")) ? sym("f") : null))));
+    if ((k === null)) {
+      return null;
+    } else {
+      return [k, xaAirVOpArg1(a0), v0];
+    }
+  } else if (al_truthy(l1)) {
+    const k = ((al_equal(op, "h.fx.eq") ||
+      al_equal(op, "h.fx.ge") ||
+      al_equal(op, "h.num.eq") ||
+      al_equal(op, "h.num.ge") ||
+      al_equal(op, "h.eq") ||
+      al_equal(op, "h.ge")) ? sym("null") : ((al_equal(op, "h.fx.lt") ||
+      al_equal(op, "h.fx.ne") ||
+      al_equal(op, "h.num.lt") ||
+      al_equal(op, "h.num.ne") ||
+      al_equal(op, "h.lt") ||
+      al_equal(op, "h.ne")) ? sym("pair") : ((al_equal(op, "h.fx.le") || al_equal(op, "h.num.le") || al_equal(op, "h.le")) ? true : ((al_equal(op, "h.fx.gt") || al_equal(op, "h.num.gt") || al_equal(op, "h.gt")) ? sym("f") : null))));
+    if ((k === null)) {
+      return null;
+    } else {
+      return [k, xaAirVOpArg1(a1), v1];
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Build proven-list `(ll-m . ll-ks)` from `ll-raw` using completed `lm`, excluding `mk-ok` arguments. */
+// local
+function xaAirOptHBigoBuildLl(llRaw, lm, mkOk, llM, llKs) {
+  if ((llRaw === null)) {
+    return cons(llM, llKs);
+  } else {
+    const e = head(llRaw);
+    const d0 = nth(0n, e);
+    const xo = nth(1n, e);
+    const xn = xaAirVOpArg1(xo);
+    if (((!mkOk.has(xn)) && (al_truthy(nth(2n, e)) || lm.has(xn)))) {
+      return xaAirOptHBigoBuildLl(tail(llRaw), lm, mkOk, mapPut(llM, d0, xo), cons(d0, llKs));
+    } else {
+      return xaAirOptHBigoBuildLl(tail(llRaw), lm, mkOk, llM, llKs);
+    }
+  }
+}
+
+/** Count zero-comparison uses across `cmps` for candidate proven-list lengths `ll-m` in O(C). */
+// local
+function xaAirOptHBigoCountZc(cmps, llM, zm, zcuM) {
+  if ((cmps === null)) {
+    return zcuM;
+  } else {
+    const c = head(cmps);
+    const lc = xaAirOptHBigoLenCmp(nth(0n, c), nth(1n, c), nth(2n, c), llM, zm);
+    return xaAirOptHBigoCountZc(tail(cmps), llM, zm, (
+      (lc === null)
+        ? zcuM
+        : (() => {
+          const lv = nth(1n, lc);
+          return mapPut(zcuM, lv, al_wrap(((zcuM.has(lv) ? (zcuM.get(lv) ?? null) : 0n) + 1n)));
+        })()
+    ));
+  }
+}
+
+/** Plan Big-O replacements, instruction drops, and renames (`len(mk)` -> `kv`, `len(xs)` -> `xs`) for `insts[i..n)`. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirOptHBigoPlanBlk(insts, i, n, zm, mkM, mkOk, llM, llOk, repM, dropM, renM) {
+  if ((i >= n)) {
+    return [repM, dropM, renM];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const dsts = xaAirInstDsts(ins);
+    const args = xaAirInstArgs(ins);
+    const rn = xaAirOptHBigoRtName(ins);
+    const d0 = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstName(head(dsts)) : null);
+    const uk = (stringp(d0) ? xaAirOptHBigoMkUseKind(op, rn, args) : null);
+    if ((stringp(d0) && mkOk.has(d0) && mkM.has(d0))) {
+      return xaAirOptHBigoPlanBlk(insts, al_wrap((i + 1n)), n, zm, mkM, mkOk, llM, llOk, mapPut(repM, d0, cons(sym("mk-len"), (mkM.get(d0) ?? null))), dropM, renM);
+    } else if (((!(uk === null)) && mkOk.has(tail(uk)))) {
+      const k = head(uk);
+      const kv = tail(uk);
+      if (al_eq(k, sym("len"))) {
+        return xaAirOptHBigoPlanBlk(insts, al_wrap((i + 1n)), n, zm, mkM, mkOk, llM, llOk, repM, mapPut(dropM, d0, true), mapPut(renM, d0, kv));
+      } else {
+        return xaAirOptHBigoPlanBlk(insts, al_wrap((i + 1n)), n, zm, mkM, mkOk, llM, llOk, mapPut(repM, d0, cons((al_eq(k, sym("null")) ? sym("mk-eq0") : sym("mk-ne0")), kv)), dropM, renM);
+      }
+    } else if ((stringp(d0) && llOk.has(d0) && llM.has(d0))) {
+      return xaAirOptHBigoPlanBlk(insts, al_wrap((i + 1n)), n, zm, mkM, mkOk, llM, llOk, repM, mapPut(dropM, d0, true), mapPut(renM, d0, xaAirVOpArg1((llM.get(d0) ?? null))));
+    } else if ((stringp(d0) && pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null))) {
+      const lc = xaAirOptHBigoLenCmp(op, head(args), nth(1n, args), llOk, zm);
+      if ((lc === null)) {
+        return xaAirOptHBigoPlanBlk(insts, al_wrap((i + 1n)), n, zm, mkM, mkOk, llM, llOk, repM, dropM, renM);
+      } else {
+        return xaAirOptHBigoPlanBlk(insts, al_wrap((i + 1n)), n, zm, mkM, mkOk, llM, llOk, mapPut(repM, d0, cons(nth(0n, lc), nth(2n, lc))), dropM, renM);
+      }
+    } else {
+      return xaAirOptHBigoPlanBlk(insts, al_wrap((i + 1n)), n, zm, mkM, mkOk, llM, llOk, repM, dropM, renM);
+    }
+  }
+}
+
+/** Emit rewritten block `insts[i..n)` reserving fresh `_bgz_*` zero names in `vt`. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {bigint} tid */
+function xaAirOptHBigoEmitBlk(insts, i, n, repM, dropM, vt, tid, acc) {
+  if ((i >= n)) {
+    return [xaAirListToVec(reverse(acc)), vt, tid];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const dsts = xaAirInstDsts(ins);
+    const d0 = ((pairp(dsts) && (tail(dsts) === null)) ? xaAirVDstName(head(dsts)) : null);
+    const act = (stringp(d0) ? (repM.get(d0) ?? null) : null);
+    const src = xaAirInstSrc(ins);
+    const attrs = xaAirInstAttrs(ins);
+    if ((stringp(d0) && dropM.has(d0))) {
+      return xaAirOptHBigoEmitBlk(insts, al_wrap((i + 1n)), n, repM, dropM, vt, tid, acc);
+    } else if ((act === null)) {
+      return xaAirOptHBigoEmitBlk(insts, al_wrap((i + 1n)), n, repM, dropM, vt, tid, cons(ins, acc));
+    } else if (al_eq(head(act), sym("mk-len"))) {
+      return xaAirOptHBigoEmitBlk(insts, al_wrap((i + 1n)), n, repM, dropM, vt, tid, cons(
+        xaAirMkInst(dsts, "call.rt", [[sym("imm-sym"), "rt_b_map_len"], tail(act)], ["fix"], src, attrs),
+        acc
+      ));
+    } else if ((al_eq(head(act), sym("mk-eq0")) || al_eq(head(act), sym("mk-ne0")))) {
+      const fr = xaAirOptFreshVar("_bgz_", tid, vt);
+      const zn = head(fr);
+      const vt1 = mapPut(vt, zn, true);
+      const zi = xaAirMkInst([[zn, "val"]], "h.const", [[sym("imm-i"), 0n]], ["fix"], src, null);
+      const ci = xaAirMkInst(
+        dsts,
+        (al_eq(head(act), sym("mk-eq0")) ? "h.fx.eq" : "h.fx.gt"),
+        [[sym("var"), tail(act)], [sym("var"), zn]],
+        null,
+        src,
+        null
+      );
+      return xaAirOptHBigoEmitBlk(insts, al_wrap((i + 1n)), n, repM, dropM, vt1, tail(fr), cons(ci, cons(zi, acc)));
+    } else if (al_eq(head(act), sym("null"))) {
+      return xaAirOptHBigoEmitBlk(insts, al_wrap((i + 1n)), n, repM, dropM, vt, tid, cons(xaAirMkInst(dsts, "h.null?", [tail(act)], null, src, null), acc));
+    } else if (al_eq(head(act), sym("pair"))) {
+      return xaAirOptHBigoEmitBlk(insts, al_wrap((i + 1n)), n, repM, dropM, vt, tid, cons(xaAirMkInst(dsts, "h.is", [[sym("imm-kind"), "pair"], tail(act)], null, src, null), acc));
+    } else {
+      return xaAirOptHBigoEmitBlk(insts, al_wrap((i + 1n)), n, repM, dropM, vt, tid, cons(xaAirOptHB1FoldInst(dsts, src, null, al_eq(head(act), true)), acc));
+    }
+  }
+}
+
+/** Update facts of forwarded `mk-ok` (`'("fix")`) and `ll-ok` (`nil`, safe for improper pairs) block params, returning `(ps . chg)`. */
+// local
+function xaAirOptHBigoRwParams(ps, mkOk, llOk, acc, chg) {
+  if ((ps === null)) {
+    return cons(reverse(acc), chg);
+  } else {
+    const p = head(ps);
+    const pn = xaAirVParamName(p);
+    if (mkOk.has(pn)) {
+      return xaAirOptHBigoRwParams(tail(ps), mkOk, llOk, cons([pn, xaAirVParamType(p), ["fix"]], acc), true);
+    } else if (llOk.has(pn)) {
+      return xaAirOptHBigoRwParams(tail(ps), mkOk, llOk, cons([pn, xaAirVParamType(p), null], acc), true);
+    } else {
+      return xaAirOptHBigoRwParams(tail(ps), mkOk, llOk, cons(p, acc), chg);
+    }
+  }
+}
+
+/** Rewrite `blk-ref` args passing `nil` into `mk-ok` params (-> `h.const 0`) or `0` into `ll-ok` params (-> `h.const nil`). */
+// local
+/** @param {bigint} tid */
+function xaAirOptHBigoRwBrefArgs(args, params, mkOk, llOk, nilm, zm, vt, tid, src, pre, acc, chg) {
+  if (((args === null) || (params === null))) {
+    return [reverse(acc), vt, tid, pre, chg];
+  } else {
+    const a = head(args);
+    const pn = xaAirVParamName(head(params));
+    const tg = xaAirVOpTag(a);
+    if ((mkOk.has(pn) &&
+      (al_eq(tg, sym("imm-nil")) || (al_eq(tg, sym("var")) && nilm.has(xaAirVOpArg1(a)))))) {
+      const fr = xaAirOptFreshVar("_bgz_", tid, vt);
+      const zn = head(fr);
+      const zi = xaAirMkInst([[zn, "val"]], "h.const", [[sym("imm-i"), 0n]], ["fix"], src, null);
+      return xaAirOptHBigoRwBrefArgs(tail(args), tail(params), mkOk, llOk, nilm, zm, mapPut(vt, zn, true), tail(fr), src, cons(zi, pre), cons([sym("var"), zn], acc), true);
+    } else if ((llOk.has(pn) &&
+      ((al_eq(tg, sym("imm-i")) && al_equal(xaAirVOpArg1(a), 0n)) ||
+        (al_eq(tg, sym("var")) && zm.has(xaAirVOpArg1(a)))))) {
+      const fr = xaAirOptFreshVar("_bgn_", tid, vt);
+      const nn = head(fr);
+      const ni = xaAirMkInst([[nn, "val"]], "h.const", [[sym("imm-nil")]], null, src, null);
+      return xaAirOptHBigoRwBrefArgs(tail(args), tail(params), mkOk, llOk, nilm, zm, mapPut(vt, nn, true), tail(fr), src, cons(ni, pre), cons([sym("var"), nn], acc), true);
+    } else {
+      return xaAirOptHBigoRwBrefArgs(tail(args), tail(params), mkOk, llOk, nilm, zm, vt, tid, src, pre, cons(a, acc), chg);
+    }
+  }
+}
+
+/** Rewrite `blk-ref`/`sw-arm` constant arms inside operand list `ops`, collecting prepended `h.const` defs in `pre`. */
+// local
+/** @param {bigint} tid */
+function xaAirOptHBigoRwEdgeOps(ops, blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, src, pre, acc, chg) {
+  if ((ops === null)) {
+    return [reverse(acc), vt, tid, pre, chg];
+  } else {
+    const op = head(ops);
+    const tg = xaAirVOpTag(op);
+    if (al_eq(tg, sym("blk-ref"))) {
+      const tb = (blkidx.get(xaAirVOpArg1(op)) ?? null);
+      if ((tb === null)) {
+        return xaAirOptHBigoRwEdgeOps(tail(ops), blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, src, pre, cons(op, acc), chg);
+      } else {
+        const r = xaAirOptHBigoRwBrefArgs(xaAirVOpArg2(op), xaAirBlkParams(al_vec_ref(blocks, tb)), mkOk, llOk, nilm, zm, vt, tid, src, pre, null, null);
+        return xaAirOptHBigoRwEdgeOps(tail(ops), blocks, blkidx, mkOk, llOk, nilm, zm, nth(1n, r), nth(2n, r), src, nth(3n, r), cons((al_truthy(nth(4n, r)) ? [sym("blk-ref"), xaAirVOpArg1(op), nth(0n, r)] : op), acc), (al_truthy(chg) ? chg : nth(4n, r)));
+      }
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      const br = nth(2n, op);
+      if ((!(al_eq(xaAirVOpTag(br), sym("blk-ref"))))) {
+        return xaAirOptHBigoRwEdgeOps(tail(ops), blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, src, pre, cons(op, acc), chg);
+      } else {
+        const tb = (blkidx.get(xaAirVOpArg1(br)) ?? null);
+        if ((tb === null)) {
+          return xaAirOptHBigoRwEdgeOps(tail(ops), blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, src, pre, cons(op, acc), chg);
+        } else {
+          const r = xaAirOptHBigoRwBrefArgs(xaAirVOpArg2(br), xaAirBlkParams(al_vec_ref(blocks, tb)), mkOk, llOk, nilm, zm, vt, tid, src, pre, null, null);
+          return xaAirOptHBigoRwEdgeOps(tail(ops), blocks, blkidx, mkOk, llOk, nilm, zm, nth(1n, r), nth(2n, r), src, nth(3n, r), cons(
+            (
+              al_truthy(nth(4n, r))
+                ? [sym("sw-arm"), nth(1n, op), [sym("blk-ref"), xaAirVOpArg1(br), nth(0n, r)]]
+                : op
+            ),
+            acc
+          ), (al_truthy(chg) ? chg : nth(4n, r)));
+        }
+      }
+    } else {
+      return xaAirOptHBigoRwEdgeOps(tail(ops), blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, src, pre, cons(op, acc), chg);
+    }
+  }
+}
+
+/** Rewrite constant arms inside instruction-level `blk-ref`/`sw-arm` operands (e.g., `h.case`) of `insts[i..n)`. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {bigint} tid */
+function xaAirOptHBigoRwEdgeInsts(insts, i, n, blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, pre, acc, chg) {
+  if ((i >= n)) {
+    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), vt, tid, pre, chg];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const args = xaAirInstArgs(ins);
+    if ((!al_truthy(xaAirOptHBigoHasBrefP(args)))) {
+      return xaAirOptHBigoRwEdgeInsts(insts, al_wrap((i + 1n)), n, blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, pre, cons(ins, acc), chg);
+    } else {
+      const r = xaAirOptHBigoRwEdgeOps(args, blocks, blkidx, mkOk, llOk, nilm, zm, vt, tid, xaAirInstSrc(ins), pre, null, null);
+      const nins = (
+        al_truthy(nth(4n, r))
+          ? xaAirMkInst(
+            xaAirInstDsts(ins),
+            xaAirInstOp(ins),
+            nth(0n, r),
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          )
+          : ins
+      );
+      return xaAirOptHBigoRwEdgeInsts(insts, al_wrap((i + 1n)), n, blocks, blkidx, mkOk, llOk, nilm, zm, nth(1n, r), nth(2n, r), nth(3n, r), cons(nins, acc), (al_truthy(chg) ? chg : nth(4n, r)));
+    }
+  }
+}
+
+/** Splice reversed constant defs `pre` into `iv[i..n)` immediately after any leading pinned `h.refine` prefix. */
+// local
+/** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} n */
+function xaAirOptHBigoPrependInsts(pre, iv, i, n, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(((pre === null) ? acc : xaRevPrepend(reverse(pre), acc))));
+  } else if ((pairp(pre) && al_equal(al_str(xaAirInstOp(al_vec_ref(iv, i))), "h.refine"))) {
+    return xaAirOptHBigoPrependInsts(pre, iv, al_wrap((i + 1n)), n, cons(al_vec_ref(iv, i), acc));
+  } else if (pairp(pre)) {
+    return xaAirOptHBigoPrependInsts(null, iv, al_wrap((i + 1n)), n, cons(al_vec_ref(iv, i), xaRevPrepend(reverse(pre), acc)));
+  } else {
+    return xaAirOptHBigoPrependInsts(null, iv, al_wrap((i + 1n)), n, cons(al_vec_ref(iv, i), acc));
+  }
+}
+
+/** Rewrite all blocks `[b..nb)` applying planned Big-O replacements, forwarding facts, constant-arm bridges, and `ren-m`. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} tid */
+function xaAirOptHBigoRwBlks(blocks, b, nb, blkidx, zm, nilm, mkM, mkOk, llM, llOk, vt, tid, chg, renM, acc) {
+  if ((b >= nb)) {
+    const out0 = (al_truthy(chg) ? xaAirListToVec(reverse(acc)) : blocks);
+    const out = ((al_len(renM) > 0n) ? xaAirOptHBigoSubBlks(out0, 0n, nb, renM, null) : out0);
+    const vr = (al_truthy(chg) ? xaAirOptRebuildVtLoop(out, 0n, nb, new Map(), null, 0n) : null);
+    return [out, chg, ((vr === null) ? vt : nth(0n, vr))];
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const ni = al_len(iv);
+    const tm = xaAirBlkTerm(blk);
+    const pr = xaAirOptHBigoRwParams(xaAirBlkParams(blk), mkOk, llOk, null, null);
+    const pl = xaAirOptHBigoPlanBlk(iv, 0n, ni, zm, mkM, mkOk, llM, llOk, new Map(), new Map(), renM);
+    const rm = nth(0n, pl);
+    const dm = nth(1n, pl);
+    const ren1 = nth(2n, pl);
+    const bchg0 = al_or(tail(pr), () => (al_bool((al_len(rm) > 0n)) || al_bool((al_len(dm) > 0n))));
+    const er = (al_truthy(bchg0) ? xaAirOptHBigoEmitBlk(iv, 0n, ni, rm, dm, vt, tid, null) : [iv, vt, tid]);
+    const iv1 = nth(0n, er);
+    const vt1 = nth(1n, er);
+    const tid1 = nth(2n, er);
+    const ei = xaAirOptHBigoRwEdgeInsts(iv1, 0n, al_len(iv1), blocks, blkidx, mkOk, llOk, nilm, zm, vt1, tid1, null, null, null);
+    const tr = (
+      (tm === null)
+        ? [null, nth(1n, ei), nth(2n, ei), nth(3n, ei), null]
+        : xaAirOptHBigoRwEdgeOps(xaAirTermArgs(tm), blocks, blkidx, mkOk, llOk, nilm, zm, nth(1n, ei), nth(2n, ei), xaAirTermSrc(tm), nth(3n, ei), null, null)
+    );
+    const bchg = (al_truthy(bchg0) ? bchg0 : al_or(nth(4n, ei), () => nth(4n, tr)));
+    const iv2 = (() => {
+      const pre = nth(3n, tr);
+      const ivE = nth(0n, ei);
+      if ((pre === null)) {
+        return ivE;
+      } else {
+        return xaAirOptHBigoPrependInsts(pre, ivE, 0n, al_len(ivE), null);
+      }
+    })();
+    const ntm = (
+      ((!(tm === null)) && al_truthy(nth(4n, tr)))
+        ? xaAirMkTerm(xaAirTermOp(tm), nth(0n, tr), xaAirTermSrc(tm), xaAirTermAttrs(tm))
+        : tm
+    );
+    return xaAirOptHBigoRwBlks(blocks, al_wrap((b + 1n)), nb, blkidx, zm, nilm, mkM, mkOk, llM, llOk, nth(1n, tr), nth(2n, tr), (al_truthy(chg) ? chg : bchg), ren1, cons(
+      (
+        al_truthy(bchg)
+          ? xaAirMkBlk(b, xaAirBlkName(blk), head(pr), iv2, ntm, xaAirBlkAttrs(blk))
+          : blk
+      ),
+      acc
+    ));
+  }
+}
+
+/** Run SYS-5 AIR-H Big-O rewrites (`map-keys` -> `map-len` incl. CFG/nil joins, multi-use & CFG-join proven-list `len` vs `0`) in O(V+E+I). */
+/** @param {readonly unknown[]} blocks */
+function xaAirOptHBigoBlks(blocks, blkidx, valtbl) {
+  const nb = al_len(blocks);
+  if ((!(al_truthy(xaAirOptHBigoHasCandP(blocks, 0n, nb))))) {
+    return [blocks, null, valtbl];
+  } else {
+    const sc = xaAirOptHBigoScanBlks(blocks, 0n, nb, blkidx, [
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map(),
+      null,
+      new Map(),
+      null,
+      null,
+      new Map(),
+      new Map(),
+      new Map(),
+      new Map()
+    ]);
+    const zm = al_at(sc, 0n);
+    const lm = al_at(sc, 1n);
+    const um = al_at(sc, 2n);
+    const mkM = al_at(sc, 3n);
+    const mkKs = al_at(sc, 4n);
+    const suM = al_at(sc, 5n);
+    const llRaw = al_at(sc, 6n);
+    const cmps = al_at(sc, 7n);
+    const pinM = al_at(sc, 8n);
+    const poutM = al_at(sc, 9n);
+    const pbadM = al_at(sc, 10n);
+    const nilm = al_at(sc, 11n);
+    const mkr = xaAirOptHBigoSolveMk(mkKs, mkM, um, suM, pinM, poutM, pbadM, nilm);
+    const mkOk = head(mkr);
+    const pbadLl = xaAirOptHBigoMarkOkBad(tail(mkr), mkOk, pbadM);
+    const llp = xaAirOptHBigoBuildLl(llRaw, lm, mkOk, new Map(), null);
+    const llOk = xaAirOptHBigoSolveLl(tail(llp), head(llp), cmps, zm, um, pinM, poutM, pbadLl);
+    if (((al_len(mkOk) === 0n) && (al_len(llOk) === 0n))) {
+      return [blocks, null, valtbl];
+    } else {
+      return xaAirOptHBigoRwBlks(blocks, 0n, nb, blkidx, zm, nilm, mkM, mkOk, head(llp), llOk, valtbl, 0n, null, new Map(), null);
     }
   }
 }

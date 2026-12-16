@@ -4407,8 +4407,8 @@ export function xaAirOptLhLoopSafeP(bids: unknown, bm: unknown): unknown {
 }
 
 /**
- * Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
- * (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+ * Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+ * (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
  */
 // local
 function xaAirOptLhOpOkP(op: unknown, allowAnd: unknown): unknown {
@@ -4427,7 +4427,11 @@ function xaAirOptLhOpOkP(op: unknown, allowAnd: unknown): unknown {
                   : (
                     al_equal(op, "l.sub")
                       ? true
-                      : (al_equal(op, "l.xor") ? true : (al_truthy(allowAnd) ? al_equal(op, "l.and") : null))
+                      : (
+                        al_equal(op, "l.xor")
+                          ? true
+                          : (al_truthy(allowAnd) ? (al_equal(op, "l.and") || al_equal(op, "l.or")) : null)
+                      )
                   )
               )
           )
@@ -4440,30 +4444,31 @@ function xaAirOptLhOpOkP(op: unknown, allowAnd: unknown): unknown {
 function xaAirOptLhImmInfo(op: unknown, args: unknown, allowAnd: unknown): unknown {
   if ((!(pairp(args) && pairp(tail(args))))) {
     return null;
-  } else {
-    if ((al_equal(op, "l.shr") && al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-i")))) {
-      const c = xaAirVOpArg1(nth(0n, args));
-      if ((numberp(c) && (!f64p(c)) && (!al_truthy(xaAirOptKbImm32P(c))))) {
-        return cons(0n, c);
-      } else {
-        return null;
-      }
-    } else if ((al_truthy(xaAirOptLhOpOkP(op, allowAnd)) &&
-      (!(al_equal(op, "l.add") && al_equal(nth(1n, args), [sym("imm-i"), 0n]))) &&
-      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")))) {
-      const c = xaAirVOpArg1(nth(1n, args));
-      if ((numberp(c) && (!f64p(c)) && (!al_truthy(xaAirOptKbImm32P(c))))) {
-        return cons(1n, c);
-      } else {
-        return null;
-      }
+  } else if ((al_equal(op, "l.shr") && al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-i")))) {
+    const c = xaAirVOpArg1(nth(0n, args));
+    if ((numberp(c) && (!f64p(c)) && (!al_truthy(xaAirOptKbImm32P(c))))) {
+      return cons(0n, c);
     } else {
       return null;
     }
+  } else if ((al_truthy(xaAirOptLhOpOkP(op, allowAnd)) &&
+    (!(al_equal(op, "l.add") && al_equal(nth(1n, args), [sym("imm-i"), 0n]))) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")))) {
+    const c = xaAirVOpArg1(nth(1n, args));
+    if ((numberp(c) &&
+      (!f64p(c)) &&
+      (!al_truthy(xaAirOptKbImm32P(c))) &&
+      (!(al_equal(op, "l.and") && al_equal(c, 4294967295n))))) {
+      return cons(1n, c);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
 }
 
-/** Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`). */
+/** Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask). */
 // local
 function xaAirOptLhCountInsts(insts: readonly unknown[], i: bigint, n: bigint, allowAnd: unknown, cntM: unknown, ks: unknown): unknown {
   if ((i >= n)) {
@@ -4479,7 +4484,7 @@ function xaAirOptLhCountInsts(insts: readonly unknown[], i: bigint, n: bigint, a
     );
     if ((!(info === null))) {
       const c = tail(info);
-      const w = ((al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) ? 12n : (al_equal(op, "l.shr") ? 8n : (al_equal(op, "l.and") ? 1n : 4n)));
+      const w = ((al_equal(op, "l.umulh") || al_equal(op, "l.mulh") || al_equal(op, "l.mul")) ? 12n : (al_equal(op, "l.shr") ? 8n : ((al_equal(op, "l.and") || al_equal(op, "l.or")) ? 2n : 4n)));
       const prev = (cntM.has(c) ? (cntM.get(c) ?? null) : 0n);
       const nks = ((prev === 0n) ? cons(c, ks) : ks);
       return xaAirOptLhCountInsts(insts, al_wrap((i + 1n)), n, allowAnd, mapPut(cntM, c, al_wrap((prev + w))), nks);

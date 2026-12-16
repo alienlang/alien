@@ -8365,7 +8365,35 @@ def xav_air_neg_group_51() -> list[Any]:
             0,
             True,
             [0, "xfn_avx2_6"],
-            [279, 0, 1],
+            [282, 0, 1],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-alu32-kind6",
+            "xfn_a32_1",
+            0,
+            True,
+            [0, "xfn_a32_1"],
+            [279, 0, 1, 6],
+            [21]
+        ),
+        xav_amir_neg("air-mir-neg-sh32-imm0", "xfn_a32_2", 0, True, [0, "xfn_a32_2"], [280, 0, 0, 0], [21]),
+        xav_amir_neg(
+            "air-mir-neg-sh32-imm32",
+            "xfn_a32_3",
+            0,
+            True,
+            [0, "xfn_a32_3"],
+            [280, 0, 32, 1],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-imul32-imm-ovf",
+            "xfn_a32_4",
+            0,
+            True,
+            [0, "xfn_a32_4"],
+            [281, 0, 1, 2147483648],
             [21]
         ),
         xav_amir_neg(

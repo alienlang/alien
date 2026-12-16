@@ -3562,12 +3562,12 @@ def xa_be_x64_chk_one_inst(ins, idx, errs):
         if (not numberp(op)):
             return cons(("non-integer opcode at #" + str(idx)), errs)
         elif ((op < 0) or
-            (op > 278) or
+            (op > 281) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return cons(("opcode out of range 0..278 at #" + str(idx)), errs)
+            return cons(("opcode out of range 0..281 at #" + str(idx)), errs)
         elif (al_num_eq(op, 191) or al_num_eq(op, 267)):
             if ((tail(ins) is None) or
                 ((tail(tail(ins)) is None) and
@@ -3905,6 +3905,40 @@ def xa_be_x64_chk_one_inst_ext(ins, op, idx, errs):
             return errs
         else:
             return cons(("invalid AVX2 int operand at #" + str(idx)), errs)
+    elif al_equal(__xar_case_k, 279):
+        if (al_num_eq(xa_list_len(ins), 4) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
+            numberp(nth(3, ins)) and
+            (not f64p(nth(3, ins))) and
+            (nth(3, ins) >= 0) and
+            (nth(3, ins) <= 5)):
+            return errs
+        else:
+            return cons(("invalid alu32-rr operand at #" + str(idx)), errs)
+    elif al_equal(__xar_case_k, 280):
+        if (al_num_eq(xa_list_len(ins), 4) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
+            numberp(nth(2, ins)) and
+            (not f64p(nth(2, ins))) and
+            (nth(2, ins) >= 1) and
+            (nth(2, ins) <= 31) and
+            numberp(nth(3, ins)) and
+            (not f64p(nth(3, ins))) and
+            (nth(3, ins) >= 0) and
+            (nth(3, ins) <= 2)):
+            return errs
+        else:
+            return cons(("invalid sh32-ri operand at #" + str(idx)), errs)
+    elif al_equal(__xar_case_k, 281):
+        if (al_num_eq(xa_list_len(ins), 4) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
+            al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
+            numberp(nth(3, ins)) and
+            al_truthy(xa_be_x64_i32_fits(nth(3, ins)))):
+            return errs
+        else:
+            return cons(("invalid imul-rri32 operand at #" + str(idx)), errs)
     elif al_equal(__xar_case_k, 112):
         if (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) and
             al_truthy(xa_be_x64_chk_reg_p(nth(2, ins))) and
@@ -4183,7 +4217,7 @@ def xa_be_x64_up_dead_rbp_st_p(off, xs, fuel: int):
             (not al_num_eq(nth(2, x), 5)) and
             (not al_num_eq(nth(2, x), 4))):
             return xa_be_x64_up_dead_rbp_st_p(off, tail(xs), al_wrap((fuel - 1)))
-        elif al_truthy((lambda __xar_k: ((al_bool((not al_num_eq(nth(1, x), 4))) and al_bool((not al_num_eq(nth(1, x), 5)))) if al_equal(__xar_k, 1) or al_equal(__xar_k, 4) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 56) or al_equal(__xar_k, 70) or al_equal(__xar_k, 163) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) or al_equal(__xar_k, 37) or al_equal(__xar_k, 61) or al_equal(__xar_k, 62) or al_equal(__xar_k, 69) or al_equal(__xar_k, 77) or al_equal(__xar_k, 78) or al_equal(__xar_k, 137) or al_equal(__xar_k, 138) or al_equal(__xar_k, 139) or al_equal(__xar_k, 141) or al_equal(__xar_k, 183) or al_equal(__xar_k, 189) or al_equal(__xar_k, 207) else ((
+        elif al_truthy((lambda __xar_k: ((al_bool((not al_num_eq(nth(1, x), 4))) and al_bool((not al_num_eq(nth(1, x), 5)))) if al_equal(__xar_k, 1) or al_equal(__xar_k, 4) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 56) or al_equal(__xar_k, 70) or al_equal(__xar_k, 163) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) or al_equal(__xar_k, 37) or al_equal(__xar_k, 61) or al_equal(__xar_k, 62) or al_equal(__xar_k, 69) or al_equal(__xar_k, 77) or al_equal(__xar_k, 78) or al_equal(__xar_k, 137) or al_equal(__xar_k, 138) or al_equal(__xar_k, 139) or al_equal(__xar_k, 141) or al_equal(__xar_k, 183) or al_equal(__xar_k, 189) or al_equal(__xar_k, 207) or al_equal(__xar_k, 266) or al_equal(__xar_k, 279) or al_equal(__xar_k, 280) or al_equal(__xar_k, 281) else ((
             al_bool((not al_num_eq(nth(1, x), 4))) and
             (
                 al_bool((not al_num_eq(nth(1, x), 5))) and
@@ -4258,7 +4292,7 @@ def xa_be_x64_up_safe_def(ins, op):
     __xar_case_k = op
     if al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 263) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 150):
         return -1
-    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261):
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 261) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 279) or al_equal(__xar_case_k, 280) or al_equal(__xar_case_k, 281):
         d = nth(1, ins)
         if al_num_eq(d, 5):
             return -2

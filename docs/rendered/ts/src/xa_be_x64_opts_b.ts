@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1173,6 +1173,9 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 266n:
     case 271n:
     case 272n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return al_wrap((1n << (nth(1n, ins) & 63n)));
     }
@@ -1535,6 +1538,8 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case 143n:
     case 245n:
     case 261n:
+    case 279n:
+    case 281n:
     {
       return [op, xaAirRaChkCls(nth(1n, ins), remapM), xaAirRaChkCls(nth(2n, ins), remapM), nth(3n, ins)];
     }
@@ -1549,8 +1554,9 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
       return [op, xaAirRaChkCls(nth(1n, ins), remapM), nth(2n, ins), xaAirRaChkCls(nth(3n, ins), remapM)];
     }
     case 142n:
+    case 280n:
     {
-      return [142n, xaAirRaChkCls(nth(1n, ins), remapM), nth(2n, ins), nth(3n, ins)];
+      return [op, xaAirRaChkCls(nth(1n, ins), remapM), nth(2n, ins), nth(3n, ins)];
     }
     case 76n:
     {
@@ -2053,6 +2059,7 @@ export function xaBeX64SwPureInfo(ins: unknown, allowGsiP: unknown): unknown {
     case 207n:
     case 141n:
     case 266n:
+    case 280n:
     {
       const b = al_wrap((1n << (nth(1n, ins) & 63n)));
       return cons(b, b);
@@ -2062,6 +2069,7 @@ export function xaBeX64SwPureInfo(ins: unknown, allowGsiP: unknown): unknown {
     case 25n:
     case 26n:
     case 37n:
+    case 279n:
     {
       const db = al_wrap((1n << (nth(1n, ins) & 63n)));
       return cons((db | al_wrap((1n << (nth(2n, ins) & 63n)))), db);
@@ -2083,6 +2091,7 @@ export function xaBeX64SwPureInfo(ins: unknown, allowGsiP: unknown): unknown {
     case 78n:
     case 189n:
     case 139n:
+    case 281n:
     {
       return cons(al_wrap((1n << (nth(2n, ins) & 63n))), al_wrap((1n << (nth(1n, ins) & 63n))));
     }
@@ -4069,6 +4078,7 @@ export function xaBeX64CcwInsGprMask(ins: unknown): unknown {
     case 207n:
     case 141n:
     case 266n:
+    case 280n:
     {
       return al_wrap((1n << (nth(1n, ins) & 63n)));
     }
@@ -4099,6 +4109,8 @@ export function xaBeX64CcwInsGprMask(ins: unknown): unknown {
     case 189n:
     case 139n:
     case 163n:
+    case 279n:
+    case 281n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
@@ -5125,6 +5137,7 @@ function xaBeX64CrfAnySpbpP(args: unknown, op: unknown, p: unknown): unknown {
             case 142n:
             case 183n:
             case 266n:
+            case 280n:
             {
               return al_bool((p === 1n));
             }
@@ -5164,6 +5177,8 @@ function xaBeX64CrfAnySpbpP(args: unknown, op: unknown, p: unknown): unknown {
               return (al_bool((p === 2n)) || al_bool((p === 3n)));
             }
             case 77n:
+            case 279n:
+            case 281n:
             {
               return (al_bool((p === 1n)) || al_bool((p === 2n)));
             }
@@ -5320,6 +5335,7 @@ function xaBeX64CrfArgsCsMask(args: unknown, op: unknown, p: unknown, mask: unkn
         case 142n:
         case 183n:
         case 266n:
+        case 280n:
         {
           if ((p === 1n)) {
             return 1n;
@@ -5375,6 +5391,8 @@ function xaBeX64CrfArgsCsMask(args: unknown, op: unknown, p: unknown, mask: unkn
           }
         }
         case 77n:
+        case 279n:
+        case 281n:
         {
           if (((p === 1n) || (p === 2n))) {
             return 1n;
@@ -6507,6 +6525,125 @@ export function xaBeX64LfBuildPipe64(lh: unknown, lf: unknown, uIdx: unknown, pi
     const e3 = cons([5n, "ge", lDone], cons((al_eq(kind, sym("jl-r")) ? [22n, cnt, lim] : [10n, cnt, lim]), e2));
     const sc = cons([0n, lSc], xaAppendFast(xaBeX64AvxRetargetSc(origRev, lSc), [[0n, lDone]]));
     return cons(xaRevPrepend(e3, sc), cm1);
+  }
+}
+
+/** Fetch symbolic GPR value `r` from `reg-m` (defaulting to `(r <id>)`). */
+export function xaBeX64LrRg(regM: unknown, r: unknown): unknown {
+  if (regM.has(r)) {
+    return (regM.get(r) ?? null);
+  } else {
+    return [sym("r"), r];
+  }
+}
+
+/** Fetch symbolic frame-slot value `off` from `slot-m` (defaulting to `(s <off>)`). */
+export function xaBeX64LrSg(slotM: unknown, off: unknown): unknown {
+  if (slotM.has(off)) {
+    return (slotM.get(off) ?? null);
+  } else {
+    return [sym("s"), off];
+  }
+}
+
+/** Symbolically execute allowed prefix ops `xs` into `(list reg-m slot-m fl wslots)` for translation validation. */
+export function xaBeX64LrSymRun(xs: unknown, regM: unknown, slotM: unknown, fl: unknown, wsl: unknown): unknown {
+  if ((xs === null)) {
+    return [regM, slotM, fl, wsl];
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    switch (op) {
+      case 1n:
+      {
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), xaBeX64LrRg(regM, nth(2n, ins))), slotM, fl, wsl);
+      }
+      case 4n:
+      {
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), [sym("k"), nth(2n, ins)]), slotM, fl, wsl);
+      }
+      case 163n:
+      {
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), [sym("k"), 0n]), slotM, [sym("z")], wsl);
+      }
+      case 14n:
+      {
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), [14n, xaBeX64LrRg(regM, nth(2n, ins)), nth(3n, ins)]), slotM, fl, wsl);
+      }
+      case 10n:
+      case 13n:
+      {
+        return xaBeX64LrSymRun(tail(xs), regM, slotM, [op, xaBeX64LrRg(regM, nth(1n, ins)), nth(2n, ins)], wsl);
+      }
+      case 22n:
+      case 28n:
+      case 263n:
+      {
+        return xaBeX64LrSymRun(tail(xs), regM, slotM, [op, xaBeX64LrRg(regM, nth(1n, ins)), xaBeX64LrRg(regM, nth(2n, ins))], wsl);
+      }
+      case 11n:
+      case 12n:
+      case 31n:
+      case 32n:
+      case 33n:
+      case 34n:
+      case 35n:
+      case 36n:
+      case 183n:
+      case 266n:
+      case 280n:
+      {
+        const v = (
+          (op === 280n)
+            ? [280n, xaBeX64LrRg(regM, nth(1n, ins)), nth(2n, ins), nth(3n, ins)]
+            : [op, xaBeX64LrRg(regM, nth(1n, ins)), nth(2n, ins)]
+        );
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), v), slotM, ((((op === 34n) || (op === 35n) || (op === 36n) || (op === 183n)) &&
+          ((nth(2n, ins) & 63n) === 0n)) ? fl : ((op === 183n) ? [sym("f"), fl, v] : v)), wsl);
+      }
+      case 61n:
+      case 62n:
+      {
+        const v = [op, xaBeX64LrRg(regM, nth(1n, ins))];
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), v), slotM, ((op === 61n) ? v : fl), wsl);
+      }
+      case 23n:
+      case 24n:
+      case 25n:
+      case 26n:
+      case 27n:
+      case 37n:
+      case 279n:
+      {
+        const d = nth(1n, ins);
+        const s = nth(2n, ins);
+        const v = ((((op === 27n) || ((op === 279n) && (nth(3n, ins) === 4n))) && (d === s)) ? [sym("k"), 0n] : ((op === 279n) ? [279n, xaBeX64LrRg(regM, d), xaBeX64LrRg(regM, s), nth(3n, ins)] : [op, xaBeX64LrRg(regM, d), xaBeX64LrRg(regM, s)]));
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, d, v), slotM, v, wsl);
+      }
+      case 77n:
+      case 281n:
+      {
+        const v = [op, xaBeX64LrRg(regM, nth(2n, ins)), nth(3n, ins)];
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), v), slotM, v, wsl);
+      }
+      case 148n:
+      {
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), [148n, xaBeX64LrRg(regM, nth(2n, ins)), xaBeX64LrRg(regM, nth(3n, ins)), nth(4n, ins), nth(5n, ins)]), slotM, fl, wsl);
+      }
+      case 2n:
+      {
+        return xaBeX64LrSymRun(tail(xs), mapPut(regM, nth(1n, ins), xaBeX64LrSg(slotM, nth(3n, ins))), slotM, fl, wsl);
+      }
+      case 3n:
+      {
+        const off = nth(2n, ins);
+        return xaBeX64LrSymRun(tail(xs), regM, mapPut(slotM, off, xaBeX64LrRg(regM, nth(3n, ins))), fl, mapPut(wsl, off, true));
+      }
+      default:
+      {
+        return null;
+      }
+    }
   }
 }
 

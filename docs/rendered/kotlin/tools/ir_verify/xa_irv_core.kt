@@ -2525,11 +2525,37 @@ private fun xavCheckInstOperandsB(ins: Any?, fnName: String, idx: Long, op: Any?
                 return fnName + "@" + idx.toString() + ": invalid cmovcc operand"
             }
         }
-        77L -> {
+        77L, 281L -> {
             if (alen == 4L && xavRegOkP(nth(1L, ins)) && xavRegOkP(nth(2L, ins)) && xavI32OkP(nth(3L, ins))) {
                 return null
             } else {
                 return fnName + "@" + idx.toString() + ": invalid imul-rri operand"
+            }
+        }
+        279L -> {
+            if (alen == 4L &&
+                xavRegOkP(nth(1L, ins)) &&
+                xavRegOkP(nth(2L, ins)) &&
+                (fixnump(nth(3L, ins))) != null &&
+                nth(3L, ins) >= 0L &&
+                nth(3L, ins) <= 5L) {
+                return null
+            } else {
+                return fnName + "@" + idx.toString() + ": invalid alu32-rr operand in op 279"
+            }
+        }
+        280L -> {
+            if (alen == 4L &&
+                xavRegOkP(nth(1L, ins)) &&
+                (fixnump(nth(2L, ins))) != null &&
+                nth(2L, ins) >= 1L &&
+                nth(2L, ins) <= 31L &&
+                (fixnump(nth(3L, ins))) != null &&
+                nth(3L, ins) >= 0L &&
+                nth(3L, ins) <= 2L) {
+                return null
+            } else {
+                return fnName + "@" + idx.toString() + ": invalid sh32-ri operand in op 280"
             }
         }
         108L, 109L, 110L, 113L, 123L, 124L, 125L, 129L, 130L, 131L -> {

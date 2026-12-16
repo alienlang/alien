@@ -3880,8 +3880,8 @@ def xa_air_opt_lh_loop_safe_p(bids, bm):
     else:
         return xa_air_opt_lh_loop_safe_p(tail(bids), bm)
 
-# Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
-# (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+# Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+# (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
 # local
 def xa_air_opt_lh_op_ok_p(op, allow_and):
     return (
@@ -3899,7 +3899,11 @@ def xa_air_opt_lh_op_ok_p(op, allow_and):
                     else (
                         True
                         if al_equal(op, "l.sub")
-                        else (True if al_equal(op, "l.xor") else (al_equal(op, "l.and") if al_truthy(allow_and) else None))
+                        else (
+                            True
+                            if al_equal(op, "l.xor")
+                            else ((al_equal(op, "l.and") or al_equal(op, "l.or")) if al_truthy(allow_and) else None)
+                        )
                     )
                 )
             )
@@ -3911,25 +3915,27 @@ def xa_air_opt_lh_op_ok_p(op, allow_and):
 def xa_air_opt_lh_imm_info(op, args, allow_and):
     if (not (pairp(args) and pairp(tail(args)))):
         return None
-    else:
-        if (al_equal(op, "l.shr") and al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i"))):
-            c = xa_air_v_op_arg1(nth(0, args))
-            if (numberp(c) and (not f64p(c)) and (not al_truthy(xa_air_opt_kb_imm32_p(c)))):
-                return cons(0, c)
-            else:
-                return None
-        elif (al_truthy(xa_air_opt_lh_op_ok_p(op, allow_and)) and
-            (not (al_equal(op, "l.add") and al_equal(nth(1, args), [sym("imm-i"), 0]))) and
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))):
-            c = xa_air_v_op_arg1(nth(1, args))
-            if (numberp(c) and (not f64p(c)) and (not al_truthy(xa_air_opt_kb_imm32_p(c)))):
-                return cons(1, c)
-            else:
-                return None
+    elif (al_equal(op, "l.shr") and al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i"))):
+        c = xa_air_v_op_arg1(nth(0, args))
+        if (numberp(c) and (not f64p(c)) and (not al_truthy(xa_air_opt_kb_imm32_p(c)))):
+            return cons(0, c)
         else:
             return None
+    elif (al_truthy(xa_air_opt_lh_op_ok_p(op, allow_and)) and
+        (not (al_equal(op, "l.add") and al_equal(nth(1, args), [sym("imm-i"), 0]))) and
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))):
+        c = xa_air_v_op_arg1(nth(1, args))
+        if (numberp(c) and
+            (not f64p(c)) and
+            (not al_truthy(xa_air_opt_kb_imm32_p(c))) and
+            (not (al_equal(op, "l.and") and al_equal(c, 4294967295)))):
+            return cons(1, c)
+        else:
+            return None
+    else:
+        return None
 
-# Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
+# Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask).
 # local
 def xa_air_opt_lh_count_insts(insts: list[Any], i: int, n: int, allow_and, cnt_m, ks):
     if (i >= n):
@@ -3945,7 +3951,7 @@ def xa_air_opt_lh_count_insts(insts: list[Any], i: int, n: int, allow_and, cnt_m
         )
         if (not (info is None)):
             c = tail(info)
-            w = (12 if (al_equal(op, "l.umulh") or al_equal(op, "l.mulh") or al_equal(op, "l.mul")) else (8 if al_equal(op, "l.shr") else (1 if al_equal(op, "l.and") else 4)))
+            w = (12 if (al_equal(op, "l.umulh") or al_equal(op, "l.mulh") or al_equal(op, "l.mul")) else (8 if al_equal(op, "l.shr") else (2 if (al_equal(op, "l.and") or al_equal(op, "l.or")) else 4)))
             prev = (cnt_m.get(c) if (c in cnt_m) else 0)
             nks = (cons(c, ks) if al_num_eq(prev, 0) else ks)
             return xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, allow_and, map_put(cnt_m, c, al_wrap((prev + w))), nks)

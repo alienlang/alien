@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_entry_c_struct/3, xct_span_entry_p/1, xct_parse_span_cap/3, xct_span_ovr_ok_p/2, xct_span_bind_err/4, xct_and_raw/3, xct_data_unattr/1, xcb_gptr_av/1, xct_hconst_str_p/2, xct_entry_args_zc/7, xct_precompute_rec_fns/2, xcb_precompute_rec_fns/2, xcb_mir_air_tag/1, xcb_gen_mir_lbl_p/1, xcb_exact_lbl_ok_p/2, xcb_mir_air_fn/5, xcb_mir_bind_prio/5, xcb_resolve_mir_lbl/5, xcb_pick_mir_lbl/8, xcb_mir_pos_order_ok_p/3, xcb_mir_all_untagged_in_fns_p/2, xcb_mir_has_untagged_gen_p/1, xcb_mir_put_name/6, xct_fn_rec_p/2, xct_alloca_rec_p/2, xct_rec_mark/2, xct_eval_alloca/3, xct_rt_hw_leaf_kind_p/1, xct_alloca_access_check/9, xct_di_inter/2, xct_di_union/2, xct_di_only/1, xct_refine_u_facts/4, xct_ret_diz_facts/2, xct_resolve_diz_au/3, xct_apply_call_sum/3, xct_fld_load_di/5, xct_po_join/2, xct_po_sum/2, xct_po_add/2, xct_po_addsub/3, xct_di_ser/1, xcb_di/1, xcb_diz/1, xcb_set_di/2, xcb_join_diz/2, xcb_mark_di/5, xcb_di_drop_pfx/2, xcb_regs_drop_di_pfx/2, xcb_record_au_di/5, xcb_call_loc0/7, xcb_a64_lr_reg_p/1, xcb_a64_mark_lr_slot/1, xcb_a64_lr_saved_p/3, xcb_restore_a64_lr/5, xct_zc_rawbuf_ptr_p/2, xcb_zc_ffi_disjoint_p/3, xcb_mnames_has_val_p/2, xcb_apply_diz/3, xct_eval_vload/3, xct_eval_vstore/2, xct_rt_ext_probe_apply/4, xct_eval_ext_raw/3, xct_zc_buf_alloca_err/5, xct_rt_zc_aead_hw/5, xct_rt_zc_shani/4, xct_rt_cc_stream/6, xct_rt_zc_cc_hw/5, xct_rt_zc_ffi/4, xcb_rt_extra_arg_n/2, xcb_rt_load_extra/6, xcb_build_alloca_map/4, xcb_try_alloca_mat/3, xcb_alloca_access_check/9, xcb_alloca_all_ids/2, xcb_any_stack_sec_p/1, xcb_alloca_spill_err/3, xcb_step_zc_ops/4, xcb_rt_ext_call/5]).
+-export([xct_entry_c_struct/3, xct_span_entry_p/1, xct_parse_span_cap/3, xct_span_ovr_ok_p/2, xct_span_bind_err/4, xct_and_raw/3, xct_data_unattr/1, xcb_gptr_av/1, xct_hconst_str_p/2, xct_entry_args_zc/7, xct_precompute_rec_fns/2, xcb_precompute_rec_fns/2, xcb_mir_air_tag/1, xcb_gen_mir_lbl_p/1, xcb_exact_lbl_ok_p/2, xcb_mir_air_fn/5, xcb_mir_bind_prio/5, xcb_resolve_mir_lbl/5, xcb_pick_mir_lbl/8, xcb_mir_pos_order_ok_p/3, xcb_mir_all_untagged_in_fns_p/2, xcb_mir_has_untagged_gen_p/1, xcb_mir_put_name/6, xct_fn_rec_p/2, xct_alloca_rec_p/2, xct_rec_mark/2, xct_eval_alloca/3, xct_rt_hw_leaf_kind_p/1, xct_alloca_access_check/9, xct_di_inter/2, xct_di_union/2, xct_di_only/1, xct_refine_u_facts/4, xct_ret_diz_facts/2, xct_resolve_diz_au/3, xct_apply_call_sum/3, xct_fld_load_di/5, xct_po_join/2, xct_po_sum/2, xct_po_add/2, xct_po_addsub/3, xct_di_ser/1, xcb_di/1, xcb_diz/1, xcb_set_di/2, xcb_join_diz/2, xcb_mark_di/5, xcb_di_drop_pfx/2, xcb_regs_drop_di_pfx/2, xcb_record_au_di/5, xcb_call_loc0/7, xcb_a64_lr_reg_p/1, xcb_a64_mark_lr_slot/1, xcb_a64_lr_saved_p/3, xcb_restore_a64_lr/5, xct_zc_rawbuf_ptr_p/2, xcb_zc_ffi_disjoint_p/3, xcb_mnames_has_val_p/2, xcb_apply_diz/3, xct_eval_vload/3, xct_eval_vstore/2, xct_rt_ext_probe_apply/4, xct_eval_ext_raw/3, xct_zc_buf_alloca_err/5, xct_rt_zc_aead_hw/5, xct_rt_zc_shani/4, xct_rt_cc_stream/6, xct_rt_zc_cc_hw/5, xct_rt_zc_ffi/4, xcb_rt_extra_arg_n/2, xcb_rt_load_extra/6, xcb_build_alloca_map/4, xcb_try_alloca_mat/3, xcb_alloca_access_check/9, xcb_alloca_all_ids/2, xcb_any_stack_sec_p/1, xcb_alloca_spill_err/3, xcb_step_zc_ops/4, xcb_rt_ext_call/5, xcb_flags_fu/1, xcb_fu_join/2, xcb_cl_known/1, xcb_flag_taint/2, xcb_decide_ext/3, xcb_flag_use_taint/3, xcb_step_bt/4, xcb_step_shift_cl_impl/4, xcb_step/4, xcb_step_alu32/4, xcb_alu32_selftest_ok_p/0]).
 
 %% Build a field-tracked raw C-ABI struct/array region at byte offsets 0, 8, 16, ... (untagged pointer, po = 0).
 %% Undeclared offsets read as secret fail-closed (`ms = t, cs = t`). Returns `(values c ptr-av)`.
@@ -1611,7 +1611,11 @@ xcb_leaf_written_gprs(Insts, A64P, W) ->
                                             (Op =:= 35) orelse
                                             (Op =:= 36) orelse
                                             (Op =:= 148) orelse
-                                            (Op =:= 163)) andalso
+                                            (Op =:= 163) orelse
+                                            (Op =:= 266) orelse
+                                            (Op =:= 279) orelse
+                                            (Op =:= 280) orelse
+                                            (Op =:= 281)) andalso
                                         is_number(al_nth(1, Ins))) of
                                         true -> xcb_leaf_written_gprs(al_cdr(Insts), nil, al_put(W, al_nth(1, Ins), true));
                                         false -> [nil]
@@ -3864,6 +3868,831 @@ xcb_rt_ext_call(C, St, Name, Idx, A64P) ->
             {values, C2, xcb_drop_sv(xcb_kill_below_sp(xcb_set_flags(xcb_set(St2, 0, R), true, nil), xcb_sp(St2)))}
         end
     end.
+
+%% Extract 10-bit Level B flag status word from slot 4 of `fl` (bits 0..5 = SDM definedness `fu`,
+%% bits 6..9 = 4-bit per-flag secret taint `ft` for CF/ZF/OF/SF+PF); defaults to `(if (at fl 0) 960 0)`.
+% -spec xcb_flags_fu(any()) -> integer().
+xcb_flags_fu(Fl) ->
+    case ((is_tuple(Fl) andalso element(1, Fl) =:= al_vec) andalso
+        (al_len(Fl) > 4) andalso
+        al_truthy(fixnump(al_at(Fl, 4)))) of
+        true -> al_at(Fl, 4);
+        false -> case al_truthy(al_at(Fl, 0)) of
+            true -> 960;
+            false -> 0
+        end
+    end.
+
+%% 4-bit EFLAGS read mask for canonical x86-64 condition code `cc` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF).
+% local
+% -spec xcb_cc_mask(string()) -> integer().
+xcb_cc_mask(Cc) ->
+    case ((Cc =:= "b") orelse (Cc =:= "ae")) of
+        true -> 1;
+        false -> case ((Cc =:= "e") orelse (Cc =:= "ne")) of
+            true -> 2;
+            false -> case ((Cc =:= "be") orelse (Cc =:= "a")) of
+                true -> 3;
+                false -> case ((Cc =:= "o") orelse (Cc =:= "no")) of
+                    true -> 4;
+                    false -> case ((Cc =:= "l") orelse (Cc =:= "ge")) of
+                        true -> 12;
+                        false -> case ((Cc =:= "le") orelse (Cc =:= "g")) of
+                            true -> 14;
+                            false -> 8
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Join two 10-bit Level B flag status words (bits 0..4 MAY-undef union, bit 5 MUST ZF_DEF intersects,
+%% bits 6..9 MAY-secret per-flag taint union).
+% -spec xcb_fu_join(integer(), integer()) -> integer().
+xcb_fu_join(A, B) ->
+    (((A bor B) band 991) bor ((A band B) band 32)).
+
+%% Low 6 bits (`cl & 63`) of `v` when all 6 low bits are statically known, else `-1` (survives `xct-join` of 1 and 65).
+% -spec xcb_cl_known(any()) -> integer().
+xcb_cl_known(V) ->
+    case (((xct_kz(V) bor xct_ko(V)) band 63) =:= 63) of
+        true -> (xct_ko(V) band 63);
+        false -> -1
+    end.
+
+%% Per-condition-code secret taint of Level B flags vector `fl` from bits 6..9 (`ft`) of slot 4.
+% -spec xcb_flag_taint(any(), string()) -> boolean().
+xcb_flag_taint(Fl, Cc) ->
+    (not (((xcb_flags_fu(Fl) bsr 6) band xcb_cc_mask(Cc)) =:= 0)).
+
+%% Extended flag-source decisions for `"no-ovf"` (CF=OF=0 on non-overflowing `imul-rri`) and `"bt"` (known CF bit).
+% -spec xcb_decide_ext(string(), string(), any()) -> integer().
+xcb_decide_ext(K, Cc, Src) ->
+    case (K =:= "no-ovf") of
+        true -> case ((Cc =:= "o") orelse (Cc =:= "b")) of
+            true -> 0;
+            false -> case ((Cc =:= "no") orelse (Cc =:= "ae")) of
+                true -> 1;
+                false -> -1
+            end
+        end;
+        false -> case ((K =:= "bt") andalso (al_nth(1, Src) >= 0)) of
+            true -> case (Cc =:= "b") of
+                true -> al_nth(1, Src);
+                false -> case (Cc =:= "ae") of
+                    true -> al_wrap((1 - al_nth(1, Src)));
+                    false -> -1
+                end
+            end;
+            false -> -1
+        end
+    end.
+
+%% Effective flag taint for `adc`/`sbb` (29/30) and `cmovcc`/`setcc` (76/140) from per-flag bits 6..9 (`ft`).
+% -spec xcb_flag_use_taint(any(), integer(), any()) -> boolean().
+xcb_flag_use_taint(Fl, Op, Ins) ->
+    case ((Op =:= 29) orelse (Op =:= 30)) of
+        true -> (not (((xcb_flags_fu(Fl) bsr 6) band 1) =:= 0));
+        false -> case (((Op =:= 76) orelse (Op =:= 140)) andalso
+            (xav_list_len(Ins) >= 2) andalso
+            is_list(al_nth(1, Ins))) of
+            true -> xcb_flag_taint(Fl, xcb_cc(al_nth(1, Ins)));
+            false -> al_at(Fl, 0)
+        end
+    end.
+
+%% Level B CT transfer for `bt r64, r64` (263): records optional known CF bit `(r2 & 63)` of `r1`; conservative
+%% per-flag CF/ZF taint and OF/SF/PF definedness are stepped by `xcb-step-ft` and `xcb-step-fu`.
+% -spec xcb_step_bt(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_step_bt(C, St, Ins, Idx) ->
+    case (not ((xav_list_len(Ins) =:= 3) andalso
+        al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
+        al_truthy(xav_reg_ok_p(al_nth(2, Ins))))) of
+        true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": invalid register in bt (fail closed)")), St, 3, nil};
+        false ->
+            A = xcb_reg(St, al_nth(1, Ins)),
+            B = xcb_reg(St, al_nth(2, Ins)),
+            CfS = case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
+            Bi = case al_truthy(CfS) of
+                true -> -1;
+                false -> xcb_cl_known(B)
+            end,
+            CfV = case (al_truthy(CfS) orelse (Bi < 0)) of
+                true -> -1;
+                false -> case (Bi < 16) of
+                    true -> case (not (((xct_ko(A) bsr (Bi band 63)) band 1) =:= 0)) of
+                        true -> 1;
+                        false -> case (not (((xct_kz(A) bsr (Bi band 63)) band 1) =:= 0)) of
+                            true -> 0;
+                            false -> -1
+                        end
+                    end;
+                    false -> case al_truthy(xct_hz(A)) of
+                        true -> 0;
+                        false -> -1
+                    end
+                end
+            end,
+            {values, C, xcb_set_flags(
+    St,
+    case CfS of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            al_at(xcb_flags(St), 0)
+    end,
+    case (CfV >= 0) of
+        true -> ["bt", CfV];
+        false -> nil
+    end
+), 0, nil}
+    end.
+
+%% Level B CT transfer for variable shifts by `cl` (57/58/67) using statically known low-6-bit count `cl & 63`
+%% (0 = no-op, 1..63 = constant shift; conservative per-flag taint and OF definedness step in `xcb-step-ft`/`fu`).
+% -spec xcb_step_shift_cl_impl(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_step_shift_cl_impl(C, St, Ins, Idx) ->
+    case (not ((xav_list_len(Ins) =:= 2) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))))) of
+        true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": invalid register in variable shift (fail closed)")), St, 3, nil};
+        false ->
+            Op = al_nth(0, Ins),
+            D = al_nth(1, Ins),
+            A = xcb_reg(St, D),
+            Cnt = xcb_reg(St, 1),
+            C1 = case al_truthy(xct_s(Cnt)) of
+                true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret variable shift count in cl"));
+                false -> C
+            end,
+            Sc = case al_truthy(xct_s(Cnt)) of
+                true -> -1;
+                false -> xcb_cl_known(Cnt)
+            end,
+            case (Sc =:= 0) of
+                true -> {values, C1, St, 0, nil};
+                false -> case (Sc > 0) of
+                    true -> R = case (Op =:= 57) of
+                        true -> xct_shl_k(A, Sc);
+                        false -> case (Op =:= 58) of
+                            true -> xct_shr_k(A, Sc, nil);
+                            false -> xct_shr_k(A, Sc, true)
+                        end
+                    end,
+                    St1 = xcb_set(St, D, R),
+                    {values, C1, xcb_set_flags(
+    St1,
+    xct_s(A),
+    case (Sc =:= 1) of
+        true -> xcb_arith_src(R);
+        false -> nil
+    end
+), 0, nil};
+                    false -> R0 = xct_data([A, Cnt]),
+                    R_1 = case ((Op =:= 67) andalso al_truthy(xct_fx(A))) of
+                        true -> al_put(R0, 4, true);
+                        false -> R0
+                    end,
+                    {values, C1, xcb_set_flags(
+    xcb_set(St, D, R_1),
+    case al_at(xcb_flags(St), 0) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xct_s(R_1)
+    end,
+    nil
+), 0, nil}
+                end
+            end
+    end.
+
+%% Step conservative 6-bit SDM EFLAGS definedness word `fu` (MAY-undef bits 0..4, MUST ZF_DEF bit 5) across modeled
+%% x86-64 MIR instructions (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf`, leaving CF MAY-undef on baseline x86-64;
+%% hardware-entropy opcodes 235/236 remain intentionally fail-closed in Level B CT).
+% local
+% -spec xcb_step_fu(any(), any(), integer()) -> integer().
+xcb_step_fu(Ins, St, Fu) ->
+    Op = case ((is_list(Ins) andalso Ins =/= []) andalso al_truthy(fixnump(al_car(Ins)))) of
+        true -> al_car(Ins);
+        false -> -1
+    end,
+    case ((Op =:= 9) orelse (Op =:= 59)) of
+        true -> 0;
+        false -> case (Op =:= 263) of
+            true -> case (not ((Fu band 32) =:= 0)) of
+                true -> 60;
+                false -> 30
+            end;
+            false -> case ((Op =:= 78) orelse (Op =:= 139) orelse (Op =:= 189)) of
+                true -> 45;
+                false -> case ((Op =:= 37) orelse
+                    (Op =:= 63) orelse
+                    (Op =:= 64) orelse
+                    (Op =:= 77) orelse
+                    (Op =:= 281) orelse
+                    ((Op =:= 279) andalso (xav_list_len(Ins) >= 4) andalso (al_nth(3, Ins) =:= 5))) of
+                    true -> 10;
+                    false -> case ((Op =:= 65) orelse (Op =:= 66) orelse (Op =:= 238)) of
+                        true -> 15;
+                        false -> case ((Op =:= 280) andalso (xav_list_len(Ins) >= 3)) of
+                            true -> case (al_nth(2, Ins) =:= 1) of
+                                true -> 32;
+                                false -> 36
+                            end;
+                            false -> case ((Op >= 34) andalso
+                                (Op =< 36) andalso
+                                (xav_list_len(Ins) >= 3) andalso
+                                al_truthy(fixnump(al_nth(2, Ins)))) of
+                                true -> Sc = (al_nth(2, Ins) band 63),
+                                case (Sc =:= 0) of
+                                    true -> Fu;
+                                    false -> case (Sc =:= 1) of
+                                        true -> 32;
+                                        false -> 36
+                                    end
+                                end;
+                                false -> case ((Op =:= 57) orelse (Op =:= 58) orelse (Op =:= 67)) of
+                                    true -> Cnt = xcb_reg(St, 1),
+                                    Sc_1 = case al_truthy(xct_s(Cnt)) of
+                                        true -> -1;
+                                        false -> xcb_cl_known(Cnt)
+                                    end,
+                                    case (Sc_1 =:= 0) of
+                                        true -> Fu;
+                                        false -> case (Sc_1 =:= 1) of
+                                            true -> 32;
+                                            false -> case (Sc_1 > 1) of
+                                                true -> 36;
+                                                false -> ((Fu band 47) bor 4)
+                                            end
+                                        end
+                                    end;
+                                    false -> case ((Op =:= 137) andalso (xav_list_len(Ins) >= 3) andalso al_truthy(fixnump(al_nth(2, Ins)))) of
+                                        true -> Sc_2 = (al_nth(2, Ins) band 31),
+                                        case (Sc_2 =:= 0) of
+                                            true -> Fu;
+                                            false -> case (Sc_2 =:= 1) of
+                                                true -> (Fu band 42);
+                                                false -> ((Fu band 42) bor 4)
+                                            end
+                                        end;
+                                        false -> case (((Op >= 10) andalso (Op =< 13)) orelse
+                                            ((Op >= 22) andalso (Op =< 33)) orelse
+                                            (Op =:= 61) orelse
+                                            (Op =:= 69) orelse
+                                            (Op =:= 91) orelse
+                                            (Op =:= 163) orelse
+                                            (Op =:= 190) orelse
+                                            (Op =:= 266) orelse
+                                            (Op =:= 279)) of
+                                            true -> 32;
+                                            false -> Fu
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Step conservative 4-bit MAY-secret per-flag taint `ft` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF) across modeled x86-64
+%% instruction `ins` (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf` so CF preserves incoming taint and taints on secret src).
+% local
+% -spec xcb_step_ft(any(), any(), any(), integer()) -> integer().
+xcb_step_ft(Ins, St, St1, Ft0) ->
+    Op = case ((is_list(Ins) andalso Ins =/= []) andalso al_truthy(fixnump(al_car(Ins)))) of
+        true -> al_car(Ins);
+        false -> -1
+    end,
+    case ((Op =:= 9) orelse (Op =:= 59)) of
+        true -> case al_truthy(al_at(xcb_flags(St1), 0)) of
+            true -> 15;
+            false -> 0
+        end;
+        false -> case (Op =:= 263) of
+            true -> (case (al_truthy(xct_s(xcb_reg(St, al_nth(1, Ins)))) orelse
+    al_truthy(xct_s(xcb_reg(St, al_nth(2, Ins))))) of
+    true -> 1;
+    false -> 0
+end bor (Ft0 band 14));
+            false -> case ((Op =:= 78) orelse (Op =:= 139)) of
+                true -> (case al_truthy(xct_s(xcb_reg(St, al_nth(2, Ins)))) of
+    true -> 2;
+    false -> 0
+end bor (Ft0 band 13));
+                false -> case (Op =:= 189) of
+                    true -> (case al_truthy(xct_s(xcb_reg(St, al_nth(2, Ins)))) of
+    true -> 3;
+    false -> 0
+end bor (Ft0 band 13));
+                    false -> case ((Op =:= 37) orelse
+                        ((Op =:= 279) andalso (xav_list_len(Ins) >= 4) andalso (al_nth(3, Ins) =:= 5))) of
+                        true -> (case (al_truthy(xct_s(xcb_reg(St, al_nth(1, Ins)))) orelse
+    al_truthy(xct_s(xcb_reg(St, al_nth(2, Ins))))) of
+    true -> 5;
+    false -> 0
+end bor (Ft0 band 10));
+                        false -> case ((Op =:= 63) orelse (Op =:= 64)) of
+                            true -> (case (al_truthy(xct_s(xcb_reg(St, 0))) orelse al_truthy(xct_s(xcb_reg(St, al_nth(1, Ins))))) of
+    true -> 5;
+    false -> 0
+end bor (Ft0 band 10));
+                            false -> case (Op =:= 77) of
+                                true -> A = xcb_reg(St, al_nth(2, Ins)),
+                                Imm = al_nth(3, Ins),
+                                NoOvf = case al_truthy(xct_fx(A)) of true -> ((Imm >= 0) andalso (Imm =< 8)); false -> nil end,
+                                (case ((not al_truthy(NoOvf)) andalso al_truthy(xct_s(A))) of
+    true -> 5;
+    false -> 0
+end bor (Ft0 band 10));
+                                false -> case (Op =:= 281) of
+                                    true -> (case al_truthy(xct_s(xcb_reg(St, al_nth(2, Ins)))) of
+    true -> 5;
+    false -> 0
+end bor (Ft0 band 10));
+                                    false -> case ((Op =:= 65) orelse (Op =:= 66) orelse (Op =:= 238)) of
+                                        true -> (Ft0 bor case (al_truthy(xct_s(xcb_reg(St, 0))) orelse
+    al_truthy(xct_s(xcb_reg(St, 2))) orelse
+    al_truthy(xct_s(xcb_reg(St, al_nth(1, Ins))))) of
+    true -> 15;
+    false -> 0
+end);
+                                        false -> case ((Op =:= 280) andalso (xav_list_len(Ins) >= 3)) of
+                                            true -> S = xct_s(xcb_reg(St, al_nth(1, Ins))),
+                                            case (al_nth(2, Ins) =:= 1) of
+                                                true ->
+                                                    case al_truthy(S) of
+                                                        true -> 15;
+                                                        false -> 0
+                                                    end;
+                                                false ->
+                                                    (case al_truthy(S) of
+    true -> 11;
+    false -> 0
+end bor (Ft0 band 4))
+                                            end;
+                                            false -> case ((Op >= 34) andalso
+                                                (Op =< 36) andalso
+                                                (xav_list_len(Ins) >= 3) andalso
+                                                al_truthy(fixnump(al_nth(2, Ins)))) of
+                                                true -> Sc = (al_nth(2, Ins) band 63),
+                                                S_1 = xct_s(xcb_reg(St, al_nth(1, Ins))),
+                                                case (Sc =:= 0) of
+                                                    true -> Ft0;
+                                                    false -> case (Sc =:= 1) of
+                                                        true -> case al_truthy(S_1) of
+                                                            true -> 15;
+                                                            false -> 0
+                                                        end;
+                                                        false -> (case al_truthy(S_1) of
+    true -> 11;
+    false -> 0
+end bor (Ft0 band 4))
+                                                    end
+                                                end;
+                                                false -> case ((Op =:= 57) orelse (Op =:= 58) orelse (Op =:= 67)) of
+                                                    true -> Cnt = xcb_reg(St, 1),
+                                                    S_2 = xct_s(xcb_reg(St, al_nth(1, Ins))),
+                                                    Sc_1 = case al_truthy(xct_s(Cnt)) of
+                                                        true -> -1;
+                                                        false -> xcb_cl_known(Cnt)
+                                                    end,
+                                                    case (Sc_1 =:= 0) of
+                                                        true -> Ft0;
+                                                        false -> case (Sc_1 =:= 1) of
+                                                            true -> case al_truthy(S_2) of
+                                                                true -> 15;
+                                                                false -> 0
+                                                            end;
+                                                            false -> case (Sc_1 > 1) of
+                                                                true -> (case al_truthy(S_2) of
+    true -> 11;
+    false -> 0
+end bor (Ft0 band 4));
+                                                                false -> (Ft0 bor case (al_truthy(S_2) orelse al_truthy(xct_s(Cnt))) of
+    true -> 15;
+    false -> 0
+end)
+                                                            end
+                                                        end
+                                                    end;
+                                                    false -> case ((Op =:= 137) andalso (xav_list_len(Ins) >= 3) andalso al_truthy(fixnump(al_nth(2, Ins)))) of
+                                                        true -> Sc_2 = (al_nth(2, Ins) band 31),
+                                                        S_3 = xct_s(xcb_reg(St, al_nth(1, Ins))),
+                                                        case (Sc_2 =:= 0) of
+                                                            true -> Ft0;
+                                                            false -> case (Sc_2 =:= 1) of
+                                                                true -> (case al_truthy(S_3) of
+    true -> 5;
+    false -> 0
+end bor (Ft0 band 10));
+                                                                false -> (case al_truthy(S_3) of
+    true -> 1;
+    false -> 0
+end bor (Ft0 band 14))
+                                                            end
+                                                        end;
+                                                        false -> case (((Op >= 10) andalso (Op =< 13)) orelse
+                                                            ((Op >= 22) andalso (Op =< 33)) orelse
+                                                            (Op =:= 61) orelse
+                                                            (Op =:= 69) orelse
+                                                            (Op =:= 91) orelse
+                                                            (Op =:= 163) orelse
+                                                            (Op =:= 190) orelse
+                                                            (Op =:= 266) orelse
+                                                            (Op =:= 279)) of
+                                                            true -> case al_truthy(al_at(xcb_flags(St1), 0)) of
+                                                                true -> 15;
+                                                                false -> 0
+                                                            end;
+                                                            false -> Ft0
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Return `c` with a Level B violation if `ins` reads any flag marked undefined in pre-state `fu`.
+% local
+% -spec xcb_check_fu_read(xai_cfg_map(), integer(), any(), integer()) -> xai_cfg_map().
+xcb_check_fu_read(C, Fu, Ins, Idx) ->
+    Op = case ((is_list(Ins) andalso Ins =/= []) andalso al_truthy(fixnump(al_car(Ins)))) of
+        true -> al_car(Ins);
+        false -> -1
+    end,
+    U = (Fu band 15),
+    case (U =:= 0) of
+        true -> C;
+        false -> case (((Op =:= 29) orelse (Op =:= 30)) andalso (not ((U band 1) =:= 0))) of
+            true -> xct_viol(
+                C,
+                (xcb_where(C, Idx) ++ ": opcode " ++ case (Op =:= 29) of
+                    true -> "adc";
+                    false -> "sbb"
+                end ++ " reads undefined CF after partial flag writer")
+            );
+            false -> case (((Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 76) orelse (Op =:= 140)) andalso
+                (xav_list_len(Ins) >= 2) andalso
+                is_list(al_nth(1, Ins))) of
+                true -> case (not ((U band xcb_cc_mask(xcb_cc(al_nth(1, Ins)))) =:= 0)) of
+                    true ->
+                        xct_viol(
+                            C,
+                            (xcb_where(C, Idx) ++ ": condition code '" ++ al_str(al_nth(1, Ins)) ++ "' reads undefined flag after partial flag writer")
+                        );
+                    false -> C
+                end;
+                false -> C
+            end
+        end
+    end.
+
+%% Store updated 10-bit flag status word `w` (`fu` | `ft<<6`) into slot 4 of `st`'s flags vector and sync slot 0 `s`.
+% local
+% -spec xcb_with_fu(any(), integer()) -> any().
+xcb_with_fu(St, W) ->
+    Fl = al_at(St, 1),
+    S = (not ((W bsr 6) =:= 0)),
+    case ((al_len(Fl) > 4) andalso (al_at(Fl, 0) =:= S) andalso (al_at(Fl, 4) =:= W)) of
+        true -> St;
+        false ->
+            al_vec([
+                al_at(St, 0),
+                al_vec([S, al_at(Fl, 1), al_at(Fl, 2), xcb_flags_k(Fl), W]),
+                al_at(St, 2),
+                al_at(St, 3)
+            ])
+    end.
+
+%% Level B x86-64 step wrapper enforcing conservative EFLAGS MAY-undefined and MAY-secret per-flag tracking (with a MUST ZF_DEF witness).
+% -spec xcb_step(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_step(C, St, Ins, Idx) ->
+    W0 = xcb_flags_fu(xcb_flags(St)),
+    Fu0 = (W0 band 63),
+    Ft0 = (W0 bsr 6),
+    {values, C1, St1, Ctl, Tgt} = xcb_step_x64(C, St, Ins, Idx),
+    {values, xcb_check_fu_read(C1, Fu0, Ins, Idx), case (Ctl =:= 3) of
+    true -> St1;
+    false -> xcb_with_fu(St1, (xcb_step_fu(Ins, St, Fu0) bor al_wrap((xcb_step_ft(Ins, St, St1, Ft0) bsl 6))))
+end, Ctl, Tgt}.
+
+%% Level B CT transfer for 32-bit zero-extending ALU/shift opcodes 279 (`alu32-rr`) and 280 (`sh32-ri`, with true
+%% 32-bit bit-31 sign-extension semantics for `sarl` `k=2` so `uub` never under-approximates sign-extended results).
+% -spec xcb_step_alu32(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_step_alu32(C, St, Ins, Idx) ->
+    Op = al_car(Ins),
+    Al = xav_list_len(Ins),
+    case (Op =:= 279) of
+        true -> case (not ((Al =:= 4) andalso
+            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
+            al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso
+            al_truthy(fixnump(al_nth(3, Ins))) andalso
+            (al_nth(3, Ins) >= 0) andalso
+            (al_nth(3, Ins) =< 5))) of
+            true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": invalid alu32-rr operand (fail closed)")), St, 3, nil};
+            false ->
+                D = al_nth(1, Ins),
+                S = al_nth(2, Ins),
+                K = al_nth(3, Ins),
+                M32 = xct_const(4294967295),
+                A = xct_and(xcb_reg(St, D), M32),
+                B = xct_and(xcb_reg(St, S), M32),
+                Op64 = case K of
+                    0 -> 23;
+                    1 -> 24;
+                    2 -> 25;
+                    3 -> 26;
+                    4 -> 27;
+                    _ -> 37
+                end,
+                case ((D =:= S) andalso ((K =:= 1) orelse (K =:= 4))) of
+                    true -> {values, C, xcb_set_flags(xcb_set_vn(St, D, xct_const(0), xcb_fresh(Idx)), nil, ["eq"]), 0, nil};
+                    false ->
+                        {values, R0, _Src} = xcb_alu(Op64, A, B, nil),
+                        PubOp = ((not al_truthy(xct_s(A))) andalso (not al_truthy(xct_s(B)))),
+                        Fs = case (K =:= 5) of
+                            true ->
+                                case al_at(xcb_flags(St), 0) of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        (not al_truthy(PubOp))
+                                end;
+                            false -> (not al_truthy(PubOp))
+                        end,
+                        {values, C, xcb_set_flags(xcb_set_vn(St, D, xct_and(R0, M32), xcb_fresh(Idx)), Fs, nil), 0, nil}
+                end
+        end;
+        false -> case (not ((Al =:= 4) andalso
+            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
+            al_truthy(fixnump(al_nth(2, Ins))) andalso
+            (al_nth(2, Ins) >= 1) andalso
+            (al_nth(2, Ins) =< 31) andalso
+            al_truthy(fixnump(al_nth(3, Ins))) andalso
+            (al_nth(3, Ins) >= 0) andalso
+            (al_nth(3, Ins) =< 2))) of
+            true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": invalid sh32-ri operand (fail closed)")), St, 3, nil};
+            false -> D_1 = al_nth(1, Ins),
+            Imm = al_nth(2, Ins),
+            K_1 = al_nth(3, Ins),
+            M32_1 = xct_const(4294967295),
+            A_1 = xcb_reg(St, D_1),
+            A32 = xct_and(A_1, M32_1),
+            R = case (K_1 =:= 0) of
+                true -> xct_and(xct_shl_k(A32, Imm), M32_1);
+                false -> case (K_1 =:= 1) of
+                    true -> xct_and(xct_shr_k(A32, Imm, nil), M32_1);
+                    false -> Ua = case (al_truthy(xct_nn(A32)) andalso al_truthy(xct_scalar_p(A32))) of
+                        true -> xct_uub_of(A32);
+                        false -> nil
+                    end,
+                    case (al_truthy(xct_hz(A_1)) orelse (is_number(Ua) andalso (Ua =< 2147483648))) of
+                        true -> xct_and(xct_shr_k(A32, Imm, nil), M32_1);
+                        false ->
+                            xct_with_nn(
+                                xct_mk(
+                                    xct_s(A_1),
+                                    case (Imm < 16) of
+                                        true -> (xct_kz(A_1) bsr (Imm band 63));
+                                        false -> 0
+                                    end,
+                                    case (Imm < 16) of
+                                        true -> (xct_ko(A_1) bsr (Imm band 63));
+                                        false -> 0
+                                    end,
+                                    nil,
+                                    true,
+                                    xct_mem_rs(A_1),
+                                    nil
+                                )
+                            )
+                    end
+                end
+            end,
+            {values, C, xcb_set_flags(xcb_set_vn(St, D_1, R, xcb_fresh(Idx)), xct_s(A_1), nil), 0, nil}
+        end
+    end.
+
+%% Direct CT unit checks for opcode 280 `sarl`, Level B undefined-OF rejection vs defined-ZF acceptance after `sh32-ri 2`,
+%% opcode 279/281 public CF/OF after secret flags, and opcode 279 distinct-source `vn` + `r0 == 0` conditional `diz` preservation.
+% -spec xcb_alu32_selftest_ok_p() -> boolean().
+xcb_alu32_selftest_ok_p() ->
+    C0 = al_put(al_put(al_put(al_put(al_put(al_put(al_put(al_put(xcb_arch_ctx(xct_new_ctx(nil), "x64"), "check", true), "fn", "xfn_a32"), "fnname", "xfn_a32"), "iv", al_vec([])), "lmap", al_put(#{}, ".L1", 10)), "mfns", #{}), "states", #{}), "leq", #{}),
+    St0 = xcb_entry_state(nil, nil),
+    StSec = xcb_set(xcb_set(St0, 0, xct_const(100)), 1, xct_mk(true, 0, 0, nil, nil, nil, nil)),
+    StSrc = xcb_set_vn(xcb_set(St0, 0, xct_const(5)), 1, xct_const(-5), 77),
+    StDiz0 = xcb_set_vn(St0, 0, xct_mk(nil, 0, 0, nil, nil, nil, nil), 88),
+    StDiz = al_vec([
+        al_put(al_at(StDiz0, 0), "diz", al_put(#{}, "slot0", true)),
+        al_at(StDiz0, 1),
+        al_at(StDiz0, 2),
+        al_at(StDiz0, 3)
+    ]),
+    StSf = xcb_set_flags(xcb_set(xcb_set(St0, 0, xct_const(42)), 1, xct_const(7)), true, nil),
+    {values, C1, S1, _F1, _T1} = xcb_step(C0, St0, [4, 0, 2147483648], 0),
+    {values, C2, S2, _F2, _T2} = xcb_step(C1, S1, [280, 0, 15, 2], 1),
+    {values, C3, S3, _F3, _T3} = xcb_step(C0, St0, [4, 0, 1000], 2),
+    {values, C4, S4, _F4, _T4} = xcb_step(C3, S3, [280, 0, 2, 2], 3),
+    {values, C5, S5, _F5, _T5} = xcb_step(C0, StSec, [280, 1, 3, 1], 4),
+    {values, C6, S6, _F6, _T6} = xcb_step(C0, StSec, [279, 0, 1, 0], 5),
+    {values, C7, S7, _F7, _T7} = xcb_step(C0, StSrc, [279, 0, 1, 0], 6),
+    {values, C8, S8, _F8, _T8} = xcb_step(C0, StDiz, [279, 1, 0, 0], 7),
+    {values, C9, S9, _F9, _T9} = xcb_step(C0, StSf, [280, 0, 2, 0], 8),
+    {values, C9o, _S9o, _F9o, _T9o} = xcb_step(C9, S9, [5, "o", ".L1"], 9),
+    {values, C9e, _S9e, _F9e, _T9e} = xcb_step(C9, S9, [5, "e", ".L1"], 9),
+    {values, C10, S10, _F10, _T10} = xcb_step(C0, StSf, [279, 0, 1, 5], 10),
+    {values, C10b, _S10b, _F10b, _T10b} = xcb_step(C10, S10, [5, "b", ".L1"], 11),
+    {values, C11, S11, _F11, _T11} = xcb_step(C0, StSf, [281, 0, 1, 3], 12),
+    {values, C11b, _S11b, _F11b, _T11b} = xcb_step(C11, S11, [5, "b", ".L1"], 13),
+    Vneg = xcb_reg(S2, 0),
+    Vpos = xcb_reg(S4, 0),
+    Vs1 = xcb_reg(S5, 1),
+    Vd279 = xcb_reg(S6, 0),
+    Vs279 = xcb_reg(S7, 1),
+    Vd279p = xcb_reg(S7, 0),
+    case al_null(maps:get("viol", C2, nil)) of
+        true ->
+            case al_null(maps:get("viol", C4, nil)) of
+                true ->
+                    case al_null(maps:get("viol", C5, nil)) of
+                        true ->
+                            case al_null(maps:get("viol", C6, nil)) of
+                                true ->
+                                    case al_null(maps:get("viol", C7, nil)) of
+                                        true ->
+                                            case al_null(maps:get("viol", C8, nil)) of
+                                                true ->
+                                                    case al_pairp(maps:get("viol", C9o, nil)) of
+                                                        true ->
+                                                            case al_null(maps:get("viol", C9e, nil)) of
+                                                                true ->
+                                                                    case al_null(maps:get("viol", C10b, nil)) of
+                                                                        true ->
+                                                                            case al_null(maps:get("viol", C11b, nil)) of
+                                                                                true ->
+                                                                                    case al_truthy(xct_nn(Vneg)) of
+                                                                                        true ->
+                                                                                            case al_truthy(xct_fx(Vneg)) of
+                                                                                                true ->
+                                                                                                    case (al_null(xct_uub_of(Vneg)) orelse (xct_uub_of(Vneg) > 4294901760)) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xct_nn(Vpos)) of
+                                                                                                                true ->
+                                                                                                                    case is_number(xct_uub_of(Vpos)) of
+                                                                                                                        true ->
+                                                                                                                            case (xct_uub_of(Vpos) =< 251) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xct_s(Vs1)) of
+                                                                                                                                        true ->
+                                                                                                                                            case al_truthy(al_at(xcb_flags(S5), 0)) of
+                                                                                                                                                true ->
+                                                                                                                                                    case al_truthy(xct_s(Vd279)) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case al_truthy(al_at(xcb_flags(S6), 0)) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case (not al_truthy(xct_nn(Vs279))) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case (Vs279 =:= xcb_reg(StSrc, 1)) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case (xcb_vn(S7, 1) =:= 77) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            case (xcb_vn(S8, 0) =:= 88) of
+                                                                                                                                                                                                true ->
+                                                                                                                                                                                                    case (xcb_diz(S8) =:= xcb_diz(StDiz)) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            case (not al_truthy(xcb_flag_taint(xcb_flags(S9), "e"))) of
+                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                    case al_truthy(xcb_flag_taint(xcb_flags(S9), "o")) of
+                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                            case al_truthy(xct_nn(Vd279p)) of
+                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                    case al_truthy(xct_fx(Vd279p)) of
+                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                            xcb_bt_cl_selftest_ok_p(C0, St0, StSf);
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                            end;
+                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                    end;
+                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                            end;
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
+                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                            end;
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Direct CT unit checks for `bt` (263), CL shifts (0/1/1|65/unknown), `sh32; ror32 1`, mixed shift/imul join,
+%% `imul-rri` `no-ovf` / `imul-rr` (37) public CF, and 64-bit `shl ri` (34) defined ZF vs undefined OF parity.
+% local
+% -spec xcb_bt_cl_selftest_ok_p(xai_cfg_map(), any(), any()) -> boolean().
+xcb_bt_cl_selftest_ok_p(C0, St0, StSf) ->
+    Sec = xct_mk(true, 0, 0, nil, nil, nil, nil),
+    StSecF = xcb_with_fu(xcb_set(xcb_set(StSf, 0, xct_const(2)), 1, xct_const(1)), 992),
+    StPubF = xcb_with_fu(xcb_set_flags(xcb_set(xcb_set(St0, 0, Sec), 1, xct_const(1)), nil, nil), 32),
+    StCl0 = xcb_with_fu(xcb_set_flags(xcb_set(xcb_set(St0, 0, Sec), 1, xct_const(0)), nil, nil), 32),
+    StCl1 = xcb_set(xcb_set(StSf, 0, xct_const(8)), 1, xct_const(1)),
+    StCl65 = xcb_set(xcb_set(StSf, 0, xct_const(8)), 1, xct_const(65)),
+    StCljoin = xcb_join(StCl1, StCl65, 4),
+    {values, Cb1, Sb1, _Fb1, _Tb1} = xcb_step(C0, StSecF, [263, 0, 1], 0),
+    {values, Cb1e, _S1e, _F1e, _T1e} = xcb_step(Cb1, Sb1, [5, "e", ".L1"], 1),
+    {values, Cb1b, _S1b, _F1b, _T1b} = xcb_step(Cb1, Sb1, [5, "b", ".L1"], 1),
+    {values, Cb2, Sb2, _Fb2, _Tb2} = xcb_step(C0, StPubF, [263, 0, 1], 2),
+    {values, Cb2e, _S2e, _F2e, _T2e} = xcb_step(Cb2, Sb2, [5, "e", ".L1"], 3),
+    {values, Cb2b, _S2b, _F2b, _T2b} = xcb_step(Cb2, Sb2, [5, "b", ".L1"], 3),
+    {values, Cc0, Sc0, _Fc0, _Tc0} = xcb_step(C0, StCl0, [57, 0], 4),
+    {values, Cc0e, _Sc0e, _Fc0e, _Tc0e} = xcb_step(Cc0, Sc0, [5, "o", ".L1"], 5),
+    {values, Cc1, Sc1, _Fc1, _Tc1} = xcb_step(C0, StCljoin, [57, 0], 6),
+    {values, Cc1o, _Sc1o, _Fc1o, _Tc1o} = xcb_step(Cc1, Sc1, [5, "o", ".L1"], 7),
+    {values, Cm77, Sm77, _Fm77, _Tm77} = xcb_step(C0, xcb_set(StSf, 1, xct_const(31)), [77, 0, 1, 3], 8),
+    {values, Cm77b, _Sm77b, _Fm77b, _Tm77b} = xcb_step(Cm77, Sm77, [5, "b", ".L1"], 9),
+    {values, Cm37, Sm37, _Fm37, _Tm37} = xcb_step(C0, StSf, [37, 0, 1], 10),
+    {values, Cm37b, _Sm37b, _Fm37b, _Tm37b} = xcb_step(Cm37, Sm37, [5, "b", ".L1"], 11),
+    {values, Cs64, Ss64, _Fs64, _Ts64} = xcb_step(C0, StSf, [34, 0, 2], 12),
+    {values, Cs64e, _Ss64e, _Fs64e, _Ts64e} = xcb_step(Cs64, Ss64, [5, "e", ".L1"], 13),
+    {values, Cs64o, _Ss64o, _Fs64o, _Ts64o} = xcb_step(Cs64, Ss64, [5, "o", ".L1"], 13),
+    {values, Cr0, Sr0, _Fr0, _Tr0} = xcb_step(Cs64, Ss64, [137, 0, 1], 14),
+    {values, Cr0o, _Sr0o, _Fr0o, _Tr0o} = xcb_step(Cr0, Sr0, [5, "o", ".L1"], 15),
+    {values, Cr0e, _Sr0e, _Fr0e, _Tr0e} = xcb_step(Cr0, Sr0, [5, "e", ".L1"], 15),
+    Smix = xcb_join(Ss64, Sm37, 4),
+    {values, Cmxb, _Smxb, _Fmxb, _Tmxb} = xcb_step(C0, Smix, [5, "b", ".L1"], 16),
+    {values, Cmxe, _Smxe, _Fmxe, _Tmxe} = xcb_step(C0, Smix, [5, "e", ".L1"], 16),
+    {values, Ctz, Stz, _Ftz, _Ttz} = xcb_step(C0, StSecF, [189, 0, 1], 17),
+    {values, Ctzb, _Stzb, _Ftzb, _Ttzb} = xcb_step(Ctz, Stz, [5, "b", ".L1"], 18),
+    {values, Ctze, _Stze, _Ftze, _Ttze} = xcb_step(Ctz, Stz, [5, "e", ".L1"], 18),
+    (al_pairp(maps:get("viol", Cb1e, nil)) andalso
+        al_null(maps:get("viol", Cb1b, nil)) andalso
+        (xcb_decide("b", al_at(xcb_flags(Sb1), 1)) =:= 1) andalso
+        al_null(maps:get("viol", Cb2e, nil)) andalso
+        al_pairp(maps:get("viol", Cb2b, nil)) andalso
+        al_null(maps:get("viol", Cc0e, nil)) andalso
+        (xcb_cl_known(xcb_reg(StCljoin, 1)) =:= 1) andalso
+        al_null(maps:get("viol", Cc1o, nil)) andalso
+        al_null(maps:get("viol", Cm77b, nil)) andalso
+        al_null(maps:get("viol", Cm37b, nil)) andalso
+        al_null(maps:get("viol", Cs64e, nil)) andalso
+        al_pairp(maps:get("viol", Cs64o, nil)) andalso
+        al_null(maps:get("viol", Cr0o, nil)) andalso
+        al_null(maps:get("viol", Cr0e, nil)) andalso
+        al_null(maps:get("viol", Cmxb, nil)) andalso
+        al_pairp(maps:get("viol", Cmxe, nil)) andalso
+        al_pairp(maps:get("viol", Ctzb, nil)) andalso
+        al_null(maps:get("viol", Ctze, nil))).
 
 %% Alien semantics helpers
 

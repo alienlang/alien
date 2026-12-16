@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -871,9 +871,12 @@ function xaAirOptHEnrichConsumer(opstr, args, attrs, fm) {
         al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")) &&
         pairp(tail(args)))) {
         const rtn = al_str(xaAirVOpArg1(nth(0n, args)));
-        if ((al_equal(rtn, "rt_b_len") || al_equal(rtn, "rt_b_at"))) {
+        if ((al_equal(rtn, "rt_b_len") || al_equal(rtn, "rt_b_length") || al_equal(rtn, "rt_b_at"))) {
           const f1 = xaAirOptHOpFacts(nth(1n, args), fm);
-          const a1 = (al_truthy(xaAirOptHFactsSatisfyP(f1, "string")) ? xaAirOptAttrsSet(attrs, "k1", "string") : (al_truthy(xaAirOptHFactsSatisfyP(f1, "vec")) ? xaAirOptAttrsSet(attrs, "k1", "vec") : attrs));
+          const a1 = (al_truthy(xaAirOptHFactsSatisfyP(f1, "string")) ? xaAirOptAttrsSet(attrs, "k1", "string") : (al_truthy(xaAirOptHFactsSatisfyP(f1, "vec")) ? xaAirOptAttrsSet(attrs, "k1", "vec") : (((!(al_equal(rtn, "rt_b_at"))) &&
+            (al_truthy(xaAirOptHFactsSatisfyP(f1, "list")) ||
+              al_truthy(xaAirOptHFactsSatisfyP(f1, "pair")) ||
+              al_truthy(xaAirOptHFactsSatisfyP(f1, "nil")))) ? xaAirOptAttrsSet(attrs, "k1", "list") : attrs)));
           const a2 = (
             (al_equal(rtn, "rt_b_at") &&
               pairp(tail(tail(args))) &&
@@ -882,6 +885,12 @@ function xaAirOptHEnrichConsumer(opstr, args, attrs, fm) {
               : a1
           );
           return cons(a2, null);
+        } else if ((al_equal(rtn, "rt_b_map_keys") || al_equal(rtn, "rt_b_map_len"))) {
+          if (al_truthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1n, args), fm), "map"))) {
+            return cons(xaAirOptAttrsSet(attrs, "k1", "map"), null);
+          } else {
+            return null;
+          }
         } else if ((al_equal(rtn, "rt_b_f64") || al_equal(rtn, "rt_b_f64_i64") || al_equal(rtn, "rt_b_f64_to_str"))) {
           if (al_truthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1n, args), fm), "fix"))) {
             return cons(xaAirOptAttrsSet(attrs, "k1", "fix"), null);
@@ -1037,7 +1046,7 @@ function xaAirOptHFilterIrFacts(flist, acc) {
         al_equal(head(f), "kind") &&
         pairp(tail(f)) &&
         stringp(nth(1n, f)) &&
-        (!(xaAirKindInfo(nth(1n, f)) === null))))) {
+        (al_equal(nth(1n, f), "list") || (!(xaAirKindInfo(nth(1n, f)) === null)))))) {
       return xaAirOptHFilterIrFacts(tail(flist), cons(f, acc));
     } else {
       return xaAirOptHFilterIrFacts(tail(flist), acc);
@@ -4385,13 +4394,17 @@ function xaAirOptHFnWithLiterals(fn, literals) {
   const mvM = xaAirOptHMvMapOf(fn, literals);
   const pt = xaAirOptHPassthruCore(blocks0);
   const fr = xaAirOptHFactsWithRpoMv(head(pt), blkidx0, mvM);
+  const bg = xaAirOptHBigoBlks(nth(0n, fr), blkidx0, valtbl0);
+  const bgBlks = nth(0n, bg);
+  const bgChg = nth(1n, bg);
+  const valtbl1 = nth(2n, bg);
   const rr0 = nth(2n, fr);
-  const nbh = al_len(nth(0n, fr));
-  const hasHnd = ((nbh <= 1n) ? null : xaAirOptHasHandlerP(nth(0n, fr), 0n, nbh));
-  const gv = xaAirOptGvnJt(nth(0n, fr), blkidx0, rr0, true, valtbl0, hasHnd, true);
+  const nbh = al_len(bgBlks);
+  const hasHnd = ((nbh <= 1n) ? null : xaAirOptHasHandlerP(bgBlks, 0n, nbh));
+  const gv = xaAirOptGvnJt(bgBlks, blkidx0, rr0, true, valtbl1, hasHnd, true);
   const pre = (
     al_truthy(nth(2n, gv))
-      ? xaAirOptHPreAfterJt(nth(0n, gv), blkidx0, valtbl0, hasHnd)
+      ? xaAirOptHPreAfterJt(nth(0n, gv), blkidx0, valtbl1, hasHnd)
       : cons(nth(0n, gv), null)
   );
   const preChg = tail(pre);
@@ -4424,6 +4437,7 @@ function xaAirOptHFnWithLiterals(fn, literals) {
   const dr = xaAirOptDceAfterPrune(pr, (al_truthy(hasHnd) ? hasHnd : hasHcase));
   const rf = (
     (al_truthy(tail(pt)) ||
+      al_truthy(bgChg) ||
       al_truthy(nth(2n, gv)) ||
       al_truthy(preChg) ||
       al_truthy(tail(cr)) ||
@@ -4434,6 +4448,7 @@ function xaAirOptHFnWithLiterals(fn, literals) {
   if ((pairp(rf) && al_truthy(nth(1n, rf)))) {
     return xaAirOptRebuildFnBi(fn, nth(0n, rf), nth(2n, rf));
   } else if ((al_truthy(tail(pt)) ||
+    al_truthy(bgChg) ||
     al_truthy(nth(1n, fr)) ||
     al_truthy(nth(1n, gv)) ||
     al_truthy(preChg) ||
@@ -4531,5 +4546,137 @@ function xaAirOptHModOpts(hmod, noInlineP) {
 /** Public AIR-H module optimizer entry point with bounded inlining enabled. */
 function xaAirOptHMod(hmod) {
   return xaAirOptHModOpts(hmod, null);
+}
+
+/** Substitute renamed SSA variables from `ren-m` inside flat operand list `ops` (non-recursive on `blk-ref`/`sw-arm`). */
+// local
+function xaAirOptHBigoSubFlat(ops, renM, acc) {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const op = head(ops);
+    const tg = xaAirVOpTag(op);
+    return xaAirOptHBigoSubFlat(tail(ops), renM, cons(
+      (
+        (al_eq(tg, sym("var")) && renM.has(xaAirVOpArg1(op)))
+          ? [sym("var"), (renM.get(xaAirVOpArg1(op)) ?? null)]
+          : op
+      ),
+      acc
+    ));
+  }
+}
+
+/** Substitute renamed SSA variables from `ren-m` inside operand list `ops` (handling `var`, `blk-ref`, and `sw-arm`). */
+// local
+function xaAirOptHBigoSubOps(ops, renM, acc) {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const op = head(ops);
+    const tg = xaAirVOpTag(op);
+    const nop = ((al_eq(tg, sym("var")) && renM.has(xaAirVOpArg1(op))) ? [sym("var"), (renM.get(xaAirVOpArg1(op)) ?? null)] : (al_eq(tg, sym("blk-ref")) ? [sym("blk-ref"), xaAirVOpArg1(op), xaAirOptHBigoSubFlat(xaAirVOpArg2(op), renM, null)] : (al_eq(tg, sym("sw-arm")) ? (() => {
+      const br = nth(2n, op);
+      const nbr = (
+        al_eq(xaAirVOpTag(br), sym("blk-ref"))
+          ? [sym("blk-ref"), xaAirVOpArg1(br), xaAirOptHBigoSubFlat(xaAirVOpArg2(br), renM, null)]
+          : br
+      );
+      return [sym("sw-arm"), nth(1n, op), nbr];
+    })() : op)));
+    return xaAirOptHBigoSubOps(tail(ops), renM, cons(nop, acc));
+  }
+}
+
+/** Substitute renamed SSA variables inside `"len-of"` fact entries of `fs`. */
+// local
+function xaAirOptHBigoSubFacts(fs, renM, acc) {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fs);
+    return xaAirOptHBigoSubFacts(tail(fs), renM, cons(
+      (
+        (pairp(f) &&
+          pairp(tail(f)) &&
+          stringp(nth(1n, f)) &&
+          al_equal(head(f), "len-of") &&
+          renM.has(nth(1n, f)))
+          ? ["len-of", (renM.get(nth(1n, f)) ?? null)]
+          : f
+      ),
+      acc
+    ));
+  }
+}
+
+/** Apply `ren-m` substitutions across parameter facts `ps`. */
+// local
+function xaAirOptHBigoSubParams(ps, renM, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    const pfs = xaAirVParamFacts(p);
+    return xaAirOptHBigoSubParams(tail(ps), renM, cons(
+      (
+        (pfs === null)
+          ? p
+          : [xaAirVParamName(p), xaAirVParamType(p), xaAirOptHBigoSubFacts(pfs, renM, null)]
+      ),
+      acc
+    ));
+  }
+}
+
+/** Apply `ren-m` substitutions across instruction vector `insts[i..n)`. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
+function xaAirOptHBigoSubInsts(insts, i, n, renM, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const args = xaAirInstArgs(ins);
+    const fs = xaAirInstFacts(ins);
+    const nargs = xaAirOptHBigoSubOps(args, renM, null);
+    const nfs = ((fs === null) ? fs : xaAirOptHBigoSubFacts(fs, renM, null));
+    return xaAirOptHBigoSubInsts(insts, al_wrap((i + 1n)), n, renM, cons(
+      xaAirMkInst(
+        xaAirInstDsts(ins),
+        xaAirInstOp(ins),
+        nargs,
+        nfs,
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Apply `ren-m` substitutions across all blocks `[b..nb)` when any `len(map-keys)` or `len(xs)` call was collapsed. */
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirOptHBigoSubBlks(blocks, b, nb, renM, acc) {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const tm = xaAirBlkTerm(blk);
+    const nps = xaAirOptHBigoSubParams(xaAirBlkParams(blk), renM, null);
+    const niv = xaAirOptHBigoSubInsts(iv, 0n, al_len(iv), renM, null);
+    const ntm = (
+      (tm === null)
+        ? tm
+        : xaAirMkTerm(
+          xaAirTermOp(tm),
+          xaAirOptHBigoSubOps(xaAirTermArgs(tm), renM, null),
+          xaAirTermSrc(tm),
+          xaAirTermAttrs(tm)
+        )
+    );
+    return xaAirOptHBigoSubBlks(blocks, al_wrap((b + 1n)), nb, renM, cons(xaAirMkBlk(b, xaAirBlkName(blk), nps, niv, ntm, xaAirBlkAttrs(blk)), acc));
+  }
 }
 

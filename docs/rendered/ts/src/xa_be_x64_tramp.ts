@@ -2997,6 +2997,7 @@ export function xaBeX64LcRwDef(ins: unknown): unknown {
     case 143n:
     case 245n:
     case 261n:
+    case 281n:
     {
       const d = al_wrap((1n << (nth(1n, ins) & 63n)));
       return cons((d | al_wrap((1n << (nth(2n, ins) & 63n)))), d);
@@ -3025,6 +3026,7 @@ export function xaBeX64LcRwDef(ins: unknown): unknown {
     case 62n:
     case 141n:
     case 266n:
+    case 280n:
     {
       const d = al_wrap((1n << (nth(1n, ins) & 63n)));
       return cons(d, d);
@@ -3042,6 +3044,7 @@ export function xaBeX64LcRwDef(ins: unknown): unknown {
     case 27n:
     case 37n:
     case 163n:
+    case 279n:
     {
       const d = al_wrap((1n << (nth(1n, ins) & 63n)));
       return cons((d | al_wrap((1n << (nth(2n, ins) & 63n)))), d);

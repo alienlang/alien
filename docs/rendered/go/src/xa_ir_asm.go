@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 227 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -323,11 +323,11 @@ func xaOpIdStr(op string, tbl string) int64 {
 	}
 }
 
-// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/alu32/ascii/align/SSE add) to dense integer opcode IDs.
 func xaOpIdA(op string) int64 {
 	return xaOpIdStr(
 		op,
-		"|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|",
+		"|add-ri:11|add32-ri:266|add-rr:23|alu32-rr:279|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|",
 	)
 }
 
@@ -372,7 +372,7 @@ func xaOpIdP(op string) int64 {
 func xaOpIdS(op string) int64 {
 	return xaOpIdStr(
 		op,
-		"|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|",
+		"|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|sh32-ri:280|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|",
 	)
 }
 
@@ -435,10 +435,14 @@ func xaOpId(op any) int64 {
 				return xaOpIdBad(op)
 			}
 		case 105:
-			return xaOpIdStr(
-				op,
-				"|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|",
-			)
+			if alEqual(op, "imul-rri32") {
+				return 281
+			} else {
+				return xaOpIdStr(
+					op,
+					"|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|",
+				)
+			}
 		case 106:
 			return xaOpIdStr(op, "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|")
 		case 108:
@@ -2136,7 +2140,7 @@ func xaO2ThreadInst(ins any, ftbl any) any {
 func xaPeepFwdDst(x any) any {
 	__xar_case_k := alHead(x)
 	switch __xar_case_k {
-	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44, 187, 163, 245, 246, 247, 261, 266:
+	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44, 187, 163, 245, 246, 247, 261, 266, 279, 280, 281:
 		return nth(1, x)
 	case 10, 13, 22, 28, 263:
 		return -1
@@ -2252,7 +2256,7 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	switch __xar_case_k {
 	case 3, 10, 13, 17, 22, 28, 263, 39, 41, 43, 45, 188, 190, 248, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 262, 264, 265, 268, 269, 270, 273, 274, 275, 276, 277, 278:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 207, 139, 141, 143, 148, 163, 177, 260, 261, 266, 271, 272:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 207, 139, 141, 143, 148, 163, 177, 260, 261, 266, 271, 272, 279, 280, 281:
 		return (nth(1, ins) == reg)
 	case 76, 140, 145:
 		return (nth(2, ins) == reg)
@@ -2268,7 +2272,7 @@ func xaPeepEflagsSafeNextP(ins any) any {
 	} else {
 		__xar_case_k := alHead(ins)
 		switch __xar_case_k {
-		case 9, 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 59, 163, 266:
+		case 9, 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 59, 163, 266, 279, 280, 281:
 			return true
 		default:
 			return nil
@@ -3178,9 +3182,9 @@ func xaGcdRegpos(op any) any {
 	switch __xar_case_k {
 	case 0, 5, 6, 7, 8, 9, 20, 21, 46, 47, 48, 49, 50, 51, 191, 267, 52, 53, 54, 55, 68, 75, 103, 104, 105, 142, 150, 186, 227, 228, 229, 230, 231, 232, 233, 234, 237, 243, 244:
 		return nil
-	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263:
+	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263, 279, 281:
 		return []any{1, 2}
-	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236, 260, 266, 271, 272:
+	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236, 260, 266, 271, 272, 280:
 		return []any{1}
 	case 2, 14, 38, 135, 143, 245, 261:
 		return []any{1}
@@ -3525,13 +3529,13 @@ func xaGcdFwd(xs any, i any, gen any, kill any, evs any, st any) any {
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
-		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 238, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207, 266:
+		case 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 4, 61, 62, 63, 64, 65, 66, 238, 57, 58, 67, 18, 20, 70, 137, 183, 138, 207, 266, 280:
 			if (alEq(alHead(alTail(ins)), 5) || (!(alVecRef(st, 5) == nil))) {
 				return xaGcdFwdGen(xs, i, gen, kill, evs, st)
 			} else {
 				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
 			}
-		case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263:
+		case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263, 279, 281:
 			if (alEq(alHead(alTail(ins)), 5) ||
 				alEq(alHead(alTail(alTail(ins))), 5) ||
 				(!(alVecRef(st, 5) == nil))) {
@@ -4974,6 +4978,8 @@ func xaGasInst(ins any) any {
 		return xaGasInstLow(op, ins)
 	} else if (op < 120) {
 		return xaGasInstMid(op, ins)
+	} else if ((op >= 279) && (op <= 281)) {
+		return xaGasAlu32(op, ins)
 	} else if (((op >= 249) && (op <= 260)) || (op == 264) || (op == 265) || ((op >= 268) && (op <= 278))) {
 		return xaGasAvx2Int(op, ins)
 	} else {
@@ -5213,6 +5219,173 @@ func xaEncAdd32riRaw(dst any, imm any, acc any) any {
 		return alCons(xaPk2U32(129, mrm, xaChkI32(imm, "add32-ri")), acc)
 	} else {
 		return alCons(xaPk3U32(65, 129, mrm, xaChkI32(imm, "add32-ri")), acc)
+	}
+}
+
+// Size, raw x86-64 encoding, and Intel-syntax GAS rendering for 32-bit zero-extending ALU opcodes 279..281:
+//   279 (alu32-rr d s k): 0=add 1=sub 2=or 3=and 4=xor 5=imul (32-bit r32, r32)
+//   280 (sh32-ri d imm k): 0=shl 1=shr 2=sar (32-bit r32, imm in 1..31)
+//   281 (imul-rri32 d s imm32): 3-operand 32-bit imul r32, r32, imm8/imm32
+func xaAlu32Size(op int64, ins any) int64 {
+	d := nth(1, ins)
+	s := nth(2, ins)
+	if (op == 279) {
+		return alWrap((func() any { if (nth(3, ins) == 5) { return 3 }; return 2 }() + func() any { if ((d >= 8) || (s >= 8)) { return 1 }; return 0 }()))
+	} else if (op == 280) {
+		return alWrap((func() any { if (s == 1) { return 2 }; return 3 }() + xaRegHi(d)))
+	} else {
+		return alWrap((func() any { if alTruthy(xaI8Fits(nth(3, ins))) { return 3 }; return 6 }() + func() any { if ((d >= 8) || (s >= 8)) { return 1 }; return 0 }()))
+	}
+}
+
+// Encode x86-64 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`).
+func xaEncAlu32Raw(op int64, ins any, acc any) any {
+	d := xaChkReg16(nth(1, ins), "alu32")
+	if (op == 279) {
+		s := xaChkReg16(nth(2, ins), "alu32-rr")
+		k := nth(3, ins)
+		if (!(numberp(k) && (!f64p(k)) && (k >= 0) && (k <= 5))) {
+			panic(alCat("alu32-rr: invalid kind ", alStr(k)))
+		} else if (k == 5) {
+			rex := xaRex(0, xaRegHi(d), 0, xaRegHi(s))
+			mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+			if (rex == 64) {
+				return alCons(xaPk3(15, 175, mrm), acc)
+			} else {
+				return alCons(xaPk4(rex, 15, 175, mrm), acc)
+			}
+		} else {
+			opc := func() any {
+				__xar_case_k := k
+				switch __xar_case_k {
+				case 0:
+					return 1
+				case 1:
+					return 41
+				case 2:
+					return 9
+				case 3:
+					return 33
+				default:
+					return 49
+				}
+			}()
+			rex := xaRex(0, xaRegHi(s), 0, xaRegHi(d))
+			mrm := xaModrm(3, xaRegLo(s), xaRegLo(d))
+			if (rex == 64) {
+				return alCons(xaPk2(opc, mrm), acc)
+			} else {
+				return alCons(xaPk3(rex, opc, mrm), acc)
+			}
+		}
+	} else if (op == 280) {
+		imm := nth(2, ins)
+		k := nth(3, ins)
+		if (!(numberp(imm) &&
+			(!f64p(imm)) &&
+			(imm >= 1) &&
+			(imm <= 31) &&
+			numberp(k) &&
+			(!f64p(k)) &&
+			(k >= 0) &&
+			(k <= 2))) {
+			panic(alCat("sh32-ri: invalid shift/kind ", alStr(imm), "/", alStr(k)))
+		} else {
+			ext := func() any {
+				__xar_case_k := k
+				switch __xar_case_k {
+				case 0:
+					return 4
+				case 1:
+					return 5
+				default:
+					return 7
+				}
+			}()
+			hi := xaRegHi(d)
+			mrm := xaModrm(3, ext, xaRegLo(d))
+			if (imm == 1) {
+				if (hi == 0) {
+					return alCons(xaPk2(209, mrm), acc)
+				} else {
+					return alCons(xaPk3(65, 209, mrm), acc)
+				}
+			} else if (hi == 0) {
+				return alCons(xaPk3(193, mrm, imm), acc)
+			} else {
+				return alCons(xaPk4(65, 193, mrm, imm), acc)
+			}
+		}
+	} else {
+		s := xaChkReg16(nth(2, ins), "imul-rri32")
+		imm := xaChkI32(nth(3, ins), "imul-rri32")
+		rex := xaRex(0, xaRegHi(d), 0, xaRegHi(s))
+		mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+		if alTruthy(xaI8Fits(imm)) {
+			if (rex == 64) {
+				return alCons(xaPk3(107, mrm, imm), acc)
+			} else {
+				return alCons(xaPk4(rex, 107, mrm, imm), acc)
+			}
+		} else if (rex == 64) {
+			return alCons(xaPk2U32(105, mrm, imm), acc)
+		} else {
+			return alCons(xaPk3U32(rex, 105, mrm, imm), acc)
+		}
+	}
+}
+
+// Render GAS Intel-syntax assembly for 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`).
+func xaGasAlu32(op int64, ins any) string {
+	dn := xaReg32Name(nth(1, ins))
+	if (op == 279) {
+		return xaCat5(
+			func() any {
+				__xar_case_k := nth(3, ins)
+				switch __xar_case_k {
+				case 0:
+					return "  add "
+				case 1:
+					return "  sub "
+				case 2:
+					return "  or "
+				case 3:
+					return "  and "
+				case 4:
+					return "  xor "
+				case 5:
+					return "  imul "
+				default:
+					panic(alCat("alu32-rr: invalid kind ", alStr(nth(3, ins))))
+				}
+			}(),
+			dn,
+			", ",
+			xaReg32Name(nth(2, ins)),
+			"\n",
+		)
+	} else if (op == 280) {
+		return xaCat5(
+			func() any {
+				__xar_case_k := nth(3, ins)
+				switch __xar_case_k {
+				case 0:
+					return "  shl "
+				case 1:
+					return "  shr "
+				case 2:
+					return "  sar "
+				default:
+					panic(alCat("sh32-ri: invalid kind ", alStr(nth(3, ins))))
+				}
+			}(),
+			dn,
+			", ",
+			alStr(nth(2, ins)),
+			"\n",
+		)
+	} else {
+		return xaCat5("  imul ", dn, ", ", xaCat3(xaReg32Name(nth(2, ins)), ", ", alStr(nth(3, ins))), "\n")
 	}
 }
 

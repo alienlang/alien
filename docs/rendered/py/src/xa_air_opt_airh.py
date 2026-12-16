@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -737,9 +737,12 @@ def xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm):
                 al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) and
                 pairp(tail(args))):
                 rtn = str(xa_air_v_op_arg1(nth(0, args)))
-                if (al_equal(rtn, "rt_b_len") or al_equal(rtn, "rt_b_at")):
+                if (al_equal(rtn, "rt_b_len") or al_equal(rtn, "rt_b_length") or al_equal(rtn, "rt_b_at")):
                     f1 = xa_air_opt_h_op_facts(nth(1, args), fm)
-                    a1 = (xa_air_opt_attrs_set(attrs, "k1", "string") if al_truthy(xa_air_opt_h_facts_satisfy_p(f1, "string")) else (xa_air_opt_attrs_set(attrs, "k1", "vec") if al_truthy(xa_air_opt_h_facts_satisfy_p(f1, "vec")) else attrs))
+                    a1 = (xa_air_opt_attrs_set(attrs, "k1", "string") if al_truthy(xa_air_opt_h_facts_satisfy_p(f1, "string")) else (xa_air_opt_attrs_set(attrs, "k1", "vec") if al_truthy(xa_air_opt_h_facts_satisfy_p(f1, "vec")) else (xa_air_opt_attrs_set(attrs, "k1", "list") if ((not al_equal(rtn, "rt_b_at")) and
+                        (al_truthy(xa_air_opt_h_facts_satisfy_p(f1, "list")) or
+                            al_truthy(xa_air_opt_h_facts_satisfy_p(f1, "pair")) or
+                            al_truthy(xa_air_opt_h_facts_satisfy_p(f1, "nil")))) else attrs)))
                     a2 = (
                         xa_air_opt_attrs_set(a1, "k2", "fix")
                         if (al_equal(rtn, "rt_b_at") and
@@ -748,6 +751,11 @@ def xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm):
                         else a1
                     )
                     return cons(a2, None)
+                elif (al_equal(rtn, "rt_b_map_keys") or al_equal(rtn, "rt_b_map_len")):
+                    if al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "map")):
+                        return cons(xa_air_opt_attrs_set(attrs, "k1", "map"), None)
+                    else:
+                        return None
                 elif (al_equal(rtn, "rt_b_f64") or al_equal(rtn, "rt_b_f64_i64") or al_equal(rtn, "rt_b_f64_to_str")):
                     if al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "fix")):
                         return cons(xa_air_opt_attrs_set(attrs, "k1", "fix"), None)
@@ -889,7 +897,7 @@ def xa_air_opt_h_filter_ir_facts(flist, acc):
                 al_equal(head(f), "kind") and
                 pairp(tail(f)) and
                 stringp(nth(1, f)) and
-                (not (xa_air_kind_info(nth(1, f)) is None)))):
+                (al_equal(nth(1, f), "list") or (not (xa_air_kind_info(nth(1, f)) is None))))):
             return xa_air_opt_h_filter_ir_facts(tail(flist), cons(f, acc))
         else:
             return xa_air_opt_h_filter_ir_facts(tail(flist), acc)
@@ -3924,12 +3932,16 @@ def xa_air_opt_h_fn_with_literals(fn, literals):
     mv_m = xa_air_opt_h_mv_map_of(fn, literals)
     pt = xa_air_opt_h_passthru_core(blocks0)
     fr = xa_air_opt_h_facts_with_rpo_mv(head(pt), blkidx0, mv_m)
+    bg = xa_air_opt_h_bigo_blks(nth(0, fr), blkidx0, valtbl0)
+    bg_blks = nth(0, bg)
+    bg_chg = nth(1, bg)
+    valtbl1 = nth(2, bg)
     rr0 = nth(2, fr)
-    nbh = al_len(nth(0, fr))
-    has_hnd = (None if (nbh <= 1) else xa_air_opt_has_handler_p(nth(0, fr), 0, nbh))
-    gv = xa_air_opt_gvn_jt(nth(0, fr), blkidx0, rr0, True, valtbl0, has_hnd, True)
+    nbh = al_len(bg_blks)
+    has_hnd = (None if (nbh <= 1) else xa_air_opt_has_handler_p(bg_blks, 0, nbh))
+    gv = xa_air_opt_gvn_jt(bg_blks, blkidx0, rr0, True, valtbl1, has_hnd, True)
     pre = (
-        xa_air_opt_h_pre_after_jt(nth(0, gv), blkidx0, valtbl0, has_hnd)
+        xa_air_opt_h_pre_after_jt(nth(0, gv), blkidx0, valtbl1, has_hnd)
         if al_truthy(nth(2, gv))
         else cons(nth(0, gv), None)
     )
@@ -3964,6 +3976,7 @@ def xa_air_opt_h_fn_with_literals(fn, literals):
     rf = (
         xa_air_opt_h_refold_loop(head(dr), nth(1, pr), al_wrap((al_len(head(dr)) + 2)), None, literals, mv_m)
         if (al_truthy(tail(pt)) or
+            al_truthy(bg_chg) or
             al_truthy(nth(2, gv)) or
             al_truthy(pre_chg) or
             al_truthy(tail(cr)) or
@@ -3973,6 +3986,7 @@ def xa_air_opt_h_fn_with_literals(fn, literals):
     if (pairp(rf) and al_truthy(nth(1, rf))):
         return xa_air_opt_rebuild_fn_bi(fn, nth(0, rf), nth(2, rf))
     elif (al_truthy(tail(pt)) or
+        al_truthy(bg_chg) or
         al_truthy(nth(1, fr)) or
         al_truthy(nth(1, gv)) or
         al_truthy(pre_chg) or
@@ -4053,4 +4067,132 @@ def xa_air_opt_h_mod_opts(hmod, no_inline_p):
 # Public AIR-H module optimizer entry point with bounded inlining enabled.
 def xa_air_opt_h_mod(hmod):
     return xa_air_opt_h_mod_opts(hmod, None)
+
+# Substitute renamed SSA variables from `ren-m` inside flat operand list `ops` (non-recursive on `blk-ref`/`sw-arm`).
+# local
+def xa_air_opt_h_bigo_sub_flat(ops, ren_m, acc):
+    if (ops is None):
+        return reverse(acc)
+    else:
+        op = head(ops)
+        tg = xa_air_v_op_tag(op)
+        return xa_air_opt_h_bigo_sub_flat(tail(ops), ren_m, cons(
+            (
+                [sym("var"), ren_m.get(xa_air_v_op_arg1(op))]
+                if (al_eq(tg, sym("var")) and (xa_air_v_op_arg1(op) in ren_m))
+                else op
+            ),
+            acc
+        ))
+
+# Substitute renamed SSA variables from `ren-m` inside operand list `ops` (handling `var`, `blk-ref`, and `sw-arm`).
+# local
+def xa_air_opt_h_bigo_sub_ops(ops, ren_m, acc):
+    if (ops is None):
+        return reverse(acc)
+    else:
+        op = head(ops)
+        tg = xa_air_v_op_tag(op)
+        nop = ([sym("var"), ren_m.get(xa_air_v_op_arg1(op))] if (al_eq(tg, sym("var")) and (xa_air_v_op_arg1(op) in ren_m)) else ([
+            sym("blk-ref"),
+            xa_air_v_op_arg1(op),
+            xa_air_opt_h_bigo_sub_flat(xa_air_v_op_arg2(op), ren_m, None)
+        ] if al_eq(tg, sym("blk-ref")) else ((
+            lambda br:
+                (
+                    lambda nbr:
+                        [sym("sw-arm"), nth(1, op), nbr]
+                )((
+                        [
+                            sym("blk-ref"),
+                            xa_air_v_op_arg1(br),
+                            xa_air_opt_h_bigo_sub_flat(xa_air_v_op_arg2(br), ren_m, None)
+                        ]
+                        if al_eq(xa_air_v_op_tag(br), sym("blk-ref"))
+                        else br
+                    ))
+        )(nth(2, op)) if al_eq(tg, sym("sw-arm")) else op)))
+        return xa_air_opt_h_bigo_sub_ops(tail(ops), ren_m, cons(nop, acc))
+
+# Substitute renamed SSA variables inside `"len-of"` fact entries of `fs`.
+# local
+def xa_air_opt_h_bigo_sub_facts(fs, ren_m, acc):
+    if (fs is None):
+        return reverse(acc)
+    else:
+        f = head(fs)
+        return xa_air_opt_h_bigo_sub_facts(tail(fs), ren_m, cons(
+            (
+                ["len-of", ren_m.get(nth(1, f))]
+                if (pairp(f) and
+                    pairp(tail(f)) and
+                    stringp(nth(1, f)) and
+                    al_equal(head(f), "len-of") and
+                    (nth(1, f) in ren_m))
+                else f
+            ),
+            acc
+        ))
+
+# Apply `ren-m` substitutions across parameter facts `ps`.
+# local
+def xa_air_opt_h_bigo_sub_params(ps, ren_m, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        pfs = xa_air_v_param_facts(p)
+        return xa_air_opt_h_bigo_sub_params(tail(ps), ren_m, cons(
+            (
+                p
+                if (pfs is None)
+                else [xa_air_v_param_name(p), xa_air_v_param_type(p), xa_air_opt_h_bigo_sub_facts(pfs, ren_m, None)]
+            ),
+            acc
+        ))
+
+# Apply `ren-m` substitutions across instruction vector `insts[i..n)`.
+# local
+def xa_air_opt_h_bigo_sub_insts(insts: list[Any], i: int, n: int, ren_m, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        ins = al_vec_ref(insts, i)
+        args = xa_air_inst_args(ins)
+        fs = xa_air_inst_facts(ins)
+        nargs = xa_air_opt_h_bigo_sub_ops(args, ren_m, None)
+        nfs = (fs if (fs is None) else xa_air_opt_h_bigo_sub_facts(fs, ren_m, None))
+        return xa_air_opt_h_bigo_sub_insts(insts, al_wrap((i + 1)), n, ren_m, cons(
+            xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                nargs,
+                nfs,
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            ),
+            acc
+        ))
+
+# Apply `ren-m` substitutions across all blocks `[b..nb)` when any `len(map-keys)` or `len(xs)` call was collapsed.
+def xa_air_opt_h_bigo_sub_blks(blocks: list[Any], b: int, nb: int, ren_m, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        nps = xa_air_opt_h_bigo_sub_params(xa_air_blk_params(blk), ren_m, None)
+        niv = xa_air_opt_h_bigo_sub_insts(iv, 0, al_len(iv), ren_m, None)
+        ntm = (
+            tm
+            if (tm is None)
+            else xa_air_mk_term(
+                xa_air_term_op(tm),
+                xa_air_opt_h_bigo_sub_ops(xa_air_term_args(tm), ren_m, None),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            )
+        )
+        return xa_air_opt_h_bigo_sub_blks(blocks, al_wrap((b + 1)), nb, ren_m, cons(xa_air_mk_blk(b, xa_air_blk_name(blk), nps, niv, ntm, xa_air_blk_attrs(blk)), acc))
 

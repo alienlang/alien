@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 38 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 39 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -310,6 +310,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_fxret_adr_cases();
 [[nodiscard]] std::vector<AlVal> xav_pol_pos_cs_jtbl_nilm_cases();
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_cs_jtbl_nilm_cases();
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_h4_flag_cases();
 
 /// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
 /// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
@@ -2269,7 +2270,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(int64_t{0}, int64_t{99})
         )
       ),
-      al_cat("xfn_s1n102@9: ", u)
+      "xfn_s1n102@12: condition code 'o' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "s1-neg-nhr-lane-jb-after-sar",
+      true,
+      xav_pol_nhr_lane_dump(
+        "xfn_s1n102b",
+        sexp(
+          sexp(int64_t{2}, int64_t{11}, int64_t{5}, int64_t{-36}),
+          sexp(int64_t{34}, int64_t{11}, int64_t{32}),
+          sexp(int64_t{36}, int64_t{11}, int64_t{32}),
+          sexp(int64_t{5}, "b", int64_t{99}),
+          sexp(int64_t{0}, int64_t{99})
+        )
+      ),
+      al_cat("xfn_s1n102b@9: ", u)
     ),
     al_list(
       "s1-neg-nhr-lane-cmov-after-shl",
@@ -2283,7 +2299,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(int64_t{36}, int64_t{11}, int64_t{32})
         )
       ),
-      al_cat("xfn_s1n103@9: ", u)
+      "xfn_s1n103@11: condition code 'o' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "s1-neg-nhr-lane-cmovb-after-shl",
+      true,
+      xav_pol_nhr_lane_dump(
+        "xfn_s1n103b",
+        sexp(
+          sexp(int64_t{2}, int64_t{11}, int64_t{5}, int64_t{-36}),
+          sexp(int64_t{34}, int64_t{11}, int64_t{32}),
+          sexp(int64_t{76}, "b", int64_t{0}, int64_t{11}),
+          sexp(int64_t{36}, int64_t{11}, int64_t{32})
+        )
+      ),
+      al_cat("xfn_s1n103b@9: ", u)
     ),
     al_list(
       "s1-neg-nhr-lane-jcc-before-cmp",
@@ -2299,7 +2329,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(int64_t{36}, int64_t{11}, int64_t{32})
         )
       ),
-      al_cat("xfn_s1n104@9: ", u)
+      "xfn_s1n104@11: condition code 'o' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "s1-neg-nhr-lane-jb-before-cmp",
+      true,
+      xav_pol_nhr_lane_dump(
+        "xfn_s1n104b",
+        sexp(
+          sexp(int64_t{2}, int64_t{11}, int64_t{5}, int64_t{-36}),
+          sexp(int64_t{34}, int64_t{11}, int64_t{32}),
+          sexp(int64_t{5}, "b", int64_t{99}),
+          sexp(int64_t{10}, int64_t{11}, int64_t{0}),
+          sexp(int64_t{0}, int64_t{99}),
+          sexp(int64_t{36}, int64_t{11}, int64_t{32})
+        )
+      ),
+      al_cat("xfn_s1n104b@9: ", u)
     ),
     al_list(
       "s1-neg-nhr-lane-adc-before-cmp",
@@ -2512,6 +2558,304 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(int64_t{1}, int64_t{9}, int64_t{11}),
           sexp(int64_t{10}, int64_t{9}, int64_t{0}),
           sexp(int64_t{36}, int64_t{11}, int64_t{32})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-bt-sh32-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p1",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p1"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{263}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{280}, int64_t{0}, int64_t{2}, int64_t{0}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-bt-imul32-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p2",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p2"),
+          sexp(int64_t{263}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{281}, int64_t{0}, int64_t{7}, int64_t{3}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-imul-bsf-cmove",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p3",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p3"),
+          sexp(int64_t{37}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{11}, int64_t{64}),
+          sexp(int64_t{78}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{76}, "e", int64_t{7}, int64_t{11}),
+          sexp(int64_t{1}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-imul-bsr-cmovne",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p4",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p4"),
+          sexp(int64_t{77}, int64_t{1}, int64_t{2}, int64_t{3}),
+          sexp(int64_t{4}, int64_t{11}, int64_t{64}),
+          sexp(int64_t{139}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{76}, "ne", int64_t{7}, int64_t{11}),
+          sexp(int64_t{1}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-imul-tzcnt-cmove",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p5",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p5"),
+          sexp(int64_t{37}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{11}, int64_t{64}),
+          sexp(int64_t{189}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{76}, "e", int64_t{7}, int64_t{11}),
+          sexp(int64_t{1}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-shl64-ror1-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p6",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p6"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{2}),
+          sexp(int64_t{183}, int64_t{0}, int64_t{1}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-cmp-bt-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p7",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p7"),
+          sexp(int64_t{22}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{263}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-cmp-ror0-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p8",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p8"),
+          sexp(int64_t{22}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{183}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-tzcnt-bt-adc",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p9",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p9"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{4}, int64_t{1}, int64_t{8}),
+          sexp(int64_t{189}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{263}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{29}, int64_t{0}, int64_t{1}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-imul-rdrand-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p10",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p10"),
+          sexp(int64_t{37}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{235}, int64_t{0}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-idiv-rdseed-jb",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p11",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p11"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{16}),
+          sexp(int64_t{4}, int64_t{2}, int64_t{0}),
+          sexp(int64_t{4}, int64_t{7}, int64_t{8}),
+          sexp(int64_t{66}, int64_t{7}),
+          sexp(int64_t{236}, int64_t{0}),
+          sexp(int64_t{5}, "b", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-cmp-cl0-shl-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p12",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p12"),
+          sexp(int64_t{22}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{4}, int64_t{1}, int64_t{0}),
+          sexp(int64_t{57}, int64_t{0}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-imul-cl1-shl-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p13",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p13"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{57}, int64_t{0}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-fxguard-cl1-shl-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p14",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p14"),
+          sexp(int64_t{4}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{13}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{5}, "ne", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{2}),
+          sexp(int64_t{57}, int64_t{0}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "h4-pos-diamond-cl1-65-shl-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4p15",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4p15"),
+          sexp(int64_t{22}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{5}, "e", ".La"),
+          sexp(int64_t{4}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{7}, ".Lj"),
+          sexp(int64_t{0}, ".La"),
+          sexp(int64_t{4}, int64_t{1}, int64_t{65}),
+          sexp(int64_t{0}, ".Lj"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{2}),
+          sexp(int64_t{57}, int64_t{0}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
         )
       )
     ),
@@ -8821,7 +9165,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// unpaired pop), and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
 // local
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_cs_jtbl_nilm_cases() {
-  return std::vector<AlVal>{
+  return al_append(al_list(
     al_list(
       "r203-neg-call-passes-r12-in-r15-clean-low12",
       nullptr,
@@ -9422,6 +9766,315 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal"
+    )
+  ), xav_pol_neg_h4_flag_cases());
+}
+
+/// Wave H-4 negative MIR fixtures pinning mixed-opcode undefined-flag reads across bt-rr, imul, sh32, shifts, bsf/bsr, ror, and idiv.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_h4_flag_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "h4-neg-bt-sh0-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n1",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n1"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{263}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n1@4: condition code 'e' reads non-CF flag after bt-rr (op 263)"
+    ),
+    al_list(
+      "h4-neg-imul32-sh0-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n2",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n2"),
+          sexp(int64_t{281}, int64_t{0}, int64_t{7}, int64_t{3}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n2@3: condition code 'e' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-imul32-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n3",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n3"),
+          sexp(int64_t{281}, int64_t{0}, int64_t{7}, int64_t{3}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n3@2: condition code 'e' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-sh32-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n4",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n4"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{280}, int64_t{0}, int64_t{2}, int64_t{0}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n4@3: condition code 'o' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-shl64-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n5",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n5"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{2}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n5@3: condition code 'o' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-bsf-js",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n6",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n6"),
+          sexp(int64_t{78}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{5}, "s", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n6@2: condition code 's' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-bsf-jb",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n7",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n7"),
+          sexp(int64_t{78}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{5}, "b", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n7@2: condition code 'b' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-bsr-adc",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n8",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n8"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{4}, int64_t{1}, int64_t{8}),
+          sexp(int64_t{139}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{29}, int64_t{0}, int64_t{1}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n8@4: opcode adc reads undefined CF after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-bsf-ja",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n9",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n9"),
+          sexp(int64_t{78}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{5}, "a", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n9@2: condition code 'a' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-shl64-ror0-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n10",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n10"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{34}, int64_t{0}, int64_t{2}),
+          sexp(int64_t{183}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n10@4: condition code 'o' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-idiv-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n11",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n11"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{16}),
+          sexp(int64_t{4}, int64_t{2}, int64_t{0}),
+          sexp(int64_t{4}, int64_t{7}, int64_t{8}),
+          sexp(int64_t{66}, int64_t{7}),
+          sexp(int64_t{5}, "e", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n11@5: condition code 'e' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-cl2-shl-jo",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n12",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n12"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{4}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{57}, int64_t{0}),
+          sexp(int64_t{5}, "o", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n12@4: condition code 'o' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-tzcnt-jb",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n13",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n13"),
+          sexp(int64_t{189}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{5}, "b", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n13@2: condition code 'b' reads undefined flag after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-tzcnt-adc",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n14",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n14"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{4}, int64_t{1}, int64_t{8}),
+          sexp(int64_t{189}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{29}, int64_t{0}, int64_t{1}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n14@4: opcode adc reads undefined CF after partial flag writer"
+    ),
+    al_list(
+      "h4-neg-tzcnt-sh32-join-jb",
+      nullptr,
+      xav_pol_dump(
+        "xfn_h4n15",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_h4n15"),
+          sexp(int64_t{22}, int64_t{7}, int64_t{6}),
+          sexp(int64_t{5}, "e", ".La"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{8}),
+          sexp(int64_t{280}, int64_t{0}, int64_t{2}, int64_t{0}),
+          sexp(int64_t{7}, ".Lj"),
+          sexp(int64_t{0}, ".La"),
+          sexp(int64_t{189}, int64_t{0}, int64_t{6}),
+          sexp(int64_t{0}, ".Lj"),
+          sexp(int64_t{5}, "b", ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, ".Lb"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{15}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_h4n15@9: condition code 'b' reads undefined flag after partial flag writer"
     ),
   };
 }

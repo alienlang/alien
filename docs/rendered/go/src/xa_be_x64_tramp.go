@@ -3172,7 +3172,7 @@ func xaBeX64LcRwDef(ins any) any {
 	switch __xar_case_k {
 	case 0, 5, 6, 7, 8, 51, 75, 191, 267:
 		return alCons(0, 0)
-	case 1, 2, 14, 38, 56, 77, 135, 143, 245, 261:
+	case 1, 2, 14, 38, 56, 77, 135, 143, 245, 261, 281:
 		d := alWrap(alShl(1, nth(1, ins)))
 		return alCons((d | alWrap(alShl(1, nth(2, ins)))), d)
 	case 4, 15, 16:
@@ -3180,12 +3180,12 @@ func xaBeX64LcRwDef(ins any) any {
 		return alCons(d, d)
 	case 10, 13:
 		return alCons(alWrap(alShl(1, nth(1, ins))), 0)
-	case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 141, 266:
+	case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 141, 266, 280:
 		d := alWrap(alShl(1, nth(1, ins)))
 		return alCons(d, d)
 	case 22, 28, 263:
 		return alCons((alWrap(alShl(1, nth(1, ins))) | alWrap(alShl(1, nth(2, ins)))), 0)
-	case 23, 24, 25, 26, 27, 37, 163:
+	case 23, 24, 25, 26, 27, 37, 163, 279:
 		d := alWrap(alShl(1, nth(1, ins)))
 		return alCons((d | alWrap(alShl(1, nth(2, ins)))), d)
 	case 40, 42, 44, 120, 148, 187, 246, 247:

@@ -471,11 +471,15 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 2
 		}
-	case 238:
-		if (nth(1, ins) >= 8) {
-			return 3
+	case 238, 279, 280, 281:
+		if (alHead(ins) == 238) {
+			if (nth(1, ins) >= 8) {
+				return 3
+			} else {
+				return 2
+			}
 		} else {
-			return 2
+			return xaAlu32Size(alHead(ins), ins)
 		}
 	case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30, 55, 57, 58, 61, 62, 63, 64, 65, 66, 67, 182, 244:
 		return 3
@@ -1346,7 +1350,11 @@ func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 	} else if (((op >= 249) && (op <= 260)) || (op == 264) || (op == 265) || ((op >= 268) && (op <= 278))) {
 		return xaEncAvx2IntRaw(op, ins, acc)
 	} else {
-		return xaEncInstRawHigh(ins, vaddr, lbls, acc)
+		if ((op >= 279) && (op <= 281)) {
+			return xaEncAlu32Raw(op, ins, acc)
+		} else {
+			return xaEncInstRawHigh(ins, vaddr, lbls, acc)
+		}
 	}
 }
 
@@ -5587,7 +5595,7 @@ func xaObjX64UnwPreOkP(ins any) any {
 	switch __xar_case_k {
 	case 19:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183, 260, 261, 266, 271, 272:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183, 260, 261, 266, 271, 272, 279, 280, 281:
 		d := nth(1, ins)
 		return (!(alEqual(d, 4) || alEqual(d, 5)))
 	case 76:

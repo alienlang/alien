@@ -2906,7 +2906,7 @@ fun xaBeX64LcRwDef(ins: Any?): Any? {
         0L, 5L, 6L, 7L, 8L, 51L, 75L, 191L, 267L -> {
             return Pair(0L, 0L)
         }
-        1L, 2L, 14L, 38L, 56L, 77L, 135L, 143L, 245L, 261L -> {
+        1L, 2L, 14L, 38L, 56L, 77L, 135L, 143L, 245L, 261L, 281L -> {
             val d = 1L shl nth(1L, ins)
             return Pair(d or (1L shl nth(2L, ins)), d)
         }
@@ -2917,14 +2917,14 @@ fun xaBeX64LcRwDef(ins: Any?): Any? {
         10L, 13L -> {
             return Pair(1L shl nth(1L, ins), 0L)
         }
-        11L, 12L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 141L, 266L -> {
+        11L, 12L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 141L, 266L, 280L -> {
             val d = 1L shl nth(1L, ins)
             return Pair(d, d)
         }
         22L, 28L, 263L -> {
             return Pair((1L shl nth(1L, ins)) or (1L shl nth(2L, ins)), 0L)
         }
-        23L, 24L, 25L, 26L, 27L, 37L, 163L -> {
+        23L, 24L, 25L, 26L, 27L, 37L, 163L, 279L -> {
             val d = 1L shl nth(1L, ins)
             return Pair(d or (1L shl nth(2L, ins)), d)
         }

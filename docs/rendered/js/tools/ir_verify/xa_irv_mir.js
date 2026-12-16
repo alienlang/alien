@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1188,6 +1188,44 @@ function xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen) {
   }
 }
 
+/** Operand-bounds validation for 32-bit zero-extending ALU opcodes 279..281 (`alu32-rr`, `sh32-ri`, `imul-rri32`). */
+// local
+/** @param {string} fnName @param {bigint} idx @param {bigint} alen */
+function xavAmirCheckAlu32Bounds(ins, fnName, idx, op, alen) {
+  if ((op === 279n)) {
+    if (((alen === 4n) &&
+      al_truthy(xavRegOkP(xavI1(ins))) &&
+      al_truthy(xavRegOkP(xavI2(ins))) &&
+      al_truthy(fixnump(xavI3(ins))) &&
+      (xavI3(ins) >= 0n) &&
+      (xavI3(ins) <= 5n))) {
+      return null;
+    } else {
+      return (fnName + "@" + al_str(idx) + ": invalid alu32-rr operand in op 279");
+    }
+  } else if ((op === 280n)) {
+    if (((alen === 4n) &&
+      al_truthy(xavRegOkP(xavI1(ins))) &&
+      al_truthy(fixnump(xavI2(ins))) &&
+      (xavI2(ins) >= 1n) &&
+      (xavI2(ins) <= 31n) &&
+      al_truthy(fixnump(xavI3(ins))) &&
+      (xavI3(ins) >= 0n) &&
+      (xavI3(ins) <= 2n))) {
+      return null;
+    } else {
+      return (fnName + "@" + al_str(idx) + ": invalid sh32-ri operand in op 280");
+    }
+  } else if (((alen === 4n) &&
+    al_truthy(xavRegOkP(xavI1(ins))) &&
+    al_truthy(xavRegOkP(xavI2(ins))) &&
+    al_truthy(xavI32OkP(xavI3(ins))))) {
+    return null;
+  } else {
+    return (fnName + "@" + al_str(idx) + ": invalid imul-rri32 operand in op 281");
+  }
+}
+
 /**
  * Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
  * Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
@@ -1204,14 +1242,20 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 278n) ||
+      (op > 281n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..278: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..281: " + al_str(op));
     } else {
       switch (op) {
+        case 279n:
+        case 280n:
+        case 281n:
+        {
+          return xavAmirCheckAlu32Bounds(ins, fnName, idx, op, alen);
+        }
         case 0n:
         case 5n:
         case 6n:
@@ -2118,6 +2162,9 @@ function xavFpxKeepSmP(op) {
     case 276n:
     case 277n:
     case 278n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return true;
     }
@@ -2468,9 +2515,18 @@ function xavAmirRwMasks(ins) {
     case 35n:
     case 36n:
     case 266n:
+    case 280n:
     {
       const b = xavBitm(xavI1(ins));
       return [b, b, 0n, 0n];
+    }
+    case 279n:
+    {
+      return [(xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), xavBitm(xavI1(ins)), 0n, 0n];
+    }
+    case 281n:
+    {
+      return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
     case 22n:
     case 28n:
@@ -2566,6 +2622,9 @@ function xavAmirMemInfo(ins) {
     case 163n:
     case 186n:
     case 191n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return [0n, 0n, 0n, 0n];
     }
@@ -2595,7 +2654,7 @@ function xavAmirMemInfo(ins) {
 }
 
 /**
- * AIR MIR abstract state (14-element flat vector for O(1) indexed access):
+ * AIR MIR abstract state (19-element flat vector for O(1) indexed access):
  *   0: rsp           (int <= 0, multiple of 8)
  *   1: nslots        (int >= 0 from prologue push-i)
  *   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
@@ -2627,10 +2686,10 @@ function xavAmirMemInfo(ins) {
  *                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
  *                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
  *                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
- *  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
- *                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
- *                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
- *                     xav-amir-mk-stf after each instruction.
+ *  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, environment identity and fuel facts, Section 9d in
+ *                     xa_irv_mir_policy.aln: fail-closed here, stepped by xav-amir-mk-stf)
+ *  18: fu            (8-bit EFLAGS definedness & known-cl word: bits 0..3 CF/ZF/OF/SF+PF undef, 4 bt-rr hint,
+ *                     5 ZF_DEF MUST-bit, 6..7 known `cl & 63` class 0=unk/1=0/2=1/3=>1; xav-amir-step-fu)
  */
 /** @param {bigint} rsp @param {bigint} nslots @param {bigint} flags @param {bigint} amask @param {bigint} r12b @param {bigint} vk @param {XaiRslotsMap} rslots @param {bigint} aux @param {bigint} nfx @param {XaiFpMap} fpm @param {XaiIntIntMap} ubnds @param {bigint} um @param {bigint} cd @returns {XaiAmirSt} */
 function xavAmirMkSt(rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm, ubnds, um, cd) {
@@ -2652,6 +2711,7 @@ function xavAmirMkSt(rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nf
     4294967295n,
     0n,
     sym("all"),
+    0n,
     0n
   ];
 }
@@ -2668,7 +2728,7 @@ function xavCdMv(cd) {
   return [sym("fxand"), [sym("fxshr"), cd, 16n], 15n];
 }
 
-/** Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, R2-03 bits 21..56, and bt-rr CF-only bit 57. */
+/** Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, and R2-03 bits 21..56 (slot 18 `fu` tracks EFLAGS definedness and known-cl class). */
 /** @param {bigint} dead @param {bigint} mv @param {bigint} hi @returns {bigint} */
 function xavCdPack(dead, mv, hi) {
   return (dead | (al_wrap((mv << 16n)) | (hi & 288230376150663168n)));
@@ -3491,7 +3551,7 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 278n) ||
+      (op > 281n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
@@ -4118,7 +4178,7 @@ function xavAmirSoffsEqP(a, b) {
   }
 }
 
-/** Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence. */
+/** Check structural equality of two 19-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence. */
 /** @param {XaiAmirSt} s1 @param {XaiAmirSt} s2 @returns {boolean} */
 function xavAmirStEqP(s1, s2) {
   return (
@@ -4153,12 +4213,16 @@ function xavAmirStEqP(s1, s2) {
                                                           ? (
                                                             (al_at(s1, 13n) === al_at(s2, 13n))
                                                               ? (
-                                                                al_truthy(xavAmirSoffsEqP(al_at(s1, 7n), al_at(s2, 7n)))
+                                                                (al_at(s1, 18n) === al_at(s2, 18n))
                                                                   ? (
-                                                                    al_truthy(xavRslotsEqP(al_at(s1, 6n), al_at(s2, 6n)))
+                                                                    al_truthy(xavAmirSoffsEqP(al_at(s1, 7n), al_at(s2, 7n)))
                                                                       ? (
-                                                                        al_truthy(xavFpmEqP(al_at(s1, 10n), al_at(s2, 10n)))
-                                                                          ? xavUbndEqP(al_at(s1, 11n), al_at(s1, 12n), al_at(s2, 11n), al_at(s2, 12n))
+                                                                        al_truthy(xavRslotsEqP(al_at(s1, 6n), al_at(s2, 6n)))
+                                                                          ? (
+                                                                            al_truthy(xavFpmEqP(al_at(s1, 10n), al_at(s2, 10n)))
+                                                                              ? xavUbndEqP(al_at(s1, 11n), al_at(s1, 12n), al_at(s2, 11n), al_at(s2, 12n))
+                                                                              : null
+                                                                          )
                                                                           : null
                                                                       )
                                                                       : null
@@ -4245,6 +4309,7 @@ function xavAmirStMerge(old, new_, fnName, blk) {
     const mnfx = xavNfxMerge(al_at(old, 9n), al_at(new_, 9n));
     const mfpm = xavFpmMerge(fpm1, fpm2);
     const mcd = xavCdJoin(al_at(old, 13n), al_at(new_, 13n));
+    const mfu = xavAmirFuJoin(al_at(old, 18n), al_at(new_, 18n));
     const [mub, mum] = xavUbndMerge(al_at(old, 11n), al_at(old, 12n), al_at(new_, 11n), al_at(new_, 12n));
     const [mca, mcb, mcm, mce] = xavAmirCfiJoin(old, new_);
     if (((mns === ns1) &&
@@ -4256,6 +4321,7 @@ function xavAmirStMerge(old, new_, fnName, blk) {
       (mnfx === al_at(old, 9n)) &&
       (mum === al_at(old, 12n)) &&
       (mcd === al_at(old, 13n)) &&
+      (mfu === al_at(old, 18n)) &&
       al_eq(mrs, al_at(old, 6n)) &&
       al_eq(mfpm, fpm1) &&
       al_eq(mub, al_at(old, 11n)) &&
@@ -4283,7 +4349,8 @@ function xavAmirStMerge(old, new_, fnName, blk) {
         mca,
         mcb,
         mcm,
-        mce
+        mce,
+        mfu
       ]];
     }
   }

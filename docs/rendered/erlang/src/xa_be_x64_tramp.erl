@@ -3258,15 +3258,15 @@ xa_be_x64_lc_rw_def(Ins) ->
     Op = al_car(Ins),
     case Op of
         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 51; AlCase_1 =:= 75; AlCase_1 =:= 191; AlCase_1 =:= 267 -> al_cons(0, 0);
-        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 2; AlCase_2 =:= 14; AlCase_2 =:= 38; AlCase_2 =:= 56; AlCase_2 =:= 77; AlCase_2 =:= 135; AlCase_2 =:= 143; AlCase_2 =:= 245; AlCase_2 =:= 261 -> D = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
+        AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 2; AlCase_2 =:= 14; AlCase_2 =:= 38; AlCase_2 =:= 56; AlCase_2 =:= 77; AlCase_2 =:= 135; AlCase_2 =:= 143; AlCase_2 =:= 245; AlCase_2 =:= 261; AlCase_2 =:= 281 -> D = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
         al_cons((D bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), D);
         AlCase_3 when AlCase_3 =:= 4; AlCase_3 =:= 15; AlCase_3 =:= 16 -> D_1 = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
         al_cons(D_1, D_1);
         AlCase_4 when AlCase_4 =:= 10; AlCase_4 =:= 13 -> al_cons(al_wrap((1 bsl (al_nth(1, Ins) band 63))), 0);
-        AlCase_5 when AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 31; AlCase_5 =:= 32; AlCase_5 =:= 33; AlCase_5 =:= 34; AlCase_5 =:= 35; AlCase_5 =:= 36; AlCase_5 =:= 61; AlCase_5 =:= 62; AlCase_5 =:= 141; AlCase_5 =:= 266 -> D_2 = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
+        AlCase_5 when AlCase_5 =:= 11; AlCase_5 =:= 12; AlCase_5 =:= 31; AlCase_5 =:= 32; AlCase_5 =:= 33; AlCase_5 =:= 34; AlCase_5 =:= 35; AlCase_5 =:= 36; AlCase_5 =:= 61; AlCase_5 =:= 62; AlCase_5 =:= 141; AlCase_5 =:= 266; AlCase_5 =:= 280 -> D_2 = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
         al_cons(D_2, D_2);
         AlCase_6 when AlCase_6 =:= 22; AlCase_6 =:= 28; AlCase_6 =:= 263 -> al_cons((al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), 0);
-        AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 25; AlCase_7 =:= 26; AlCase_7 =:= 27; AlCase_7 =:= 37; AlCase_7 =:= 163 -> D_3 = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
+        AlCase_7 when AlCase_7 =:= 23; AlCase_7 =:= 24; AlCase_7 =:= 25; AlCase_7 =:= 26; AlCase_7 =:= 27; AlCase_7 =:= 37; AlCase_7 =:= 163; AlCase_7 =:= 279 -> D_3 = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
         al_cons((D_3 bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), D_3);
         AlCase_8 when AlCase_8 =:= 40; AlCase_8 =:= 42; AlCase_8 =:= 44; AlCase_8 =:= 120; AlCase_8 =:= 148; AlCase_8 =:= 187; AlCase_8 =:= 246; AlCase_8 =:= 247 -> D_4 = al_wrap((1 bsl (al_nth(1, Ins) band 63))),
         al_cons((D_4 bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))), D_4);

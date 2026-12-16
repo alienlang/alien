@@ -1606,7 +1606,7 @@ fun xavInstRwMasks(ins: Any?): Any? {
         10L, 13L -> {
             return listOf(xavBitm(xavI1(ins)), 0L, 0L, 0L)
         }
-        11L, 12L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 137L, 138L, 207L, 183L, 266L -> {
+        11L, 12L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 137L, 138L, 207L, 183L, 266L, 280L -> {
             val b = xavBitm(xavI1(ins))
             return listOf(b, b, 0L, 0L)
         }
@@ -1686,7 +1686,17 @@ fun xavInstRwMasks(ins: Any?): Any? {
             val s = xavI3(ins)
             return listOf(xavBitm(d) or xavBitm(s), xavBitm(d), 0L, 0L)
         }
-        77L -> {
+        279L -> {
+            val d = xavI1(ins)
+            val s = xavI2(ins)
+            val k = xavI3(ins)
+            if (d == s && (k == 1L || k == 4L)) {
+                return listOf(0L, xavBitm(d), 0L, 0L)
+            } else {
+                return listOf(xavBitm(d) or xavBitm(s), xavBitm(d), 0L, 0L)
+            }
+        }
+        77L, 281L -> {
             return listOf(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0L, 0L)
         }
         79L, 92L, 259L -> {
@@ -2212,7 +2222,7 @@ fun xavRtNonfxRetP(tgt: Any?): Any? {
 fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, rsp: Long, framed: Boolean, nslots: Long, vk: Long, rslots: XaiRslotsMap, r10Alloc: Boolean, nfx: Long, codeLbls: XaiStrSet, fpm: XaiFpMap): Any? {
     val op = ins.first
     when (op) {
-        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 177L, 183L, 235L, 236L, 245L, 246L, 247L, 260L, 261L, 266L, 271L, 272L -> {
+        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 177L, 183L, 235L, 236L, 245L, 246L, 247L, 260L, 261L, 266L, 271L, 272L, 279L, 280L, 281L -> {
             val d = xavI1(ins)
             return Triple(xavVkSet(vk, d, 2L), rslots, xavNfxClr(nfx, d))
         }
@@ -3092,7 +3102,7 @@ private fun xavImplTag7W(imap: XaiInstVec, lo: Long, idx: Long, f: Long): Long {
 // True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
 private fun xavSlotEqPureOpP(op: Long): Boolean {
     when (op) {
-        0L, 1L, 2L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 15L, 16L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 263L, 266L, 29L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 50L, 51L, 52L, 56L, 57L, 58L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 68L, 69L, 70L, 71L, 75L, 76L, 77L, 78L, 79L, 80L, 81L, 82L, 83L, 84L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 93L, 94L, 95L, 97L, 99L, 100L, 101L, 102L, 114L, 116L, 117L, 118L, 119L, 120L, 135L, 139L, 140L, 141L, 143L, 145L, 148L, 150L, 152L, 153L, 154L, 155L, 156L, 157L, 163L, 168L, 169L, 170L, 179L, 180L, 181L, 183L, 184L, 185L, 186L, 187L, 189L, 191L, 267L, 192L, 193L, 195L, 196L, 197L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 210L, 212L, 213L, 214L, 215L, 216L, 225L, 226L, 238L, 239L, 240L, 241L, 242L, 245L, 246L, 247L, 249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L, 259L, 260L, 261L, 262L, 264L, 265L, 268L, 269L, 270L, 271L, 272L, 273L, 274L, 275L, 276L, 277L, 278L -> {
+        0L, 1L, 2L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 15L, 16L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 263L, 266L, 29L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 50L, 51L, 52L, 56L, 57L, 58L, 60L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 68L, 69L, 70L, 71L, 75L, 76L, 77L, 78L, 79L, 80L, 81L, 82L, 83L, 84L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 93L, 94L, 95L, 97L, 99L, 100L, 101L, 102L, 114L, 116L, 117L, 118L, 119L, 120L, 135L, 139L, 140L, 141L, 143L, 145L, 148L, 150L, 152L, 153L, 154L, 155L, 156L, 157L, 163L, 168L, 169L, 170L, 179L, 180L, 181L, 183L, 184L, 185L, 186L, 187L, 189L, 191L, 267L, 192L, 193L, 195L, 196L, 197L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 210L, 212L, 213L, 214L, 215L, 216L, 225L, 226L, 238L, 239L, 240L, 241L, 242L, 245L, 246L, 247L, 249L, 250L, 251L, 252L, 253L, 254L, 255L, 256L, 257L, 258L, 259L, 260L, 261L, 262L, 264L, 265L, 268L, 269L, 270L, 271L, 272L, 273L, 274L, 275L, 276L, 277L, 278L, 279L, 280L, 281L -> {
             return true
         }
         else -> {

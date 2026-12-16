@@ -1,0 +1,168 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Regression: 32-bit zero-extending ALU fusion (opcodes 266/279/280/281, incl. live dirty upper-32 halves & shift-32 guard),
+;; SWAR imm64 l.and/l.or hoisting with non-cancelling full-64-bit checksum, and SYS-5 Big-O rewrites (single/multi/join
+;; map-keys, multi-use proven-list len/length zero comparisons, reversed/generic comparisons, and exact trap payloads).
+
+;; Prevent compile-time constant folding of runtime test inputs.
+(def- hide (x) (car (list x)))
+
+;; Capture an execution outcome vector `(ok payload)` via `xa-try`.
+(def- try1 (f) (!try) (xa-try f))
+
+;; Exercise 32-bit zero-extending ALU ops (add/sub/xor/or/imul/shl/shr) on full 64-bit inputs with dirty upper 32 bits.
+(def- u32-mix ((a int) (b int)) -> (list i64)
+  (let* ((x1 (u64-and (u64+ a b) 4294967295))
+         (x2 (u64-and (u64- a b) 4294967295))
+         (x3 (u64-and (u64-xor a b) 4294967295))
+         (x4 (u64-and (u64-or a b) 4294967295))
+         (x5 (u64-and (u64* a b) 4294967295))
+         (x6 (u64-and (u64* a 461845907) 4294967295))
+         (x7 (u64-and (u64* b -862048943) 4294967295))
+         (x8 (u64-and (u64+ a 12345) 4294967295))
+         (x9 (u64-and (u64- a 12345) 4294967295))
+         (x10 (u64-and (u64-shl a 11) 4294967295))
+         (x11 (u64-shr (u64-and a 4294967295) 11))
+         (x12 (u64-and (u64-shl a 32) 4294967295))
+         (x13 (u64-and (u64-shl a 31) 4294967295))
+         (x14 (u64-shr (u64-and a 4294967295) 31)))
+    (list (if (fixnump x1) x1 -1) (if (fixnump x2) x2 -1) (if (fixnump x3) x3 -1)
+          (if (fixnump x4) x4 -1) (if (fixnump x5) x5 -1) (if (fixnump x6) x6 -1)
+          (if (fixnump x7) x7 -1) (if (fixnump x8) x8 -1) (if (fixnump x9) x9 -1)
+          (if (fixnump x10) x10 -1) (if (fixnump x11) x11 -1) (if (fixnump x12) x12 -1)
+          (if (fixnump x13) x13 -1) (if (fixnump x14) x14 -1))))
+
+;; Exercise in-place 32-bit add-imm32 (`266`) fusion on dirty upper-32 input.
+(def- u32-add32 ((a int)) -> i64
+  (let* ((x (u64-and (u64+ a 12345) 4294967295))
+         (y (u64-xor x (u64-shr x 7))))
+    (if (fixnump y) y -1)))
+
+;; Exercise in-place 32-bit imul-imm32 (`281`) and shift-imm (`280`) fusion on dirty upper-32 input.
+(def- u32-step ((a int)) -> i64
+  (let* ((x (u64-and (u64+ a 12345) 4294967295))
+         (y (u64-and (u64* x 461845907) 4294967295))
+         (z (u64-and (u64-xor y (u64-shr y 11)) 4294967295)))
+    (if (fixnump z) z -1)))
+
+;; Build a 64-bit unsigned word from explicit runtime high and low 32-bit halves.
+(def- mk-u64-hl ((hi i64) (lo i64)) -> int
+  (u64-or (u64-shl (u64 hi) 32) (u64-and (u64 lo) 4294967295)))
+
+;; Single-use `(len (map-keys m))` rewritten to O(1) `rt_b_map_len`.
+(def- mk-len1 ((m map)) -> i64 (len (map-keys m)))
+
+;; Single-use `(length (map-keys m))` rewritten to O(1) `rt_b_map_len`.
+(def- mk-len2 ((m map)) -> i64 (length (map-keys m)))
+
+;; Single-use `(null (map-keys m))` rewritten to O(1) `(= (rt_b_map_len m) 0)`.
+(def- mk-null ((m map)) -> bool (null (map-keys m)))
+
+;; Single-use `(pairp (map-keys m))` rewritten to O(1) `(> (rt_b_map_len m) 0)`.
+(def- mk-pair ((m map)) -> bool (pairp (map-keys m)))
+
+;; Multi-use size-only `map-keys` sharing one O(1) `rt_b_map_len` across len/length/null/pairp.
+(def- mk-multi ((m map)) -> (list any)
+  (let ((ks (map-keys m)))
+    (list (len ks) (length ks) (null ks) (pairp ks))))
+
+;; CFG-join size-only `map-keys` across conditional branches rewritten to O(1) `rt_b_map_len`.
+(def- mk-join ((b bool) (m map) (n map)) -> (list any)
+  (let ((ks (if b (map-keys m) (map-keys n))))
+    (list (len ks) (null ks) (pairp ks))))
+
+;; CFG-join size-only `map-keys` with a `nil` empty arm rewritten to O(1) `rt_b_map_len` / `0`.
+(def- mk-join-nil ((b bool) (m map)) -> (list any)
+  (let ((ks (if b (map-keys m) nil)))
+    (list (len ks) (null ks) (pairp ks))))
+
+;; Dynamic `len(map-keys)` preserving exact `rt_err_not_map` trap payload.
+(def- mk-len-dyn (m) (len (map-keys m)))
+
+;; Dynamic `length(map-keys)` preserving exact `rt_err_not_map` trap payload.
+(def- mk-length-dyn (m) (length (map-keys m)))
+
+;; Dynamic `null(map-keys)` preserving exact `rt_err_not_map` trap payload.
+(def- mk-null-dyn (m) (null (map-keys m)))
+
+;; Dynamic `pairp(map-keys)` preserving exact `rt_err_not_map` trap payload.
+(def- mk-pair-dyn (m) (pairp (map-keys m)))
+
+;; Exercise direct, reversed, fixnum, numeric, and generic proven-list zero comparisons.
+(def- lst-cmps ((xs (list any))) -> (list bool)
+  (list (fx= (len xs) 0) (fx= 0 (len xs)) (fx<= (len xs) 0) (fx> (len xs) 0)
+        (fx< 0 (len xs)) (fx>= (len xs) 0) (fx< (len xs) 0) (not (fx= (len xs) 0))
+        (= (length xs) 0) (= 0 (length xs)) (> (length xs) 0) (not (= (length xs) 0))
+        (<= 0 (len xs)) (> 0 (len xs)) (>= 0 (len xs))))
+
+;; Tail-recursive list drain using a shared `n = len(xs)` across two zero comparisons (`= n 0` and `> n 0`).
+(def- lst-drain-multi ((xs (list any)) (acc i64)) -> i64
+  (let ((n (len xs)))
+    (cond
+      ((= n 0) acc)
+      ((> n 0) (lst-drain-multi (cdr xs) (fx+ acc 1)))
+      (t -999))))
+
+;; Tail-recursive list drain using a CFG-joined `n = (if b (len xs) (length xs))` across two zero comparisons.
+(def- lst-drain-join ((xs (list any)) (b bool) (acc i64)) -> i64
+  (let ((n (if b (len xs) (length xs))))
+    (cond
+      ((= n 0) acc)
+      ((> n 0) (lst-drain-join (cdr xs) (not b) (fx+ acc 1)))
+      (t -999))))
+
+;; Populate a map with `n` integer entries `[i..n)`.
+(def- fill-map ((i i64) (n i64) (m map)) -> map
+  (if (fx>= i n) m (fill-map (fx+ i 1) n (put m i (fx* i 3)))))
+
+;; Build a list of `n` integers for O(n) drain verification.
+(def- fill-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (fill-list (fx- n 1) (cons n acc))))
+
+;; Varying full-64-bit SWAR loop exercising both 2-use `l.and` and 2-use `l.or` imm64 masks with non-cancelling checksum.
+(def- swar-hi-or-loop ((i i64) (n i64) (acc int)) -> (list i64)
+  (if (fx>= i n)
+    (let ((lo (u64-and acc 4294967295))
+          (hi (u64-shr acc 32)))
+      (list (if (fixnump lo) lo -1) (if (fixnump hi) hi -1)))
+    (let* ((w0 (u64+ (u64-shl (u64 (fx+ i 17)) 33) (u64 (fx* (fx+ i 1) 16843009))))
+           (w1 (u64-xor w0 1073741827))
+           (m0 (u64-and w0 9259542123273814144))
+           (m1 (u64-and w1 9259542123273814144))
+           (o0 (u64-or m0 6944656592455360608))
+           (o1 (u64-or m1 6944656592455360608))
+           (na (u64+ (u64* acc 1315423911) (u64-xor o0 (u64-shr o1 3)))))
+      (swar-hi-or-loop (fx+ i 1) n na))))
+
+;; Run all Wave H-4 ALU32, SWAR hoist, and SYS-5 Big-O end-to-end checks.
+(def main () (!try)
+  (let* ((m0 (map))
+         (m1 (put (map) "a" 1))
+         (m200 (fill-map 0 200 (map)))
+         (imp (cons 1 2))
+         (r-len (try1 (lambda () (mk-len-dyn (hide 42)))))
+         (r-lng (try1 (lambda () (mk-length-dyn (hide 42)))))
+         (r-nul (try1 (lambda () (mk-null-dyn (hide "notmap")))))
+         (r-par (try1 (lambda () (mk-pair-dyn (hide "notmap")))))
+         (u-hi1 (mk-u64-hl (hide 305419896) (hide 3735928559)))
+         (u-hi2 (mk-u64-hl (hide 2271560481) (hide 2882400018)))
+         (u-neg (u64 (hide -123456789012345)))
+         (u-max (mk-u64-hl (hide 4294967295) (hide 2147483648))))
+    (list
+      (u32-mix u-hi1 u-hi2)
+      (u32-mix u-neg u-max)
+      (u32-mix (mk-u64-hl (hide 1) (hide 0)) (mk-u64-hl (hide 2147483647) (hide 4294967295)))
+      (list (u32-add32 u-hi1) (u32-add32 u-neg) (u32-step u-hi1) (u32-step u-neg) (u32-step u-max))
+      (list (mk-len1 m0) (mk-len2 m0) (mk-null m0) (mk-pair m0))
+      (list (mk-len1 m1) (mk-len2 m1) (mk-null m1) (mk-pair m1))
+      (list (mk-len1 m200) (mk-len2 m200) (mk-null m200) (mk-pair m200))
+      (list (mk-multi m0) (mk-multi m200))
+      (list (mk-join (hide t) m1 m200) (mk-join (hide nil) m1 m200) (mk-join (hide t) m0 m1))
+      (list (mk-join-nil (hide t) m200) (mk-join-nil (hide nil) m200) (mk-join-nil (hide t) m0))
+      (list (at r-len 0) (at r-len 1) (at r-lng 0) (at r-lng 1)
+            (at r-nul 0) (at r-nul 1) (at r-par 0) (at r-par 1))
+      (lst-cmps nil)
+      (lst-cmps (list 10 20 30))
+      (lst-cmps (hide imp))
+      (lst-drain-multi (fill-list 250 nil) 0)
+      (lst-drain-join (fill-list 250 nil) (hide t) 0)
+      (swar-hi-or-loop 0 37 (u64 (hide 123456789))))))

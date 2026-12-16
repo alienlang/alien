@@ -2779,7 +2779,7 @@ func xaBeX64LcRwDef(_ ins: Any?) -> Any? {
     switch op {
     case 0, 5, 6, 7, 8, 51, 75, 191, 267:
         return (0, 0)
-    case 1, 2, 14, 38, 56, 77, 135, 143, 245, 261:
+    case 1, 2, 14, 38, 56, 77, 135, 143, 245, 261, 281:
         let d = 1 << nth(1, ins)
         return (d | (1 << nth(2, ins)), d)
     case 4, 15, 16:
@@ -2787,12 +2787,12 @@ func xaBeX64LcRwDef(_ ins: Any?) -> Any? {
         return (d, d)
     case 10, 13:
         return (1 << nth(1, ins), 0)
-    case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 141, 266:
+    case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 141, 266, 280:
         let d = 1 << nth(1, ins)
         return (d, d)
     case 22, 28, 263:
         return ((1 << nth(1, ins)) | (1 << nth(2, ins)), 0)
-    case 23, 24, 25, 26, 27, 37, 163:
+    case 23, 24, 25, 26, 27, 37, 163, 279:
         let d = 1 << nth(1, ins)
         return (d | (1 << nth(2, ins)), d)
     case 40, 42, 44, 120, 148, 187, 246, 247:

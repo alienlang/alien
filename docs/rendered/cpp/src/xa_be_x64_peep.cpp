@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 144 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1856,6 +1856,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{266}:
       case int64_t{271}:
       case int64_t{272}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         return true;
       }
@@ -9395,6 +9398,172 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return nullptr;
       }
     }
+  }
+}
+
+/// Zero-alloc pre-check: true when `xs` contains any self-zero-extension `(56 d d)` on a non-frame GPR.
+// local
+[[nodiscard]] bool xa_be_x64_has_op56_self_p(auto xs) {
+  if (al_is_null(xs)) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto ins = al_head(xs);
+    return ((al_head(ins) == int64_t{56}) &&
+      (al_nth(int64_t{1}, ins) == al_nth(int64_t{2}, ins)) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{5})));
+  }())) {
+    return true;
+  } else {
+    return xa_be_x64_has_op56_self_p(al_tail(xs));
+  }
+}
+
+/// Fuse 64-bit ALU + trailing `(56 d d)` (`x & 0xffffffff`) into zero-extending 32-bit x86-64 ops (`266`/`279`/`280`/`281`),
+/// and `(56 d d) + (35 d k)` into `shrl` (`280`), when EFLAGS are dead after the fused pair.
+// local
+[[nodiscard]] AlVal xa_be_x64_pp_alu32_loop(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    const auto r1 = al_tail(xs);
+    const auto n56 = (al_is_pair(r1) &&
+      (al_head(al_head(r1)) == int64_t{56}) &&
+      (al_nth(int64_t{1}, al_head(r1)) == al_nth(int64_t{2}, al_head(r1))));
+    if (al_truthy(n56) &&
+      ((op == int64_t{266}) ||
+        (op == int64_t{279}) ||
+        (op == int64_t{280}) ||
+        (op == int64_t{281})) &&
+      (al_nth(int64_t{1}, al_head(r1)) == al_nth(int64_t{1}, ins))) {
+      return xa_be_x64_pp_alu32_loop(al_tail(r1), al_cons(ins, acc));
+    } else if (al_truthy(n56) &&
+      ((op == int64_t{23}) ||
+        (op == int64_t{24}) ||
+        (op == int64_t{25}) ||
+        (op == int64_t{26}) ||
+        (op == int64_t{27}) ||
+        (op == int64_t{37})) &&
+      (al_nth(int64_t{1}, al_head(r1)) == al_nth(int64_t{1}, ins)) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{5})) &&
+      al_truthy(xa_be_x64_pp_flags_dead_p(al_tail(r1), int64_t{16}))) {
+      return xa_be_x64_pp_alu32_loop(
+        al_tail(r1),
+        al_cons(al_list(
+          int64_t{279},
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          [&]() -> AlVal {
+            const auto xar_case_k = op;
+            if (al_is_int(xar_case_k)) {
+              switch (al_int(xar_case_k)) {
+                case int64_t{23}:
+                {
+                  return int64_t{0};
+                }
+                case int64_t{24}:
+                {
+                  return int64_t{1};
+                }
+                case int64_t{25}:
+                {
+                  return int64_t{2};
+                }
+                case int64_t{26}:
+                {
+                  return int64_t{3};
+                }
+                case int64_t{27}:
+                {
+                  return int64_t{4};
+                }
+                default: break;
+              }
+            }
+            return int64_t{5};
+          }()
+        ), acc)
+      );
+    } else if (al_truthy(n56) &&
+      ((op == int64_t{11}) ||
+        ((op == int64_t{12}) && (!(al_equal(al_nth(int64_t{2}, ins), int64_t{-2147483648}))))) &&
+      (al_nth(int64_t{1}, al_head(r1)) == al_nth(int64_t{1}, ins)) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{5})) &&
+      al_truthy(xa_be_x64_pp_flags_dead_p(al_tail(r1), int64_t{16}))) {
+      return xa_be_x64_pp_alu32_loop(
+        al_tail(r1),
+        al_cons(al_list(
+          int64_t{266},
+          al_nth(int64_t{1}, ins),
+          al_if((op == int64_t{11}), [&]() { return al_nth(int64_t{2}, ins); }, [&]() { return al_fx_sub(int64_t{0}, al_nth(int64_t{2}, ins)); })
+        ), acc)
+      );
+    } else if (al_truthy(n56) &&
+      (op == int64_t{34}) &&
+      (al_nth(int64_t{1}, al_head(r1)) == al_nth(int64_t{1}, ins)) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{5})) &&
+      al_is_int(al_nth(int64_t{2}, ins)) &&
+      (!(al_is_f64(al_nth(int64_t{2}, ins)))) &&
+      (al_nth(int64_t{2}, ins) >= int64_t{1}) &&
+      (al_nth(int64_t{2}, ins) <= int64_t{31}) &&
+      al_truthy(xa_be_x64_pp_flags_dead_p(al_tail(r1), int64_t{16}))) {
+      return xa_be_x64_pp_alu32_loop(
+        al_tail(r1),
+        al_cons(al_list(int64_t{280}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), int64_t{0}), acc)
+      );
+    } else if (al_truthy(n56) &&
+      (op == int64_t{77}) &&
+      (al_nth(int64_t{1}, al_head(r1)) == al_nth(int64_t{1}, ins)) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{5})) &&
+      al_truthy(xa_be_x64_pp_flags_dead_p(al_tail(r1), int64_t{16}))) {
+      return xa_be_x64_pp_alu32_loop(
+        al_tail(r1),
+        al_cons(al_list(
+          int64_t{281},
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          al_nth(int64_t{3}, ins)
+        ), acc)
+      );
+    } else if ((op == int64_t{56}) &&
+      (al_nth(int64_t{1}, ins) == al_nth(int64_t{2}, ins)) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{4})) &&
+      (!(al_nth(int64_t{1}, ins) == int64_t{5})) &&
+      al_is_pair(r1) &&
+      (al_head(al_head(r1)) == int64_t{35}) &&
+      (al_nth(int64_t{1}, al_head(r1)) == al_nth(int64_t{1}, ins)) &&
+      al_is_int(al_nth(int64_t{2}, al_head(r1))) &&
+      (!(al_is_f64(al_nth(int64_t{2}, al_head(r1))))) &&
+      (al_nth(int64_t{2}, al_head(r1)) >= int64_t{1}) &&
+      (al_nth(int64_t{2}, al_head(r1)) <= int64_t{31}) &&
+      al_truthy(xa_be_x64_pp_flags_dead_p(al_tail(r1), int64_t{16}))) {
+      return xa_be_x64_pp_alu32_loop(
+        al_tail(r1),
+        al_cons(al_list(
+          int64_t{280},
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, al_head(r1)),
+          int64_t{1}
+        ), acc)
+      );
+    } else {
+      return xa_be_x64_pp_alu32_loop(r1, al_cons(ins, acc));
+    }
+  }
+}
+
+/// Zero-alloc-guarded 32-bit zero-extending ALU fusion pass (O(n) no-op when no `(56 d d)` exists).
+[[nodiscard]] AlVal xa_be_x64_pp_alu32_pass(auto ir) {
+  if (al_is_pair(ir) && xa_be_x64_has_op56_self_p(ir)) {
+    return xa_be_x64_pp_alu32_loop(ir, nullptr);
+  } else {
+    return ir;
   }
 }
 

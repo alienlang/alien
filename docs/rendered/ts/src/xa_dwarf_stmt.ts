@@ -1493,7 +1493,10 @@ export function xaDwsX64DstLoc(ins: unknown): unknown {
       (op === 141n) ||
       (op === 145n) ||
       (op === 148n) ||
-      (op === 266n))) {
+      (op === 266n) ||
+      (op === 279n) ||
+      (op === 280n) ||
+      (op === 281n))) {
       return cons(sym("gpr"), a1);
     } else {
       return null;

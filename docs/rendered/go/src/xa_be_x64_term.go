@@ -4117,8 +4117,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 278) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..278 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 281) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..281 at #", alStr(idx)), errs)
 		} else if ((op == 191) || (op == 267)) {
 			if ((alTail(ins) == nil) ||
 				((alTail(alTail(ins)) == nil) &&
@@ -4498,6 +4498,43 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 		} else {
 			return alCons(alCat("invalid AVX2 int operand at #", alStr(idx)), errs)
 		}
+	case 279:
+		if ((xaListLen(ins) == 4) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
+			numberp(nth(3, ins)) &&
+			(!(f64p(nth(3, ins)))) &&
+			(nth(3, ins) >= 0) &&
+			(nth(3, ins) <= 5)) {
+			return errs
+		} else {
+			return alCons(alCat("invalid alu32-rr operand at #", alStr(idx)), errs)
+		}
+	case 280:
+		if ((xaListLen(ins) == 4) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			numberp(nth(2, ins)) &&
+			(!(f64p(nth(2, ins)))) &&
+			(nth(2, ins) >= 1) &&
+			(nth(2, ins) <= 31) &&
+			numberp(nth(3, ins)) &&
+			(!(f64p(nth(3, ins)))) &&
+			(nth(3, ins) >= 0) &&
+			(nth(3, ins) <= 2)) {
+			return errs
+		} else {
+			return alCons(alCat("invalid sh32-ri operand at #", alStr(idx)), errs)
+		}
+	case 281:
+		if ((xaListLen(ins) == 4) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
+			numberp(nth(3, ins)) &&
+			alTruthy(xaBeX64I32Fits(nth(3, ins)))) {
+			return errs
+		} else {
+			return alCons(alCat("invalid imul-rri32 operand at #", alStr(idx)), errs)
+		}
 	case 112:
 		if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
 			alTruthy(xaBeX64ChkRegP(nth(2, ins))) &&
@@ -4833,7 +4870,7 @@ func xaBeX64UpDeadRbpStP(off any, xs any, fuel int64) any {
 		} else if alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 1, 4, 15, 16, 56, 70, 163, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 69, 77, 78, 137, 138, 139, 141, 183, 189, 207:
+			case 1, 4, 15, 16, 56, 70, 163, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 69, 77, 78, 137, 138, 139, 141, 183, 189, 207, 266, 279, 280, 281:
 				return ((!(nth(1, x) == 4)) && (!(nth(1, x) == 5)))
 			case 40, 42, 44, 120, 148, 187:
 				return ((!(nth(1, x) == 4)) &&
@@ -4905,7 +4942,7 @@ func xaBeX64UpSafeDef(ins any, op any) any {
 	switch __xar_case_k {
 	case 5, 6, 10, 13, 22, 28, 263, 50, 51, 191, 267, 150:
 		return -1
-	case 1, 2, 4, 11, 12, 15, 16, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 38, 56, 61, 62, 69, 70, 77, 78, 135, 137, 138, 139, 141, 143, 163, 183, 189, 207, 245, 261:
+	case 1, 2, 4, 11, 12, 15, 16, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 38, 56, 61, 62, 69, 70, 77, 78, 135, 137, 138, 139, 141, 143, 163, 183, 189, 207, 245, 261, 266, 279, 280, 281:
 		d := nth(1, ins)
 		if (d == 5) {
 			return -2

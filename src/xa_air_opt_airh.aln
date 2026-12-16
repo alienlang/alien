@@ -507,17 +507,26 @@
          (if (and (equal opstr "call.rt") (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym) (pairp (cdr args)))
            (let ((rtn (str (xa-air-v-op-arg1 (nth 0 args)))))
              (cond
-               ((or (equal rtn "rt_b_len") (equal rtn "rt_b_at"))
+               ((or (equal rtn "rt_b_len") (equal rtn "rt_b_length") (equal rtn "rt_b_at"))
                 (let* ((f1 (xa-air-opt-h-op-facts (nth 1 args) fm))
                        (a1 (cond
                              ((xa-air-opt-h-facts-satisfy-p f1 "string") (xa-air-opt-attrs-set attrs "k1" "string"))
                              ((xa-air-opt-h-facts-satisfy-p f1 "vec") (xa-air-opt-attrs-set attrs "k1" "vec"))
+                             ((and (not (equal rtn "rt_b_at"))
+                                   (or (xa-air-opt-h-facts-satisfy-p f1 "list")
+                                       (xa-air-opt-h-facts-satisfy-p f1 "pair")
+                                       (xa-air-opt-h-facts-satisfy-p f1 "nil")))
+                              (xa-air-opt-attrs-set attrs "k1" "list"))
                              (t attrs)))
                        (a2 (if (and (equal rtn "rt_b_at") (pairp (cdr (cdr args)))
                                     (xa-air-opt-h-facts-satisfy-p (xa-air-opt-h-op-facts (nth 2 args) fm) "fix"))
                              (xa-air-opt-attrs-set a1 "k2" "fix")
                              a1)))
                   (cons a2 nil)))
+               ((or (equal rtn "rt_b_map_keys") (equal rtn "rt_b_map_len"))
+                (if (xa-air-opt-h-facts-satisfy-p (xa-air-opt-h-op-facts (nth 1 args) fm) "map")
+                  (cons (xa-air-opt-attrs-set attrs "k1" "map") nil)
+                  nil))
                ((or (equal rtn "rt_b_f64") (equal rtn "rt_b_f64_i64") (equal rtn "rt_b_f64_to_str"))
                 (if (xa-air-opt-h-facts-satisfy-p (xa-air-opt-h-op-facts (nth 1 args) fm) "fix")
                   (cons (xa-air-opt-attrs-set attrs "k1" "fix") nil)
@@ -619,7 +628,7 @@
     (let ((f (car flist)))
       (if (or (equal f "fix")
               (and (pairp f) (equal (car f) "kind") (pairp (cdr f)) (stringp (nth 1 f))
-                   (not (null (xa-air-kind-info (nth 1 f))))))
+                   (or (equal (nth 1 f) "list") (not (null (xa-air-kind-info (nth 1 f)))))))
         (xa-air-opt-h-filter-ir-facts (cdr flist) (cons f acc))
         (xa-air-opt-h-filter-ir-facts (cdr flist) acc)))))
 
@@ -2782,12 +2791,16 @@
          (mv-m (xa-air-opt-h-mv-map-of fn literals))
          (pt (xa-air-opt-h-passthru-core blocks0))
          (fr (xa-air-opt-h-facts-with-rpo-mv (car pt) blkidx0 mv-m))
+         (bg (xa-air-opt-h-bigo-blks (nth 0 fr) blkidx0 valtbl0))
+         (bg-blks (nth 0 bg))
+         (bg-chg (nth 1 bg))
+         (valtbl1 (nth 2 bg))
          (rr0 (nth 2 fr))
-         (nbh (vec-len (nth 0 fr)))
-         (has-hnd (if (fx<= nbh 1) nil (xa-air-opt-has-handler-p (nth 0 fr) 0 nbh)))
-         (gv (xa-air-opt-gvn-jt (nth 0 fr) blkidx0 rr0 t valtbl0 has-hnd t))
+         (nbh (vec-len bg-blks))
+         (has-hnd (if (fx<= nbh 1) nil (xa-air-opt-has-handler-p bg-blks 0 nbh)))
+         (gv (xa-air-opt-gvn-jt bg-blks blkidx0 rr0 t valtbl1 has-hnd t))
          (pre (if (nth 2 gv)
-                (xa-air-opt-h-pre-after-jt (nth 0 gv) blkidx0 valtbl0 has-hnd)
+                (xa-air-opt-h-pre-after-jt (nth 0 gv) blkidx0 valtbl1 has-hnd)
                 (cons (nth 0 gv) nil)))
          (pre-chg (cdr pre))
          (pre-blks (car pre))
@@ -2801,12 +2814,12 @@
                          (not (eq (nth 3 pr) (if (null gv-rr) nil (car gv-rr))))
                          (xa-air-opt-rpo-has-hcase-p (nth 3 pr) (nth 0 pr))))
          (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase)))
-         (rf (if (or (cdr pt) (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
+         (rf (if (or (cdr pt) bg-chg (nth 2 gv) pre-chg (cdr cr) (nth 2 pr))
                (xa-air-opt-h-refold-loop (car dr) (nth 1 pr) (fx+ (vec-len (car dr)) 2) nil literals mv-m)
                nil)))
     (cond
       ((and (pairp rf) (nth 1 rf)) (xa-air-opt-rebuild-fn-bi fn (nth 0 rf) (nth 2 rf)))
-      ((or (cdr pt) (nth 1 fr) (nth 1 gv) pre-chg (cdr cr) (nth 2 pr) (cdr dr))
+      ((or (cdr pt) bg-chg (nth 1 fr) (nth 1 gv) pre-chg (cdr cr) (nth 2 pr) (cdr dr))
        (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr)))
       (t fn))))
 
@@ -2867,3 +2880,62 @@
 ;; Public AIR-H module optimizer entry point with bounded inlining enabled.
 (def xa-air-opt-h-mod (hmod)
   (xa-air-opt-h-mod-opts hmod nil))
+
+;; Substitute renamed SSA variables from `ren-m` inside flat operand list `ops` (non-recursive on `blk-ref`/`sw-arm`).
+(def- xa-air-opt-h-bigo-sub-flat (ops ren-m acc)
+  (if (null ops) (reverse acc)
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (xa-air-opt-h-bigo-sub-flat (cdr ops) ren-m
+        (cons (if (and (eq tg 'var) (has ren-m (xa-air-v-op-arg1 op))) (list 'var (get ren-m (xa-air-v-op-arg1 op))) op) acc)))))
+
+;; Substitute renamed SSA variables from `ren-m` inside operand list `ops` (handling `var`, `blk-ref`, and `sw-arm`).
+(def- xa-air-opt-h-bigo-sub-ops (ops ren-m acc)
+  (if (null ops) (reverse acc)
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op))
+           (nop (cond
+                  ((and (eq tg 'var) (has ren-m (xa-air-v-op-arg1 op))) (list 'var (get ren-m (xa-air-v-op-arg1 op))))
+                  ((eq tg 'blk-ref) (list 'blk-ref (xa-air-v-op-arg1 op) (xa-air-opt-h-bigo-sub-flat (xa-air-v-op-arg2 op) ren-m nil)))
+                  ((eq tg 'sw-arm)
+                   (let* ((br (nth 2 op))
+                          (nbr (if (eq (xa-air-v-op-tag br) 'blk-ref)
+                                 (list 'blk-ref (xa-air-v-op-arg1 br) (xa-air-opt-h-bigo-sub-flat (xa-air-v-op-arg2 br) ren-m nil))
+                                 br)))
+                     (list 'sw-arm (nth 1 op) nbr)))
+                  (t op))))
+      (xa-air-opt-h-bigo-sub-ops (cdr ops) ren-m (cons nop acc)))))
+
+;; Substitute renamed SSA variables inside `"len-of"` fact entries of `fs`.
+(def- xa-air-opt-h-bigo-sub-facts (fs ren-m acc)
+  (if (null fs) (reverse acc)
+    (let ((f (car fs)))
+      (xa-air-opt-h-bigo-sub-facts (cdr fs) ren-m
+        (cons (if (and (pairp f) (pairp (cdr f)) (stringp (nth 1 f)) (equal (car f) "len-of") (has ren-m (nth 1 f)))
+                (list "len-of" (get ren-m (nth 1 f)))
+                f)
+              acc)))))
+
+;; Apply `ren-m` substitutions across parameter facts `ps`.
+(def- xa-air-opt-h-bigo-sub-params (ps ren-m acc)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (pfs (xa-air-v-param-facts p)))
+      (xa-air-opt-h-bigo-sub-params (cdr ps) ren-m
+        (cons (if (null pfs) p (list (xa-air-v-param-name p) (xa-air-v-param-type p) (xa-air-opt-h-bigo-sub-facts pfs ren-m nil))) acc)))))
+
+;; Apply `ren-m` substitutions across instruction vector `insts[i..n)`.
+(def- xa-air-opt-h-bigo-sub-insts ((insts vec) (i i64) (n i64) ren-m acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref insts i)) (args (xa-air-inst-args ins)) (fs (xa-air-inst-facts ins))
+           (nargs (xa-air-opt-h-bigo-sub-ops args ren-m nil))
+           (nfs (if (null fs) fs (xa-air-opt-h-bigo-sub-facts fs ren-m nil))))
+      (xa-air-opt-h-bigo-sub-insts insts (fx+ i 1) n ren-m
+        (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) nargs nfs (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))
+
+;; Apply `ren-m` substitutions across all blocks `[b..nb)` when any `len(map-keys)` or `len(xs)` call was collapsed.
+(def xa-air-opt-h-bigo-sub-blks ((blocks vec) (b i64) (nb i64) ren-m acc)
+  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (nps (xa-air-opt-h-bigo-sub-params (xa-air-blk-params blk) ren-m nil))
+           (niv (xa-air-opt-h-bigo-sub-insts iv 0 (vec-len iv) ren-m nil))
+           (ntm (if (null tm) tm (xa-air-mk-term (xa-air-term-op tm) (xa-air-opt-h-bigo-sub-ops (xa-air-term-args tm) ren-m nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
+      (xa-air-opt-h-bigo-sub-blks blocks (fx+ b 1) nb ren-m
+        (cons (xa-air-mk-blk b (xa-air-blk-name blk) nps niv ntm (xa-air-blk-attrs blk)) acc)))))

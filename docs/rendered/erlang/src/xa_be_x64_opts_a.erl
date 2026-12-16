@@ -194,22 +194,22 @@ xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
             false -> ((Live band 65535) bor (al_wrap((1 bsl (D band 63))) bor al_wrap((1 bsl (S band 63)))))
         end;
         AlCase_13 when AlCase_13 =:= 29; AlCase_13 =:= 30 -> (Live bor (65536 bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))));
-        AlCase_14 when AlCase_14 =:= 34; AlCase_14 =:= 35; AlCase_14 =:= 36; AlCase_14 =:= 61; AlCase_14 =:= 62; AlCase_14 =:= 137; AlCase_14 =:= 183; AlCase_14 =:= 138; AlCase_14 =:= 207; AlCase_14 =:= 141 -> (Live bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))));
-        37 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))));
-        AlCase_15 when AlCase_15 =:= 40; AlCase_15 =:= 42; AlCase_15 =:= 44; AlCase_15 =:= 187; AlCase_15 =:= 120; AlCase_15 =:= 148; AlCase_15 =:= 246; AlCase_15 =:= 247 -> ((Live band (131071 bxor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
-        AlCase_16 when AlCase_16 =:= 41; AlCase_16 =:= 43; AlCase_16 =:= 45; AlCase_16 =:= 188; AlCase_16 =:= 190; AlCase_16 =:= 248 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))));
-        AlCase_17 when AlCase_17 =:= 196; AlCase_17 =:= 197; AlCase_17 =:= 210 -> (Live bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
+        AlCase_14 when AlCase_14 =:= 34; AlCase_14 =:= 35; AlCase_14 =:= 36; AlCase_14 =:= 61; AlCase_14 =:= 62; AlCase_14 =:= 137; AlCase_14 =:= 183; AlCase_14 =:= 138; AlCase_14 =:= 207; AlCase_14 =:= 141; AlCase_14 =:= 280 -> (Live bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))));
+        AlCase_15 when AlCase_15 =:= 37; AlCase_15 =:= 279 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))));
+        AlCase_16 when AlCase_16 =:= 40; AlCase_16 =:= 42; AlCase_16 =:= 44; AlCase_16 =:= 187; AlCase_16 =:= 120; AlCase_16 =:= 148; AlCase_16 =:= 246; AlCase_16 =:= 247 -> ((Live band (131071 bxor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
+        AlCase_17 when AlCase_17 =:= 41; AlCase_17 =:= 43; AlCase_17 =:= 45; AlCase_17 =:= 188; AlCase_17 =:= 190; AlCase_17 =:= 248 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))));
+        AlCase_18 when AlCase_18 =:= 196; AlCase_18 =:= 197; AlCase_18 =:= 210 -> (Live bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
         211 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))));
         52 -> ((Live band (131071 bxor 4)) bor 1);
-        AlCase_18 when AlCase_18 =:= 54; AlCase_18 =:= 55 -> (Live bor 194);
-        AlCase_19 when AlCase_19 =:= 243; AlCase_19 =:= 244 -> (Live bor 131);
-        AlCase_20 when AlCase_20 =:= 56; AlCase_20 =:= 77; AlCase_20 =:= 78; AlCase_20 =:= 189; AlCase_20 =:= 139 -> ((Live band (131071 bxor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
-        AlCase_21 when AlCase_21 =:= 57; AlCase_21 =:= 58; AlCase_21 =:= 67 -> (Live bor (2 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))));
-        AlCase_22 when AlCase_22 =:= 63; AlCase_22 =:= 64 -> ((Live band (131071 bxor 5)) bor (1 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))));
-        AlCase_23 when AlCase_23 =:= 65; AlCase_23 =:= 66; AlCase_23 =:= 238 -> (Live bor (5 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))));
+        AlCase_19 when AlCase_19 =:= 54; AlCase_19 =:= 55 -> (Live bor 194);
+        AlCase_20 when AlCase_20 =:= 243; AlCase_20 =:= 244 -> (Live bor 131);
+        AlCase_21 when AlCase_21 =:= 56; AlCase_21 =:= 77; AlCase_21 =:= 78; AlCase_21 =:= 189; AlCase_21 =:= 139; AlCase_21 =:= 281 -> ((Live band (131071 bxor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
+        AlCase_22 when AlCase_22 =:= 57; AlCase_22 =:= 58; AlCase_22 =:= 67 -> (Live bor (2 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))));
+        AlCase_23 when AlCase_23 =:= 63; AlCase_23 =:= 64 -> ((Live band (131071 bxor 5)) bor (1 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))));
+        AlCase_24 when AlCase_24 =:= 65; AlCase_24 =:= 66; AlCase_24 =:= 238 -> (Live bor (5 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))));
         68 -> (Live band (131071 bxor 5));
         69 -> ((Live band (131071 bxor (65536 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
-        AlCase_24 when AlCase_24 =:= 72; AlCase_24 =:= 73 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
+        AlCase_25 when AlCase_25 =:= 72; AlCase_25 =:= 73 -> (Live bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
         74 -> ((Live band 65535) bor (1 bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))));
         76 -> (Live bor (65536 bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))));
         140 -> (Live bor (65536 bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))));
@@ -217,9 +217,9 @@ xa_be_x64_lv_step(Ins, Live, LblToBid, LiveInM, CallArityM, RetMask) ->
         145 -> ((Live band (131071 bxor al_wrap((1 bsl (al_nth(2, Ins) band 63))))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))));
         150 -> Live;
         91 -> (Live band 65535);
-        AlCase_25 when AlCase_25 =:= 81; AlCase_25 =:= 95; AlCase_25 =:= 97; AlCase_25 =:= 106; AlCase_25 =:= 111; AlCase_25 =:= 114; AlCase_25 =:= 121; AlCase_25 =:= 126; AlCase_25 =:= 127; AlCase_25 =:= 134; AlCase_25 =:= 171 -> (Live bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
-        AlCase_26 when AlCase_26 =:= 96; AlCase_26 =:= 98; AlCase_26 =:= 107; AlCase_26 =:= 115; AlCase_26 =:= 122; AlCase_26 =:= 128; AlCase_26 =:= 151 -> (Live bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))));
-        AlCase_27 when AlCase_27 =:= 82; AlCase_27 =:= 83; AlCase_27 =:= 85; AlCase_27 =:= 86; AlCase_27 =:= 87; AlCase_27 =:= 88; AlCase_27 =:= 89; AlCase_27 =:= 90; AlCase_27 =:= 94; AlCase_27 =:= 99; AlCase_27 =:= 100; AlCase_27 =:= 101; AlCase_27 =:= 102; AlCase_27 =:= 105; AlCase_27 =:= 108; AlCase_27 =:= 109; AlCase_27 =:= 110; AlCase_27 =:= 112; AlCase_27 =:= 113; AlCase_27 =:= 116; AlCase_27 =:= 117; AlCase_27 =:= 118; AlCase_27 =:= 119; AlCase_27 =:= 123; AlCase_27 =:= 124; AlCase_27 =:= 125; AlCase_27 =:= 129; AlCase_27 =:= 130; AlCase_27 =:= 131; AlCase_27 =:= 133; AlCase_27 =:= 152; AlCase_27 =:= 153; AlCase_27 =:= 154; AlCase_27 =:= 155; AlCase_27 =:= 156; AlCase_27 =:= 157; AlCase_27 =:= 158; AlCase_27 =:= 159; AlCase_27 =:= 160; AlCase_27 =:= 161; AlCase_27 =:= 162; AlCase_27 =:= 164; AlCase_27 =:= 165; AlCase_27 =:= 166; AlCase_27 =:= 167; AlCase_27 =:= 168; AlCase_27 =:= 169; AlCase_27 =:= 170; AlCase_27 =:= 172; AlCase_27 =:= 173; AlCase_27 =:= 174; AlCase_27 =:= 175; AlCase_27 =:= 176; AlCase_27 =:= 179; AlCase_27 =:= 180; AlCase_27 =:= 181; AlCase_27 =:= 184; AlCase_27 =:= 185; AlCase_27 =:= 192; AlCase_27 =:= 193; AlCase_27 =:= 194; AlCase_27 =:= 195; AlCase_27 =:= 198; AlCase_27 =:= 199; AlCase_27 =:= 200; AlCase_27 =:= 201; AlCase_27 =:= 202; AlCase_27 =:= 203; AlCase_27 =:= 204; AlCase_27 =:= 205; AlCase_27 =:= 206; AlCase_27 =:= 208; AlCase_27 =:= 209; AlCase_27 =:= 212; AlCase_27 =:= 213; AlCase_27 =:= 214; AlCase_27 =:= 215; AlCase_27 =:= 216; AlCase_27 =:= 217; AlCase_27 =:= 218; AlCase_27 =:= 219; AlCase_27 =:= 220; AlCase_27 =:= 221; AlCase_27 =:= 222; AlCase_27 =:= 223; AlCase_27 =:= 224; AlCase_27 =:= 225; AlCase_27 =:= 226; AlCase_27 =:= 262; AlCase_27 =:= 264; AlCase_27 =:= 265; AlCase_27 =:= 268; AlCase_27 =:= 269; AlCase_27 =:= 270; AlCase_27 =:= 273; AlCase_27 =:= 274; AlCase_27 =:= 275; AlCase_27 =:= 276; AlCase_27 =:= 277; AlCase_27 =:= 278 -> Live;
+        AlCase_26 when AlCase_26 =:= 81; AlCase_26 =:= 95; AlCase_26 =:= 97; AlCase_26 =:= 106; AlCase_26 =:= 111; AlCase_26 =:= 114; AlCase_26 =:= 121; AlCase_26 =:= 126; AlCase_26 =:= 127; AlCase_26 =:= 134; AlCase_26 =:= 171 -> (Live bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
+        AlCase_27 when AlCase_27 =:= 96; AlCase_27 =:= 98; AlCase_27 =:= 107; AlCase_27 =:= 115; AlCase_27 =:= 122; AlCase_27 =:= 128; AlCase_27 =:= 151 -> (Live bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))));
+        AlCase_28 when AlCase_28 =:= 82; AlCase_28 =:= 83; AlCase_28 =:= 85; AlCase_28 =:= 86; AlCase_28 =:= 87; AlCase_28 =:= 88; AlCase_28 =:= 89; AlCase_28 =:= 90; AlCase_28 =:= 94; AlCase_28 =:= 99; AlCase_28 =:= 100; AlCase_28 =:= 101; AlCase_28 =:= 102; AlCase_28 =:= 105; AlCase_28 =:= 108; AlCase_28 =:= 109; AlCase_28 =:= 110; AlCase_28 =:= 112; AlCase_28 =:= 113; AlCase_28 =:= 116; AlCase_28 =:= 117; AlCase_28 =:= 118; AlCase_28 =:= 119; AlCase_28 =:= 123; AlCase_28 =:= 124; AlCase_28 =:= 125; AlCase_28 =:= 129; AlCase_28 =:= 130; AlCase_28 =:= 131; AlCase_28 =:= 133; AlCase_28 =:= 152; AlCase_28 =:= 153; AlCase_28 =:= 154; AlCase_28 =:= 155; AlCase_28 =:= 156; AlCase_28 =:= 157; AlCase_28 =:= 158; AlCase_28 =:= 159; AlCase_28 =:= 160; AlCase_28 =:= 161; AlCase_28 =:= 162; AlCase_28 =:= 164; AlCase_28 =:= 165; AlCase_28 =:= 166; AlCase_28 =:= 167; AlCase_28 =:= 168; AlCase_28 =:= 169; AlCase_28 =:= 170; AlCase_28 =:= 172; AlCase_28 =:= 173; AlCase_28 =:= 174; AlCase_28 =:= 175; AlCase_28 =:= 176; AlCase_28 =:= 179; AlCase_28 =:= 180; AlCase_28 =:= 181; AlCase_28 =:= 184; AlCase_28 =:= 185; AlCase_28 =:= 192; AlCase_28 =:= 193; AlCase_28 =:= 194; AlCase_28 =:= 195; AlCase_28 =:= 198; AlCase_28 =:= 199; AlCase_28 =:= 200; AlCase_28 =:= 201; AlCase_28 =:= 202; AlCase_28 =:= 203; AlCase_28 =:= 204; AlCase_28 =:= 205; AlCase_28 =:= 206; AlCase_28 =:= 208; AlCase_28 =:= 209; AlCase_28 =:= 212; AlCase_28 =:= 213; AlCase_28 =:= 214; AlCase_28 =:= 215; AlCase_28 =:= 216; AlCase_28 =:= 217; AlCase_28 =:= 218; AlCase_28 =:= 219; AlCase_28 =:= 220; AlCase_28 =:= 221; AlCase_28 =:= 222; AlCase_28 =:= 223; AlCase_28 =:= 224; AlCase_28 =:= 225; AlCase_28 =:= 226; AlCase_28 =:= 262; AlCase_28 =:= 264; AlCase_28 =:= 265; AlCase_28 =:= 268; AlCase_28 =:= 269; AlCase_28 =:= 270; AlCase_28 =:= 273; AlCase_28 =:= 274; AlCase_28 =:= 275; AlCase_28 =:= 276; AlCase_28 =:= 277; AlCase_28 =:= 278 -> Live;
         _ -> 131071
     end.
 
@@ -264,7 +264,7 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM, LcallP) ->
                             LcallP
                         )
                 end;
-                AlCase_3 when AlCase_3 =:= 1; AlCase_3 =:= 2; AlCase_3 =:= 14; AlCase_3 =:= 38; AlCase_3 =:= 56; AlCase_3 =:= 77; AlCase_3 =:= 78; AlCase_3 =:= 189; AlCase_3 =:= 135; AlCase_3 =:= 139; AlCase_3 =:= 143; AlCase_3 =:= 245; AlCase_3 =:= 261 -> Db = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
+                AlCase_3 when AlCase_3 =:= 1; AlCase_3 =:= 2; AlCase_3 =:= 14; AlCase_3 =:= 38; AlCase_3 =:= 56; AlCase_3 =:= 77; AlCase_3 =:= 78; AlCase_3 =:= 189; AlCase_3 =:= 135; AlCase_3 =:= 139; AlCase_3 =:= 143; AlCase_3 =:= 245; AlCase_3 =:= 261; AlCase_3 =:= 281 -> Db = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
                 xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor Db)) bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))),
@@ -340,7 +340,7 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM, LcallP) ->
                     CallArityM,
                     LcallP
                 );
-                AlCase_12 when AlCase_12 =:= 34; AlCase_12 =:= 35; AlCase_12 =:= 36; AlCase_12 =:= 61; AlCase_12 =:= 62; AlCase_12 =:= 137; AlCase_12 =:= 183; AlCase_12 =:= 138; AlCase_12 =:= 207 -> xa_be_x64_lv_body_ud(
+                AlCase_12 when AlCase_12 =:= 34; AlCase_12 =:= 35; AlCase_12 =:= 36; AlCase_12 =:= 61; AlCase_12 =:= 62; AlCase_12 =:= 137; AlCase_12 =:= 183; AlCase_12 =:= 138; AlCase_12 =:= 207; AlCase_12 =:= 280 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63)))),
                     K,
@@ -369,14 +369,14 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM, LcallP) ->
                     CallArityM,
                     LcallP
                 );
-                37 -> xa_be_x64_lv_body_ud(
+                AlCase_14 when AlCase_14 =:= 37; AlCase_14 =:= 279 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))))),
                     K,
                     CallArityM,
                     LcallP
                 );
-                AlCase_14 when AlCase_14 =:= 40; AlCase_14 =:= 42; AlCase_14 =:= 44; AlCase_14 =:= 187; AlCase_14 =:= 120; AlCase_14 =:= 148; AlCase_14 =:= 246; AlCase_14 =:= 247 -> Db_6 = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
+                AlCase_15 when AlCase_15 =:= 40; AlCase_15 =:= 42; AlCase_15 =:= 44; AlCase_15 =:= 187; AlCase_15 =:= 120; AlCase_15 =:= 148; AlCase_15 =:= 246; AlCase_15 =:= 247 -> Db_6 = al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))),
                 xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor Db_6)) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))),
@@ -384,7 +384,7 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM, LcallP) ->
                     CallArityM,
                     LcallP
                 );
-                AlCase_15 when AlCase_15 =:= 41; AlCase_15 =:= 43; AlCase_15 =:= 45; AlCase_15 =:= 188; AlCase_15 =:= 190; AlCase_15 =:= 248 -> xa_be_x64_lv_body_ud(
+                AlCase_16 when AlCase_16 =:= 41; AlCase_16 =:= 43; AlCase_16 =:= 45; AlCase_16 =:= 188; AlCase_16 =:= 190; AlCase_16 =:= 248 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))))),
                     K,
@@ -392,23 +392,23 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM, LcallP) ->
                     LcallP
                 );
                 52 -> xa_be_x64_lv_body_ud(Rem, ((U band (131071 bxor 4)) bor 1), (K bor 4), CallArityM, LcallP);
-                AlCase_16 when AlCase_16 =:= 54; AlCase_16 =:= 55 -> xa_be_x64_lv_body_ud(Rem, (U bor 194), K, CallArityM, LcallP);
-                AlCase_17 when AlCase_17 =:= 243; AlCase_17 =:= 244 -> xa_be_x64_lv_body_ud(Rem, (U bor 131), K, CallArityM, LcallP);
-                AlCase_18 when AlCase_18 =:= 57; AlCase_18 =:= 58; AlCase_18 =:= 67 -> xa_be_x64_lv_body_ud(
+                AlCase_17 when AlCase_17 =:= 54; AlCase_17 =:= 55 -> xa_be_x64_lv_body_ud(Rem, (U bor 194), K, CallArityM, LcallP);
+                AlCase_18 when AlCase_18 =:= 243; AlCase_18 =:= 244 -> xa_be_x64_lv_body_ud(Rem, (U bor 131), K, CallArityM, LcallP);
+                AlCase_19 when AlCase_19 =:= 57; AlCase_19 =:= 58; AlCase_19 =:= 67 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (2 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
                     K,
                     CallArityM,
                     LcallP
                 );
-                AlCase_19 when AlCase_19 =:= 63; AlCase_19 =:= 64 -> xa_be_x64_lv_body_ud(
+                AlCase_20 when AlCase_20 =:= 63; AlCase_20 =:= 64 -> xa_be_x64_lv_body_ud(
                     Rem,
                     ((U band (131071 bxor 5)) bor (1 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
                     (K bor 5),
                     CallArityM,
                     LcallP
                 );
-                AlCase_20 when AlCase_20 =:= 65; AlCase_20 =:= 66; AlCase_20 =:= 238 -> xa_be_x64_lv_body_ud(
+                AlCase_21 when AlCase_21 =:= 65; AlCase_21 =:= 66; AlCase_21 =:= 238 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (5 bor al_wrap((1 bsl (al_car(al_cdr(Ins)) band 63))))),
                     K,
@@ -454,8 +454,8 @@ xa_be_x64_lv_body_ud(RevBody, U, K, CallArityM, LcallP) ->
                     LcallP
                 );
                 91 -> xa_be_x64_lv_body_ud(Rem, (U band 65535), (K bor 65536), CallArityM, LcallP);
-                AlCase_21 when AlCase_21 =:= 81; AlCase_21 =:= 95; AlCase_21 =:= 97; AlCase_21 =:= 106; AlCase_21 =:= 111; AlCase_21 =:= 114; AlCase_21 =:= 121; AlCase_21 =:= 126; AlCase_21 =:= 127; AlCase_21 =:= 134; AlCase_21 =:= 171 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), K, CallArityM, LcallP);
-                AlCase_22 when AlCase_22 =:= 196; AlCase_22 =:= 197; AlCase_22 =:= 210 -> xa_be_x64_lv_body_ud(
+                AlCase_22 when AlCase_22 =:= 81; AlCase_22 =:= 95; AlCase_22 =:= 97; AlCase_22 =:= 106; AlCase_22 =:= 111; AlCase_22 =:= 114; AlCase_22 =:= 121; AlCase_22 =:= 126; AlCase_22 =:= 127; AlCase_22 =:= 134; AlCase_22 =:= 171 -> xa_be_x64_lv_body_ud(Rem, (U bor al_wrap((1 bsl (al_nth(2, Ins) band 63)))), K, CallArityM, LcallP);
+                AlCase_23 when AlCase_23 =:= 196; AlCase_23 =:= 197; AlCase_23 =:= 210 -> xa_be_x64_lv_body_ud(
                     Rem,
                     (U bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))))),
                     K,
@@ -875,7 +875,7 @@ xa_be_x64_lv_dead_def_p(Ins, Live) ->
             (not (D_2 =:= 4)) andalso
             (not (D_2 =:= 5)) andalso
             ((Live band al_wrap((1 bsl (D_2 band 63)))) =:= 0));
-        AlCase_4 when AlCase_4 =:= 11; AlCase_4 =:= 12; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 37; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 69; AlCase_4 =:= 77; AlCase_4 =:= 137; AlCase_4 =:= 183; AlCase_4 =:= 138; AlCase_4 =:= 207; AlCase_4 =:= 163; AlCase_4 =:= 266 -> D_3 = al_nth(1, Ins),
+        AlCase_4 when AlCase_4 =:= 11; AlCase_4 =:= 12; AlCase_4 =:= 23; AlCase_4 =:= 24; AlCase_4 =:= 25; AlCase_4 =:= 26; AlCase_4 =:= 27; AlCase_4 =:= 31; AlCase_4 =:= 32; AlCase_4 =:= 33; AlCase_4 =:= 34; AlCase_4 =:= 35; AlCase_4 =:= 36; AlCase_4 =:= 37; AlCase_4 =:= 61; AlCase_4 =:= 62; AlCase_4 =:= 69; AlCase_4 =:= 77; AlCase_4 =:= 137; AlCase_4 =:= 183; AlCase_4 =:= 138; AlCase_4 =:= 207; AlCase_4 =:= 163; AlCase_4 =:= 266; AlCase_4 =:= 279; AlCase_4 =:= 280; AlCase_4 =:= 281 -> D_3 = al_nth(1, Ins),
         ((not (D_3 =:= 4)) andalso
             (not (D_3 =:= 5)) andalso
             ((Live band al_wrap((1 bsl (D_3 band 63)))) =:= 0) andalso
@@ -1224,8 +1224,8 @@ xa_be_x64_lv_prepend_rewritten(RevXs, Live, Out, OutLives, LblToBid, LiveInM, Ca
 xa_be_x64_lv_sc_rw_mask(Ins, Off) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 263; AlCase_1 =:= 37; AlCase_1 =:= 56; AlCase_1 =:= 77; AlCase_1 =:= 163 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
-        AlCase_2 when AlCase_2 =:= 4; AlCase_2 =:= 10; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 13; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 70; AlCase_2 =:= 141 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 263; AlCase_1 =:= 37; AlCase_1 =:= 56; AlCase_1 =:= 77; AlCase_1 =:= 163; AlCase_1 =:= 279; AlCase_1 =:= 281 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
+        AlCase_2 when AlCase_2 =:= 4; AlCase_2 =:= 10; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 13; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 70; AlCase_2 =:= 141; AlCase_2 =:= 266; AlCase_2 =:= 280 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
         71 -> al_wrap((1 bsl (al_nth(2, Ins) band 63)));
         150 -> 0;
         AlCase_3 when AlCase_3 =:= 2; AlCase_3 =:= 38; AlCase_3 =:= 135; AlCase_3 =:= 143; AlCase_3 =:= 245; AlCase_3 =:= 261 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
@@ -1493,7 +1493,7 @@ xa_be_x64_lv_try_mov_next(Ins, Op, Rem, O0, L0, Out, OutLives, LblToBid, LiveInM
 xa_be_x64_lv_prod_dst(Ins) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 143; AlCase_1 =:= 148; AlCase_1 =:= 187; AlCase_1 =:= 189; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 261; AlCase_1 =:= 271; AlCase_1 =:= 272 -> al_nth(1, Ins);
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 143; AlCase_1 =:= 148; AlCase_1 =:= 187; AlCase_1 =:= 189; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 261; AlCase_1 =:= 271; AlCase_1 =:= 272; AlCase_1 =:= 281 -> al_nth(1, Ins);
         163 -> case (al_nth(1, Ins) =:= al_nth(2, Ins)) of
             true -> al_nth(1, Ins);
             false -> -1
@@ -1638,8 +1638,8 @@ xa_be_x64_lv_try_mov_next2(Ins, Op, Rem, O0, O1, L1, Out, OutLives, LblToBid, Li
 %% Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
 xa_be_x64_lv_straight_rw_mask(Ins) ->
     case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 263; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 261; AlCase_1 =:= 163 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
-        AlCase_2 when AlCase_2 =:= 4; AlCase_2 =:= 10; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 13; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 70; AlCase_2 =:= 80; AlCase_2 =:= 84; AlCase_2 =:= 93; AlCase_2 =:= 96; AlCase_2 =:= 98; AlCase_2 =:= 107; AlCase_2 =:= 115; AlCase_2 =:= 122; AlCase_2 =:= 128; AlCase_2 =:= 132; AlCase_2 =:= 137; AlCase_2 =:= 183; AlCase_2 =:= 138; AlCase_2 =:= 207; AlCase_2 =:= 141; AlCase_2 =:= 142; AlCase_2 =:= 151; AlCase_2 =:= 266; AlCase_2 =:= 271; AlCase_2 =:= 272 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 263; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 261; AlCase_1 =:= 163; AlCase_1 =:= 279; AlCase_1 =:= 281 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(2, Ins) band 63))));
+        AlCase_2 when AlCase_2 =:= 4; AlCase_2 =:= 10; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 13; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 70; AlCase_2 =:= 80; AlCase_2 =:= 84; AlCase_2 =:= 93; AlCase_2 =:= 96; AlCase_2 =:= 98; AlCase_2 =:= 107; AlCase_2 =:= 115; AlCase_2 =:= 122; AlCase_2 =:= 128; AlCase_2 =:= 132; AlCase_2 =:= 137; AlCase_2 =:= 183; AlCase_2 =:= 138; AlCase_2 =:= 207; AlCase_2 =:= 141; AlCase_2 =:= 142; AlCase_2 =:= 151; AlCase_2 =:= 266; AlCase_2 =:= 271; AlCase_2 =:= 272; AlCase_2 =:= 280 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
         AlCase_3 when AlCase_3 =:= 71; AlCase_3 =:= 79; AlCase_3 =:= 81; AlCase_3 =:= 92; AlCase_3 =:= 95; AlCase_3 =:= 97; AlCase_3 =:= 106; AlCase_3 =:= 111; AlCase_3 =:= 114; AlCase_3 =:= 121; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 134; AlCase_3 =:= 140; AlCase_3 =:= 171 -> al_wrap((1 bsl (al_nth(2, Ins) band 63)));
         AlCase_4 when AlCase_4 =:= 3; AlCase_4 =:= 39; AlCase_4 =:= 136; AlCase_4 =:= 144 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63))));
         AlCase_5 when AlCase_5 =:= 40; AlCase_5 =:= 41; AlCase_5 =:= 42; AlCase_5 =:= 43; AlCase_5 =:= 44; AlCase_5 =:= 187; AlCase_5 =:= 45; AlCase_5 =:= 188; AlCase_5 =:= 190; AlCase_5 =:= 120; AlCase_5 =:= 148; AlCase_5 =:= 246; AlCase_5 =:= 247; AlCase_5 =:= 248 -> (al_wrap((1 bsl (al_nth(1, Ins) band 63))) bor (al_wrap((1 bsl (al_nth(2, Ins) band 63))) bor al_wrap((1 bsl (al_nth(3, Ins) band 63)))));
@@ -2531,7 +2531,7 @@ xa_be_x64_lv_rw_setcc(Ins, Rem, O0, Out, OutLives, LblToBid, LiveInM, CallArityM
 % local
 xa_be_x64_lv_mov_ovw_p(O0, O0Op, R) ->
     case O0Op of
-        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 38; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 261; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 120; AlCase_1 =:= 148; AlCase_1 =:= 187; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 77; AlCase_1 =:= 189 -> (al_nth(1, O0) =:= R);
+        AlCase_1 when AlCase_1 =:= 2; AlCase_1 =:= 14; AlCase_1 =:= 38; AlCase_1 =:= 135; AlCase_1 =:= 143; AlCase_1 =:= 245; AlCase_1 =:= 261; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 120; AlCase_1 =:= 148; AlCase_1 =:= 187; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 77; AlCase_1 =:= 189; AlCase_1 =:= 281 -> (al_nth(1, O0) =:= R);
         145 -> (al_nth(2, O0) =:= R);
         _ -> nil
     end.
@@ -3081,10 +3081,12 @@ xa_be_x64_post_peep_raw_opts(Ir, Align32P, SingleRetP) ->
         true -> Ir;
         false ->
             Ir1 = xa_be_x64_pp_raw_loop(Ir, xa_be_x64_pp_lbl_tails(Ir, #{}), Align32P, SingleRetP, nil),
-            case al_truthy(SingleRetP) of
-                true -> xa_be_x64_pp_ext_pass(Ir1);
-                false -> Ir1
-            end
+            xa_be_x64_pp_alu32_pass(
+                case al_truthy(SingleRetP) of
+                    true -> xa_be_x64_pp_ext_pass(Ir1);
+                    false -> Ir1
+                end
+            )
     end.
 
 %% Run post-liveness micro-peepholes conservatively without assuming single-register return ABI.
@@ -3146,15 +3148,15 @@ xa_be_x64_compact_raw_frame_ex(Ir, AirFn, Fr, NoguardP, HasFpGetP, SysvSelfOkP) 
                 end,
                 true
             );
-        false -> Ir0
+        false -> xa_be_x64_pp_alu32_pass(Ir0)
     end,
     Res = case ((Ir1 =:= nil orelse Ir1 =:= []) orelse
         al_truthy(HasFpGetP) orelse
-        (xa_be_x64_fr_tier2_out_bytes(Fr) > 0) orelse
-        al_truthy(xa_be_x64_tier2_in_p(AirFn)) orelse
         al_truthy(xa_be_x64_fr_counted_p(Fr)) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
-        (al_truthy(IsRtFn) andalso (not al_truthy(RawOk)))) of
+        (xa_be_x64_fr_tier2_out_bytes(Fr) > 0) orelse
+        (al_truthy(IsRtFn) andalso (not al_truthy(RawOk))) orelse
+        al_truthy(xa_be_x64_tier2_in_p(AirFn))) of
         true -> Ir1;
         false ->
             Sc = xa_be_x64_crf_scan(Ir1, xa_be_x64_crf_lbls(Ir1, #{}), nil, nil, nil, nil, 0),
@@ -3224,7 +3226,7 @@ xa_be_x64_xs_class(Op) ->
         AlCase_1 when AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 96; AlCase_1 =:= 105; AlCase_1 =:= 114; AlCase_1 =:= 115; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 152; AlCase_1 =:= 161; AlCase_1 =:= 162; AlCase_1 =:= 168; AlCase_1 =:= 180; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 196; AlCase_1 =:= 197; AlCase_1 =:= 262 -> 1;
         AlCase_2 when AlCase_2 =:= 5; AlCase_2 =:= 6; AlCase_2 =:= 7; AlCase_2 =:= 8; AlCase_2 =:= 9; AlCase_2 =:= 21; AlCase_2 =:= 46; AlCase_2 =:= 47; AlCase_2 =:= 48; AlCase_2 =:= 49; AlCase_2 =:= 50; AlCase_2 =:= 53; AlCase_2 =:= 59; AlCase_2 =:= 60 -> 2;
         AlCase_3 when AlCase_3 =:= 81; AlCase_3 =:= 82; AlCase_3 =:= 83; AlCase_3 =:= 84; AlCase_3 =:= 85; AlCase_3 =:= 97; AlCase_3 =:= 98; AlCase_3 =:= 99; AlCase_3 =:= 100; AlCase_3 =:= 101; AlCase_3 =:= 102; AlCase_3 =:= 106; AlCase_3 =:= 107; AlCase_3 =:= 108; AlCase_3 =:= 109; AlCase_3 =:= 110; AlCase_3 =:= 111; AlCase_3 =:= 112; AlCase_3 =:= 113; AlCase_3 =:= 121; AlCase_3 =:= 122; AlCase_3 =:= 123; AlCase_3 =:= 124; AlCase_3 =:= 125; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 128; AlCase_3 =:= 129; AlCase_3 =:= 130; AlCase_3 =:= 131; AlCase_3 =:= 132; AlCase_3 =:= 133; AlCase_3 =:= 134; AlCase_3 =:= 151; AlCase_3 =:= 153; AlCase_3 =:= 154; AlCase_3 =:= 155; AlCase_3 =:= 156; AlCase_3 =:= 157; AlCase_3 =:= 158; AlCase_3 =:= 159; AlCase_3 =:= 160; AlCase_3 =:= 164; AlCase_3 =:= 165; AlCase_3 =:= 166; AlCase_3 =:= 167; AlCase_3 =:= 169; AlCase_3 =:= 170; AlCase_3 =:= 171; AlCase_3 =:= 172; AlCase_3 =:= 173; AlCase_3 =:= 174; AlCase_3 =:= 175; AlCase_3 =:= 176; AlCase_3 =:= 179; AlCase_3 =:= 181 -> 3;
-        _ -> case (Op >= 192) of
+        _ -> case ((Op >= 192) andalso (not ((Op >= 279) andalso (Op =< 281)))) of
             true -> 3;
             false -> 0
         end
@@ -6906,7 +6908,8 @@ xa_be_x64_avx_rewrite_ir(Xs, IrAll, PrevLblP, Blks, Nb, LblToBid, LiveInM, RetMa
 xa_be_x64_avx2_vec_wrap(Pair, AirFn, Fr) ->
     Ir = al_car(Pair),
     Cmod = al_cdr(Pair),
-    case (not al_truthy(xa_be_x64_avx_fn_ok_p(Ir, AirFn, Fr, Cmod))) of
+    case ((not al_truthy(xa_be_x64_avx_fn_ok_p(Ir, AirFn, Fr, Cmod))) orelse
+        (not al_truthy(xa_be_x64_avx_has_sblk_loop_p(Ir, nil, 0, nil)))) of
         true -> Pair;
         false ->
             RefM = xa_be_x64_collect_ref_lbls(Ir, #{}),

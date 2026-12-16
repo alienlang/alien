@@ -402,6 +402,9 @@ function xaBeX64LeafPreInsExP(ins, frameLo, frameHi) {
                 case 263n:
                 case 266n:
                 case 267n:
+                case 279n:
+                case 280n:
+                case 281n:
                 {
                   return true;
                 }
@@ -887,6 +890,7 @@ function xaBeLeafX64TouchesFpSpP(ins) {
       case 183n:
       case 207n:
       case 266n:
+      case 280n:
       {
         return xaBeLeafX64FpSpP(nth(1n, ins));
       }
@@ -924,6 +928,8 @@ function xaBeLeafX64TouchesFpSpP(ins) {
       case 245n:
       case 261n:
       case 263n:
+      case 279n:
+      case 281n:
       {
         return al_or(xaBeLeafX64FpSpP(nth(1n, ins)), () => xaBeLeafX64FpSpP(nth(2n, ins)));
       }
@@ -2778,6 +2784,9 @@ function xaBeX64LeafWritesP(ins, r) {
       case 246n:
       case 247n:
       case 266n:
+      case 279n:
+      case 280n:
+      case 281n:
       {
         return al_equal(nth(1n, ins), r);
       }

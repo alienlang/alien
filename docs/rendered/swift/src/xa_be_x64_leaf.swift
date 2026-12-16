@@ -429,13 +429,37 @@ func xaBeX64LeafMinsOkPOpts(_ ins: Any?, _ lm: Any?, _ win64P: Any?) -> Any? {
         return (lm.index(forKey: nth(1, ins)) != nil)
     } else if (xaBeX64LeafInP(
         op,
-        [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263]
+        [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263, 279, 281]
     )) != nil {
         return ((xaBeX64LeafRegOkPWin(nth(1, ins), win64P)) != nil &&
             (xaBeX64LeafRegOkPWin(nth(2, ins), win64P)) != nil)
     } else if (xaBeX64LeafInP(
         op,
-        [4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 207, 141, 266]
+        [
+            4,
+            10,
+            11,
+            12,
+            13,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            57,
+            58,
+            61,
+            62,
+            67,
+            137,
+            183,
+            138,
+            207,
+            141,
+            266,
+            280
+        ]
     )) != nil {
         return xaBeX64LeafRegOkPWin(nth(1, ins), win64P)
     } else if op == 148 {
@@ -487,6 +511,21 @@ func xaBeX64LeafFlagsDef(_ ins: Any?) -> Any? {
         [10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 69, 91, 163, 266]
     )) != nil {
         return xaBeX64LeafAllFlags()
+    } else if op == 279 {
+        if nth(3, ins) == 5 {
+            return ["cf", "of"]
+        } else {
+            return xaBeX64LeafAllFlags()
+        }
+    } else if (op == 280 && numberp(nth(2, ins))) {
+        let c = nth(2, ins)
+        if c == 1 {
+            return xaBeX64LeafAllFlags()
+        } else if (c >= 2 && c <= 31) {
+            return ["cf", "pf", "zf", "sf"]
+        } else {
+            return nil
+        }
     } else if op == 263 {
         return ["cf", "of", "sf", "af", "pf"]
     } else if ((xaBeX64LeafInP(op, [34, 35, 36])) != nil && numberp(nth(2, ins))) {
@@ -498,7 +537,7 @@ func xaBeX64LeafFlagsDef(_ ins: Any?) -> Any? {
         } else {
             return ["cf", "pf", "zf", "sf"]
         }
-    } else if (xaBeX64LeafInP(op, [37, 77])) != nil {
+    } else if (xaBeX64LeafInP(op, [37, 77, 281])) != nil {
         return ["cf", "of"]
     } else if (xaBeX64LeafInP(op, [78, 139])) != nil {
         return ["zf"]
@@ -632,7 +671,10 @@ func xaBeX64LeafFlagsDeadP(_ xs: Any?, _ live: Any?, _ tails: Any?, _ seen: Any?
             145,
             148,
             163,
-            266
+            266,
+            279,
+            280,
+            281
         ]
     )) != nil {
         return xaBeX64LeafFlagsDeadP(xs.1, xaBeX64LeafMinus(live, xaBeX64LeafFlagsDef(xs.0), nil), tails, seen)
@@ -683,7 +725,7 @@ func xaBeX64LeafReadsRegP(_ ins: Any?, _ r: Any?) -> Any? {
         ]
     )) != nil {
         return nil
-    } else if (xaBeX64LeafInP(op, [1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261])) != nil {
+    } else if (xaBeX64LeafInP(op, [1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261, 281])) != nil {
         return nth(2, ins) == r
     } else if (xaBeX64LeafInP(op, [3, 39, 136, 144])) != nil {
         return (nth(1, ins) == r || nth(3, ins) == r)
@@ -707,10 +749,10 @@ func xaBeX64LeafReadsRegP(_ ins: Any?, _ r: Any?) -> Any? {
         return (nth(1, ins) == r || r == 1)
     } else if (xaBeX64LeafInP(
         op,
-        [10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266]
+        [10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266, 280]
     )) != nil {
         return nth(1, ins) == r
-    } else if (xaBeX64LeafInP(op, [22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263])) != nil {
+    } else if (xaBeX64LeafInP(op, [22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263, 279])) != nil {
         return (nth(1, ins) == r || nth(2, ins) == r)
     } else {
         return true

@@ -3950,8 +3950,8 @@ fun xaBeX64ChkOneInst(ins: Any?, idx: Any?, errs: Any?): Any? {
             !numberp(op) -> {
                 return Pair("non-integer opcode at #" + idx.toString(), errs)
             }
-            (op < 0L || op > 278L || op == 146L || op == 147L || op == 149L || op == 182L) -> {
-                return Pair("opcode out of range 0..278 at #" + idx.toString(), errs)
+            (op < 0L || op > 281L || op == 146L || op == 147L || op == 149L || op == 182L) -> {
+                return Pair("opcode out of range 0..281 at #" + idx.toString(), errs)
             }
             (op == 191L || op == 267L) -> {
                 if (ins.second == null ||
@@ -4394,6 +4394,46 @@ fun xaBeX64ChkOneInstExt(ins: Any?, op: Any?, idx: Any?, errs: Any?): Any? {
                 return Pair("invalid AVX2 int operand at #" + idx.toString(), errs)
             }
         }
+        279L -> {
+            if (xaListLen(ins) == 4L &&
+                (xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                numberp(nth(3L, ins)) &&
+                !(f64p(nth(3L, ins))) &&
+                nth(3L, ins) >= 0L &&
+                nth(3L, ins) <= 5L) {
+                return errs
+            } else {
+                return Pair("invalid alu32-rr operand at #" + idx.toString(), errs)
+            }
+        }
+        280L -> {
+            if (xaListLen(ins) == 4L &&
+                (xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                numberp(nth(2L, ins)) &&
+                !(f64p(nth(2L, ins))) &&
+                nth(2L, ins) >= 1L &&
+                nth(2L, ins) <= 31L &&
+                numberp(nth(3L, ins)) &&
+                !(f64p(nth(3L, ins))) &&
+                nth(3L, ins) >= 0L &&
+                nth(3L, ins) <= 2L) {
+                return errs
+            } else {
+                return Pair("invalid sh32-ri operand at #" + idx.toString(), errs)
+            }
+        }
+        281L -> {
+            if (xaListLen(ins) == 4L &&
+                (xaBeX64ChkRegP(nth(1L, ins))) != null &&
+                (xaBeX64ChkRegP(nth(2L, ins))) != null &&
+                numberp(nth(3L, ins)) &&
+                (xaBeX64I32Fits(nth(3L, ins))) != null) {
+                return errs
+            } else {
+                return Pair("invalid imul-rri32 operand at #" + idx.toString(), errs)
+            }
+        }
         112L -> {
             if ((xaBeX64ChkRegP(nth(1L, ins))) != null &&
                 (xaBeX64ChkRegP(nth(2L, ins))) != null &&
@@ -4667,7 +4707,7 @@ private fun xaBeX64UpDeadRbpStP(off: Any?, xs: Any?, fuel: Long): Any? {
             }
             (run {
                 when (op) {
-                    1L, 4L, 15L, 16L, 56L, 70L, 163L, 11L, 12L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 61L, 62L, 69L, 77L, 78L, 137L, 138L, 139L, 141L, 183L, 189L, 207L -> {
+                    1L, 4L, 15L, 16L, 56L, 70L, 163L, 11L, 12L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 61L, 62L, 69L, 77L, 78L, 137L, 138L, 139L, 141L, 183L, 189L, 207L, 266L, 279L, 280L, 281L -> {
                         (!(nth(1L, x) == 4L) && !(nth(1L, x) == 5L))
                     }
                     40L, 42L, 44L, 120L, 148L, 187L -> {
@@ -4739,7 +4779,7 @@ private fun xaBeX64UpSafeDef(ins: Any?, op: Any?): Any? {
         5L, 6L, 10L, 13L, 22L, 28L, 263L, 50L, 51L, 191L, 267L, 150L -> {
             return -1L
         }
-        1L, 2L, 4L, 11L, 12L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 56L, 61L, 62L, 69L, 70L, 77L, 78L, 135L, 137L, 138L, 139L, 141L, 143L, 163L, 183L, 189L, 207L, 245L, 261L -> {
+        1L, 2L, 4L, 11L, 12L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 56L, 61L, 62L, 69L, 70L, 77L, 78L, 135L, 137L, 138L, 139L, 141L, 143L, 163L, 183L, 189L, 207L, 245L, 261L, 266L, 279L, 280L, 281L -> {
             val d = nth(1L, ins)
             if (d == 5L) {
                 return -2L

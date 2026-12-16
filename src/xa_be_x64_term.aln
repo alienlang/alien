@@ -2413,8 +2413,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 278) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..278 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 281) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..281 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2583,6 +2583,9 @@
        errs (cons (cat "invalid 3-reg AVX operand at #" (str idx)) errs)))
     ((249 250 251 252 253 254 255 256 257 258 259 260 264 265 268 269 270 271 272 273 274 275 276 277 278)
      (if (xa-be-x64-chk-avx2-int-ok op ins) errs (cons (cat "invalid AVX2 int operand at #" (str idx)) errs)))
+    (279 (if (and (fx= (xa-list-len ins) 4) (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 5)) errs (cons (cat "invalid alu32-rr operand at #" (str idx)) errs)))
+    (280 (if (and (fx= (xa-list-len ins) 4) (xa-be-x64-chk-reg-p (nth 1 ins)) (numberp (nth 2 ins)) (not (f64p (nth 2 ins))) (fx>= (nth 2 ins) 1) (fx<= (nth 2 ins) 31) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 2)) errs (cons (cat "invalid sh32-ri operand at #" (str idx)) errs)))
+    (281 (if (and (fx= (xa-list-len ins) 4) (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)) (xa-be-x64-i32-fits (nth 3 ins))) errs (cons (cat "invalid imul-rri32 operand at #" (str idx)) errs)))
     (112 (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)))
            errs (cons (cat "invalid vextractf128 operand at #" (str idx)) errs)))
     (76 (if (and (xa-be-x64-chk-cc-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
@@ -2734,7 +2737,7 @@
         ((and (fx= op 14) (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5)) (not (fx= (nth 2 x) 5)) (not (fx= (nth 2 x) 4)))
          (xa-be-x64-up-dead-rbp-st-p off (cdr xs) (fx- fuel 1)))
         ((case op
-           ((1 4 15 16 56 70 163 11 12 23 24 25 26 27 31 32 33 34 35 36 37 61 62 69 77 78 137 138 139 141 183 189 207)
+           ((1 4 15 16 56 70 163 11 12 23 24 25 26 27 31 32 33 34 35 36 37 61 62 69 77 78 137 138 139 141 183 189 207 266 279 280 281)
             (and (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5))))
            ((40 42 44 120 148 187)
             (and (not (fx= (nth 1 x) 4)) (not (fx= (nth 1 x) 5)) (not (fx= (nth 2 x) 4)) (not (fx= (nth 2 x) 5))
@@ -2767,7 +2770,7 @@
 (def- xa-be-x64-up-safe-def (ins op)
   (case op
     ((5 6 10 13 22 28 263 50 51 191 267 150) -1)
-    ((1 2 4 11 12 15 16 23 24 25 26 27 31 32 33 34 35 36 37 38 56 61 62 69 70 77 78 135 137 138 139 141 143 163 183 189 207 245 261)
+    ((1 2 4 11 12 15 16 23 24 25 26 27 31 32 33 34 35 36 37 38 56 61 62 69 70 77 78 135 137 138 139 141 143 163 183 189 207 245 261 266 279 280 281)
      (let ((d (nth 1 ins))) (if (fx= d 5) -2 d)))
     (14 (let ((d (nth 1 ins))) (if (or (fx= d 5) (fx= (nth 2 ins) 5)) -2 d)))
     ((40 42 44 120 148 187)

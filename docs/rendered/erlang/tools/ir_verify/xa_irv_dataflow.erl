@@ -1478,7 +1478,7 @@ xav_inst_rw_masks(Ins) ->
         AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 15; AlCase_4 =:= 16; AlCase_4 =:= 70 -> {values, 0, xav_bitm(xav_i1(Ins)), 0, 0};
         9 -> {values, 0, 0, 0, 0};
         AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 13 -> {values, xav_bitm(xav_i1(Ins)), 0, 0, 0};
-        AlCase_6 when AlCase_6 =:= 11; AlCase_6 =:= 12; AlCase_6 =:= 31; AlCase_6 =:= 32; AlCase_6 =:= 33; AlCase_6 =:= 34; AlCase_6 =:= 35; AlCase_6 =:= 36; AlCase_6 =:= 61; AlCase_6 =:= 62; AlCase_6 =:= 137; AlCase_6 =:= 138; AlCase_6 =:= 207; AlCase_6 =:= 183; AlCase_6 =:= 266 -> B = xav_bitm(xav_i1(Ins)),
+        AlCase_6 when AlCase_6 =:= 11; AlCase_6 =:= 12; AlCase_6 =:= 31; AlCase_6 =:= 32; AlCase_6 =:= 33; AlCase_6 =:= 34; AlCase_6 =:= 35; AlCase_6 =:= 36; AlCase_6 =:= 61; AlCase_6 =:= 62; AlCase_6 =:= 137; AlCase_6 =:= 138; AlCase_6 =:= 207; AlCase_6 =:= 183; AlCase_6 =:= 266; AlCase_6 =:= 280 -> B = xav_bitm(xav_i1(Ins)),
         {values, B, B, 0, 0};
         AlCase_7 when AlCase_7 =:= 17; AlCase_7 =:= 71 -> {values, xav_bitm(xav_i2(Ins)), 0, 0, 0};
         18 -> {values, xav_bitm(xav_i1(Ins)), 0, 0, 0};
@@ -1511,55 +1511,62 @@ xav_inst_rw_masks(Ins) ->
         76 -> D_2 = xav_i2(Ins),
         S_2 = xav_i3(Ins),
         {values, (xav_bitm(D_2) bor xav_bitm(S_2)), xav_bitm(D_2), 0, 0};
-        77 -> {values, xav_bitm(xav_i2(Ins)), xav_bitm(xav_i1(Ins)), 0, 0};
-        AlCase_22 when AlCase_22 =:= 79; AlCase_22 =:= 92; AlCase_22 =:= 259 -> {values, xav_bitm(xav_i2(Ins)), 0, 0, xav_bitm(xav_i1(Ins))};
-        AlCase_23 when AlCase_23 =:= 80; AlCase_23 =:= 84; AlCase_23 =:= 93; AlCase_23 =:= 132; AlCase_23 =:= 260; AlCase_23 =:= 271; AlCase_23 =:= 272 -> {values, 0, xav_bitm(xav_i1(Ins)), xav_bitm(xav_i2(Ins)), 0};
-        AlCase_24 when AlCase_24 =:= 81; AlCase_24 =:= 95; AlCase_24 =:= 97; AlCase_24 =:= 106; AlCase_24 =:= 111; AlCase_24 =:= 114; AlCase_24 =:= 121; AlCase_24 =:= 126; AlCase_24 =:= 127; AlCase_24 =:= 134 -> {values, xav_bitm(xav_i2(Ins)), 0, 0, xav_bitm(xav_i1(Ins))};
-        AlCase_25 when AlCase_25 =:= 196; AlCase_25 =:= 197; AlCase_25 =:= 210 -> {values, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), 0, 0, xav_bitm(xav_i1(Ins))};
+        279 -> D_3 = xav_i1(Ins),
+        S_3 = xav_i2(Ins),
+        K = xav_i3(Ins),
+        case ((D_3 =:= S_3) andalso ((K =:= 1) orelse (K =:= 4))) of
+            true -> {values, 0, xav_bitm(D_3), 0, 0};
+            false -> {values, (xav_bitm(D_3) bor xav_bitm(S_3)), xav_bitm(D_3), 0, 0}
+        end;
+        AlCase_22 when AlCase_22 =:= 77; AlCase_22 =:= 281 -> {values, xav_bitm(xav_i2(Ins)), xav_bitm(xav_i1(Ins)), 0, 0};
+        AlCase_23 when AlCase_23 =:= 79; AlCase_23 =:= 92; AlCase_23 =:= 259 -> {values, xav_bitm(xav_i2(Ins)), 0, 0, xav_bitm(xav_i1(Ins))};
+        AlCase_24 when AlCase_24 =:= 80; AlCase_24 =:= 84; AlCase_24 =:= 93; AlCase_24 =:= 132; AlCase_24 =:= 260; AlCase_24 =:= 271; AlCase_24 =:= 272 -> {values, 0, xav_bitm(xav_i1(Ins)), xav_bitm(xav_i2(Ins)), 0};
+        AlCase_25 when AlCase_25 =:= 81; AlCase_25 =:= 95; AlCase_25 =:= 97; AlCase_25 =:= 106; AlCase_25 =:= 111; AlCase_25 =:= 114; AlCase_25 =:= 121; AlCase_25 =:= 126; AlCase_25 =:= 127; AlCase_25 =:= 134 -> {values, xav_bitm(xav_i2(Ins)), 0, 0, xav_bitm(xav_i1(Ins))};
+        AlCase_26 when AlCase_26 =:= 196; AlCase_26 =:= 197; AlCase_26 =:= 210 -> {values, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), 0, 0, xav_bitm(xav_i1(Ins))};
         211 -> {values, (xav_bitm(xav_i1(Ins)) bor xav_bitm(xav_i2(Ins))), 0, xav_bitm(xav_i3(Ins)), 0};
         180 -> {values, 0, 0, 0, xav_bitm(xav_i1(Ins))};
-        AlCase_26 when AlCase_26 =:= 82; AlCase_26 =:= 83; AlCase_26 =:= 85; AlCase_26 =:= 86; AlCase_26 =:= 87; AlCase_26 =:= 88; AlCase_26 =:= 89; AlCase_26 =:= 99; AlCase_26 =:= 100; AlCase_26 =:= 101; AlCase_26 =:= 102; AlCase_26 =:= 118; AlCase_26 =:= 119; AlCase_26 =:= 153; AlCase_26 =:= 154; AlCase_26 =:= 156; AlCase_26 =:= 157; AlCase_26 =:= 159; AlCase_26 =:= 160; AlCase_26 =:= 179; AlCase_26 =:= 181; AlCase_26 =:= 184; AlCase_26 =:= 185; AlCase_26 =:= 192; AlCase_26 =:= 193; AlCase_26 =:= 194; AlCase_26 =:= 195; AlCase_26 =:= 198; AlCase_26 =:= 199; AlCase_26 =:= 200; AlCase_26 =:= 201; AlCase_26 =:= 202; AlCase_26 =:= 203; AlCase_26 =:= 204; AlCase_26 =:= 205; AlCase_26 =:= 206; AlCase_26 =:= 208; AlCase_26 =:= 239; AlCase_26 =:= 240; AlCase_26 =:= 241; AlCase_26 =:= 242 -> D_3 = xav_i1(Ins),
-        S_3 = xav_i2(Ins),
-        {values, 0, 0, (xav_bitm(D_3) bor xav_bitm(S_3)), xav_bitm(D_3)};
-        AlCase_27 when AlCase_27 =:= 90; AlCase_27 =:= 94; AlCase_27 =:= 116; AlCase_27 =:= 117; AlCase_27 =:= 133; AlCase_27 =:= 152; AlCase_27 =:= 155; AlCase_27 =:= 209; AlCase_27 =:= 262 -> {values, 0, 0, xav_bitm(xav_i2(Ins)), xav_bitm(xav_i1(Ins))};
-        158 -> D_4 = xav_i1(Ins),
+        AlCase_27 when AlCase_27 =:= 82; AlCase_27 =:= 83; AlCase_27 =:= 85; AlCase_27 =:= 86; AlCase_27 =:= 87; AlCase_27 =:= 88; AlCase_27 =:= 89; AlCase_27 =:= 99; AlCase_27 =:= 100; AlCase_27 =:= 101; AlCase_27 =:= 102; AlCase_27 =:= 118; AlCase_27 =:= 119; AlCase_27 =:= 153; AlCase_27 =:= 154; AlCase_27 =:= 156; AlCase_27 =:= 157; AlCase_27 =:= 159; AlCase_27 =:= 160; AlCase_27 =:= 179; AlCase_27 =:= 181; AlCase_27 =:= 184; AlCase_27 =:= 185; AlCase_27 =:= 192; AlCase_27 =:= 193; AlCase_27 =:= 194; AlCase_27 =:= 195; AlCase_27 =:= 198; AlCase_27 =:= 199; AlCase_27 =:= 200; AlCase_27 =:= 201; AlCase_27 =:= 202; AlCase_27 =:= 203; AlCase_27 =:= 204; AlCase_27 =:= 205; AlCase_27 =:= 206; AlCase_27 =:= 208; AlCase_27 =:= 239; AlCase_27 =:= 240; AlCase_27 =:= 241; AlCase_27 =:= 242 -> D_4 = xav_i1(Ins),
         S_4 = xav_i2(Ins),
-        {values, 0, 0, (1 bor (xav_bitm(D_4) bor xav_bitm(S_4))), xav_bitm(D_4)};
+        {values, 0, 0, (xav_bitm(D_4) bor xav_bitm(S_4)), xav_bitm(D_4)};
+        AlCase_28 when AlCase_28 =:= 90; AlCase_28 =:= 94; AlCase_28 =:= 116; AlCase_28 =:= 117; AlCase_28 =:= 133; AlCase_28 =:= 152; AlCase_28 =:= 155; AlCase_28 =:= 209; AlCase_28 =:= 262 -> {values, 0, 0, xav_bitm(xav_i2(Ins)), xav_bitm(xav_i1(Ins))};
+        158 -> D_5 = xav_i1(Ins),
+        S_5 = xav_i2(Ins),
+        {values, 0, 0, (1 bor (xav_bitm(D_5) bor xav_bitm(S_5))), xav_bitm(D_5)};
         91 -> {values, 0, 0, (xav_bitm(xav_i1(Ins)) bor xav_bitm(xav_i2(Ins))), 0};
-        AlCase_28 when AlCase_28 =:= 96; AlCase_28 =:= 98; AlCase_28 =:= 107; AlCase_28 =:= 115; AlCase_28 =:= 122; AlCase_28 =:= 128; AlCase_28 =:= 151 -> {values, xav_bitm(xav_i1(Ins)), 0, xav_bitm(xav_i3(Ins)), 0};
+        AlCase_29 when AlCase_29 =:= 96; AlCase_29 =:= 98; AlCase_29 =:= 107; AlCase_29 =:= 115; AlCase_29 =:= 122; AlCase_29 =:= 128; AlCase_29 =:= 151 -> {values, xav_bitm(xav_i1(Ins)), 0, xav_bitm(xav_i3(Ins)), 0};
         103 -> {values, 3, 15, 0, 0};
         104 -> {values, 2, 5, 0, 0};
-        AlCase_29 when AlCase_29 =:= 227; AlCase_29 =:= 228; AlCase_29 =:= 229 -> {values, 4, 1, 0, 0};
-        AlCase_30 when AlCase_30 =:= 230; AlCase_30 =:= 231; AlCase_30 =:= 232 -> {values, 5, 0, 0, 0};
+        AlCase_30 when AlCase_30 =:= 227; AlCase_30 =:= 228; AlCase_30 =:= 229 -> {values, 4, 1, 0, 0};
+        AlCase_31 when AlCase_31 =:= 230; AlCase_31 =:= 231; AlCase_31 =:= 232 -> {values, 5, 0, 0, 0};
         233 -> {values, 2, 5, 0, 0};
         234 -> {values, 7, 0, 0, 0};
-        AlCase_31 when AlCase_31 =:= 235; AlCase_31 =:= 236 -> {values, 0, xav_bitm(xav_i1(Ins)), 0, 0};
+        AlCase_32 when AlCase_32 =:= 235; AlCase_32 =:= 236 -> {values, 0, xav_bitm(xav_i1(Ins)), 0, 0};
         237 -> {values, 0, 0, 0, 0};
-        AlCase_32 when AlCase_32 =:= 108; AlCase_32 =:= 109; AlCase_32 =:= 123; AlCase_32 =:= 124; AlCase_32 =:= 129; AlCase_32 =:= 130; AlCase_32 =:= 131; AlCase_32 =:= 212; AlCase_32 =:= 213 -> {values, 0, 0, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i1(Ins))};
-        AlCase_33 when AlCase_33 =:= 110; AlCase_33 =:= 125; AlCase_33 =:= 161; AlCase_33 =:= 162; AlCase_33 =:= 215; AlCase_33 =:= 216 -> {values, 0, 0, (xav_bitm(xav_i1(Ins)) bor (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))), xav_bitm(xav_i1(Ins))};
+        AlCase_33 when AlCase_33 =:= 108; AlCase_33 =:= 109; AlCase_33 =:= 123; AlCase_33 =:= 124; AlCase_33 =:= 129; AlCase_33 =:= 130; AlCase_33 =:= 131; AlCase_33 =:= 212; AlCase_33 =:= 213 -> {values, 0, 0, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i1(Ins))};
+        AlCase_34 when AlCase_34 =:= 110; AlCase_34 =:= 125; AlCase_34 =:= 161; AlCase_34 =:= 162; AlCase_34 =:= 215; AlCase_34 =:= 216 -> {values, 0, 0, (xav_bitm(xav_i1(Ins)) bor (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))), xav_bitm(xav_i1(Ins))};
         112 -> {values, 0, 0, xav_bitm(xav_i2(Ins)), xav_bitm(xav_i1(Ins))};
-        113 -> D_5 = xav_i1(Ins),
+        113 -> D_6 = xav_i1(Ins),
         S1 = xav_i2(Ins),
         S2 = xav_i3(Ins),
         case (S1 =:= S2) of
-            true -> {values, 0, 0, 0, xav_bitm(D_5)};
-            false -> {values, 0, 0, (xav_bitm(S1) bor xav_bitm(S2)), xav_bitm(D_5)}
-        end;
-        AlCase_34 when AlCase_34 =:= 164; AlCase_34 =:= 165; AlCase_34 =:= 166; AlCase_34 =:= 167; AlCase_34 =:= 173; AlCase_34 =:= 214; AlCase_34 =:= 225; AlCase_34 =:= 226; AlCase_34 =:= 253; AlCase_34 =:= 254; AlCase_34 =:= 255; AlCase_34 =:= 256; AlCase_34 =:= 258; AlCase_34 =:= 265; AlCase_34 =:= 274; AlCase_34 =:= 275 -> {values, 0, 0, xav_bitm(xav_i2(Ins)), xav_bitm(xav_i1(Ins))};
-        168 -> D_6 = xav_i1(Ins),
-        S_5 = xav_i2(Ins),
-        case (D_6 =:= S_5) of
             true -> {values, 0, 0, 0, xav_bitm(D_6)};
-            false -> {values, 0, 0, (xav_bitm(D_6) bor xav_bitm(S_5)), xav_bitm(D_6)}
+            false -> {values, 0, 0, (xav_bitm(S1) bor xav_bitm(S2)), xav_bitm(D_6)}
+        end;
+        AlCase_35 when AlCase_35 =:= 164; AlCase_35 =:= 165; AlCase_35 =:= 166; AlCase_35 =:= 167; AlCase_35 =:= 173; AlCase_35 =:= 214; AlCase_35 =:= 225; AlCase_35 =:= 226; AlCase_35 =:= 253; AlCase_35 =:= 254; AlCase_35 =:= 255; AlCase_35 =:= 256; AlCase_35 =:= 258; AlCase_35 =:= 265; AlCase_35 =:= 274; AlCase_35 =:= 275 -> {values, 0, 0, xav_bitm(xav_i2(Ins)), xav_bitm(xav_i1(Ins))};
+        168 -> D_7 = xav_i1(Ins),
+        S_6 = xav_i2(Ins),
+        case (D_7 =:= S_6) of
+            true -> {values, 0, 0, 0, xav_bitm(D_7)};
+            false -> {values, 0, 0, (xav_bitm(D_7) bor xav_bitm(S_6)), xav_bitm(D_7)}
         end;
         220 -> {values, 0, 0, xav_bitm(xav_i1(Ins)), xav_bitm(xav_i1(Ins))};
-        AlCase_35 when AlCase_35 =:= 169; AlCase_35 =:= 170; AlCase_35 =:= 217; AlCase_35 =:= 218; AlCase_35 =:= 219; AlCase_35 =:= 221; AlCase_35 =:= 222; AlCase_35 =:= 223; AlCase_35 =:= 224 -> D_7 = xav_i1(Ins),
-        S_6 = xav_i2(Ins),
-        {values, 0, 0, (xav_bitm(D_7) bor xav_bitm(S_6)), xav_bitm(D_7)};
+        AlCase_36 when AlCase_36 =:= 169; AlCase_36 =:= 170; AlCase_36 =:= 217; AlCase_36 =:= 218; AlCase_36 =:= 219; AlCase_36 =:= 221; AlCase_36 =:= 222; AlCase_36 =:= 223; AlCase_36 =:= 224 -> D_8 = xav_i1(Ins),
+        S_7 = xav_i2(Ins),
+        {values, 0, 0, (xav_bitm(D_8) bor xav_bitm(S_7)), xav_bitm(D_8)};
         171 -> {values, xav_bitm(xav_i2(Ins)), 0, 0, xav_bitm(xav_i1(Ins))};
-        AlCase_36 when AlCase_36 =:= 172; AlCase_36 =:= 174; AlCase_36 =:= 249; AlCase_36 =:= 250; AlCase_36 =:= 251; AlCase_36 =:= 252; AlCase_36 =:= 257; AlCase_36 =:= 264; AlCase_36 =:= 268; AlCase_36 =:= 269; AlCase_36 =:= 270; AlCase_36 =:= 273; AlCase_36 =:= 276; AlCase_36 =:= 277 -> {values, 0, 0, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i1(Ins))};
+        AlCase_37 when AlCase_37 =:= 172; AlCase_37 =:= 174; AlCase_37 =:= 249; AlCase_37 =:= 250; AlCase_37 =:= 251; AlCase_37 =:= 252; AlCase_37 =:= 257; AlCase_37 =:= 264; AlCase_37 =:= 268; AlCase_37 =:= 269; AlCase_37 =:= 270; AlCase_37 =:= 273; AlCase_37 =:= 276; AlCase_37 =:= 277 -> {values, 0, 0, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i1(Ins))};
         278 -> {values, 0, 0, (xav_bitm(xav_i2(Ins)) bor (xav_bitm(xav_i3(Ins)) bor xav_bitm(xav_i4(Ins)))), xav_bitm(xav_i1(Ins))};
-        AlCase_37 when AlCase_37 =:= 175; AlCase_37 =:= 176 -> {values, 0, 0, (xav_bitm(xav_i1(Ins)) bor (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))), xav_bitm(xav_i1(Ins))};
+        AlCase_38 when AlCase_38 =:= 175; AlCase_38 =:= 176 -> {values, 0, 0, (xav_bitm(xav_i1(Ins)) bor (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))), xav_bitm(xav_i1(Ins))};
         177 -> {values, 0, xav_bitm(xav_i1(Ins)), 0, 0};
         178 -> {values, xav_bitm(xav_i1(Ins)), 0, 0, 0};
         _ -> {values, 0, 0, 0, 0}
@@ -1868,7 +1875,7 @@ xav_rt_nonfx_ret_p(Tgt) ->
 xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls, Fpm) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 177; AlCase_1 =:= 183; AlCase_1 =:= 235; AlCase_1 =:= 236; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 260; AlCase_1 =:= 261; AlCase_1 =:= 266; AlCase_1 =:= 271; AlCase_1 =:= 272 -> D = xav_i1(Ins),
+        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 177; AlCase_1 =:= 183; AlCase_1 =:= 235; AlCase_1 =:= 236; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 260; AlCase_1 =:= 261; AlCase_1 =:= 266; AlCase_1 =:= 271; AlCase_1 =:= 272; AlCase_1 =:= 279; AlCase_1 =:= 280; AlCase_1 =:= 281 -> D = xav_i1(Ins),
         {values, xav_vk_set(Vk, D, 2), Rslots, xav_nfx_clr(Nfx, D)};
         53 -> {values, xav_vk_set(xav_vk_set(xav_vk_set(Vk, 0, 2), 1, 2), 11, 2), Rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(Nfx, 0), 1), 11)};
         AlCase_2 when AlCase_2 =:= 227; AlCase_2 =:= 228; AlCase_2 =:= 229 -> {values, xav_vk_set(Vk, 0, 2), Rslots, xav_nfx_clr(Nfx, 0)};
@@ -2700,7 +2707,7 @@ xav_impl_tag7_w(Imap, Lo, Idx, F) ->
 % -spec xav_slot_eq_pure_op_p(integer()) -> boolean().
 xav_slot_eq_pure_op_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 263; AlCase_1 =:= 266; AlCase_1 =:= 29; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 60; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 67; AlCase_1 =:= 68; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 76; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 84; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 114; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 120; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 150; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 163; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 183; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 186; AlCase_1 =:= 187; AlCase_1 =:= 189; AlCase_1 =:= 191; AlCase_1 =:= 267; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 195; AlCase_1 =:= 196; AlCase_1 =:= 197; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206; AlCase_1 =:= 210; AlCase_1 =:= 212; AlCase_1 =:= 213; AlCase_1 =:= 214; AlCase_1 =:= 215; AlCase_1 =:= 216; AlCase_1 =:= 225; AlCase_1 =:= 226; AlCase_1 =:= 238; AlCase_1 =:= 239; AlCase_1 =:= 240; AlCase_1 =:= 241; AlCase_1 =:= 242; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 249; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 252; AlCase_1 =:= 253; AlCase_1 =:= 254; AlCase_1 =:= 255; AlCase_1 =:= 256; AlCase_1 =:= 257; AlCase_1 =:= 258; AlCase_1 =:= 259; AlCase_1 =:= 260; AlCase_1 =:= 261; AlCase_1 =:= 262; AlCase_1 =:= 264; AlCase_1 =:= 265; AlCase_1 =:= 268; AlCase_1 =:= 269; AlCase_1 =:= 270; AlCase_1 =:= 271; AlCase_1 =:= 272; AlCase_1 =:= 273; AlCase_1 =:= 274; AlCase_1 =:= 275; AlCase_1 =:= 276; AlCase_1 =:= 277; AlCase_1 =:= 278 -> true;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 263; AlCase_1 =:= 266; AlCase_1 =:= 29; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 60; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 63; AlCase_1 =:= 64; AlCase_1 =:= 65; AlCase_1 =:= 66; AlCase_1 =:= 67; AlCase_1 =:= 68; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 76; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 84; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 114; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 120; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 150; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 163; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 183; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 186; AlCase_1 =:= 187; AlCase_1 =:= 189; AlCase_1 =:= 191; AlCase_1 =:= 267; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 195; AlCase_1 =:= 196; AlCase_1 =:= 197; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206; AlCase_1 =:= 210; AlCase_1 =:= 212; AlCase_1 =:= 213; AlCase_1 =:= 214; AlCase_1 =:= 215; AlCase_1 =:= 216; AlCase_1 =:= 225; AlCase_1 =:= 226; AlCase_1 =:= 238; AlCase_1 =:= 239; AlCase_1 =:= 240; AlCase_1 =:= 241; AlCase_1 =:= 242; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 249; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 252; AlCase_1 =:= 253; AlCase_1 =:= 254; AlCase_1 =:= 255; AlCase_1 =:= 256; AlCase_1 =:= 257; AlCase_1 =:= 258; AlCase_1 =:= 259; AlCase_1 =:= 260; AlCase_1 =:= 261; AlCase_1 =:= 262; AlCase_1 =:= 264; AlCase_1 =:= 265; AlCase_1 =:= 268; AlCase_1 =:= 269; AlCase_1 =:= 270; AlCase_1 =:= 271; AlCase_1 =:= 272; AlCase_1 =:= 273; AlCase_1 =:= 274; AlCase_1 =:= 275; AlCase_1 =:= 276; AlCase_1 =:= 277; AlCase_1 =:= 278; AlCase_1 =:= 279; AlCase_1 =:= 280; AlCase_1 =:= 281 -> true;
         _ -> nil
     end.
 

@@ -3184,7 +3184,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 [[nodiscard]] AlVal xa_air_opt_h_kind_to_fact(auto k) {
   if (al_equal(k, "fix")) {
     return "fix";
-  } else if (!al_is_null(xa_air_kind_info(k))) {
+  } else if (al_equal(k, "list") || (!al_is_null(xa_air_kind_info(k)))) {
     return al_list("kind", k);
   } else {
     return nullptr;

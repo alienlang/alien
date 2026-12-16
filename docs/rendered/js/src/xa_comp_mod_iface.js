@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 238 fns, 0 structs | 32 effectful]
+// [Alien pure view (js) | 241 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3444,6 +3444,24 @@ function xaLeanPushMovimm(dst, imm, acc) {
   return cons(xaCat4(".movImm64 ", xaLeanNat(dst), " ", xaLeanInt(imm)), acc);
 }
 
+/** Emit a `.alu32RR` Lean 4 `RawEncCheck` recording opcode 279 registers and sub-operation selector (`0..5`). */
+function xaLeanPushAlu32rr(op, dst, src, kind, acc) {
+  const p1 = xaCat5(".alu32RR ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
+  return cons(xaCat4(p1, xaLeanNat(src), " ", xaLeanNat(kind)), acc);
+}
+
+/** Emit a `.sh32RI` Lean 4 `RawEncCheck` recording opcode 280 register, shift count (`1..31`), and direction (`0..2`). */
+function xaLeanPushSh32ri(op, dst, imm, kind, acc) {
+  const p1 = xaCat5(".sh32RI ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
+  return cons(xaCat4(p1, xaLeanInt(imm), " ", xaLeanNat(kind)), acc);
+}
+
+/** Emit a `.imulRRI32` Lean 4 `RawEncCheck` recording opcode 281 dst/src registers and signed 32-bit immediate. */
+function xaLeanPushImulrri32(op, dst, src, imm, acc) {
+  const p1 = xaCat5(".imulRRI32 ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
+  return cons(xaCat4(p1, xaLeanNat(src), " ", xaLeanInt(imm)), acc);
+}
+
 /**
  * Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
  * (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
@@ -3550,6 +3568,18 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     {
       return xaLeanPushRegreg(op, nth(1n, ins), nth(2n, ins), acc);
     }
+    case 279n:
+    {
+      if (((xaListLen(ins) === 4n) &&
+        numberp(nth(3n, ins)) &&
+        (!(f64p(nth(3n, ins)))) &&
+        (nth(3n, ins) >= 0n) &&
+        (nth(3n, ins) <= 5n))) {
+        return xaLeanPushAlu32rr(279n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      } else {
+        return xaLeanPushInvalid(279n, acc);
+      }
+    }
     case 2n:
     case 14n:
     case 38n:
@@ -3567,6 +3597,14 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     case 143n:
     {
       return xaLeanPushRegmem(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 281n:
+    {
+      if ((xaListLen(ins) === 4n)) {
+        return xaLeanPushImulrri32(281n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      } else {
+        return xaLeanPushInvalid(281n, acc);
+      }
     }
     case 3n:
     case 39n:
@@ -3666,6 +3704,22 @@ function xaLeanInstChecks(ins, va, tbl, acc) {
     case 183n:
     {
       return xaLeanPushShiftimm(op, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 280n:
+    {
+      if (((xaListLen(ins) === 4n) &&
+        numberp(nth(2n, ins)) &&
+        (!(f64p(nth(2n, ins)))) &&
+        (nth(2n, ins) >= 1n) &&
+        (nth(2n, ins) <= 31n) &&
+        numberp(nth(3n, ins)) &&
+        (!(f64p(nth(3n, ins)))) &&
+        (nth(3n, ins) >= 0n) &&
+        (nth(3n, ins) <= 2n))) {
+        return xaLeanPushSh32ri(280n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      } else {
+        return xaLeanPushInvalid(280n, acc);
+      }
     }
     case 40n:
     {

@@ -5134,8 +5134,8 @@ fun xaAirOptLhLoopSafeP(bids: Any?, bm: Any?): Any? {
     }
 }
 
-// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
-// (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+// (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
 private fun xaAirOptLhOpOkP(op: Any?, allowAnd: Any?): Any? {
     return (op == "l.umulh" ||
         op == "l.mulh" ||
@@ -5143,41 +5143,43 @@ private fun xaAirOptLhOpOkP(op: Any?, allowAnd: Any?): Any? {
         op == "l.add" ||
         op == "l.sub" ||
         op == "l.xor" ||
-        (allowAnd != null && op == "l.and"))
+        (allowAnd != null && (op == "l.and" || op == "l.or")))
 }
 
 // Extract the hoistable non-imm32 `i64` constant `(pos . val)` of `ins` (`pos` = 0 for `l.shr` mask, 1 otherwise), or nil.
 private fun xaAirOptLhImmInfo(op: Any?, args: Any?, allowAnd: Any?): Any? {
-    if (!(pairp(args) && pairp(args.second))) {
-        return null
-    } else {
-        when {
-            (op == "l.shr" && xaAirVOpTag(nth(0L, args)) == "imm-i") -> {
-                val c = xaAirVOpArg1(nth(0L, args))
-                if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != null)) {
-                    return Pair(0L, c)
-                } else {
-                    return null
-                }
-            }
-            ((xaAirOptLhOpOkP(op, allowAnd)) != null &&
-                !(op == "l.add" && nth(1L, args) == listOf("imm-i", 0L)) &&
-                xaAirVOpTag(nth(1L, args)) == "imm-i") -> {
-                val c = xaAirVOpArg1(nth(1L, args))
-                if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != null)) {
-                    return Pair(1L, c)
-                } else {
-                    return null
-                }
-            }
-            else -> {
+    when {
+        !(pairp(args) && pairp(args.second)) -> {
+            return null
+        }
+        (op == "l.shr" && xaAirVOpTag(nth(0L, args)) == "imm-i") -> {
+            val c = xaAirVOpArg1(nth(0L, args))
+            if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != null)) {
+                return Pair(0L, c)
+            } else {
                 return null
             }
+        }
+        ((xaAirOptLhOpOkP(op, allowAnd)) != null &&
+            !(op == "l.add" && nth(1L, args) == listOf("imm-i", 0L)) &&
+            xaAirVOpTag(nth(1L, args)) == "imm-i") -> {
+            val c = xaAirVOpArg1(nth(1L, args))
+            if (numberp(c) &&
+                !f64p(c) &&
+                !(xaAirOptKbImm32P(c) != null) &&
+                !(op == "l.and" && c == 4294967295L)) {
+                return Pair(1L, c)
+            } else {
+                return null
+            }
+        }
+        else -> {
+            return null
         }
     }
 }
 
-// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
+// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask).
 private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, allowAnd: Any?, cntM: Any?, ks: Any?): Any? {
     if (i >= n) {
         return Pair(cntM, ks)
@@ -5196,8 +5198,8 @@ private fun xaAirOptLhCountInsts(insts: List<Any?>, i: Long, n: Long, allowAnd: 
                     op == "l.shr" -> {
                         8L
                     }
-                    op == "l.and" -> {
-                        1L
+                    (op == "l.and" || op == "l.or") -> {
+                        2L
                     }
                     else -> {
                         4L

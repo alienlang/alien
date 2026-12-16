@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 38 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 39 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1410,19 +1410,37 @@ def xav_pol_neg_s1_nhr_dead2_cases() -> list[Any]:
             "s1-neg-nhr-lane-jo-after-sar",
             True,
             xav_pol_nhr_lane_dump("xfn_s1n102", [[2, 11, 5, -36], [34, 11, 32], [36, 11, 32], [5, "o", 99], [0, 99]]),
-            ("xfn_s1n102@9: " + u)
+            "xfn_s1n102@12: condition code 'o' reads undefined flag after partial flag writer"
+        ],
+        [
+            "s1-neg-nhr-lane-jb-after-sar",
+            True,
+            xav_pol_nhr_lane_dump("xfn_s1n102b", [[2, 11, 5, -36], [34, 11, 32], [36, 11, 32], [5, "b", 99], [0, 99]]),
+            ("xfn_s1n102b@9: " + u)
         ],
         [
             "s1-neg-nhr-lane-cmov-after-shl",
             True,
             xav_pol_nhr_lane_dump("xfn_s1n103", [[2, 11, 5, -36], [34, 11, 32], [76, "o", 0, 11], [36, 11, 32]]),
-            ("xfn_s1n103@9: " + u)
+            "xfn_s1n103@11: condition code 'o' reads undefined flag after partial flag writer"
+        ],
+        [
+            "s1-neg-nhr-lane-cmovb-after-shl",
+            True,
+            xav_pol_nhr_lane_dump("xfn_s1n103b", [[2, 11, 5, -36], [34, 11, 32], [76, "b", 0, 11], [36, 11, 32]]),
+            ("xfn_s1n103b@9: " + u)
         ],
         [
             "s1-neg-nhr-lane-jcc-before-cmp",
             True,
             xav_pol_nhr_lane_dump("xfn_s1n104", [[2, 11, 5, -36], [34, 11, 32], [5, "o", 99], [10, 11, 0], [0, 99], [36, 11, 32]]),
-            ("xfn_s1n104@9: " + u)
+            "xfn_s1n104@11: condition code 'o' reads undefined flag after partial flag writer"
+        ],
+        [
+            "s1-neg-nhr-lane-jb-before-cmp",
+            True,
+            xav_pol_nhr_lane_dump("xfn_s1n104b", [[2, 11, 5, -36], [34, 11, 32], [5, "b", 99], [10, 11, 0], [0, 99], [36, 11, 32]]),
+            ("xfn_s1n104b@9: " + u)
         ],
         [
             "s1-neg-nhr-lane-adc-before-cmp",
@@ -1586,6 +1604,271 @@ def xav_pol_pos_s1_nhr_dead_cases() -> list[Any]:
             "s1-pos-nhr-lane-cmp-rewrites-flags",
             True,
             xav_pol_nhr_lane_dump("xfn_s1p23", [[2, 11, 5, -36], [34, 11, 32], [1, 9, 11], [10, 9, 0], [36, 11, 32]])
+        ],
+        [
+            "h4-pos-bt-sh32-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4p1",
+                0,
+                [
+                    [0, "xfn_h4p1"],
+                    [4, 0, 8],
+                    [263, 7, 6],
+                    [280, 0, 2, 0],
+                    [5, "e", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-bt-imul32-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4p2",
+                0,
+                [
+                    [0, "xfn_h4p2"],
+                    [263, 7, 6],
+                    [281, 0, 7, 3],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-imul-bsf-cmove",
+            None,
+            xav_pol_dump(
+                "xfn_h4p3",
+                0,
+                [[0, "xfn_h4p3"], [37, 1, 2], [4, 11, 64], [78, 7, 7], [76, "e", 7, 11], [1, 0, 7], [21]]
+            )
+        ],
+        [
+            "h4-pos-imul-bsr-cmovne",
+            None,
+            xav_pol_dump(
+                "xfn_h4p4",
+                0,
+                [[0, "xfn_h4p4"], [77, 1, 2, 3], [4, 11, 64], [139, 7, 7], [76, "ne", 7, 11], [1, 0, 7], [21]]
+            )
+        ],
+        [
+            "h4-pos-imul-tzcnt-cmove",
+            None,
+            xav_pol_dump(
+                "xfn_h4p5",
+                0,
+                [[0, "xfn_h4p5"], [37, 1, 2], [4, 11, 64], [189, 7, 6], [76, "e", 7, 11], [1, 0, 7], [21]]
+            )
+        ],
+        [
+            "h4-pos-shl64-ror1-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4p6",
+                0,
+                [
+                    [0, "xfn_h4p6"],
+                    [4, 0, 8],
+                    [34, 0, 2],
+                    [183, 0, 1],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-cmp-bt-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4p7",
+                0,
+                [
+                    [0, "xfn_h4p7"],
+                    [22, 7, 6],
+                    [263, 7, 6],
+                    [5, "e", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-cmp-ror0-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4p8",
+                0,
+                [
+                    [0, "xfn_h4p8"],
+                    [22, 7, 6],
+                    [183, 0, 0],
+                    [5, "e", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-tzcnt-bt-adc",
+            None,
+            xav_pol_dump(
+                "xfn_h4p9",
+                0,
+                [[0, "xfn_h4p9"], [4, 0, 8], [4, 1, 8], [189, 7, 6], [263, 7, 6], [29, 0, 1], [4, 0, 7], [21]]
+            )
+        ],
+        [
+            "h4-pos-imul-rdrand-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4p10",
+                0,
+                [
+                    [0, "xfn_h4p10"],
+                    [37, 1, 2],
+                    [235, 0],
+                    [5, "e", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-idiv-rdseed-jb",
+            None,
+            xav_pol_dump(
+                "xfn_h4p11",
+                0,
+                [
+                    [0, "xfn_h4p11"],
+                    [4, 0, 16],
+                    [4, 2, 0],
+                    [4, 7, 8],
+                    [66, 7],
+                    [236, 0],
+                    [5, "b", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-cmp-cl0-shl-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4p12",
+                0,
+                [
+                    [0, "xfn_h4p12"],
+                    [22, 7, 6],
+                    [4, 1, 0],
+                    [57, 0],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-imul-cl1-shl-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4p13",
+                0,
+                [
+                    [0, "xfn_h4p13"],
+                    [4, 0, 8],
+                    [34, 0, 2],
+                    [4, 1, 1],
+                    [57, 0],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-fxguard-cl1-shl-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4p14",
+                0,
+                [
+                    [0, "xfn_h4p14"],
+                    [4, 1, 1],
+                    [13, 7, 7],
+                    [5, "ne", ".Lb"],
+                    [4, 0, 8],
+                    [34, 0, 2],
+                    [57, 0],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "h4-pos-diamond-cl1-65-shl-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4p15",
+                0,
+                [
+                    [0, "xfn_h4p15"],
+                    [22, 7, 6],
+                    [5, "e", ".La"],
+                    [4, 1, 1],
+                    [7, ".Lj"],
+                    [0, ".La"],
+                    [4, 1, 65],
+                    [0, ".Lj"],
+                    [4, 0, 8],
+                    [34, 0, 2],
+                    [57, 0],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            )
         ]
     ]
 
@@ -7056,7 +7339,7 @@ def xav_pol_pos_cs_jtbl_nilm_cases() -> list[Any]:
 # unpaired pop), and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
 # local
 def xav_pol_neg_cs_jtbl_nilm_cases() -> list[Any]:
-    return [
+    return append([
         [
             "r203-neg-call-passes-r12-in-r15-clean-low12",
             None,
@@ -7617,6 +7900,253 @@ def xav_pol_neg_cs_jtbl_nilm_cases() -> list[Any]:
                 ]
             ),
             "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal"
+        ]
+    ], xav_pol_neg_h4_flag_cases())
+
+# Wave H-4 negative MIR fixtures pinning mixed-opcode undefined-flag reads across bt-rr, imul, sh32, shifts, bsf/bsr, ror, and idiv.
+# local
+def xav_pol_neg_h4_flag_cases() -> list[Any]:
+    return [
+        [
+            "h4-neg-bt-sh0-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4n1",
+                0,
+                [
+                    [0, "xfn_h4n1"],
+                    [4, 0, 8],
+                    [263, 7, 6],
+                    [34, 0, 0],
+                    [5, "e", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n1@4: condition code 'e' reads non-CF flag after bt-rr (op 263)"
+        ],
+        [
+            "h4-neg-imul32-sh0-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4n2",
+                0,
+                [
+                    [0, "xfn_h4n2"],
+                    [281, 0, 7, 3],
+                    [34, 0, 0],
+                    [5, "e", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n2@3: condition code 'e' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-imul32-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4n3",
+                0,
+                [[0, "xfn_h4n3"], [281, 0, 7, 3], [5, "e", ".Lb"], [4, 0, 7], [21], [0, ".Lb"], [4, 0, 15], [21]]
+            ),
+            "xfn_h4n3@2: condition code 'e' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-sh32-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4n4",
+                0,
+                [
+                    [0, "xfn_h4n4"],
+                    [4, 0, 8],
+                    [280, 0, 2, 0],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n4@3: condition code 'o' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-shl64-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4n5",
+                0,
+                [
+                    [0, "xfn_h4n5"],
+                    [4, 0, 8],
+                    [34, 0, 2],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n5@3: condition code 'o' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-bsf-js",
+            None,
+            xav_pol_dump(
+                "xfn_h4n6",
+                0,
+                [[0, "xfn_h4n6"], [78, 7, 7], [5, "s", ".Lb"], [4, 0, 7], [21], [0, ".Lb"], [4, 0, 15], [21]]
+            ),
+            "xfn_h4n6@2: condition code 's' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-bsf-jb",
+            None,
+            xav_pol_dump(
+                "xfn_h4n7",
+                0,
+                [[0, "xfn_h4n7"], [78, 7, 7], [5, "b", ".Lb"], [4, 0, 7], [21], [0, ".Lb"], [4, 0, 15], [21]]
+            ),
+            "xfn_h4n7@2: condition code 'b' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-bsr-adc",
+            None,
+            xav_pol_dump(
+                "xfn_h4n8",
+                0,
+                [[0, "xfn_h4n8"], [4, 0, 8], [4, 1, 8], [139, 7, 7], [29, 0, 1], [4, 0, 7], [21]]
+            ),
+            "xfn_h4n8@4: opcode adc reads undefined CF after partial flag writer"
+        ],
+        [
+            "h4-neg-bsf-ja",
+            None,
+            xav_pol_dump(
+                "xfn_h4n9",
+                0,
+                [[0, "xfn_h4n9"], [78, 7, 7], [5, "a", ".Lb"], [4, 0, 7], [21], [0, ".Lb"], [4, 0, 15], [21]]
+            ),
+            "xfn_h4n9@2: condition code 'a' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-shl64-ror0-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4n10",
+                0,
+                [
+                    [0, "xfn_h4n10"],
+                    [4, 0, 8],
+                    [34, 0, 2],
+                    [183, 0, 0],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n10@4: condition code 'o' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-idiv-je",
+            None,
+            xav_pol_dump(
+                "xfn_h4n11",
+                0,
+                [
+                    [0, "xfn_h4n11"],
+                    [4, 0, 16],
+                    [4, 2, 0],
+                    [4, 7, 8],
+                    [66, 7],
+                    [5, "e", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n11@5: condition code 'e' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-cl2-shl-jo",
+            None,
+            xav_pol_dump(
+                "xfn_h4n12",
+                0,
+                [
+                    [0, "xfn_h4n12"],
+                    [4, 0, 8],
+                    [4, 1, 2],
+                    [57, 0],
+                    [5, "o", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n12@4: condition code 'o' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-tzcnt-jb",
+            None,
+            xav_pol_dump(
+                "xfn_h4n13",
+                0,
+                [[0, "xfn_h4n13"], [189, 7, 6], [5, "b", ".Lb"], [4, 0, 7], [21], [0, ".Lb"], [4, 0, 15], [21]]
+            ),
+            "xfn_h4n13@2: condition code 'b' reads undefined flag after partial flag writer"
+        ],
+        [
+            "h4-neg-tzcnt-adc",
+            None,
+            xav_pol_dump(
+                "xfn_h4n14",
+                0,
+                [[0, "xfn_h4n14"], [4, 0, 8], [4, 1, 8], [189, 7, 6], [29, 0, 1], [4, 0, 7], [21]]
+            ),
+            "xfn_h4n14@4: opcode adc reads undefined CF after partial flag writer"
+        ],
+        [
+            "h4-neg-tzcnt-sh32-join-jb",
+            None,
+            xav_pol_dump(
+                "xfn_h4n15",
+                0,
+                [
+                    [0, "xfn_h4n15"],
+                    [22, 7, 6],
+                    [5, "e", ".La"],
+                    [4, 0, 8],
+                    [280, 0, 2, 0],
+                    [7, ".Lj"],
+                    [0, ".La"],
+                    [189, 0, 6],
+                    [0, ".Lj"],
+                    [5, "b", ".Lb"],
+                    [4, 0, 7],
+                    [21],
+                    [0, ".Lb"],
+                    [4, 0, 15],
+                    [21]
+                ]
+            ),
+            "xfn_h4n15@9: condition code 'b' reads undefined flag after partial flag writer"
         ]
     ]
 

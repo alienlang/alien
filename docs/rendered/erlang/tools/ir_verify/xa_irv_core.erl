@@ -2407,14 +2407,34 @@ xav_check_inst_operands_b(Ins, FnName, Idx, Op, Alen) ->
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid cmovcc operand")
         end;
-        77 -> case ((Alen =:= 4) andalso
+        AlCase_1 when AlCase_1 =:= 77; AlCase_1 =:= 281 -> case ((Alen =:= 4) andalso
             al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
             al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso
             al_truthy(xav_i32_ok_p(al_nth(3, Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid imul-rri operand")
         end;
-        AlCase_1 when AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 113; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131 -> case (((Alen =:= 4) orelse
+        279 -> case ((Alen =:= 4) andalso
+            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
+            al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso
+            al_truthy(fixnump(al_nth(3, Ins))) andalso
+            (al_nth(3, Ins) >= 0) andalso
+            (al_nth(3, Ins) =< 5)) of
+            true -> nil;
+            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid alu32-rr operand in op 279")
+        end;
+        280 -> case ((Alen =:= 4) andalso
+            al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
+            al_truthy(fixnump(al_nth(2, Ins))) andalso
+            (al_nth(2, Ins) >= 1) andalso
+            (al_nth(2, Ins) =< 31) andalso
+            al_truthy(fixnump(al_nth(3, Ins))) andalso
+            (al_nth(3, Ins) >= 0) andalso
+            (al_nth(3, Ins) =< 2)) of
+            true -> nil;
+            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid sh32-ri operand in op 280")
+        end;
+        AlCase_2 when AlCase_2 =:= 108; AlCase_2 =:= 109; AlCase_2 =:= 110; AlCase_2 =:= 113; AlCase_2 =:= 123; AlCase_2 =:= 124; AlCase_2 =:= 125; AlCase_2 =:= 129; AlCase_2 =:= 130; AlCase_2 =:= 131 -> case (((Alen =:= 4) orelse
                 ((Alen =:= 5) andalso ((Op =:= 110) orelse (Op =:= 125)) andalso (al_nth(4, Ins) =:= 0))) andalso
             al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
             al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso

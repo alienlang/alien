@@ -5180,12 +5180,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (!al_is_int(op)) {
       return al_cons(al_cat("non-integer opcode at #", al_str(idx)), errs);
     } else if ((op < int64_t{0}) ||
-      (op > int64_t{278}) ||
+      (op > int64_t{281}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cons(al_cat("opcode out of range 0..278 at #", al_str(idx)), errs);
+      return al_cons(al_cat("opcode out of range 0..281 at #", al_str(idx)), errs);
     } else if ((op == int64_t{191}) || (op == int64_t{267})) {
       if (al_is_null(al_tail(ins)) ||
         (al_is_null(al_tail(al_tail(ins))) &&
@@ -5846,6 +5846,49 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return al_cons(al_cat("invalid AVX2 int operand at #", al_str(idx)), errs);
         }
       }
+      case int64_t{279}:
+      {
+        if ((xa_list_len(ins) == int64_t{4}) &&
+          al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{1}, ins))) &&
+          al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{2}, ins))) &&
+          al_is_int(al_nth(int64_t{3}, ins)) &&
+          (!(al_is_f64(al_nth(int64_t{3}, ins)))) &&
+          (al_nth(int64_t{3}, ins) >= int64_t{0}) &&
+          (al_nth(int64_t{3}, ins) <= int64_t{5})) {
+          return errs;
+        } else {
+          return al_cons(al_cat("invalid alu32-rr operand at #", al_str(idx)), errs);
+        }
+      }
+      case int64_t{280}:
+      {
+        if ((xa_list_len(ins) == int64_t{4}) &&
+          al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{1}, ins))) &&
+          al_is_int(al_nth(int64_t{2}, ins)) &&
+          (!(al_is_f64(al_nth(int64_t{2}, ins)))) &&
+          (al_nth(int64_t{2}, ins) >= int64_t{1}) &&
+          (al_nth(int64_t{2}, ins) <= int64_t{31}) &&
+          al_is_int(al_nth(int64_t{3}, ins)) &&
+          (!(al_is_f64(al_nth(int64_t{3}, ins)))) &&
+          (al_nth(int64_t{3}, ins) >= int64_t{0}) &&
+          (al_nth(int64_t{3}, ins) <= int64_t{2})) {
+          return errs;
+        } else {
+          return al_cons(al_cat("invalid sh32-ri operand at #", al_str(idx)), errs);
+        }
+      }
+      case int64_t{281}:
+      {
+        if ((xa_list_len(ins) == int64_t{4}) &&
+          al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{1}, ins))) &&
+          al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{2}, ins))) &&
+          al_is_int(al_nth(int64_t{3}, ins)) &&
+          al_truthy(xa_be_x64_i32_fits(al_nth(int64_t{3}, ins)))) {
+          return errs;
+        } else {
+          return al_cons(al_cat("invalid imul-rri32 operand at #", al_str(idx)), errs);
+        }
+      }
       case int64_t{112}:
       {
         if (al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{1}, ins))) &&
@@ -6331,6 +6374,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
           case int64_t{183}:
           case int64_t{189}:
           case int64_t{207}:
+          case int64_t{266}:
+          case int64_t{279}:
+          case int64_t{280}:
+          case int64_t{281}:
           {
             return ((!(al_nth(int64_t{1}, x) == int64_t{4})) && (!(al_nth(int64_t{1}, x) == int64_t{5})));
           }
@@ -6480,6 +6527,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{207}:
       case int64_t{245}:
       case int64_t{261}:
+      case int64_t{266}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         const auto d = al_nth(int64_t{1}, ins);
         if (d == int64_t{5}) {

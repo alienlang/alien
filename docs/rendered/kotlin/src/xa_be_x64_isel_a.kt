@@ -2527,14 +2527,14 @@ private fun xaBeX64R11Eff(ins: Any?, lblM: Any?): Any? {
                 return "none"
             }
         }
-        10L, 11L, 12L, 13L, 18L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 137L, 138L, 183L, 207L, 266L -> {
+        10L, 11L, 12L, 13L, 18L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 137L, 138L, 183L, 207L, 266L, 280L -> {
             if (nth(1L, ins) == 11L) {
                 return "read"
             } else {
                 return "none"
             }
         }
-        22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 263L -> {
+        22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 263L, 279L -> {
             if (nth(1L, ins) == 11L || nth(2L, ins) == 11L) {
                 return "read"
             } else {
@@ -2568,7 +2568,7 @@ private fun xaBeX64R11Eff(ins: Any?, lblM: Any?): Any? {
                 }
             }
         }
-        56L, 69L, 77L, 189L -> {
+        56L, 69L, 77L, 189L, 281L -> {
             when {
                 nth(2L, ins) == 11L -> {
                     return "read"

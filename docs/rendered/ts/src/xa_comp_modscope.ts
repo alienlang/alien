@@ -1924,6 +1924,9 @@ function xaObjFsX64OpOkP(op: unknown): unknown {
     case 263n:
     case 266n:
     case 267n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return true;
     }
@@ -2028,7 +2031,10 @@ function xaObjFsX64DstReg(ins: unknown): unknown {
     (op === 189n) ||
     (op === 207n) ||
     (op === 261n) ||
-    (op === 266n))) {
+    (op === 266n) ||
+    (op === 279n) ||
+    (op === 280n) ||
+    (op === 281n))) {
     return nth(1n, ins);
   } else if (((op === 76n) || (op === 140n) || (op === 145n))) {
     return nth(2n, ins);

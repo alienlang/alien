@@ -123,9 +123,9 @@
            (fxor (fxand live 65535) (fxor (fxshl 1 d) (fxshl 1 s))))))
       ((29 30)
        (fxor live (fxor 65536 (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins))))))
-      ((34 35 36 61 62 137 183 138 207 141)
+      ((34 35 36 61 62 137 183 138 207 141 280)
        (fxor live (fxshl 1 (cadr ins))))
-      (37
+      ((37 279)
        (fxor live (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))))
       ((40 42 44 187 120 148 246 247)
        (fxor (fxand live (fxxor 131071 (fxshl 1 (cadr ins))))
@@ -137,7 +137,7 @@
       (52 (fxor (fxand live (fxxor 131071 4)) 1))
       ((54 55) (fxor live 194))
       ((243 244) (fxor live 131))
-      ((56 77 78 189 139)
+      ((56 77 78 189 139 281)
        (fxor (fxand live (fxxor 131071 (fxshl 1 (cadr ins)))) (fxshl 1 (nth 2 ins))))
       ((57 58 67)
        (fxor live (fxor 2 (fxshl 1 (cadr ins)))))
@@ -201,7 +201,7 @@
              (fxor (fxand u 61496) (fxor 63486 (fxshl 1 (cadr ins))))
              (fxor k 69575)
              call-arity-m lcall-p)))
-        ((1 2 14 38 56 77 78 189 135 139 143 245 261)
+        ((1 2 14 38 56 77 78 189 135 139 143 245 261 281)
          (let ((db (fxshl 1 (cadr ins))))
            (xa-be-x64-lv-body-ud rem (fxor (fxand u (fxxor 131071 db)) (fxshl 1 (nth 2 ins))) (fxor k db) call-arity-m lcall-p)))
         ((3 39 136 144 72 73)
@@ -238,7 +238,7 @@
         ((29 30)
          (xa-be-x64-lv-body-ud rem (fxor u (fxor 65536 (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))))
            k call-arity-m lcall-p))
-        ((34 35 36 61 62 137 183 138 207)
+        ((34 35 36 61 62 137 183 138 207 280)
          (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (cadr ins))) k call-arity-m lcall-p))
         (141
          (let ((d (cadr ins)))
@@ -248,7 +248,7 @@
              (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 d)) k call-arity-m lcall-p))))
         ((142 96 98 107 115 122 128 151)
          (xa-be-x64-lv-body-ud rem (fxor u (fxshl 1 (cadr ins))) k call-arity-m lcall-p))
-        (37
+        ((37 279)
          (xa-be-x64-lv-body-ud rem (fxor u (fxor (fxshl 1 (cadr ins)) (fxshl 1 (nth 2 ins)))) k call-arity-m lcall-p))
         ((40 42 44 187 120 148 246 247)
          (let ((db (fxshl 1 (cadr ins))))
@@ -467,7 +467,7 @@
       ((2 38 135 143 245 261)
        (let ((d (nth 1 ins)))
          (and (fx= (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0) (not (fx= d 4)) (not (fx= d 5)) (fx= (fxand live (fxshl 1 d)) 0))))
-      ((11 12 23 24 25 26 27 31 32 33 34 35 36 37 61 62 69 77 137 183 138 207 163 266)
+      ((11 12 23 24 25 26 27 31 32 33 34 35 36 37 61 62 69 77 137 183 138 207 163 266 279 280 281)
        (let ((d (nth 1 ins)))
          (and (not (fx= d 4)) (not (fx= d 5))
               (fx= (fxand live (fxshl 1 d)) 0)
@@ -666,8 +666,8 @@
 (def xa-be-x64-lv-sc-rw-mask (ins off)
   (let ((op (car ins)))
     (case op
-      ((1 22 23 24 25 26 27 28 263 37 56 77 163) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
-      ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 141) (fxshl 1 (nth 1 ins)))
+      ((1 22 23 24 25 26 27 28 263 37 56 77 163 279 281) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
+      ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 141 266 280) (fxshl 1 (nth 1 ins)))
       ((71) (fxshl 1 (nth 2 ins)))
       ((150) 0)
       ((2 38 135 143 245 261) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
@@ -814,7 +814,7 @@
 (def- xa-be-x64-lv-prod-dst (ins)
   (let ((op (car ins)))
     (case op
-      ((1 2 4 14 15 16 38 40 42 44 56 69 70 77 78 80 84 93 120 132 135 139 143 148 187 189 245 246 247 261 271 272) (nth 1 ins))
+      ((1 2 4 14 15 16 38 40 42 44 56 69 70 77 78 80 84 93 120 132 135 139 143 148 187 189 245 246 247 261 271 272 281) (nth 1 ins))
       (163 (if (fx= (nth 1 ins) (nth 2 ins)) (nth 1 ins) -1))
       (145 (nth 2 ins))
       (else -1))))
@@ -875,9 +875,9 @@
 ;; Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
 (def xa-be-x64-lv-straight-rw-mask (ins)
   (case (car ins)
-    ((1 2 14 22 23 24 25 26 27 28 263 37 38 56 69 77 78 189 135 139 143 245 261 163)
+    ((1 2 14 22 23 24 25 26 27 28 263 37 38 56 69 77 78 189 135 139 143 245 261 163 279 281)
      (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
-    ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 80 84 93 96 98 107 115 122 128 132 137 183 138 207 141 142 151 266 271 272)
+    ((4 10 11 12 13 15 16 31 32 33 34 35 36 61 62 70 80 84 93 96 98 107 115 122 128 132 137 183 138 207 141 142 151 266 271 272 280)
      (fxshl 1 (nth 1 ins)))
     ((71 79 81 92 95 97 106 111 114 121 126 127 134 140 171)
      (fxshl 1 (nth 2 ins)))
@@ -1297,7 +1297,7 @@
 ;; True when `o0` unconditionally overwrites `r` after reading it (so `mov r, s` can substitute `s` even if `r` is live).
 (def- xa-be-x64-lv-mov-ovw-p (o0 o0-op r)
   (case o0-op
-    ((2 14 38 135 143 245 261 40 42 44 120 148 187 246 247 56 69 77 189) (fx= (nth 1 o0) r))
+    ((2 14 38 135 143 245 261 40 42 44 120 148 187 246 247 56 69 77 189 281) (fx= (nth 1 o0) r))
     (145 (fx= (nth 2 o0) r))
     (else nil)))
 
@@ -1550,7 +1550,7 @@
 (def xa-be-x64-post-peep-raw-opts (ir align32-p single-ret-p)
   (if (null ir) ir
     (let ((ir1 (xa-be-x64-pp-raw-loop ir (xa-be-x64-pp-lbl-tails ir (map)) align32-p single-ret-p nil)))
-      (if single-ret-p (xa-be-x64-pp-ext-pass ir1) ir1))))
+      (xa-be-x64-pp-alu32-pass (if single-ret-p (xa-be-x64-pp-ext-pass ir1) ir1)))))
 
 ;; Run post-liveness micro-peepholes conservatively without assuming single-register return ABI.
 (def xa-be-x64-post-peep-raw (ir)
@@ -1583,7 +1583,7 @@
          (ir1 (if single-ret-p
                 (xa-be-x64-post-peep-raw-opts ir0
                   (and no-tc-p (not is-rt-fn) (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size"))) t)
-                ir0))
+                (xa-be-x64-pp-alu32-pass ir0)))
          (res
            (if (or (null ir1) has-fp-get-p (xa-be-x64-fr-counted-p fr) (xa-be-x64-fr-frameless-p fr)
                    (fx> (xa-be-x64-fr-tier2-out-bytes fr) 0) (and is-rt-fn (not raw-ok)) (xa-be-x64-tier2-in-p air-fn))
@@ -1620,7 +1620,7 @@
     ((81 82 83 84 85 97 98 99 100 101 102 106 107 108 109 110 111 112 113 121 122 123 124 125 126 127 128 129 130
       131 132 133 134 151 153 154 155 156 157 158 159 160 164 165 166 167 169 170 171 172 173 174 175 176 179 181)
      3)
-    (else (if (fx>= op 192) 3 0))))
+    (else (if (and (fx>= op 192) (not (and (fx>= op 279) (fx<= op 281)))) 3 0))))
 
 ;; True when `xs` touches XMM registers only through scalar ops, so no instruction reads, stores or moves bits 127:64
 ;; into a low lane, a GPR, memory or RFLAGS, and touches at least one: every XMM register is then a 64-bit scalar.

@@ -6298,8 +6298,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
-/// (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+/// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+/// (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
 // local
 [[nodiscard]] AlVal xa_air_opt_lh_op_ok_p(auto op, auto allow_and) {
   return al_or(
@@ -6320,7 +6320,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       return al_or(
                         al_equal(op, "l.xor"),
                         [&]() -> AlVal {
-                          return al_and(allow_and, [&]() -> AlVal { return al_equal(op, "l.and"); });
+                          return al_and(
+                            allow_and,
+                            [&]() -> AlVal {
+                              return (al_equal(op, "l.and") || al_equal(op, "l.or"));
+                            }
+                          );
                         }
                       );
                     }
@@ -6340,31 +6345,32 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_lh_imm_info(auto op, auto args, auto allow_and) {
   if (!(al_is_pair(args) && al_is_pair(al_tail(args)))) {
     return nullptr;
-  } else {
-    if (al_equal(op, "l.shr") && al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("imm-i"))) {
-      const auto c = xa_air_v_op_arg1(al_nth(int64_t{0}, args));
-      if (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c)))) {
-        return al_cons(int64_t{0}, c);
-      } else {
-        return nullptr;
-      }
-    } else if (al_truthy(xa_air_opt_lh_op_ok_p(op, allow_and)) &&
-      (!(al_equal(op, "l.add") &&
-        al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})))) &&
-      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i"))) {
-      const auto c = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
-      if (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c)))) {
-        return al_cons(int64_t{1}, c);
-      } else {
-        return nullptr;
-      }
+  } else if (al_equal(op, "l.shr") && al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("imm-i"))) {
+    const auto c = xa_air_v_op_arg1(al_nth(int64_t{0}, args));
+    if (al_is_int(c) && (!al_is_f64(c)) && (!al_truthy(xa_air_opt_kb_imm32_p(c)))) {
+      return al_cons(int64_t{0}, c);
     } else {
       return nullptr;
     }
+  } else if (al_truthy(xa_air_opt_lh_op_ok_p(op, allow_and)) &&
+    (!(al_equal(op, "l.add") &&
+      al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})))) &&
+    al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i"))) {
+    const auto c = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
+    if (al_is_int(c) &&
+      (!al_is_f64(c)) &&
+      (!al_truthy(xa_air_opt_kb_imm32_p(c))) &&
+      (!(al_equal(op, "l.and") && al_equal(c, int64_t{4294967295LL})))) {
+      return al_cons(int64_t{1}, c);
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
   }
 }
 
-/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
+/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask).
 // local
 [[nodiscard]] AlVal xa_air_opt_lh_count_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto allow_and, auto cnt_m, auto ks) {
   if (i >= n) {
@@ -6381,8 +6387,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return int64_t{12};
         } else if (al_equal(op, "l.shr")) {
           return int64_t{8};
-        } else if (al_equal(op, "l.and")) {
-          return int64_t{1};
+        } else if (al_equal(op, "l.and") || al_equal(op, "l.or")) {
+          return int64_t{2};
         } else {
           return int64_t{4};
         }

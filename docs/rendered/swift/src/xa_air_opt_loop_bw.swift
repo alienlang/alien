@@ -4435,8 +4435,8 @@ func xaAirOptLhLoopSafeP(_ bids: Any?, _ bm: Any?) -> Any? {
     }
 }
 
-/// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
-/// (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+/// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+/// (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
 private func xaAirOptLhOpOkP(_ op: Any?, _ allowAnd: Any?) -> Any? {
     return (op == "l.umulh" ||
         op == "l.mulh" ||
@@ -4444,37 +4444,35 @@ private func xaAirOptLhOpOkP(_ op: Any?, _ allowAnd: Any?) -> Any? {
         op == "l.add" ||
         op == "l.sub" ||
         op == "l.xor" ||
-        (allowAnd != nil && op == "l.and"))
+        (allowAnd != nil && (op == "l.and" || op == "l.or")))
 }
 
 /// Extract the hoistable non-imm32 `i64` constant `(pos . val)` of `ins` (`pos` = 0 for `l.shr` mask, 1 otherwise), or nil.
 private func xaAirOptLhImmInfo(_ op: Any?, _ args: Any?, _ allowAnd: Any?) -> Any? {
     if !(pairp(args) && pairp(args.1)) {
         return nil
-    } else {
-        if (op == "l.shr" && xaAirVOpTag(nth(0, args)) == "imm-i") {
-            let c = xaAirVOpArg1(nth(0, args))
-            if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != nil)) {
-                return (0, c)
-            } else {
-                return nil
-            }
-        } else if ((xaAirOptLhOpOkP(op, allowAnd)) != nil &&
-            !(op == "l.add" && nth(1, args) == ["imm-i", 0]) &&
-            xaAirVOpTag(nth(1, args)) == "imm-i") {
-            let c = xaAirVOpArg1(nth(1, args))
-            if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != nil)) {
-                return (1, c)
-            } else {
-                return nil
-            }
+    } else if (op == "l.shr" && xaAirVOpTag(nth(0, args)) == "imm-i") {
+        let c = xaAirVOpArg1(nth(0, args))
+        if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != nil)) {
+            return (0, c)
         } else {
             return nil
         }
+    } else if ((xaAirOptLhOpOkP(op, allowAnd)) != nil &&
+        !(op == "l.add" && nth(1, args) == ["imm-i", 0]) &&
+        xaAirVOpTag(nth(1, args)) == "imm-i") {
+        let c = xaAirVOpArg1(nth(1, args))
+        if (numberp(c) && !f64p(c) && !(xaAirOptKbImm32P(c) != nil) && !(op == "l.and" && c == 4294967295)) {
+            return (1, c)
+        } else {
+            return nil
+        }
+    } else {
+        return nil
     }
 }
 
-/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
+/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask).
 private func xaAirOptLhCountInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ allowAnd: Any?, _ cntM: Any?, _ ks: Any?) -> Any? {
     if i >= n {
         return (cntM, ks)
@@ -4490,8 +4488,8 @@ private func xaAirOptLhCountInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ allo
                     return 12
                 } else if op == "l.shr" {
                     return 8
-                } else if op == "l.and" {
-                    return 1
+                } else if (op == "l.and" || op == "l.or") {
+                    return 2
                 } else {
                     return 4
                 }

@@ -3264,6 +3264,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{183}:
       case int64_t{207}:
       case int64_t{266}:
+      case int64_t{280}:
       {
         if (al_nth(int64_t{1}, ins) == int64_t{11}) {
           return al_sym("read");
@@ -3282,6 +3283,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{30}:
       case int64_t{37}:
       case int64_t{263}:
+      case int64_t{279}:
       {
         if ((al_nth(int64_t{1}, ins) == int64_t{11}) || (al_nth(int64_t{2}, ins) == int64_t{11})) {
           return al_sym("read");
@@ -3319,6 +3321,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{69}:
       case int64_t{77}:
       case int64_t{189}:
+      case int64_t{281}:
       {
         if (al_nth(int64_t{2}, ins) == int64_t{11}) {
           return al_sym("read");

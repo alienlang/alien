@@ -3975,6 +3975,7 @@ func xavAmirStCfie(st XaiAmirSt, a int64, b int64, m any, e int64) XaiAmirSt {
 			b,
 			m,
 			e,
+			alAt(st, 18),
 		}
 	}
 }
@@ -3990,9 +3991,35 @@ func xavCfeEnP(e int64) bool {
 	return (!((e & 4294967296) == 0))
 }
 
-// State `dst` carrying the CFI slots of `src`.
+// State `dst` carrying the CFI slots (14..17) and EFLAGS/cl slot (18) of `src`.
 func xavAmirStCfiOf(dst XaiAmirSt, src XaiAmirSt) XaiAmirSt {
-	return xavAmirStCfie(dst, alAt(src, 14), alAt(src, 15), alAt(src, 16), alAt(src, 17))
+	s1 := xavAmirStCfie(dst, alAt(src, 14), alAt(src, 15), alAt(src, 16), alAt(src, 17))
+	fu := alAt(src, 18)
+	if (alAt(s1, 18) == fu) {
+		return s1
+	} else {
+		return []any{
+			alAt(s1, 0),
+			alAt(s1, 1),
+			alAt(s1, 2),
+			alAt(s1, 3),
+			alAt(s1, 4),
+			alAt(s1, 5),
+			alAt(s1, 6),
+			alAt(s1, 7),
+			alAt(s1, 8),
+			alAt(s1, 9),
+			alAt(s1, 10),
+			alAt(s1, 11),
+			alAt(s1, 12),
+			alAt(s1, 13),
+			alAt(s1, 14),
+			alAt(s1, 15),
+			alAt(s1, 16),
+			alAt(s1, 17),
+			fu,
+		}
+	}
 }
 
 // CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by

@@ -378,10 +378,12 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 138n:
     case 207n:
     case 141n:
+    case 280n:
     {
       return (live | al_wrap((1n << (head(tail(ins)) & 63n))));
     }
     case 37n:
+    case 279n:
     {
       return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
     }
@@ -434,6 +436,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 78n:
     case 189n:
     case 139n:
+    case 281n:
     {
       return ((live & (131071n ^ al_wrap((1n << (head(tail(ins)) & 63n))))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
@@ -791,6 +794,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM, lcallP) {
       case 143n:
       case 245n:
       case 261n:
+      case 281n:
       {
         const db = al_wrap((1n << (head(tail(ins)) & 63n)));
         return xaBeX64LvBodyUd(rem, ((u & (131071n ^ db)) | al_wrap((1n << (nth(2n, ins) & 63n)))), (k | db), callArityM, lcallP);
@@ -896,6 +900,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM, lcallP) {
       case 183n:
       case 138n:
       case 207n:
+      case 280n:
       {
         return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM, lcallP);
       }
@@ -921,6 +926,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM, lcallP) {
         return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM, lcallP);
       }
       case 37n:
+      case 279n:
       {
         return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM, lcallP);
       }
@@ -1396,6 +1402,9 @@ function xaBeX64LvDeadDefP(ins, live) {
     case 207n:
     case 163n:
     case 266n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       const d = nth(1n, ins);
       return (
@@ -1933,6 +1942,8 @@ function xaBeX64LvScRwMask(ins, off) {
     case 56n:
     case 77n:
     case 163n:
+    case 279n:
+    case 281n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
@@ -1953,6 +1964,8 @@ function xaBeX64LvScRwMask(ins, off) {
     case 62n:
     case 70n:
     case 141n:
+    case 266n:
+    case 280n:
     {
       return al_wrap((1n << (nth(1n, ins) & 63n)));
     }
@@ -2307,6 +2320,7 @@ function xaBeX64LvProdDst(ins) {
     case 261n:
     case 271n:
     case 272n:
+    case 281n:
     {
       return nth(1n, ins);
     }
@@ -2446,6 +2460,8 @@ function xaBeX64LvStraightRwMask(ins) {
     case 245n:
     case 261n:
     case 163n:
+    case 279n:
+    case 281n:
     {
       return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
@@ -2485,6 +2501,7 @@ function xaBeX64LvStraightRwMask(ins) {
     case 266n:
     case 271n:
     case 272n:
+    case 280n:
     {
       return al_wrap((1n << (nth(1n, ins) & 63n)));
     }
@@ -3392,6 +3409,7 @@ function xaBeX64LvMovOvwP(o0, o0Op, r) {
     case 69n:
     case 77n:
     case 189n:
+    case 281n:
     {
       return al_bool((nth(1n, o0) === r));
     }
@@ -3962,11 +3980,7 @@ function xaBeX64PostPeepRawOpts(ir, align32P, singleRetP) {
     return ir;
   } else {
     const ir1 = xaBeX64PpRawLoop(ir, xaBeX64PpLblTails(ir, new Map()), align32P, singleRetP, null);
-    if (al_truthy(singleRetP)) {
-      return xaBeX64PpExtPass(ir1);
-    } else {
-      return ir1;
-    }
+    return xaBeX64PpAlu32Pass((al_truthy(singleRetP) ? xaBeX64PpExtPass(ir1) : ir1));
   }
 }
 
@@ -4024,16 +4038,16 @@ function xaBeX64CompactRawFrameEx(ir, airFn, fr, noguardP, hasFpGetP, sysvSelfOk
           )
           : null
       ), true)
-      : ir0
+      : xaBeX64PpAlu32Pass(ir0)
   );
   const res = (
     ((ir1 === null) ||
       al_truthy(hasFpGetP) ||
-      (xaBeX64FrTier2OutBytes(fr) > 0n) ||
-      al_truthy(xaBeX64Tier2InP(airFn)) ||
       al_truthy(xaBeX64FrCountedP(fr)) ||
       al_truthy(xaBeX64FrFramelessP(fr)) ||
-      (al_truthy(isRtFn) && (!al_truthy(rawOk))))
+      (xaBeX64FrTier2OutBytes(fr) > 0n) ||
+      (al_truthy(isRtFn) && (!al_truthy(rawOk))) ||
+      al_truthy(xaBeX64Tier2InP(airFn)))
       ? ir1
       : (() => {
         const sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, new Map()), null, null, null, null, 0n);
@@ -4207,7 +4221,7 @@ function xaBeX64XsClass(op) {
     }
     default:
     {
-      if ((op >= 192n)) {
+      if (((op >= 192n) && (!((op >= 279n) && (op <= 281n))))) {
         return 3n;
       } else {
         return 0n;
@@ -7304,7 +7318,8 @@ function xaBeX64AvxRewriteIr(xs, irAll, prevLblP, blks, nb, lblToBid, liveInM, r
 function xaBeX64Avx2VecWrap(pair, airFn, fr) {
   const ir = head(pair);
   const cmod = tail(pair);
-  if ((!(al_truthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod))))) {
+  if (((!(al_truthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod)))) ||
+    (!(al_truthy(xaBeX64AvxHasSblkLoopP(ir, null, 0n, null)))))) {
     return pair;
   } else {
     const refM = xaBeX64CollectRefLbls(ir, new Map());

@@ -3694,7 +3694,8 @@ def xav_amir_st_cfie(st: XaiAmirSt, a: int, b: int, m, e: int) -> XaiAmirSt:
             a,
             b,
             m,
-            e
+            e,
+            al_at(st, 18)
         ]
 
 # State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16) and its environment word kept, minus every WR
@@ -3706,9 +3707,34 @@ def xav_amir_st_cfi(st: XaiAmirSt, a: int, b: int, m) -> XaiAmirSt:
 def xav_cfe_en_p(e: int) -> bool:
     return al_bool((not al_num_eq((e & 4294967296), 0)))
 
-# State `dst` carrying the CFI slots of `src`.
+# State `dst` carrying the CFI slots (14..17) and EFLAGS/cl slot (18) of `src`.
 def xav_amir_st_cfi_of(dst: XaiAmirSt, src: XaiAmirSt) -> XaiAmirSt:
-    return xav_amir_st_cfie(dst, al_at(src, 14), al_at(src, 15), al_at(src, 16), al_at(src, 17))
+    s1 = xav_amir_st_cfie(dst, al_at(src, 14), al_at(src, 15), al_at(src, 16), al_at(src, 17))
+    fu = al_at(src, 18)
+    if al_num_eq(al_at(s1, 18), fu):
+        return s1
+    else:
+        return [
+            al_at(s1, 0),
+            al_at(s1, 1),
+            al_at(s1, 2),
+            al_at(s1, 3),
+            al_at(s1, 4),
+            al_at(s1, 5),
+            al_at(s1, 6),
+            al_at(s1, 7),
+            al_at(s1, 8),
+            al_at(s1, 9),
+            al_at(s1, 10),
+            al_at(s1, 11),
+            al_at(s1, 12),
+            al_at(s1, 13),
+            al_at(s1, 14),
+            al_at(s1, 15),
+            al_at(s1, 16),
+            al_at(s1, 17),
+            fu
+        ]
 
 # CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by
 # intersection.

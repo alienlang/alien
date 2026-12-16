@@ -384,9 +384,9 @@ func xaBeX64LvStep(ins any, live int64, lblToBid any, liveInM any, callArityM an
 		}
 	case 29, 30:
 		return (live | (65536 | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins))))))
-	case 34, 35, 36, 61, 62, 137, 183, 138, 207, 141:
+	case 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 280:
 		return (live | alWrap(alShl(1, alHead(alTail(ins)))))
-	case 37:
+	case 37, 279:
 		return (live | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins)))))
 	case 40, 42, 44, 187, 120, 148, 246, 247:
 		return ((live & (131071 ^ alWrap(alShl(1, alHead(alTail(ins)))))) | (alWrap(alShl(1, nth(2, ins))) | alWrap(alShl(1, nth(3, ins)))))
@@ -402,7 +402,7 @@ func xaBeX64LvStep(ins any, live int64, lblToBid any, liveInM any, callArityM an
 		return (live | 194)
 	case 243, 244:
 		return (live | 131)
-	case 56, 77, 78, 189, 139:
+	case 56, 77, 78, 189, 139, 281:
 		return ((live & (131071 ^ alWrap(alShl(1, alHead(alTail(ins)))))) | alWrap(alShl(1, nth(2, ins))))
 	case 57, 58, 67:
 		return (live | (2 | alWrap(alShl(1, alHead(alTail(ins))))))
@@ -485,7 +485,7 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any, lcallP bool)
 					lcallP,
 				)
 			}
-		case 1, 2, 14, 38, 56, 77, 78, 189, 135, 139, 143, 245, 261:
+		case 1, 2, 14, 38, 56, 77, 78, 189, 135, 139, 143, 245, 261, 281:
 			db := alWrap(alShl(1, alHead(alTail(ins))))
 			return xaBeX64LvBodyUd(
 				rem,
@@ -568,7 +568,7 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any, lcallP bool)
 				callArityM,
 				lcallP,
 			)
-		case 34, 35, 36, 61, 62, 137, 183, 138, 207:
+		case 34, 35, 36, 61, 62, 137, 183, 138, 207, 280:
 			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, alHead(alTail(ins))))), k, callArityM, lcallP)
 		case 141:
 			d := alHead(alTail(ins))
@@ -580,7 +580,7 @@ func xaBeX64LvBodyUd(revBody any, u int64, k int64, callArityM any, lcallP bool)
 			}
 		case 142, 96, 98, 107, 115, 122, 128, 151:
 			return xaBeX64LvBodyUd(rem, (u | alWrap(alShl(1, alHead(alTail(ins))))), k, callArityM, lcallP)
-		case 37:
+		case 37, 279:
 			return xaBeX64LvBodyUd(
 				rem,
 				(u | (alWrap(alShl(1, alHead(alTail(ins)))) | alWrap(alShl(1, nth(2, ins))))),
@@ -1071,7 +1071,7 @@ func xaBeX64LvDeadDefP(ins any, live any) any {
 			(!(d == 4)) &&
 			(!(d == 5)) &&
 			((live & alWrap(alShl(1, d))) == 0))
-	case 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 69, 77, 137, 183, 138, 207, 163, 266:
+	case 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 69, 77, 137, 183, 138, 207, 163, 266, 279, 280, 281:
 		d := nth(1, ins)
 		return ((!(d == 4)) && (!(d == 5)) && ((live & alWrap(alShl(1, d))) == 0) && ((live & 65536) == 0))
 	default:
@@ -1448,9 +1448,9 @@ func xaBeX64LvScRwMask(ins any, off any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 1, 22, 23, 24, 25, 26, 27, 28, 263, 37, 56, 77, 163:
+	case 1, 22, 23, 24, 25, 26, 27, 28, 263, 37, 56, 77, 163, 279, 281:
 		return (alWrap(alShl(1, nth(1, ins))) | alWrap(alShl(1, nth(2, ins))))
-	case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 141:
+	case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 141, 266, 280:
 		return alWrap(alShl(1, nth(1, ins)))
 	case 71:
 		return alWrap(alShl(1, nth(2, ins)))
@@ -1710,7 +1710,7 @@ func xaBeX64LvProdDst(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 1, 2, 4, 14, 15, 16, 38, 40, 42, 44, 56, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 139, 143, 148, 187, 189, 245, 246, 247, 261, 271, 272:
+	case 1, 2, 4, 14, 15, 16, 38, 40, 42, 44, 56, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 139, 143, 148, 187, 189, 245, 246, 247, 261, 271, 272, 281:
 		return nth(1, ins)
 	case 163:
 		if (nth(1, ins) == nth(2, ins)) {
@@ -1832,9 +1832,9 @@ func xaBeX64LvTryMovNext2(ins any, op any, rem any, o0 any, o1 any, l1 any, out 
 func xaBeX64LvStraightRwMask(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case 1, 2, 14, 22, 23, 24, 25, 26, 27, 28, 263, 37, 38, 56, 69, 77, 78, 189, 135, 139, 143, 245, 261, 163:
+	case 1, 2, 14, 22, 23, 24, 25, 26, 27, 28, 263, 37, 38, 56, 69, 77, 78, 189, 135, 139, 143, 245, 261, 163, 279, 281:
 		return (alWrap(alShl(1, nth(1, ins))) | alWrap(alShl(1, nth(2, ins))))
-	case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 80, 84, 93, 96, 98, 107, 115, 122, 128, 132, 137, 183, 138, 207, 141, 142, 151, 266, 271, 272:
+	case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 80, 84, 93, 96, 98, 107, 115, 122, 128, 132, 137, 183, 138, 207, 141, 142, 151, 266, 271, 272, 280:
 		return alWrap(alShl(1, nth(1, ins)))
 	case 71, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 140, 171:
 		return alWrap(alShl(1, nth(2, ins)))
@@ -2750,7 +2750,7 @@ func xaBeX64LvRwSetcc(ins any, rem any, o0 any, out any, outLives any, lblToBid 
 func xaBeX64LvMovOvwP(o0 any, o0Op any, r any) any {
 	__xar_case_k := o0Op
 	switch __xar_case_k {
-	case 2, 14, 38, 135, 143, 245, 261, 40, 42, 44, 120, 148, 187, 246, 247, 56, 69, 77, 189:
+	case 2, 14, 38, 135, 143, 245, 261, 40, 42, 44, 120, 148, 187, 246, 247, 56, 69, 77, 189, 281:
 		return (nth(1, o0) == r)
 	case 145:
 		return (nth(2, o0) == r)
@@ -3315,11 +3315,7 @@ func xaBeX64PostPeepRawOpts(ir any, align32P any, singleRetP any) any {
 		return ir
 	} else {
 		ir1 := xaBeX64PpRawLoop(ir, xaBeX64PpLblTails(ir, map[any]any{}), align32P, singleRetP, nil)
-		if alTruthy(singleRetP) {
-			return xaBeX64PpExtPass(ir1)
-		} else {
-			return ir1
-		}
+		return xaBeX64PpAlu32Pass(func() any { if alTruthy(singleRetP) { return xaBeX64PpExtPass(ir1) }; return ir1 }())
 	}
 }
 
@@ -3386,17 +3382,17 @@ func xaBeX64CompactRawFrameEx(ir any, airFn any, fr any, noguardP any, hasFpGetP
 				true,
 			)
 		} else {
-			return ir0
+			return xaBeX64PpAlu32Pass(ir0)
 		}
 	}()
 	res := func() any {
 		if ((ir1 == nil) ||
 			alTruthy(hasFpGetP) ||
-			(xaBeX64FrTier2OutBytes(fr) > 0) ||
-			alTruthy(xaBeX64Tier2InP(airFn)) ||
 			alTruthy(xaBeX64FrCountedP(fr)) ||
 			alTruthy(xaBeX64FrFramelessP(fr)) ||
-			(alTruthy(isRtFn) && (!alTruthy(rawOk)))) {
+			(xaBeX64FrTier2OutBytes(fr) > 0) ||
+			(alTruthy(isRtFn) && (!alTruthy(rawOk))) ||
+			alTruthy(xaBeX64Tier2InP(airFn))) {
 			return ir1
 		} else {
 			sc := xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, map[any]any{}), nil, nil, nil, nil, 0)
@@ -3475,7 +3471,7 @@ func xaBeX64XsClass(op any) any {
 	case 81, 82, 83, 84, 85, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 151, 153, 154, 155, 156, 157, 158, 159, 160, 164, 165, 166, 167, 169, 170, 171, 172, 173, 174, 175, 176, 179, 181:
 		return 3
 	default:
-		if (op >= 192) {
+		if ((op >= 192) && (!((op >= 279) && (op <= 281)))) {
 			return 3
 		} else {
 			return 0
@@ -6914,7 +6910,8 @@ func xaBeX64AvxRewriteIr(xs any, irAll any, prevLblP any, blks any, nb any, lblT
 func xaBeX64Avx2VecWrap(pair any, airFn any, fr any) any {
 	ir := alHead(pair)
 	cmod := alTail(pair)
-	if (!(alTruthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod)))) {
+	if ((!(alTruthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod)))) ||
+		(!(alTruthy(xaBeX64AvxHasSblkLoopP(ir, nil, 0, nil))))) {
 		return pair
 	} else {
 		refM := xaBeX64CollectRefLbls(ir, map[any]any{})

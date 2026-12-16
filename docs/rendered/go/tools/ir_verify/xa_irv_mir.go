@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -950,6 +950,43 @@ func xavAmirCheckAvx2Lane(ins any, fnName string, idx int64, op int64, alen int6
 	}
 }
 
+// Operand-bounds validation for 32-bit zero-extending ALU opcodes 279..281 (`alu32-rr`, `sh32-ri`, `imul-rri32`).
+// local
+func xavAmirCheckAlu32Bounds(ins any, fnName string, idx int64, op any, alen int64) any {
+	if (op == 279) {
+		if ((alen == 4) &&
+			alTruthy(xavRegOkP(xavI1(ins))) &&
+			alTruthy(xavRegOkP(xavI2(ins))) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(xavI3(ins) >= 0) &&
+			(xavI3(ins) <= 5)) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid alu32-rr operand in op 279")
+		}
+	} else if (op == 280) {
+		if ((alen == 4) &&
+			alTruthy(xavRegOkP(xavI1(ins))) &&
+			alTruthy(fixnump(xavI2(ins))) &&
+			(xavI2(ins) >= 1) &&
+			(xavI2(ins) <= 31) &&
+			alTruthy(fixnump(xavI3(ins))) &&
+			(xavI3(ins) >= 0) &&
+			(xavI3(ins) <= 2)) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid sh32-ri operand in op 280")
+		}
+	} else if ((alen == 4) &&
+		alTruthy(xavRegOkP(xavI1(ins))) &&
+		alTruthy(xavRegOkP(xavI2(ins))) &&
+		alTruthy(xavI32OkP(xavI3(ins)))) {
+		return nil
+	} else {
+		return alCat(fnName, "@", alStr(idx), ": invalid imul-rri32 operand in op 281")
+	}
+}
+
 // Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 // Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 // minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -963,15 +1000,17 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 278) ||
+			(op > 281) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..278: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..281: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
+			case 279, 280, 281:
+				return xavAmirCheckAlu32Bounds(ins, fnName, idx, op, alen)
 			case 0, 5, 6, 7, 8, 9, 15, 16, 17, 47, 180:
 				return xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP, op, alen)
 			case 177, 178:
@@ -1550,7 +1589,7 @@ func xavFpxKeepFlagsP(op int64) bool {
 func xavFpxKeepSmP(op int64) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278:
+	case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281:
 		return true
 	default:
 		return nil
@@ -1880,9 +1919,13 @@ func xavAmirRwMasks(ins any) any {
 		return alValues(0, xavBitm(xavI1(ins)), 0, 0)
 	case 10, 13, 18, 142:
 		return alValues(xavBitm(xavI1(ins)), 0, 0, 0)
-	case 11, 12, 31, 32, 33, 34, 35, 36, 266:
+	case 11, 12, 31, 32, 33, 34, 35, 36, 266, 280:
 		b := xavBitm(xavI1(ins))
 		return alValues(b, b, 0, 0)
+	case 279:
+		return alValues((xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), xavBitm(xavI1(ins)), 0, 0)
+	case 281:
+		return alValues(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
 	case 22, 28, 263:
 		return alValues((xavBitm(xavI1(ins)) | xavBitm(xavI2(ins))), 0, 0, 0)
 	case 140:
@@ -1909,7 +1952,7 @@ func xavAmirMemInfo(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 263, 266, 267, 31, 32, 33, 34, 35, 36, 37, 70, 71, 75, 76, 77, 140, 141, 145, 148, 150, 163, 186, 191:
+	case 0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 263, 266, 267, 31, 32, 33, 34, 35, 36, 37, 70, 71, 75, 76, 77, 140, 141, 145, 148, 150, 163, 186, 191, 279, 280, 281:
 		return alValues(0, 0, 0, 0)
 	case 2:
 		return alValues(1, xavI2(ins), xavI3(ins), 8)
@@ -1924,7 +1967,7 @@ func xavAmirMemInfo(ins any) any {
 	}
 }
 
-// AIR MIR abstract state (14-element flat vector for O(1) indexed access):
+// AIR MIR abstract state (19-element flat vector for O(1) indexed access):
 //   0: rsp           (int <= 0, multiple of 8)
 //   1: nslots        (int >= 0 from prologue push-i)
 //   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
@@ -1956,10 +1999,10 @@ func xavAmirMemInfo(ins any) any {
 //                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
 //                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
 //                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
-//  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
-//                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
-//                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
-//                     xav-amir-mk-stf after each instruction.
+//  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, environment identity and fuel facts, Section 9d in
+//                     xa_irv_mir_policy.aln: fail-closed here, stepped by xav-amir-mk-stf)
+//  18: fu            (8-bit EFLAGS definedness & known-cl word: bits 0..3 CF/ZF/OF/SF+PF undef, 4 bt-rr hint,
+//                     5 ZF_DEF MUST-bit, 6..7 known `cl & 63` class 0=unk/1=0/2=1/3=>1; xav-amir-step-fu)
 func xavAmirMkSt(rsp int64, nslots int64, flags int64, amask int64, r12b int64, vk int64, rslots XaiRslotsMap, soffs any, aux int64, nfx int64, fpm XaiFpMap, ubnds XaiIntIntMap, um int64, cd int64) XaiAmirSt {
 	return []any{
 		rsp,
@@ -1980,6 +2023,7 @@ func xavAmirMkSt(rsp int64, nslots int64, flags int64, amask int64, r12b int64, 
 		0,
 		alSym("all"),
 		0,
+		0,
 	}
 }
 
@@ -1995,7 +2039,7 @@ func xavCdMv(cd any) any {
 	return alQuasiquote(alList(alSym("fxand"), alList(alSym("fxshr"), alUnquote(cd), 16), 15))
 }
 
-// Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, R2-03 bits 21..56, and bt-rr CF-only bit 57.
+// Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, and R2-03 bits 21..56 (slot 18 `fu` tracks EFLAGS definedness and known-cl class).
 func xavCdPack(dead int64, mv int64, hi int64) int64 {
 	return (dead | (alWrap(alShl(mv, 16)) | (hi & 288230376150663168)))
 }
@@ -2611,7 +2655,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 278) ||
+			(op > 281) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
@@ -3196,7 +3240,7 @@ func xavAmirSoffsEqP(a any, b any) bool {
 	}
 }
 
-// Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+// Check structural equality of two 19-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 func xavAmirStEqP(s1 XaiAmirSt, s2 XaiAmirSt) bool {
 	return (alEq(s1, s2) ||
 		((alAt(s1, 0) == alAt(s2, 0)) &&
@@ -3213,6 +3257,7 @@ func xavAmirStEqP(s1 XaiAmirSt, s2 XaiAmirSt) bool {
 			(alAt(s1, 9) == alAt(s2, 9)) &&
 			(alAt(s1, 12) == alAt(s2, 12)) &&
 			(alAt(s1, 13) == alAt(s2, 13)) &&
+			(alAt(s1, 18) == alAt(s2, 18)) &&
 			alTruthy(xavAmirSoffsEqP(alAt(s1, 7), alAt(s2, 7))) &&
 			alTruthy(xavRslotsEqP(alAt(s1, 6), alAt(s2, 6))) &&
 			alTruthy(xavFpmEqP(alAt(s1, 10), alAt(s2, 10))) &&
@@ -3265,6 +3310,7 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 		mnfx := xavNfxMerge(alAt(old, 9), alAt(new_2, 9))
 		mfpm := xavFpmMerge(fpm1, fpm2)
 		mcd := xavCdJoin(alAt(old, 13), alAt(new_2, 13))
+		mfu := xavAmirFuJoin(alAt(old, 18), alAt(new_2, 18))
 		mub, mum := xavUbndMerge(alAt(old, 11), alAt(old, 12), alAt(new_2, 11), alAt(new_2, 12))
 		mca, mcb, mcm, mce := xavAmirCfiJoin(old, new_2)
 		if ((mns == ns1) &&
@@ -3276,6 +3322,7 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 			(mnfx == alAt(old, 9)) &&
 			(mum == alAt(old, 12)) &&
 			(mcd == alAt(old, 13)) &&
+			(mfu == alAt(old, 18)) &&
 			alEq(mrs, alAt(old, 6)) &&
 			alEq(mfpm, fpm1) &&
 			alEq(mub, alAt(old, 11)) &&
@@ -3304,6 +3351,7 @@ func xavAmirStMerge(old XaiAmirSt, new_2 XaiAmirSt, fnName string, blk int64) (b
 				mcb,
 				mcm,
 				mce,
+				mfu,
 			}
 		}
 	}

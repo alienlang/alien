@@ -610,7 +610,30 @@ func xaBeX64LeafMinsOkPOpts(ins any, lm any, win64P any) any {
 		return alHas(lm, nth(1, ins))
 	} else if alTruthy(xaBeX64LeafInP(
 		op,
-		[]any{1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263},
+		[]any{
+			1,
+			14,
+			22,
+			23,
+			24,
+			25,
+			26,
+			27,
+			28,
+			29,
+			30,
+			37,
+			56,
+			69,
+			77,
+			78,
+			189,
+			139,
+			163,
+			263,
+			279,
+			281,
+		},
 	)) {
 		return alAnd(
 			xaBeX64LeafRegOkPWin(nth(1, ins), win64P),
@@ -643,6 +666,7 @@ func xaBeX64LeafMinsOkPOpts(ins any, lm any, win64P any) any {
 			207,
 			141,
 			266,
+			280,
 		},
 	)) {
 		return xaBeX64LeafRegOkPWin(nth(1, ins), win64P)
@@ -737,6 +761,21 @@ func xaBeX64LeafFlagsDef(ins any) any {
 		[]any{10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 69, 91, 163, 266},
 	)) {
 		return xaBeX64LeafAllFlags()
+	} else if (op == 279) {
+		if alEqual(nth(3, ins), 5) {
+			return []any{"cf", "of"}
+		} else {
+			return xaBeX64LeafAllFlags()
+		}
+	} else if ((op == 280) && numberp(nth(2, ins))) {
+		c := nth(2, ins)
+		if (c == 1) {
+			return xaBeX64LeafAllFlags()
+		} else if ((c >= 2) && (c <= 31)) {
+			return []any{"cf", "pf", "zf", "sf"}
+		} else {
+			return nil
+		}
 	} else if (op == 263) {
 		return []any{"cf", "of", "sf", "af", "pf"}
 	} else if (alTruthy(xaBeX64LeafInP(op, []any{34, 35, 36})) && numberp(nth(2, ins))) {
@@ -748,7 +787,7 @@ func xaBeX64LeafFlagsDef(ins any) any {
 		} else {
 			return []any{"cf", "pf", "zf", "sf"}
 		}
-	} else if alTruthy(xaBeX64LeafInP(op, []any{37, 77})) {
+	} else if alTruthy(xaBeX64LeafInP(op, []any{37, 77, 281})) {
 		return []any{"cf", "of"}
 	} else if alTruthy(xaBeX64LeafInP(op, []any{78, 139})) {
 		return []any{"zf"}
@@ -883,6 +922,9 @@ func xaBeX64LeafFlagsDeadP(xs any, live any, tails any, seen any) any {
 			148,
 			163,
 			266,
+			279,
+			280,
+			281,
 		},
 	)) {
 		return xaBeX64LeafFlagsDeadP(
@@ -938,7 +980,7 @@ func xaBeX64LeafReadsRegP(ins any, r any) any {
 		},
 	)) {
 		return nil
-	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261})) {
+	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261, 281})) {
 		return alEqual(nth(2, ins), r)
 	} else if alTruthy(xaBeX64LeafInP(op, []any{3, 39, 136, 144})) {
 		return (alEqual(nth(1, ins), r) || alEqual(nth(3, ins), r))
@@ -962,10 +1004,13 @@ func xaBeX64LeafReadsRegP(ins any, r any) any {
 		return (alEqual(nth(1, ins), r) || alEqual(r, 1))
 	} else if alTruthy(xaBeX64LeafInP(
 		op,
-		[]any{10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266},
+		[]any{10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266, 280},
 	)) {
 		return alEqual(nth(1, ins), r)
-	} else if alTruthy(xaBeX64LeafInP(op, []any{22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263})) {
+	} else if alTruthy(xaBeX64LeafInP(
+		op,
+		[]any{22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263, 279},
+	)) {
 		return (alEqual(nth(1, ins), r) || alEqual(nth(2, ins), r))
 	} else {
 		return true

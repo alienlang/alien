@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 144 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1292,6 +1292,9 @@ export function xaBeX64PeepSingleGprDefP(op: unknown): unknown {
     case 266n:
     case 271n:
     case 272n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return true;
     }
@@ -6293,6 +6296,142 @@ function xaBeX64PpHi32DeadWl(r: bigint, xs: unknown, wl: unknown, seen: unknown,
         return null;
       }
     }
+  }
+}
+
+/** Zero-alloc pre-check: true when `xs` contains any self-zero-extension `(56 d d)` on a non-frame GPR. */
+// local
+function xaBeX64HasOp56SelfP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const ins = head(xs);
+    return (
+      al_bool((head(ins) === 56n)) &&
+      (
+        al_bool((nth(1n, ins) === nth(2n, ins))) &&
+        (al_bool((!(nth(1n, ins) === 4n))) && al_bool((!(nth(1n, ins) === 5n))))
+      )
+    );
+  })())) {
+    return true;
+  } else {
+    return xaBeX64HasOp56SelfP(tail(xs));
+  }
+}
+
+/**
+ * Fuse 64-bit ALU + trailing `(56 d d)` (`x & 0xffffffff`) into zero-extending 32-bit x86-64 ops (`266`/`279`/`280`/`281`),
+ * and `(56 d d) + (35 d k)` into `shrl` (`280`), when EFLAGS are dead after the fused pair.
+ */
+// local
+function xaBeX64PpAlu32Loop(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const r1 = tail(xs);
+    const n56 = (
+      pairp(r1) &&
+      (al_bool((head(head(r1)) === 56n)) && al_bool((nth(1n, head(r1)) === nth(2n, head(r1)))))
+    );
+    if ((al_truthy(n56) &&
+      ((op === 266n) || (op === 279n) || (op === 280n) || (op === 281n)) &&
+      (nth(1n, head(r1)) === nth(1n, ins)))) {
+      return xaBeX64PpAlu32Loop(tail(r1), cons(ins, acc));
+    } else if ((al_truthy(n56) &&
+      ((op === 23n) || (op === 24n) || (op === 25n) || (op === 26n) || (op === 27n) || (op === 37n)) &&
+      (nth(1n, head(r1)) === nth(1n, ins)) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)) &&
+      al_truthy(xaBeX64PpFlagsDeadP(tail(r1), 16n)))) {
+      return xaBeX64PpAlu32Loop(tail(r1), cons(
+        [
+          279n,
+          nth(1n, ins),
+          nth(2n, ins),
+          (() => {
+            switch (op) {
+              case 23n:
+              {
+                return 0n;
+              }
+              case 24n:
+              {
+                return 1n;
+              }
+              case 25n:
+              {
+                return 2n;
+              }
+              case 26n:
+              {
+                return 3n;
+              }
+              case 27n:
+              {
+                return 4n;
+              }
+              default:
+              {
+                return 5n;
+              }
+            }
+          })()
+        ],
+        acc
+      ));
+    } else if ((al_truthy(n56) &&
+      ((op === 11n) || ((op === 12n) && (!(al_equal(nth(2n, ins), -2147483648n))))) &&
+      (nth(1n, head(r1)) === nth(1n, ins)) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)) &&
+      al_truthy(xaBeX64PpFlagsDeadP(tail(r1), 16n)))) {
+      return xaBeX64PpAlu32Loop(tail(r1), cons([266n, nth(1n, ins), ((op === 11n) ? nth(2n, ins) : al_wrap((0n - nth(2n, ins))))], acc));
+    } else if ((al_truthy(n56) &&
+      (op === 34n) &&
+      (nth(1n, head(r1)) === nth(1n, ins)) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)) &&
+      numberp(nth(2n, ins)) &&
+      (!(f64p(nth(2n, ins)))) &&
+      (nth(2n, ins) >= 1n) &&
+      (nth(2n, ins) <= 31n) &&
+      al_truthy(xaBeX64PpFlagsDeadP(tail(r1), 16n)))) {
+      return xaBeX64PpAlu32Loop(tail(r1), cons([280n, nth(1n, ins), nth(2n, ins), 0n], acc));
+    } else if ((al_truthy(n56) &&
+      (op === 77n) &&
+      (nth(1n, head(r1)) === nth(1n, ins)) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)) &&
+      al_truthy(xaBeX64PpFlagsDeadP(tail(r1), 16n)))) {
+      return xaBeX64PpAlu32Loop(tail(r1), cons([281n, nth(1n, ins), nth(2n, ins), nth(3n, ins)], acc));
+    } else if (((op === 56n) &&
+      (nth(1n, ins) === nth(2n, ins)) &&
+      (!(nth(1n, ins) === 4n)) &&
+      (!(nth(1n, ins) === 5n)) &&
+      pairp(r1) &&
+      (head(head(r1)) === 35n) &&
+      (nth(1n, head(r1)) === nth(1n, ins)) &&
+      numberp(nth(2n, head(r1))) &&
+      (!(f64p(nth(2n, head(r1))))) &&
+      (nth(2n, head(r1)) >= 1n) &&
+      (nth(2n, head(r1)) <= 31n) &&
+      al_truthy(xaBeX64PpFlagsDeadP(tail(r1), 16n)))) {
+      return xaBeX64PpAlu32Loop(tail(r1), cons([280n, nth(1n, ins), nth(2n, head(r1)), 1n], acc));
+    } else {
+      return xaBeX64PpAlu32Loop(r1, cons(ins, acc));
+    }
+  }
+}
+
+/** Zero-alloc-guarded 32-bit zero-extending ALU fusion pass (O(n) no-op when no `(56 d d)` exists). */
+export function xaBeX64PpAlu32Pass(ir: unknown): unknown {
+  if ((pairp(ir) && al_truthy(xaBeX64HasOp56SelfP(ir)))) {
+    return xaBeX64PpAlu32Loop(ir, null);
+  } else {
+    return ir;
   }
 }
 

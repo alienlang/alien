@@ -1643,6 +1643,7 @@ function xavInstRwMasks(ins) {
     case 207n:
     case 183n:
     case 266n:
+    case 280n:
     {
       const b = xavBitm(xavI1(ins));
       return [b, b, 0n, 0n];
@@ -1778,7 +1779,19 @@ function xavInstRwMasks(ins) {
       const s = xavI3(ins);
       return [(xavBitm(d) | xavBitm(s)), xavBitm(d), 0n, 0n];
     }
+    case 279n:
+    {
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      const k = xavI3(ins);
+      if (((d === s) && ((k === 1n) || (k === 4n)))) {
+        return [0n, xavBitm(d), 0n, 0n];
+      } else {
+        return [(xavBitm(d) | xavBitm(s)), xavBitm(d), 0n, 0n];
+      }
+    }
     case 77n:
+    case 281n:
     {
       return [xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0n, 0n];
     }
@@ -2562,6 +2575,9 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 266n:
     case 271n:
     case 272n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       const d = xavI1(ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
@@ -3732,6 +3748,9 @@ function xavSlotEqPureOpP(op) {
     case 276n:
     case 277n:
     case 278n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return true;
     }

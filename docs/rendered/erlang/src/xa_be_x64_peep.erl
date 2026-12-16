@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 141 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/4, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_tsc_rw/5, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_sw_parse_leaf_cfg/4, xa_be_x64_sw_emit_leaf_cfg/4, xa_be_x64_pp_try_r2_ex3/8, xa_be_x64_pp_try_r2_ex/5, xa_be_x64_pp_try_r2/4, xa_be_x64_pp_r2_flags_dead_lt_p/3, xa_be_x64_pp_r2_dead_sr_p/5, xa_be_x64_pp_r2_loop_ex3/9, xa_be_x64_lv_fold_cmov_bool/8, xa_be_x64_lv_fold_bt_mask/8, xa_be_x64_pp_r2_pass_ex5/5, xa_be_x64_pp_r2_pass_ex4/4]).
+-export([xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/4, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_tsc_rw/5, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_sw_parse_leaf_cfg/4, xa_be_x64_sw_emit_leaf_cfg/4, xa_be_x64_pp_try_r2_ex3/8, xa_be_x64_pp_try_r2_ex/5, xa_be_x64_pp_try_r2/4, xa_be_x64_pp_r2_flags_dead_lt_p/3, xa_be_x64_pp_r2_dead_sr_p/5, xa_be_x64_pp_r2_loop_ex3/9, xa_be_x64_lv_fold_cmov_bool/8, xa_be_x64_lv_fold_bt_mask/8, xa_be_x64_pp_r2_pass_ex5/5, xa_be_x64_pp_r2_pass_ex4/4, xa_be_x64_pp_alu32_pass/1]).
 
 %% Return true if GPR `r` appears as destination or source in register-copy alist `al`.
 xa_be_x64_peep_al_has_copy_p(R, Al) ->
@@ -1012,7 +1012,7 @@ xa_be_x64_peep_trim_acc_lbl(Acc, Lbl) ->
 %% Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
 xa_be_x64_peep_single_gpr_def_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 187; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 183; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 148; AlCase_1 =:= 261; AlCase_1 =:= 266; AlCase_1 =:= 271; AlCase_1 =:= 272 -> true;
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 187; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 183; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 148; AlCase_1 =:= 261; AlCase_1 =:= 266; AlCase_1 =:= 271; AlCase_1 =:= 272; AlCase_1 =:= 279; AlCase_1 =:= 280; AlCase_1 =:= 281 -> true;
         _ -> nil
     end.
 
@@ -7967,6 +7967,135 @@ xa_be_x64_pp_hi32_dead_wl(R, Xs, Wl, Seen, LtM, SingleRetP, Fuel) ->
                 end
             end
         end
+    end.
+
+%% Zero-alloc pre-check: true when `xs` contains any self-zero-extension `(56 d d)` on a non-frame GPR.
+% local
+% -spec xa_be_x64_has_op56_self_p(any()) -> boolean().
+xa_be_x64_has_op56_self_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ins = al_car(Xs),
+            ((al_car(Ins) =:= 56) andalso
+                (al_nth(1, Ins) =:= al_nth(2, Ins)) andalso
+                (not (al_nth(1, Ins) =:= 4)) andalso
+                (not (al_nth(1, Ins) =:= 5)))
+        end) of
+            true -> true;
+            false -> xa_be_x64_has_op56_self_p(al_cdr(Xs))
+        end
+    end.
+
+%% Fuse 64-bit ALU + trailing `(56 d d)` (`x & 0xffffffff`) into zero-extending 32-bit x86-64 ops (`266`/`279`/`280`/`281`),
+%% and `(56 d d) + (35 d k)` into `shrl` (`280`), when EFLAGS are dead after the fused pair.
+% local
+xa_be_x64_pp_alu32_loop(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            N56 = ((is_list(R1) andalso R1 =/= []) andalso
+                (al_car(al_car(R1)) =:= 56) andalso
+                (al_nth(1, al_car(R1)) =:= al_nth(2, al_car(R1)))),
+            case (al_truthy(N56) andalso
+                ((Op =:= 266) orelse (Op =:= 279) orelse (Op =:= 280) orelse (Op =:= 281)) andalso
+                (al_nth(1, al_car(R1)) =:= al_nth(1, Ins))) of
+                true -> xa_be_x64_pp_alu32_loop(al_cdr(R1), al_cons(Ins, Acc));
+                false -> case (al_truthy(N56) andalso
+                    ((Op =:= 23) orelse
+                        (Op =:= 24) orelse
+                        (Op =:= 25) orelse
+                        (Op =:= 26) orelse
+                        (Op =:= 27) orelse
+                        (Op =:= 37)) andalso
+                    (al_nth(1, al_car(R1)) =:= al_nth(1, Ins)) andalso
+                    (not (al_nth(1, Ins) =:= 4)) andalso
+                    (not (al_nth(1, Ins) =:= 5)) andalso
+                    al_truthy(xa_be_x64_pp_flags_dead_p(al_cdr(R1), 16))) of
+                    true -> xa_be_x64_pp_alu32_loop(
+                        al_cdr(R1),
+                        al_cons([
+                            279,
+                            al_nth(1, Ins),
+                            al_nth(2, Ins),
+                            case Op of
+                                23 -> 0;
+                                24 -> 1;
+                                25 -> 2;
+                                26 -> 3;
+                                27 -> 4;
+                                _ -> 5
+                            end
+                        ], Acc)
+                    );
+                    false -> case (al_truthy(N56) andalso
+                        ((Op =:= 11) orelse ((Op =:= 12) andalso (not (al_nth(2, Ins) =:= -2147483648)))) andalso
+                        (al_nth(1, al_car(R1)) =:= al_nth(1, Ins)) andalso
+                        (not (al_nth(1, Ins) =:= 4)) andalso
+                        (not (al_nth(1, Ins) =:= 5)) andalso
+                        al_truthy(xa_be_x64_pp_flags_dead_p(al_cdr(R1), 16))) of
+                        true -> xa_be_x64_pp_alu32_loop(
+                            al_cdr(R1),
+                            al_cons([
+                                266,
+                                al_nth(1, Ins),
+                                case (Op =:= 11) of
+                                    true -> al_nth(2, Ins);
+                                    false -> al_wrap((0 - al_nth(2, Ins)))
+                                end
+                            ], Acc)
+                        );
+                        false -> case (al_truthy(N56) andalso
+                            (Op =:= 34) andalso
+                            (al_nth(1, al_car(R1)) =:= al_nth(1, Ins)) andalso
+                            (not (al_nth(1, Ins) =:= 4)) andalso
+                            (not (al_nth(1, Ins) =:= 5)) andalso
+                            is_number(al_nth(2, Ins)) andalso
+                            (not is_float(al_nth(2, Ins))) andalso
+                            (al_nth(2, Ins) >= 1) andalso
+                            (al_nth(2, Ins) =< 31) andalso
+                            al_truthy(xa_be_x64_pp_flags_dead_p(al_cdr(R1), 16))) of
+                            true -> xa_be_x64_pp_alu32_loop(al_cdr(R1), al_cons([280, al_nth(1, Ins), al_nth(2, Ins), 0], Acc));
+                            false -> case (al_truthy(N56) andalso
+                                (Op =:= 77) andalso
+                                (al_nth(1, al_car(R1)) =:= al_nth(1, Ins)) andalso
+                                (not (al_nth(1, Ins) =:= 4)) andalso
+                                (not (al_nth(1, Ins) =:= 5)) andalso
+                                al_truthy(xa_be_x64_pp_flags_dead_p(al_cdr(R1), 16))) of
+                                true -> xa_be_x64_pp_alu32_loop(
+                                    al_cdr(R1),
+                                    al_cons([281, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins)], Acc)
+                                );
+                                false -> case ((Op =:= 56) andalso
+                                    (al_nth(1, Ins) =:= al_nth(2, Ins)) andalso
+                                    (not (al_nth(1, Ins) =:= 4)) andalso
+                                    (not (al_nth(1, Ins) =:= 5)) andalso
+                                    (is_list(R1) andalso R1 =/= []) andalso
+                                    (al_car(al_car(R1)) =:= 35) andalso
+                                    (al_nth(1, al_car(R1)) =:= al_nth(1, Ins)) andalso
+                                    is_number(al_nth(2, al_car(R1))) andalso
+                                    (not is_float(al_nth(2, al_car(R1)))) andalso
+                                    (al_nth(2, al_car(R1)) >= 1) andalso
+                                    (al_nth(2, al_car(R1)) =< 31) andalso
+                                    al_truthy(xa_be_x64_pp_flags_dead_p(al_cdr(R1), 16))) of
+                                    true -> xa_be_x64_pp_alu32_loop(al_cdr(R1), al_cons([280, al_nth(1, Ins), al_nth(2, al_car(R1)), 1], Acc));
+                                    false -> xa_be_x64_pp_alu32_loop(R1, al_cons(Ins, Acc))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Zero-alloc-guarded 32-bit zero-extending ALU fusion pass (O(n) no-op when no `(56 d d)` exists).
+xa_be_x64_pp_alu32_pass(Ir) ->
+    case ((is_list(Ir) andalso Ir =/= []) andalso al_truthy(xa_be_x64_has_op56_self_p(Ir))) of
+        true -> xa_be_x64_pp_alu32_loop(Ir, nil);
+        false -> Ir
     end.
 
 %% Alien semantics helpers

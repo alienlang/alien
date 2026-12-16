@@ -3244,7 +3244,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 /// decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 [[nodiscard]] int64_t xa_air_opt_kb_scan_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto blocks, int64_t flags) {
-  if (i >= n) {
+  if ((i >= n) || (flags == int64_t{3})) {
     return flags;
   } else {
     const auto ins = al_vec_ref(insts, i);
@@ -3269,7 +3269,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (((c2 == int64_t{97}) || (c2 == int64_t{115})) &&
           al_truthy(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins))) &&
           al_truthy(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins)))) ||
-        al_truthy(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks)) ||
+        ((c2 == int64_t{109}) &&
+          al_truthy(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks))) ||
         (al_truthy(xa_air_opt_kb_cmp_op_p(opstr, c2)) &&
           al_truthy(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks))))) {
       return xa_air_opt_kb_scan_insts(
@@ -3288,7 +3289,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// xa-air-opt-kb-scan-insts over blocks[b..nb).
 [[nodiscard]] int64_t xa_air_opt_kb_scan(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto valtbl, int64_t flags) {
-  if (b >= nb) {
+  if ((b >= nb) || (flags == int64_t{3})) {
     return flags;
   } else {
     const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
@@ -3776,16 +3777,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
                             (!(al_equal(op, "l.add") &&
                               al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{0})))),
                             [&]() -> AlVal {
-                              return al_or(
-                                al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64"),
+                              return al_and(
+                                (!(al_equal(op, "l.and") &&
+                                  (al_equal(al_head(args), sexp(al_sym("imm-i"), int64_t{4294967295LL})) ||
+                                    al_equal(al_nth(int64_t{1}, args), sexp(al_sym("imm-i"), int64_t{4294967295LL}))))),
                                 [&]() -> AlVal {
-                                  return al_and(
-                                    al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "b1"),
+                                  return al_or(
+                                    al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "i64"),
                                     [&]() -> AlVal {
                                       return al_and(
-                                        xa_air_opt_l_dp_i64_op_p(al_head(args), valtbl),
+                                        al_equal(al_str(xa_air_v_param_type(al_head(dsts))), "b1"),
                                         [&]() -> AlVal {
-                                          return xa_air_opt_l_dp_i64_op_p(al_nth(int64_t{1}, args), valtbl);
+                                          return al_and(
+                                            xa_air_opt_l_dp_i64_op_p(al_head(args), valtbl),
+                                            [&]() -> AlVal {
+                                              return xa_air_opt_l_dp_i64_op_p(al_nth(int64_t{1}, args), valtbl);
+                                            }
+                                          );
                                         }
                                       );
                                     }

@@ -432,13 +432,37 @@ pub fn xa_be_x64_leaf_mins_ok_p_opts(ins: Val, lm: Val, win64_p: Val) -> Val {
         (stringp(nth(1, ins)) && lm.contains_key(nth(2, ins)))
     } else if ((op == 7) || (op == 8)) {
         lm.contains_key(nth(1, ins))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263, 279, 281]))) {
         if al_truthy(&(xa_be_x64_leaf_reg_ok_p_win(nth(1, ins), win64_p))) {
             xa_be_x64_leaf_reg_ok_p_win(nth(2, ins), win64_p)
         } else {
             None
         }
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 207, 141, 266]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![
+        4,
+        10,
+        11,
+        12,
+        13,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        57,
+        58,
+        61,
+        62,
+        67,
+        137,
+        183,
+        138,
+        207,
+        141,
+        266,
+        280
+    ]))) {
         xa_be_x64_leaf_reg_ok_p_win(nth(1, ins), win64_p)
     } else if (op == 148) {
         if al_truthy(&(xa_be_x64_leaf_reg_ok_p_win(nth(1, ins), win64_p))) {
@@ -514,6 +538,21 @@ pub fn xa_be_x64_leaf_flags_def(ins: Val) -> Val {
     let op = head(ins);
     if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 69, 91, 163, 266]))) {
         xa_be_x64_leaf_all_flags()
+    } else if (op == 279) {
+        if (nth(3, ins) == 5) {
+            vec!["cf", "of"]
+        } else {
+            xa_be_x64_leaf_all_flags()
+        }
+    } else if ((op == 280) && numberp(nth(2, ins))) {
+        let c = nth(2, ins);
+        if (c == 1) {
+            xa_be_x64_leaf_all_flags()
+        } else if ((c >= 2) && (c <= 31)) {
+            vec!["cf", "pf", "zf", "sf"]
+        } else {
+            None
+        }
     } else if (op == 263) {
         vec!["cf", "of", "sf", "af", "pf"]
     } else if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![34, 35, 36]))) && numberp(nth(2, ins))) {
@@ -525,7 +564,7 @@ pub fn xa_be_x64_leaf_flags_def(ins: Val) -> Val {
         } else {
             vec!["cf", "pf", "zf", "sf"]
         }
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![37, 77]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![37, 77, 281]))) {
         vec!["cf", "of"]
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![78, 139]))) {
         vec!["zf"]
@@ -652,7 +691,10 @@ pub fn xa_be_x64_leaf_flags_dead_p(xs: Val, live: Val, tails: Val, seen: Val) ->
         145,
         148,
         163,
-        266
+        266,
+        279,
+        280,
+        281
     ]))) {
         xa_be_x64_leaf_flags_dead_p(tail(xs), xa_be_x64_leaf_minus(live, xa_be_x64_leaf_flags_def(head(xs)), None), tails, seen)
     } else {
@@ -699,7 +741,7 @@ pub fn xa_be_x64_leaf_reads_reg_p(ins: Val, r: Val) -> Val {
         195
     ]))) {
         None
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261, 281]))) {
         (nth(2, ins) == r)
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![3, 39, 136, 144]))) {
         ((nth(1, ins) == r) || (nth(3, ins) == r))
@@ -721,9 +763,9 @@ pub fn xa_be_x64_leaf_reads_reg_p(ins: Val, r: Val) -> Val {
         xa_be_x64_leaf_in_p(r, tail(tail(ins)))
     } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![57, 58, 67]))) {
         ((nth(1, ins) == r) || (r == 1))
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266, 280]))) {
         (nth(1, ins) == r)
-    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263]))) {
+    } else if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263, 279]))) {
         ((nth(1, ins) == r) || (nth(2, ins) == r))
     } else {
         true

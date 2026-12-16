@@ -198,24 +198,39 @@ pub fn xcb_set_sh3(st: Val, vn: Val, orig: Val) -> Val {
     }
 }
 
-/// Flags accessor: (vec s src).
+/// Flags accessor: 5-element vector (vec s src x k fu) with bits 0..5 SDM definedness and bits 6..9 per-flag taint.
 pub fn xcb_flags(st: Val) -> Val {
     al_at(st, 1)
 }
 
-/// Replace the flags (the optional third flags element records (vn-of-left . right-non-negative) for compares).
+/// Replace flags (slot 3 = compare right-operand `k`, slot 4 = 6-bit SDM definedness + 4-bit per-flag taint `ft`).
 pub fn xcb_set_flags(st: Val, s: Val, src: Val) -> Val {
-    vec![al_at(st, 0), vec![s, src, None], al_at(st, 2), al_at(st, 3)]
+    vec![
+        al_at(st, 0),
+        vec![s, src, None, None, (if al_truthy(&(s)) { 960 } else { 0 })],
+        al_at(st, 2),
+        al_at(st, 3)
+    ]
 }
 
 /// Replace the flags, recording compare operand facts x.
 pub fn xcb_set_flags_x(st: Val, s: Val, src: Val, x: Val) -> Val {
-    vec![al_at(st, 0), vec![s, src, x], al_at(st, 2), al_at(st, 3)]
+    vec![
+        al_at(st, 0),
+        vec![s, src, x, None, (if al_truthy(&(s)) { 960 } else { 0 })],
+        al_at(st, 2),
+        al_at(st, 3)
+    ]
 }
 
 /// Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
 pub fn xcb_set_flags_xk(st: Val, s: Val, src: Val, x: Val, k: Val) -> Val {
-    vec![al_at(st, 0), vec![s, src, x, k], al_at(st, 2), al_at(st, 3)]
+    vec![
+        al_at(st, 0),
+        vec![s, src, x, k, (if al_truthy(&(s)) { 960 } else { 0 })],
+        al_at(st, 2),
+        al_at(st, 3)
+    ]
 }
 
 /// Known right operand value recorded by the last compare, or nil.
@@ -473,11 +488,16 @@ pub fn xcb_join(a: Val, b: Val, spk: i64) -> Val {
         };
         vec![
             regs,
-            vec![
-                al_or(al_at(fa, 0), || al_at(fb, 0)),
-                (if (al_at(fa, 1) == al_at(fb, 1)) { al_at(fa, 1) } else { None }),
-                None
-            ],
+            {
+                let w = xcb_fu_join(xcb_flags_fu(fa), xcb_flags_fu(fb));
+                vec![
+                    (!((w >> 6) == 0)),
+                    (if (al_at(fa, 1) == al_at(fb, 1)) { al_at(fa, 1) } else { None }),
+                    None,
+                    None,
+                    w
+                ]
+            },
             (if sp.is_none() { HashMap::new() } else { xcb_join_map(al_at(a, 2), al_at(b, 2)) }),
             HashMap::new()
         ]
@@ -500,7 +520,7 @@ pub fn xcb_ser(st: Val) -> String {
     if st.is_none() {
         "_"
     } else {
-        concat(xcb_ser_map(al_at(st, 0)), "|", (al_at(al_at(st, 1), 0)).to_string(), (al_at(al_at(st, 1), 1)).to_string(), "|", xcb_ser_map(al_at(st, 2)))
+        concat(xcb_ser_map(al_at(st, 0)), "|", (al_at(al_at(st, 1), 0)).to_string(), (al_at(al_at(st, 1), 1)).to_string(), ":", (xcb_flags_fu(al_at(st, 1))).to_string(), "|", xcb_ser_map(al_at(st, 2)))
     }
 }
 
@@ -593,18 +613,10 @@ pub fn xcb_decide(cc0: String, src: Val) -> i64 {
         } else {
             -1
         }
-    } else if (k == "no-ovf") {
-        if (cc == "o") {
-            0
-        } else if (cc == "no") {
-            1
-        } else {
-            -1
-        }
     } else if (k == "vals") {
         xcb_decide_vals(cc, nth(1, src), nth(2, src))
     } else {
-        -1
+        xcb_decide_ext(k, cc, src)
     }
 }
 
@@ -1332,23 +1344,9 @@ pub fn xcb_step_shift_k(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }
 }
 
-/// Variable shifts by cl: a secret count is a sink; enforces exact arity and GPR 0..15.
+/// Variable shifts by cl: a secret count is a sink; enforces exact arity, GPR 0..15, and exact known `cl & 63` transfer.
 pub fn xcb_step_shift_cl(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
-    if (!((xav_list_len(ins) == 2) && al_truthy(&(xav_reg_ok_p(nth(1, ins)))))) {
-        (xct_viol(c, concat(xcb_where(c, idx), ": invalid register in variable shift (fail closed)")), st, 3, None)
-    } else {
-        let d = nth(1, ins);
-        let a = xcb_reg(st, d);
-        let cnt = xcb_reg(st, 1);
-        let c1 = if al_truthy(&(xct_s(cnt))) {
-            xct_viol(c, concat(xcb_where(c, idx), ": secret variable shift count in cl"))
-        } else {
-            c
-        };
-        let r0 = xct_data(vec![a, cnt]);
-        let r = (if ((nth(0, ins) == 67) && al_truthy(&(xct_fx(a)))) { map_put(r0, 4, true) } else { r0 });
-        (c1, xcb_set_flags(xcb_set(st, d, r), al_or(al_at(xcb_flags(st), 0), || xct_s(r)), None), 0, None)
-    }
+    xcb_step_shift_cl_impl(c, st, ins, idx)
 }
 
 /// cmp/test (rr and ri): flags only; enforces exact arity and x86-64 register/imm32 encodability.
@@ -1391,7 +1389,7 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     let al = xav_list_len(ins);
     let fl = xcb_flags(st);
-    let fs = al_at(fl, 0);
+    let fs = xcb_flag_use_taint(fl, op, ins);
     if ((op == 29) || (op == 30)) {
         if (!((al == 3) &&
             al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
@@ -1763,7 +1761,7 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             };
             (c1, xcb_set_flags(xcb_set(xcb_set(st, 0, r), 2, r), al_or(al_at(xcb_flags(st), 0), || xct_s(r)), None), 0, None)
         }
-    } else if (op == 77) {
+    } else if ((op == 77) || (op == 281)) {
         let d = nth(1, ins);
         let s = nth(2, ins);
         let imm = nth(3, ins);
@@ -1774,9 +1772,14 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             (xct_viol(c, concat(xcb_where(c, idx), ": imul-rri operand out of x86-64 i32 range (fail closed)")), st, 3, None)
         } else {
             let a = xcb_reg(st, s);
-            let no_ovf = (if al_truthy(&(xct_fx(a))) { ((imm >= 0) && (imm <= 8)) } else { None });
-            let res = (if (imm == 8) { xct_shl_k(a, 3) } else { xct_mul(a, xct_const(imm)) });
-            (c, xcb_set_flags(xcb_set(st, d, res), al_or(al_at(xcb_flags(st), 0), || xct_s(a)), (if al_truthy(&(no_ovf)) { vec!["no-ovf"] } else { (if (!al_truthy(&(xct_s(a)))) { vec!["pub-o"] } else { None }) })), 0, None)
+            let no_ovf = if (op == 77) {
+                (if al_truthy(&(xct_fx(a))) { ((imm >= 0) && (imm <= 8)) } else { None })
+            } else {
+                None
+            };
+            let res0 = (if ((op == 77) && (imm == 8)) { xct_shl_k(a, 3) } else { xct_mul(a, xct_const(imm)) });
+            let res = (if (op == 281) { xct_and(res0, xct_const(4294967295)) } else { res0 });
+            (c, xcb_set_flags(xcb_set(st, d, res), al_or(al_at(xcb_flags(st), 0), || xct_s(a)), (if al_truthy(&(no_ovf)) { vec!["no-ovf"] } else { None })), 0, None)
         }
     } else if ((op == 69) || (op == 78) || (op == 189) || (op == 139)) {
         if (!((al == 3) &&
@@ -3432,7 +3435,7 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
         );
         let cst = vec![
             map_put(map_put(cregs0, spk, xct_mk(None, 0, 0, None, None, None, 0)), "sbfree", xcb_sbfree0()),
-            vec![true, None, None],
+            vec![true, None, None, None, 960],
             HashMap::new(),
             HashMap::new()
         ];
@@ -3461,7 +3464,7 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
             let regs = map_put((if al_truthy(&(tail_p)) { back } else { map_put(back, spk, xcb_reg(st, spk)) }), "sbfree", al_map_get_or(al_at(st, 0), "sbfree", xcb_sbfree0()));
             let fr = xcb_sbfree_ids(ex);
             let loc0 = xcb_call_loc0(c2, st, lbl, tail_p, idx, ex_diz, cpfx);
-            (c2, xcb_after_call(c2, xcb_sbfree_add(vec![regs, vec![true, None, None], xcb_dangle_map(al_at(st_live, 2), fr), loc0], fr)))
+            (c2, xcb_after_call(c2, xcb_sbfree_add(vec![regs, vec![true, None, None, None, 960], xcb_dangle_map(al_at(st_live, 2), fr), loc0], fr)))
         }
     }
 }
@@ -3711,8 +3714,8 @@ pub fn xcb_step_jcc(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             None
         };
         let cc = xcb_cc(nth(1, ins));
-        let pub_o = (pairp(al_at(fl, 1)) && ((head(al_at(fl, 1)) == "pub-o") && ((cc == "o") || (cc == "no"))));
-        let c1 = if ((dec < 0) && al_truthy(&(al_at(fl, 0))) && (!al_truthy(&(pub_o))) && (!al_truthy(&(sel)))) {
+        let fs = xcb_flag_taint(fl, cc);
+        let c1 = if ((dec < 0) && al_truthy(&(fs)) && (!al_truthy(&(sel)))) {
             xct_viol(
                 c,
                 concat(xcb_where(c, idx), ": jcc ", (nth(1, ins)).to_string(), " on secret RFLAGS (secret branch)")
@@ -3990,7 +3993,7 @@ pub fn xcb_step_rsp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 
 /// Dispatch one MIR instruction: (values c st ctl tgt) with ctl 0 fallthrough, 1 conditional edge to tgt plus
 /// fallthrough, 2 jump to tgt, 3 stop. Unmodeled opcodes fail closed.
-pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+pub fn xcb_step_x64(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = (if (xav_list_len(ins) >= 1) { head(ins) } else { None });
     if (!al_truthy(&(fixnump(op)))) {
         (xct_viol(c, concat(xcb_where(c, idx), ": malformed or non-numeric MIR opcode")), st, 3, None)
@@ -4005,12 +4008,16 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         vec![11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 37, 266]
     ))) {
         xcb_step_alu(c, st, ins, idx)
+    } else if ((op == 279) || (op == 280)) {
+        xcb_step_alu32(c, st, ins, idx)
     } else if ((op == 34) || (op == 35) || (op == 36)) {
         xcb_step_shift_k(c, st, ins, idx)
     } else if ((op == 57) || (op == 58) || (op == 67)) {
         xcb_step_shift_cl(c, st, ins, idx)
-    } else if ((op == 10) || (op == 22) || (op == 13) || (op == 28) || (op == 263)) {
+    } else if ((op == 10) || (op == 22) || (op == 13) || (op == 28)) {
         xcb_step_cmp(c, st, ins, idx)
+    } else if (op == 263) {
+        xcb_step_bt(c, st, ins, idx)
     } else if ((op == 29) || (op == 30) || (op == 76) || (op == 140)) {
         xcb_step_flag_use(c, st, ins, idx)
     } else if al_truthy(&(xav_list_any_p(
@@ -4024,7 +4031,7 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
+        vec![52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139, 281]
     ))) {
         xcb_step_unary(c, st, ins, idx)
     } else if al_truthy(&(xav_list_any_p(
@@ -4780,7 +4787,11 @@ fn xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0: Val) -> bool {
                                                                                                         if al_truthy(&(xcb_avx2_all_clear_p(c0, st_pub, pub_clear, 30))) {
                                                                                                             if al_truthy(&(xcb_avx2_all_fail_p(c0, st_sec, vec![vec![270, 8, 1, 2, 1], vec![270, 8, 2, 1, 0]], 50, 0, "floating-point MIR opcode 270"))) {
                                                                                                                 if al_truthy(&(xcb_avx2_all_fail_p(c0, st_lo, vec![vec![270, 8, 3, 2, 31]], 52, 0, "floating-point MIR opcode 270"))) {
-                                                                                                                    xcb_avx2_all_fail_p(c0, st_pub, bad_ops, 60, 3, "invalid x86-64 SIMD operand")
+                                                                                                                    if al_truthy(&(xcb_avx2_all_fail_p(c0, st_pub, bad_ops, 60, 3, "invalid x86-64 SIMD operand"))) {
+                                                                                                                        xcb_alu32_selftest_ok_p()
+                                                                                                                    } else {
+                                                                                                                        None
+                                                                                                                    }
                                                                                                                 } else {
                                                                                                                     None
                                                                                                                 }
@@ -5093,7 +5104,7 @@ pub fn xcb_entry_state(avs: Vec<Val>, ps: Val) -> Val {
     let regs2 = xcb_bind_typed_args(regs, argr, fpr, ps, avs);
     vec![
         map_put(map_put(map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
-        vec![true, None, None],
+        vec![true, None, None, None, 960],
         HashMap::new(),
         HashMap::new()
     ]

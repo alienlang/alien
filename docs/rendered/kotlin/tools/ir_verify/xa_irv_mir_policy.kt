@@ -4368,7 +4368,8 @@ fun xavAmirStCfie(st: XaiAmirSt, a: Long, b: Long, m: Any?, e: Long): XaiAmirSt 
             a,
             b,
             m,
-            e
+            e,
+            st[18]
         )
     }
 }
@@ -4384,9 +4385,35 @@ fun xavCfeEnP(e: Long): Boolean {
     return !((e and 4294967296L) == 0L)
 }
 
-// State `dst` carrying the CFI slots of `src`.
+// State `dst` carrying the CFI slots (14..17) and EFLAGS/cl slot (18) of `src`.
 fun xavAmirStCfiOf(dst: XaiAmirSt, src: XaiAmirSt): XaiAmirSt {
-    return xavAmirStCfie(dst, src[14], src[15], src[16], src[17])
+    val s1 = xavAmirStCfie(dst, src[14], src[15], src[16], src[17])
+    val fu = src[18]
+    if (s1[18] == fu) {
+        return s1
+    } else {
+        return listOf(
+            s1[0],
+            s1[1],
+            s1[2],
+            s1[3],
+            s1[4],
+            s1[5],
+            s1[6],
+            s1[7],
+            s1[8],
+            s1[9],
+            s1[10],
+            s1[11],
+            s1[12],
+            s1[13],
+            s1[14],
+            s1[15],
+            s1[16],
+            s1[17],
+            fu
+        )
+    }
 }
 
 // CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by

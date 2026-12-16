@@ -2663,7 +2663,7 @@ func xavCheckInstOperandsB(ins any, fnName string, idx int64, op any, alen int64
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid cmovcc operand")
 		}
-	case 77:
+	case 77, 281:
 		if ((alen == 4) &&
 			alTruthy(xavRegOkP(nth(1, ins))) &&
 			alTruthy(xavRegOkP(nth(2, ins))) &&
@@ -2671,6 +2671,30 @@ func xavCheckInstOperandsB(ins any, fnName string, idx int64, op any, alen int64
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid imul-rri operand")
+		}
+	case 279:
+		if ((alen == 4) &&
+			alTruthy(xavRegOkP(nth(1, ins))) &&
+			alTruthy(xavRegOkP(nth(2, ins))) &&
+			alTruthy(fixnump(nth(3, ins))) &&
+			(nth(3, ins) >= 0) &&
+			(nth(3, ins) <= 5)) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid alu32-rr operand in op 279")
+		}
+	case 280:
+		if ((alen == 4) &&
+			alTruthy(xavRegOkP(nth(1, ins))) &&
+			alTruthy(fixnump(nth(2, ins))) &&
+			(nth(2, ins) >= 1) &&
+			(nth(2, ins) <= 31) &&
+			alTruthy(fixnump(nth(3, ins))) &&
+			(nth(3, ins) >= 0) &&
+			(nth(3, ins) <= 2)) {
+			return nil
+		} else {
+			return alCat(fnName, "@", alStr(idx), ": invalid sh32-ri operand in op 280")
 		}
 	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131:
 		if (((alen == 4) || ((alen == 5) && ((op == 110) || (op == 125)) && alEqual(nth(4, ins), 0))) &&

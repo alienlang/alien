@@ -1759,7 +1759,7 @@ def xa_air_opt_dce_rev_rpo_blks(rev_rpo: XaAirOptIntList, blocks: list[Any], use
 def xa_air_opt_h_kind_to_fact(k):
     if al_equal(k, "fix"):
         return "fix"
-    elif (not (xa_air_kind_info(k) is None)):
+    elif (al_equal(k, "list") or (not (xa_air_kind_info(k) is None))):
         return ["kind", k]
     else:
         return None

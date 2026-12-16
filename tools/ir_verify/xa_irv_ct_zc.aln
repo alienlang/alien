@@ -800,7 +800,7 @@
          (xcb-leaf-written-gprs (cdr insts) nil (put w (nth 2 ins) t)))
         ((and (or (fx= op 1) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14) (fx= op 23) (fx= op 24)
                   (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 31) (fx= op 32) (fx= op 33) (fx= op 34)
-                  (fx= op 35) (fx= op 36) (fx= op 148) (fx= op 163))
+                  (fx= op 35) (fx= op 36) (fx= op 148) (fx= op 163) (fx= op 266) (fx= op 279) (fx= op 280) (fx= op 281))
               (numberp (nth 1 ins)))
          (xcb-leaf-written-gprs (cdr insts) nil (put w (nth 1 ins) t)))
         (t (cons nil nil))))))
@@ -1793,3 +1793,323 @@
         (t
          (let ((st2 (xcb-clobber (xcb-clobber (xcb-drop-tc-words st) 4039 0 0) 65535 16 0)))
            (values c2 (xcb-drop-sv (xcb-kill-below-sp (xcb-set-flags (xcb-set st2 0 r) t nil) (xcb-sp st2))))))))))
+
+;; Extract 10-bit Level B flag status word from slot 4 of `fl` (bits 0..5 = SDM definedness `fu`,
+;; bits 6..9 = 4-bit per-flag secret taint `ft` for CF/ZF/OF/SF+PF); defaults to `(if (at fl 0) 960 0)`.
+(def xcb-flags-fu (fl) -> i64
+  (cond
+    ((and (vecp fl) (fx> (len fl) 4) (fixnump (at fl 4))) (at fl 4))
+    ((at fl 0) 960)
+    (t 0)))
+
+;; 4-bit EFLAGS read mask for canonical x86-64 condition code `cc` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF).
+(def- xcb-cc-mask ((cc str)) -> i64
+  (cond
+    ((or (equal cc "b") (equal cc "ae")) 1)
+    ((or (equal cc "e") (equal cc "ne")) 2)
+    ((or (equal cc "be") (equal cc "a")) 3)
+    ((or (equal cc "o") (equal cc "no")) 4)
+    ((or (equal cc "l") (equal cc "ge")) 12)
+    ((or (equal cc "le") (equal cc "g")) 14)
+    (t 8)))
+
+;; Join two 10-bit Level B flag status words (bits 0..4 MAY-undef union, bit 5 MUST ZF_DEF intersects,
+;; bits 6..9 MAY-secret per-flag taint union).
+(def xcb-fu-join ((a i64) (b i64)) -> i64
+  (fxor (fxand (fxor a b) 991) (fxand (fxand a b) 32)))
+
+;; Low 6 bits (`cl & 63`) of `v` when all 6 low bits are statically known, else `-1` (survives `xct-join` of 1 and 65).
+(def xcb-cl-known (v) -> i64
+  (if (fx= (fxand (fxor (xct-kz v) (xct-ko v)) 63) 63) (fxand (xct-ko v) 63) -1))
+
+;; Per-condition-code secret taint of Level B flags vector `fl` from bits 6..9 (`ft`) of slot 4.
+(def xcb-flag-taint (fl (cc str)) -> bool
+  (not (fx= (fxand (fxshr (xcb-flags-fu fl) 6) (xcb-cc-mask cc)) 0)))
+
+;; Extended flag-source decisions for `"no-ovf"` (CF=OF=0 on non-overflowing `imul-rri`) and `"bt"` (known CF bit).
+(def xcb-decide-ext ((k str) (cc str) src) -> i64
+  (cond
+    ((equal k "no-ovf")
+     (cond ((or (equal cc "o") (equal cc "b")) 0) ((or (equal cc "no") (equal cc "ae")) 1) (t -1)))
+    ((and (equal k "bt") (fx>= (nth 1 src) 0))
+     (cond ((equal cc "b") (nth 1 src)) ((equal cc "ae") (fx- 1 (nth 1 src))) (t -1)))
+    (t -1)))
+
+;; Effective flag taint for `adc`/`sbb` (29/30) and `cmovcc`/`setcc` (76/140) from per-flag bits 6..9 (`ft`).
+(def xcb-flag-use-taint (fl (op i64) ins) -> bool
+  (cond
+    ((or (fx= op 29) (fx= op 30)) (not (fx= (fxand (fxshr (xcb-flags-fu fl) 6) 1) 0)))
+    ((and (or (fx= op 76) (fx= op 140)) (fx>= (xav-list-len ins) 2) (stringp (nth 1 ins)))
+     (xcb-flag-taint fl (xcb-cc (nth 1 ins))))
+    (t (at fl 0))))
+
+;; Level B CT transfer for `bt r64, r64` (263): records optional known CF bit `(r2 & 63)` of `r1`; conservative
+;; per-flag CF/ZF taint and OF/SF/PF definedness are stepped by `xcb-step-ft` and `xcb-step-fu`.
+(def xcb-step-bt ((c xai-cfg-map) st ins (idx i64))
+  (if (not (and (fx= (xav-list-len ins) 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins))))
+    (values (xct-viol c (cat (xcb-where c idx) ": invalid register in bt (fail closed)")) st 3 nil)
+    (let* ((a (xcb-reg st (nth 1 ins)))
+           (b (xcb-reg st (nth 2 ins)))
+           (cf-s (or (xct-s a) (xct-s b)))
+           (bi (if cf-s -1 (xcb-cl-known b)))
+           (cf-v (cond
+                   ((or cf-s (fx< bi 0)) -1)
+                   ((fx< bi 16)
+                    (cond
+                      ((not (fx= (fxand (fxshr (xct-ko a) bi) 1) 0)) 1)
+                      ((not (fx= (fxand (fxshr (xct-kz a) bi) 1) 0)) 0)
+                      (t -1)))
+                   ((xct-hz a) 0)
+                   (t -1))))
+      (values c (xcb-set-flags st (or cf-s (at (xcb-flags st) 0)) (if (fx>= cf-v 0) (list "bt" cf-v) nil)) 0 nil))))
+
+;; Level B CT transfer for variable shifts by `cl` (57/58/67) using statically known low-6-bit count `cl & 63`
+;; (0 = no-op, 1..63 = constant shift; conservative per-flag taint and OF definedness step in `xcb-step-ft`/`fu`).
+(def xcb-step-shift-cl-impl ((c xai-cfg-map) st ins (idx i64))
+  (if (not (and (fx= (xav-list-len ins) 2) (xav-reg-ok-p (nth 1 ins))))
+    (values (xct-viol c (cat (xcb-where c idx) ": invalid register in variable shift (fail closed)")) st 3 nil)
+    (let* ((op (nth 0 ins))
+           (d (nth 1 ins))
+           (a (xcb-reg st d))
+           (cnt (xcb-reg st 1))
+           (c1 (if (xct-s cnt) (xct-viol c (cat (xcb-where c idx) ": secret variable shift count in cl")) c))
+           (sc (if (xct-s cnt) -1 (xcb-cl-known cnt))))
+      (cond
+        ((fx= sc 0) (values c1 st 0 nil))
+        ((fx> sc 0)
+         (let* ((r (cond ((fx= op 57) (xct-shl-k a sc)) ((fx= op 58) (xct-shr-k a sc nil)) (t (xct-shr-k a sc t))))
+                (st1 (xcb-set st d r)))
+           (values c1 (xcb-set-flags st1 (xct-s a) (if (fx= sc 1) (xcb-arith-src r) nil)) 0 nil)))
+        (t
+         (let* ((r0 (xct-data (list a cnt)))
+                (r (if (and (fx= op 67) (xct-fx a)) (put r0 4 t) r0)))
+           (values c1 (xcb-set-flags (xcb-set st d r) (or (at (xcb-flags st) 0) (xct-s r)) nil) 0 nil)))))))
+
+;; Step conservative 6-bit SDM EFLAGS definedness word `fu` (MAY-undef bits 0..4, MUST ZF_DEF bit 5) across modeled
+;; x86-64 MIR instructions (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf`, leaving CF MAY-undef on baseline x86-64;
+;; hardware-entropy opcodes 235/236 remain intentionally fail-closed in Level B CT).
+(def- xcb-step-fu (ins st (fu i64)) -> i64
+  (let ((op (if (and (pairp ins) (fixnump (car ins))) (car ins) -1)))
+    (cond
+      ((or (fx= op 9) (fx= op 59)) 0)
+      ((fx= op 263) (if (not (fx= (fxand fu 32) 0)) 60 30))
+      ((or (fx= op 78) (fx= op 139) (fx= op 189)) 45)
+      ((or (fx= op 37) (fx= op 63) (fx= op 64) (fx= op 77) (fx= op 281)
+           (and (fx= op 279) (fx>= (xav-list-len ins) 4) (equal (nth 3 ins) 5))) 10)
+      ((or (fx= op 65) (fx= op 66) (fx= op 238)) 15)
+      ((and (fx= op 280) (fx>= (xav-list-len ins) 3)) (if (equal (nth 2 ins) 1) 32 36))
+      ((and (fx>= op 34) (fx<= op 36) (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins)))
+       (let ((sc (fxand (nth 2 ins) 63))) (cond ((fx= sc 0) fu) ((fx= sc 1) 32) (t 36))))
+      ((or (fx= op 57) (fx= op 58) (fx= op 67))
+       (let* ((cnt (xcb-reg st 1))
+              (sc (if (xct-s cnt) -1 (xcb-cl-known cnt))))
+         (cond ((fx= sc 0) fu) ((fx= sc 1) 32) ((fx> sc 1) 36) (t (fxor (fxand fu 47) 4)))))
+      ((and (fx= op 137) (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins)))
+       (let ((sc (fxand (nth 2 ins) 31)))
+         (cond ((fx= sc 0) fu) ((fx= sc 1) (fxand fu 42)) (t (fxor (fxand fu 42) 4)))))
+      ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 33))
+           (fx= op 61) (fx= op 69) (fx= op 91) (fx= op 163) (fx= op 190) (fx= op 266) (fx= op 279))
+       32)
+      (t fu))))
+
+;; Step conservative 4-bit MAY-secret per-flag taint `ft` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF) across modeled x86-64
+;; instruction `ins` (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf` so CF preserves incoming taint and taints on secret src).
+(def- xcb-step-ft (ins st st1 (ft0 i64)) -> i64
+  (let ((op (if (and (pairp ins) (fixnump (car ins))) (car ins) -1)))
+    (cond
+      ((or (fx= op 9) (fx= op 59)) (if (at (xcb-flags st1) 0) 15 0))
+      ((fx= op 263)
+       (fxor (if (or (xct-s (xcb-reg st (nth 1 ins))) (xct-s (xcb-reg st (nth 2 ins)))) 1 0) (fxand ft0 14)))
+      ((or (fx= op 78) (fx= op 139)) (fxor (if (xct-s (xcb-reg st (nth 2 ins))) 2 0) (fxand ft0 13)))
+      ((fx= op 189) (fxor (if (xct-s (xcb-reg st (nth 2 ins))) 3 0) (fxand ft0 13)))
+      ((or (fx= op 37) (and (fx= op 279) (fx>= (xav-list-len ins) 4) (equal (nth 3 ins) 5)))
+       (fxor (if (or (xct-s (xcb-reg st (nth 1 ins))) (xct-s (xcb-reg st (nth 2 ins)))) 5 0) (fxand ft0 10)))
+      ((or (fx= op 63) (fx= op 64))
+       (fxor (if (or (xct-s (xcb-reg st 0)) (xct-s (xcb-reg st (nth 1 ins)))) 5 0) (fxand ft0 10)))
+      ((fx= op 77)
+       (let* ((a (xcb-reg st (nth 2 ins))) (imm (nth 3 ins))
+              (no-ovf (and (xct-fx a) (fx>= imm 0) (fx<= imm 8))))
+         (fxor (if (and (not no-ovf) (xct-s a)) 5 0) (fxand ft0 10))))
+      ((fx= op 281) (fxor (if (xct-s (xcb-reg st (nth 2 ins))) 5 0) (fxand ft0 10)))
+      ((or (fx= op 65) (fx= op 66) (fx= op 238))
+       (fxor ft0 (if (or (xct-s (xcb-reg st 0)) (xct-s (xcb-reg st 2)) (xct-s (xcb-reg st (nth 1 ins)))) 15 0)))
+      ((and (fx= op 280) (fx>= (xav-list-len ins) 3))
+       (let ((s (xct-s (xcb-reg st (nth 1 ins)))))
+         (if (equal (nth 2 ins) 1) (if s 15 0) (fxor (if s 11 0) (fxand ft0 4)))))
+      ((and (fx>= op 34) (fx<= op 36) (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins)))
+       (let ((sc (fxand (nth 2 ins) 63)) (s (xct-s (xcb-reg st (nth 1 ins)))))
+         (cond ((fx= sc 0) ft0) ((fx= sc 1) (if s 15 0)) (t (fxor (if s 11 0) (fxand ft0 4))))))
+      ((or (fx= op 57) (fx= op 58) (fx= op 67))
+       (let* ((cnt (xcb-reg st 1)) (s (xct-s (xcb-reg st (nth 1 ins))))
+              (sc (if (xct-s cnt) -1 (xcb-cl-known cnt))))
+         (cond ((fx= sc 0) ft0)
+               ((fx= sc 1) (if s 15 0))
+               ((fx> sc 1) (fxor (if s 11 0) (fxand ft0 4)))
+               (t (fxor ft0 (if (or s (xct-s cnt)) 15 0))))))
+      ((and (fx= op 137) (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins)))
+       (let ((sc (fxand (nth 2 ins) 31)) (s (xct-s (xcb-reg st (nth 1 ins)))))
+         (cond ((fx= sc 0) ft0)
+               ((fx= sc 1) (fxor (if s 5 0) (fxand ft0 10)))
+               (t (fxor (if s 1 0) (fxand ft0 14))))))
+      ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 33))
+           (fx= op 61) (fx= op 69) (fx= op 91) (fx= op 163) (fx= op 190) (fx= op 266) (fx= op 279))
+       (if (at (xcb-flags st1) 0) 15 0))
+      (t ft0))))
+
+;; Return `c` with a Level B violation if `ins` reads any flag marked undefined in pre-state `fu`.
+(def- xcb-check-fu-read ((c xai-cfg-map) (fu i64) ins (idx i64)) -> xai-cfg-map
+  (let ((op (if (and (pairp ins) (fixnump (car ins))) (car ins) -1))
+        (u (fxand fu 15)))
+    (cond
+      ((fx= u 0) c)
+      ((and (or (fx= op 29) (fx= op 30)) (not (fx= (fxand u 1) 0)))
+       (xct-viol c (cat (xcb-where c idx) ": opcode " (if (fx= op 29) "adc" "sbb") " reads undefined CF after partial flag writer")))
+      ((and (or (fx= op 5) (fx= op 6) (fx= op 76) (fx= op 140)) (fx>= (xav-list-len ins) 2) (stringp (nth 1 ins)))
+       (if (not (fx= (fxand u (xcb-cc-mask (xcb-cc (nth 1 ins)))) 0))
+         (xct-viol c (cat (xcb-where c idx) ": condition code '" (str (nth 1 ins)) "' reads undefined flag after partial flag writer"))
+         c))
+      (t c))))
+
+;; Store updated 10-bit flag status word `w` (`fu` | `ft<<6`) into slot 4 of `st`'s flags vector and sync slot 0 `s`.
+(def- xcb-with-fu (st (w i64))
+  (let ((fl (at st 1))
+        (s (not (fx= (fxshr w 6) 0))))
+    (if (and (fx> (len fl) 4) (equal (at fl 0) s) (equal (at fl 4) w))
+      st
+      (vec (at st 0) (vec s (at fl 1) (at fl 2) (xcb-flags-k fl) w) (at st 2) (at st 3)))))
+
+;; Level B x86-64 step wrapper enforcing conservative EFLAGS MAY-undefined and MAY-secret per-flag tracking (with a MUST ZF_DEF witness).
+(def xcb-step ((c xai-cfg-map) st ins (idx i64))
+  (let* ((w0 (xcb-flags-fu (xcb-flags st)))
+         (fu0 (fxand w0 63))
+         (ft0 (fxshr w0 6)))
+    (bind (c1 st1 ctl tgt) (xcb-step-x64 c st ins idx)
+      (values (xcb-check-fu-read c1 fu0 ins idx)
+              (if (fx= ctl 3) st1 (xcb-with-fu st1 (fxor (xcb-step-fu ins st fu0) (fxshl (xcb-step-ft ins st st1 ft0) 6))))
+              ctl tgt))))
+
+;; Level B CT transfer for 32-bit zero-extending ALU/shift opcodes 279 (`alu32-rr`) and 280 (`sh32-ri`, with true
+;; 32-bit bit-31 sign-extension semantics for `sarl` `k=2` so `uub` never under-approximates sign-extended results).
+(def xcb-step-alu32 ((c xai-cfg-map) st ins (idx i64))
+  (let ((op (car ins))
+        (al (xav-list-len ins)))
+    (cond
+      ((fx= op 279)
+       (if (not (and (fx= al 4) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins))
+                     (fixnump (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 5)))
+         (values (xct-viol c (cat (xcb-where c idx) ": invalid alu32-rr operand (fail closed)")) st 3 nil)
+         (let* ((d (nth 1 ins)) (s (nth 2 ins)) (k (nth 3 ins)) (m32 (xct-const 4294967295))
+                (a (xct-and (xcb-reg st d) m32)) (b (xct-and (xcb-reg st s) m32))
+                (op64 (case k (0 23) (1 24) (2 25) (3 26) (4 27) (else 37))))
+           (if (and (fx= d s) (or (fx= k 1) (fx= k 4)))
+             (values c (xcb-set-flags (xcb-set-vn st d (xct-const 0) (xcb-fresh idx)) nil (list "eq")) 0 nil)
+             (bind (r0 _src) (xcb-alu op64 a b nil)
+               (let* ((pub-op (and (not (xct-s a)) (not (xct-s b))))
+                      (fs (if (fx= k 5) (or (at (xcb-flags st) 0) (not pub-op)) (not pub-op))))
+                 (values c (xcb-set-flags (xcb-set-vn st d (xct-and r0 m32) (xcb-fresh idx)) fs nil) 0 nil)))))))
+      ((not (and (fx= al 4) (xav-reg-ok-p (nth 1 ins))
+                 (fixnump (nth 2 ins)) (fx>= (nth 2 ins) 1) (fx<= (nth 2 ins) 31)
+                 (fixnump (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 2)))
+       (values (xct-viol c (cat (xcb-where c idx) ": invalid sh32-ri operand (fail closed)")) st 3 nil))
+      (t
+       (let* ((d (nth 1 ins)) (imm (nth 2 ins)) (k (nth 3 ins)) (m32 (xct-const 4294967295))
+              (a (xcb-reg st d)) (a32 (xct-and a m32))
+              (r (cond
+                   ((fx= k 0) (xct-and (xct-shl-k a32 imm) m32))
+                   ((fx= k 1) (xct-and (xct-shr-k a32 imm nil) m32))
+                   (t (let ((ua (if (and (xct-nn a32) (xct-scalar-p a32)) (xct-uub-of a32) nil)))
+                        (if (or (xct-hz a) (and (numberp ua) (<= ua 2147483648)))
+                          (xct-and (xct-shr-k a32 imm nil) m32)
+                          (xct-with-nn (xct-mk (xct-s a) (if (fx< imm 16) (fxshr (xct-kz a) imm) 0)
+                                         (if (fx< imm 16) (fxshr (xct-ko a) imm) 0) nil t (xct-mem-rs a) nil))))))))
+         (values c (xcb-set-flags (xcb-set-vn st d r (xcb-fresh idx)) (xct-s a) nil) 0 nil))))))
+
+;; Direct CT unit checks for opcode 280 `sarl`, Level B undefined-OF rejection vs defined-ZF acceptance after `sh32-ri 2`,
+;; opcode 279/281 public CF/OF after secret flags, and opcode 279 distinct-source `vn` + `r0 == 0` conditional `diz` preservation.
+(def xcb-alu32-selftest-ok-p () -> bool
+  (let* ((c0 (put (put (put (put (put (put (put (put (xcb-arch-ctx (xct-new-ctx nil) "x64") "check" t) "fn" "xfn_a32")
+                                            "fnname" "xfn_a32") "iv" (vec)) "lmap" (put (map) ".L1" 10))
+                            "mfns" (map)) "states" (map)) "leq" (map)))
+         (st0 (xcb-entry-state nil nil))
+         (st-sec (xcb-set (xcb-set st0 0 (xct-const 100)) 1 (xct-mk t 0 0 nil nil nil nil)))
+         (st-src (xcb-set-vn (xcb-set st0 0 (xct-const 5)) 1 (xct-const -5) 77))
+         (st-diz0 (xcb-set-vn st0 0 (xct-mk nil 0 0 nil nil nil nil) 88))
+         (st-diz (vec (put (at st-diz0 0) "diz" (put (map) "slot0" t)) (at st-diz0 1) (at st-diz0 2) (at st-diz0 3)))
+         (st-sf (xcb-set-flags (xcb-set (xcb-set st0 0 (xct-const 42)) 1 (xct-const 7)) t nil)))
+    (bind (c1 s1 _f1 _t1) (xcb-step c0 st0 '(4 0 2147483648) 0)
+      (bind (c2 s2 _f2 _t2) (xcb-step c1 s1 '(280 0 15 2) 1)
+        (bind (c3 s3 _f3 _t3) (xcb-step c0 st0 '(4 0 1000) 2)
+          (bind (c4 s4 _f4 _t4) (xcb-step c3 s3 '(280 0 2 2) 3)
+            (bind (c5 s5 _f5 _t5) (xcb-step c0 st-sec '(280 1 3 1) 4)
+              (bind (c6 s6 _f6 _t6) (xcb-step c0 st-sec '(279 0 1 0) 5)
+                (bind (c7 s7 _f7 _t7) (xcb-step c0 st-src '(279 0 1 0) 6)
+                  (bind (c8 s8 _f8 _t8) (xcb-step c0 st-diz '(279 1 0 0) 7)
+                    (bind (c9 s9 _f9 _t9) (xcb-step c0 st-sf '(280 0 2 0) 8)
+                      (bind (c9o _s9o _f9o _t9o) (xcb-step c9 s9 '(5 "o" ".L1") 9)
+                        (bind (c9e _s9e _f9e _t9e) (xcb-step c9 s9 '(5 "e" ".L1") 9)
+                          (bind (c10 s10 _f10 _t10) (xcb-step c0 st-sf '(279 0 1 5) 10)
+                            (bind (c10b _s10b _f10b _t10b) (xcb-step c10 s10 '(5 "b" ".L1") 11)
+                              (bind (c11 s11 _f11 _t11) (xcb-step c0 st-sf '(281 0 1 3) 12)
+                                (bind (c11b _s11b _f11b _t11b) (xcb-step c11 s11 '(5 "b" ".L1") 13)
+                                  (let ((vneg (xcb-reg s2 0)) (vpos (xcb-reg s4 0)) (vs1 (xcb-reg s5 1))
+                                        (vd279 (xcb-reg s6 0)) (vs279 (xcb-reg s7 1)) (vd279p (xcb-reg s7 0)))
+                                    (and (null (get c2 "viol")) (null (get c4 "viol")) (null (get c5 "viol"))
+                                         (null (get c6 "viol")) (null (get c7 "viol")) (null (get c8 "viol"))
+                                         (pairp (get c9o "viol")) (null (get c9e "viol"))
+                                         (null (get c10b "viol")) (null (get c11b "viol"))
+                                         (xct-nn vneg) (xct-fx vneg) (or (null (xct-uub-of vneg)) (> (xct-uub-of vneg) 4294901760))
+                                         (xct-nn vpos) (numberp (xct-uub-of vpos)) (<= (xct-uub-of vpos) 251)
+                                         (xct-s vs1) (at (xcb-flags s5) 0)
+                                         (xct-s vd279) (at (xcb-flags s6) 0)
+                                         (not (xct-nn vs279)) (equal vs279 (xcb-reg st-src 1)) (equal (xcb-vn s7 1) 77)
+                                         (equal (xcb-vn s8 0) 88) (equal (xcb-diz s8) (xcb-diz st-diz))
+                                         (not (xcb-flag-taint (xcb-flags s9) "e")) (xcb-flag-taint (xcb-flags s9) "o")
+                                         (xct-nn vd279p) (xct-fx vd279p)
+                                         (xcb-bt-cl-selftest-ok-p c0 st0 st-sf))))))))))))))))))))
+
+;; Direct CT unit checks for `bt` (263), CL shifts (0/1/1|65/unknown), `sh32; ror32 1`, mixed shift/imul join,
+;; `imul-rri` `no-ovf` / `imul-rr` (37) public CF, and 64-bit `shl ri` (34) defined ZF vs undefined OF parity.
+(def- xcb-bt-cl-selftest-ok-p ((c0 xai-cfg-map) st0 st-sf) -> bool
+  (let* ((sec (xct-mk t 0 0 nil nil nil nil))
+         (st-sec-f (xcb-with-fu (xcb-set (xcb-set st-sf 0 (xct-const 2)) 1 (xct-const 1)) 992))
+         (st-pub-f (xcb-with-fu (xcb-set-flags (xcb-set (xcb-set st0 0 sec) 1 (xct-const 1)) nil nil) 32))
+         (st-cl0 (xcb-with-fu (xcb-set-flags (xcb-set (xcb-set st0 0 sec) 1 (xct-const 0)) nil nil) 32))
+         (st-cl1 (xcb-set (xcb-set st-sf 0 (xct-const 8)) 1 (xct-const 1)))
+         (st-cl65 (xcb-set (xcb-set st-sf 0 (xct-const 8)) 1 (xct-const 65)))
+         (st-cljoin (xcb-join st-cl1 st-cl65 4)))
+    (bind (cb1 sb1 _fb1 _tb1) (xcb-step c0 st-sec-f '(263 0 1) 0)
+      (bind (cb1e _s1e _f1e _t1e) (xcb-step cb1 sb1 '(5 "e" ".L1") 1)
+        (bind (cb1b _s1b _f1b _t1b) (xcb-step cb1 sb1 '(5 "b" ".L1") 1)
+          (bind (cb2 sb2 _fb2 _tb2) (xcb-step c0 st-pub-f '(263 0 1) 2)
+            (bind (cb2e _s2e _f2e _t2e) (xcb-step cb2 sb2 '(5 "e" ".L1") 3)
+              (bind (cb2b _s2b _f2b _t2b) (xcb-step cb2 sb2 '(5 "b" ".L1") 3)
+                (bind (cc0 sc0 _fc0 _tc0) (xcb-step c0 st-cl0 '(57 0) 4)
+                  (bind (cc0e _sc0e _fc0e _tc0e) (xcb-step cc0 sc0 '(5 "o" ".L1") 5)
+                    (bind (cc1 sc1 _fc1 _tc1) (xcb-step c0 st-cljoin '(57 0) 6)
+                      (bind (cc1o _sc1o _fc1o _tc1o) (xcb-step cc1 sc1 '(5 "o" ".L1") 7)
+                        (bind (cm77 sm77 _fm77 _tm77) (xcb-step c0 (xcb-set st-sf 1 (xct-const 31)) '(77 0 1 3) 8)
+                          (bind (cm77b _sm77b _fm77b _tm77b) (xcb-step cm77 sm77 '(5 "b" ".L1") 9)
+                            (bind (cm37 sm37 _fm37 _tm37) (xcb-step c0 st-sf '(37 0 1) 10)
+                              (bind (cm37b _sm37b _fm37b _tm37b) (xcb-step cm37 sm37 '(5 "b" ".L1") 11)
+                                (bind (cs64 ss64 _fs64 _ts64) (xcb-step c0 st-sf '(34 0 2) 12)
+                                  (bind (cs64e _ss64e _fs64e _ts64e) (xcb-step cs64 ss64 '(5 "e" ".L1") 13)
+                                    (bind (cs64o _ss64o _fs64o _ts64o) (xcb-step cs64 ss64 '(5 "o" ".L1") 13)
+                                      (bind (cr0 sr0 _fr0 _tr0) (xcb-step cs64 ss64 '(137 0 1) 14)
+                                        (bind (cr0o _sr0o _fr0o _tr0o) (xcb-step cr0 sr0 '(5 "o" ".L1") 15)
+                                          (bind (cr0e _sr0e _fr0e _tr0e) (xcb-step cr0 sr0 '(5 "e" ".L1") 15)
+                                            (let ((smix (xcb-join ss64 sm37 4)))
+                                              (bind (cmxb _smxb _fmxb _tmxb) (xcb-step c0 smix '(5 "b" ".L1") 16)
+                                                (bind (cmxe _smxe _fmxe _tmxe) (xcb-step c0 smix '(5 "e" ".L1") 16)
+                                                  (bind (ctz stz _ftz _ttz) (xcb-step c0 st-sec-f '(189 0 1) 17)
+                                                    (bind (ctzb _stzb _ftzb _ttzb) (xcb-step ctz stz '(5 "b" ".L1") 18)
+                                                      (bind (ctze _stze _ftze _ttze) (xcb-step ctz stz '(5 "e" ".L1") 18)
+                                                        (and (pairp (get cb1e "viol")) (null (get cb1b "viol"))
+                                                             (fx= (xcb-decide "b" (at (xcb-flags sb1) 1)) 1)
+                                                             (null (get cb2e "viol")) (pairp (get cb2b "viol"))
+                                                             (null (get cc0e "viol")) (fx= (xcb-cl-known (xcb-reg st-cljoin 1)) 1)
+                                                             (null (get cc1o "viol")) (null (get cm77b "viol"))
+                                                             (null (get cm37b "viol")) (null (get cs64e "viol"))
+                                                             (pairp (get cs64o "viol")) (null (get cr0o "viol"))
+                                                             (null (get cr0e "viol")) (null (get cmxb "viol"))
+                                                             (pairp (get cmxe "viol")) (pairp (get ctzb "viol"))
+                                                             (null (get ctze "viol")))))))))))))))))))))))))))))))

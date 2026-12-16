@@ -2505,7 +2505,7 @@ fn xav_check_inst_operands_b(ins: Val, fn_name: String, idx: i64, op: Val, alen:
                 concat(fn_name, "@", idx.to_string(), ": invalid cmovcc operand")
             }
         }
-        77 => {
+        77 | 281 => {
             if ((alen == 4) &&
                 al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
                 al_truthy(&(xav_reg_ok_p(nth(2, ins)))) &&
@@ -2513,6 +2513,32 @@ fn xav_check_inst_operands_b(ins: Val, fn_name: String, idx: i64, op: Val, alen:
                 None
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid imul-rri operand")
+            }
+        }
+        279 => {
+            if ((alen == 4) &&
+                al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
+                al_truthy(&(xav_reg_ok_p(nth(2, ins)))) &&
+                al_truthy(&(fixnump(nth(3, ins)))) &&
+                (nth(3, ins) >= 0) &&
+                (nth(3, ins) <= 5)) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid alu32-rr operand in op 279")
+            }
+        }
+        280 => {
+            if ((alen == 4) &&
+                al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
+                al_truthy(&(fixnump(nth(2, ins)))) &&
+                (nth(2, ins) >= 1) &&
+                (nth(2, ins) <= 31) &&
+                al_truthy(&(fixnump(nth(3, ins)))) &&
+                (nth(3, ins) >= 0) &&
+                (nth(3, ins) <= 2)) {
+                None
+            } else {
+                concat(fn_name, "@", idx.to_string(), ": invalid sh32-ri operand in op 280")
             }
         }
         108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 => {

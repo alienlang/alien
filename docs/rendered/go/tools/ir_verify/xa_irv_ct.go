@@ -371,24 +371,39 @@ func xcbSetSh3(st any, vn any, orig any) any {
 	}
 }
 
-// Flags accessor: (vec s src).
+// Flags accessor: 5-element vector (vec s src x k fu) with bits 0..5 SDM definedness and bits 6..9 per-flag taint.
 func xcbFlags(st any) any {
 	return alAt(st, 1)
 }
 
-// Replace the flags (the optional third flags element records (vn-of-left . right-non-negative) for compares).
+// Replace flags (slot 3 = compare right-operand `k`, slot 4 = 6-bit SDM definedness + 4-bit per-flag taint `ft`).
 func xcbSetFlags(st any, s any, src any) any {
-	return []any{alAt(st, 0), []any{s, src, nil}, alAt(st, 2), alAt(st, 3)}
+	return []any{
+		alAt(st, 0),
+		[]any{s, src, nil, nil, func() any { if alTruthy(s) { return 960 }; return 0 }()},
+		alAt(st, 2),
+		alAt(st, 3),
+	}
 }
 
 // Replace the flags, recording compare operand facts x.
 func xcbSetFlagsX(st any, s any, src any, x any) any {
-	return []any{alAt(st, 0), []any{s, src, x}, alAt(st, 2), alAt(st, 3)}
+	return []any{
+		alAt(st, 0),
+		[]any{s, src, x, nil, func() any { if alTruthy(s) { return 960 }; return 0 }()},
+		alAt(st, 2),
+		alAt(st, 3),
+	}
 }
 
 // Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
 func xcbSetFlagsXk(st any, s any, src any, x any, k any) any {
-	return []any{alAt(st, 0), []any{s, src, x, k}, alAt(st, 2), alAt(st, 3)}
+	return []any{
+		alAt(st, 0),
+		[]any{s, src, x, k, func() any { if alTruthy(s) { return 960 }; return 0 }()},
+		alAt(st, 2),
+		alAt(st, 3),
+	}
 }
 
 // Known right operand value recorded by the last compare, or nil.
@@ -646,11 +661,16 @@ func xcbJoin(a any, b any, spk int64) any {
 		}()
 		return []any{
 			regs,
-			[]any{
-				alOr(alAt(fa, 0), func() any { return alAt(fb, 0) }),
-				func() any { if alEqual(alAt(fa, 1), alAt(fb, 1)) { return alAt(fa, 1) }; return nil }(),
-				nil,
-			},
+			func() any {
+				w := xcbFuJoin(xcbFlagsFu(fa), xcbFlagsFu(fb))
+				return []any{
+					(!(alShr(w, 6) == 0)),
+					func() any { if alEqual(alAt(fa, 1), alAt(fb, 1)) { return alAt(fa, 1) }; return nil }(),
+					nil,
+					nil,
+					w,
+				}
+			}(),
 			func() any { if (sp == nil) { return map[any]any{} }; return xcbJoinMap(alAt(a, 2), alAt(b, 2)) }(),
 			map[any]any{},
 		}
@@ -673,7 +693,7 @@ func xcbSer(st any) string {
 	if (st == nil) {
 		return "_"
 	} else {
-		return alCat(xcbSerMap(alAt(st, 0)), "|", alStr(alAt(alAt(st, 1), 0)), alStr(alAt(alAt(st, 1), 1)), "|", xcbSerMap(alAt(st, 2)))
+		return alCat(xcbSerMap(alAt(st, 0)), "|", alStr(alAt(alAt(st, 1), 0)), alStr(alAt(alAt(st, 1), 1)), ":", alStr(xcbFlagsFu(alAt(st, 1))), "|", xcbSerMap(alAt(st, 2)))
 	}
 }
 
@@ -746,18 +766,10 @@ func xcbDecide(cc0 string, src any) int64 {
 		} else {
 			return -1
 		}
-	} else if alEqual(k, "no-ovf") {
-		if alEqual(cc, "o") {
-			return 0
-		} else if alEqual(cc, "no") {
-			return 1
-		} else {
-			return -1
-		}
 	} else if alEqual(k, "vals") {
 		return xcbDecideVals(cc, nth(1, src), nth(2, src))
 	} else {
-		return -1
+		return xcbDecideExt(k, cc, src)
 	}
 }
 
@@ -1542,19 +1554,9 @@ func xcbStepShiftK(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any)
 	}
 }
 
-// Variable shifts by cl: a secret count is a sink; enforces exact arity and GPR 0..15.
-func xcbStepShiftCl(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
-	if (!((xavListLen(ins) == 2) && alTruthy(xavRegOkP(nth(1, ins))))) {
-		return xctViol(c, alCat(xcbWhere(c, idx), ": invalid register in variable shift (fail closed)")), st, 3, nil
-	} else {
-		d := nth(1, ins)
-		a := xcbReg(st, d)
-		cnt := xcbReg(st, 1)
-		c1 := func() any { if alTruthy(xctS(cnt)) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret variable shift count in cl")) }; return c }()
-		r0 := xctData([]any{a, cnt})
-		r := func() any { if ((nth(0, ins) == 67) && alTruthy(xctFx(a))) { return alPut(r0, 4, true) }; return r0 }()
-		return c1, xcbSetFlags(xcbSet(st, d, r), alOr(alAt(xcbFlags(st), 0), func() any { return xctS(r) }), nil), 0, nil
-	}
+// Variable shifts by cl: a secret count is a sink; enforces exact arity, GPR 0..15, and exact known `cl & 63` transfer.
+func xcbStepShiftCl(c XaiCfgMap, st any, ins any, idx int64) any {
+	return xcbStepShiftClImpl(c, st, ins, idx)
 }
 
 // cmp/test (rr and ri): flags only; enforces exact arity and x86-64 register/imm32 encodability.
@@ -1604,7 +1606,7 @@ func xcbStepFlagUse(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	al := xavListLen(ins)
 	fl := xcbFlags(st)
-	fs := alAt(fl, 0)
+	fs := xcbFlagUseTaint(fl, op, ins)
 	if ((op == 29) || (op == 30)) {
 		if (!((al == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins))))) {
 			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": invalid register in adc/sbb (fail closed)")), st, 3, nil)
@@ -2009,7 +2011,7 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 				nil,
 			), 0, nil)
 		}
-	} else if (op == 77) {
+	} else if ((op == 77) || (op == 281)) {
 		d := nth(1, ins)
 		s := nth(2, ins)
 		imm := nth(3, ins)
@@ -2020,20 +2022,18 @@ func xcbStepUnary(c XaiCfgMap, st any, ins any, idx int64) any {
 			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": imul-rri operand out of x86-64 i32 range (fail closed)")), st, 3, nil)
 		} else {
 			a := xcbReg(st, s)
-			noOvf := alAnd(xctFx(a), func() any { return ((imm >= 0) && (imm <= 8)) })
-			res := func() any { if (imm == 8) { return xctShlK(a, 3) }; return xctMul(a, xctConst(imm)) }()
+			noOvf := alAnd(
+				(op == 77),
+				func() any {
+					return alAnd(xctFx(a), func() any { return ((imm >= 0) && (imm <= 8)) })
+				},
+			)
+			res0 := func() any { if ((op == 77) && (imm == 8)) { return xctShlK(a, 3) }; return xctMul(a, xctConst(imm)) }()
+			res := func() any { if (op == 281) { return xctAnd(res0, xctConst(4294967295)) }; return res0 }()
 			return alValues(c, xcbSetFlags(
 				xcbSet(st, d, res),
 				alOr(alAt(xcbFlags(st), 0), func() any { return xctS(a) }),
-				func() any {
-					if alTruthy(noOvf) {
-						return []any{"no-ovf"}
-					} else if (!alTruthy(xctS(a))) {
-						return []any{"pub-o"}
-					} else {
-						return nil
-					}
-				}(),
+				func() any { if alTruthy(noOvf) { return []any{"no-ovf"} }; return nil }(),
 			), 0, nil)
 		}
 	} else if ((op == 69) || (op == 78) || (op == 189) || (op == 139)) {
@@ -3820,7 +3820,7 @@ func xcbUserCall(c XaiCfgMap, st any, lbl string, entryOff int64, tailP bool, id
 		cregs0 := xcbRegsDropDiPfx(alDel(alDel(xcbRebase(alAt(st, 0), negOff, nil), "lr-reg"), "lr-slot"), cpfx)
 		cst := []any{
 			alPut(alPut(cregs0, spk, xctMk(nil, 0, 0, nil, nil, nil, 0)), "sbfree", xcbSbfree0()),
-			[]any{true, nil, nil},
+			[]any{true, nil, nil, nil, 960},
 			map[any]any{},
 			map[any]any{},
 		}
@@ -3851,7 +3851,10 @@ func xcbUserCall(c XaiCfgMap, st any, lbl string, entryOff int64, tailP bool, id
 			loc0 := xcbCallLoc0(c2, st, lbl, tailP, idx, exDiz, cpfx)
 			return c2, xcbAfterCall(
 				c2,
-				xcbSbfreeAdd([]any{regs, []any{true, nil, nil}, xcbDangleMap(alAt(stLive, 2), fr), loc0}, fr),
+				xcbSbfreeAdd(
+					[]any{regs, []any{true, nil, nil, nil, 960}, xcbDangleMap(alAt(stLive, 2), fr), loc0},
+					fr,
+				),
 			)
 		}
 	}
@@ -4084,11 +4087,9 @@ func xcbStepJcc(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 			},
 		)
 		cc := xcbCc(nth(1, ins))
-		pubO := (pairp(alAt(fl, 1)) &&
-			alEqual(alHead(alAt(fl, 1)), "pub-o") &&
-			(alEqual(cc, "o") || alEqual(cc, "no")))
+		fs := xcbFlagTaint(fl, cc)
 		c1 := func() any {
-			if ((dec < 0) && alTruthy(alAt(fl, 0)) && (!alTruthy(pubO)) && (!alTruthy(sel))) {
+			if ((dec < 0) && alTruthy(fs) && (!alTruthy(sel))) {
 				return xctViol(
 					c,
 					alCat(xcbWhere(c, idx), ": jcc ", alStr(nth(1, ins)), " on secret RFLAGS (secret branch)"),
@@ -4441,7 +4442,7 @@ func xcbStepRsp(c XaiCfgMap, st any, ins any, idx int64) any {
 
 // Dispatch one MIR instruction: (values c st ctl tgt) with ctl 0 fallthrough, 1 conditional edge to tgt plus
 // fallthrough, 2 jump to tgt, 3 stop. Unmodeled opcodes fail closed.
-func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
+func xcbStepX64(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := func() any { if (xavListLen(ins) >= 1) { return alHead(ins) }; return nil }()
 	if (!alTruthy(fixnump(op))) {
 		return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": malformed or non-numeric MIR opcode")), st, 3, nil)
@@ -4456,12 +4457,16 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		[]any{11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 37, 266},
 	)) {
 		return xcbStepAlu(c, st, ins, idx)
+	} else if ((op == 279) || (op == 280)) {
+		return xcbStepAlu32(c, st, ins, idx)
 	} else if ((op == 34) || (op == 35) || (op == 36)) {
 		return xcbStepShiftK(c, st, ins, idx)
 	} else if ((op == 57) || (op == 58) || (op == 67)) {
 		return xcbStepShiftCl(c, st, ins, idx)
-	} else if ((op == 10) || (op == 22) || (op == 13) || (op == 28) || (op == 263)) {
+	} else if ((op == 10) || (op == 22) || (op == 13) || (op == 28)) {
 		return xcbStepCmp(c, st, ins, idx)
+	} else if (op == 263) {
+		return xcbStepBt(c, st, ins, idx)
 	} else if ((op == 29) || (op == 30) || (op == 76) || (op == 140)) {
 		return xcbStepFlagUse(c, st, ins, idx)
 	} else if alTruthy(xavListAnyP(
@@ -4475,7 +4480,7 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139},
+		[]any{52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139, 281},
 	)) {
 		return xcbStepUnary(c, st, ins, idx)
 	} else if alTruthy(xavListAnyP(
@@ -5140,7 +5145,8 @@ func xcbAvx2268276SelftestOkP(c0 XaiCfgMap, st0 any) bool {
 			0,
 			"floating-point MIR opcode 270",
 		)) &&
-		alTruthy(xcbAvx2AllFailP(c0, stPub, badOps, 60, 3, "invalid x86-64 SIMD operand")))
+		alTruthy(xcbAvx2AllFailP(c0, stPub, badOps, 60, 3, "invalid x86-64 SIMD operand")) &&
+		alTruthy(xcbAlu32SelftestOkP()))
 }
 
 // Direct unit checks for l.tag (unaligned secret pointer + invalid immediate 0/7/arity) and l.fix.word without tag0.
@@ -5325,7 +5331,7 @@ func xcbEntryState(avs []any, ps any) any {
 	regs2 := xcbBindTypedArgs(regs, argr, fpr, ps, avs)
 	return []any{
 		alPut(alPut(alPut(alPut(regs2, 12, xctHpEntryAv()), 4, xctMk(nil, 0, 0, nil, nil, nil, 0)), "tcself", xcaTcAv()), "sbfree", xcbSbfree0()),
-		[]any{true, nil, nil},
+		[]any{true, nil, nil, nil, 960},
 		map[any]any{},
 		map[any]any{},
 	}

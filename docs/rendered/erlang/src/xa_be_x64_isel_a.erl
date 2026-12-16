@@ -2785,11 +2785,11 @@ xa_be_x64_r11_eff(Ins, LblM) ->
             true -> kill;
             false -> none
         end;
-        AlCase_9 when AlCase_9 =:= 10; AlCase_9 =:= 11; AlCase_9 =:= 12; AlCase_9 =:= 13; AlCase_9 =:= 18; AlCase_9 =:= 31; AlCase_9 =:= 32; AlCase_9 =:= 33; AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 61; AlCase_9 =:= 62; AlCase_9 =:= 137; AlCase_9 =:= 138; AlCase_9 =:= 183; AlCase_9 =:= 207; AlCase_9 =:= 266 -> case (al_nth(1, Ins) =:= 11) of
+        AlCase_9 when AlCase_9 =:= 10; AlCase_9 =:= 11; AlCase_9 =:= 12; AlCase_9 =:= 13; AlCase_9 =:= 18; AlCase_9 =:= 31; AlCase_9 =:= 32; AlCase_9 =:= 33; AlCase_9 =:= 34; AlCase_9 =:= 35; AlCase_9 =:= 36; AlCase_9 =:= 61; AlCase_9 =:= 62; AlCase_9 =:= 137; AlCase_9 =:= 138; AlCase_9 =:= 183; AlCase_9 =:= 207; AlCase_9 =:= 266; AlCase_9 =:= 280 -> case (al_nth(1, Ins) =:= 11) of
             true -> read;
             false -> none
         end;
-        AlCase_10 when AlCase_10 =:= 22; AlCase_10 =:= 23; AlCase_10 =:= 24; AlCase_10 =:= 25; AlCase_10 =:= 26; AlCase_10 =:= 27; AlCase_10 =:= 28; AlCase_10 =:= 29; AlCase_10 =:= 30; AlCase_10 =:= 37; AlCase_10 =:= 263 -> case ((al_nth(1, Ins) =:= 11) orelse (al_nth(2, Ins) =:= 11)) of
+        AlCase_10 when AlCase_10 =:= 22; AlCase_10 =:= 23; AlCase_10 =:= 24; AlCase_10 =:= 25; AlCase_10 =:= 26; AlCase_10 =:= 27; AlCase_10 =:= 28; AlCase_10 =:= 29; AlCase_10 =:= 30; AlCase_10 =:= 37; AlCase_10 =:= 263; AlCase_10 =:= 279 -> case ((al_nth(1, Ins) =:= 11) orelse (al_nth(2, Ins) =:= 11)) of
             true -> read;
             false -> none
         end;
@@ -2808,7 +2808,7 @@ xa_be_x64_r11_eff(Ins, LblM) ->
                 false -> none
             end
         end;
-        AlCase_11 when AlCase_11 =:= 56; AlCase_11 =:= 69; AlCase_11 =:= 77; AlCase_11 =:= 189 -> case (al_nth(2, Ins) =:= 11) of
+        AlCase_11 when AlCase_11 =:= 56; AlCase_11 =:= 69; AlCase_11 =:= 77; AlCase_11 =:= 189; AlCase_11 =:= 281 -> case (al_nth(2, Ins) =:= 11) of
             true -> read;
             false -> case (al_nth(1, Ins) =:= 11) of
                 true -> kill;

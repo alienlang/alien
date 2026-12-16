@@ -2232,7 +2232,7 @@ pub fn xa_air_opt_kb_cmp_op_p(opstr: Val, c2: i64) -> Val {
 /// bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 /// decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 pub fn xa_air_opt_kb_scan_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks: Val, flags: i64) -> i64 {
-    if (i >= n) {
+    if ((i >= n) || (flags == 3)) {
         flags
     } else {
         let ins = al_vec_ref(insts, i);
@@ -2248,7 +2248,7 @@ pub fn xa_air_opt_kb_scan_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bl
                 (((c2 == 97) || (c2 == 115)) &&
                     al_truthy(&(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins)))) &&
                     al_truthy(&(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins))))) ||
-                al_truthy(&(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks))) ||
+                ((c2 == 109) && al_truthy(&(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks)))) ||
                 (al_truthy(&(xa_air_opt_kb_cmp_op_p(opstr, c2))) &&
                     al_truthy(&(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks)))))) {
             xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, (flags | 1))
@@ -2260,7 +2260,7 @@ pub fn xa_air_opt_kb_scan_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bl
 
 /// xa-air-opt-kb-scan-insts over blocks[b..nb).
 pub fn xa_air_opt_kb_scan(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, flags: i64) -> i64 {
-    if (b >= nb) {
+    if ((b >= nb) || (flags == 3)) {
         flags
     } else {
         let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
@@ -2645,18 +2645,24 @@ fn xa_air_opt_ci64_inst_ok_p(ins: Val, valtbl: Val) -> Val {
                     if tail(tail(args)).is_none() {
                         if al_truthy(&(xa_air_opt_ci64_op_p(op))) {
                             if (!((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) {
-                                if (xa_air_v_param_type(head(dsts)).to_string() == "i64") {
-                                    true
-                                } else {
-                                    if (xa_air_v_param_type(head(dsts)).to_string() == "b1") {
-                                        if al_truthy(&(xa_air_opt_l_dp_i64_op_p(head(args), valtbl))) {
-                                            xa_air_opt_l_dp_i64_op_p(nth(1, args), valtbl)
+                                if (!((op == "l.and") &&
+                                        ((head(args) == vec![sym("imm-i"), 4294967295]) ||
+                                            (nth(1, args) == vec![sym("imm-i"), 4294967295])))) {
+                                    if (xa_air_v_param_type(head(dsts)).to_string() == "i64") {
+                                        true
+                                    } else {
+                                        if (xa_air_v_param_type(head(dsts)).to_string() == "b1") {
+                                            if al_truthy(&(xa_air_opt_l_dp_i64_op_p(head(args), valtbl))) {
+                                                xa_air_opt_l_dp_i64_op_p(nth(1, args), valtbl)
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
-                                    } else {
-                                        None
                                     }
+                                } else {
+                                    None
                                 }
                             } else {
                                 None

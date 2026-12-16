@@ -1389,6 +1389,7 @@
     (and (pairp dsts) (null (cdr dsts)) (pairp args) (pairp (cdr args)) (null (cddr args))
          (xa-air-opt-ci64-op-p op)
          (not (and (equal op "l.add") (equal (nth 1 args) '(imm-i 0))))
+         (not (and (equal op "l.and") (or (equal (car args) '(imm-i 4294967295)) (equal (nth 1 args) '(imm-i 4294967295)))))
          (or (equal (str (xa-air-v-param-type (car dsts))) "i64")
              (and (equal (str (xa-air-v-param-type (car dsts))) "b1")
                   (xa-air-opt-l-dp-i64-op-p (car args) valtbl)

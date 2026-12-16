@@ -1583,7 +1583,7 @@ def execSelfTCOGuardedN (nextArgs : List RuntimeVal → List RuntimeVal) :
     When self-TCO checks `ParamTypesOK` on non-statically-proven arguments before jumping
     to `bodylbl`, `ParamTypesOK` and constant `O(1)` stack depth (`st_n.frameDepth = st₀.frameDepth`)
     hold unconditionally for ALL `n : Nat` and ANY arbitrary (gradual `any -> T`) transition
-    `nextArgs` — with ZERO static well-typedness hypothesis on `nextArgs`! -/
+    `nextArgs`, with ZERO static well-typedness hypothesis on `nextArgs`! -/
 theorem self_tco_untyped_with_guard_preserves_param_type
     (nextArgs : List RuntimeVal → List RuntimeVal)
     (st₀ st₁ st_n : FrameState) (n : Nat)
@@ -1863,6 +1863,9 @@ inductive RawEncCheck where
   | shiftImm   (op dst : Nat) (imm : Int)
   | aluImm32   (op dst : Nat) (imm : Int)
   | regReg     (op dst src : Nat)
+  | alu32RR    (op dst src kind : Nat)
+  | sh32RI     (op dst : Nat) (imm : Int) (kind : Nat)
+  | imulRRI32  (op dst src : Nat) (imm : Int)
   | regMem     (op reg base : Nat) (disp : Int)
   | memImm32   (op base : Nat) (disp imm : Int)
   | sibOp      (op reg base idx scale : Nat) (disp : Int)
@@ -1879,6 +1882,9 @@ inductive RawEncCheck where
   | .shiftImm _ dst imm               => dst < 16 ∧ 0 ≤ imm ∧ imm < 64
   | .aluImm32 _ dst imm               => dst < 16 ∧ fitsI32 imm
   | .regReg _ dst src                 => dst < 16 ∧ src < 16
+  | .alu32RR _ dst src kind           => dst < 16 ∧ src < 16 ∧ kind ≤ 5
+  | .sh32RI _ dst imm kind            => dst < 16 ∧ 1 ≤ imm ∧ imm ≤ 31 ∧ kind ≤ 2
+  | .imulRRI32 _ dst src imm          => dst < 16 ∧ src < 16 ∧ fitsI32 imm
   | .regMem _ reg base disp           => reg < 16 ∧ base < 16 ∧ fitsI32 disp
   | .memImm32 _ base disp imm         => base < 16 ∧ fitsI32 disp ∧ fitsI32 imm
   | .sibOp _ reg base idx scale disp  =>
@@ -1899,6 +1905,12 @@ inductive RawEncCheck where
       decide (dst < 16) && fitsI32B imm
   | .regReg _ dst src =>
       decide (dst < 16) && decide (src < 16)
+  | .alu32RR _ dst src kind =>
+      decide (dst < 16) && decide (src < 16) && decide (kind ≤ 5)
+  | .sh32RI _ dst imm kind =>
+      decide (dst < 16) && decide (1 ≤ imm) && decide (imm ≤ 31) && decide (kind ≤ 2)
+  | .imulRRI32 _ dst src imm =>
+      decide (dst < 16) && decide (src < 16) && fitsI32B imm
   | .regMem _ reg base disp =>
       decide (reg < 16) && decide (base < 16) && fitsI32B disp
   | .memImm32 _ base disp imm =>

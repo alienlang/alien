@@ -455,7 +455,7 @@ fun xaBeX64LeafMinsOkPOpts(ins: Any?, lm: Any?, win64P: Any?): Any? {
             op,
             listOf(
                 1L, 14L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 77L,
-                78L, 189L, 139L, 163L, 263L
+                78L, 189L, 139L, 163L, 263L, 279L, 281L
             )
         )) != null -> {
             return ((xaBeX64LeafRegOkPWin(nth(1L, ins), win64P)) != null &&
@@ -465,7 +465,7 @@ fun xaBeX64LeafMinsOkPOpts(ins: Any?, lm: Any?, win64P: Any?): Any? {
             op,
             listOf(
                 4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L,
-                67L, 137L, 183L, 138L, 207L, 141L, 266L
+                67L, 137L, 183L, 138L, 207L, 141L, 266L, 280L
             )
         )) != null -> {
             return xaBeX64LeafRegOkPWin(nth(1L, ins), win64P)
@@ -533,6 +533,27 @@ fun xaBeX64LeafFlagsDef(ins: Any?): Any? {
         )) != null -> {
             return xaBeX64LeafAllFlags()
         }
+        op == 279L -> {
+            if (nth(3L, ins) == 5L) {
+                return listOf("cf", "of")
+            } else {
+                return xaBeX64LeafAllFlags()
+            }
+        }
+        (op == 280L && numberp(nth(2L, ins))) -> {
+            val c = nth(2L, ins)
+            when {
+                c == 1L -> {
+                    return xaBeX64LeafAllFlags()
+                }
+                (c >= 2L && c <= 31L) -> {
+                    return listOf("cf", "pf", "zf", "sf")
+                }
+                else -> {
+                    return null
+                }
+            }
+        }
         op == 263L -> {
             return listOf("cf", "of", "sf", "af", "pf")
         }
@@ -550,7 +571,7 @@ fun xaBeX64LeafFlagsDef(ins: Any?): Any? {
                 }
             }
         }
-        (xaBeX64LeafInP(op, listOf(37L, 77L))) != null -> {
+        (xaBeX64LeafInP(op, listOf(37L, 77L, 281L))) != null -> {
             return listOf("cf", "of")
         }
         (xaBeX64LeafInP(op, listOf(78L, 139L))) != null -> {
@@ -650,7 +671,7 @@ fun xaBeX64LeafFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): Any? {
                 263L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 51L, 191L, 267L, 56L, 57L, 58L,
                 61L, 62L, 67L, 69L, 77L, 78L, 79L, 80L, 83L, 86L, 87L, 88L, 89L, 90L, 91L,
                 92L, 94L, 152L, 168L, 184L, 185L, 189L, 195L, 137L, 183L, 138L, 207L, 139L,
-                141L, 145L, 148L, 163L, 266L
+                141L, 145L, 148L, 163L, 266L, 279L, 280L, 281L
             )
         )) != null -> {
             return xaBeX64LeafFlagsDeadP(
@@ -689,7 +710,7 @@ fun xaBeX64LeafReadsRegP(ins: Any?, r: Any?): Any? {
         }
         (xaBeX64LeafInP(
             op,
-            listOf(1L, 2L, 14L, 38L, 56L, 77L, 79L, 92L, 95L, 114L, 135L, 143L, 245L, 261L)
+            listOf(1L, 2L, 14L, 38L, 56L, 77L, 79L, 92L, 95L, 114L, 135L, 143L, 245L, 261L, 281L)
         )) != null -> {
             return nth(2L, ins) == r
         }
@@ -727,14 +748,14 @@ fun xaBeX64LeafReadsRegP(ins: Any?, r: Any?): Any? {
             op,
             listOf(
                 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 61L, 62L, 137L, 183L,
-                138L, 207L, 141L, 266L
+                138L, 207L, 141L, 266L, 280L
             )
         )) != null -> {
             return nth(1L, ins) == r
         }
         (xaBeX64LeafInP(
             op,
-            listOf(22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 69L, 78L, 139L, 163L, 189L, 263L)
+            listOf(22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 69L, 78L, 139L, 163L, 189L, 263L, 279L)
         )) != null -> {
             return (nth(1L, ins) == r || nth(2L, ins) == r)
         }

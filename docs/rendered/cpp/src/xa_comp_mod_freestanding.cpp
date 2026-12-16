@@ -1661,6 +1661,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       case int64_t{263}:
       case int64_t{266}:
       case int64_t{267}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         return true;
       }
@@ -1753,6 +1756,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       case int64_t{247}:
       case int64_t{261}:
       case int64_t{266}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         return al_shl(int64_t{1}, al_nth(int64_t{1}, ins));
       }

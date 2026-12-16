@@ -220,24 +220,24 @@ export function xcbSetSh3(st: unknown, vn: unknown, orig: unknown): unknown {
   }
 }
 
-/** Flags accessor: (vec s src). */
+/** Flags accessor: 5-element vector (vec s src x k fu) with bits 0..5 SDM definedness and bits 6..9 per-flag taint. */
 export function xcbFlags(st: unknown): unknown {
   return al_at(st, 1n);
 }
 
-/** Replace the flags (the optional third flags element records (vn-of-left . right-non-negative) for compares). */
+/** Replace flags (slot 3 = compare right-operand `k`, slot 4 = 6-bit SDM definedness + 4-bit per-flag taint `ft`). */
 export function xcbSetFlags(st: unknown, s: unknown, src: unknown): unknown {
-  return [al_at(st, 0n), [s, src, null], al_at(st, 2n), al_at(st, 3n)];
+  return [al_at(st, 0n), [s, src, null, null, (al_truthy(s) ? 960n : 0n)], al_at(st, 2n), al_at(st, 3n)];
 }
 
 /** Replace the flags, recording compare operand facts x. */
 export function xcbSetFlagsX(st: unknown, s: unknown, src: unknown, x: unknown): unknown {
-  return [al_at(st, 0n), [s, src, x], al_at(st, 2n), al_at(st, 3n)];
+  return [al_at(st, 0n), [s, src, x, null, (al_truthy(s) ? 960n : 0n)], al_at(st, 2n), al_at(st, 3n)];
 }
 
 /** Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`). */
 export function xcbSetFlagsXk(st: unknown, s: unknown, src: unknown, x: unknown, k: unknown): unknown {
-  return [al_at(st, 0n), [s, src, x, k], al_at(st, 2n), al_at(st, 3n)];
+  return [al_at(st, 0n), [s, src, x, k, (al_truthy(s) ? 960n : 0n)], al_at(st, 2n), al_at(st, 3n)];
 }
 
 /** Known right operand value recorded by the last compare, or nil. */
@@ -497,11 +497,16 @@ export function xcbJoin(a: unknown, b: unknown, spk: bigint): unknown {
     })();
     return [
       regs,
-      [
-        al_or(al_at(fa, 0n), () => al_at(fb, 0n)),
-        (al_equal(al_at(fa, 1n), al_at(fb, 1n)) ? al_at(fa, 1n) : null),
-        null
-      ],
+      (() => {
+        const w = xcbFuJoin(xcbFlagsFu(fa), xcbFlagsFu(fb));
+        return [
+          al_bool((!((w >> 6n) === 0n))),
+          (al_equal(al_at(fa, 1n), al_at(fb, 1n)) ? al_at(fa, 1n) : null),
+          null,
+          null,
+          w
+        ];
+      })(),
       ((sp === null) ? new Map() : xcbJoinMap(al_at(a, 2n), al_at(b, 2n))),
       new Map()
     ];
@@ -528,7 +533,7 @@ export function xcbSer(st: unknown): string {
   if ((st === null)) {
     return "_";
   } else {
-    return (xcbSerMap(al_at(st, 0n)) + "|" + al_str(al_at(al_at(st, 1n), 0n)) + al_str(al_at(al_at(st, 1n), 1n)) + "|" + xcbSerMap(al_at(st, 2n)));
+    return (xcbSerMap(al_at(st, 0n)) + "|" + al_str(al_at(al_at(st, 1n), 0n)) + al_str(al_at(al_at(st, 1n), 1n)) + ":" + al_str(xcbFlagsFu(al_at(st, 1n))) + "|" + xcbSerMap(al_at(st, 2n)));
   }
 }
 
@@ -622,18 +627,10 @@ export function xcbDecide(cc0: string, src: unknown): bigint {
     } else {
       return -1n;
     }
-  } else if (al_equal(k, "no-ovf")) {
-    if (al_equal(cc, "o")) {
-      return 0n;
-    } else if (al_equal(cc, "no")) {
-      return 1n;
-    } else {
-      return -1n;
-    }
   } else if (al_equal(k, "vals")) {
     return xcbDecideVals(cc, nth(1n, src), nth(2n, src));
   } else {
-    return -1n;
+    return xcbDecideExt(k, cc, src);
   }
 }
 
@@ -1380,23 +1377,9 @@ export function xcbStepShiftK(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigi
   }
 }
 
-/** Variable shifts by cl: a secret count is a sink; enforces exact arity and GPR 0..15. */
+/** Variable shifts by cl: a secret count is a sink; enforces exact arity, GPR 0..15, and exact known `cl & 63` transfer. */
 export function xcbStepShiftCl(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
-  if ((!((xavListLen(ins) === 2n) && al_truthy(xavRegOkP(nth(1n, ins)))))) {
-    return [xctViol(c, (xcbWhere(c, idx) + ": invalid register in variable shift (fail closed)")), st, 3n, null];
-  } else {
-    const d = nth(1n, ins);
-    const a = xcbReg(st, d);
-    const cnt = xcbReg(st, 1n);
-    const c1 = (
-      al_truthy(xctS(cnt))
-        ? xctViol(c, (xcbWhere(c, idx) + ": secret variable shift count in cl"))
-        : c
-    );
-    const r0 = xctData([a, cnt]);
-    const r = (((nth(0n, ins) === 67n) && al_truthy(xctFx(a))) ? mapPut(r0, 4n, true) : r0);
-    return [c1, xcbSetFlags(xcbSet(st, d, r), al_or(al_at(xcbFlags(st), 0n), () => xctS(r)), null), 0n, null];
-  }
+  return xcbStepShiftClImpl(c, st, ins, idx);
 }
 
 /** cmp/test (rr and ri): flags only; enforces exact arity and x86-64 register/imm32 encodability. */
@@ -1444,7 +1427,7 @@ export function xcbStepFlagUse(c: XaiCfgMap, st: unknown, ins: unknown, idx: big
   const op = nth(0n, ins);
   const al = xavListLen(ins);
   const fl = xcbFlags(st);
-  const fs = al_at(fl, 0n);
+  const fs = xcbFlagUseTaint(fl, op, ins);
   if (((op === 29n) || (op === 30n))) {
     if ((!((al === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins)))))) {
       return [xctViol(c, (xcbWhere(c, idx) + ": invalid register in adc/sbb (fail closed)")), st, 3n, null];
@@ -1794,7 +1777,7 @@ export function xcbStepUnary(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigin
       );
       return [c1, xcbSetFlags(xcbSet(xcbSet(st, 0n, r), 2n, r), al_or(al_at(xcbFlags(st), 0n), () => xctS(r)), null), 0n, null];
     }
-  } else if ((op === 77n)) {
+  } else if (((op === 77n) || (op === 281n))) {
     const d = nth(1n, ins);
     const s = nth(2n, ins);
     const imm = nth(3n, ins);
@@ -1805,9 +1788,14 @@ export function xcbStepUnary(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigin
       return [xctViol(c, (xcbWhere(c, idx) + ": imul-rri operand out of x86-64 i32 range (fail closed)")), st, 3n, null];
     } else {
       const a = xcbReg(st, s);
-      const noOvf = (al_truthy(xctFx(a)) ? (al_bool((imm >= 0n)) && al_bool((imm <= 8n))) : null);
-      const res = ((imm === 8n) ? xctShlK(a, 3n) : xctMul(a, xctConst(imm)));
-      return [c, xcbSetFlags(xcbSet(st, d, res), al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), (al_truthy(noOvf) ? ["no-ovf"] : ((!al_truthy(xctS(a))) ? ["pub-o"] : null))), 0n, null];
+      const noOvf = (
+        (op === 77n)
+          ? (al_truthy(xctFx(a)) ? (al_bool((imm >= 0n)) && al_bool((imm <= 8n))) : null)
+          : null
+      );
+      const res0 = (((op === 77n) && (imm === 8n)) ? xctShlK(a, 3n) : xctMul(a, xctConst(imm)));
+      const res = ((op === 281n) ? xctAnd(res0, xctConst(4294967295n)) : res0);
+      return [c, xcbSetFlags(xcbSet(st, d, res), al_or(al_at(xcbFlags(st), 0n), () => xctS(a)), (al_truthy(noOvf) ? ["no-ovf"] : null)), 0n, null];
     }
   } else if (((op === 69n) || (op === 78n) || (op === 189n) || (op === 139n))) {
     if ((!((al === 3n) && al_truthy(xavRegOkP(nth(1n, ins))) && al_truthy(xavRegOkP(nth(2n, ins)))))) {
@@ -3507,7 +3495,7 @@ export function xcbUserCall(c: XaiCfgMap, st: unknown, lbl: string, entryOff: bi
     const cregs0 = xcbRegsDropDiPfx(mapDel(mapDel(xcbRebase(al_at(st, 0n), negOff, null), "lr-reg"), "lr-slot"), cpfx);
     const cst = [
       mapPut(mapPut(cregs0, spk, xctMk(null, 0n, 0n, null, null, null, 0n)), "sbfree", xcbSbfree0()),
-      [true, null, null],
+      [true, null, null, null, 960n],
       new Map(),
       new Map()
     ];
@@ -3536,7 +3524,7 @@ export function xcbUserCall(c: XaiCfgMap, st: unknown, lbl: string, entryOff: bi
       const regs = mapPut((al_truthy(tailP) ? back : mapPut(back, spk, xcbReg(st, spk))), "sbfree", al_map_get_or(al_at(st, 0n), "sbfree", xcbSbfree0()));
       const fr = xcbSbfreeIds(ex);
       const loc0 = xcbCallLoc0(c2, st, lbl, tailP, idx, exDiz, cpfx);
-      return [c2, xcbAfterCall(c2, xcbSbfreeAdd([regs, [true, null, null], xcbDangleMap(al_at(stLive, 2n), fr), loc0], fr))];
+      return [c2, xcbAfterCall(c2, xcbSbfreeAdd([regs, [true, null, null, null, 960n], xcbDangleMap(al_at(stLive, 2n), fr), loc0], fr))];
     }
   }
 }
@@ -3800,12 +3788,9 @@ export function xcbStepJcc(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
         : null
     );
     const cc = xcbCc(nth(1n, ins));
-    const pubO = (
-      pairp(al_at(fl, 1n)) &&
-      (al_equal(head(al_at(fl, 1n)), "pub-o") && (al_equal(cc, "o") || al_equal(cc, "no")))
-    );
+    const fs = xcbFlagTaint(fl, cc);
     const c1 = (
-      ((dec < 0n) && al_truthy(al_at(fl, 0n)) && (!al_truthy(pubO)) && (!al_truthy(sel)))
+      ((dec < 0n) && al_truthy(fs) && (!al_truthy(sel)))
         ? xctViol(
           c,
           (xcbWhere(c, idx) + ": jcc " + al_str(nth(1n, ins)) + " on secret RFLAGS (secret branch)")
@@ -4093,7 +4078,7 @@ export function xcbStepRsp(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
  * Dispatch one MIR instruction: (values c st ctl tgt) with ctl 0 fallthrough, 1 conditional edge to tgt plus
  * fallthrough, 2 jump to tgt, 3 stop. Unmodeled opcodes fail closed.
  */
-export function xcbStep(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
+export function xcbStepX64(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
   const op = ((xavListLen(ins) >= 1n) ? head(ins) : null);
   if ((!al_truthy(fixnump(op)))) {
     return [xctViol(c, (xcbWhere(c, idx) + ": malformed or non-numeric MIR opcode")), st, 3n, null];
@@ -4108,12 +4093,16 @@ export function xcbStep(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): u
     [11n, 12n, 23n, 24n, 25n, 26n, 27n, 31n, 32n, 33n, 37n, 266n]
   ))) {
     return xcbStepAlu(c, st, ins, idx);
+  } else if (((op === 279n) || (op === 280n))) {
+    return xcbStepAlu32(c, st, ins, idx);
   } else if (((op === 34n) || (op === 35n) || (op === 36n))) {
     return xcbStepShiftK(c, st, ins, idx);
   } else if (((op === 57n) || (op === 58n) || (op === 67n))) {
     return xcbStepShiftCl(c, st, ins, idx);
-  } else if (((op === 10n) || (op === 22n) || (op === 13n) || (op === 28n) || (op === 263n))) {
+  } else if (((op === 10n) || (op === 22n) || (op === 13n) || (op === 28n))) {
     return xcbStepCmp(c, st, ins, idx);
+  } else if ((op === 263n)) {
+    return xcbStepBt(c, st, ins, idx);
   } else if (((op === 29n) || (op === 30n) || (op === 76n) || (op === 140n))) {
     return xcbStepFlagUse(c, st, ins, idx);
   } else if (al_truthy(xavListAnyP(
@@ -4127,7 +4116,7 @@ export function xcbStep(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): u
     ((x: bigint): boolean => {
       return al_bool((x === op));
     }),
-    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 238n, 69n, 77n, 78n, 189n, 137n, 138n, 207n, 139n]
+    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 238n, 69n, 77n, 78n, 189n, 137n, 138n, 207n, 139n, 281n]
   ))) {
     return xcbStepUnary(c, st, ins, idx);
   } else if (al_truthy(xavListAnyP(
@@ -4918,7 +4907,11 @@ function xcbAvx2268276SelftestOkP(c0: XaiCfgMap, st0: unknown): boolean {
                                                                                                             al_truthy(xcbAvx2AllFailP(c0, stSec, [[270n, 8n, 1n, 2n, 1n], [270n, 8n, 2n, 1n, 0n]], 50n, 0n, "floating-point MIR opcode 270"))
                                                                                                               ? (
                                                                                                                 al_truthy(xcbAvx2AllFailP(c0, stLo, [[270n, 8n, 3n, 2n, 31n]], 52n, 0n, "floating-point MIR opcode 270"))
-                                                                                                                  ? xcbAvx2AllFailP(c0, stPub, badOps, 60n, 3n, "invalid x86-64 SIMD operand")
+                                                                                                                  ? (
+                                                                                                                    al_truthy(xcbAvx2AllFailP(c0, stPub, badOps, 60n, 3n, "invalid x86-64 SIMD operand"))
+                                                                                                                      ? xcbAlu32SelftestOkP()
+                                                                                                                      : null
+                                                                                                                  )
                                                                                                                   : null
                                                                                                               )
                                                                                                               : null
@@ -5213,7 +5206,7 @@ export function xcbEntryState(avs: readonly unknown[], ps: unknown): unknown {
   const regs2 = xcbBindTypedArgs(regs, argr, fpr, ps, avs);
   return [
     mapPut(mapPut(mapPut(mapPut(regs2, 12n, xctHpEntryAv()), 4n, xctMk(null, 0n, 0n, null, null, null, 0n)), "tcself", xcaTcAv()), "sbfree", xcbSbfree0()),
-    [true, null, null],
+    [true, null, null, null, 960n],
     new Map(),
     new Map()
   ];

@@ -662,11 +662,14 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
     let a_67 = xav_gen_sse_mem(136, xregs, m_bases, m_disps, a_66);
     let a_68 = xav_gen_aluri_ops(vec![137], vec![0, 1, 3, 8, 12, 15], vec![0, 1, 7, 13, 16, 31], a_67);
     let a_69 = xav_gen_aluri_ops(vec![266], vec![0, 1, 3, 8, 12, 15], vec![-128, -1, 0, 1, 127, 1000, -1000], a_68);
-    let a_70 = xav_gen_aluri_ops(vec![183], xav_int_range(0, 16, None), xav_int_range(1, 64, None), a_69);
-    let a_71 = xav_push_insts(a_70, 186(0), 186(1), 186(2));
-    let a_72 = xav_push_insts(a_71, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15));
-    let a_73 = xav_push_insts(
-        a_72,
+    let a_70 = xav_gen_cross(279, vec![vec![0, 1, 7, 8, 12, 15], vec![0, 2, 6, 8, 13, 15], vec![0, 1, 2, 3, 4, 5]], a_69);
+    let a_71 = xav_gen_cross(280, vec![vec![0, 1, 3, 7, 8, 12, 15], vec![1, 5, 11, 16, 31], vec![0, 1, 2]], a_70);
+    let a_72 = xav_gen_cross(281, vec![vec![0, 1, 7, 8, 15], vec![0, 2, 6, 8, 15], vec![-128, -1, 0, 1, 127, 461845907, -862048943]], a_71);
+    let a_73 = xav_gen_aluri_ops(vec![183], xav_int_range(0, 16, None), xav_int_range(1, 64, None), a_72);
+    let a_74 = xav_push_insts(a_73, 186(0), 186(1), 186(2));
+    let a_75 = xav_push_insts(a_74, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15));
+    let a_76 = xav_push_insts(
+        a_75,
         207(0),
         207(1),
         207(3),
@@ -678,19 +681,19 @@ pub fn xav_build_enc_code_ir() -> Vec<Val> {
         207(13),
         207(15)
     );
-    let a_74 = xav_gen_sse_mem(122, xregs, m_bases, m_disps, a_73);
-    let a_75 = xav_push_insts(a_74, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12));
-    let a_76 = xav_push_insts(a_75, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15));
-    let a_77 = xav_push_insts(a_76, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0), 125(0, 15, 8, 0));
-    let a_78 = xav_gen_sse_mem(126, xregs, m_bases, m_disps, a_77);
-    let a_79 = xav_gen_sse_mem(127, xregs, m_bases, m_disps, a_78);
-    let a_80 = xav_gen_sse_mem(128, xregs, m_bases, m_disps, a_79);
-    let a_81 = xav_push_insts(a_80, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12));
-    let a_82 = xav_push_insts(a_81, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15));
-    let a_83 = xav_push_insts(a_82, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0));
-    let a_84 = xav_gen_r5_ops(ccs, a_83);
-    let a_85 = xav_push_insts(a_84, 21(), 0(".Lfar"));
-    reverse(a_85)
+    let a_77 = xav_gen_sse_mem(122, xregs, m_bases, m_disps, a_76);
+    let a_78 = xav_push_insts(a_77, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12));
+    let a_79 = xav_push_insts(a_78, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15));
+    let a_80 = xav_push_insts(a_79, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0), 125(0, 15, 8, 0));
+    let a_81 = xav_gen_sse_mem(126, xregs, m_bases, m_disps, a_80);
+    let a_82 = xav_gen_sse_mem(127, xregs, m_bases, m_disps, a_81);
+    let a_83 = xav_gen_sse_mem(128, xregs, m_bases, m_disps, a_82);
+    let a_84 = xav_push_insts(a_83, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12));
+    let a_85 = xav_push_insts(a_84, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15));
+    let a_86 = xav_push_insts(a_85, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0));
+    let a_87 = xav_gen_r5_ops(ccs, a_86);
+    let a_88 = xav_push_insts(a_87, 21(), 0(".Lfar"));
+    reverse(a_88)
 }
 
 /// Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).

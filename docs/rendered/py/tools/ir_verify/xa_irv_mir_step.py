@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 113 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -51,17 +51,53 @@ def xav_amir_step_fpm_inline(ins, prev_ins, op, rsp, framed, fpm, bare, l2b, rma
 # asks for it (xav-ubnd-step-inst), and the closure CFI words when bit 33 does (xav-amir-cfi-words, computed from the
 # demoted kinds; otherwise the CFI slots of `st` carry over); `sw` packs the GPR read (bits 0..15) and write (bits
 # 16..31) masks of `ins`; when its bit 34 is clear, `st` itself if every slot is unchanged.
+# Join two slot-18 EFLAGS/cl words across a CFG merge: MAY-undef bits 0..4 union, MUST ZF_DEF bit 5 intersects,
+# and known-cl class bits 6..7 survive only when equal on both incoming edges.
+def xav_amir_fu_join(a: int, b: int) -> int:
+    return ((((a | b) & 31) | ((a & b) & 32)) | ((a & 192) if al_num_eq((a & 192), (b & 192)) else 0))
+
+# Step slot-18 EFLAGS/cl word `fu0`: bits 0..3=CF/ZF/OF/SF-PF MAY-undef, 4=bt-rr hint, 5=ZF MUST-defined bit,
+# bits 6..7=known `cl & 63` class (0=unk, 1=0, 2=1, 3=>1); `tzcnt` (189) joins BMI1 `tzcnt` and pre-BMI1 `bsf`
+# (so CF stays MAY-undef on baseline x86-64 without a verified BMI1 guarantee).
+# local
+def xav_amir_step_fu(ins: list[Any], fu0: int, sw: int) -> int:
+    op = head(ins)
+    fu = (fu0 & 63)
+    cl0 = ((fu0 >> 6) & 3)
+    if (al_num_eq(op, 9) or al_num_eq(op, 59)):
+        return 0
+    else:
+        fl1 = ((60 if (not al_num_eq((fu & 32), 0)) else 30) if al_num_eq(op, 263) else (45 if (al_num_eq(op, 78) or al_num_eq(op, 139) or al_num_eq(op, 189)) else (10 if (al_num_eq(op, 37) or
+            al_num_eq(op, 63) or
+            al_num_eq(op, 64) or
+            al_num_eq(op, 77) or
+            al_num_eq(op, 281) or
+            (al_num_eq(op, 279) and al_equal(xav_i3(ins), 5))) else (15 if (al_num_eq(op, 65) or al_num_eq(op, 66) or al_num_eq(op, 238)) else ((32 if al_equal(xav_i2(ins), 1) else 36) if al_num_eq(op, 280) else ((lambda sc: (fu if al_num_eq(sc, 0) else (32 if al_num_eq(sc, 1) else 36)))((xav_i2(ins) & 63)) if ((op >= 34) and (op <= 36)) else ((lambda __xar_k: (fu if al_equal(__xar_k, 1) else (32 if al_equal(__xar_k, 2) else (36 if al_equal(__xar_k, 3) else ((fu & 47) | 4)))))(cl0) if (al_num_eq(op, 57) or al_num_eq(op, 58) or al_num_eq(op, 67)) else ((
+            lambda sc:
+                (fu if al_num_eq(sc, 0) else ((fu & 42) if al_num_eq(sc, 1) else ((fu & 42) | 4)))
+        )((xav_i2(ins) & (31 if al_num_eq(op, 137) else 63))) if (al_num_eq(op, 137) or al_num_eq(op, 183)) else (32 if (((op >= 10) and (op <= 13)) or
+            ((op >= 22) and (op <= 33)) or
+            al_num_eq(op, 61) or
+            al_num_eq(op, 69) or
+            al_num_eq(op, 72) or
+            al_num_eq(op, 74) or
+            al_num_eq(op, 91) or
+            al_num_eq(op, 163) or
+            al_num_eq(op, 190) or
+            al_num_eq(op, 235) or
+            al_num_eq(op, 236) or
+            al_num_eq(op, 266) or
+            al_num_eq(op, 279)) else fu)))))))))
+        cl1 = ((lambda k: (1 if al_num_eq(k, 0) else (2 if al_num_eq(k, 1) else 3)))((xav_i2(ins) & 63)) if (al_num_eq(op, 4) and al_equal(xav_i1(ins), 1) and al_truthy(fixnump(xav_i2(ins)))) else (1 if ((al_num_eq(op, 24) or
+                al_num_eq(op, 27) or
+                al_num_eq(op, 163) or
+                (al_num_eq(op, 279) and (al_equal(xav_i3(ins), 1) or al_equal(xav_i3(ins), 4)))) and
+            al_equal(xav_i1(ins), 1) and
+            al_equal(xav_i2(ins), 1)) else (0 if (not al_num_eq((sw & 131072), 0)) else cl0)))
+        return (fl1 | al_wrap((cl1 << 6)))
+
 def xav_amir_mk_stf(ins: list[Any], prev_ins, st: XaiAmirSt, sw: int, l2b: XaiStrIntMap, code_lbls: XaiStrSet, rsp: int, nslots: int, flags: int, amask: int, r12b: int, vk: int, rslots: XaiRslotsMap, soffs, aux: int, nfx: int, fpm: XaiFpMap, ubnds: XaiIntIntMap, um: int, cd: int) -> XaiAmirSt:
-    op_f = head(ins)
-    cd_2 = ((cd | 144115188075855872) if al_num_eq(op_f, 263) else ((cd & (144115188075855872 ^ -1)) if (((op_f >= 10) and (op_f <= 13)) or
-        ((op_f >= 22) and (op_f <= 33)) or
-        al_num_eq(op_f, 9) or
-        al_num_eq(op_f, 59) or
-        al_num_eq(op_f, 61) or
-        al_num_eq(op_f, 69) or
-        al_num_eq(op_f, 91) or
-        al_num_eq(op_f, 163) or
-        al_num_eq(op_f, 266)) else cd))
+    fu = xav_amir_step_fu(ins, al_at(st, 18), sw)
     m = (
         0
         if al_truthy(xav_fpm_bare_p(fpm))
@@ -75,7 +111,8 @@ def xav_amir_mk_stf(ins: list[Any], prev_ins, st: XaiAmirSt, sw: int, l2b: XaiSt
             al_num_eq(flags, al_at(st, 2)) and
             al_eq(fpm, al_at(st, 10)) and
             al_eq(rslots, al_at(st, 6)) and
-            al_num_eq(cd_2, al_at(st, 13)) and
+            al_num_eq(cd, al_at(st, 13)) and
+            al_num_eq(fu, al_at(st, 18)) and
             al_num_eq(amask, al_at(st, 3)) and
             al_num_eq(r12b, al_at(st, 4)) and
             al_num_eq(nfx, al_at(st, 9)) and
@@ -99,11 +136,12 @@ def xav_amir_mk_stf(ins: list[Any], prev_ins, st: XaiAmirSt, sw: int, l2b: XaiSt
                 fpm,
                 ubnds,
                 um,
-                cd_2,
+                cd,
                 al_at(st, 14),
                 al_at(st, 15),
                 al_at(st, 16),
-                al_at(st, 17)
+                al_at(st, 17),
+                fu
             ]
     else:
         keep = ((m ^ 65535) & 65535)
@@ -114,7 +152,7 @@ def xav_amir_mk_stf(ins: list[Any], prev_ins, st: XaiAmirSt, sw: int, l2b: XaiSt
             else xav_amir_pack_aux((aux & keep), ((aux >> 16) & keep), ((aux >> 32) & keep))
         )
         nfx1 = (nfx if al_num_eq(m, 0) else xav_nfx_clr_mask(nfx, m))
-        cd1 = (cd_2 if al_num_eq(m, 0) else xav_cd_clr_ptr60(cd_2, m))
+        cd1 = (cd if al_num_eq(m, 0) else xav_cd_clr_ptr60(cd, m))
         ub1, um1 = ((ubnds, um) if al_num_eq((sw & 4294967296), 0) else xav_ubnd_step_inst(ins, ubnds, um))
         a, b, cm, ce = (
     (al_at(st, 14), al_at(st, 15), al_at(st, 16), al_at(st, 17))
@@ -132,6 +170,7 @@ def xav_amir_mk_stf(ins: list[Any], prev_ins, st: XaiAmirSt, sw: int, l2b: XaiSt
             al_eq(rslots, al_at(st, 6)) and
             al_eq(cm, al_at(st, 16)) and
             al_num_eq(cd1, al_at(st, 13)) and
+            al_num_eq(fu, al_at(st, 18)) and
             al_num_eq(amask, al_at(st, 3)) and
             al_num_eq(r12b, al_at(st, 4)) and
             al_num_eq(nfx1, al_at(st, 9)) and
@@ -142,7 +181,27 @@ def xav_amir_mk_stf(ins: list[Any], prev_ins, st: XaiAmirSt, sw: int, l2b: XaiSt
             al_num_eq(ce, al_at(st, 17))):
             return st
         else:
-            return [rsp, nslots, flags, amask, r12b, vk1, rslots, soffs, aux1, nfx1, fpm, ub1, um1, cd1, a, b, cm, ce]
+            return [
+                rsp,
+                nslots,
+                flags,
+                amask,
+                r12b,
+                vk1,
+                rslots,
+                soffs,
+                aux1,
+                nfx1,
+                fpm,
+                ub1,
+                um1,
+                cd1,
+                a,
+                b,
+                cm,
+                ce,
+                fu
+            ]
 
 # xav-amir-mk-stf over the stage fields of a state `nst` (a stage that kept `st` or built `nst` with xav-amir-mk-st),
 # reusing `st` when nothing changed.
@@ -277,7 +336,10 @@ def xav_amir_link_taint_fpm(f: XaiFpMap, ins: list[Any], op: int, mkind: int, ba
 # post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 # and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
 def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, prev_nfx: int, st: XaiAmirSt, fn_name: str, idx: int, meta_ngc, is_jtbl_last: bool, l2b: XaiStrIntMap, rt_tbls: Any, code_lbls: XaiStrSet, need: int):
-    if ((not al_num_eq((al_at(st, 13) & 144115188075855872), 0)) and
+    if ((not al_num_eq((al_at(st, 18) & 1), 0)) and
+        al_truthy((lambda op0: (al_bool(al_num_eq(op0, 29)) or al_bool(al_num_eq(op0, 30))))(head(ins)))):
+        return (None, st, (fn_name + "@" + str(idx) + ": opcode " + ("adc" if al_num_eq(head(ins), 29) else "sbb") + " reads undefined CF after partial flag writer"))
+    elif ((not al_num_eq((al_at(st, 18) & 15), 0)) and
         al_truthy((
             lambda op0:
                 (
@@ -285,8 +347,21 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                     (al_bool(al_num_eq(op0, 6)) or (al_bool(al_num_eq(op0, 76)) or al_bool(al_num_eq(op0, 140))))
                 )
         )(head(ins))) and
-        al_truthy((lambda cc0: al_bool((not (al_equal(cc0, "b") or al_equal(cc0, "ae")))))(xav_i1(ins)))):
-        return (None, st, (fn_name + "@" + str(idx) + ": condition code '" + str(xav_i1(ins)) + "' reads non-CF flag after bt-rr (op 263)"))
+        al_truthy((
+            lambda cc0:
+                (
+                    lambda fu:
+                        (
+                            lambda m:
+                                al_bool((not al_num_eq((fu & m), 0)))
+                        )((1 if (al_equal(cc0, "b") or al_equal(cc0, "ae")) else (2 if (al_equal(cc0, "e") or al_equal(cc0, "ne")) else (3 if (al_equal(cc0, "be") or al_equal(cc0, "a")) else (4 if (al_equal(cc0, "o") or al_equal(cc0, "no")) else (12 if (al_equal(cc0, "l") or al_equal(cc0, "ge")) else (14 if (al_equal(cc0, "le") or al_equal(cc0, "g")) else 8)))))))
+                )((al_at(st, 18) & 15))
+        )(xav_i1(ins)))):
+        return (None, st, (
+            (fn_name + "@" + str(idx) + ": condition code '" + str(xav_i1(ins)) + "' reads non-CF flag after bt-rr (op 263)")
+            if (not al_num_eq((al_at(st, 18) & 16), 0))
+            else (fn_name + "@" + str(idx) + ": condition code '" + str(xav_i1(ins)) + "' reads undefined flag after partial flag writer")
+        ))
     else:
         op = head(ins)
         rsp = al_at(st, 0)
@@ -2589,12 +2664,13 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: XaiAmirSt, fn_na
         cur_aux = al_at(st, 8)
         cur_nfx = al_at(st, 9)
         if ((not al_truthy(xav_flag_pm(al_at(st, 2), 512))) and
-            al_num_eq((al_at(st, 13) & 144115188075855872), 0) and
+            al_num_eq((al_at(st, 18) & 15), 0) and
             (al_num_eq(op, 0) or
                 al_num_eq(op, 75) or
                 al_num_eq(op, 191) or
                 al_num_eq(op, 267) or
-                ((al_num_eq(op, 10) or al_num_eq(op, 13) or al_num_eq(op, 22) or al_num_eq(op, 28)) and
+                (al_num_eq((al_at(st, 18) & 63), 32) and
+                    (al_num_eq(op, 10) or al_num_eq(op, 13) or al_num_eq(op, 22) or al_num_eq(op, 28)) and
                     (not al_truthy(xav_amir_nhr_flag_read_p(ins, op, rt_tbls, fn_name)))) or
                 ((al_num_eq(op, 5) or al_num_eq(op, 6)) and (xav_lbl_key(xav_i2(ins)) in l2b)) or
                 ((al_num_eq(op, 7) or al_num_eq(op, 8)) and (xav_lbl_key(xav_i1(ins)) in l2b)))):
@@ -3763,8 +3839,8 @@ def xav_amir_pre_insts(insts, idx: int, fname: str, code_lbls: XaiStrSet, owners
     else:
         ins = head(insts)
         alen = (xav_list_len(ins) if pairp(ins) else -1)
-        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 278))):
-            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..278): " + str(ins)), code_lbls, owners, dup_err, ll)
+        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 281))):
+            return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..281): " + str(ins)), code_lbls, owners, dup_err, ll)
         elif ((not al_eq(head(ins), 0)) or (alen < 2)):
             return xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         else:

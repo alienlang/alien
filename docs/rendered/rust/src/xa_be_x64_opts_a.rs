@@ -256,10 +256,10 @@ pub fn xa_be_x64_lv_step(ins: Val, live: i64, lbl_to_bid: Val, live_in_m: Val, c
         29 | 30 => {
             (live | (65536 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))))
         }
-        34 | 35 | 36 | 61 | 62 | 137 | 183 | 138 | 207 | 141 => {
+        34 | 35 | 36 | 61 | 62 | 137 | 183 | 138 | 207 | 141 | 280 => {
             (live | al_wrap((1 << (head(tail(ins)) & 63))))
         }
-        37 => {
+        37 | 279 => {
             (live | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))))
         }
         40 | 42 | 44 | 187 | 120 | 148 | 246 | 247 => {
@@ -283,7 +283,7 @@ pub fn xa_be_x64_lv_step(ins: Val, live: i64, lbl_to_bid: Val, live_in_m: Val, c
         243 | 244 => {
             (live | 131)
         }
-        56 | 77 | 78 | 189 | 139 => {
+        56 | 77 | 78 | 189 | 139 | 281 => {
             ((live & (131071 ^ al_wrap((1 << (head(tail(ins)) & 63))))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
         57 | 58 | 67 => {
@@ -375,7 +375,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: i64, k: i64, call_arity_m: Val, lc
                     xa_be_x64_lv_body_ud(rem, ((u & 61496) | (63486 | al_wrap((1 << (head(tail(ins)) & 63))))), (k | 69575), call_arity_m, lcall_p)
                 }
             }
-            1 | 2 | 14 | 38 | 56 | 77 | 78 | 189 | 135 | 139 | 143 | 245 | 261 => {
+            1 | 2 | 14 | 38 | 56 | 77 | 78 | 189 | 135 | 139 | 143 | 245 | 261 | 281 => {
                 let db = al_wrap((1 << (head(tail(ins)) & 63)));
                 xa_be_x64_lv_body_ud(rem, ((u & (131071 ^ db)) | al_wrap((1 << (nth(2, ins) & 63)))), (k | db), call_arity_m, lcall_p)
             }
@@ -429,7 +429,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: i64, k: i64, call_arity_m: Val, lc
             29 | 30 => {
                 xa_be_x64_lv_body_ud(rem, (u | (65536 | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63)))))), k, call_arity_m, lcall_p)
             }
-            34 | 35 | 36 | 61 | 62 | 137 | 183 | 138 | 207 => {
+            34 | 35 | 36 | 61 | 62 | 137 | 183 | 138 | 207 | 280 => {
                 xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m, lcall_p)
             }
             141 => {
@@ -444,7 +444,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: i64, k: i64, call_arity_m: Val, lc
             142 | 96 | 98 | 107 | 115 | 122 | 128 | 151 => {
                 xa_be_x64_lv_body_ud(rem, (u | al_wrap((1 << (head(tail(ins)) & 63)))), k, call_arity_m, lcall_p)
             }
-            37 => {
+            37 | 279 => {
                 xa_be_x64_lv_body_ud(rem, (u | (al_wrap((1 << (head(tail(ins)) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))), k, call_arity_m, lcall_p)
             }
             40 | 42 | 44 | 187 | 120 | 148 | 246 | 247 => {
@@ -775,7 +775,7 @@ pub fn xa_be_x64_lv_dead_def_p(ins: Val, live: Val) -> Val {
                 )
             )
         }
-        11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 61 | 62 | 69 | 77 | 137 | 183 | 138 | 207 | 163 | 266 => {
+        11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 61 | 62 | 69 | 77 | 137 | 183 | 138 | 207 | 163 | 266 | 279 | 280 | 281 => {
             let d = nth(1, ins);
             (
                 (!(d == 4)) &&
@@ -1167,10 +1167,10 @@ pub fn xa_be_x64_lv_prepend_rewritten(rev_xs: Val, live: Val, out: Val, out_live
 pub fn xa_be_x64_lv_sc_rw_mask(ins: Val, off: Val) -> Val {
     let op = head(ins);
     match op {
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 263 | 37 | 56 | 77 | 163 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 263 | 37 | 56 | 77 | 163 | 279 | 281 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
-        4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 141 => {
+        4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 141 | 266 | 280 => {
             al_wrap((1 << (nth(1, ins) & 63)))
         }
         71 => {
@@ -1460,7 +1460,7 @@ pub fn xa_be_x64_lv_try_mov_next(ins: Val, op: Val, rem: Val, o0: Val, l0: Val, 
 fn xa_be_x64_lv_prod_dst(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        1 | 2 | 4 | 14 | 15 | 16 | 38 | 40 | 42 | 44 | 56 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 139 | 143 | 148 | 187 | 189 | 245 | 246 | 247 | 261 | 271 | 272 => {
+        1 | 2 | 4 | 14 | 15 | 16 | 38 | 40 | 42 | 44 | 56 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 139 | 143 | 148 | 187 | 189 | 245 | 246 | 247 | 261 | 271 | 272 | 281 => {
             nth(1, ins)
         }
         163 => {
@@ -1568,10 +1568,10 @@ pub fn xa_be_x64_lv_try_mov_next2(ins: Val, op: Val, rem: Val, o0: Val, o1: Val,
 /// Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
 pub fn xa_be_x64_lv_straight_rw_mask(ins: Val) -> Val {
     match head(ins) {
-        1 | 2 | 14 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 263 | 37 | 38 | 56 | 69 | 77 | 78 | 189 | 135 | 139 | 143 | 245 | 261 | 163 => {
+        1 | 2 | 14 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 263 | 37 | 38 | 56 | 69 | 77 | 78 | 189 | 135 | 139 | 143 | 245 | 261 | 163 | 279 | 281 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
-        4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 80 | 84 | 93 | 96 | 98 | 107 | 115 | 122 | 128 | 132 | 137 | 183 | 138 | 207 | 141 | 142 | 151 | 266 | 271 | 272 => {
+        4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 80 | 84 | 93 | 96 | 98 | 107 | 115 | 122 | 128 | 132 | 137 | 183 | 138 | 207 | 141 | 142 | 151 | 266 | 271 | 272 | 280 => {
             al_wrap((1 << (nth(1, ins) & 63)))
         }
         71 | 79 | 81 | 92 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 140 | 171 => {
@@ -2351,7 +2351,7 @@ pub fn xa_be_x64_lv_rw_setcc(ins: Val, rem: Val, o0: Val, out: Val, out_lives: V
 // local
 fn xa_be_x64_lv_mov_ovw_p(o0: Val, o0_op: Val, r: Val) -> Val {
     match o0_op {
-        2 | 14 | 38 | 135 | 143 | 245 | 261 | 40 | 42 | 44 | 120 | 148 | 187 | 246 | 247 | 56 | 69 | 77 | 189 => {
+        2 | 14 | 38 | 135 | 143 | 245 | 261 | 40 | 42 | 44 | 120 | 148 | 187 | 246 | 247 | 56 | 69 | 77 | 189 | 281 => {
             (nth(1, o0) == r)
         }
         145 => {
@@ -2881,11 +2881,7 @@ pub fn xa_be_x64_post_peep_raw_opts(ir: Val, align32_p: Val, single_ret_p: Val) 
         ir
     } else {
         let ir1 = xa_be_x64_pp_raw_loop(ir, xa_be_x64_pp_lbl_tails(ir, HashMap::new()), align32_p, single_ret_p, None);
-        if al_truthy(&(single_ret_p)) {
-            xa_be_x64_pp_ext_pass(ir1)
-        } else {
-            ir1
-        }
+        xa_be_x64_pp_alu32_pass((if al_truthy(&(single_ret_p)) { xa_be_x64_pp_ext_pass(ir1) } else { ir1 }))
     }
 }
 
@@ -2947,15 +2943,15 @@ pub fn xa_be_x64_compact_raw_frame_ex(ir: Val, air_fn: Val, fr: Val, noguard_p: 
             None
         }, true)
     } else {
-        ir0
+        xa_be_x64_pp_alu32_pass(ir0)
     };
     let res = if (ir1.is_none() ||
             al_truthy(&(has_fp_get_p)) ||
-            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
-            al_truthy(&(xa_be_x64_tier2_in_p(air_fn))) ||
             al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
             al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
-            (al_truthy(&(is_rt_fn)) && (!al_truthy(&(raw_ok))))) {
+            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
+            (al_truthy(&(is_rt_fn)) && (!al_truthy(&(raw_ok)))) ||
+            al_truthy(&(xa_be_x64_tier2_in_p(air_fn)))) {
         ir1
     } else {
         {
@@ -3035,7 +3031,7 @@ pub fn xa_be_x64_xs_class(op: Val) -> Val {
             3
         }
         _ => {
-            if (op >= 192) {
+            if ((op >= 192) && (!((op >= 279) && (op <= 281)))) {
                 3
             } else {
                 0
@@ -5976,7 +5972,8 @@ fn xa_be_x64_avx_rewrite_ir(xs: Val, ir_all: Val, prev_lbl_p: Val, blks: Val, nb
 pub fn xa_be_x64_avx2_vec_wrap(pair: Val, air_fn: Val, fr: Val) -> Val {
     let ir = head(pair);
     let cmod = tail(pair);
-    if (!(al_truthy(&(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod))))) {
+    if ((!(al_truthy(&(xa_be_x64_avx_fn_ok_p(ir, air_fn, fr, cmod))))) ||
+        (!(al_truthy(&(xa_be_x64_avx_has_sblk_loop_p(ir, None, 0, None)))))) {
         pair
     } else {
         let ref_m = xa_be_x64_collect_ref_lbls(ir, HashMap::new());

@@ -787,32 +787,77 @@
       (if (or (fx< needle 0) (fx> needle 255) (fx>= a b)) 0
         (count-byte-loop s a b needle 0))))
 
-  ;; 8-byte carry-free SWAR check that every byte in s is printable ASCII [0x20..0x7E].
-  (def- ascii-print-loop ((s str) (i i64) (n i64)) -> bool
+  ;; Single-branch carry-free SWAR non-printable byte detector for [0x20..0x7E] (hi-bit set iff any byte < 0x20 or > 0x7E).
+  (defmacro swar-nonprint-hi (w)
+    `(let ((__w ,w))
+       (u64-or (u64-or __w (u64+ __w 72340172838076673))
+               (u64-not (u64+ __w 6944656592455360608)))))
+
+  ;; Lightweight single-entry 8B+1B SWAR printable-ASCII check for short strings (<48B; untagged i/n, 1 callee-save).
+  (def- ascii-print-short ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx<= (fx+ i 8) n)
-       (let ((w (bytes-u64-at s i)) (hi (u64 9259542123273814144)))
-         (if (and (u64= (u64-and w hi) 0)
-                  (u64= (u64-and (u64+ w 6944656592455360608) hi) hi)
-                  (u64= (u64-and (u64+ w 72340172838076673) hi) 0))
-           (ascii-print-loop s (fx+ i 8) n)
+       (let ((w (bytes-u64-at s i)))
+         (if (u64= (u64-and (swar-nonprint-hi w) (u64 9259542123273814144)) 0)
+           (ascii-print-short s (fx+ i 8) n)
            nil)))
       ((fx>= i n) t)
       (t (let ((c (byte s i)))
-           (and (fx>= c 32) (fx<= c 126) (ascii-print-loop s (fx+ i 1) n))))))
+           (and (fx>= c 32) (fx<= c 126) (ascii-print-short s (fx+ i 1) n))))))
 
+  ;; 2x-unrolled 16B/iter single-branch carry-free SWAR loop for >=48B strings (hoists all 3 SWAR masks out of loop).
+  (def- ascii-print-loop16 ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 16) n)
+       (let ((w0 (bytes-u64-at s i))
+             (w1 (bytes-u64-at s (fx+ i 8)))
+             (hi (u64 9259542123273814144)))
+         (if (u64= (u64-or (u64-and (swar-nonprint-hi w0) hi) (u64-and (swar-nonprint-hi w1) hi)) 0)
+           (ascii-print-loop16 s (fx+ i 16) n)
+           nil)))
+      ((fx<= (fx+ i 8) n)
+       (let ((w (bytes-u64-at s i)))
+         (if (u64= (u64-and (swar-nonprint-hi w) (u64 9259542123273814144)) 0)
+           (ascii-print-loop16 s (fx+ i 8) n)
+           nil)))
+      ((fx>= i n) t)
+      (t (let ((c (byte s i)))
+           (and (fx>= c 32) (fx<= c 126) (ascii-print-loop16 s (fx+ i 1) n))))))
+
+  ;; True when every byte in s is printable ASCII [0x20..0x7E] (zero-overhead 8B SWAR for <48B, 16B SWAR for >=48B).
   (def ascii-all-printable? ((s str)) -> bool
-    (ascii-print-loop s 0 (len s)))
+    (let ((n (len s)))
+      (if (fx< n 48) (ascii-print-short s 0 n) (ascii-print-loop16 s 0 n))))
 
-  ;; --- Clean-room implementation of Paul Hsieh's SuperFastHash (inline unaligned bytes-u16-at) ---
+  ;; --- Clean-room Paul Hsieh SuperFastHash (2x-unrolled 16B/iter untagged u64, reassociated 4-cycle chain) ---
 
-  (def- hsieh-loop ((s str) (p i64) (rem4 i64) (h i64)) -> i64
-    (if (fx<= rem4 0) h
-      (let* ((h1 (fxand (fx+ h (bytes-u16-at s p)) 4294967295))
-             (tmp (fxand (fxxor (fxshl (bytes-u16-at s (fx+ p 2)) 11) h1) 4294967295))
-             (h2 (fxand (fxxor (fxshl h1 16) tmp) 4294967295))
-             (h3 (fxand (fx+ h2 (fxshr h2 11)) 4294967295)))
-        (hsieh-loop s (fx+ p 4) (fx- rem4 1) h3))))
+  ;; Single-evaluation 32-bit Hsieh round mixer computing `((h1 << 16) ^ hi_shl11 ^ h1) & 0xffffffff`.
+  (defmacro hsieh-mix32 (h1 hi-shl11)
+    `(let ((__h1 ,h1))
+       (u64-and (u64-xor (u64-shl __h1 16) (u64-xor ,hi-shl11 __h1)) 4294967295)))
+
+  ;; Carry-m 16B/4B unrolled untagged u64 Hsieh SuperFastHash main loop returning finalized 32-bit state `h`.
+  (def- hsieh-loop-m ((s str) (p i64) (end i64) (m0 i64)) -> i64
+    (let ((m (u64 m0)))
+      (cond
+        ((fx<= (fx+ p 16) end)
+         (let* ((w0 (bytes-u64-at s p))
+                (w1 (bytes-u64-at s (fx+ p 8)))
+                (m1 (hsieh-mix32 (u64+ (u64+ m (u64-and w0 65535)) (u64-shr m 11))
+                                 (u64-and (u64-shr w0 5) 134215680)))
+                (m2 (hsieh-mix32 (u64+ (u64+ m1 (u64-and (u64-shr w0 32) 65535)) (u64-shr m1 11))
+                                 (u64-and (u64-shr w0 37) 134215680)))
+                (m3 (hsieh-mix32 (u64+ (u64+ m2 (u64-and w1 65535)) (u64-shr m2 11))
+                                 (u64-and (u64-shr w1 5) 134215680)))
+                (m4 (hsieh-mix32 (u64+ (u64+ m3 (u64-and (u64-shr w1 32) 65535)) (u64-shr m3 11))
+                                 (u64-and (u64-shr w1 37) 134215680))))
+           (hsieh-loop-m s (fx+ p 16) end (u64->fx m4))))
+        ((fx<= (fx+ p 4) end)
+         (let* ((w (u64 (bytes-u32-at s p)))
+                (m1 (hsieh-mix32 (u64+ (u64+ m (u64-and w 65535)) (u64-shr m 11))
+                                 (u64-and (u64-shr w 5) 134215680))))
+           (hsieh-loop-m s (fx+ p 4) end (u64->fx m1))))
+        (t (u64->fx (u64-and (u64+ m (u64-shr m 11)) 4294967295))))))
 
   ;; Bit-exact Paul Hsieh SuperFastHash (uint32_t) over s[start .. start+n) with overflow-safe bounds checks.
   (def hsieh-hash32 ((s str) (start i64) (n i64)) -> i64
@@ -823,9 +868,13 @@
         ((fx= n 0) 0)
         (t
          (let* ((rem (fxand n 3))
-                (n4 (fxshr n 2))
-                (h0 (hsieh-loop s start n4 (fxand n 4294967295)))
-                (p (fx+ start (fxshl n4 2)))
+                (p (fx+ start (fxand n -4)))
+                (h0 (if (fx<= (fx+ start 4) p)
+                      (let* ((w (u64 (bytes-u32-at s start)))
+                             (m0 (hsieh-mix32 (u64+ (u64 (fxand n 4294967295)) (u64-and w 65535))
+                                              (u64-and (u64-shr w 5) 134215680))))
+                        (hsieh-loop-m s (fx+ start 4) p (u64->fx m0)))
+                      (fxand n 4294967295)))
                 (h1 (cond
                       ((fx= rem 3)
                        (let* ((a (fxand (fx+ h0 (bytes-u16-at s p)) 4294967295))

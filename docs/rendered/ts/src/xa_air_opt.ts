@@ -2123,7 +2123,7 @@ export function xaAirOptDceRevRpoBlks(revRpo: XaAirOptIntList, blocks: readonly 
 export function xaAirOptHKindToFact(k: unknown): unknown {
   if (al_equal(k, "fix")) {
     return "fix";
-  } else if ((!(xaAirKindInfo(k) === null))) {
+  } else if ((al_equal(k, "list") || (!(xaAirKindInfo(k) === null)))) {
     return ["kind", k];
   } else {
     return null;

@@ -2170,7 +2170,7 @@ function xaAirOptDceRevRpoBlks(revRpo, blocks, usesM, blksM, changed) {
 function xaAirOptHKindToFact(k) {
   if (al_equal(k, "fix")) {
     return "fix";
-  } else if ((!(xaAirKindInfo(k) === null))) {
+  } else if ((al_equal(k, "list") || (!(xaAirKindInfo(k) === null)))) {
     return ["kind", k];
   } else {
     return null;

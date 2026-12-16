@@ -1312,14 +1312,36 @@
               (xav-reg-ok-p (nth 3 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid cmovcc operand")))
-    ;; 77: (77 dst src imm32)
-    (77
+    ;; 77, 281: (op dst src imm32)
+    ((77 281)
      (if (and (fx= alen 4)
               (xav-reg-ok-p (nth 1 ins))
               (xav-reg-ok-p (nth 2 ins))
               (xav-i32-ok-p (nth 3 ins)))
        nil
        (cat fn-name "@" (str idx) ": invalid imul-rri operand")))
+    ;; 279: (279 dst src kind0..5)
+    (279
+     (if (and (fx= alen 4)
+              (xav-reg-ok-p (nth 1 ins))
+              (xav-reg-ok-p (nth 2 ins))
+              (fixnump (nth 3 ins))
+              (fx>= (nth 3 ins) 0)
+              (fx<= (nth 3 ins) 5))
+       nil
+       (cat fn-name "@" (str idx) ": invalid alu32-rr operand in op 279")))
+    ;; 280: (280 dst shift1..31 kind0..2)
+    (280
+     (if (and (fx= alen 4)
+              (xav-reg-ok-p (nth 1 ins))
+              (fixnump (nth 2 ins))
+              (fx>= (nth 2 ins) 1)
+              (fx<= (nth 2 ins) 31)
+              (fixnump (nth 3 ins))
+              (fx>= (nth 3 ins) 0)
+              (fx<= (nth 3 ins) 2))
+       nil
+       (cat fn-name "@" (str idx) ": invalid sh32-ri operand in op 280")))
     ;; 108..110,113,123..125,129..131: (op ydst y1 y2); packed FMA231 110/125 also has the 128-bit form
     ;; (op xdst x1 x2 0) that W13-D's v.fma dispatch emits (the trailing 0 selects XMM, xa-gas-packed-fma).
     ((108 109 110 113 123 124 125 129 130 131)

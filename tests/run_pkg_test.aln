@@ -1110,6 +1110,23 @@
             "ALL_TESTS_PASSED" t1)
           t1))))))
 
+;; Build one `--caps try` negative suite for AArch64 and run it under qemu-aarch64 checking `marker`.
+(def run-try-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
+  (if (pkg-fast-p) tally (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found"))
+        tally)
+      (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
+             (t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                   (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "try" "--lib-dir" "lib" "--file"
+                         file "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil
+            marker t1)
+          t1))))))
+
 ;; Build one strict pure suite for wasm32-wasip1 at -O1 and -O2 with extra compiler flags and run under Node WASI.
 (def run-pure-wasm32-opts (repo-dir alien tmp-dir name file extra-flags suffix tag tally) (!io !fs !exec)
   (if (pkg-fast-p) tally
@@ -2422,10 +2439,11 @@
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/simd_batch.aln"
         "--bin" (sh/path-join tmp-dir "simd_batch_core")) nil nil)
     (run-modes repo-dir alien "simd_batch --strict-types --caps none" "tests/simd_batch_test.aln"
-      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED 56" (all-modes))
-    (run-modes repo-dir alien "simd_batch negative domain & calendar rejections" "tests/simd_batch_neg_test.aln"
-      (list "--strict-types" "--caps" "try") "SIMD_BATCH_NEG_OK" (list 'o2))
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED 62" (all-modes))
+    (run-modes repo-dir alien "simd_batch negative domain, calendar & hsieh bounds rejections" "tests/simd_batch_neg_test.aln"
+      (list "--strict-types" "--caps" "try") "SIMD_BATCH_NEG_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "simd_batch" "tests/simd_batch_test.aln")
+    (run-try-a64 repo-dir alien tmp-dir "simd_batch_neg" "tests/simd_batch_neg_test.aln" "SIMD_BATCH_NEG_OK")
     (run-modes repo-dir alien "sketch >= 5M adds/s and < 1 ms size rejections" "tests/sketch_scale_test.aln"
       (list "--strict-types" "--caps" "io") "SKETCH_SCALE_OK" (list 'o2))))
 

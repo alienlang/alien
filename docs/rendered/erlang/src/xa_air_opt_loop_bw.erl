@@ -5487,8 +5487,8 @@ xa_air_opt_lh_loop_safe_p(Bids, Bm) ->
         end
     end.
 
-%% Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
-%% (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+%% Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+%% (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
 % local
 xa_air_opt_lh_op_ok_p(Op, AllowAnd) ->
     case (Op =:= "l.umulh") of
@@ -5509,7 +5509,7 @@ xa_air_opt_lh_op_ok_p(Op, AllowAnd) ->
                                             case (Op =:= "l.xor") of
                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                 _ ->
-                                                    case al_truthy(AllowAnd) of true -> (Op =:= "l.and"); false -> nil end
+                                                    case al_truthy(AllowAnd) of true -> ((Op =:= "l.and") orelse (Op =:= "l.or")); false -> nil end
                                             end
                                     end
                             end
@@ -5522,27 +5522,29 @@ xa_air_opt_lh_op_ok_p(Op, AllowAnd) ->
 xa_air_opt_lh_imm_info(Op, Args, AllowAnd) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
         true -> nil;
-        false ->
-            case ((Op =:= "l.shr") andalso (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-i')) of
-                true -> C = xa_air_v_op_arg1(al_nth(0, Args)),
-                case (is_number(C) andalso (not is_float(C)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C)))) of
-                    true -> al_cons(0, C);
+        false -> case ((Op =:= "l.shr") andalso (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-i')) of
+            true -> C = xa_air_v_op_arg1(al_nth(0, Args)),
+            case (is_number(C) andalso (not is_float(C)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C)))) of
+                true -> al_cons(0, C);
+                false -> nil
+            end;
+            false -> case (al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) andalso
+                (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) andalso
+                (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i')) of
+                true -> C_1 = xa_air_v_op_arg1(al_nth(1, Args)),
+                case (is_number(C_1) andalso
+                    (not is_float(C_1)) andalso
+                    (not al_truthy(xa_air_opt_kb_imm32_p(C_1))) andalso
+                    (not ((Op =:= "l.and") andalso (C_1 =:= 4294967295)))) of
+                    true -> al_cons(1, C_1);
                     false -> nil
                 end;
-                false -> case (al_truthy(xa_air_opt_lh_op_ok_p(Op, AllowAnd)) andalso
-                    (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) andalso
-                    (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i')) of
-                    true -> C_1 = xa_air_v_op_arg1(al_nth(1, Args)),
-                    case (is_number(C_1) andalso (not is_float(C_1)) andalso (not al_truthy(xa_air_opt_kb_imm32_p(C_1)))) of
-                        true -> al_cons(1, C_1);
-                        false -> nil
-                    end;
-                    false -> nil
-                end
+                false -> nil
             end
+        end
     end.
 
-%% Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
+%% Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask).
 % local
 % -spec xa_air_opt_lh_count_insts(list(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_opt_lh_count_insts(Insts, I, N, AllowAnd, CntM, Ks) ->
@@ -5564,8 +5566,8 @@ xa_air_opt_lh_count_insts(Insts, I, N, AllowAnd, CntM, Ks) ->
                         true -> 12;
                         false -> case (Op =:= "l.shr") of
                             true -> 8;
-                            false -> case (Op =:= "l.and") of
-                                true -> 1;
+                            false -> case ((Op =:= "l.and") orelse (Op =:= "l.or")) of
+                                true -> 2;
                                 false -> 4
                             end
                         end

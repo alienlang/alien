@@ -8493,7 +8493,43 @@ function xavAirNegGroup51() {
       0n,
       true,
       [0n, "xfn_avx2_6"],
-      [279n, 0n, 1n],
+      [282n, 0n, 1n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-alu32-kind6",
+      "xfn_a32_1",
+      0n,
+      true,
+      [0n, "xfn_a32_1"],
+      [279n, 0n, 1n, 6n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-sh32-imm0",
+      "xfn_a32_2",
+      0n,
+      true,
+      [0n, "xfn_a32_2"],
+      [280n, 0n, 0n, 0n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-sh32-imm32",
+      "xfn_a32_3",
+      0n,
+      true,
+      [0n, "xfn_a32_3"],
+      [280n, 0n, 32n, 1n],
+      [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-imul32-imm-ovf",
+      "xfn_a32_4",
+      0n,
+      true,
+      [0n, "xfn_a32_4"],
+      [281n, 0n, 1n, 2147483648n],
       [21n]
     ),
     xavAmirNeg(

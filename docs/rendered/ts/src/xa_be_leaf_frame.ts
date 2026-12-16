@@ -986,6 +986,8 @@ export function xaBeX64LeafMirRegs(ins: unknown, lm: unknown, rmask: unknown, wi
       case 139n:
       case 163n:
       case 263n:
+      case 279n:
+      case 281n:
       {
         return xaBeX64LeafRbits(ins, [1n, 2n], rmask, 0n);
       }
@@ -1008,6 +1010,7 @@ export function xaBeX64LeafMirRegs(ins: unknown, lm: unknown, rmask: unknown, wi
       case 207n:
       case 141n:
       case 266n:
+      case 280n:
       {
         return xaBeX64LeafRbits(ins, [1n], rmask, 0n);
       }
@@ -1886,6 +1889,9 @@ export function xaBeLeafPromoStep(ins: unknown, isa: unknown, scratch: unknown):
           case 246n:
           case 247n:
           case 266n:
+          case 279n:
+          case 280n:
+          case 281n:
           {
             if (al_equal(nth(1n, ins), scratch)) {
               return sym("kill");

@@ -221,9 +221,9 @@ func xaBeX64LvStep(_ ins: Any?, _ live: Int64, _ lblToBid: Any?, _ liveInM: Any?
         }
     case 29, 30:
         return live | (65536 | ((1 << cadr(ins)) | (1 << nth(2, ins))))
-    case 34, 35, 36, 61, 62, 137, 183, 138, 207, 141:
+    case 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 280:
         return live | (1 << cadr(ins))
-    case 37:
+    case 37, 279:
         return live | ((1 << cadr(ins)) | (1 << nth(2, ins)))
     case 40, 42, 44, 187, 120, 148, 246, 247:
         return (live & (131071 ^ (1 << cadr(ins)))) | ((1 << nth(2, ins)) | (1 << nth(3, ins)))
@@ -239,7 +239,7 @@ func xaBeX64LvStep(_ ins: Any?, _ live: Int64, _ lblToBid: Any?, _ liveInM: Any?
         return live | 194
     case 243, 244:
         return live | 131
-    case 56, 77, 78, 189, 139:
+    case 56, 77, 78, 189, 139, 281:
         return (live & (131071 ^ (1 << cadr(ins)))) | (1 << nth(2, ins))
     case 57, 58, 67:
         return live | (2 | (1 << cadr(ins)))
@@ -315,7 +315,7 @@ func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Int64, _ k: Int64, _ callArityM: Any?
             } else {
                 return xaBeX64LvBodyUd(rem, (u & 61496) | (63486 | (1 << cadr(ins))), k | 69575, callArityM, lcallP)
             }
-        case 1, 2, 14, 38, 56, 77, 78, 189, 135, 139, 143, 245, 261:
+        case 1, 2, 14, 38, 56, 77, 78, 189, 135, 139, 143, 245, 261, 281:
             let db = 1 << cadr(ins)
             return xaBeX64LvBodyUd(rem, (u & (131071 ^ db)) | (1 << nth(2, ins)), k | db, callArityM, lcallP)
         case 3, 39, 136, 144, 72, 73:
@@ -368,7 +368,7 @@ func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Int64, _ k: Int64, _ callArityM: Any?
                 callArityM,
                 lcallP
             )
-        case 34, 35, 36, 61, 62, 137, 183, 138, 207:
+        case 34, 35, 36, 61, 62, 137, 183, 138, 207, 280:
             return xaBeX64LvBodyUd(rem, u | (1 << cadr(ins)), k, callArityM, lcallP)
         case 141:
             let d = cadr(ins)
@@ -380,7 +380,7 @@ func xaBeX64LvBodyUd(_ revBody: Any?, _ u: Int64, _ k: Int64, _ callArityM: Any?
             }
         case 142, 96, 98, 107, 115, 122, 128, 151:
             return xaBeX64LvBodyUd(rem, u | (1 << cadr(ins)), k, callArityM, lcallP)
-        case 37:
+        case 37, 279:
             return xaBeX64LvBodyUd(rem, u | ((1 << cadr(ins)) | (1 << nth(2, ins))), k, callArityM, lcallP)
         case 40, 42, 44, 187, 120, 148, 246, 247:
             let db = 1 << cadr(ins)
@@ -757,7 +757,7 @@ func xaBeX64LvDeadDefP(_ ins: Any?, _ live: Any?) -> Any? {
             !(d == 4) &&
             !(d == 5) &&
             (live & (1 << d)) == 0)
-    case 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 69, 77, 137, 183, 138, 207, 163, 266:
+    case 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 69, 77, 137, 183, 138, 207, 163, 266, 279, 280, 281:
         let d = nth(1, ins)
         return (!(d == 4) && !(d == 5) && (live & (1 << d)) == 0 && (live & 65536) == 0)
     default:
@@ -1105,9 +1105,9 @@ func xaBeX64LvPrependRewritten(_ revXs: Any?, _ live: Any?, _ out: Any?, _ outLi
 func xaBeX64LvScRwMask(_ ins: Any?, _ off: Any?) -> Any? {
     let op = ins.0
     switch op {
-    case 1, 22, 23, 24, 25, 26, 27, 28, 263, 37, 56, 77, 163:
+    case 1, 22, 23, 24, 25, 26, 27, 28, 263, 37, 56, 77, 163, 279, 281:
         return (1 << nth(1, ins)) | (1 << nth(2, ins))
-    case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 141:
+    case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 141, 266, 280:
         return 1 << nth(1, ins)
     case 71:
         return 1 << nth(2, ins)
@@ -1338,7 +1338,7 @@ func xaBeX64LvTryMovNext(_ ins: Any?, _ op: Any?, _ rem: Any?, _ o0: Any?, _ l0:
 private func xaBeX64LvProdDst(_ ins: Any?) -> Any? {
     let op = ins.0
     switch op {
-    case 1, 2, 4, 14, 15, 16, 38, 40, 42, 44, 56, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 139, 143, 148, 187, 189, 245, 246, 247, 261, 271, 272:
+    case 1, 2, 4, 14, 15, 16, 38, 40, 42, 44, 56, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 139, 143, 148, 187, 189, 245, 246, 247, 261, 271, 272, 281:
         return nth(1, ins)
     case 163:
         if nth(1, ins) == nth(2, ins) {
@@ -1445,9 +1445,9 @@ func xaBeX64LvTryMovNext2(_ ins: Any?, _ op: Any?, _ rem: Any?, _ o0: Any?, _ o1
 /// Return the 16-bit GPR read/write mask for a straight-line instruction with no implicit GPRs, or -1 otherwise.
 func xaBeX64LvStraightRwMask(_ ins: Any?) -> Any? {
     switch ins.0 {
-    case 1, 2, 14, 22, 23, 24, 25, 26, 27, 28, 263, 37, 38, 56, 69, 77, 78, 189, 135, 139, 143, 245, 261, 163:
+    case 1, 2, 14, 22, 23, 24, 25, 26, 27, 28, 263, 37, 38, 56, 69, 77, 78, 189, 135, 139, 143, 245, 261, 163, 279, 281:
         return (1 << nth(1, ins)) | (1 << nth(2, ins))
-    case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 80, 84, 93, 96, 98, 107, 115, 122, 128, 132, 137, 183, 138, 207, 141, 142, 151, 266, 271, 272:
+    case 4, 10, 11, 12, 13, 15, 16, 31, 32, 33, 34, 35, 36, 61, 62, 70, 80, 84, 93, 96, 98, 107, 115, 122, 128, 132, 137, 183, 138, 207, 141, 142, 151, 266, 271, 272, 280:
         return 1 << nth(1, ins)
     case 71, 79, 81, 92, 95, 97, 106, 111, 114, 121, 126, 127, 134, 140, 171:
         return 1 << nth(2, ins)
@@ -2239,7 +2239,7 @@ func xaBeX64LvRwSetcc(_ ins: Any?, _ rem: Any?, _ o0: Any?, _ out: Any?, _ outLi
 /// True when `o0` unconditionally overwrites `r` after reading it (so `mov r, s` can substitute `s` even if `r` is live).
 private func xaBeX64LvMovOvwP(_ o0: Any?, _ o0Op: Any?, _ r: Any?) -> Any? {
     switch o0Op {
-    case 2, 14, 38, 135, 143, 245, 261, 40, 42, 44, 120, 148, 187, 246, 247, 56, 69, 77, 189:
+    case 2, 14, 38, 135, 143, 245, 261, 40, 42, 44, 120, 148, 187, 246, 247, 56, 69, 77, 189, 281:
         return nth(1, o0) == r
     case 145:
         return nth(2, o0) == r
@@ -2736,11 +2736,7 @@ func xaBeX64PostPeepRawOpts(_ ir: Any?, _ align32P: Any?, _ singleRetP: Any?) ->
         return ir
     } else {
         let ir1 = xaBeX64PpRawLoop(ir, xaBeX64PpLblTails(ir, [:]), align32P, singleRetP, nil)
-        if singleRetP != nil {
-            return xaBeX64PpExtPass(ir1)
-        } else {
-            return ir1
-        }
+        return xaBeX64PpAlu32Pass((singleRetP != nil ? xaBeX64PpExtPass(ir1) : ir1))
     }
 }
 
@@ -2794,17 +2790,17 @@ func xaBeX64CompactRawFrameEx(_ ir: Any?, _ airFn: Any?, _ fr: Any?, _ noguardP:
                 true
             )
         } else {
-            return ir0
+            return xaBeX64PpAlu32Pass(ir0)
         }
     }())
     let res = ({
         if (ir1 == nil ||
             hasFpGetP != nil ||
-            xaBeX64FrTier2OutBytes(fr) > 0 ||
-            xaBeX64Tier2InP(airFn) != nil ||
             xaBeX64FrCountedP(fr) != nil ||
             xaBeX64FrFramelessP(fr) != nil ||
-            (isRtFn != nil && !(rawOk != nil))) {
+            xaBeX64FrTier2OutBytes(fr) > 0 ||
+            (isRtFn != nil && !(rawOk != nil)) ||
+            xaBeX64Tier2InP(airFn) != nil) {
             return ir1
         } else {
             let sc = xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, [:]), nil, nil, nil, nil, 0)
@@ -2871,7 +2867,7 @@ func xaBeX64XsClass(_ op: Any?) -> Any? {
     case 81, 82, 83, 84, 85, 97, 98, 99, 100, 101, 102, 106, 107, 108, 109, 110, 111, 112, 113, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 151, 153, 154, 155, 156, 157, 158, 159, 160, 164, 165, 166, 167, 169, 170, 171, 172, 173, 174, 175, 176, 179, 181:
         return 3
     default:
-        if op >= 192 {
+        if (op >= 192 && !(op >= 279 && op <= 281)) {
             return 3
         } else {
             return 0
@@ -5813,7 +5809,8 @@ private func xaBeX64AvxRewriteIr(_ xs: Any?, _ irAll: Any?, _ prevLblP: Any?, _ 
 func xaBeX64Avx2VecWrap(_ pair: Any?, _ airFn: Any?, _ fr: Any?) -> Any? {
     let ir = pair.0
     let cmod = pair.1
-    if !((xaBeX64AvxFnOkP(ir, airFn, fr, cmod)) != nil) {
+    if (!((xaBeX64AvxFnOkP(ir, airFn, fr, cmod)) != nil) ||
+        !((xaBeX64AvxHasSblkLoopP(ir, nil, 0, nil)) != nil)) {
         return pair
     } else {
         let refM = xaBeX64CollectRefLbls(ir, [:])

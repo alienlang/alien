@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 227 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -378,6 +378,13 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -575,6 +582,7 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
 [[nodiscard]] AlVal xa_gas_packed_fma(auto pfx, auto ins);
 [[nodiscard]] AlVal xa_gas_fpx(auto op, auto ins);
 [[nodiscard]] std::string xa_gas_alu_line(std::string pfx, std::string lhs, std::string rhs);
+[[nodiscard]] std::string xa_gas_alu32(int64_t op, auto ins);
 
 /// Concatenate three strings using Stage-0-safe fixed-arity cat.
 [[nodiscard]] std::string xa_cat3(std::string s1, std::string s2, std::string s3) {
@@ -712,11 +720,11 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
   }
 }
 
-/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/alu32/ascii/align/SSE add) to dense integer opcode IDs.
 [[nodiscard]] int64_t xa_op_id_a(std::string op) {
   return xa_op_id_str(
     op,
-    "|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|"
+    "|add-ri:11|add32-ri:266|add-rr:23|alu32-rr:279|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|"
   );
 }
 
@@ -761,7 +769,7 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
 [[nodiscard]] int64_t xa_op_id_s(std::string op) {
   return xa_op_id_str(
     op,
-    "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|"
+    "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|sh32-ri:280|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|"
   );
 }
 
@@ -844,10 +852,14 @@ using XaIrStrSet = std::unordered_map<std::string, bool>;
         }
         case int64_t{105}:
         {
-          return xa_op_id_str(
-            al_narrow<std::string>(op),
-            "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|"
-          );
+          if (al_equal(op, "imul-rri32")) {
+            return int64_t{281};
+          } else {
+            return xa_op_id_str(
+              al_narrow<std::string>(op),
+              "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|"
+            );
+          }
         }
         case int64_t{106}:
         {
@@ -2922,6 +2934,9 @@ template <typename A = AlVal>
       case int64_t{247}:
       case int64_t{261}:
       case int64_t{266}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         return al_nth(int64_t{1}, x);
       }
@@ -3277,6 +3292,9 @@ template <typename A = AlVal>
       case int64_t{266}:
       case int64_t{271}:
       case int64_t{272}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         return (al_nth(int64_t{1}, ins) == reg);
       }
@@ -3319,6 +3337,9 @@ template <typename A = AlVal>
         case int64_t{59}:
         case int64_t{163}:
         case int64_t{266}:
+        case int64_t{279}:
+        case int64_t{280}:
+        case int64_t{281}:
         {
           return true;
         }
@@ -4573,6 +4594,8 @@ template <typename A = AlVal>
       case int64_t{139}:
       case int64_t{163}:
       case int64_t{263}:
+      case int64_t{279}:
+      case int64_t{281}:
       {
         return sexp(int64_t{1}, int64_t{2});
       }
@@ -4621,6 +4644,7 @@ template <typename A = AlVal>
       case int64_t{266}:
       case int64_t{271}:
       case int64_t{272}:
+      case int64_t{280}:
       {
         return sexp(int64_t{1});
       }
@@ -5251,6 +5275,7 @@ template <typename A = AlVal>
         case int64_t{138}:
         case int64_t{207}:
         case int64_t{266}:
+        case int64_t{280}:
         {
           if (al_eq(al_head(al_tail(ins)), int64_t{5}) || (!al_is_null(al_at_c<5>(st)))) {
             return xa_gcd_fwd_gen(xs, i, gen, kill, evs, st);
@@ -5276,6 +5301,8 @@ template <typename A = AlVal>
         case int64_t{139}:
         case int64_t{163}:
         case int64_t{263}:
+        case int64_t{279}:
+        case int64_t{281}:
         {
           if (al_eq(al_head(al_tail(ins)), int64_t{5}) ||
             al_eq(al_head(al_tail(al_tail(ins))), int64_t{5}) ||
@@ -7817,6 +7844,8 @@ template <typename A = AlVal>
     return xa_gas_inst_low(op, ins);
   } else if (op < int64_t{120}) {
     return xa_gas_inst_mid(op, ins);
+  } else if ((op >= int64_t{279}) && (op <= int64_t{281})) {
+    return xa_gas_alu32(op, ins);
   } else if (((op >= int64_t{249}) && (op <= int64_t{260})) ||
     (op == int64_t{264}) ||
     (op == int64_t{265}) ||
@@ -8150,6 +8179,217 @@ template <typename A = AlVal>
     return al_cons(xa_pk2_u32(int64_t{129}, mrm, xa_chk_i32(imm, "add32-ri")), acc);
   } else {
     return al_cons(xa_pk3_u32(int64_t{65}, int64_t{129}, mrm, xa_chk_i32(imm, "add32-ri")), acc);
+  }
+}
+
+/// Size, raw x86-64 encoding, and Intel-syntax GAS rendering for 32-bit zero-extending ALU opcodes 279..281:
+///   279 (alu32-rr d s k): 0=add 1=sub 2=or 3=and 4=xor 5=imul (32-bit r32, r32)
+///   280 (sh32-ri d imm k): 0=shl 1=shr 2=sar (32-bit r32, imm in 1..31)
+///   281 (imul-rri32 d s imm32): 3-operand 32-bit imul r32, r32, imm8/imm32
+[[nodiscard]] int64_t xa_alu32_size(int64_t op, auto ins) {
+  const auto d = al_nth(int64_t{1}, ins);
+  const auto s = al_nth(int64_t{2}, ins);
+  if (op == int64_t{279}) {
+    return al_fx_add(((al_nth(int64_t{3}, ins) == int64_t{5}) ? int64_t{3} : int64_t{2}), (((d >= int64_t{8}) || (s >= int64_t{8})) ? int64_t{1} : int64_t{0}));
+  } else if (op == int64_t{280}) {
+    return al_fx_add(((s == int64_t{1}) ? int64_t{2} : int64_t{3}), xa_reg_hi(d));
+  } else {
+    return al_fx_add((xa_i8_fits(al_nth(int64_t{3}, ins)) ? int64_t{3} : int64_t{6}), (((d >= int64_t{8}) || (s >= int64_t{8})) ? int64_t{1} : int64_t{0}));
+  }
+}
+
+/// Encode x86-64 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`).
+[[nodiscard]] AlVal xa_enc_alu32_raw(int64_t op, auto ins, auto acc) {
+  const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "alu32");
+  if (op == int64_t{279}) {
+    const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "alu32-rr");
+    const auto k = al_nth(int64_t{3}, ins);
+    if (!(al_is_int(k) && (!al_is_f64(k)) && (k >= int64_t{0}) && (k <= int64_t{5}))) {
+      throw std::runtime_error(al_str(al_cat("alu32-rr: invalid kind ", al_str(k))));
+    } else if (k == int64_t{5}) {
+      const auto rex = xa_rex(int64_t{0}, xa_reg_hi(d), int64_t{0}, xa_reg_hi(s));
+      const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s));
+      if (rex == int64_t{64}) {
+        return al_cons(xa_pk3(int64_t{15}, int64_t{175}, mrm), acc);
+      } else {
+        return al_cons(xa_pk4(rex, int64_t{15}, int64_t{175}, mrm), acc);
+      }
+    } else {
+      const auto opc = [&]() -> AlVal {
+        const auto xar_case_k = k;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{0}:
+            {
+              return int64_t{1};
+            }
+            case int64_t{1}:
+            {
+              return int64_t{41};
+            }
+            case int64_t{2}:
+            {
+              return int64_t{9};
+            }
+            case int64_t{3}:
+            {
+              return int64_t{33};
+            }
+            default: break;
+          }
+        }
+        return int64_t{49};
+      }();
+      const auto rex = xa_rex(int64_t{0}, xa_reg_hi(s), int64_t{0}, xa_reg_hi(d));
+      const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(s), xa_reg_lo(d));
+      if (rex == int64_t{64}) {
+        return al_cons(xa_pk2(opc, mrm), acc);
+      } else {
+        return al_cons(xa_pk3(rex, opc, mrm), acc);
+      }
+    }
+  } else if (op == int64_t{280}) {
+    const auto imm = al_nth(int64_t{2}, ins);
+    const auto k = al_nth(int64_t{3}, ins);
+    if (!(al_is_int(imm) &&
+      (!al_is_f64(imm)) &&
+      (imm >= int64_t{1}) &&
+      (imm <= int64_t{31}) &&
+      al_is_int(k) &&
+      (!al_is_f64(k)) &&
+      (k >= int64_t{0}) &&
+      (k <= int64_t{2}))) {
+      throw std::runtime_error(al_str(al_cat("sh32-ri: invalid shift/kind ", al_str(imm), "/", al_str(k))));
+    } else {
+      const auto ext = [&]() -> AlVal {
+        const auto xar_case_k = k;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{0}:
+            {
+              return int64_t{4};
+            }
+            case int64_t{1}:
+            {
+              return int64_t{5};
+            }
+            default: break;
+          }
+        }
+        return int64_t{7};
+      }();
+      const auto hi = xa_reg_hi(d);
+      const auto mrm = xa_modrm(int64_t{3}, ext, xa_reg_lo(d));
+      if (imm == int64_t{1}) {
+        if (hi == int64_t{0}) {
+          return al_cons(xa_pk2(int64_t{209}, mrm), acc);
+        } else {
+          return al_cons(xa_pk3(int64_t{65}, int64_t{209}, mrm), acc);
+        }
+      } else if (hi == int64_t{0}) {
+        return al_cons(xa_pk3(int64_t{193}, mrm, imm), acc);
+      } else {
+        return al_cons(xa_pk4(int64_t{65}, int64_t{193}, mrm, imm), acc);
+      }
+    }
+  } else {
+    const auto s = xa_chk_reg16(al_nth(int64_t{2}, ins), "imul-rri32");
+    const auto imm = xa_chk_i32(al_nth(int64_t{3}, ins), "imul-rri32");
+    const auto rex = xa_rex(int64_t{0}, xa_reg_hi(d), int64_t{0}, xa_reg_hi(s));
+    const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(d), xa_reg_lo(s));
+    if (xa_i8_fits(imm)) {
+      if (rex == int64_t{64}) {
+        return al_cons(xa_pk3(int64_t{107}, mrm, imm), acc);
+      } else {
+        return al_cons(xa_pk4(rex, int64_t{107}, mrm, imm), acc);
+      }
+    } else if (rex == int64_t{64}) {
+      return al_cons(xa_pk2_u32(int64_t{105}, mrm, imm), acc);
+    } else {
+      return al_cons(xa_pk3_u32(rex, int64_t{105}, mrm, imm), acc);
+    }
+  }
+}
+
+/// Render GAS Intel-syntax assembly for 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`).
+[[nodiscard]] std::string xa_gas_alu32(int64_t op, auto ins) {
+  const auto dn = xa_reg32_name(al_nth(int64_t{1}, ins));
+  if (op == int64_t{279}) {
+    return xa_cat5(
+      [&]() -> AlVal {
+        const auto xar_case_k = al_nth(int64_t{3}, ins);
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{0}:
+            {
+              return "  add ";
+            }
+            case int64_t{1}:
+            {
+              return "  sub ";
+            }
+            case int64_t{2}:
+            {
+              return "  or ";
+            }
+            case int64_t{3}:
+            {
+              return "  and ";
+            }
+            case int64_t{4}:
+            {
+              return "  xor ";
+            }
+            case int64_t{5}:
+            {
+              return "  imul ";
+            }
+            default: break;
+          }
+        }
+        throw std::runtime_error(al_str(al_cat("alu32-rr: invalid kind ", al_str(al_nth(int64_t{3}, ins)))));
+      }(),
+      dn,
+      ", ",
+      xa_reg32_name(al_nth(int64_t{2}, ins)),
+      "\n"
+    );
+  } else if (op == int64_t{280}) {
+    return xa_cat5(
+      [&]() -> AlVal {
+        const auto xar_case_k = al_nth(int64_t{3}, ins);
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{0}:
+            {
+              return "  shl ";
+            }
+            case int64_t{1}:
+            {
+              return "  shr ";
+            }
+            case int64_t{2}:
+            {
+              return "  sar ";
+            }
+            default: break;
+          }
+        }
+        throw std::runtime_error(al_str(al_cat("sh32-ri: invalid kind ", al_str(al_nth(int64_t{3}, ins)))));
+      }(),
+      dn,
+      ", ",
+      al_str(al_nth(int64_t{2}, ins)),
+      "\n"
+    );
+  } else {
+    return xa_cat5(
+      "  imul ",
+      dn,
+      ", ",
+      xa_cat3(xa_reg32_name(al_nth(int64_t{2}, ins)), ", ", al_str(al_nth(int64_t{3}, ins))),
+      "\n"
+    );
   }
 }
 

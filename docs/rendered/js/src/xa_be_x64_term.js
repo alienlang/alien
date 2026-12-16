@@ -3781,8 +3781,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 278n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..278 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 281n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..281 at #" + al_str(idx)), errs);
     } else if (((op === 191n) || (op === 267n))) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -4410,6 +4410,49 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
         return cons(("invalid AVX2 int operand at #" + al_str(idx)), errs);
       }
     }
+    case 279n:
+    {
+      if (((xaListLen(ins) === 4n) &&
+        al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
+        al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
+        numberp(nth(3n, ins)) &&
+        (!(f64p(nth(3n, ins)))) &&
+        (nth(3n, ins) >= 0n) &&
+        (nth(3n, ins) <= 5n))) {
+        return errs;
+      } else {
+        return cons(("invalid alu32-rr operand at #" + al_str(idx)), errs);
+      }
+    }
+    case 280n:
+    {
+      if (((xaListLen(ins) === 4n) &&
+        al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
+        numberp(nth(2n, ins)) &&
+        (!(f64p(nth(2n, ins)))) &&
+        (nth(2n, ins) >= 1n) &&
+        (nth(2n, ins) <= 31n) &&
+        numberp(nth(3n, ins)) &&
+        (!(f64p(nth(3n, ins)))) &&
+        (nth(3n, ins) >= 0n) &&
+        (nth(3n, ins) <= 2n))) {
+        return errs;
+      } else {
+        return cons(("invalid sh32-ri operand at #" + al_str(idx)), errs);
+      }
+    }
+    case 281n:
+    {
+      if (((xaListLen(ins) === 4n) &&
+        al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
+        al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
+        numberp(nth(3n, ins)) &&
+        al_truthy(xaBeX64I32Fits(nth(3n, ins))))) {
+        return errs;
+      } else {
+        return cons(("invalid imul-rri32 operand at #" + al_str(idx)), errs);
+      }
+    }
     case 112n:
     {
       if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
@@ -4817,6 +4860,10 @@ function xaBeX64UpDeadRbpStP(off, xs, fuel) {
         case 183n:
         case 189n:
         case 207n:
+        case 266n:
+        case 279n:
+        case 280n:
+        case 281n:
         {
           return (al_bool((!(nth(1n, x) === 4n))) && al_bool((!(nth(1n, x) === 5n))));
         }
@@ -4976,6 +5023,10 @@ function xaBeX64UpSafeDef(ins, op) {
     case 207n:
     case 245n:
     case 261n:
+    case 266n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       const d = nth(1n, ins);
       if ((d === 5n)) {

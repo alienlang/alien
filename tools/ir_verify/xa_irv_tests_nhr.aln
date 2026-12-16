@@ -506,18 +506,27 @@
         (xav-pol-nhr-lane-dump "xfn_s1n100" '((95 11 5 -36) (34 11 32) (36 11 32))) (cat "xfn_s1n100@9: " u))
       (list "s1-neg-nhr-lane-label-after-shl" t
         (xav-pol-nhr-lane-dump "xfn_s1n101" '((2 11 5 -36) (34 11 32) (0 98) (36 11 32))) (cat "xfn_s1n101@9: " u))
-      ;; S1-N102 / S1-N103: jo after the sar (a multi-bit shift leaves OF undefined, so it rewrites no flag for good)
-      ;; and cmovo right after the shl
+      ;; S1-N102 / S1-N103: jo after the sar (a multi-bit shift leaves OF undefined, now caught directly by standard MIR)
+      ;; and cmovo right after the shl, plus jb/cmovb/jcc-before-cmp twins exercising the NHR lane R4 guard with CF
       (list "s1-neg-nhr-lane-jo-after-sar" t
         (xav-pol-nhr-lane-dump "xfn_s1n102" '((2 11 5 -36) (34 11 32) (36 11 32) (5 "o" 99) (0 99)))
-        (cat "xfn_s1n102@9: " u))
+        "xfn_s1n102@12: condition code 'o' reads undefined flag after partial flag writer")
+      (list "s1-neg-nhr-lane-jb-after-sar" t
+        (xav-pol-nhr-lane-dump "xfn_s1n102b" '((2 11 5 -36) (34 11 32) (36 11 32) (5 "b" 99) (0 99)))
+        (cat "xfn_s1n102b@9: " u))
       (list "s1-neg-nhr-lane-cmov-after-shl" t
         (xav-pol-nhr-lane-dump "xfn_s1n103" '((2 11 5 -36) (34 11 32) (76 "o" 0 11) (36 11 32)))
-        (cat "xfn_s1n103@9: " u))
-      ;; S1-N104 / S1-N105: jo, and adc, between the shl and the cmp that would rewrite the flags
+        "xfn_s1n103@11: condition code 'o' reads undefined flag after partial flag writer")
+      (list "s1-neg-nhr-lane-cmovb-after-shl" t
+        (xav-pol-nhr-lane-dump "xfn_s1n103b" '((2 11 5 -36) (34 11 32) (76 "b" 0 11) (36 11 32)))
+        (cat "xfn_s1n103b@9: " u))
+      ;; S1-N104 / S1-N105: jo/jb, and adc, between the shl and the cmp that would rewrite the flags
       (list "s1-neg-nhr-lane-jcc-before-cmp" t
         (xav-pol-nhr-lane-dump "xfn_s1n104" '((2 11 5 -36) (34 11 32) (5 "o" 99) (10 11 0) (0 99) (36 11 32)))
-        (cat "xfn_s1n104@9: " u))
+        "xfn_s1n104@11: condition code 'o' reads undefined flag after partial flag writer")
+      (list "s1-neg-nhr-lane-jb-before-cmp" t
+        (xav-pol-nhr-lane-dump "xfn_s1n104b" '((2 11 5 -36) (34 11 32) (5 "b" 99) (10 11 0) (0 99) (36 11 32)))
+        (cat "xfn_s1n104b@9: " u))
       (list "s1-neg-nhr-lane-adc-before-cmp" t
         (xav-pol-nhr-lane-dump "xfn_s1n105" '((2 11 5 -36) (34 11 32) (29 0 0) (10 11 0) (36 11 32)))
         (cat "xfn_s1n105@9: " u)))))
@@ -556,7 +565,40 @@
     (list "s1-pos-nhr-lane-u8" t (xav-pol-nhr-lane-dump "xfn_s1p22" '((2 11 5 -33) (34 11 56) (35 11 56))))
     ;; S1-P23: the i32 lane with a copy and a cmp (which rewrites the flags) between the shl and the sar
     (list "s1-pos-nhr-lane-cmp-rewrites-flags" t
-      (xav-pol-nhr-lane-dump "xfn_s1p23" '((2 11 5 -36) (34 11 32) (1 9 11) (10 9 0) (36 11 32))))))
+      (xav-pol-nhr-lane-dump "xfn_s1p23" '((2 11 5 -36) (34 11 32) (1 9 11) (10 9 0) (36 11 32))))
+    ;; Wave H-4: valid flag consumers after partial flag writers (ZF after sh32/bsf/bsr/tzcnt/cmp+bt, CF after tzcnt+bt overwrite, OF after imul32/ror1)
+    (list "h4-pos-bt-sh32-je" nil
+      (xav-pol-dump "xfn_h4p1" 0 '((0 "xfn_h4p1") (4 0 8) (263 7 6) (280 0 2 0) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-bt-imul32-jo" nil
+      (xav-pol-dump "xfn_h4p2" 0 '((0 "xfn_h4p2") (263 7 6) (281 0 7 3) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-imul-bsf-cmove" nil
+      (xav-pol-dump "xfn_h4p3" 0 '((0 "xfn_h4p3") (37 1 2) (4 11 64) (78 7 7) (76 "e" 7 11) (1 0 7) (21))))
+    (list "h4-pos-imul-bsr-cmovne" nil
+      (xav-pol-dump "xfn_h4p4" 0 '((0 "xfn_h4p4") (77 1 2 3) (4 11 64) (139 7 7) (76 "ne" 7 11) (1 0 7) (21))))
+    (list "h4-pos-imul-tzcnt-cmove" nil
+      (xav-pol-dump "xfn_h4p5" 0 '((0 "xfn_h4p5") (37 1 2) (4 11 64) (189 7 6) (76 "e" 7 11) (1 0 7) (21))))
+    (list "h4-pos-shl64-ror1-jo" nil
+      (xav-pol-dump "xfn_h4p6" 0 '((0 "xfn_h4p6") (4 0 8) (34 0 2) (183 0 1) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-cmp-bt-je" nil
+      (xav-pol-dump "xfn_h4p7" 0 '((0 "xfn_h4p7") (22 7 6) (263 7 6) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-cmp-ror0-je" nil
+      (xav-pol-dump "xfn_h4p8" 0 '((0 "xfn_h4p8") (22 7 6) (183 0 0) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-tzcnt-bt-adc" nil
+      (xav-pol-dump "xfn_h4p9" 0 '((0 "xfn_h4p9") (4 0 8) (4 1 8) (189 7 6) (263 7 6) (29 0 1) (4 0 7) (21))))
+    (list "h4-pos-imul-rdrand-je" nil
+      (xav-pol-dump "xfn_h4p10" 0 '((0 "xfn_h4p10") (37 1 2) (235 0) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-idiv-rdseed-jb" nil
+      (xav-pol-dump "xfn_h4p11" 0 '((0 "xfn_h4p11") (4 0 16) (4 2 0) (4 7 8) (66 7) (236 0) (5 "b" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-cmp-cl0-shl-jo" nil
+      (xav-pol-dump "xfn_h4p12" 0 '((0 "xfn_h4p12") (22 7 6) (4 1 0) (57 0) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-imul-cl1-shl-jo" nil
+      (xav-pol-dump "xfn_h4p13" 0 '((0 "xfn_h4p13") (4 0 8) (34 0 2) (4 1 1) (57 0) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-fxguard-cl1-shl-jo" nil
+      (xav-pol-dump "xfn_h4p14" 0
+        '((0 "xfn_h4p14") (4 1 1) (13 7 7) (5 "ne" ".Lb") (4 0 8) (34 0 2) (57 0) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))
+    (list "h4-pos-diamond-cl1-65-shl-jo" nil
+      (xav-pol-dump "xfn_h4p15" 0
+        '((0 "xfn_h4p15") (22 7 6) (5 "e" ".La") (4 1 1) (7 ".Lj") (0 ".La") (4 1 65) (0 ".Lj") (4 0 8) (34 0 2) (57 0) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21))))))
 
 ;; Neon-Rev R189 scope seals: a framed `0x5A5A5A__` push-i binds r12/r13 to its frame only in a mir-nhr function (a
 ;; header elsewhere, or an invalid sentinel, is refused, never a slot count), and EVERY function may load only stack
@@ -1884,7 +1926,8 @@
 ;; (body read, GC-scanned slot, mid-body reload, tail-call reload, overlapping 32-bit load, transitive callee read,
 ;; unpaired pop), and jump-table `rax` return leaks in `xav-amir-tsv-save-p`.
 (def- xav-pol-neg-cs-jtbl-nilm-cases () -> list
-  (list
+  (append
+    (list
     (list "r203-neg-call-passes-r12-in-r15-clean-low12" nil
       (xav-pol-fns-dump
         '(("xfn_adrn5_sink" 0 32 t ((0 "xfn_adrn5_sink") (1 0 15) (21)))
@@ -2003,4 +2046,55 @@
              (3 5 -16 3) (3 5 -24 14) (3 5 -32 15) (3 5 -40 12) (3 5 -48 13)
              (14 15 7 -1) (9 "xfn_csn7_cal")
              (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (2 12 5 -40) (2 13 5 -48) (1 4 5) (19 5) (21)))))
-      "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal")))
+      "xfn_csn7_drv@11: address-derived or raw allocation pointer in r15 passed to xfn_csn7_cal"))
+    (xav-pol-neg-h4-flag-cases)))
+
+;; Wave H-4 negative MIR fixtures pinning mixed-opcode undefined-flag reads across bt-rr, imul, sh32, shifts, bsf/bsr, ror, and idiv.
+(def- xav-pol-neg-h4-flag-cases () -> list
+  (list
+    (list "h4-neg-bt-sh0-je" nil
+      (xav-pol-dump "xfn_h4n1" 0 '((0 "xfn_h4n1") (4 0 8) (263 7 6) (34 0 0) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n1@4: condition code 'e' reads non-CF flag after bt-rr (op 263)")
+    (list "h4-neg-imul32-sh0-je" nil
+      (xav-pol-dump "xfn_h4n2" 0 '((0 "xfn_h4n2") (281 0 7 3) (34 0 0) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n2@3: condition code 'e' reads undefined flag after partial flag writer")
+    (list "h4-neg-imul32-je" nil
+      (xav-pol-dump "xfn_h4n3" 0 '((0 "xfn_h4n3") (281 0 7 3) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n3@2: condition code 'e' reads undefined flag after partial flag writer")
+    (list "h4-neg-sh32-jo" nil
+      (xav-pol-dump "xfn_h4n4" 0 '((0 "xfn_h4n4") (4 0 8) (280 0 2 0) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n4@3: condition code 'o' reads undefined flag after partial flag writer")
+    (list "h4-neg-shl64-jo" nil
+      (xav-pol-dump "xfn_h4n5" 0 '((0 "xfn_h4n5") (4 0 8) (34 0 2) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n5@3: condition code 'o' reads undefined flag after partial flag writer")
+    (list "h4-neg-bsf-js" nil
+      (xav-pol-dump "xfn_h4n6" 0 '((0 "xfn_h4n6") (78 7 7) (5 "s" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n6@2: condition code 's' reads undefined flag after partial flag writer")
+    (list "h4-neg-bsf-jb" nil
+      (xav-pol-dump "xfn_h4n7" 0 '((0 "xfn_h4n7") (78 7 7) (5 "b" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n7@2: condition code 'b' reads undefined flag after partial flag writer")
+    (list "h4-neg-bsr-adc" nil
+      (xav-pol-dump "xfn_h4n8" 0 '((0 "xfn_h4n8") (4 0 8) (4 1 8) (139 7 7) (29 0 1) (4 0 7) (21)))
+      "xfn_h4n8@4: opcode adc reads undefined CF after partial flag writer")
+    (list "h4-neg-bsf-ja" nil
+      (xav-pol-dump "xfn_h4n9" 0 '((0 "xfn_h4n9") (78 7 7) (5 "a" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n9@2: condition code 'a' reads undefined flag after partial flag writer")
+    (list "h4-neg-shl64-ror0-jo" nil
+      (xav-pol-dump "xfn_h4n10" 0 '((0 "xfn_h4n10") (4 0 8) (34 0 2) (183 0 0) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n10@4: condition code 'o' reads undefined flag after partial flag writer")
+    (list "h4-neg-idiv-je" nil
+      (xav-pol-dump "xfn_h4n11" 0 '((0 "xfn_h4n11") (4 0 16) (4 2 0) (4 7 8) (66 7) (5 "e" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n11@5: condition code 'e' reads undefined flag after partial flag writer")
+    (list "h4-neg-cl2-shl-jo" nil
+      (xav-pol-dump "xfn_h4n12" 0 '((0 "xfn_h4n12") (4 0 8) (4 1 2) (57 0) (5 "o" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n12@4: condition code 'o' reads undefined flag after partial flag writer")
+    (list "h4-neg-tzcnt-jb" nil
+      (xav-pol-dump "xfn_h4n13" 0 '((0 "xfn_h4n13") (189 7 6) (5 "b" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n13@2: condition code 'b' reads undefined flag after partial flag writer")
+    (list "h4-neg-tzcnt-adc" nil
+      (xav-pol-dump "xfn_h4n14" 0 '((0 "xfn_h4n14") (4 0 8) (4 1 8) (189 7 6) (29 0 1) (4 0 7) (21)))
+      "xfn_h4n14@4: opcode adc reads undefined CF after partial flag writer")
+    (list "h4-neg-tzcnt-sh32-join-jb" nil
+      (xav-pol-dump "xfn_h4n15" 0
+        '((0 "xfn_h4n15") (22 7 6) (5 "e" ".La") (4 0 8) (280 0 2 0) (7 ".Lj") (0 ".La") (189 0 6) (0 ".Lj") (5 "b" ".Lb") (4 0 7) (21) (0 ".Lb") (4 0 15) (21)))
+      "xfn_h4n15@9: condition code 'b' reads undefined flag after partial flag writer")))

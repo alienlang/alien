@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 238 fns, 0 structs | 32 effectful]
+// [Alien pure view (cpp) | 241 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 
 #include <any>
@@ -4588,6 +4588,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_cons(xa_cat4(".movImm64 ", xa_lean_nat(dst), " ", xa_lean_int(imm)), acc);
 }
 
+/// Emit a `.alu32RR` Lean 4 `RawEncCheck` recording opcode 279 registers and sub-operation selector (`0..5`).
+[[nodiscard]] AlVal xa_lean_push_alu32rr(auto op, auto dst, auto src, auto kind, auto acc) {
+  const auto p1 = xa_cat5(".alu32RR ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
+  return al_cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_nat(kind)), acc);
+}
+
+/// Emit a `.sh32RI` Lean 4 `RawEncCheck` recording opcode 280 register, shift count (`1..31`), and direction (`0..2`).
+[[nodiscard]] AlVal xa_lean_push_sh32ri(auto op, auto dst, auto imm, auto kind, auto acc) {
+  const auto p1 = xa_cat5(".sh32RI ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
+  return al_cons(xa_cat4(p1, xa_lean_int(imm), " ", xa_lean_nat(kind)), acc);
+}
+
+/// Emit a `.imulRRI32` Lean 4 `RawEncCheck` recording opcode 281 dst/src registers and signed 32-bit immediate.
+[[nodiscard]] AlVal xa_lean_push_imulrri32(auto op, auto dst, auto src, auto imm, auto acc) {
+  const auto p1 = xa_cat5(".imulRRI32 ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
+  return al_cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_int(imm)), acc);
+}
+
 /// Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
 /// (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
 /// `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
@@ -4694,6 +4712,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       {
         return xa_lean_push_regreg(op, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
       }
+      case int64_t{279}:
+      {
+        if ((xa_list_len(ins) == int64_t{4}) &&
+          al_is_int(al_nth(int64_t{3}, ins)) &&
+          (!(al_is_f64(al_nth(int64_t{3}, ins)))) &&
+          (al_nth(int64_t{3}, ins) >= int64_t{0}) &&
+          (al_nth(int64_t{3}, ins) <= int64_t{5})) {
+          return xa_lean_push_alu32rr(
+            int64_t{279},
+            al_nth(int64_t{1}, ins),
+            al_nth(int64_t{2}, ins),
+            al_nth(int64_t{3}, ins),
+            acc
+          );
+        } else {
+          return xa_lean_push_invalid(int64_t{279}, acc);
+        }
+      }
       case int64_t{2}:
       case int64_t{14}:
       case int64_t{38}:
@@ -4717,6 +4753,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           al_nth(int64_t{3}, ins),
           acc
         );
+      }
+      case int64_t{281}:
+      {
+        if (xa_list_len(ins) == int64_t{4}) {
+          return xa_lean_push_imulrri32(
+            int64_t{281},
+            al_nth(int64_t{1}, ins),
+            al_nth(int64_t{2}, ins),
+            al_nth(int64_t{3}, ins),
+            acc
+          );
+        } else {
+          return xa_lean_push_invalid(int64_t{281}, acc);
+        }
       }
       case int64_t{3}:
       case int64_t{39}:
@@ -4828,6 +4878,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{183}:
       {
         return xa_lean_push_shiftimm(op, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins), acc);
+      }
+      case int64_t{280}:
+      {
+        if ((xa_list_len(ins) == int64_t{4}) &&
+          al_is_int(al_nth(int64_t{2}, ins)) &&
+          (!(al_is_f64(al_nth(int64_t{2}, ins)))) &&
+          (al_nth(int64_t{2}, ins) >= int64_t{1}) &&
+          (al_nth(int64_t{2}, ins) <= int64_t{31}) &&
+          al_is_int(al_nth(int64_t{3}, ins)) &&
+          (!(al_is_f64(al_nth(int64_t{3}, ins)))) &&
+          (al_nth(int64_t{3}, ins) >= int64_t{0}) &&
+          (al_nth(int64_t{3}, ins) <= int64_t{2})) {
+          return xa_lean_push_sh32ri(
+            int64_t{280},
+            al_nth(int64_t{1}, ins),
+            al_nth(int64_t{2}, ins),
+            al_nth(int64_t{3}, ins),
+            acc
+          );
+        } else {
+          return xa_lean_push_invalid(int64_t{280}, acc);
+        }
       }
       case int64_t{40}:
       {

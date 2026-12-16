@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -58,6 +58,8 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1712,7 +1714,11 @@ func xcbLeafWrittenGprs(insts any, a64P bool, w XctAmap) any {
 				(op == 35) ||
 				(op == 36) ||
 				(op == 148) ||
-				(op == 163)) &&
+				(op == 163) ||
+				(op == 266) ||
+				(op == 279) ||
+				(op == 280) ||
+				(op == 281)) &&
 			numberp(nth(1, ins))) {
 			return xcbLeafWrittenGprs(alTail(insts), nil, alPut(w, nth(1, ins), true))
 		} else {
@@ -3693,5 +3699,614 @@ func xcbRtExtCall(c XaiCfgMap, st any, name string, idx int64, a64P bool) any {
 		st2 := xcbClobber(xcbClobber(xcbDropTcWords(st), 4039, 0, 0), 65535, 16, 0)
 		return alValues(c2, xcbDropSv(xcbKillBelowSp(xcbSetFlags(xcbSet(st2, 0, r), true, nil), xcbSp(st2))))
 	}
+}
+
+// Extract 10-bit Level B flag status word from slot 4 of `fl` (bits 0..5 = SDM definedness `fu`,
+// bits 6..9 = 4-bit per-flag secret taint `ft` for CF/ZF/OF/SF+PF); defaults to `(if (at fl 0) 960 0)`.
+func xcbFlagsFu(fl any) int64 {
+	if (vecp(fl) && (alLen(fl) > 4) && alTruthy(fixnump(alAt(fl, 4)))) {
+		return alAt(fl, 4)
+	} else if alTruthy(alAt(fl, 0)) {
+		return 960
+	} else {
+		return 0
+	}
+}
+
+// 4-bit EFLAGS read mask for canonical x86-64 condition code `cc` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF).
+// local
+func xcbCcMask(cc string) int64 {
+	if (alEqual(cc, "b") || alEqual(cc, "ae")) {
+		return 1
+	} else if (alEqual(cc, "e") || alEqual(cc, "ne")) {
+		return 2
+	} else if (alEqual(cc, "be") || alEqual(cc, "a")) {
+		return 3
+	} else if (alEqual(cc, "o") || alEqual(cc, "no")) {
+		return 4
+	} else if (alEqual(cc, "l") || alEqual(cc, "ge")) {
+		return 12
+	} else if (alEqual(cc, "le") || alEqual(cc, "g")) {
+		return 14
+	} else {
+		return 8
+	}
+}
+
+// Join two 10-bit Level B flag status words (bits 0..4 MAY-undef union, bit 5 MUST ZF_DEF intersects,
+// bits 6..9 MAY-secret per-flag taint union).
+func xcbFuJoin(a int64, b int64) int64 {
+	return (((a | b) & 991) | ((a & b) & 32))
+}
+
+// Low 6 bits (`cl & 63`) of `v` when all 6 low bits are statically known, else `-1` (survives `xct-join` of 1 and 65).
+func xcbClKnown(v any) int64 {
+	if (((xctKz(v) | xctKo(v)) & 63) == 63) {
+		return (xctKo(v) & 63)
+	} else {
+		return -1
+	}
+}
+
+// Per-condition-code secret taint of Level B flags vector `fl` from bits 6..9 (`ft`) of slot 4.
+func xcbFlagTaint(fl any, cc string) bool {
+	return (!((alShr(xcbFlagsFu(fl), 6) & xcbCcMask(cc)) == 0))
+}
+
+// Extended flag-source decisions for `"no-ovf"` (CF=OF=0 on non-overflowing `imul-rri`) and `"bt"` (known CF bit).
+func xcbDecideExt(k string, cc string, src any) int64 {
+	if alEqual(k, "no-ovf") {
+		if (alEqual(cc, "o") || alEqual(cc, "b")) {
+			return 0
+		} else if (alEqual(cc, "no") || alEqual(cc, "ae")) {
+			return 1
+		} else {
+			return -1
+		}
+	} else if (alEqual(k, "bt") && (nth(1, src) >= 0)) {
+		if alEqual(cc, "b") {
+			return nth(1, src)
+		} else if alEqual(cc, "ae") {
+			return alWrap((1 - nth(1, src)))
+		} else {
+			return -1
+		}
+	} else {
+		return -1
+	}
+}
+
+// Effective flag taint for `adc`/`sbb` (29/30) and `cmovcc`/`setcc` (76/140) from per-flag bits 6..9 (`ft`).
+func xcbFlagUseTaint(fl any, op int64, ins any) bool {
+	if ((op == 29) || (op == 30)) {
+		return (!((alShr(xcbFlagsFu(fl), 6) & 1) == 0))
+	} else if (((op == 76) || (op == 140)) && (xavListLen(ins) >= 2) && stringp(nth(1, ins))) {
+		return xcbFlagTaint(fl, xcbCc(nth(1, ins)))
+	} else {
+		return alAt(fl, 0)
+	}
+}
+
+// Level B CT transfer for `bt r64, r64` (263): records optional known CF bit `(r2 & 63)` of `r1`; conservative
+// per-flag CF/ZF taint and OF/SF/PF definedness are stepped by `xcb-step-ft` and `xcb-step-fu`.
+func xcbStepBt(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
+	if (!((xavListLen(ins) == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins))))) {
+		return xctViol(c, alCat(xcbWhere(c, idx), ": invalid register in bt (fail closed)")), st, 3, nil
+	} else {
+		a := xcbReg(st, nth(1, ins))
+		b := xcbReg(st, nth(2, ins))
+		cfS := alOr(xctS(a), func() any { return xctS(b) })
+		bi := func() any { if alTruthy(cfS) { return -1 }; return xcbClKnown(b) }()
+		cfV := func() any {
+			if (alTruthy(cfS) || (bi < 0)) {
+				return -1
+			} else if (bi < 16) {
+				if (!((alShr(xctKo(a), bi) & 1) == 0)) {
+					return 1
+				} else if (!((alShr(xctKz(a), bi) & 1) == 0)) {
+					return 0
+				} else {
+					return -1
+				}
+			} else if alTruthy(xctHz(a)) {
+				return 0
+			} else {
+				return -1
+			}
+		}()
+		return c, xcbSetFlags(
+			st,
+			alOr(cfS, func() any { return alAt(xcbFlags(st), 0) }),
+			func() any { if (cfV >= 0) { return []any{"bt", cfV} }; return nil }(),
+		), 0, nil
+	}
+}
+
+// Level B CT transfer for variable shifts by `cl` (57/58/67) using statically known low-6-bit count `cl & 63`
+// (0 = no-op, 1..63 = constant shift; conservative per-flag taint and OF definedness step in `xcb-step-ft`/`fu`).
+func xcbStepShiftClImpl(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
+	if (!((xavListLen(ins) == 2) && alTruthy(xavRegOkP(nth(1, ins))))) {
+		return xctViol(c, alCat(xcbWhere(c, idx), ": invalid register in variable shift (fail closed)")), st, 3, nil
+	} else {
+		op := nth(0, ins)
+		d := nth(1, ins)
+		a := xcbReg(st, d)
+		cnt := xcbReg(st, 1)
+		c1 := func() any { if alTruthy(xctS(cnt)) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret variable shift count in cl")) }; return c }()
+		sc := func() any { if alTruthy(xctS(cnt)) { return -1 }; return xcbClKnown(cnt) }()
+		if (sc == 0) {
+			return c1, st, 0, nil
+		} else if (sc > 0) {
+			r := func() any {
+				if (op == 57) {
+					return xctShlK(a, sc)
+				} else if (op == 58) {
+					return xctShrK(a, sc, nil)
+				} else {
+					return xctShrK(a, sc, true)
+				}
+			}()
+			st1 := xcbSet(st, d, r)
+			return c1, xcbSetFlags(st1, xctS(a), func() any { if (sc == 1) { return xcbArithSrc(r) }; return nil }()), 0, nil
+		} else {
+			r0 := xctData([]any{a, cnt})
+			r := func() any { if ((op == 67) && alTruthy(xctFx(a))) { return alPut(r0, 4, true) }; return r0 }()
+			return c1, xcbSetFlags(xcbSet(st, d, r), alOr(alAt(xcbFlags(st), 0), func() any { return xctS(r) }), nil), 0, nil
+		}
+	}
+}
+
+// Step conservative 6-bit SDM EFLAGS definedness word `fu` (MAY-undef bits 0..4, MUST ZF_DEF bit 5) across modeled
+// x86-64 MIR instructions (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf`, leaving CF MAY-undef on baseline x86-64;
+// hardware-entropy opcodes 235/236 remain intentionally fail-closed in Level B CT).
+// local
+func xcbStepFu(ins any, st any, fu int64) int64 {
+	op := func() any { if (pairp(ins) && alTruthy(fixnump(alHead(ins)))) { return alHead(ins) }; return -1 }()
+	if ((op == 9) || (op == 59)) {
+		return 0
+	} else if (op == 263) {
+		if (!((fu & 32) == 0)) {
+			return 60
+		} else {
+			return 30
+		}
+	} else if ((op == 78) || (op == 139) || (op == 189)) {
+		return 45
+	} else if ((op == 37) ||
+		(op == 63) ||
+		(op == 64) ||
+		(op == 77) ||
+		(op == 281) ||
+		((op == 279) && (xavListLen(ins) >= 4) && alEqual(nth(3, ins), 5))) {
+		return 10
+	} else if ((op == 65) || (op == 66) || (op == 238)) {
+		return 15
+	} else if ((op == 280) && (xavListLen(ins) >= 3)) {
+		if alEqual(nth(2, ins), 1) {
+			return 32
+		} else {
+			return 36
+		}
+	} else if ((op >= 34) && (op <= 36) && (xavListLen(ins) >= 3) && alTruthy(fixnump(nth(2, ins)))) {
+		sc := (nth(2, ins) & 63)
+		if (sc == 0) {
+			return fu
+		} else if (sc == 1) {
+			return 32
+		} else {
+			return 36
+		}
+	} else if ((op == 57) || (op == 58) || (op == 67)) {
+		cnt := xcbReg(st, 1)
+		sc := func() any { if alTruthy(xctS(cnt)) { return -1 }; return xcbClKnown(cnt) }()
+		if (sc == 0) {
+			return fu
+		} else if (sc == 1) {
+			return 32
+		} else if (sc > 1) {
+			return 36
+		} else {
+			return ((fu & 47) | 4)
+		}
+	} else if ((op == 137) && (xavListLen(ins) >= 3) && alTruthy(fixnump(nth(2, ins)))) {
+		sc := (nth(2, ins) & 31)
+		if (sc == 0) {
+			return fu
+		} else if (sc == 1) {
+			return (fu & 42)
+		} else {
+			return ((fu & 42) | 4)
+		}
+	} else if (((op >= 10) && (op <= 13)) ||
+		((op >= 22) && (op <= 33)) ||
+		(op == 61) ||
+		(op == 69) ||
+		(op == 91) ||
+		(op == 163) ||
+		(op == 190) ||
+		(op == 266) ||
+		(op == 279)) {
+		return 32
+	} else {
+		return fu
+	}
+}
+
+// Step conservative 4-bit MAY-secret per-flag taint `ft` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF) across modeled x86-64
+// instruction `ins` (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf` so CF preserves incoming taint and taints on secret src).
+// local
+func xcbStepFt(ins any, st any, st1 any, ft0 int64) int64 {
+	op := func() any { if (pairp(ins) && alTruthy(fixnump(alHead(ins)))) { return alHead(ins) }; return -1 }()
+	if ((op == 9) || (op == 59)) {
+		if alTruthy(alAt(xcbFlags(st1), 0)) {
+			return 15
+		} else {
+			return 0
+		}
+	} else if (op == 263) {
+		return (func() any { if (alTruthy(xctS(xcbReg(st, nth(1, ins)))) || alTruthy(xctS(xcbReg(st, nth(2, ins))))) { return 1 }; return 0 }() | (ft0 & 14))
+	} else if ((op == 78) || (op == 139)) {
+		return (func() any { if alTruthy(xctS(xcbReg(st, nth(2, ins)))) { return 2 }; return 0 }() | (ft0 & 13))
+	} else if (op == 189) {
+		return (func() any { if alTruthy(xctS(xcbReg(st, nth(2, ins)))) { return 3 }; return 0 }() | (ft0 & 13))
+	} else if ((op == 37) || ((op == 279) && (xavListLen(ins) >= 4) && alEqual(nth(3, ins), 5))) {
+		return (func() any { if (alTruthy(xctS(xcbReg(st, nth(1, ins)))) || alTruthy(xctS(xcbReg(st, nth(2, ins))))) { return 5 }; return 0 }() | (ft0 & 10))
+	} else if ((op == 63) || (op == 64)) {
+		return (func() any { if (alTruthy(xctS(xcbReg(st, 0))) || alTruthy(xctS(xcbReg(st, nth(1, ins))))) { return 5 }; return 0 }() | (ft0 & 10))
+	} else if (op == 77) {
+		a := xcbReg(st, nth(2, ins))
+		imm := nth(3, ins)
+		noOvf := alAnd(xctFx(a), func() any { return ((imm >= 0) && (imm <= 8)) })
+		return (func() any { if ((!alTruthy(noOvf)) && alTruthy(xctS(a))) { return 5 }; return 0 }() | (ft0 & 10))
+	} else if (op == 281) {
+		return (func() any { if alTruthy(xctS(xcbReg(st, nth(2, ins)))) { return 5 }; return 0 }() | (ft0 & 10))
+	} else if ((op == 65) || (op == 66) || (op == 238)) {
+		return (ft0 | func() any {
+			if (alTruthy(xctS(xcbReg(st, 0))) ||
+				alTruthy(xctS(xcbReg(st, 2))) ||
+				alTruthy(xctS(xcbReg(st, nth(1, ins))))) {
+				return 15
+			} else {
+				return 0
+			}
+		}())
+	} else if ((op == 280) && (xavListLen(ins) >= 3)) {
+		s := xctS(xcbReg(st, nth(1, ins)))
+		if alEqual(nth(2, ins), 1) {
+			if alTruthy(s) {
+				return 15
+			} else {
+				return 0
+			}
+		} else {
+			return (func() any { if alTruthy(s) { return 11 }; return 0 }() | (ft0 & 4))
+		}
+	} else if ((op >= 34) && (op <= 36) && (xavListLen(ins) >= 3) && alTruthy(fixnump(nth(2, ins)))) {
+		sc := (nth(2, ins) & 63)
+		s := xctS(xcbReg(st, nth(1, ins)))
+		if (sc == 0) {
+			return ft0
+		} else if (sc == 1) {
+			if alTruthy(s) {
+				return 15
+			} else {
+				return 0
+			}
+		} else {
+			return (func() any { if alTruthy(s) { return 11 }; return 0 }() | (ft0 & 4))
+		}
+	} else if ((op == 57) || (op == 58) || (op == 67)) {
+		cnt := xcbReg(st, 1)
+		s := xctS(xcbReg(st, nth(1, ins)))
+		sc := func() any { if alTruthy(xctS(cnt)) { return -1 }; return xcbClKnown(cnt) }()
+		if (sc == 0) {
+			return ft0
+		} else if (sc == 1) {
+			if alTruthy(s) {
+				return 15
+			} else {
+				return 0
+			}
+		} else if (sc > 1) {
+			return (func() any { if alTruthy(s) { return 11 }; return 0 }() | (ft0 & 4))
+		} else {
+			return (ft0 | func() any { if (alTruthy(s) || alTruthy(xctS(cnt))) { return 15 }; return 0 }())
+		}
+	} else if ((op == 137) && (xavListLen(ins) >= 3) && alTruthy(fixnump(nth(2, ins)))) {
+		sc := (nth(2, ins) & 31)
+		s := xctS(xcbReg(st, nth(1, ins)))
+		if (sc == 0) {
+			return ft0
+		} else if (sc == 1) {
+			return (func() any { if alTruthy(s) { return 5 }; return 0 }() | (ft0 & 10))
+		} else {
+			return (func() any { if alTruthy(s) { return 1 }; return 0 }() | (ft0 & 14))
+		}
+	} else if (((op >= 10) && (op <= 13)) ||
+		((op >= 22) && (op <= 33)) ||
+		(op == 61) ||
+		(op == 69) ||
+		(op == 91) ||
+		(op == 163) ||
+		(op == 190) ||
+		(op == 266) ||
+		(op == 279)) {
+		if alTruthy(alAt(xcbFlags(st1), 0)) {
+			return 15
+		} else {
+			return 0
+		}
+	} else {
+		return ft0
+	}
+}
+
+// Return `c` with a Level B violation if `ins` reads any flag marked undefined in pre-state `fu`.
+// local
+func xcbCheckFuRead(c XaiCfgMap, fu int64, ins any, idx int64) XaiCfgMap {
+	op := func() any { if (pairp(ins) && alTruthy(fixnump(alHead(ins)))) { return alHead(ins) }; return -1 }()
+	u := (fu & 15)
+	if (u == 0) {
+		return c
+	} else if (((op == 29) || (op == 30)) && (!((u & 1) == 0))) {
+		return xctViol(
+			c,
+			alCat(xcbWhere(c, idx), ": opcode ", func() any { if (op == 29) { return "adc" }; return "sbb" }(), " reads undefined CF after partial flag writer"),
+		)
+	} else if (((op == 5) || (op == 6) || (op == 76) || (op == 140)) &&
+		(xavListLen(ins) >= 2) &&
+		stringp(nth(1, ins))) {
+		if (!((u & xcbCcMask(xcbCc(nth(1, ins)))) == 0)) {
+			return xctViol(
+				c,
+				alCat(xcbWhere(c, idx), ": condition code '", alStr(nth(1, ins)), "' reads undefined flag after partial flag writer"),
+			)
+		} else {
+			return c
+		}
+	} else {
+		return c
+	}
+}
+
+// Store updated 10-bit flag status word `w` (`fu` | `ft<<6`) into slot 4 of `st`'s flags vector and sync slot 0 `s`.
+// local
+func xcbWithFu(st any, w int64) any {
+	fl := alAt(st, 1)
+	s := (!(alShr(w, 6) == 0))
+	if ((alLen(fl) > 4) && alEqual(alAt(fl, 0), s) && alEqual(alAt(fl, 4), w)) {
+		return st
+	} else {
+		return []any{
+			alAt(st, 0),
+			[]any{s, alAt(fl, 1), alAt(fl, 2), xcbFlagsK(fl), w},
+			alAt(st, 2),
+			alAt(st, 3),
+		}
+	}
+}
+
+// Level B x86-64 step wrapper enforcing conservative EFLAGS MAY-undefined and MAY-secret per-flag tracking (with a MUST ZF_DEF witness).
+func xcbStep(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
+	w0 := xcbFlagsFu(xcbFlags(st))
+	fu0 := (w0 & 63)
+	ft0 := alShr(w0, 6)
+	c1, st1, ctl, tgt := xcbStepX64(c, st, ins, idx)
+	return xcbCheckFuRead(c1, fu0, ins, idx), func() any { if (ctl == 3) { return st1 }; return xcbWithFu(st1, (xcbStepFu(ins, st, fu0) | alWrap(alShl(xcbStepFt(ins, st, st1, ft0), 6)))) }(), ctl, tgt
+}
+
+// Level B CT transfer for 32-bit zero-extending ALU/shift opcodes 279 (`alu32-rr`) and 280 (`sh32-ri`, with true
+// 32-bit bit-31 sign-extension semantics for `sarl` `k=2` so `uub` never under-approximates sign-extended results).
+func xcbStepAlu32(c XaiCfgMap, st any, ins any, idx int64) any {
+	op := alHead(ins)
+	al := xavListLen(ins)
+	if (op == 279) {
+		if (!((al == 4) &&
+			alTruthy(xavRegOkP(nth(1, ins))) &&
+			alTruthy(xavRegOkP(nth(2, ins))) &&
+			alTruthy(fixnump(nth(3, ins))) &&
+			(nth(3, ins) >= 0) &&
+			(nth(3, ins) <= 5))) {
+			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": invalid alu32-rr operand (fail closed)")), st, 3, nil)
+		} else {
+			d := nth(1, ins)
+			s := nth(2, ins)
+			k := nth(3, ins)
+			m32 := xctConst(4294967295)
+			a := xctAnd(xcbReg(st, d), m32)
+			b := xctAnd(xcbReg(st, s), m32)
+			op64 := func() any {
+				__xar_case_k := k
+				switch __xar_case_k {
+				case 0:
+					return 23
+				case 1:
+					return 24
+				case 2:
+					return 25
+				case 3:
+					return 26
+				case 4:
+					return 27
+				default:
+					return 37
+				}
+			}()
+			if ((d == s) && ((k == 1) || (k == 4))) {
+				return alValues(c, xcbSetFlags(xcbSetVn(st, d, xctConst(0), xcbFresh(idx)), nil, []any{"eq"}), 0, nil)
+			} else {
+				r0, _ := xcbAlu(op64, a, b, nil)
+				pubOp := ((!alTruthy(xctS(a))) && (!alTruthy(xctS(b))))
+				fs := func() any { if (k == 5) { return alOr(alAt(xcbFlags(st), 0), func() any { return (!alTruthy(pubOp)) }) }; return (!alTruthy(pubOp)) }()
+				return alValues(c, xcbSetFlags(xcbSetVn(st, d, xctAnd(r0, m32), xcbFresh(idx)), fs, nil), 0, nil)
+			}
+		}
+	} else if (!((al == 4) &&
+		alTruthy(xavRegOkP(nth(1, ins))) &&
+		alTruthy(fixnump(nth(2, ins))) &&
+		(nth(2, ins) >= 1) &&
+		(nth(2, ins) <= 31) &&
+		alTruthy(fixnump(nth(3, ins))) &&
+		(nth(3, ins) >= 0) &&
+		(nth(3, ins) <= 2))) {
+		return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": invalid sh32-ri operand (fail closed)")), st, 3, nil)
+	} else {
+		d := nth(1, ins)
+		imm := nth(2, ins)
+		k := nth(3, ins)
+		m32 := xctConst(4294967295)
+		a := xcbReg(st, d)
+		a32 := xctAnd(a, m32)
+		r := func() any {
+			if (k == 0) {
+				return xctAnd(xctShlK(a32, imm), m32)
+			} else if (k == 1) {
+				return xctAnd(xctShrK(a32, imm, nil), m32)
+			} else {
+				ua := func() any { if (alTruthy(xctNn(a32)) && alTruthy(xctScalarP(a32))) { return xctUubOf(a32) }; return nil }()
+				if (alTruthy(xctHz(a)) || (numberp(ua) && (ua <= 2147483648))) {
+					return xctAnd(xctShrK(a32, imm, nil), m32)
+				} else {
+					return xctWithNn(
+						xctMk(
+							xctS(a),
+							func() any { if (imm < 16) { return alShr(xctKz(a), imm) }; return 0 }(),
+							func() any { if (imm < 16) { return alShr(xctKo(a), imm) }; return 0 }(),
+							nil,
+							true,
+							xctMemRs(a),
+							nil,
+						),
+					)
+				}
+			}
+		}()
+		return alValues(c, xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), xctS(a), nil), 0, nil)
+	}
+}
+
+// Direct CT unit checks for opcode 280 `sarl`, Level B undefined-OF rejection vs defined-ZF acceptance after `sh32-ri 2`,
+// opcode 279/281 public CF/OF after secret flags, and opcode 279 distinct-source `vn` + `r0 == 0` conditional `diz` preservation.
+func xcbAlu32SelftestOkP() bool {
+	c0 := alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(xcbArchCtx(xctNewCtx(nil), "x64"), "check", true), "fn", "xfn_a32"), "fnname", "xfn_a32"), "iv", []any{}), "lmap", alPut(map[any]any{}, ".L1", 10)), "mfns", map[any]any{}), "states", map[any]any{}), "leq", map[any]any{})
+	st0 := xcbEntryState(nil, nil)
+	stSec := xcbSet(xcbSet(st0, 0, xctConst(100)), 1, xctMk(true, 0, 0, nil, nil, nil, nil))
+	stSrc := xcbSetVn(xcbSet(st0, 0, xctConst(5)), 1, xctConst(-5), 77)
+	stDiz0 := xcbSetVn(st0, 0, xctMk(nil, 0, 0, nil, nil, nil, nil), 88)
+	stDiz := []any{
+		alPut(alAt(stDiz0, 0), "diz", alPut(map[any]any{}, "slot0", true)),
+		alAt(stDiz0, 1),
+		alAt(stDiz0, 2),
+		alAt(stDiz0, 3),
+	}
+	stSf := xcbSetFlags(xcbSet(xcbSet(st0, 0, xctConst(42)), 1, xctConst(7)), true, nil)
+	c1, s1, _, _ := xcbStep(c0, st0, []any{4, 0, 2147483648}, 0)
+	c2, s2, _, _ := xcbStep(c1, s1, []any{280, 0, 15, 2}, 1)
+	c3, s3, _, _ := xcbStep(c0, st0, []any{4, 0, 1000}, 2)
+	c4, s4, _, _ := xcbStep(c3, s3, []any{280, 0, 2, 2}, 3)
+	c5, s5, _, _ := xcbStep(c0, stSec, []any{280, 1, 3, 1}, 4)
+	c6, s6, _, _ := xcbStep(c0, stSec, []any{279, 0, 1, 0}, 5)
+	c7, s7, _, _ := xcbStep(c0, stSrc, []any{279, 0, 1, 0}, 6)
+	c8, s8, _, _ := xcbStep(c0, stDiz, []any{279, 1, 0, 0}, 7)
+	c9, s9, _, _ := xcbStep(c0, stSf, []any{280, 0, 2, 0}, 8)
+	c9o, _, _, _ := xcbStep(c9, s9, []any{5, "o", ".L1"}, 9)
+	c9e, _, _, _ := xcbStep(c9, s9, []any{5, "e", ".L1"}, 9)
+	c10, s10, _, _ := xcbStep(c0, stSf, []any{279, 0, 1, 5}, 10)
+	c10b, _, _, _ := xcbStep(c10, s10, []any{5, "b", ".L1"}, 11)
+	c11, s11, _, _ := xcbStep(c0, stSf, []any{281, 0, 1, 3}, 12)
+	c11b, _, _, _ := xcbStep(c11, s11, []any{5, "b", ".L1"}, 13)
+	vneg := xcbReg(s2, 0)
+	vpos := xcbReg(s4, 0)
+	vs1 := xcbReg(s5, 1)
+	vd279 := xcbReg(s6, 0)
+	vs279 := xcbReg(s7, 1)
+	vd279p := xcbReg(s7, 0)
+	return ((alGet(c2, "viol") == nil) &&
+		(alGet(c4, "viol") == nil) &&
+		(alGet(c5, "viol") == nil) &&
+		(alGet(c6, "viol") == nil) &&
+		(alGet(c7, "viol") == nil) &&
+		(alGet(c8, "viol") == nil) &&
+		pairp(alGet(c9o, "viol")) &&
+		(alGet(c9e, "viol") == nil) &&
+		(alGet(c10b, "viol") == nil) &&
+		(alGet(c11b, "viol") == nil) &&
+		alTruthy(xctNn(vneg)) &&
+		alTruthy(xctFx(vneg)) &&
+		((xctUubOf(vneg) == nil) || (xctUubOf(vneg) > 4294901760)) &&
+		alTruthy(xctNn(vpos)) &&
+		numberp(xctUubOf(vpos)) &&
+		(xctUubOf(vpos) <= 251) &&
+		alTruthy(xctS(vs1)) &&
+		alTruthy(alAt(xcbFlags(s5), 0)) &&
+		alTruthy(xctS(vd279)) &&
+		alTruthy(alAt(xcbFlags(s6), 0)) &&
+		(!alTruthy(xctNn(vs279))) &&
+		alEqual(vs279, xcbReg(stSrc, 1)) &&
+		alEqual(xcbVn(s7, 1), 77) &&
+		alEqual(xcbVn(s8, 0), 88) &&
+		alEqual(xcbDiz(s8), xcbDiz(stDiz)) &&
+		(!(alTruthy(xcbFlagTaint(xcbFlags(s9), "e")))) &&
+		alTruthy(xcbFlagTaint(xcbFlags(s9), "o")) &&
+		alTruthy(xctNn(vd279p)) &&
+		alTruthy(xctFx(vd279p)) &&
+		alTruthy(xcbBtClSelftestOkP(c0, st0, stSf)))
+}
+
+// Direct CT unit checks for `bt` (263), CL shifts (0/1/1|65/unknown), `sh32; ror32 1`, mixed shift/imul join,
+// `imul-rri` `no-ovf` / `imul-rr` (37) public CF, and 64-bit `shl ri` (34) defined ZF vs undefined OF parity.
+// local
+func xcbBtClSelftestOkP(c0 XaiCfgMap, st0 any, stSf any) bool {
+	sec := xctMk(true, 0, 0, nil, nil, nil, nil)
+	stSecF := xcbWithFu(xcbSet(xcbSet(stSf, 0, xctConst(2)), 1, xctConst(1)), 992)
+	stPubF := xcbWithFu(xcbSetFlags(xcbSet(xcbSet(st0, 0, sec), 1, xctConst(1)), nil, nil), 32)
+	stCl0 := xcbWithFu(xcbSetFlags(xcbSet(xcbSet(st0, 0, sec), 1, xctConst(0)), nil, nil), 32)
+	stCl1 := xcbSet(xcbSet(stSf, 0, xctConst(8)), 1, xctConst(1))
+	stCl65 := xcbSet(xcbSet(stSf, 0, xctConst(8)), 1, xctConst(65))
+	stCljoin := xcbJoin(stCl1, stCl65, 4)
+	cb1, sb1, _, _ := xcbStep(c0, stSecF, []any{263, 0, 1}, 0)
+	cb1e, _, _, _ := xcbStep(cb1, sb1, []any{5, "e", ".L1"}, 1)
+	cb1b, _, _, _ := xcbStep(cb1, sb1, []any{5, "b", ".L1"}, 1)
+	cb2, sb2, _, _ := xcbStep(c0, stPubF, []any{263, 0, 1}, 2)
+	cb2e, _, _, _ := xcbStep(cb2, sb2, []any{5, "e", ".L1"}, 3)
+	cb2b, _, _, _ := xcbStep(cb2, sb2, []any{5, "b", ".L1"}, 3)
+	cc0, sc0, _, _ := xcbStep(c0, stCl0, []any{57, 0}, 4)
+	cc0e, _, _, _ := xcbStep(cc0, sc0, []any{5, "o", ".L1"}, 5)
+	cc1, sc1, _, _ := xcbStep(c0, stCljoin, []any{57, 0}, 6)
+	cc1o, _, _, _ := xcbStep(cc1, sc1, []any{5, "o", ".L1"}, 7)
+	cm77, sm77, _, _ := xcbStep(c0, xcbSet(stSf, 1, xctConst(31)), []any{77, 0, 1, 3}, 8)
+	cm77b, _, _, _ := xcbStep(cm77, sm77, []any{5, "b", ".L1"}, 9)
+	cm37, sm37, _, _ := xcbStep(c0, stSf, []any{37, 0, 1}, 10)
+	cm37b, _, _, _ := xcbStep(cm37, sm37, []any{5, "b", ".L1"}, 11)
+	cs64, ss64, _, _ := xcbStep(c0, stSf, []any{34, 0, 2}, 12)
+	cs64e, _, _, _ := xcbStep(cs64, ss64, []any{5, "e", ".L1"}, 13)
+	cs64o, _, _, _ := xcbStep(cs64, ss64, []any{5, "o", ".L1"}, 13)
+	cr0, sr0, _, _ := xcbStep(cs64, ss64, []any{137, 0, 1}, 14)
+	cr0o, _, _, _ := xcbStep(cr0, sr0, []any{5, "o", ".L1"}, 15)
+	cr0e, _, _, _ := xcbStep(cr0, sr0, []any{5, "e", ".L1"}, 15)
+	smix := xcbJoin(ss64, sm37, 4)
+	cmxb, _, _, _ := xcbStep(c0, smix, []any{5, "b", ".L1"}, 16)
+	cmxe, _, _, _ := xcbStep(c0, smix, []any{5, "e", ".L1"}, 16)
+	ctz, stz, _, _ := xcbStep(c0, stSecF, []any{189, 0, 1}, 17)
+	ctzb, _, _, _ := xcbStep(ctz, stz, []any{5, "b", ".L1"}, 18)
+	ctze, _, _, _ := xcbStep(ctz, stz, []any{5, "e", ".L1"}, 18)
+	return (pairp(alGet(cb1e, "viol")) &&
+		(alGet(cb1b, "viol") == nil) &&
+		(xcbDecide("b", alAt(xcbFlags(sb1), 1)) == 1) &&
+		(alGet(cb2e, "viol") == nil) &&
+		pairp(alGet(cb2b, "viol")) &&
+		(alGet(cc0e, "viol") == nil) &&
+		(xcbClKnown(xcbReg(stCljoin, 1)) == 1) &&
+		(alGet(cc1o, "viol") == nil) &&
+		(alGet(cm77b, "viol") == nil) &&
+		(alGet(cm37b, "viol") == nil) &&
+		(alGet(cs64e, "viol") == nil) &&
+		pairp(alGet(cs64o, "viol")) &&
+		(alGet(cr0o, "viol") == nil) &&
+		(alGet(cr0e, "viol") == nil) &&
+		(alGet(cmxb, "viol") == nil) &&
+		pairp(alGet(cmxe, "viol")) &&
+		pairp(alGet(ctzb, "viol")) &&
+		(alGet(ctze, "viol") == nil))
 }
 

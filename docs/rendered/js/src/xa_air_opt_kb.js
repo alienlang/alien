@@ -2349,7 +2349,7 @@ function xaAirOptKbCmpOpP(opstr, c2) {
  */
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {bigint} flags @returns {bigint} */
 function xaAirOptKbScanInsts(insts, i, n, valtbl, blocks, flags) {
-  if ((i >= n)) {
+  if (((i >= n) || (flags === 3n))) {
     return flags;
   } else {
     const ins = al_vec_ref(insts, i);
@@ -2366,7 +2366,7 @@ function xaAirOptKbScanInsts(insts, i, n, valtbl, blocks, flags) {
         (((c2 === 97n) || (c2 === 115n)) &&
           al_truthy(xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) &&
           al_truthy(xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)))) ||
-        al_truthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) ||
+        ((c2 === 109n) && al_truthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks))) ||
         (al_truthy(xaAirOptKbCmpOpP(opstr, c2)) &&
           al_truthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)))))) {
       return xaAirOptKbScanInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, (flags | 1n));
@@ -2379,7 +2379,7 @@ function xaAirOptKbScanInsts(insts, i, n, valtbl, blocks, flags) {
 /** xa-air-opt-kb-scan-insts over blocks[b..nb). */
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} flags @returns {bigint} */
 function xaAirOptKbScan(blocks, b, nb, valtbl, flags) {
-  if ((b >= nb)) {
+  if (((b >= nb) || (flags === 3n))) {
     return flags;
   } else {
     const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
@@ -2762,17 +2762,23 @@ function xaAirOptCi64InstOkP(ins, valtbl) {
                           ? (
                             (!(al_equal(op, "l.add") && al_equal(nth(1n, args), [sym("imm-i"), 0n])))
                               ? (
-                                al_equal(al_str(xaAirVParamType(head(dsts))), "i64")
-                                  ? true
-                                  : (
-                                    al_equal(al_str(xaAirVParamType(head(dsts))), "b1")
-                                      ? (
-                                        al_truthy(xaAirOptLDpI64OpP(head(args), valtbl))
-                                          ? xaAirOptLDpI64OpP(nth(1n, args), valtbl)
+                                (!(al_equal(op, "l.and") &&
+                                  (al_equal(head(args), [sym("imm-i"), 4294967295n]) ||
+                                    al_equal(nth(1n, args), [sym("imm-i"), 4294967295n]))))
+                                  ? (
+                                    al_equal(al_str(xaAirVParamType(head(dsts))), "i64")
+                                      ? true
+                                      : (
+                                        al_equal(al_str(xaAirVParamType(head(dsts))), "b1")
+                                          ? (
+                                            al_truthy(xaAirOptLDpI64OpP(head(args), valtbl))
+                                              ? xaAirOptLDpI64OpP(nth(1n, args), valtbl)
+                                              : null
+                                          )
                                           : null
                                       )
-                                      : null
                                   )
+                                  : null
                               )
                               : null
                           )

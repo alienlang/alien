@@ -2644,7 +2644,7 @@ func xaAirOptKbCmpOpP(opstr any, c2 int64) any {
 // bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 // decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 func xaAirOptKbScanInsts(insts []any, i int64, n int64, valtbl any, blocks any, flags int64) int64 {
-	if (i >= n) {
+	if ((i >= n) || (flags == 3)) {
 		return flags
 	} else {
 		ins := alVecRef(insts, i)
@@ -2661,7 +2661,7 @@ func xaAirOptKbScanInsts(insts []any, i int64, n int64, valtbl any, blocks any, 
 				(((c2 == 97) || (c2 == 115)) &&
 					alTruthy(xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) &&
 					alTruthy(xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)))) ||
-				alTruthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) ||
+				((c2 == 109) && alTruthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks))) ||
 				(alTruthy(xaAirOptKbCmpOpP(opstr, c2)) &&
 					alTruthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks))))) {
 			return xaAirOptKbScanInsts(insts, alWrap((i + 1)), n, valtbl, blocks, (flags | 1))
@@ -2673,7 +2673,7 @@ func xaAirOptKbScanInsts(insts []any, i int64, n int64, valtbl any, blocks any, 
 
 // xa-air-opt-kb-scan-insts over blocks[b..nb).
 func xaAirOptKbScan(blocks []any, b int64, nb int64, valtbl any, flags int64) int64 {
-	if (b >= nb) {
+	if ((b >= nb) || (flags == 3)) {
 		return flags
 	} else {
 		insts := xaAirBlkInsts(alVecRef(blocks, b))
@@ -3121,16 +3121,23 @@ func xaAirOptCi64InstOkP(ins any, valtbl any) any {
 													return alAnd(
 														(!(alEqual(op, "l.add") && alEqual(nth(1, args), []any{alSym("imm-i"), 0}))),
 														func() any {
-															return alOr(
-																alEqual(alStr(xaAirVParamType(alHead(dsts))), "i64"),
+															return alAnd(
+																(!(alEqual(op, "l.and") &&
+																	(alEqual(alHead(args), []any{alSym("imm-i"), 4294967295}) ||
+																		alEqual(nth(1, args), []any{alSym("imm-i"), 4294967295})))),
 																func() any {
-																	return alAnd(
-																		alEqual(alStr(xaAirVParamType(alHead(dsts))), "b1"),
+																	return alOr(
+																		alEqual(alStr(xaAirVParamType(alHead(dsts))), "i64"),
 																		func() any {
 																			return alAnd(
-																				xaAirOptLDpI64OpP(alHead(args), valtbl),
+																				alEqual(alStr(xaAirVParamType(alHead(dsts))), "b1"),
 																				func() any {
-																					return xaAirOptLDpI64OpP(nth(1, args), valtbl)
+																					return alAnd(
+																						xaAirOptLDpI64OpP(alHead(args), valtbl),
+																						func() any {
+																							return xaAirOptLDpI64OpP(nth(1, args), valtbl)
+																						},
+																					)
 																				},
 																			)
 																		},

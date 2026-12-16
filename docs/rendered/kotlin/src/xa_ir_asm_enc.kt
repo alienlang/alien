@@ -361,11 +361,15 @@ fun xaInstSize(ins: Any?, pos: Any?): Any? {
                 return 2L
             }
         }
-        238L -> {
-            if (nth(1L, ins) >= 8L) {
-                return 3L
+        238L, 279L, 280L, 281L -> {
+            if (ins.first == 238L) {
+                if (nth(1L, ins) >= 8L) {
+                    return 3L
+                } else {
+                    return 2L
+                }
             } else {
-                return 2L
+                return xaAlu32Size(ins.first, ins)
             }
         }
         1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 55L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 67L, 182L, 244L -> {
@@ -1528,7 +1532,11 @@ fun xaEncInstRaw(ins: Any?, vaddr: Any?, lbls: Any?, acc: Any?): Any? {
             return xaEncAvx2IntRaw(op, ins, acc)
         }
         else -> {
-            return xaEncInstRawHigh(ins, vaddr, lbls, acc)
+            if (op >= 279L && op <= 281L) {
+                return xaEncAlu32Raw(op, ins, acc)
+            } else {
+                return xaEncInstRawHigh(ins, vaddr, lbls, acc)
+            }
         }
     }
 }
@@ -5765,7 +5773,7 @@ fun xaObjX64UnwPreOkP(ins: Any?): Any? {
         19L -> {
             return null
         }
-        1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 187L, 245L, 246L, 247L, 52L, 56L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 69L, 70L, 77L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 141L, 143L, 145L, 148L, 163L, 183L, 260L, 261L, 266L, 271L, 272L -> {
+        1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 187L, 245L, 246L, 247L, 52L, 56L, 57L, 58L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 67L, 69L, 70L, 77L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 141L, 143L, 145L, 148L, 163L, 183L, 260L, 261L, 266L, 271L, 272L, 279L, 280L, 281L -> {
             val d = nth(1L, ins)
             return !(d == 4L || d == 5L)
         }

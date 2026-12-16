@@ -9999,7 +9999,43 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{0},
       true,
       al_list(int64_t{0}, "xfn_avx2_6"),
-      al_list(int64_t{279}, int64_t{0}, int64_t{1}),
+      al_list(int64_t{282}, int64_t{0}, int64_t{1}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-alu32-kind6",
+      "xfn_a32_1",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_a32_1"),
+      al_list(int64_t{279}, int64_t{0}, int64_t{1}, int64_t{6}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-sh32-imm0",
+      "xfn_a32_2",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_a32_2"),
+      al_list(int64_t{280}, int64_t{0}, int64_t{0}, int64_t{0}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-sh32-imm32",
+      "xfn_a32_3",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_a32_3"),
+      al_list(int64_t{280}, int64_t{0}, int64_t{32}, int64_t{1}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-imul32-imm-ovf",
+      "xfn_a32_4",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_a32_4"),
+      al_list(int64_t{281}, int64_t{0}, int64_t{1}, int64_t{2147483648LL}),
       al_list(int64_t{21})
     ),
     xav_amir_neg(

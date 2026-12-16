@@ -2063,7 +2063,7 @@ pub fn xa_air_opt_dce_rev_rpo_blks(rev_rpo: XaAirOptIntList, blocks: Vec<Val>, u
 pub fn xa_air_opt_h_kind_to_fact(k: Val) -> Val {
     if (k == "fix") {
         "fix"
-    } else if (!xa_air_kind_info(k).is_none()) {
+    } else if ((k == "list") || (!xa_air_kind_info(k).is_none())) {
         vec!["kind", k]
     } else {
         None

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 235 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_yh_key/1, xcb_yh/2, xcb_ymm/2, xcb_set_yh/3, xcb_set_ymm/4, xcb_vzeroupper/2, xcb_fn_has_jtbl_p/2, xcb_jtbl_span/2, xcb_jtbl_load_lbl/4, xcb_mark_jtb/3, xcb_mark_jtt/3, xcb_jtb_of/2, xcb_jtt_of/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/4, xcb_sp/1, xcb_cur_sp/2, xcb_active_slot_p/2, xcb_slot/3, xcb_set_slot/4, xcb_set_slot_vn/5, xcb_kill_below_sp/2, xcb_sp_norm/3, xcb_drop_sv/1, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/3, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc_ok_p/1, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_mem_op_err/4, xcb_load/8, xcb_load_sc/9, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/5, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_scaled_idx_nn_p/3, xcb_store/8, xcb_store_sc/9, xcb_store_vn/9, xcb_store_vn_sc/10, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/3, xcb_stack_store/5, xcb_stack_store_vn/6, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/4, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/3, xcb_vn_map/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_load_vex256_p/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld_gpr/9, xcb_bind_stack_ld_vn/9, xcb_ld_gpr_sc/10, xcb_ld_xmm_sc/11, xcb_st/8, xcb_st_sc/9, xcb_st_gpr/8, xcb_st_gpr_sc/9, xcb_st_xmm/8, xcb_st_xmm_sc/9, xcb_st_reg/6, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_simd_op_err/2, xcb_simd_vex128_p/2, xcb_simd_vex256_p/2, xcb_simd_read/3, xcb_simd_write/5, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_fx_add/2, xcb_fx_sub/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_local_tgt_p/2, xcb_rt_target_p/2, xcb_rt_abort_tgt_p/2, xcb_hw_stub_shadow_p/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_uub_refine/5, xcb_edge_states/4, xcb_bnd/1, xcb_fall_facts/4, xcb_jcc_out/8, xcb_jtbl_resolve/2, xcb_jtbl_idxs/1, xcb_jtbl_idxs_for/2, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_loc_eq/4, xcb_loc_eq_loop/7, xcb_eq_rep/2, xcb_eq_inter/3, xcb_eq_inter_loop/6, xcb_ser_eq/1, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/5, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/4, xcb_widen_map/1, xcb_call_key/3, xcb_call_fn/4, xcb_coord_selftest_ok_p/0, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_entry_yh_loop/2, xcb_bind_arg_regs/3, xcb_index_mir/7, xcb_admit_mir_labels_opts/3, xcb_admit_mir_labels/2, xcb_check_mir_opts/9, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_check_form_pre/9, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump_opts/7, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_yh_key/1, xcb_yh/2, xcb_ymm/2, xcb_set_yh/3, xcb_set_ymm/4, xcb_vzeroupper/2, xcb_fn_has_jtbl_p/2, xcb_jtbl_span/2, xcb_jtbl_load_lbl/4, xcb_mark_jtb/3, xcb_mark_jtt/3, xcb_jtb_of/2, xcb_jtt_of/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/4, xcb_sp/1, xcb_cur_sp/2, xcb_active_slot_p/2, xcb_slot/3, xcb_set_slot/4, xcb_set_slot_vn/5, xcb_kill_below_sp/2, xcb_sp_norm/3, xcb_drop_sv/1, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/3, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc_ok_p/1, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_mem_op_err/4, xcb_load/8, xcb_load_sc/9, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/5, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_scaled_idx_nn_p/3, xcb_store/8, xcb_store_sc/9, xcb_store_vn/9, xcb_store_vn_sc/10, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/3, xcb_stack_store/5, xcb_stack_store_vn/6, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/4, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/3, xcb_vn_map/4, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_load_vex256_p/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld_gpr/9, xcb_bind_stack_ld_vn/9, xcb_ld_gpr_sc/10, xcb_ld_xmm_sc/11, xcb_st/8, xcb_st_sc/9, xcb_st_gpr/8, xcb_st_gpr_sc/9, xcb_st_xmm/8, xcb_st_xmm_sc/9, xcb_st_reg/6, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_simd_op_err/2, xcb_simd_vex128_p/2, xcb_simd_vex256_p/2, xcb_simd_read/3, xcb_simd_write/5, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_fx_add/2, xcb_fx_sub/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_local_tgt_p/2, xcb_rt_target_p/2, xcb_rt_abort_tgt_p/2, xcb_hw_stub_shadow_p/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_uub_refine/5, xcb_edge_states/4, xcb_bnd/1, xcb_fall_facts/4, xcb_jcc_out/8, xcb_jtbl_resolve/2, xcb_jtbl_idxs/1, xcb_jtbl_idxs_for/2, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step_x64/4, xcb_loc_eq/4, xcb_loc_eq_loop/7, xcb_eq_rep/2, xcb_eq_inter/3, xcb_eq_inter_loop/6, xcb_ser_eq/1, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/5, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/4, xcb_widen_map/1, xcb_call_key/3, xcb_call_fn/4, xcb_coord_selftest_ok_p/0, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_entry_yh_loop/2, xcb_bind_arg_regs/3, xcb_index_mir/7, xcb_admit_mir_labels_opts/3, xcb_admit_mir_labels/2, xcb_check_mir_opts/9, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_check_form_pre/9, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump_opts/7, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -170,21 +170,63 @@ xcb_set_sh3(St, Vn, Orig) ->
         false -> al_vec([al_at(St, 0), al_at(St, 1), al_at(St, 2), al_put(al_at(St, 3), ("h" ++ al_str(Vn)), Orig)])
     end.
 
-%% Flags accessor: (vec s src).
+%% Flags accessor: 5-element vector (vec s src x k fu) with bits 0..5 SDM definedness and bits 6..9 per-flag taint.
 xcb_flags(St) ->
     al_at(St, 1).
 
-%% Replace the flags (the optional third flags element records (vn-of-left . right-non-negative) for compares).
+%% Replace flags (slot 3 = compare right-operand `k`, slot 4 = 6-bit SDM definedness + 4-bit per-flag taint `ft`).
 xcb_set_flags(St, S, Src) ->
-    al_vec([al_at(St, 0), al_vec([S, Src, nil]), al_at(St, 2), al_at(St, 3)]).
+    al_vec([
+        al_at(St, 0),
+        al_vec([
+            S,
+            Src,
+            nil,
+            nil,
+            case al_truthy(S) of
+                true -> 960;
+                false -> 0
+            end
+        ]),
+        al_at(St, 2),
+        al_at(St, 3)
+    ]).
 
 %% Replace the flags, recording compare operand facts x.
 xcb_set_flags_x(St, S, Src, X) ->
-    al_vec([al_at(St, 0), al_vec([S, Src, X]), al_at(St, 2), al_at(St, 3)]).
+    al_vec([
+        al_at(St, 0),
+        al_vec([
+            S,
+            Src,
+            X,
+            nil,
+            case al_truthy(S) of
+                true -> 960;
+                false -> 0
+            end
+        ]),
+        al_at(St, 2),
+        al_at(St, 3)
+    ]).
 
 %% Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
 xcb_set_flags_xk(St, S, Src, X, K) ->
-    al_vec([al_at(St, 0), al_vec([S, Src, X, K]), al_at(St, 2), al_at(St, 3)]).
+    al_vec([
+        al_at(St, 0),
+        al_vec([
+            S,
+            Src,
+            X,
+            K,
+            case al_truthy(S) of
+                true -> 960;
+                false -> 0
+            end
+        ]),
+        al_at(St, 2),
+        al_at(St, 3)
+    ]).
 
 %% Known right operand value recorded by the last compare, or nil.
 xcb_flags_k(Fl) ->
@@ -438,18 +480,19 @@ xcb_join(A, B, Spk) ->
             end,
             al_vec([
                 Regs,
-                al_vec([
-                    case al_at(Fa, 0) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            al_at(Fb, 0)
-                    end,
-                    case (al_at(Fa, 1) =:= al_at(Fb, 1)) of
-                        true -> al_at(Fa, 1);
-                        false -> nil
-                    end,
-                    nil
-                ]),
+                begin
+                    W = xcb_fu_join(xcb_flags_fu(Fa), xcb_flags_fu(Fb)),
+                    al_vec([
+                        (not ((W bsr 6) =:= 0)),
+                        case (al_at(Fa, 1) =:= al_at(Fb, 1)) of
+                            true -> al_at(Fa, 1);
+                            false -> nil
+                        end,
+                        nil,
+                        nil,
+                        W
+                    ])
+                end,
                 case (Sp =:= nil orelse Sp =:= []) of
                     true -> #{};
                     false -> xcb_join_map(al_at(A, 2), al_at(B, 2))
@@ -476,7 +519,7 @@ xcb_ser_map(M) ->
 xcb_ser(St) ->
     case (St =:= nil orelse St =:= []) of
         true -> "_";
-        false -> (xcb_ser_map(al_at(St, 0)) ++ "|" ++ al_str(al_at(al_at(St, 1), 0)) ++ al_str(al_at(al_at(St, 1), 1)) ++ "|" ++ xcb_ser_map(al_at(St, 2)))
+        false -> (xcb_ser_map(al_at(St, 0)) ++ "|" ++ al_str(al_at(al_at(St, 1), 0)) ++ al_str(al_at(al_at(St, 1), 1)) ++ ":" ++ al_str(xcb_flags_fu(al_at(St, 1))) ++ "|" ++ xcb_ser_map(al_at(St, 2)))
     end.
 
 %% Location string for violation messages.
@@ -554,18 +597,9 @@ xcb_decide(Cc0, Src) ->
                         false -> -1
                     end
                 end;
-                false -> case (K =:= "no-ovf") of
-                    true -> case (Cc =:= "o") of
-                        true -> 0;
-                        false -> case (Cc =:= "no") of
-                            true -> 1;
-                            false -> -1
-                        end
-                    end;
-                    false -> case (K =:= "vals") of
-                        true -> xcb_decide_vals(Cc, al_nth(1, Src), al_nth(2, Src));
-                        false -> -1
-                    end
+                false -> case (K =:= "vals") of
+                    true -> xcb_decide_vals(Cc, al_nth(1, Src), al_nth(2, Src));
+                    false -> xcb_decide_ext(K, Cc, Src)
                 end
             end
         end
@@ -1462,34 +1496,10 @@ xcb_step_shift_k(C, St, Ins, Idx) ->
 end, 0, nil}
     end.
 
-%% Variable shifts by cl: a secret count is a sink; enforces exact arity and GPR 0..15.
+%% Variable shifts by cl: a secret count is a sink; enforces exact arity, GPR 0..15, and exact known `cl & 63` transfer.
 % -spec xcb_step_shift_cl(xai_cfg_map(), any(), any(), integer()) -> any().
 xcb_step_shift_cl(C, St, Ins, Idx) ->
-    case (not ((xav_list_len(Ins) =:= 2) andalso al_truthy(xav_reg_ok_p(al_nth(1, Ins))))) of
-        true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": invalid register in variable shift (fail closed)")), St, 3, nil};
-        false ->
-            D = al_nth(1, Ins),
-            A = xcb_reg(St, D),
-            Cnt = xcb_reg(St, 1),
-            C1 = case al_truthy(xct_s(Cnt)) of
-                true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret variable shift count in cl"));
-                false -> C
-            end,
-            R0 = xct_data([A, Cnt]),
-            R = case ((al_nth(0, Ins) =:= 67) andalso al_truthy(xct_fx(A))) of
-                true -> al_put(R0, 4, true);
-                false -> R0
-            end,
-            {values, C1, xcb_set_flags(
-    xcb_set(St, D, R),
-    case al_at(xcb_flags(St), 0) of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            xct_s(R)
-    end,
-    nil
-), 0, nil}
-    end.
+    xcb_step_shift_cl_impl(C, St, Ins, Idx).
 
 %% cmp/test (rr and ri): flags only; enforces exact arity and x86-64 register/imm32 encodability.
 % -spec xcb_step_cmp(xai_cfg_map(), any(), any(), integer()) -> any().
@@ -1556,7 +1566,7 @@ xcb_step_flag_use(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
     Al = xav_list_len(Ins),
     Fl = xcb_flags(St),
-    Fs = al_at(Fl, 0),
+    Fs = xcb_flag_use_taint(Fl, Op, Ins),
     case ((Op =:= 29) orelse (Op =:= 30)) of
         true -> case (not ((Al =:= 3) andalso
             al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
@@ -2028,7 +2038,7 @@ xcb_step_unary(C, St, Ins, Idx) ->
                     end
                 end
             end;
-            false -> case (Op =:= 77) of
+            false -> case ((Op =:= 77) orelse (Op =:= 281)) of
                 true -> D = al_nth(1, Ins),
                 S = al_nth(2, Ins),
                 Imm = al_nth(3, Ins),
@@ -2039,10 +2049,18 @@ xcb_step_unary(C, St, Ins, Idx) ->
                     true -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": imul-rri operand out of x86-64 i32 range (fail closed)")), St, 3, nil};
                     false ->
                         A_2 = xcb_reg(St, S),
-                        NoOvf = case al_truthy(xct_fx(A_2)) of true -> ((Imm >= 0) andalso (Imm =< 8)); false -> nil end,
-                        Res = case (Imm =:= 8) of
+                        NoOvf = case (Op =:= 77) of
+                            true ->
+                                case al_truthy(xct_fx(A_2)) of true -> ((Imm >= 0) andalso (Imm =< 8)); false -> nil end;
+                            false -> nil
+                        end,
+                        Res0 = case ((Op =:= 77) andalso (Imm =:= 8)) of
                             true -> xct_shl_k(A_2, 3);
                             false -> xct_mul(A_2, xct_const(Imm))
+                        end,
+                        Res = case (Op =:= 281) of
+                            true -> xct_and(Res0, xct_const(4294967295));
+                            false -> Res0
                         end,
                         {values, C, xcb_set_flags(
     xcb_set(St, D, Res),
@@ -2053,10 +2071,7 @@ xcb_step_unary(C, St, Ins, Idx) ->
     end,
     case al_truthy(NoOvf) of
         true -> ["no-ovf"];
-        false -> case (not al_truthy(xct_s(A_2))) of
-            true -> ["pub-o"];
-            false -> nil
-        end
+        false -> nil
     end
 ), 0, nil}
                 end;
@@ -3948,7 +3963,7 @@ xcb_user_call(C, St, Lbl, EntryOff, TailP, Idx) ->
             ),
             Cst = al_vec([
                 al_put(al_put(Cregs0, Spk, xct_mk(nil, 0, 0, nil, nil, nil, 0)), "sbfree", xcb_sbfree0()),
-                al_vec([true, nil, nil]),
+                al_vec([true, nil, nil, nil, 960]),
                 #{},
                 #{}
             ]),
@@ -3993,7 +4008,7 @@ end, "sbfree", al_map_get_or(al_at(St, 0), "sbfree", xcb_sbfree0())),
                     {values, C2, xcb_after_call(
     C2,
     xcb_sbfree_add(
-        al_vec([Regs, al_vec([true, nil, nil]), xcb_dangle_map(al_at(StLive, 2), Fr), Loc0]),
+        al_vec([Regs, al_vec([true, nil, nil, nil, 960]), xcb_dangle_map(al_at(StLive, 2), Fr), Loc0]),
         Fr
     )
 )}
@@ -4289,13 +4304,8 @@ xcb_step_jcc(C, St, Ins, Idx) ->
                 false -> nil
             end,
             Cc = xcb_cc(al_nth(1, Ins)),
-            PubO = (al_pairp(al_at(Fl, 1)) andalso
-                (al_car(al_at(Fl, 1)) =:= "pub-o") andalso
-                ((Cc =:= "o") orelse (Cc =:= "no"))),
-            C1 = case ((Dec < 0) andalso
-                al_truthy(al_at(Fl, 0)) andalso
-                (not al_truthy(PubO)) andalso
-                (not al_truthy(Sel))) of
+            Fs = xcb_flag_taint(Fl, Cc),
+            C1 = case ((Dec < 0) andalso al_truthy(Fs) andalso (not al_truthy(Sel))) of
                 true ->
                     xct_viol(
                         C,
@@ -4676,8 +4686,8 @@ xcb_step_rsp(C, St, Ins, Idx) ->
 
 %% Dispatch one MIR instruction: (values c st ctl tgt) with ctl 0 fallthrough, 1 conditional edge to tgt plus
 %% fallthrough, 2 jump to tgt, 3 stop. Unmodeled opcodes fail closed.
-% -spec xcb_step(xai_cfg_map(), any(), any(), integer()) -> any().
-xcb_step(C, St, Ins, Idx) ->
+% -spec xcb_step_x64(xai_cfg_map(), any(), any(), integer()) -> any().
+xcb_step_x64(C, St, Ins, Idx) ->
     Op = case (xav_list_len(Ins) >= 1) of
         true -> al_car(Ins);
         false -> nil
@@ -4690,105 +4700,111 @@ xcb_step(C, St, Ins, Idx) ->
                 true -> xcb_step_rsp(C, St, Ins, Idx);
                 false -> case al_truthy(xav_list_any_p(fun(X) -> (X =:= Op) end, [11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 37, 266])) of
                     true -> xcb_step_alu(C, St, Ins, Idx);
-                    false -> case ((Op =:= 34) orelse (Op =:= 35) orelse (Op =:= 36)) of
-                        true -> xcb_step_shift_k(C, St, Ins, Idx);
-                        false -> case ((Op =:= 57) orelse (Op =:= 58) orelse (Op =:= 67)) of
-                            true -> xcb_step_shift_cl(C, St, Ins, Idx);
-                            false -> case ((Op =:= 10) orelse (Op =:= 22) orelse (Op =:= 13) orelse (Op =:= 28) orelse (Op =:= 263)) of
-                                true -> xcb_step_cmp(C, St, Ins, Idx);
-                                false -> case ((Op =:= 29) orelse (Op =:= 30) orelse (Op =:= 76) orelse (Op =:= 140)) of
-                                    true -> xcb_step_flag_use(C, St, Ins, Idx);
-                                    false -> case al_truthy(xav_list_any_p(fun(X_1) -> (X_1 =:= Op) end, [1, 4, 14, 56, 141, 145, 148, 163])) of
-                                        true -> xcb_step_mov(C, St, Ins, Idx);
-                                        false -> case al_truthy(xav_list_any_p(
-                                            fun(X_2) -> (X_2 =:= Op) end,
-                                            [52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
-                                        )) of
-                                            true -> xcb_step_unary(C, St, Ins, Idx);
-                                            false -> case al_truthy(xav_list_any_p(
-                                                fun(X_3) -> (X_3 =:= Op) end,
-                                                [
-                                                    2,
-                                                    3,
-                                                    18,
-                                                    19,
-                                                    20,
-                                                    38,
-                                                    39,
-                                                    40,
-                                                    41,
-                                                    42,
-                                                    43,
-                                                    44,
-                                                    187,
-                                                    45,
-                                                    188,
-                                                    190,
-                                                    196,
-                                                    197,
-                                                    210,
-                                                    211,
-                                                    245,
-                                                    246,
-                                                    247,
-                                                    248,
-                                                    81,
-                                                    95,
-                                                    96,
-                                                    97,
-                                                    98,
-                                                    106,
-                                                    107,
-                                                    111,
-                                                    114,
-                                                    115,
-                                                    120,
-                                                    121,
-                                                    122,
-                                                    126,
-                                                    127,
-                                                    128,
-                                                    134,
-                                                    135,
-                                                    136,
-                                                    142,
-                                                    143,
-                                                    144,
-                                                    151,
-                                                    171,
-                                                    261
-                                                ]
-                                            )) of
-                                                true -> xcb_step_mem(C, St, Ins, Idx);
-                                                false -> case al_truthy(xav_list_any_p(fun(X_4) -> (X_4 =:= Op) end, [15, 16, 17, 70, 71, 150, 180])) of
-                                                    true -> xcb_step_global(C, St, Ins, Idx);
-                                                    false -> case ((Op =:= 5) orelse (Op =:= 6)) of
-                                                        true -> xcb_step_jcc(C, St, Ins, Idx);
-                                                        false -> case (Op =:= 9) of
-                                                            true -> xcb_step_call(C, St, Ins, Idx);
-                                                            false -> case al_truthy(xav_list_any_p(fun(X_5) -> (X_5 =:= Op) end, [7, 8, 21, 59, 60])) of
-                                                                true -> xcb_step_jmp(C, St, Ins, Idx);
-                                                                false -> case (Op =:= 105) of
-                                                                    true -> case (xav_list_len(Ins) =:= 1) of
-                                                                        true -> {values, C, xcb_vzeroupper(St, 0), 0, nil};
-                                                                        false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": malformed vzeroupper arity (fail closed)")), St, 3, nil}
-                                                                    end;
-                                                                    false -> case ((Op =:= 75) orelse (Op =:= 51)) of
-                                                                        true -> case (xav_list_len(Ins) =:= 1) of
-                                                                            true -> {values, C, St, 0, nil};
-                                                                            false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": malformed nop/align arity (fail closed)")), St, 3, nil}
-                                                                        end;
-                                                                        false -> case ((Op =:= 191) orelse (Op =:= 267)) of
-                                                                            true -> Al = xav_list_len(Ins),
-                                                                            case ((Al =:= 1) orelse ((Al =:= 2) andalso al_truthy(fixnump(al_nth(1, Ins))))) of
-                                                                                true -> {values, C, St, 0, nil};
-                                                                                false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": malformed align operand (fail closed)")), St, 3, nil}
+                    false -> case ((Op =:= 279) orelse (Op =:= 280)) of
+                        true -> xcb_step_alu32(C, St, Ins, Idx);
+                        false -> case ((Op =:= 34) orelse (Op =:= 35) orelse (Op =:= 36)) of
+                            true -> xcb_step_shift_k(C, St, Ins, Idx);
+                            false -> case ((Op =:= 57) orelse (Op =:= 58) orelse (Op =:= 67)) of
+                                true -> xcb_step_shift_cl(C, St, Ins, Idx);
+                                false -> case ((Op =:= 10) orelse (Op =:= 22) orelse (Op =:= 13) orelse (Op =:= 28)) of
+                                    true -> xcb_step_cmp(C, St, Ins, Idx);
+                                    false -> case (Op =:= 263) of
+                                        true -> xcb_step_bt(C, St, Ins, Idx);
+                                        false -> case ((Op =:= 29) orelse (Op =:= 30) orelse (Op =:= 76) orelse (Op =:= 140)) of
+                                            true -> xcb_step_flag_use(C, St, Ins, Idx);
+                                            false -> case al_truthy(xav_list_any_p(fun(X_1) -> (X_1 =:= Op) end, [1, 4, 14, 56, 141, 145, 148, 163])) of
+                                                true -> xcb_step_mov(C, St, Ins, Idx);
+                                                false -> case al_truthy(xav_list_any_p(
+                                                    fun(X_2) -> (X_2 =:= Op) end,
+                                                    [52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139, 281]
+                                                )) of
+                                                    true -> xcb_step_unary(C, St, Ins, Idx);
+                                                    false -> case al_truthy(xav_list_any_p(
+                                                        fun(X_3) -> (X_3 =:= Op) end,
+                                                        [
+                                                            2,
+                                                            3,
+                                                            18,
+                                                            19,
+                                                            20,
+                                                            38,
+                                                            39,
+                                                            40,
+                                                            41,
+                                                            42,
+                                                            43,
+                                                            44,
+                                                            187,
+                                                            45,
+                                                            188,
+                                                            190,
+                                                            196,
+                                                            197,
+                                                            210,
+                                                            211,
+                                                            245,
+                                                            246,
+                                                            247,
+                                                            248,
+                                                            81,
+                                                            95,
+                                                            96,
+                                                            97,
+                                                            98,
+                                                            106,
+                                                            107,
+                                                            111,
+                                                            114,
+                                                            115,
+                                                            120,
+                                                            121,
+                                                            122,
+                                                            126,
+                                                            127,
+                                                            128,
+                                                            134,
+                                                            135,
+                                                            136,
+                                                            142,
+                                                            143,
+                                                            144,
+                                                            151,
+                                                            171,
+                                                            261
+                                                        ]
+                                                    )) of
+                                                        true -> xcb_step_mem(C, St, Ins, Idx);
+                                                        false -> case al_truthy(xav_list_any_p(fun(X_4) -> (X_4 =:= Op) end, [15, 16, 17, 70, 71, 150, 180])) of
+                                                            true -> xcb_step_global(C, St, Ins, Idx);
+                                                            false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                                                                true -> xcb_step_jcc(C, St, Ins, Idx);
+                                                                false -> case (Op =:= 9) of
+                                                                    true -> xcb_step_call(C, St, Ins, Idx);
+                                                                    false -> case al_truthy(xav_list_any_p(fun(X_5) -> (X_5 =:= Op) end, [7, 8, 21, 59, 60])) of
+                                                                        true -> xcb_step_jmp(C, St, Ins, Idx);
+                                                                        false -> case (Op =:= 105) of
+                                                                            true -> case (xav_list_len(Ins) =:= 1) of
+                                                                                true -> {values, C, xcb_vzeroupper(St, 0), 0, nil};
+                                                                                false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": malformed vzeroupper arity (fail closed)")), St, 3, nil}
                                                                             end;
-                                                                            false -> case ((Op =:= 54) orelse (Op =:= 55) orelse (Op =:= 73)) of
-                                                                                true -> xcb_step_zc_ops(C, St, Ins, Idx);
-                                                                                false -> case al_truthy(xcb_simd_op_p(Op)) of
-                                                                                    true -> xcb_step_simd(C, St, Ins, Idx);
-                                                                                    false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": unmodeled MIR opcode " ++ al_str(Op) ++ " (fail closed)")), St, 3, nil}
+                                                                            false -> case ((Op =:= 75) orelse (Op =:= 51)) of
+                                                                                true -> case (xav_list_len(Ins) =:= 1) of
+                                                                                    true -> {values, C, St, 0, nil};
+                                                                                    false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": malformed nop/align arity (fail closed)")), St, 3, nil}
+                                                                                end;
+                                                                                false -> case ((Op =:= 191) orelse (Op =:= 267)) of
+                                                                                    true -> Al = xav_list_len(Ins),
+                                                                                    case ((Al =:= 1) orelse ((Al =:= 2) andalso al_truthy(fixnump(al_nth(1, Ins))))) of
+                                                                                        true -> {values, C, St, 0, nil};
+                                                                                        false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": malformed align operand (fail closed)")), St, 3, nil}
+                                                                                    end;
+                                                                                    false -> case ((Op =:= 54) orelse (Op =:= 55) orelse (Op =:= 73)) of
+                                                                                        true -> xcb_step_zc_ops(C, St, Ins, Idx);
+                                                                                        false -> case al_truthy(xcb_simd_op_p(Op)) of
+                                                                                            true -> xcb_step_simd(C, St, Ins, Idx);
+                                                                                            false -> {values, xct_viol(C, (xcb_where(C, Idx) ++ ": unmodeled MIR opcode " ++ al_str(Op) ++ " (fail closed)")), St, 3, nil}
+                                                                                        end
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -5575,7 +5591,11 @@ xcb_avx2_268_276_selftest_ok_p(C0, St0) ->
                                                                                                                                                                                                                         true ->
                                                                                                                                                                                                                             case al_truthy(xcb_avx2_all_fail_p(C0, StLo, [[270, 8, 3, 2, 31]], 52, 0, "floating-point MIR opcode 270")) of
                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                    xcb_avx2_all_fail_p(C0, StPub, BadOps, 60, 3, "invalid x86-64 SIMD operand");
+                                                                                                                                                                                                                                    case al_truthy(xcb_avx2_all_fail_p(C0, StPub, BadOps, 60, 3, "invalid x86-64 SIMD operand")) of
+                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                            xcb_alu32_selftest_ok_p();
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end;
                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                             end;
                                                                                                                                                                                                                         false -> nil
@@ -5863,7 +5883,7 @@ xcb_entry_state(Avs, Ps) ->
     Regs2 = xcb_bind_typed_args(Regs, Argr, Fpr, Ps, Avs),
     al_vec([
         al_put(al_put(al_put(al_put(Regs2, 12, xct_hp_entry_av()), 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
-        al_vec([true, nil, nil]),
+        al_vec([true, nil, nil, nil, 960]),
         #{},
         #{}
     ]).

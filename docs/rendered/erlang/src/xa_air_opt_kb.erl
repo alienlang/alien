@@ -2781,7 +2781,7 @@ xa_air_opt_kb_cmp_op_p(Opstr, C2) ->
 %% decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 % -spec xa_air_opt_kb_scan_insts(list(), integer(), integer(), any(), any(), integer()) -> integer().
 xa_air_opt_kb_scan_insts(Insts, I, N, Valtbl, Blocks, Flags) ->
-    case (I >= N) of
+    case ((I >= N) orelse (Flags =:= 3)) of
         true -> Flags;
         false ->
             Ins = al_at(Insts, I),
@@ -2804,7 +2804,7 @@ xa_air_opt_kb_scan_insts(Insts, I, N, Valtbl, Blocks, Flags) ->
                         (((C2 =:= 97) orelse (C2 =:= 115)) andalso
                             al_truthy(xa_air_opt_kb_link_shape_p(Opstr, xa_air_inst_args(Ins))) andalso
                             al_truthy(xa_air_opt_kb_chain_p(Insts, I, xa_air_inst_args(Ins)))) orelse
-                        al_truthy(xa_air_opt_r2_kb_mul_trig_p(Opstr, C2, Ins, Valtbl, Blocks)) orelse
+                        ((C2 =:= 109) andalso al_truthy(xa_air_opt_r2_kb_mul_trig_p(Opstr, C2, Ins, Valtbl, Blocks))) orelse
                         (al_truthy(xa_air_opt_kb_cmp_op_p(Opstr, C2)) andalso
                             al_truthy(xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl, Blocks))))) of
                     true -> xa_air_opt_kb_scan_insts(Insts, al_wrap((I + 1)), N, Valtbl, Blocks, (Flags bor 1));
@@ -2816,7 +2816,7 @@ xa_air_opt_kb_scan_insts(Insts, I, N, Valtbl, Blocks, Flags) ->
 %% xa-air-opt-kb-scan-insts over blocks[b..nb).
 % -spec xa_air_opt_kb_scan(list(), integer(), integer(), any(), integer()) -> integer().
 xa_air_opt_kb_scan(Blocks, B, Nb, Valtbl, Flags) ->
-    case (B >= Nb) of
+    case ((B >= Nb) orelse (Flags =:= 3)) of
         true -> Flags;
         false ->
             Insts = xa_air_blk_insts(al_at(Blocks, B)),
@@ -3274,18 +3274,23 @@ xa_air_opt_ci64_inst_ok_p(Ins, Valtbl) ->
                                                 true ->
                                                     case (not ((Op =:= "l.add") andalso (al_nth(1, Args) =:= ['imm-i', 0]))) of
                                                         true ->
-                                                            case (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64") of
-                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                                _ ->
-                                                                    case (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "b1") of
-                                                                        true ->
-                                                                            case al_truthy(xa_air_opt_l_dp_i64_op_p(al_car(Args), Valtbl)) of
+                                                            case (not ((Op =:= "l.and") andalso
+                                                                ((al_car(Args) =:= ['imm-i', 4294967295]) orelse (al_nth(1, Args) =:= ['imm-i', 4294967295])))) of
+                                                                true ->
+                                                                    case (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "i64") of
+                                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                        _ ->
+                                                                            case (al_str(xa_air_v_param_type(al_car(Dsts))) =:= "b1") of
                                                                                 true ->
-                                                                                    xa_air_opt_l_dp_i64_op_p(al_nth(1, Args), Valtbl);
+                                                                                    case al_truthy(xa_air_opt_l_dp_i64_op_p(al_car(Args), Valtbl)) of
+                                                                                        true ->
+                                                                                            xa_air_opt_l_dp_i64_op_p(al_nth(1, Args), Valtbl);
+                                                                                        false -> nil
+                                                                                    end;
                                                                                 false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end
+                                                                            end
+                                                                    end;
+                                                                false -> nil
                                                             end;
                                                         false -> nil
                                                     end;

@@ -2405,7 +2405,7 @@ fun xaAirOptHKindToFact(k: Any?): Any? {
         k == "fix" -> {
             return "fix"
         }
-        xaAirKindInfo(k) != null -> {
+        (k == "list" || xaAirKindInfo(k) != null) -> {
             return listOf("kind", k)
         }
         else -> {

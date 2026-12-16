@@ -3746,8 +3746,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 278) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..278 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 281) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..281 at #", idx.to_string()), errs)
         } else if ((op == 191) || (op == 267)) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -4156,6 +4156,46 @@ pub fn xa_be_x64_chk_one_inst_ext(ins: Val, op: Val, idx: Val, errs: Val) -> Val
                 cons(concat("invalid AVX2 int operand at #", idx.to_string()), errs)
             }
         }
+        279 => {
+            if ((xa_list_len(ins) == 4) &&
+                al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
+                al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
+                numberp(nth(3, ins)) &&
+                (!(f64p(nth(3, ins)))) &&
+                (nth(3, ins) >= 0) &&
+                (nth(3, ins) <= 5)) {
+                errs
+            } else {
+                cons(concat("invalid alu32-rr operand at #", idx.to_string()), errs)
+            }
+        }
+        280 => {
+            if ((xa_list_len(ins) == 4) &&
+                al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
+                numberp(nth(2, ins)) &&
+                (!(f64p(nth(2, ins)))) &&
+                (nth(2, ins) >= 1) &&
+                (nth(2, ins) <= 31) &&
+                numberp(nth(3, ins)) &&
+                (!(f64p(nth(3, ins)))) &&
+                (nth(3, ins) >= 0) &&
+                (nth(3, ins) <= 2)) {
+                errs
+            } else {
+                cons(concat("invalid sh32-ri operand at #", idx.to_string()), errs)
+            }
+        }
+        281 => {
+            if ((xa_list_len(ins) == 4) &&
+                al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
+                al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
+                numberp(nth(3, ins)) &&
+                al_truthy(&(xa_be_x64_i32_fits(nth(3, ins))))) {
+                errs
+            } else {
+                cons(concat("invalid imul-rri32 operand at #", idx.to_string()), errs)
+            }
+        }
         112 => {
             if (al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) &&
                 al_truthy(&(xa_be_x64_chk_reg_p(nth(2, ins)))) &&
@@ -4458,7 +4498,7 @@ fn xa_be_x64_up_dead_rbp_st_p(off: Val, xs: Val, fuel: i64) -> Val {
             xa_be_x64_up_dead_rbp_st_p(off, tail(xs), al_wrap((fuel - 1)))
         } else if al_truthy(&({
             match op {
-                1 | 4 | 15 | 16 | 56 | 70 | 163 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 61 | 62 | 69 | 77 | 78 | 137 | 138 | 139 | 141 | 183 | 189 | 207 => {
+                1 | 4 | 15 | 16 | 56 | 70 | 163 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 61 | 62 | 69 | 77 | 78 | 137 | 138 | 139 | 141 | 183 | 189 | 207 | 266 | 279 | 280 | 281 => {
                     ((!(nth(1, x) == 4)) && (!(nth(1, x) == 5)))
                 }
                 40 | 42 | 44 | 120 | 148 | 187 => {
@@ -4537,7 +4577,7 @@ fn xa_be_x64_up_safe_def(ins: Val, op: Val) -> Val {
         5 | 6 | 10 | 13 | 22 | 28 | 263 | 50 | 51 | 191 | 267 | 150 => {
             -1
         }
-        1 | 2 | 4 | 11 | 12 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 135 | 137 | 138 | 139 | 141 | 143 | 163 | 183 | 189 | 207 | 245 | 261 => {
+        1 | 2 | 4 | 11 | 12 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 135 | 137 | 138 | 139 | 141 | 143 | 163 | 183 | 189 | 207 | 245 | 261 | 266 | 279 | 280 | 281 => {
             let d = nth(1, ins);
             if (d == 5) {
                 -2

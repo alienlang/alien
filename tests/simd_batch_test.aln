@@ -410,8 +410,124 @@
                        (equal i-hw hw)) t3))
          ;; Byte-bitset single-latch 4B-main + 1B-tail union!, and!, popcount across odd lengths 0..13
          (bu-ok (let-check-bu8 0 13))
-         (t5 (chk "bu8-odd-lengths-0-13" bu-ok t4)))
-    t5))
+         (t5 (chk "bu8-odd-lengths-0-13" bu-ok t4))
+         ;; Exhaustive Hsieh SuperFastHash parity across lengths 0..96 & start offsets 0..5 + printable ASCII byte sweep 0..255
+         (t6 (chk "hsieh-ref-0-96-all-starts" (check-hsieh-matrix 0 5) t5))
+         (t7 (chk "hsieh-exact-end-and-full-slice"
+                  (let ((s "0123456789abcdefXYZ"))
+                    (and (fx= (sb/hsieh-hash32 s (len s) 0) 0)
+                         (fx= (sb/hsieh-hash32 s 0 (len s)) (hsieh-ref s 0 (len s)))
+                         (fx= (sb/hsieh-hash32 "" 0 0) 0))) t6))
+         (t8 (chk "ascii-printable-all-256-pos-0-31" (check-print-sweep 0 255) t7))
+         (t9 (chk "ascii-printable-8b-16b-arm-reject"
+                  (and (not (sb/ascii-all-printable? (mk-print-probe 0 11 0 31 (strbuf-new 11))))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 11 7 127 (strbuf-new 11))))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 24 19 255 (strbuf-new 24))))
+                       (sb/ascii-all-printable? (mk-print-probe 0 11 5 126 (strbuf-new 11)))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 47 46 31 (strbuf-new 47))))
+                       (sb/ascii-all-printable? (mk-print-probe 0 47 46 126 (strbuf-new 47)))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 48 47 127 (strbuf-new 48))))
+                       (sb/ascii-all-printable? (mk-print-probe 0 48 47 32 (strbuf-new 48)))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 63 62 0 (strbuf-new 63))))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 57 0 0 (strbuf-new 57))))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 57 15 127 (strbuf-new 57))))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 57 31 31 (strbuf-new 57))))
+                       (not (sb/ascii-all-printable? (mk-print-probe 0 57 52 255 (strbuf-new 57))))
+                       (sb/ascii-all-printable? (mk-print-probe 0 57 40 32 (strbuf-new 57)))) t8))
+         (t10 (chk "ascii-printable-carry-pairs"
+                   (and (not (sb/ascii-all-printable? (mk-pair-probe 0 48 15 31 32 (strbuf-new 48))))
+                        (not (sb/ascii-all-printable? (mk-pair-probe 0 48 15 32 31 (strbuf-new 48))))
+                        (not (sb/ascii-all-printable? (mk-pair-probe 0 48 15 126 127 (strbuf-new 48))))
+                        (not (sb/ascii-all-printable? (mk-pair-probe 0 48 15 127 126 (strbuf-new 48))))
+                        (not (sb/ascii-all-printable? (mk-pair-probe 0 48 15 127 128 (strbuf-new 48))))
+                        (not (sb/ascii-all-printable? (mk-pair-probe 0 48 15 128 127 (strbuf-new 48))))
+                        (sb/ascii-all-printable? (mk-pair-probe 0 48 15 32 126 (strbuf-new 48)))
+                        (sb/ascii-all-printable? (mk-pair-probe 0 48 15 126 32 (strbuf-new 48)))) t9))
+         (t11 (chk "hsieh-all-0xff-wrap-stress"
+                   (let ((sff (mk-const-str 0 83 255 (strbuf-new 83))))
+                     (and (fx= (sb/hsieh-hash32 sff 0 83) (hsieh-ref sff 0 83))
+                          (fx= (sb/hsieh-hash32 sff 3 80) (hsieh-ref sff 3 80))
+                          (fx= (sb/hsieh-hash32 sff 1 64) (hsieh-ref sff 1 64)))) t10)))
+    t11))
+
+(def- hsieh-ref-loop ((s str) (p i64) (rem4 i64) (h i64)) -> i64
+  (if (fx<= rem4 0) h
+    (let* ((lo (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+           (hi (fxor (byte s (fx+ p 2)) (fxshl (byte s (fx+ p 3)) 8)))
+           (h1 (fxand (fx+ h lo) 4294967295))
+           (tmp (fxand (fxxor (fxshl hi 11) h1) 4294967295))
+           (h2 (fxand (fxxor (fxshl h1 16) tmp) 4294967295))
+           (h3 (fxand (fx+ h2 (fxshr h2 11)) 4294967295)))
+      (hsieh-ref-loop s (fx+ p 4) (fx- rem4 1) h3))))
+
+(def- hsieh-ref ((s str) (start i64) (n i64)) -> i64
+  (if (fx= n 0) 0
+    (let* ((rem (fxand n 3)) (n4 (fxshr n 2)) (p (fx+ start (fxshl n4 2)))
+           (h0 (hsieh-ref-loop s start n4 (fxand n 4294967295)))
+           (h1 (cond
+                 ((fx= rem 3)
+                  (let* ((a (fxand (fx+ h0 (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))) 4294967295))
+                         (b (fxand (fxxor a (fxshl a 16)) 4294967295))
+                         (sb (byte s (fx+ p 2))) (s8 (if (fx>= sb 128) (fx- sb 256) sb))
+                         (c (fxand (fxxor b (fxshl s8 18)) 4294967295)))
+                    (fxand (fx+ c (fxshr c 11)) 4294967295)))
+                 ((fx= rem 2)
+                  (let* ((a (fxand (fx+ h0 (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))) 4294967295))
+                         (b (fxand (fxxor a (fxshl a 11)) 4294967295)))
+                    (fxand (fx+ b (fxshr b 17)) 4294967295)))
+                 ((fx= rem 1)
+                  (let* ((sb (byte s p)) (s8 (if (fx>= sb 128) (fx- sb 256) sb))
+                         (a (fxand (fx+ h0 s8) 4294967295))
+                         (b (fxand (fxxor a (fxshl a 10)) 4294967295)))
+                    (fxand (fx+ b (fxshr b 1)) 4294967295)))
+                 (t h0)))
+           (f1 (fxand (fxxor h1 (fxshl h1 3)) 4294967295))
+           (f2 (fxand (fx+ f1 (fxshr f1 5)) 4294967295))
+           (f3 (fxand (fxxor f2 (fxshl f2 4)) 4294967295))
+           (f4 (fxand (fx+ f3 (fxshr f3 17)) 4294967295))
+           (f5 (fxand (fxxor f4 (fxshl f4 25)) 4294967295)))
+      (fxand (fx+ f5 (fxshr f5 6)) 4294967295))))
+
+(def- mk-pat-str ((i i64) (n i64) (b !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str b)
+    (mk-pat-str (fx+ i 1) n (strbuf-push-byte! b (fxand (fx+ (fx* i 131) 17) 255)))))
+
+(def- check-hsieh-lens ((s str) (st i64) (n i64) (hi i64)) -> bool
+  (cond
+    ((fx> n hi) t)
+    ((not (fx= (sb/hsieh-hash32 s st n) (hsieh-ref s st n))) nil)
+    (t (check-hsieh-lens s st (fx+ n 1) hi))))
+
+(def- check-hsieh-matrix ((st i64) (max-st i64)) -> bool
+  (if (fx> st max-st) t
+    (let ((s (mk-pat-str 0 110 (strbuf-new 110))))
+      (and (check-hsieh-lens s st 0 96) (check-hsieh-matrix (fx+ st 1) max-st)))))
+
+(def- mk-print-probe ((i i64) (n i64) (pos i64) (ch i64) (b !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str b)
+    (mk-print-probe (fx+ i 1) n pos ch (strbuf-push-byte! b (if (fx= i pos) ch 65)))))
+
+;; Build a length-n ASCII probe with adjacent bytes `(c0, c1)` placed at `(pos, pos+1)` for SWAR carry-boundary checks.
+(def- mk-pair-probe ((i i64) (n i64) (pos i64) (c0 i64) (c1 i64) (b !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str b)
+    (mk-pair-probe (fx+ i 1) n pos c0 c1
+      (strbuf-push-byte! b (cond ((fx= i pos) c0) ((fx= i (fx+ pos 1)) c1) (t 65))))))
+
+;; Build a length-n byte string filled with constant byte `ch` (e.g., 0xFF wrap stress for Hsieh hash).
+(def- mk-const-str ((i i64) (n i64) (ch i64) (b !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str b)
+    (mk-const-str (fx+ i 1) n ch (strbuf-push-byte! b ch))))
+
+(def- check-print-pos ((ch i64) (pos i64) (hi i64) (want bool)) -> bool
+  (cond
+    ((fx> pos hi) t)
+    ((not (eq (sb/ascii-all-printable? (mk-print-probe 0 33 pos ch (strbuf-new 33))) want)) nil)
+    (t (check-print-pos ch (fx+ pos 1) hi want))))
+
+(def- check-print-sweep ((ch i64) (hi i64)) -> bool
+  (if (fx> ch hi) t
+    (and (check-print-pos ch 0 31 (and (fx>= ch 32) (fx<= ch 126)))
+         (check-print-sweep (fx+ ch 1) hi))))
 
 ;; Verify every byte of u8-vec v in [i..n) equals expected byte val.
 (def- all-u8-eq? ((v u8-vec) (i i64) (n i64) (val i64)) -> bool

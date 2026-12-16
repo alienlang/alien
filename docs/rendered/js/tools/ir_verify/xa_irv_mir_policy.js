@@ -4471,7 +4471,8 @@ function xavAmirStCfie(st, a, b, m, e) {
       a,
       b,
       m,
-      e
+      e,
+      al_at(st, 18n)
     ];
   }
 }
@@ -4491,10 +4492,36 @@ function xavCfeEnP(e) {
   return al_bool((!((e & 4294967296n) === 0n)));
 }
 
-/** State `dst` carrying the CFI slots of `src`. */
+/** State `dst` carrying the CFI slots (14..17) and EFLAGS/cl slot (18) of `src`. */
 /** @param {XaiAmirSt} dst @param {XaiAmirSt} src @returns {XaiAmirSt} */
 function xavAmirStCfiOf(dst, src) {
-  return xavAmirStCfie(dst, al_at(src, 14n), al_at(src, 15n), al_at(src, 16n), al_at(src, 17n));
+  const s1 = xavAmirStCfie(dst, al_at(src, 14n), al_at(src, 15n), al_at(src, 16n), al_at(src, 17n));
+  const fu = al_at(src, 18n);
+  if ((al_at(s1, 18n) === fu)) {
+    return s1;
+  } else {
+    return [
+      al_at(s1, 0n),
+      al_at(s1, 1n),
+      al_at(s1, 2n),
+      al_at(s1, 3n),
+      al_at(s1, 4n),
+      al_at(s1, 5n),
+      al_at(s1, 6n),
+      al_at(s1, 7n),
+      al_at(s1, 8n),
+      al_at(s1, 9n),
+      al_at(s1, 10n),
+      al_at(s1, 11n),
+      al_at(s1, 12n),
+      al_at(s1, 13n),
+      al_at(s1, 14n),
+      al_at(s1, 15n),
+      al_at(s1, 16n),
+      al_at(s1, 17n),
+      fu
+    ];
+  }
 }
 
 /**

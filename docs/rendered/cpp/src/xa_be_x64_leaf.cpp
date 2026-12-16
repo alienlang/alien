@@ -1047,7 +1047,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{189},
       int64_t{139},
       int64_t{163},
-      int64_t{263}
+      int64_t{263},
+      int64_t{279},
+      int64_t{281}
     )
   ))) {
     return al_and(
@@ -1080,7 +1082,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{138},
       int64_t{207},
       int64_t{141},
-      int64_t{266}
+      int64_t{266},
+      int64_t{280}
     )
   ))) {
     return xa_be_x64_leaf_reg_ok_p_win(al_nth(int64_t{1}, ins), win64_p);
@@ -1215,6 +1218,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     )
   ))) {
     return xa_be_x64_leaf_all_flags();
+  } else if (op == int64_t{279}) {
+    if (al_equal(al_nth(int64_t{3}, ins), int64_t{5})) {
+      return sexp("cf", "of");
+    } else {
+      return xa_be_x64_leaf_all_flags();
+    }
+  } else if ((op == int64_t{280}) && al_is_int(al_nth(int64_t{2}, ins))) {
+    const auto c = al_nth(int64_t{2}, ins);
+    if (c == int64_t{1}) {
+      return xa_be_x64_leaf_all_flags();
+    } else if ((c >= int64_t{2}) && (c <= int64_t{31})) {
+      return sexp("cf", "pf", "zf", "sf");
+    } else {
+      return nullptr;
+    }
   } else if (op == int64_t{263}) {
     return sexp("cf", "of", "sf", "af", "pf");
   } else if (al_truthy(xa_be_x64_leaf_in_p(op, sexp(int64_t{34}, int64_t{35}, int64_t{36}))) &&
@@ -1227,7 +1245,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     } else {
       return sexp("cf", "pf", "zf", "sf");
     }
-  } else if (al_truthy(xa_be_x64_leaf_in_p(op, sexp(int64_t{37}, int64_t{77})))) {
+  } else if (al_truthy(xa_be_x64_leaf_in_p(op, sexp(int64_t{37}, int64_t{77}, int64_t{281})))) {
     return sexp("cf", "of");
   } else if (al_truthy(xa_be_x64_leaf_in_p(op, sexp(int64_t{78}, int64_t{139})))) {
     return sexp("zf");
@@ -1371,7 +1389,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{145},
       int64_t{148},
       int64_t{163},
-      int64_t{266}
+      int64_t{266},
+      int64_t{279},
+      int64_t{280},
+      int64_t{281}
     )
   ))) {
     return xa_be_x64_leaf_flags_dead_p(
@@ -1443,7 +1464,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{135},
       int64_t{143},
       int64_t{245},
-      int64_t{261}
+      int64_t{261},
+      int64_t{281}
     )
   ))) {
     return al_equal(al_nth(int64_t{2}, ins), r);
@@ -1506,7 +1528,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{138},
       int64_t{207},
       int64_t{141},
-      int64_t{266}
+      int64_t{266},
+      int64_t{280}
     )
   ))) {
     return al_equal(al_nth(int64_t{1}, ins), r);
@@ -1528,7 +1551,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{139},
       int64_t{163},
       int64_t{189},
-      int64_t{263}
+      int64_t{263},
+      int64_t{279}
     )
   ))) {
     return (al_equal(al_nth(int64_t{1}, ins), r) || al_equal(al_nth(int64_t{2}, ins), r));

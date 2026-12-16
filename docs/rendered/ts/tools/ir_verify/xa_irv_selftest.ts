@@ -3922,7 +3922,7 @@ function xavAirNegExpectedGroup06(): XaiStrPairList {
       "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"
     ),
     cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..278: 182"),
+    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..281: 182"),
     cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
     cons(
       "air-mir-neg-w10-nhr-wrong-slot",
@@ -5354,8 +5354,12 @@ function xavAirNegExpectedGroup18(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-avx2-op264-oob",
-      "xfn_avx2_6@1: malformed IR instruction (expected a proper list headed by an opcode 0..278): (279 0 1)"
+      "xfn_avx2_6@1: malformed IR instruction (expected a proper list headed by an opcode 0..281): (282 0 1)"
     ),
+    cons("air-mir-neg-alu32-kind6", "xfn_a32_1@1: invalid alu32-rr operand in op 279"),
+    cons("air-mir-neg-sh32-imm0", "xfn_a32_2@1: invalid sh32-ri operand in op 280"),
+    cons("air-mir-neg-sh32-imm32", "xfn_a32_3@1: invalid sh32-ri operand in op 280"),
+    cons("air-mir-neg-imul32-imm-ovf", "xfn_a32_4@1: invalid imul-rri32 operand in op 281"),
     cons("air-mir-neg-roundsd-imm256", "xfn_rnd_imm@1: invalid SSE/SSSE3 xxi imm8 operand in op 262"),
     cons("air-mir-neg-vprolq-imm256", "xfn_vprol_imm@1: invalid SSE/SSSE3 xxi imm8 operand in op 265"),
     cons("air-mir-neg-r16-op261-r12", "xfn_r16_op261@5: unauthorized write to nursery pointer r12"),

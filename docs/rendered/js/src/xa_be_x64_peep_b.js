@@ -745,6 +745,9 @@ function xaBeX64ExtDefMask(ins) {
     case 266n:
     case 271n:
     case 272n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return al_wrap((1n << (nth(1n, ins) & 63n)));
     }
@@ -1298,7 +1301,9 @@ function xaBeX64SpMentionsRegP(ins, r) {
     (op === 245n) ||
     (op === 261n) ||
     (op === 163n) ||
-    (op === 189n))) {
+    (op === 189n) ||
+    (op === 279n) ||
+    (op === 281n))) {
     return (al_bool((nth(1n, ins) === r)) || al_bool((nth(2n, ins) === r)));
   } else if (((op === 3n) ||
     (op === 39n) ||
@@ -1340,7 +1345,8 @@ function xaBeX64SpMentionsRegP(ins, r) {
     (op === 141n) ||
     (op === 142n) ||
     (op === 183n) ||
-    (op === 266n))) {
+    (op === 266n) ||
+    (op === 280n))) {
     return al_bool((nth(1n, ins) === r));
   } else if (((op === 40n) ||
     (op === 41n) ||
@@ -5681,6 +5687,10 @@ function xaBeX64StSlotDeadP(xs, off, fuel) {
           case 148n:
           case 163n:
           case 183n:
+          case 266n:
+          case 279n:
+          case 280n:
+          case 281n:
           {
             return true;
           }

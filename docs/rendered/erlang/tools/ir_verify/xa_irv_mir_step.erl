@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 113 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/5, xav_amir_jtbl_find_mov/5, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_amir_compute_fxret/2]).
+-export([xav_amir_fu_join/2, xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/5, xav_amir_jtbl_find_mov/5, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6, xav_amir_compute_fxret/2]).
 
 %% Inline fast-path macro for `xav-amir-step-fpm-fast`: uses precomputed `bare` (`xav-fpm-bare-p fpm`) to avoid
 %% redundant `fpm` probes and 10-arg calls on ~85% of instructions.
@@ -14,24 +14,128 @@ xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, Bare, L2b, Rmask, W
 %% asks for it (xav-ubnd-step-inst), and the closure CFI words when bit 33 does (xav-amir-cfi-words, computed from the
 %% demoted kinds; otherwise the CFI slots of `st` carry over); `sw` packs the GPR read (bits 0..15) and write (bits
 %% 16..31) masks of `ins`; when its bit 34 is clear, `st` itself if every slot is unchanged.
+%% Join two slot-18 EFLAGS/cl words across a CFG merge: MAY-undef bits 0..4 union, MUST ZF_DEF bit 5 intersects,
+%% and known-cl class bits 6..7 survive only when equal on both incoming edges.
+% -spec xav_amir_fu_join(integer(), integer()) -> integer().
+xav_amir_fu_join(A, B) ->
+    ((((A bor B) band 31) bor ((A band B) band 32)) bor case ((A band 192) =:= (B band 192)) of
+    true -> (A band 192);
+    false -> 0
+end).
+
+%% Step slot-18 EFLAGS/cl word `fu0`: bits 0..3=CF/ZF/OF/SF-PF MAY-undef, 4=bt-rr hint, 5=ZF MUST-defined bit,
+%% bits 6..7=known `cl & 63` class (0=unk, 1=0, 2=1, 3=>1); `tzcnt` (189) joins BMI1 `tzcnt` and pre-BMI1 `bsf`
+%% (so CF stays MAY-undef on baseline x86-64 without a verified BMI1 guarantee).
+% local
+% -spec xav_amir_step_fu(list(), integer(), integer()) -> integer().
+xav_amir_step_fu(Ins, Fu0, Sw) ->
+    Op = al_car(Ins),
+    Fu = (Fu0 band 63),
+    Cl0 = ((Fu0 bsr 6) band 3),
+    case ((Op =:= 9) orelse (Op =:= 59)) of
+        true -> 0;
+        false ->
+            Fl1 = case (Op =:= 263) of
+                true -> case (not ((Fu band 32) =:= 0)) of
+                    true -> 60;
+                    false -> 30
+                end;
+                false -> case ((Op =:= 78) orelse (Op =:= 139) orelse (Op =:= 189)) of
+                    true -> 45;
+                    false -> case ((Op =:= 37) orelse
+                        (Op =:= 63) orelse
+                        (Op =:= 64) orelse
+                        (Op =:= 77) orelse
+                        (Op =:= 281) orelse
+                        ((Op =:= 279) andalso (xav_i3(Ins) =:= 5))) of
+                        true -> 10;
+                        false -> case ((Op =:= 65) orelse (Op =:= 66) orelse (Op =:= 238)) of
+                            true -> 15;
+                            false -> case (Op =:= 280) of
+                                true -> case (xav_i2(Ins) =:= 1) of
+                                    true -> 32;
+                                    false -> 36
+                                end;
+                                false -> case ((Op >= 34) andalso (Op =< 36)) of
+                                    true -> Sc = (xav_i2(Ins) band 63),
+                                    case (Sc =:= 0) of
+                                        true -> Fu;
+                                        false -> case (Sc =:= 1) of
+                                            true -> 32;
+                                            false -> 36
+                                        end
+                                    end;
+                                    false -> case ((Op =:= 57) orelse (Op =:= 58) orelse (Op =:= 67)) of
+                                        true -> case Cl0 of
+                                            1 -> Fu;
+                                            2 -> 32;
+                                            3 -> 36;
+                                            _ -> ((Fu band 47) bor 4)
+                                        end;
+                                        false -> case ((Op =:= 137) orelse (Op =:= 183)) of
+                                            true -> Sc_1 = (xav_i2(Ins) band case (Op =:= 137) of
+    true -> 31;
+    false -> 63
+end),
+                                            case (Sc_1 =:= 0) of
+                                                true -> Fu;
+                                                false -> case (Sc_1 =:= 1) of
+                                                    true -> (Fu band 42);
+                                                    false -> ((Fu band 42) bor 4)
+                                                end
+                                            end;
+                                            false -> case (((Op >= 10) andalso (Op =< 13)) orelse
+                                                ((Op >= 22) andalso (Op =< 33)) orelse
+                                                (Op =:= 61) orelse
+                                                (Op =:= 69) orelse
+                                                (Op =:= 72) orelse
+                                                (Op =:= 74) orelse
+                                                (Op =:= 91) orelse
+                                                (Op =:= 163) orelse
+                                                (Op =:= 190) orelse
+                                                (Op =:= 235) orelse
+                                                (Op =:= 236) orelse
+                                                (Op =:= 266) orelse
+                                                (Op =:= 279)) of
+                                                true -> 32;
+                                                false -> Fu
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end,
+            Cl1 = case ((Op =:= 4) andalso (xav_i1(Ins) =:= 1) andalso al_truthy(fixnump(xav_i2(Ins)))) of
+                true -> K = (xav_i2(Ins) band 63),
+                case (K =:= 0) of
+                    true -> 1;
+                    false -> case (K =:= 1) of
+                        true -> 2;
+                        false -> 3
+                    end
+                end;
+                false -> case (((Op =:= 24) orelse
+                        (Op =:= 27) orelse
+                        (Op =:= 163) orelse
+                        ((Op =:= 279) andalso ((xav_i3(Ins) =:= 1) orelse (xav_i3(Ins) =:= 4)))) andalso
+                    (xav_i1(Ins) =:= 1) andalso
+                    (xav_i2(Ins) =:= 1)) of
+                    true -> 1;
+                    false -> case (not ((Sw band 131072) =:= 0)) of
+                        true -> 0;
+                        false -> Cl0
+                    end
+                end
+            end,
+            (Fl1 bor al_wrap((Cl1 bsl 6)))
+    end.
+
 % -spec xav_amir_mk_stf(list(), any(), xai_amir_st(), integer(), xai_str_int_map(), xai_str_set(), integer(), integer(), integer(), integer(), integer(), integer(), xai_rslots_map(), any(), integer(), integer(), xai_fp_map(), xai_int_int_map(), integer(), integer()) -> xai_amir_st().
 xav_amir_mk_stf(Ins, PrevIns, St, Sw, L2b, CodeLbls, Rsp, Nslots, Flags, Amask, R12b, Vk, Rslots, Soffs, Aux, Nfx, Fpm, Ubnds, Um, Cd) ->
-    OpF = al_car(Ins),
-    Cd_1 = case (OpF =:= 263) of
-        true -> (Cd bor 144115188075855872);
-        false -> case (((OpF >= 10) andalso (OpF =< 13)) orelse
-            ((OpF >= 22) andalso (OpF =< 33)) orelse
-            (OpF =:= 9) orelse
-            (OpF =:= 59) orelse
-            (OpF =:= 61) orelse
-            (OpF =:= 69) orelse
-            (OpF =:= 91) orelse
-            (OpF =:= 163) orelse
-            (OpF =:= 266)) of
-            true -> (Cd band (144115188075855872 bxor -1));
-            false -> Cd
-        end
-    end,
+    Fu = xav_amir_step_fu(Ins, al_at(St, 18), Sw),
     M = case al_truthy(xav_fpm_bare_p(Fpm)) of
         true -> 0;
         false -> (al_map_get_or(Fpm, 36, 0) bor al_map_get_or(Fpm, 37, 0))
@@ -45,7 +149,8 @@ xav_amir_mk_stf(Ins, PrevIns, St, Sw, L2b, CodeLbls, Rsp, Nslots, Flags, Amask, 
                 (Flags =:= al_at(St, 2)) andalso
                 (Fpm =:= al_at(St, 10)) andalso
                 (Rslots =:= al_at(St, 6)) andalso
-                (Cd_1 =:= al_at(St, 13)) andalso
+                (Cd =:= al_at(St, 13)) andalso
+                (Fu =:= al_at(St, 18)) andalso
                 (Amask =:= al_at(St, 3)) andalso
                 (R12b =:= al_at(St, 4)) andalso
                 (Nfx =:= al_at(St, 9)) andalso
@@ -69,11 +174,12 @@ xav_amir_mk_stf(Ins, PrevIns, St, Sw, L2b, CodeLbls, Rsp, Nslots, Flags, Amask, 
                         Fpm,
                         Ubnds,
                         Um,
-                        Cd_1,
+                        Cd,
                         al_at(St, 14),
                         al_at(St, 15),
                         al_at(St, 16),
-                        al_at(St, 17)
+                        al_at(St, 17),
+                        Fu
                     ])
             end;
         false ->
@@ -91,8 +197,8 @@ xav_amir_mk_stf(Ins, PrevIns, St, Sw, L2b, CodeLbls, Rsp, Nslots, Flags, Amask, 
                 false -> xav_nfx_clr_mask(Nfx, M)
             end,
             Cd1 = case (M =:= 0) of
-                true -> Cd_1;
-                false -> xav_cd_clr_ptr60(Cd_1, M)
+                true -> Cd;
+                false -> xav_cd_clr_ptr60(Cd, M)
             end,
             {values, Ub1, Um1} = case ((Sw band 4294967296) =:= 0) of
                 true -> {values, Ubnds, Um};
@@ -113,6 +219,7 @@ xav_amir_mk_stf(Ins, PrevIns, St, Sw, L2b, CodeLbls, Rsp, Nslots, Flags, Amask, 
                 (Rslots =:= al_at(St, 6)) andalso
                 (Cm =:= al_at(St, 16)) andalso
                 (Cd1 =:= al_at(St, 13)) andalso
+                (Fu =:= al_at(St, 18)) andalso
                 (Amask =:= al_at(St, 3)) andalso
                 (R12b =:= al_at(St, 4)) andalso
                 (Nfx1 =:= al_at(St, 9)) andalso
@@ -141,7 +248,8 @@ xav_amir_mk_stf(Ins, PrevIns, St, Sw, L2b, CodeLbls, Rsp, Nslots, Flags, Amask, 
                         A,
                         B,
                         Cm,
-                        Ce
+                        Ce,
+                        Fu
                     ])
             end
     end.
@@ -320,18 +428,49 @@ xav_amir_link_taint_fpm(F, Ins, Op, Mkind, Base, Disp, Width, Rsp, Framed, RbpSa
 %% and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
 % -spec xav_amir_step_inst(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), any(), boolean(), xai_str_int_map(), any(), xai_str_set(), integer()) -> any().
 xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNgc, IsJtblLast, L2b, RtTbls, CodeLbls, Need) ->
-    case ((not ((al_at(St, 13) band 144115188075855872) =:= 0)) andalso
+    case ((not ((al_at(St, 18) band 1) =:= 0)) andalso
         al_truthy(begin
             Op0 = al_car(Ins),
-            ((Op0 =:= 5) orelse (Op0 =:= 6) orelse (Op0 =:= 76) orelse (Op0 =:= 140))
-        end) andalso
-        al_truthy(begin
-            Cc0 = xav_i1(Ins),
-            (not ((Cc0 =:= "b") orelse (Cc0 =:= "ae")))
+            ((Op0 =:= 29) orelse (Op0 =:= 30))
         end)) of
-        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": condition code '" ++ al_str(xav_i1(Ins)) ++ "' reads non-CF flag after bt-rr (op 263)")};
-        false ->
-            Op = al_car(Ins),
+        true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": opcode " ++ case (al_car(Ins) =:= 29) of
+    true -> "adc";
+    false -> "sbb"
+end ++ " reads undefined CF after partial flag writer")};
+        false -> case ((not ((al_at(St, 18) band 15) =:= 0)) andalso
+            al_truthy(begin
+                Op0_1 = al_car(Ins),
+                ((Op0_1 =:= 5) orelse (Op0_1 =:= 6) orelse (Op0_1 =:= 76) orelse (Op0_1 =:= 140))
+            end) andalso
+            al_truthy(begin
+                Cc0 = xav_i1(Ins),
+                Fu = (al_at(St, 18) band 15),
+                M = case ((Cc0 =:= "b") orelse (Cc0 =:= "ae")) of
+                    true -> 1;
+                    false -> case ((Cc0 =:= "e") orelse (Cc0 =:= "ne")) of
+                        true -> 2;
+                        false -> case ((Cc0 =:= "be") orelse (Cc0 =:= "a")) of
+                            true -> 3;
+                            false -> case ((Cc0 =:= "o") orelse (Cc0 =:= "no")) of
+                                true -> 4;
+                                false -> case ((Cc0 =:= "l") orelse (Cc0 =:= "ge")) of
+                                    true -> 12;
+                                    false -> case ((Cc0 =:= "le") orelse (Cc0 =:= "g")) of
+                                        true -> 14;
+                                        false -> 8
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end,
+                (not ((Fu band M) =:= 0))
+            end)) of
+            true -> {values, nil, St, case (not ((al_at(St, 18) band 16) =:= 0)) of
+    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": condition code '" ++ al_str(xav_i1(Ins)) ++ "' reads non-CF flag after bt-rr (op 263)");
+    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": condition code '" ++ al_str(xav_i1(Ins)) ++ "' reads undefined flag after partial flag writer")
+end};
+            false -> Op = al_car(Ins),
             Rsp = al_at(St, 0),
             Nslots = al_at(St, 1),
             Flags = al_at(St, 2),
@@ -592,6 +731,7 @@ xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
                     end
                 end
             end
+        end
     end.
 
 %% Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
@@ -3797,12 +3937,13 @@ xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, Jinfo, NextTailK,
                 CurAux = al_at(St, 8),
                 CurNfx = al_at(St, 9),
                 case ((not al_truthy(xav_flag_pm(al_at(St, 2), 512))) andalso
-                    ((al_at(St, 13) band 144115188075855872) =:= 0) andalso
+                    ((al_at(St, 18) band 15) =:= 0) andalso
                     ((Op =:= 0) orelse
                         (Op =:= 75) orelse
                         (Op =:= 191) orelse
                         (Op =:= 267) orelse
-                        (((Op =:= 10) orelse (Op =:= 13) orelse (Op =:= 22) orelse (Op =:= 28)) andalso
+                        (((al_at(St, 18) band 63) =:= 32) andalso
+                            ((Op =:= 10) orelse (Op =:= 13) orelse (Op =:= 22) orelse (Op =:= 28)) andalso
                             (not al_truthy(xav_amir_nhr_flag_read_p(Ins, Op, RtTbls, FnName)))) orelse
                         (((Op =:= 5) orelse (Op =:= 6)) andalso maps:is_key(xav_lbl_key(xav_i2(Ins)), L2b)) orelse
                         (((Op =:= 7) orelse (Op =:= 8)) andalso maps:is_key(xav_lbl_key(xav_i1(Ins)), L2b)))) of
@@ -5472,8 +5613,8 @@ xav_amir_pre_insts(Insts, Idx, Fname, CodeLbls, Owners, DupErr, Ll) ->
             case (not ((Alen > 0) andalso
                 is_number(al_car(Ins)) andalso
                 (al_car(Ins) >= 0) andalso
-                (al_car(Ins) =< 278))) of
-                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..278): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
+                (al_car(Ins) =< 281))) of
+                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..281): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
                 false -> case ((not (al_car(Ins) =:= 0)) orelse (Alen < 2)) of
                     true -> xav_amir_pre_insts(al_cdr(Insts), al_wrap((Idx + 1)), Fname, CodeLbls, Owners, DupErr, Ll);
                     false -> L = xav_i1(Ins),

@@ -644,11 +644,18 @@ func xavBuildEncCodeIr() -> [Any] {
     let a_67 = xavGenSseMem(136, xregs, mBases, mDisps, a_66)
     let a_68 = xavGenAluriOps([137], [0, 1, 3, 8, 12, 15], [0, 1, 7, 13, 16, 31], a_67)
     let a_69 = xavGenAluriOps([266], [0, 1, 3, 8, 12, 15], [-128, -1, 0, 1, 127, 1000, -1000], a_68)
-    let a_70 = xavGenAluriOps([183], xavIntRange(0, 16, nil), xavIntRange(1, 64, nil), a_69)
-    let a_71 = xavPushInsts(a_70, 186(0), 186(1), 186(2))
-    let a_72 = xavPushInsts(a_71, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
-    let a_73 = xavPushInsts(
-        a_72,
+    let a_70 = xavGenCross(279, [[0, 1, 7, 8, 12, 15], [0, 2, 6, 8, 13, 15], [0, 1, 2, 3, 4, 5]], a_69)
+    let a_71 = xavGenCross(280, [[0, 1, 3, 7, 8, 12, 15], [1, 5, 11, 16, 31], [0, 1, 2]], a_70)
+    let a_72 = xavGenCross(
+        281,
+        [[0, 1, 7, 8, 15], [0, 2, 6, 8, 15], [-128, -1, 0, 1, 127, 461845907, -862048943]],
+        a_71
+    )
+    let a_73 = xavGenAluriOps([183], xavIntRange(0, 16, nil), xavIntRange(1, 64, nil), a_72)
+    let a_74 = xavPushInsts(a_73, 186(0), 186(1), 186(2))
+    let a_75 = xavPushInsts(a_74, 138(0), 138(1), 138(3), 138(7), 138(8), 138(12), 138(15))
+    let a_76 = xavPushInsts(
+        a_75,
         207(0),
         207(1),
         207(3),
@@ -660,19 +667,19 @@ func xavBuildEncCodeIr() -> [Any] {
         207(13),
         207(15)
     )
-    let a_74 = xavGenSseMem(122, xregs, mBases, mDisps, a_73)
-    let a_75 = xavPushInsts(a_74, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
-    let a_76 = xavPushInsts(a_75, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
-    let a_77 = xavPushInsts(a_76, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0), 125(0, 15, 8, 0))
-    let a_78 = xavGenSseMem(126, xregs, mBases, mDisps, a_77)
-    let a_79 = xavGenSseMem(127, xregs, mBases, mDisps, a_78)
-    let a_80 = xavGenSseMem(128, xregs, mBases, mDisps, a_79)
-    let a_81 = xavPushInsts(a_80, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
-    let a_82 = xavPushInsts(a_81, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
-    let a_83 = xavPushInsts(a_82, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
-    let a_84 = xavGenR5Ops(ccs, a_83)
-    let a_85 = xavPushInsts(a_84, 21(), 0(".Lfar"))
-    return reverse(a_85)
+    let a_77 = xavGenSseMem(122, xregs, mBases, mDisps, a_76)
+    let a_78 = xavPushInsts(a_77, 123(0, 7, 8), 123(8, 12, 15), 123(15, 0, 12))
+    let a_79 = xavPushInsts(a_78, 124(0, 7, 8), 124(12, 15, 0), 124(8, 8, 15))
+    let a_80 = xavPushInsts(a_79, 125(0, 7, 8), 125(8, 12, 15), 125(15, 8, 0), 125(0, 15, 8, 0))
+    let a_81 = xavGenSseMem(126, xregs, mBases, mDisps, a_80)
+    let a_82 = xavGenSseMem(127, xregs, mBases, mDisps, a_81)
+    let a_83 = xavGenSseMem(128, xregs, mBases, mDisps, a_82)
+    let a_84 = xavPushInsts(a_83, 129(0, 7, 8), 129(8, 12, 15), 129(15, 0, 12))
+    let a_85 = xavPushInsts(a_84, 130(0, 7, 8), 130(12, 15, 0), 130(8, 8, 15))
+    let a_86 = xavPushInsts(a_85, 131(0, 7, 8), 131(8, 12, 15), 131(15, 8, 0))
+    let a_87 = xavGenR5Ops(ccs, a_86)
+    let a_88 = xavPushInsts(a_87, 21(), 0(".Lfar"))
+    return reverse(a_88)
 }
 
 /// Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).

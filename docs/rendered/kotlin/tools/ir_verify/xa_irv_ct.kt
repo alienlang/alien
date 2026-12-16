@@ -163,24 +163,24 @@ fun xcbSetSh3(st: Any?, vn: Any?, orig: Any?): Any? {
     }
 }
 
-// Flags accessor: (vec s src).
+// Flags accessor: 5-element vector (vec s src x k fu) with bits 0..5 SDM definedness and bits 6..9 per-flag taint.
 fun xcbFlags(st: Any?): Any? {
     return st[1]
 }
 
-// Replace the flags (the optional third flags element records (vn-of-left . right-non-negative) for compares).
+// Replace flags (slot 3 = compare right-operand `k`, slot 4 = 6-bit SDM definedness + 4-bit per-flag taint `ft`).
 fun xcbSetFlags(st: Any?, s: Any?, src: Any?): Any? {
-    return listOf(st[0], listOf(s, src, null), st[2], st[3])
+    return listOf(st[0], listOf(s, src, null, null, if (s != null) 960L else 0L), st[2], st[3])
 }
 
 // Replace the flags, recording compare operand facts x.
 fun xcbSetFlagsX(st: Any?, s: Any?, src: Any?, x: Any?): Any? {
-    return listOf(st[0], listOf(s, src, x), st[2], st[3])
+    return listOf(st[0], listOf(s, src, x, null, if (s != null) 960L else 0L), st[2], st[3])
 }
 
 // Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
 fun xcbSetFlagsXk(st: Any?, s: Any?, src: Any?, x: Any?, k: Any?): Any? {
-    return listOf(st[0], listOf(s, src, x, k), st[2], st[3])
+    return listOf(st[0], listOf(s, src, x, k, if (s != null) 960L else 0L), st[2], st[3])
 }
 
 // Known right operand value recorded by the last compare, or nil.
@@ -445,7 +445,10 @@ fun xcbJoin(a: Any?, b: Any?, spk: Long): Any? {
             }
             return listOf(
                 regs,
-                listOf((fa[0] != null || fb[0] != null), if (fa[1] == fb[1]) fa[1] else null, null),
+                run {
+                    val w = xcbFuJoin(xcbFlagsFu(fa), xcbFlagsFu(fb))
+                    listOf(!((w shr 6L) == 0L), if (fa[1] == fb[1]) fa[1] else null, null, null, w)
+                },
                 if (sp == null) emptyMap() else xcbJoinMap(a[2], b[2]),
                 emptyMap()
             )
@@ -469,7 +472,7 @@ fun xcbSer(st: Any?): String {
     if (st == null) {
         return "_"
     } else {
-        return xcbSerMap(st[0]) + "|" + st[1][0].toString() + st[1][1].toString() + "|" + xcbSerMap(st[2])
+        return xcbSerMap(st[0]) + "|" + st[1][0].toString() + st[1][1].toString() + ":" + xcbFlagsFu(st[1]).toString() + "|" + xcbSerMap(st[2])
     }
 }
 
@@ -542,24 +545,11 @@ fun xcbDecide(cc0: String, src: Any?): Long {
                 }
             }
         }
-        k == "no-ovf" -> {
-            when {
-                cc == "o" -> {
-                    return 0L
-                }
-                cc == "no" -> {
-                    return 1L
-                }
-                else -> {
-                    return -1L
-                }
-            }
-        }
         k == "vals" -> {
             return xcbDecideVals(cc, nth(1L, src), nth(2L, src))
         }
         else -> {
-            return -1L
+            return xcbDecideExt(k, cc, src)
         }
     }
 }
@@ -1418,29 +1408,9 @@ fun xcbStepShiftK(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     }
 }
 
-// Variable shifts by cl: a secret count is a sink; enforces exact arity and GPR 0..15.
+// Variable shifts by cl: a secret count is a sink; enforces exact arity, GPR 0..15, and exact known `cl & 63` transfer.
 fun xcbStepShiftCl(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
-    if (!(xavListLen(ins) == 2L && (xavRegOkP(nth(1L, ins))) != null)) {
-        return listOf(
-            xctViol(c, xcbWhere(c, idx) + ": invalid register in variable shift (fail closed)"),
-            st,
-            3L,
-            null
-        )
-    } else {
-        val d = nth(1L, ins)
-        val a = xcbReg(st, d)
-        val cnt = xcbReg(st, 1L)
-        val c1 = if (xctS(cnt) != null) xctViol(c, xcbWhere(c, idx) + ": secret variable shift count in cl") else c
-        val r0 = xctData(listOf(a, cnt))
-        val r = if (nth(0L, ins) == 67L && xctFx(a) != null) (r0 + (4L to true)) else r0
-        return listOf(
-            c1,
-            xcbSetFlags(xcbSet(st, d, r), (xcbFlags(st)[0] != null || xctS(r) != null), null),
-            0L,
-            null
-        )
-    }
+    return xcbStepShiftClImpl(c, st, ins, idx)
 }
 
 // cmp/test (rr and ri): flags only; enforces exact arity and x86-64 register/imm32 encodability.
@@ -1518,7 +1488,7 @@ fun xcbStepFlagUse(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val op = nth(0L, ins)
     val al = xavListLen(ins)
     val fl = xcbFlags(st)
-    val fs = fl[0]
+    val fs = xcbFlagUseTaint(fl, op, ins)
     when {
         (op == 29L || op == 30L) -> {
             if (!(al == 3L && (xavRegOkP(nth(1L, ins))) != null && (xavRegOkP(nth(2L, ins))) != null)) {
@@ -2001,7 +1971,7 @@ fun xcbStepUnary(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 }
             }
         }
-        op == 77L -> {
+        (op == 77L || op == 281L) -> {
             val d = nth(1L, ins)
             val s = nth(2L, ins)
             val imm = nth(3L, ins)
@@ -2014,26 +1984,15 @@ fun xcbStepUnary(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 )
             } else {
                 val a = xcbReg(st, s)
-                val noOvf = (xctFx(a) != null && imm >= 0L && imm <= 8L)
-                val res = if (imm == 8L) xctShlK(a, 3L) else xctMul(a, xctConst(imm))
+                val noOvf = (op == 77L && xctFx(a) != null && imm >= 0L && imm <= 8L)
+                val res0 = if (op == 77L && imm == 8L) xctShlK(a, 3L) else xctMul(a, xctConst(imm))
+                val res = if (op == 281L) xctAnd(res0, xctConst(4294967295L)) else res0
                 return listOf(
                     c,
                     xcbSetFlags(
                         xcbSet(st, d, res),
                         (xcbFlags(st)[0] != null || xctS(a) != null),
-                        run {
-                            when {
-                                noOvf != null -> {
-                                    listOf("no-ovf")
-                                }
-                                !(xctS(a) != null) -> {
-                                    listOf("pub-o")
-                                }
-                                else -> {
-                                    null
-                                }
-                            }
-                        }
+                        if (noOvf != null) listOf("no-ovf") else null
                     ),
                     0L,
                     null
@@ -3863,7 +3822,7 @@ fun xcbUserCall(c: XaiCfgMap, st: Any?, lbl: String, entryOff: Long, tailP: Bool
         val cregs0 = xcbRegsDropDiPfx((((xcbRebase(st[0], negOff, null)) - "lr-reg") - "lr-slot"), cpfx)
         val cst = listOf(
             ((cregs0 + (spk to xctMk(null, 0L, 0L, null, null, null, 0L))) + ("sbfree" to xcbSbfree0())),
-            listOf(true, null, null),
+            listOf(true, null, null, null, 960L),
             emptyMap(),
             emptyMap()
         )
@@ -3894,7 +3853,10 @@ fun xcbUserCall(c: XaiCfgMap, st: Any?, lbl: String, entryOff: Long, tailP: Bool
             val loc0 = xcbCallLoc0(c2, st, lbl, tailP, idx, exDiz, cpfx)
             return Pair(c2, xcbAfterCall(
                 c2,
-                xcbSbfreeAdd(listOf(regs, listOf(true, null, null), xcbDangleMap(stLive[2], fr), loc0), fr)
+                xcbSbfreeAdd(
+                    listOf(regs, listOf(true, null, null, null, 960L), xcbDangleMap(stLive[2], fr), loc0),
+                    fr
+                )
             ))
         }
     }
@@ -4153,9 +4115,9 @@ fun xcbStepJcc(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             xcbPureTailP(c, c["lmap"][tgt], 0L) &&
             xcbPureTailP(c, idx + 1L, 0L))
         val cc = xcbCc(nth(1L, ins))
-        val pubO = (pairp(fl[1]) && fl[1].first == "pub-o" && (cc == "o" || cc == "no"))
+        val fs = xcbFlagTaint(fl, cc)
         val c1 = run {
-            if (dec < 0L && fl[0] != null && !(pubO != null) && !(sel != null)) {
+            if (dec < 0L && fs != null && !(sel != null)) {
                 xctViol(
                     c,
                     xcbWhere(c, idx) + ": jcc " + (nth(1L, ins)).toString() + " on secret RFLAGS (secret branch)"
@@ -4606,7 +4568,7 @@ fun xcbStepRsp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
 
 // Dispatch one MIR instruction: (values c st ctl tgt) with ctl 0 fallthrough, 1 conditional edge to tgt plus
 // fallthrough, 2 jump to tgt, 3 stop. Unmodeled opcodes fail closed.
-fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
+fun xcbStepX64(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val op = if (xavListLen(ins) >= 1L) ins.first else null
     when {
         !(fixnump(op) != null) -> {
@@ -4624,14 +4586,20 @@ fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         )) != null -> {
             return xcbStepAlu(c, st, ins, idx)
         }
+        (op == 279L || op == 280L) -> {
+            return xcbStepAlu32(c, st, ins, idx)
+        }
         (op == 34L || op == 35L || op == 36L) -> {
             return xcbStepShiftK(c, st, ins, idx)
         }
         (op == 57L || op == 58L || op == 67L) -> {
             return xcbStepShiftCl(c, st, ins, idx)
         }
-        (op == 10L || op == 22L || op == 13L || op == 28L || op == 263L) -> {
+        (op == 10L || op == 22L || op == 13L || op == 28L) -> {
             return xcbStepCmp(c, st, ins, idx)
+        }
+        op == 263L -> {
+            return xcbStepBt(c, st, ins, idx)
         }
         (op == 29L || op == 30L || op == 76L || op == 140L) -> {
             return xcbStepFlagUse(c, st, ins, idx)
@@ -4641,7 +4609,10 @@ fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         }
         (xavListAnyP(
             { x: Long -> x == op },
-            listOf(52L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 69L, 77L, 78L, 189L, 137L, 138L, 207L, 139L)
+            listOf(
+                52L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 69L, 77L, 78L, 189L, 137L, 138L,
+                207L, 139L, 281L
+            )
         )) != null -> {
             return xcbStepUnary(c, st, ins, idx)
         }
@@ -5256,7 +5227,8 @@ private fun xcbAvx2268276SelftestOkP(c0: XaiCfgMap, st0: Any?): Boolean {
             0L,
             "floating-point MIR opcode 270"
         ) &&
-        xcbAvx2AllFailP(c0, stPub, badOps, 60L, 3L, "invalid x86-64 SIMD operand"))
+        xcbAvx2AllFailP(c0, stPub, badOps, 60L, 3L, "invalid x86-64 SIMD operand") &&
+        xcbAlu32SelftestOkP() != null)
 }
 
 // Direct unit checks for l.tag (unaligned secret pointer + invalid immediate 0/7/arity) and l.fix.word without tag0.
@@ -5407,7 +5379,7 @@ fun xcbEntryState(avs: List<Any?>, ps: Any?): Any? {
     val regs2 = xcbBindTypedArgs(regs, argr, fpr, ps, avs)
     return listOf(
         ((((regs2 + (12L to xctHpEntryAv())) + (4L to xctMk(null, 0L, 0L, null, null, null, 0L))) + ("tcself" to xcaTcAv())) + ("sbfree" to xcbSbfree0())),
-        listOf(true, null, null),
+        listOf(true, null, null, null, 960L),
         emptyMap(),
         emptyMap()
     )

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 113 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -72,18 +72,102 @@ export function xavAmirStepFpmInline(ins: unknown, prevIns: unknown, op: unknown
  * asks for it (xav-ubnd-step-inst), and the closure CFI words when bit 33 does (xav-amir-cfi-words, computed from the
  * demoted kinds; otherwise the CFI slots of `st` carry over); `sw` packs the GPR read (bits 0..15) and write (bits
  * 16..31) masks of `ins`; when its bit 34 is clear, `st` itself if every slot is unchanged.
+ * Join two slot-18 EFLAGS/cl words across a CFG merge: MAY-undef bits 0..4 union, MUST ZF_DEF bit 5 intersects,
+ * and known-cl class bits 6..7 survive only when equal on both incoming edges.
  */
+export function xavAmirFuJoin(a: bigint, b: bigint): bigint {
+  return ((((a | b) & 31n) | ((a & b) & 32n)) | (((a & 192n) === (b & 192n)) ? (a & 192n) : 0n));
+}
+
+/**
+ * Step slot-18 EFLAGS/cl word `fu0`: bits 0..3=CF/ZF/OF/SF-PF MAY-undef, 4=bt-rr hint, 5=ZF MUST-defined bit,
+ * bits 6..7=known `cl & 63` class (0=unk, 1=0, 2=1, 3=>1); `tzcnt` (189) joins BMI1 `tzcnt` and pre-BMI1 `bsf`
+ * (so CF stays MAY-undef on baseline x86-64 without a verified BMI1 guarantee).
+ */
+// local
+function xavAmirStepFu(ins: readonly unknown[], fu0: bigint, sw: bigint): bigint {
+  const op = head(ins);
+  const fu = (fu0 & 63n);
+  const cl0 = ((fu0 >> 6n) & 3n);
+  if (((op === 9n) || (op === 59n))) {
+    return 0n;
+  } else {
+    const fl1 = ((op === 263n) ? ((!((fu & 32n) === 0n)) ? 60n : 30n) : (((op === 78n) || (op === 139n) || (op === 189n)) ? 45n : (((op === 37n) ||
+      (op === 63n) ||
+      (op === 64n) ||
+      (op === 77n) ||
+      (op === 281n) ||
+      ((op === 279n) && al_equal(xavI3(ins), 5n))) ? 10n : (((op === 65n) || (op === 66n) || (op === 238n)) ? 15n : ((op === 280n) ? (al_equal(xavI2(ins), 1n) ? 32n : 36n) : (((op >= 34n) && (op <= 36n)) ? (() => {
+      const sc = (xavI2(ins) & 63n);
+      if ((sc === 0n)) {
+        return fu;
+      } else if ((sc === 1n)) {
+        return 32n;
+      } else {
+        return 36n;
+      }
+    })() : (((op === 57n) || (op === 58n) || (op === 67n)) ? (() => {
+      switch (cl0) {
+        case 1n:
+        {
+          return fu;
+        }
+        case 2n:
+        {
+          return 32n;
+        }
+        case 3n:
+        {
+          return 36n;
+        }
+        default:
+        {
+          return ((fu & 47n) | 4n);
+        }
+      }
+    })() : (((op === 137n) || (op === 183n)) ? (() => {
+      const sc = (xavI2(ins) & ((op === 137n) ? 31n : 63n));
+      if ((sc === 0n)) {
+        return fu;
+      } else if ((sc === 1n)) {
+        return (fu & 42n);
+      } else {
+        return ((fu & 42n) | 4n);
+      }
+    })() : ((((op >= 10n) && (op <= 13n)) ||
+      ((op >= 22n) && (op <= 33n)) ||
+      (op === 61n) ||
+      (op === 69n) ||
+      (op === 72n) ||
+      (op === 74n) ||
+      (op === 91n) ||
+      (op === 163n) ||
+      (op === 190n) ||
+      (op === 235n) ||
+      (op === 236n) ||
+      (op === 266n) ||
+      (op === 279n)) ? 32n : fu)))))))));
+    const cl1 = (((op === 4n) && al_equal(xavI1(ins), 1n) && al_truthy(fixnump(xavI2(ins)))) ? (() => {
+      const k = (xavI2(ins) & 63n);
+      if ((k === 0n)) {
+        return 1n;
+      } else if ((k === 1n)) {
+        return 2n;
+      } else {
+        return 3n;
+      }
+    })() : ((((op === 24n) ||
+        (op === 27n) ||
+        (op === 163n) ||
+        ((op === 279n) && (al_equal(xavI3(ins), 1n) || al_equal(xavI3(ins), 4n)))) &&
+      al_equal(xavI1(ins), 1n) &&
+      al_equal(xavI2(ins), 1n)) ? 1n : ((!((sw & 131072n) === 0n)) ? 0n : cl0)));
+    return (fl1 | al_wrap((cl1 << 6n)));
+  }
+}
+
 export function xavAmirMkStf(ins: readonly unknown[], prevIns: unknown, st: XaiAmirSt, sw: bigint, l2b: XaiStrIntMap, codeLbls: XaiStrSet, rsp: bigint, nslots: bigint, flags: bigint, amask: bigint, r12b: bigint, vk: bigint, rslots: XaiRslotsMap, soffs: unknown, aux: bigint, nfx: bigint, fpm: XaiFpMap, ubnds: XaiIntIntMap, um: bigint, cd: bigint): XaiAmirSt {
-  const opF = head(ins);
-  const cd_2 = ((opF === 263n) ? (cd | 144115188075855872n) : ((((opF >= 10n) && (opF <= 13n)) ||
-    ((opF >= 22n) && (opF <= 33n)) ||
-    (opF === 9n) ||
-    (opF === 59n) ||
-    (opF === 61n) ||
-    (opF === 69n) ||
-    (opF === 91n) ||
-    (opF === 163n) ||
-    (opF === 266n)) ? (cd & (144115188075855872n ^ -1n)) : cd));
+  const fu = xavAmirStepFu(ins, al_at(st, 18n), sw);
   const m = (al_truthy(xavFpmBareP(fpm)) ? 0n : (al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n)));
   if (((m === 0n) && ((sw & 12884901888n) === 0n))) {
     if ((((sw & 17179869184n) === 0n) &&
@@ -93,7 +177,8 @@ export function xavAmirMkStf(ins: readonly unknown[], prevIns: unknown, st: XaiA
       (flags === al_at(st, 2n)) &&
       al_eq(fpm, al_at(st, 10n)) &&
       al_eq(rslots, al_at(st, 6n)) &&
-      (cd_2 === al_at(st, 13n)) &&
+      (cd === al_at(st, 13n)) &&
+      (fu === al_at(st, 18n)) &&
       (amask === al_at(st, 3n)) &&
       (r12b === al_at(st, 4n)) &&
       (nfx === al_at(st, 9n)) &&
@@ -117,11 +202,12 @@ export function xavAmirMkStf(ins: readonly unknown[], prevIns: unknown, st: XaiA
         fpm,
         ubnds,
         um,
-        cd_2,
+        cd,
         al_at(st, 14n),
         al_at(st, 15n),
         al_at(st, 16n),
-        al_at(st, 17n)
+        al_at(st, 17n),
+        fu
       ];
     }
   } else {
@@ -129,7 +215,7 @@ export function xavAmirMkStf(ins: readonly unknown[], prevIns: unknown, st: XaiA
     const vk1 = ((m === 0n) ? vk : xavVkClobberMaskLoop(vk, m, 0n));
     const aux1 = ((m === 0n) ? aux : xavAmirPackAux((aux & keep), ((aux >> 16n) & keep), ((aux >> 32n) & keep)));
     const nfx1 = ((m === 0n) ? nfx : xavNfxClrMask(nfx, m));
-    const cd1 = ((m === 0n) ? cd_2 : xavCdClrPtr60(cd_2, m));
+    const cd1 = ((m === 0n) ? cd : xavCdClrPtr60(cd, m));
     const [ub1, um1] = (((sw & 4294967296n) === 0n) ? [ubnds, um] : xavUbndStepInst(ins, ubnds, um));
     const [a, b, cm, ce] = (
   ((sw & 8589934592n) === 0n)
@@ -147,6 +233,7 @@ export function xavAmirMkStf(ins: readonly unknown[], prevIns: unknown, st: XaiA
       al_eq(rslots, al_at(st, 6n)) &&
       al_eq(cm, al_at(st, 16n)) &&
       (cd1 === al_at(st, 13n)) &&
+      (fu === al_at(st, 18n)) &&
       (amask === al_at(st, 3n)) &&
       (r12b === al_at(st, 4n)) &&
       (nfx1 === al_at(st, 9n)) &&
@@ -157,7 +244,27 @@ export function xavAmirMkStf(ins: readonly unknown[], prevIns: unknown, st: XaiA
       (ce === al_at(st, 17n)))) {
       return st;
     } else {
-      return [rsp, nslots, flags, amask, r12b, vk1, rslots, soffs, aux1, nfx1, fpm, ub1, um1, cd1, a, b, cm, ce];
+      return [
+        rsp,
+        nslots,
+        flags,
+        amask,
+        r12b,
+        vk1,
+        rslots,
+        soffs,
+        aux1,
+        nfx1,
+        fpm,
+        ub1,
+        um1,
+        cd1,
+        a,
+        b,
+        cm,
+        ce,
+        fu
+      ];
     }
   }
 }
@@ -325,7 +432,13 @@ function xavAmirLinkTaintFpm(f: XaiFpMap, ins: readonly unknown[], op: bigint, m
  * and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
  */
 export function xavAmirStepInst(ins: readonly unknown[], prevIns: unknown, prevVk: bigint, prevAux: bigint, prevNfx: bigint, st: XaiAmirSt, fnName: string, idx: bigint, metaNgc: unknown, isJtblLast: boolean, l2b: XaiStrIntMap, rtTbls: unknown, codeLbls: XaiStrSet, need: bigint): unknown {
-  if (((!((al_at(st, 13n) & 144115188075855872n) === 0n)) &&
+  if (((!((al_at(st, 18n) & 1n) === 0n)) &&
+    al_truthy((() => {
+      const op0 = head(ins);
+      return (al_bool((op0 === 29n)) || al_bool((op0 === 30n)));
+    })()))) {
+    return [null, st, (fnName + "@" + al_str(idx) + ": opcode " + ((head(ins) === 29n) ? "adc" : "sbb") + " reads undefined CF after partial flag writer")];
+  } else if (((!((al_at(st, 18n) & 15n) === 0n)) &&
     al_truthy((() => {
       const op0 = head(ins);
       return (
@@ -335,9 +448,15 @@ export function xavAmirStepInst(ins: readonly unknown[], prevIns: unknown, prevV
     })()) &&
     al_truthy((() => {
       const cc0 = xavI1(ins);
-      return al_bool((!(al_equal(cc0, "b") || al_equal(cc0, "ae"))));
+      const fu = (al_at(st, 18n) & 15n);
+      const m = ((al_equal(cc0, "b") || al_equal(cc0, "ae")) ? 1n : ((al_equal(cc0, "e") || al_equal(cc0, "ne")) ? 2n : ((al_equal(cc0, "be") || al_equal(cc0, "a")) ? 3n : ((al_equal(cc0, "o") || al_equal(cc0, "no")) ? 4n : ((al_equal(cc0, "l") || al_equal(cc0, "ge")) ? 12n : ((al_equal(cc0, "le") || al_equal(cc0, "g")) ? 14n : 8n))))));
+      return al_bool((!((fu & m) === 0n)));
     })()))) {
-    return [null, st, (fnName + "@" + al_str(idx) + ": condition code '" + al_str(xavI1(ins)) + "' reads non-CF flag after bt-rr (op 263)")];
+    return [null, st, (
+      (!((al_at(st, 18n) & 16n) === 0n))
+        ? (fnName + "@" + al_str(idx) + ": condition code '" + al_str(xavI1(ins)) + "' reads non-CF flag after bt-rr (op 263)")
+        : (fnName + "@" + al_str(idx) + ": condition code '" + al_str(xavI1(ins)) + "' reads undefined flag after partial flag writer")
+    )];
   } else {
     const op = head(ins);
     const rsp = al_at(st, 0n);
@@ -2756,12 +2875,13 @@ export function xavAmirExecBlk(idx: bigint, end: bigint, imap: XaiInstVec, st: X
     const curAux = al_at(st, 8n);
     const curNfx = al_at(st, 9n);
     if (((!(al_truthy(xavFlagPm(al_at(st, 2n), 512n)))) &&
-      ((al_at(st, 13n) & 144115188075855872n) === 0n) &&
+      ((al_at(st, 18n) & 15n) === 0n) &&
       ((op === 0n) ||
         (op === 75n) ||
         (op === 191n) ||
         (op === 267n) ||
-        (((op === 10n) || (op === 13n) || (op === 22n) || (op === 28n)) &&
+        (((al_at(st, 18n) & 63n) === 32n) &&
+          ((op === 10n) || (op === 13n) || (op === 22n) || (op === 28n)) &&
           (!(al_truthy(xavAmirNhrFlagReadP(ins, op, rtTbls, fnName))))) ||
         (((op === 5n) || (op === 6n)) && l2b.has(xavLblKey(xavI2(ins)))) ||
         (((op === 7n) || (op === 8n)) && l2b.has(xavLblKey(xavI1(ins))))))) {
@@ -4048,8 +4168,8 @@ function xavAmirPreInsts(insts: unknown, idx: bigint, fname: string, codeLbls: X
   } else {
     const ins = head(insts);
     const alen = (pairp(ins) ? xavListLen(ins) : -1n);
-    if ((!((alen > 0n) && numberp(head(ins)) && (head(ins) >= 0n) && (head(ins) <= 278n)))) {
-      return [(fname + "@" + al_str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..278): " + al_str(ins)), codeLbls, owners, dupErr, ll];
+    if ((!((alen > 0n) && numberp(head(ins)) && (head(ins) >= 0n) && (head(ins) <= 281n)))) {
+      return [(fname + "@" + al_str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..281): " + al_str(ins)), codeLbls, owners, dupErr, ll];
     } else if (((!(al_eq(head(ins), 0n))) || (alen < 2n))) {
       return xavAmirPreInsts(tail(insts), al_wrap((idx + 1n)), fname, codeLbls, owners, dupErr, ll);
     } else {

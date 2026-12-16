@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -940,6 +940,39 @@ def xav_amir_check_avx2_lane(ins, fn_name: str, idx: int, op: int, alen: int) ->
     else:
         return (fn_name + "@" + str(idx) + ": invalid vextracti128 operand in op 258")
 
+# Operand-bounds validation for 32-bit zero-extending ALU opcodes 279..281 (`alu32-rr`, `sh32-ri`, `imul-rri32`).
+# local
+def xav_amir_check_alu32_bounds(ins, fn_name: str, idx: int, op, alen: int):
+    if al_num_eq(op, 279):
+        if (al_num_eq(alen, 4) and
+            al_truthy(xav_reg_ok_p(xav_i1(ins))) and
+            al_truthy(xav_reg_ok_p(xav_i2(ins))) and
+            al_truthy(fixnump(xav_i3(ins))) and
+            (xav_i3(ins) >= 0) and
+            (xav_i3(ins) <= 5)):
+            return None
+        else:
+            return (fn_name + "@" + str(idx) + ": invalid alu32-rr operand in op 279")
+    elif al_num_eq(op, 280):
+        if (al_num_eq(alen, 4) and
+            al_truthy(xav_reg_ok_p(xav_i1(ins))) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            (xav_i2(ins) >= 1) and
+            (xav_i2(ins) <= 31) and
+            al_truthy(fixnump(xav_i3(ins))) and
+            (xav_i3(ins) >= 0) and
+            (xav_i3(ins) <= 2)):
+            return None
+        else:
+            return (fn_name + "@" + str(idx) + ": invalid sh32-ri operand in op 280")
+    elif (al_num_eq(alen, 4) and
+        al_truthy(xav_reg_ok_p(xav_i1(ins))) and
+        al_truthy(xav_reg_ok_p(xav_i2(ins))) and
+        al_truthy(xav_i32_ok_p(xav_i3(ins)))):
+        return None
+    else:
+        return (fn_name + "@" + str(idx) + ": invalid imul-rri32 operand in op 281")
+
 # Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 # Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 # minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -953,15 +986,17 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 278) or
+            (op > 281) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..278: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..281: " + str(op))
         else:
             __xar_case_k = op
-            if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
+            if al_equal(__xar_case_k, 279) or al_equal(__xar_case_k, 280) or al_equal(__xar_case_k, 281):
+                return xav_amir_check_alu32_bounds(ins, fn_name, idx, op, alen)
+            elif al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
                 return xav_amir_check_inst_labels(ins, fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, op, alen)
             elif al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178):
                 if (not (al_num_eq(alen, 2) and al_truthy(xav_reg_ok_p(xav_i1(ins))))):
@@ -1490,7 +1525,7 @@ def xav_fpx_keep_flags_p(op: int) -> bool:
 # local
 def xav_fpx_keep_sm_p(op: int) -> bool:
     __xar_case_k = op
-    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226) or al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 255) or al_equal(__xar_case_k, 256) or al_equal(__xar_case_k, 257) or al_equal(__xar_case_k, 258) or al_equal(__xar_case_k, 259) or al_equal(__xar_case_k, 260) or al_equal(__xar_case_k, 262) or al_equal(__xar_case_k, 263) or al_equal(__xar_case_k, 264) or al_equal(__xar_case_k, 265) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 270) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272) or al_equal(__xar_case_k, 273) or al_equal(__xar_case_k, 274) or al_equal(__xar_case_k, 275) or al_equal(__xar_case_k, 276) or al_equal(__xar_case_k, 277) or al_equal(__xar_case_k, 278):
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226) or al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 255) or al_equal(__xar_case_k, 256) or al_equal(__xar_case_k, 257) or al_equal(__xar_case_k, 258) or al_equal(__xar_case_k, 259) or al_equal(__xar_case_k, 260) or al_equal(__xar_case_k, 262) or al_equal(__xar_case_k, 263) or al_equal(__xar_case_k, 264) or al_equal(__xar_case_k, 265) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 268) or al_equal(__xar_case_k, 269) or al_equal(__xar_case_k, 270) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272) or al_equal(__xar_case_k, 273) or al_equal(__xar_case_k, 274) or al_equal(__xar_case_k, 275) or al_equal(__xar_case_k, 276) or al_equal(__xar_case_k, 277) or al_equal(__xar_case_k, 278) or al_equal(__xar_case_k, 279) or al_equal(__xar_case_k, 280) or al_equal(__xar_case_k, 281):
         return True
     else:
         return None
@@ -1733,9 +1768,13 @@ def xav_amir_rw_masks(ins):
         return (0, xav_bitm(xav_i1(ins)), 0, 0)
     elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 142):
         return (xav_bitm(xav_i1(ins)), 0, 0, 0)
-    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 266):
+    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 280):
         b = xav_bitm(xav_i1(ins))
         return (b, b, 0, 0)
+    elif al_equal(__xar_case_k, 279):
+        return ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), xav_bitm(xav_i1(ins)), 0, 0)
+    elif al_equal(__xar_case_k, 281):
+        return (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
     elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 263):
         return ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), 0, 0, 0)
     elif al_equal(__xar_case_k, 140):
@@ -1759,7 +1798,7 @@ def xav_amir_rw_masks(ins):
 def xav_amir_mem_info(ins):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 263) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 191):
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 263) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 267) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 279) or al_equal(__xar_case_k, 280) or al_equal(__xar_case_k, 281):
         return (0, 0, 0, 0)
     elif al_equal(__xar_case_k, 2):
         return (1, xav_i2(ins), xav_i3(ins), 8)
@@ -1772,7 +1811,7 @@ def xav_amir_mem_info(ins):
     else:
         return xav_mem_access_info(ins)
 
-# AIR MIR abstract state (14-element flat vector for O(1) indexed access):
+# AIR MIR abstract state (19-element flat vector for O(1) indexed access):
 #   0: rsp           (int <= 0, multiple of 8)
 #   1: nslots        (int >= 0 from prologue push-i)
 #   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
@@ -1804,10 +1843,10 @@ def xav_amir_mem_info(ins):
 #                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
 #                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
 #                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
-#  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
-#                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
-#                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
-#                     xav-amir-mk-stf after each instruction.
+#  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, environment identity and fuel facts, Section 9d in
+#                     xa_irv_mir_policy.aln: fail-closed here, stepped by xav-amir-mk-stf)
+#  18: fu            (8-bit EFLAGS definedness & known-cl word: bits 0..3 CF/ZF/OF/SF+PF undef, 4 bt-rr hint,
+#                     5 ZF_DEF MUST-bit, 6..7 known `cl & 63` class 0=unk/1=0/2=1/3=>1; xav-amir-step-fu)
 def xav_amir_mk_st(rsp: int, nslots: int, flags: int, amask: int, r12b: int, vk: int, rslots: XaiRslotsMap, soffs, aux: int, nfx: int, fpm: XaiFpMap, ubnds: XaiIntIntMap, um: int, cd: int) -> XaiAmirSt:
     return [
         rsp,
@@ -1827,6 +1866,7 @@ def xav_amir_mk_st(rsp: int, nslots: int, flags: int, amask: int, r12b: int, vk:
         4294967295,
         0,
         sym("all"),
+        0,
         0
     ]
 
@@ -1840,7 +1880,7 @@ def xav_cd_dead(cd):
 def xav_cd_mv(cd):
     return [sym("fxand"), [sym("fxshr"), cd, 16], 15]
 
-# Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, R2-03 bits 21..56, and bt-rr CF-only bit 57.
+# Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, and R2-03 bits 21..56 (slot 18 `fu` tracks EFLAGS definedness and known-cl class).
 def xav_cd_pack(dead: int, mv: int, hi: int) -> int:
     return (dead | (al_wrap((mv << 16)) | (hi & 288230376150663168)))
 
@@ -2539,7 +2579,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
         )
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 278) or
+            (op > 281) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
@@ -3029,7 +3069,7 @@ def xav_amir_soffs_eq_p(a, b) -> bool:
             )
         )
 
-# Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+# Check structural equality of two 19-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 def xav_amir_st_eq_p(s1: XaiAmirSt, s2: XaiAmirSt) -> bool:
     return (
         True
@@ -3051,14 +3091,18 @@ def xav_amir_st_eq_p(s1: XaiAmirSt, s2: XaiAmirSt) -> bool:
                                                                 (
                                                                     (
                                                                         (
-                                                                            xav_ubnd_eq_p(al_at(s1, 11), al_at(s1, 12), al_at(s2, 11), al_at(s2, 12))
-                                                                            if al_truthy(xav_fpm_eq_p(al_at(s1, 10), al_at(s2, 10)))
+                                                                            (
+                                                                                xav_ubnd_eq_p(al_at(s1, 11), al_at(s1, 12), al_at(s2, 11), al_at(s2, 12))
+                                                                                if al_truthy(xav_fpm_eq_p(al_at(s1, 10), al_at(s2, 10)))
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy(xav_rslots_eq_p(al_at(s1, 6), al_at(s2, 6)))
                                                                             else None
                                                                         )
-                                                                        if al_truthy(xav_rslots_eq_p(al_at(s1, 6), al_at(s2, 6)))
+                                                                        if al_truthy(xav_amir_soffs_eq_p(al_at(s1, 7), al_at(s2, 7)))
                                                                         else None
                                                                     )
-                                                                    if al_truthy(xav_amir_soffs_eq_p(al_at(s1, 7), al_at(s2, 7)))
+                                                                    if al_num_eq(al_at(s1, 18), al_at(s2, 18))
                                                                     else None
                                                                 )
                                                                 if al_num_eq(al_at(s1, 13), al_at(s2, 13))
@@ -3153,6 +3197,7 @@ def xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: str, blk: int) ->
         mnfx = xav_nfx_merge(al_at(old, 9), al_at(new, 9))
         mfpm = xav_fpm_merge(fpm1, fpm2)
         mcd = xav_cd_join(al_at(old, 13), al_at(new, 13))
+        mfu = xav_amir_fu_join(al_at(old, 18), al_at(new, 18))
         mub, mum = xav_ubnd_merge(al_at(old, 11), al_at(old, 12), al_at(new, 11), al_at(new, 12))
         mca, mcb, mcm, mce = xav_amir_cfi_join(old, new)
         if (al_num_eq(mns, ns1) and
@@ -3164,6 +3209,7 @@ def xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: str, blk: int) ->
             al_num_eq(mnfx, al_at(old, 9)) and
             al_num_eq(mum, al_at(old, 12)) and
             al_num_eq(mcd, al_at(old, 13)) and
+            al_num_eq(mfu, al_at(old, 18)) and
             al_eq(mrs, al_at(old, 6)) and
             al_eq(mfpm, fpm1) and
             al_eq(mub, al_at(old, 11)) and
@@ -3191,7 +3237,8 @@ def xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: str, blk: int) ->
                 mca,
                 mcb,
                 mcm,
-                mce
+                mce,
+                mfu
             ])
 
 # Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the

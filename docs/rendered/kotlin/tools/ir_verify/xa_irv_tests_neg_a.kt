@@ -8511,7 +8511,43 @@ private fun xavAirNegGroup51(): List<Any?> {
             0L,
             true,
             listOf(0L, "xfn_avx2_6"),
-            listOf(279L, 0L, 1L),
+            listOf(282L, 0L, 1L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-alu32-kind6",
+            "xfn_a32_1",
+            0L,
+            true,
+            listOf(0L, "xfn_a32_1"),
+            listOf(279L, 0L, 1L, 6L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-sh32-imm0",
+            "xfn_a32_2",
+            0L,
+            true,
+            listOf(0L, "xfn_a32_2"),
+            listOf(280L, 0L, 0L, 0L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-sh32-imm32",
+            "xfn_a32_3",
+            0L,
+            true,
+            listOf(0L, "xfn_a32_3"),
+            listOf(280L, 0L, 32L, 1L),
+            listOf(21L)
+        ),
+        xavAmirNeg(
+            "air-mir-neg-imul32-imm-ovf",
+            "xfn_a32_4",
+            0L,
+            true,
+            listOf(0L, "xfn_a32_4"),
+            listOf(281L, 0L, 1L, 2147483648L),
             listOf(21L)
         ),
         xavAmirNeg(

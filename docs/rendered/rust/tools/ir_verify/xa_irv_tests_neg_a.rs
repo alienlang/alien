@@ -8544,7 +8544,43 @@ fn xav_air_neg_group_51() -> Vec<Val> {
             0,
             true,
             vec![0, "xfn_avx2_6"],
-            vec![279, 0, 1],
+            vec![282, 0, 1],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-alu32-kind6",
+            "xfn_a32_1",
+            0,
+            true,
+            vec![0, "xfn_a32_1"],
+            vec![279, 0, 1, 6],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-sh32-imm0",
+            "xfn_a32_2",
+            0,
+            true,
+            vec![0, "xfn_a32_2"],
+            vec![280, 0, 0, 0],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-sh32-imm32",
+            "xfn_a32_3",
+            0,
+            true,
+            vec![0, "xfn_a32_3"],
+            vec![280, 0, 32, 1],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-imul32-imm-ovf",
+            "xfn_a32_4",
+            0,
+            true,
+            vec![0, "xfn_a32_4"],
+            vec![281, 0, 1, 2147483648],
             vec![21]
         ),
         xav_amir_neg(

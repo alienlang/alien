@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5479,6 +5479,1588 @@ func xaAirOptKdStampFixFn(fn any, tup any) any {
 				xaAirFnAttrs(fn),
 			)
 			return xaAirOptRebuildFn(fn1, nblks)
+		}
+	}
+}
+
+// Return runtime callee symbol name for 1-arg `call.rt` instructions, or `""` otherwise.
+// local
+func xaAirOptHBigoRtName(ins any) any {
+	if (alEqual(alStr(xaAirInstOp(ins)), "call.rt") &&
+		alTruthy(func() any {
+			as := xaAirInstArgs(ins)
+			return (pairp(as) &&
+				pairp(alTail(as)) &&
+				(alTail(alTail(as)) == nil) &&
+				alEq(xaAirVOpTag(alHead(as)), alSym("imm-sym")))
+		}())) {
+		return alStr(xaAirVOpArg1(alHead(xaAirInstArgs(ins))))
+	} else {
+		return ""
+	}
+}
+
+// True when `insts[i..n)` contains any `rt_b_map_keys`, `rt_b_len`, or `rt_b_length` candidate call.
+// local
+func xaAirOptHBigoHasCandInsts(insts []any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		rn := xaAirOptHBigoRtName(alVecRef(insts, i))
+		if (alEqual(rn, "rt_b_map_keys") || alEqual(rn, "rt_b_len") || alEqual(rn, "rt_b_length")) {
+			return true
+		} else {
+			return xaAirOptHBigoHasCandInsts(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Fast zero-allocation pre-check scanning `blocks[b..nb)` for Big-O rewrite candidates.
+// local
+func xaAirOptHBigoHasCandP(blocks []any, b int64, nb int64) bool {
+	if (b >= nb) {
+		return nil
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blocks, b))
+		if alTruthy(xaAirOptHBigoHasCandInsts(iv, 0, alLen(iv))) {
+			return true
+		} else {
+			return xaAirOptHBigoHasCandP(blocks, alWrap((b + 1)), nb)
+		}
+	}
+}
+
+// Increment SSA variable use counts across operand list `ops` (including `blk-ref` args and `sw-arm` targets).
+// local
+func xaAirOptHBigoIncOps(ops any, um any) any {
+	if (ops == nil) {
+		return um
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		if alEq(tg, alSym("var")) {
+			vn := xaAirVOpArg1(op)
+			return xaAirOptHBigoIncOps(
+				alTail(ops),
+				alPut(um, vn, alWrap((func() any { if alHas(um, vn) { return alGet(um, vn) }; return 0 }() + 1))),
+			)
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaAirOptHBigoIncOps(xaRevPrepend(xaAirVOpArg2(op), alTail(ops)), um)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirOptHBigoIncOps(alCons(nth(2, op), alTail(ops)), um)
+		} else {
+			return xaAirOptHBigoIncOps(alTail(ops), um)
+		}
+	}
+}
+
+// Increment SSA variable use counts for `"len-of"` fact references in `fs`.
+// local
+func xaAirOptHBigoIncFacts(fs any, um any) any {
+	if (fs == nil) {
+		return um
+	} else {
+		f := alHead(fs)
+		return xaAirOptHBigoIncFacts(
+			alTail(fs),
+			func() any {
+				if (pairp(f) && pairp(alTail(f)) && stringp(nth(1, f)) && alEqual(alHead(f), "len-of")) {
+					vn := nth(1, f)
+					return alPut(um, vn, alWrap((func() any { if alHas(um, vn) { return alGet(um, vn) }; return 0 }() + 1)))
+				} else {
+					return um
+				}
+			}(),
+		)
+	}
+}
+
+// True when fact list `fs` proves a list-compatible value (`list`, `pair`, or `nil`).
+// local
+func xaAirOptHBigoListFactsP(fs any) bool {
+	return (alTruthy(xaAirOptHFactsSatisfyP(fs, "list")) ||
+		alTruthy(xaAirOptHFactsSatisfyP(fs, "pair")) ||
+		alTruthy(xaAirOptHFactsSatisfyP(fs, "nil")))
+}
+
+// Record proven-list parameters and `"len-of"` fact uses across block parameter list `ps`.
+// local
+func xaAirOptHBigoScanParams(ps any, lm any, um any) any {
+	if (ps == nil) {
+		return alCons(lm, um)
+	} else {
+		p := alHead(ps)
+		pn := xaAirVParamName(p)
+		pfs := xaAirVParamFacts(p)
+		return xaAirOptHBigoScanParams(
+			alTail(ps),
+			func() any { if alTruthy(xaAirOptHBigoListFactsP(pfs)) { return alPut(lm, pn, true) }; return lm }(),
+			xaAirOptHBigoIncFacts(pfs, um),
+		)
+	}
+}
+
+// Return `(kind . kv)` (`'len`, `'null`, or `'pair`) when `ins` is a pure size/emptiness consumer of SSA variable `kv`, else nil.
+// local
+func xaAirOptHBigoMkUseKind(op any, rn any, args any) any {
+	if ((alEqual(rn, "rt_b_len") || alEqual(rn, "rt_b_length")) &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var"))) {
+		return alCons(alSym("len"), xaAirVOpArg1(nth(1, args)))
+	} else if (alEqual(op, "h.null?") &&
+		pairp(args) &&
+		(alTail(args) == nil) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+		return alCons(alSym("null"), xaAirVOpArg1(alHead(args)))
+	} else if (alEqual(op, "h.is") &&
+		pairp(args) &&
+		pairp(alTail(args)) &&
+		(alTail(alTail(args)) == nil) &&
+		alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind")) &&
+		alEqual(xaAirVOpArg1(alHead(args)), "pair") &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("var"))) {
+		return alCons(alSym("pair"), xaAirVOpArg1(nth(1, args)))
+	} else {
+		return nil
+	}
+}
+
+// True when operand list `ops` contains any `blk-ref` or `sw-arm` CFG edge operand.
+// local
+func xaAirOptHBigoHasBrefP(ops any) bool {
+	if (ops == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		tg := xaAirVOpTag(alHead(ops))
+		return (alEq(tg, alSym("blk-ref")) || alEq(tg, alSym("sw-arm")))
+	}()) {
+		return true
+	} else {
+		return xaAirOptHBigoHasBrefP(alTail(ops))
+	}
+}
+
+// Mark parameters `ps` from index `idx` up to watermark `lim` (`-1` = none) bad, stopping in O(1) once `idx >= lim`
+// so K catch or omitted-arg edges into one P-parameter block do O(K+P) total work, never O(K*P).
+// local
+func xaAirOptHBigoMarkBadParams(ps any, idx int64, lim int64, pbadM any) any {
+	if ((ps == nil) || ((lim >= 0) && (idx >= lim))) {
+		return pbadM
+	} else {
+		return xaAirOptHBigoMarkBadParams(
+			alTail(ps),
+			alWrap((idx + 1)),
+			lim,
+			alPut(pbadM, xaAirVParamName(alHead(ps)), true),
+		)
+	}
+}
+
+// Mark suffix `[idx..P)` of block `tb`'s params bad, caching min marked index under integer key `tb` in `pbad-m`.
+// local
+func xaAirOptHBigoMarkBlkBad(tb int64, ps any, idx int64, pbadM any) any {
+	lim := func() any { if alHas(pbadM, tb) { return alGet(pbadM, tb) }; return -1 }()
+	if ((lim >= 0) && (lim <= idx)) {
+		return pbadM
+	} else {
+		return alPut(xaAirOptHBigoMarkBadParams(ps, idx, lim, pbadM), tb, idx)
+	}
+}
+
+// Mark every parameter of every block referenced by `blk-ref`/`sw-arm` in `ops` as bad in O(1) amortized per edge.
+// local
+func xaAirOptHBigoMarkBrefBad(ops any, blocks any, blkidx any, pbadM any) any {
+	if (ops == nil) {
+		return pbadM
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		if alEq(tg, alSym("blk-ref")) {
+			tb := alGet(blkidx, xaAirVOpArg1(op))
+			return xaAirOptHBigoMarkBrefBad(
+				alTail(ops),
+				blocks,
+				blkidx,
+				func() any { if (tb == nil) { return pbadM }; return xaAirOptHBigoMarkBlkBad(tb, xaAirBlkParams(alVecRef(blocks, tb)), 0, pbadM) }(),
+			)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirOptHBigoMarkBrefBad(alCons(nth(2, op), alTail(ops)), blocks, blkidx, pbadM)
+		} else {
+			return xaAirOptHBigoMarkBrefBad(alTail(ops), blocks, blkidx, pbadM)
+		}
+	}
+}
+
+// Record incoming/outgoing `blk-ref` parameter forwarding edges for `(args, params)` of block `tb` at index `idx`.
+// local
+func xaAirOptHBigoAddBrefArgs(tb int64, args any, params any, idx int64, pinM any, poutM any, pbadM any) any {
+	if (params == nil) {
+		return []any{pinM, poutM, pbadM}
+	} else if (args == nil) {
+		return []any{pinM, poutM, xaAirOptHBigoMarkBlkBad(tb, params, idx, pbadM)}
+	} else {
+		a := alHead(args)
+		p := alHead(params)
+		pn := xaAirVParamName(p)
+		tg := xaAirVOpTag(a)
+		iv := alEqual(xaAirVParamType(p), "val")
+		if (alTruthy(iv) && alEq(tg, alSym("var"))) {
+			an := xaAirVOpArg1(a)
+			return xaAirOptHBigoAddBrefArgs(
+				tb,
+				alTail(args),
+				alTail(params),
+				alWrap((idx + 1)),
+				alPut(pinM, pn, alCons(an, func() any { if alHas(pinM, pn) { return alGet(pinM, pn) }; return nil }())),
+				alPut(poutM, an, alCons(pn, func() any { if alHas(poutM, an) { return alGet(poutM, an) }; return nil }())),
+				pbadM,
+			)
+		} else if (alTruthy(iv) && alEq(tg, alSym("imm-nil"))) {
+			return xaAirOptHBigoAddBrefArgs(
+				tb,
+				alTail(args),
+				alTail(params),
+				alWrap((idx + 1)),
+				alPut(pinM, pn, alCons(alSym("imm-nil"), func() any { if alHas(pinM, pn) { return alGet(pinM, pn) }; return nil }())),
+				poutM,
+				pbadM,
+			)
+		} else if (alTruthy(iv) && alEq(tg, alSym("imm-i")) && alEqual(xaAirVOpArg1(a), 0)) {
+			return xaAirOptHBigoAddBrefArgs(
+				tb,
+				alTail(args),
+				alTail(params),
+				alWrap((idx + 1)),
+				alPut(pinM, pn, alCons(alSym("imm-z0"), func() any { if alHas(pinM, pn) { return alGet(pinM, pn) }; return nil }())),
+				poutM,
+				pbadM,
+			)
+		} else {
+			return xaAirOptHBigoAddBrefArgs(
+				tb,
+				alTail(args),
+				alTail(params),
+				alWrap((idx + 1)),
+				pinM,
+				poutM,
+				alPut(pbadM, pn, true),
+			)
+		}
+	}
+}
+
+// Scan operand list `ops` recording `blk-ref` and `sw-arm` block-parameter edges in `(pin-m pout-m pbad-m)`.
+// local
+func xaAirOptHBigoScanEdges(ops any, blocks any, blkidx any, pinM any, poutM any, pbadM any) any {
+	if (ops == nil) {
+		return []any{pinM, poutM, pbadM}
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		if alEq(tg, alSym("blk-ref")) {
+			tb := alGet(blkidx, xaAirVOpArg1(op))
+			if (tb == nil) {
+				return xaAirOptHBigoScanEdges(alTail(ops), blocks, blkidx, pinM, poutM, pbadM)
+			} else {
+				r := xaAirOptHBigoAddBrefArgs(
+					tb,
+					xaAirVOpArg2(op),
+					xaAirBlkParams(alVecRef(blocks, tb)),
+					0,
+					pinM,
+					poutM,
+					pbadM,
+				)
+				return xaAirOptHBigoScanEdges(alTail(ops), blocks, blkidx, nth(0, r), nth(1, r), nth(2, r))
+			}
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaAirOptHBigoScanEdges(alCons(nth(2, op), alTail(ops)), blocks, blkidx, pinM, poutM, pbadM)
+		} else {
+			return xaAirOptHBigoScanEdges(alTail(ops), blocks, blkidx, pinM, poutM, pbadM)
+		}
+	}
+}
+
+// Scan `insts[i..n)` collecting zero/nil constants, proven-list vars, total uses, `map-keys` defs/keys, size-only uses,
+// candidate `len`/`length` defs, binary comparisons, and instruction-level `blk-ref` edges in O(N).
+// local
+func xaAirOptHBigoScanInsts(insts []any, i int64, n int64, blocks any, blkidx any, st any) any {
+	if (i >= n) {
+		return st
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		fs := xaAirInstFacts(ins)
+		rn := xaAirOptHBigoRtName(ins)
+		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		zm := alAt(st, 0)
+		lm := alAt(st, 1)
+		um := alAt(st, 2)
+		mkM := alAt(st, 3)
+		mkKs := alAt(st, 4)
+		suM := alAt(st, 5)
+		llRaw := alAt(st, 6)
+		cmps := alAt(st, 7)
+		pinM := alAt(st, 8)
+		poutM := alAt(st, 9)
+		pbadM := alAt(st, 10)
+		nilm := alAt(st, 11)
+		isHc := (stringp(d0) && alEqual(op, "h.const") && pairp(args))
+		zm1 := func() any {
+			if (alTruthy(isHc) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-i")) &&
+				alEqual(xaAirVOpArg1(alHead(args)), 0)) {
+				return alPut(zm, d0, true)
+			} else {
+				return zm
+			}
+		}()
+		nilm1 := func() any { if (alTruthy(isHc) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-nil"))) { return alPut(nilm, d0, true) }; return nilm }()
+		lm1 := func() any {
+			if (stringp(d0) &&
+				(alTruthy(xaAirOptHBigoListFactsP(fs)) ||
+					(alEqual(op, "h.check") &&
+						pairp(args) &&
+						alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind")) &&
+						alTruthy(func() any {
+							k := xaAirVOpArg1(alHead(args))
+							return (alEqual(k, "list") || alEqual(k, "pair") || alEqual(k, "nil"))
+						}())))) {
+				return alPut(lm, d0, true)
+			} else {
+				return lm
+			}
+		}()
+		isMk := (stringp(d0) && alEqual(rn, "rt_b_map_keys"))
+		mk1 := func() any { if alTruthy(isMk) { return alPut(mkM, d0, nth(1, args)) }; return mkM }()
+		mks1 := func() any { if alTruthy(isMk) { return alCons(d0, mkKs) }; return mkKs }()
+		uk := func() any { if stringp(d0) { return xaAirOptHBigoMkUseKind(op, rn, args) }; return nil }()
+		su1 := func() any {
+			if (uk == nil) {
+				return suM
+			} else {
+				kv := alTail(uk)
+				return alPut(suM, kv, alWrap((func() any { if alHas(suM, kv) { return alGet(suM, kv) }; return 0 }() + 1)))
+			}
+		}()
+		ll1 := func() any {
+			if (stringp(d0) &&
+				(alEqual(rn, "rt_b_len") || alEqual(rn, "rt_b_length")) &&
+				alEq(xaAirVOpTag(nth(1, args)), alSym("var"))) {
+				k1 := xaAirVGetAttr(xaAirInstAttrs(ins), "k1")
+				k1l := (pairp(k1) &&
+					(alEqual(alTail(k1), "list") || alEqual(alTail(k1), "pair") || alEqual(alTail(k1), "nil")))
+				return alCons([]any{d0, nth(1, args), k1l}, llRaw)
+			} else {
+				return llRaw
+			}
+		}()
+		cmps1 := func() any { if (stringp(d0) && pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) { return alCons([]any{op, alHead(args), nth(1, args)}, cmps) }; return cmps }()
+		um1 := xaAirOptHBigoIncFacts(fs, xaAirOptHBigoIncOps(args, um))
+		er := func() any {
+			if alEqual(op, "h.catch.enter") {
+				return []any{pinM, poutM, xaAirOptHBigoMarkBrefBad(args, blocks, blkidx, pbadM)}
+			} else if alTruthy(xaAirOptHBigoHasBrefP(args)) {
+				return xaAirOptHBigoScanEdges(args, blocks, blkidx, pinM, poutM, pbadM)
+			} else {
+				return nil
+			}
+		}()
+		return xaAirOptHBigoScanInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			blocks,
+			blkidx,
+			[]any{
+				zm1,
+				lm1,
+				um1,
+				mk1,
+				mks1,
+				su1,
+				ll1,
+				cmps1,
+				func() any { if (er == nil) { return pinM }; return nth(0, er) }(),
+				func() any { if (er == nil) { return poutM }; return nth(1, er) }(),
+				func() any { if (er == nil) { return pbadM }; return nth(2, er) }(),
+				nilm1,
+			},
+		)
+	}
+}
+
+// Scan all blocks `[b..nb)` in O(N) to build the complete Big-O analysis state vector.
+// local
+func xaAirOptHBigoScanBlks(blocks []any, b int64, nb int64, blkidx any, st any) any {
+	if (b >= nb) {
+		return st
+	} else {
+		blk := alVecRef(blocks, b)
+		ps := xaAirBlkParams(blk)
+		pr := xaAirOptHBigoScanParams(ps, alAt(st, 1), alAt(st, 2))
+		pbad0 := func() any { if ((b == 0) || alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"))) { return xaAirOptHBigoMarkBlkBad(b, ps, 0, alAt(st, 10)) }; return alAt(st, 10) }()
+		st1 := xaAirOptHBigoScanInsts(
+			xaAirBlkInsts(blk),
+			0,
+			alLen(xaAirBlkInsts(blk)),
+			blocks,
+			blkidx,
+			[]any{
+				alAt(st, 0),
+				alHead(pr),
+				alTail(pr),
+				alAt(st, 3),
+				alAt(st, 4),
+				alAt(st, 5),
+				alAt(st, 6),
+				alAt(st, 7),
+				alAt(st, 8),
+				alAt(st, 9),
+				pbad0,
+				alAt(st, 11),
+			},
+		)
+		tm := xaAirBlkTerm(blk)
+		um2 := func() any { if (tm == nil) { return alAt(st1, 2) }; return xaAirOptHBigoIncOps(xaAirTermArgs(tm), alAt(st1, 2)) }()
+		er := func() any {
+			if (tm == nil) {
+				return nil
+			} else {
+				return xaAirOptHBigoScanEdges(
+					xaAirTermArgs(tm),
+					blocks,
+					blkidx,
+					alAt(st1, 8),
+					alAt(st1, 9),
+					alAt(st1, 10),
+				)
+			}
+		}()
+		return xaAirOptHBigoScanBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			blkidx,
+			[]any{
+				alAt(st1, 0),
+				alAt(st1, 1),
+				um2,
+				alAt(st1, 3),
+				alAt(st1, 4),
+				alAt(st1, 5),
+				alAt(st1, 6),
+				alAt(st1, 7),
+				func() any { if (er == nil) { return alAt(st1, 8) }; return nth(0, er) }(),
+				func() any { if (er == nil) { return alAt(st1, 9) }; return nth(1, er) }(),
+				func() any { if (er == nil) { return alAt(st1, 10) }; return nth(2, er) }(),
+				alAt(st1, 11),
+			},
+		)
+	}
+}
+
+// Push every unvisited non-bad param target in `ps` into BFS `live`, `cand`, and `q`.
+// local
+func xaAirOptHBigoBfsPush(ps any, pbadM any, live any, cand any, q any) any {
+	if (ps == nil) {
+		return []any{live, cand, q}
+	} else {
+		p := alHead(ps)
+		if (alHas(live, p) || alHas(pbadM, p)) {
+			return xaAirOptHBigoBfsPush(alTail(ps), pbadM, live, cand, q)
+		} else {
+			return xaAirOptHBigoBfsPush(alTail(ps), pbadM, alPut(live, p, true), alCons(p, cand), alCons(p, q))
+		}
+	}
+}
+
+// Discover all candidates and reachable forwarding block parameters via O(V+E) BFS.
+// local
+func xaAirOptHBigoBfsMk(q any, poutM any, pbadM any, live any, cand any) any {
+	if (q == nil) {
+		return alCons(live, cand)
+	} else {
+		v := alHead(q)
+		ps := func() any { if alHas(poutM, v) { return alGet(poutM, v) }; return nil }()
+		r := xaAirOptHBigoBfsPush(ps, pbadM, live, cand, alTail(q))
+		return xaAirOptHBigoBfsMk(nth(2, r), poutM, pbadM, nth(0, r), nth(1, r))
+	}
+}
+
+// Seed `live` map with initial producer keys `ks` in O(K).
+// local
+func xaAirOptHBigoSeedLive(ks any, live any) any {
+	if (ks == nil) {
+		return live
+	} else {
+		return xaAirOptHBigoSeedLive(alTail(ks), alPut(live, alHead(ks), true))
+	}
+}
+
+// Count how many targets in `ps` are currently present in `live`.
+// local
+func xaAirOptHBigoCntLive(ps any, live any, acc int64) int64 {
+	if (ps == nil) {
+		return acc
+	} else {
+		return xaAirOptHBigoCntLive(
+			alTail(ps),
+			live,
+			func() any { if alHas(live, alHead(ps)) { return alWrap((acc + 1)) }; return acc }(),
+		)
+	}
+}
+
+// True when every incoming arm in `ins` is either live, in `cm` (constant-zero/nil map), or `ctag` literal.
+// local
+func xaAirOptHBigoAllLiveP(ins any, live any, cm any, ctag any) bool {
+	if (ins == nil) {
+		return true
+	} else if alTruthy(func() any {
+		s := alHead(ins)
+		return (alEq(s, ctag) || (stringp(s) && (alHas(live, s) || alHas(cm, s))))
+	}()) {
+		return xaAirOptHBigoAllLiveP(alTail(ins), live, cm, ctag)
+	} else {
+		return nil
+	}
+}
+
+// Initialize `eu-m` (live outgoing edge count) and initial prune worklist `wl` across `cand` in O(V+E).
+// local
+func xaAirOptHBigoInitWl(cand any, defM any, um any, suM any, pinM any, poutM any, live any, euM any, wl any, cm any, ctag any) any {
+	if (cand == nil) {
+		return []any{live, euM, wl}
+	} else {
+		v := alHead(cand)
+		tu := func() any { if alHas(um, v) { return alGet(um, v) }; return 0 }()
+		su := func() any { if alHas(suM, v) { return alGet(suM, v) }; return 0 }()
+		eu := xaAirOptHBigoCntLive(
+			func() any { if alHas(poutM, v) { return alGet(poutM, v) }; return nil }(),
+			live,
+			0,
+		)
+		ins := func() any { if alHas(pinM, v) { return alGet(pinM, v) }; return nil }()
+		inOk := alOr(
+			alHas(defM, v),
+			func() any {
+				return alAnd(pairp(ins), func() any { return xaAirOptHBigoAllLiveP(ins, live, cm, ctag) })
+			},
+		)
+		ok := alAnd(inOk, func() any { return ((tu > 0) && (tu == alWrap((su + eu)))) })
+		return xaAirOptHBigoInitWl(
+			alTail(cand),
+			defM,
+			um,
+			suM,
+			pinM,
+			poutM,
+			func() any { if alTruthy(ok) { return live }; return alDel(live, v) }(),
+			alPut(euM, v, eu),
+			func() any { if alTruthy(ok) { return wl }; return alCons(v, wl) }(),
+			cm,
+			ctag,
+		)
+	}
+}
+
+// Kill any live downstream forwarding param in `ps` that depended on dead incoming var `x`.
+// local
+func xaAirOptHBigoKillOut(ps any, live any, wl any) any {
+	if (ps == nil) {
+		return alCons(live, wl)
+	} else {
+		p := alHead(ps)
+		if alHas(live, p) {
+			return xaAirOptHBigoKillOut(alTail(ps), alDel(live, p), alCons(p, wl))
+		} else {
+			return xaAirOptHBigoKillOut(alTail(ps), live, wl)
+		}
+	}
+}
+
+// Decrement `eu-m` on live-candidate incoming producers `ins` of dead param `x`, killing any whose uses no longer match.
+// local
+func xaAirOptHBigoDecIn(ins any, um any, suM any, live any, euM any, wl any) any {
+	if (ins == nil) {
+		return []any{live, euM, wl}
+	} else {
+		s := alHead(ins)
+		if (!(stringp(s) && alHas(euM, s))) {
+			return xaAirOptHBigoDecIn(alTail(ins), um, suM, live, euM, wl)
+		} else {
+			eu1 := alWrap((alGet(euM, s) - 1))
+			em1 := alPut(euM, s, eu1)
+			if (alHas(live, s) &&
+				(!(func() any { if alHas(um, s) { return alGet(um, s) }; return 0 }() == alWrap((func() any { if alHas(suM, s) { return alGet(suM, s) }; return 0 }() + eu1))))) {
+				return xaAirOptHBigoDecIn(alTail(ins), um, suM, alDel(live, s), em1, alCons(s, wl))
+			} else {
+				return xaAirOptHBigoDecIn(alTail(ins), um, suM, live, em1, wl)
+			}
+		}
+	}
+}
+
+// Run O(V+E) worklist pruning to compute exact greatest fixed point of forwarding-closed candidates.
+// local
+func xaAirOptHBigoWlMk(wl any, defM any, um any, suM any, pinM any, poutM any, live any, euM any) any {
+	if (wl == nil) {
+		return live
+	} else {
+		x := alHead(wl)
+		r1 := xaAirOptHBigoKillOut(
+			func() any { if alHas(poutM, x) { return alGet(poutM, x) }; return nil }(),
+			live,
+			alTail(wl),
+		)
+		r2 := func() any {
+			if alHas(defM, x) {
+				return []any{alHead(r1), euM, alTail(r1)}
+			} else {
+				return xaAirOptHBigoDecIn(
+					func() any { if alHas(pinM, x) { return alGet(pinM, x) }; return nil }(),
+					um,
+					suM,
+					alHead(r1),
+					euM,
+					alTail(r1),
+				)
+			}
+		}()
+		return xaAirOptHBigoWlMk(nth(2, r2), defM, um, suM, pinM, poutM, nth(0, r2), nth(1, r2))
+	}
+}
+
+// Compute `(mk-ok . mk-cand)` for size-only `map-keys` defs and forwarding join params (incl. `nil` arms) in O(V+E).
+// local
+func xaAirOptHBigoSolveMk(mkKs any, mkM any, um any, suM any, pinM any, poutM any, pbadM any, nilm any) any {
+	if (mkKs == nil) {
+		return alCons(map[any]any{}, nil)
+	} else {
+		l0 := xaAirOptHBigoSeedLive(mkKs, map[any]any{})
+		br := xaAirOptHBigoBfsMk(mkKs, poutM, pbadM, l0, mkKs)
+		ir := xaAirOptHBigoInitWl(
+			alTail(br),
+			mkM,
+			um,
+			suM,
+			pinM,
+			poutM,
+			alHead(br),
+			map[any]any{},
+			nil,
+			nilm,
+			alSym("imm-nil"),
+		)
+		return alCons(xaAirOptHBigoWlMk(nth(2, ir), mkM, um, suM, pinM, poutM, nth(0, ir), nth(1, ir)), alTail(br))
+	}
+}
+
+// Mark all live keys from `cand` present in `ok-m` into `pbad-m` in O(|cand|) without sorting.
+// local
+func xaAirOptHBigoMarkOkBad(cand any, okM any, pbadM any) any {
+	if (cand == nil) {
+		return pbadM
+	} else {
+		v := alHead(cand)
+		return xaAirOptHBigoMarkOkBad(
+			alTail(cand),
+			okM,
+			func() any { if alHas(okM, v) { return alPut(pbadM, v, true) }; return pbadM }(),
+		)
+	}
+}
+
+// Build candidate operand map `v -> (if direct xs-op else (var v))` over BFS candidates `cand`.
+// local
+func xaAirOptHBigoLlCandMap(cand any, llM any, acc any) any {
+	if (cand == nil) {
+		return acc
+	} else {
+		v := alHead(cand)
+		return xaAirOptHBigoLlCandMap(
+			alTail(cand),
+			llM,
+			alPut(acc, v, func() any { if alHas(llM, v) { return alGet(llM, v) }; return []any{alSym("var"), v} }()),
+		)
+	}
+}
+
+// Project `ll-cand` filtered by `ll-live` into `ll-ok` (`v -> list-op`) in O(|cand|).
+// local
+func xaAirOptHBigoLlProject(cand any, llLive any, llCm any, acc any) any {
+	if (cand == nil) {
+		return acc
+	} else {
+		v := alHead(cand)
+		return xaAirOptHBigoLlProject(
+			alTail(cand),
+			llLive,
+			llCm,
+			func() any { if alHas(llLive, v) { return alPut(acc, v, alGet(llCm, v)) }; return acc }(),
+		)
+	}
+}
+
+// Compute `ll-ok` (`v -> list-op`) for direct and CFG-join-forwarded proven-list `len`/`length` zero-comparisons in O(V+E+C).
+// local
+func xaAirOptHBigoSolveLl(llKs any, llM any, cmps any, zm any, um any, pinM any, poutM any, pbadLl any) any {
+	if (llKs == nil) {
+		return map[any]any{}
+	} else {
+		l0 := xaAirOptHBigoSeedLive(llKs, map[any]any{})
+		br := xaAirOptHBigoBfsMk(llKs, poutM, pbadLl, l0, llKs)
+		cand := alTail(br)
+		llCm := xaAirOptHBigoLlCandMap(cand, llM, map[any]any{})
+		zcu := xaAirOptHBigoCountZc(cmps, llCm, zm, map[any]any{})
+		ir := xaAirOptHBigoInitWl(
+			cand,
+			llM,
+			um,
+			zcu,
+			pinM,
+			poutM,
+			alHead(br),
+			map[any]any{},
+			nil,
+			zm,
+			alSym("imm-z0"),
+		)
+		live := xaAirOptHBigoWlMk(nth(2, ir), llM, um, zcu, pinM, poutM, nth(0, ir), nth(1, ir))
+		return xaAirOptHBigoLlProject(cand, live, llCm, map[any]any{})
+	}
+}
+
+// True when operand `op` is the integer constant 0 or an SSA variable bound to `(h.const 0)`.
+// local
+func xaAirOptHBigoZeroOpP(op any, zm any) bool {
+	tg := xaAirVOpTag(op)
+	return ((alEq(tg, alSym("imm-i")) && alEqual(xaAirVOpArg1(op), 0)) ||
+		(alEq(tg, alSym("var")) && alHas(zm, xaAirVOpArg1(op))))
+}
+
+// Classify `(cmp a0 a1)` (fixnum, numeric, or generic) comparing non-negative list length `v` against `0` -> `'null`, `'pair`, `'t`, `'f`, or nil.
+// local
+func xaAirOptHBigoLenCmp(op any, a0 any, a1 any, llM any, zm any) any {
+	v0 := func() any { if alEq(xaAirVOpTag(a0), alSym("var")) { return alGet(llM, xaAirVOpArg1(a0)) }; return nil }()
+	v1 := func() any { if alEq(xaAirVOpTag(a1), alSym("var")) { return alGet(llM, xaAirVOpArg1(a1)) }; return nil }()
+	l0 := alAnd((!(v0 == nil)), func() any { return xaAirOptHBigoZeroOpP(a1, zm) })
+	l1 := alAnd(
+		(!alTruthy(l0)),
+		func() any {
+			return alAnd((!(v1 == nil)), func() any { return xaAirOptHBigoZeroOpP(a0, zm) })
+		},
+	)
+	if alTruthy(l0) {
+		k := func() any {
+			if (alEqual(op, "h.fx.eq") ||
+				alEqual(op, "h.fx.le") ||
+				alEqual(op, "h.num.eq") ||
+				alEqual(op, "h.num.le") ||
+				alEqual(op, "h.eq") ||
+				alEqual(op, "h.le")) {
+				return alSym("null")
+			} else if (alEqual(op, "h.fx.gt") ||
+				alEqual(op, "h.fx.ne") ||
+				alEqual(op, "h.num.gt") ||
+				alEqual(op, "h.num.ne") ||
+				alEqual(op, "h.gt") ||
+				alEqual(op, "h.ne")) {
+				return alSym("pair")
+			} else if (alEqual(op, "h.fx.ge") || alEqual(op, "h.num.ge") || alEqual(op, "h.ge")) {
+				return true
+			} else if (alEqual(op, "h.fx.lt") || alEqual(op, "h.num.lt") || alEqual(op, "h.lt")) {
+				return alSym("f")
+			} else {
+				return nil
+			}
+		}()
+		if (k == nil) {
+			return nil
+		} else {
+			return []any{k, xaAirVOpArg1(a0), v0}
+		}
+	} else if alTruthy(l1) {
+		k := func() any {
+			if (alEqual(op, "h.fx.eq") ||
+				alEqual(op, "h.fx.ge") ||
+				alEqual(op, "h.num.eq") ||
+				alEqual(op, "h.num.ge") ||
+				alEqual(op, "h.eq") ||
+				alEqual(op, "h.ge")) {
+				return alSym("null")
+			} else if (alEqual(op, "h.fx.lt") ||
+				alEqual(op, "h.fx.ne") ||
+				alEqual(op, "h.num.lt") ||
+				alEqual(op, "h.num.ne") ||
+				alEqual(op, "h.lt") ||
+				alEqual(op, "h.ne")) {
+				return alSym("pair")
+			} else if (alEqual(op, "h.fx.le") || alEqual(op, "h.num.le") || alEqual(op, "h.le")) {
+				return true
+			} else if (alEqual(op, "h.fx.gt") || alEqual(op, "h.num.gt") || alEqual(op, "h.gt")) {
+				return alSym("f")
+			} else {
+				return nil
+			}
+		}()
+		if (k == nil) {
+			return nil
+		} else {
+			return []any{k, xaAirVOpArg1(a1), v1}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Build proven-list `(ll-m . ll-ks)` from `ll-raw` using completed `lm`, excluding `mk-ok` arguments.
+// local
+func xaAirOptHBigoBuildLl(llRaw any, lm any, mkOk any, llM any, llKs any) any {
+	if (llRaw == nil) {
+		return alCons(llM, llKs)
+	} else {
+		e := alHead(llRaw)
+		d0 := nth(0, e)
+		xo := nth(1, e)
+		xn := xaAirVOpArg1(xo)
+		if ((!(alHas(mkOk, xn))) && (alTruthy(nth(2, e)) || alHas(lm, xn))) {
+			return xaAirOptHBigoBuildLl(alTail(llRaw), lm, mkOk, alPut(llM, d0, xo), alCons(d0, llKs))
+		} else {
+			return xaAirOptHBigoBuildLl(alTail(llRaw), lm, mkOk, llM, llKs)
+		}
+	}
+}
+
+// Count zero-comparison uses across `cmps` for candidate proven-list lengths `ll-m` in O(C).
+// local
+func xaAirOptHBigoCountZc(cmps any, llM any, zm any, zcuM any) any {
+	if (cmps == nil) {
+		return zcuM
+	} else {
+		c := alHead(cmps)
+		lc := xaAirOptHBigoLenCmp(nth(0, c), nth(1, c), nth(2, c), llM, zm)
+		return xaAirOptHBigoCountZc(
+			alTail(cmps),
+			llM,
+			zm,
+			func() any {
+				if (lc == nil) {
+					return zcuM
+				} else {
+					lv := nth(1, lc)
+					return alPut(zcuM, lv, alWrap((func() any { if alHas(zcuM, lv) { return alGet(zcuM, lv) }; return 0 }() + 1)))
+				}
+			}(),
+		)
+	}
+}
+
+// Plan Big-O replacements, instruction drops, and renames (`len(mk)` -> `kv`, `len(xs)` -> `xs`) for `insts[i..n)`.
+// local
+func xaAirOptHBigoPlanBlk(insts []any, i int64, n int64, zm any, mkM any, mkOk any, llM any, llOk any, repM any, dropM any, renM any) any {
+	if (i >= n) {
+		return []any{repM, dropM, renM}
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		rn := xaAirOptHBigoRtName(ins)
+		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		uk := func() any { if stringp(d0) { return xaAirOptHBigoMkUseKind(op, rn, args) }; return nil }()
+		if (stringp(d0) && alHas(mkOk, d0) && alHas(mkM, d0)) {
+			return xaAirOptHBigoPlanBlk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				zm,
+				mkM,
+				mkOk,
+				llM,
+				llOk,
+				alPut(repM, d0, alCons(alSym("mk-len"), alGet(mkM, d0))),
+				dropM,
+				renM,
+			)
+		} else if ((!(uk == nil)) && alHas(mkOk, alTail(uk))) {
+			k := alHead(uk)
+			kv := alTail(uk)
+			if alEq(k, alSym("len")) {
+				return xaAirOptHBigoPlanBlk(
+					insts,
+					alWrap((i + 1)),
+					n,
+					zm,
+					mkM,
+					mkOk,
+					llM,
+					llOk,
+					repM,
+					alPut(dropM, d0, true),
+					alPut(renM, d0, kv),
+				)
+			} else {
+				return xaAirOptHBigoPlanBlk(
+					insts,
+					alWrap((i + 1)),
+					n,
+					zm,
+					mkM,
+					mkOk,
+					llM,
+					llOk,
+					alPut(repM, d0, alCons(func() any { if alEq(k, alSym("null")) { return alSym("mk-eq0") }; return alSym("mk-ne0") }(), kv)),
+					dropM,
+					renM,
+				)
+			}
+		} else if (stringp(d0) && alHas(llOk, d0) && alHas(llM, d0)) {
+			return xaAirOptHBigoPlanBlk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				zm,
+				mkM,
+				mkOk,
+				llM,
+				llOk,
+				repM,
+				alPut(dropM, d0, true),
+				alPut(renM, d0, xaAirVOpArg1(alGet(llM, d0))),
+			)
+		} else if (stringp(d0) && pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
+			lc := xaAirOptHBigoLenCmp(op, alHead(args), nth(1, args), llOk, zm)
+			if (lc == nil) {
+				return xaAirOptHBigoPlanBlk(insts, alWrap((i + 1)), n, zm, mkM, mkOk, llM, llOk, repM, dropM, renM)
+			} else {
+				return xaAirOptHBigoPlanBlk(
+					insts,
+					alWrap((i + 1)),
+					n,
+					zm,
+					mkM,
+					mkOk,
+					llM,
+					llOk,
+					alPut(repM, d0, alCons(nth(0, lc), nth(2, lc))),
+					dropM,
+					renM,
+				)
+			}
+		} else {
+			return xaAirOptHBigoPlanBlk(insts, alWrap((i + 1)), n, zm, mkM, mkOk, llM, llOk, repM, dropM, renM)
+		}
+	}
+}
+
+// Emit rewritten block `insts[i..n)` reserving fresh `_bgz_*` zero names in `vt`.
+// local
+func xaAirOptHBigoEmitBlk(insts []any, i int64, n int64, repM any, dropM any, vt any, tid int64, acc any) any {
+	if (i >= n) {
+		return []any{xaAirListToVec(reverse(acc)), vt, tid}
+	} else {
+		ins := alVecRef(insts, i)
+		dsts := xaAirInstDsts(ins)
+		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		act := func() any { if stringp(d0) { return alGet(repM, d0) }; return nil }()
+		src := xaAirInstSrc(ins)
+		attrs := xaAirInstAttrs(ins)
+		if (stringp(d0) && alHas(dropM, d0)) {
+			return xaAirOptHBigoEmitBlk(insts, alWrap((i + 1)), n, repM, dropM, vt, tid, acc)
+		} else if (act == nil) {
+			return xaAirOptHBigoEmitBlk(insts, alWrap((i + 1)), n, repM, dropM, vt, tid, alCons(ins, acc))
+		} else if alEq(alHead(act), alSym("mk-len")) {
+			return xaAirOptHBigoEmitBlk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				repM,
+				dropM,
+				vt,
+				tid,
+				alCons(xaAirMkInst(
+					dsts,
+					"call.rt",
+					[]any{[]any{alSym("imm-sym"), "rt_b_map_len"}, alTail(act)},
+					[]any{"fix"},
+					src,
+					attrs,
+				), acc),
+			)
+		} else if (alEq(alHead(act), alSym("mk-eq0")) || alEq(alHead(act), alSym("mk-ne0"))) {
+			fr := xaAirOptFreshVar("_bgz_", tid, vt)
+			zn := alHead(fr)
+			vt1 := alPut(vt, zn, true)
+			zi := xaAirMkInst(
+				[]any{[]any{zn, "val"}},
+				"h.const",
+				[]any{[]any{alSym("imm-i"), 0}},
+				[]any{"fix"},
+				src,
+				nil,
+			)
+			ci := xaAirMkInst(
+				dsts,
+				func() any { if alEq(alHead(act), alSym("mk-eq0")) { return "h.fx.eq" }; return "h.fx.gt" }(),
+				[]any{[]any{alSym("var"), alTail(act)}, []any{alSym("var"), zn}},
+				nil,
+				src,
+				nil,
+			)
+			return xaAirOptHBigoEmitBlk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				repM,
+				dropM,
+				vt1,
+				alTail(fr),
+				alCons(ci, alCons(zi, acc)),
+			)
+		} else if alEq(alHead(act), alSym("null")) {
+			return xaAirOptHBigoEmitBlk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				repM,
+				dropM,
+				vt,
+				tid,
+				alCons(xaAirMkInst(dsts, "h.null?", []any{alTail(act)}, nil, src, nil), acc),
+			)
+		} else if alEq(alHead(act), alSym("pair")) {
+			return xaAirOptHBigoEmitBlk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				repM,
+				dropM,
+				vt,
+				tid,
+				alCons(xaAirMkInst(dsts, "h.is", []any{[]any{alSym("imm-kind"), "pair"}, alTail(act)}, nil, src, nil), acc),
+			)
+		} else {
+			return xaAirOptHBigoEmitBlk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				repM,
+				dropM,
+				vt,
+				tid,
+				alCons(xaAirOptHB1FoldInst(dsts, src, nil, alEq(alHead(act), true)), acc),
+			)
+		}
+	}
+}
+
+// Update facts of forwarded `mk-ok` (`'("fix")`) and `ll-ok` (`nil`, safe for improper pairs) block params, returning `(ps . chg)`.
+// local
+func xaAirOptHBigoRwParams(ps any, mkOk any, llOk any, acc any, chg any) any {
+	if (ps == nil) {
+		return alCons(reverse(acc), chg)
+	} else {
+		p := alHead(ps)
+		pn := xaAirVParamName(p)
+		if alHas(mkOk, pn) {
+			return xaAirOptHBigoRwParams(
+				alTail(ps),
+				mkOk,
+				llOk,
+				alCons([]any{pn, xaAirVParamType(p), []any{"fix"}}, acc),
+				true,
+			)
+		} else if alHas(llOk, pn) {
+			return xaAirOptHBigoRwParams(
+				alTail(ps),
+				mkOk,
+				llOk,
+				alCons([]any{pn, xaAirVParamType(p), nil}, acc),
+				true,
+			)
+		} else {
+			return xaAirOptHBigoRwParams(alTail(ps), mkOk, llOk, alCons(p, acc), chg)
+		}
+	}
+}
+
+// Rewrite `blk-ref` args passing `nil` into `mk-ok` params (-> `h.const 0`) or `0` into `ll-ok` params (-> `h.const nil`).
+// local
+func xaAirOptHBigoRwBrefArgs(args any, params any, mkOk any, llOk any, nilm any, zm any, vt any, tid int64, src any, pre any, acc any, chg any) any {
+	if ((args == nil) || (params == nil)) {
+		return []any{reverse(acc), vt, tid, pre, chg}
+	} else {
+		a := alHead(args)
+		pn := xaAirVParamName(alHead(params))
+		tg := xaAirVOpTag(a)
+		if (alHas(mkOk, pn) &&
+			(alEq(tg, alSym("imm-nil")) || (alEq(tg, alSym("var")) && alHas(nilm, xaAirVOpArg1(a))))) {
+			fr := xaAirOptFreshVar("_bgz_", tid, vt)
+			zn := alHead(fr)
+			zi := xaAirMkInst(
+				[]any{[]any{zn, "val"}},
+				"h.const",
+				[]any{[]any{alSym("imm-i"), 0}},
+				[]any{"fix"},
+				src,
+				nil,
+			)
+			return xaAirOptHBigoRwBrefArgs(
+				alTail(args),
+				alTail(params),
+				mkOk,
+				llOk,
+				nilm,
+				zm,
+				alPut(vt, zn, true),
+				alTail(fr),
+				src,
+				alCons(zi, pre),
+				alCons([]any{alSym("var"), zn}, acc),
+				true,
+			)
+		} else if (alHas(llOk, pn) &&
+			((alEq(tg, alSym("imm-i")) && alEqual(xaAirVOpArg1(a), 0)) ||
+				(alEq(tg, alSym("var")) && alHas(zm, xaAirVOpArg1(a))))) {
+			fr := xaAirOptFreshVar("_bgn_", tid, vt)
+			nn := alHead(fr)
+			ni := xaAirMkInst([]any{[]any{nn, "val"}}, "h.const", []any{[]any{alSym("imm-nil")}}, nil, src, nil)
+			return xaAirOptHBigoRwBrefArgs(
+				alTail(args),
+				alTail(params),
+				mkOk,
+				llOk,
+				nilm,
+				zm,
+				alPut(vt, nn, true),
+				alTail(fr),
+				src,
+				alCons(ni, pre),
+				alCons([]any{alSym("var"), nn}, acc),
+				true,
+			)
+		} else {
+			return xaAirOptHBigoRwBrefArgs(
+				alTail(args),
+				alTail(params),
+				mkOk,
+				llOk,
+				nilm,
+				zm,
+				vt,
+				tid,
+				src,
+				pre,
+				alCons(a, acc),
+				chg,
+			)
+		}
+	}
+}
+
+// Rewrite `blk-ref`/`sw-arm` constant arms inside operand list `ops`, collecting prepended `h.const` defs in `pre`.
+// local
+func xaAirOptHBigoRwEdgeOps(ops any, blocks any, blkidx any, mkOk any, llOk any, nilm any, zm any, vt any, tid int64, src any, pre any, acc any, chg any) any {
+	if (ops == nil) {
+		return []any{reverse(acc), vt, tid, pre, chg}
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		if alEq(tg, alSym("blk-ref")) {
+			tb := alGet(blkidx, xaAirVOpArg1(op))
+			if (tb == nil) {
+				return xaAirOptHBigoRwEdgeOps(
+					alTail(ops),
+					blocks,
+					blkidx,
+					mkOk,
+					llOk,
+					nilm,
+					zm,
+					vt,
+					tid,
+					src,
+					pre,
+					alCons(op, acc),
+					chg,
+				)
+			} else {
+				r := xaAirOptHBigoRwBrefArgs(
+					xaAirVOpArg2(op),
+					xaAirBlkParams(alVecRef(blocks, tb)),
+					mkOk,
+					llOk,
+					nilm,
+					zm,
+					vt,
+					tid,
+					src,
+					pre,
+					nil,
+					nil,
+				)
+				return xaAirOptHBigoRwEdgeOps(
+					alTail(ops),
+					blocks,
+					blkidx,
+					mkOk,
+					llOk,
+					nilm,
+					zm,
+					nth(1, r),
+					nth(2, r),
+					src,
+					nth(3, r),
+					alCons(func() any { if alTruthy(nth(4, r)) { return []any{alSym("blk-ref"), xaAirVOpArg1(op), nth(0, r)} }; return op }(), acc),
+					alOr(chg, func() any { return nth(4, r) }),
+				)
+			}
+		} else if alEq(tg, alSym("sw-arm")) {
+			br := nth(2, op)
+			if (!(alEq(xaAirVOpTag(br), alSym("blk-ref")))) {
+				return xaAirOptHBigoRwEdgeOps(
+					alTail(ops),
+					blocks,
+					blkidx,
+					mkOk,
+					llOk,
+					nilm,
+					zm,
+					vt,
+					tid,
+					src,
+					pre,
+					alCons(op, acc),
+					chg,
+				)
+			} else {
+				tb := alGet(blkidx, xaAirVOpArg1(br))
+				if (tb == nil) {
+					return xaAirOptHBigoRwEdgeOps(
+						alTail(ops),
+						blocks,
+						blkidx,
+						mkOk,
+						llOk,
+						nilm,
+						zm,
+						vt,
+						tid,
+						src,
+						pre,
+						alCons(op, acc),
+						chg,
+					)
+				} else {
+					r := xaAirOptHBigoRwBrefArgs(
+						xaAirVOpArg2(br),
+						xaAirBlkParams(alVecRef(blocks, tb)),
+						mkOk,
+						llOk,
+						nilm,
+						zm,
+						vt,
+						tid,
+						src,
+						pre,
+						nil,
+						nil,
+					)
+					return xaAirOptHBigoRwEdgeOps(
+						alTail(ops),
+						blocks,
+						blkidx,
+						mkOk,
+						llOk,
+						nilm,
+						zm,
+						nth(1, r),
+						nth(2, r),
+						src,
+						nth(3, r),
+						alCons(func() any { if alTruthy(nth(4, r)) { return []any{alSym("sw-arm"), nth(1, op), []any{alSym("blk-ref"), xaAirVOpArg1(br), nth(0, r)}} }; return op }(), acc),
+						alOr(chg, func() any { return nth(4, r) }),
+					)
+				}
+			}
+		} else {
+			return xaAirOptHBigoRwEdgeOps(
+				alTail(ops),
+				blocks,
+				blkidx,
+				mkOk,
+				llOk,
+				nilm,
+				zm,
+				vt,
+				tid,
+				src,
+				pre,
+				alCons(op, acc),
+				chg,
+			)
+		}
+	}
+}
+
+// Rewrite constant arms inside instruction-level `blk-ref`/`sw-arm` operands (e.g., `h.case`) of `insts[i..n)`.
+// local
+func xaAirOptHBigoRwEdgeInsts(insts []any, i int64, n int64, blocks any, blkidx any, mkOk any, llOk any, nilm any, zm any, vt any, tid int64, pre any, acc any, chg any) any {
+	if (i >= n) {
+		return []any{
+			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
+			vt,
+			tid,
+			pre,
+			chg,
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		args := xaAirInstArgs(ins)
+		if (!alTruthy(xaAirOptHBigoHasBrefP(args))) {
+			return xaAirOptHBigoRwEdgeInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				blocks,
+				blkidx,
+				mkOk,
+				llOk,
+				nilm,
+				zm,
+				vt,
+				tid,
+				pre,
+				alCons(ins, acc),
+				chg,
+			)
+		} else {
+			r := xaAirOptHBigoRwEdgeOps(
+				args,
+				blocks,
+				blkidx,
+				mkOk,
+				llOk,
+				nilm,
+				zm,
+				vt,
+				tid,
+				xaAirInstSrc(ins),
+				pre,
+				nil,
+				nil,
+			)
+			nins := func() any {
+				if alTruthy(nth(4, r)) {
+					return xaAirMkInst(
+						xaAirInstDsts(ins),
+						xaAirInstOp(ins),
+						nth(0, r),
+						xaAirInstFacts(ins),
+						xaAirInstSrc(ins),
+						xaAirInstAttrs(ins),
+					)
+				} else {
+					return ins
+				}
+			}()
+			return xaAirOptHBigoRwEdgeInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				blocks,
+				blkidx,
+				mkOk,
+				llOk,
+				nilm,
+				zm,
+				nth(1, r),
+				nth(2, r),
+				nth(3, r),
+				alCons(nins, acc),
+				alOr(chg, func() any { return nth(4, r) }),
+			)
+		}
+	}
+}
+
+// Splice reversed constant defs `pre` into `iv[i..n)` immediately after any leading pinned `h.refine` prefix.
+// local
+func xaAirOptHBigoPrependInsts(pre any, iv []any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(func() any { if (pre == nil) { return acc }; return xaRevPrepend(reverse(pre), acc) }()))
+	} else if (pairp(pre) && alEqual(alStr(xaAirInstOp(alVecRef(iv, i))), "h.refine")) {
+		return xaAirOptHBigoPrependInsts(pre, iv, alWrap((i + 1)), n, alCons(alVecRef(iv, i), acc))
+	} else if pairp(pre) {
+		return xaAirOptHBigoPrependInsts(
+			nil,
+			iv,
+			alWrap((i + 1)),
+			n,
+			alCons(alVecRef(iv, i), xaRevPrepend(reverse(pre), acc)),
+		)
+	} else {
+		return xaAirOptHBigoPrependInsts(nil, iv, alWrap((i + 1)), n, alCons(alVecRef(iv, i), acc))
+	}
+}
+
+// Rewrite all blocks `[b..nb)` applying planned Big-O replacements, forwarding facts, constant-arm bridges, and `ren-m`.
+// local
+func xaAirOptHBigoRwBlks(blocks []any, b int64, nb int64, blkidx any, zm any, nilm any, mkM any, mkOk any, llM any, llOk any, vt any, tid int64, chg any, renM any, acc any) any {
+	if (b >= nb) {
+		out0 := func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return blocks }()
+		out := func() any { if (alLen(renM) > 0) { return xaAirOptHBigoSubBlks(out0, 0, nb, renM, nil) }; return out0 }()
+		vr := func() any { if alTruthy(chg) { return xaAirOptRebuildVtLoop(out, 0, nb, map[any]any{}, nil, 0) }; return nil }()
+		return []any{out, chg, func() any { if (vr == nil) { return vt }; return nth(0, vr) }()}
+	} else {
+		blk := alVecRef(blocks, b)
+		iv := xaAirBlkInsts(blk)
+		ni := alLen(iv)
+		tm := xaAirBlkTerm(blk)
+		pr := xaAirOptHBigoRwParams(xaAirBlkParams(blk), mkOk, llOk, nil, nil)
+		pl := xaAirOptHBigoPlanBlk(iv, 0, ni, zm, mkM, mkOk, llM, llOk, map[any]any{}, map[any]any{}, renM)
+		rm := nth(0, pl)
+		dm := nth(1, pl)
+		ren1 := nth(2, pl)
+		bchg0 := alOr(alTail(pr), func() any { return ((alLen(rm) > 0) || (alLen(dm) > 0)) })
+		er := func() any { if alTruthy(bchg0) { return xaAirOptHBigoEmitBlk(iv, 0, ni, rm, dm, vt, tid, nil) }; return []any{iv, vt, tid} }()
+		iv1 := nth(0, er)
+		vt1 := nth(1, er)
+		tid1 := nth(2, er)
+		ei := xaAirOptHBigoRwEdgeInsts(
+			iv1,
+			0,
+			alLen(iv1),
+			blocks,
+			blkidx,
+			mkOk,
+			llOk,
+			nilm,
+			zm,
+			vt1,
+			tid1,
+			nil,
+			nil,
+			nil,
+		)
+		tr := func() any {
+			if (tm == nil) {
+				return []any{nil, nth(1, ei), nth(2, ei), nth(3, ei), nil}
+			} else {
+				return xaAirOptHBigoRwEdgeOps(
+					xaAirTermArgs(tm),
+					blocks,
+					blkidx,
+					mkOk,
+					llOk,
+					nilm,
+					zm,
+					nth(1, ei),
+					nth(2, ei),
+					xaAirTermSrc(tm),
+					nth(3, ei),
+					nil,
+					nil,
+				)
+			}
+		}()
+		bchg := alOr(bchg0, func() any { return alOr(nth(4, ei), func() any { return nth(4, tr) }) })
+		iv2 := func() any {
+			pre := nth(3, tr)
+			ivE := nth(0, ei)
+			if (pre == nil) {
+				return ivE
+			} else {
+				return xaAirOptHBigoPrependInsts(pre, ivE, 0, alLen(ivE), nil)
+			}
+		}()
+		ntm := func() any { if ((!(tm == nil)) && alTruthy(nth(4, tr))) { return xaAirMkTerm(xaAirTermOp(tm), nth(0, tr), xaAirTermSrc(tm), xaAirTermAttrs(tm)) }; return tm }()
+		return xaAirOptHBigoRwBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			blkidx,
+			zm,
+			nilm,
+			mkM,
+			mkOk,
+			llM,
+			llOk,
+			nth(1, tr),
+			nth(2, tr),
+			alOr(chg, func() any { return bchg }),
+			ren1,
+			alCons(func() any { if alTruthy(bchg) { return xaAirMkBlk(b, xaAirBlkName(blk), alHead(pr), iv2, ntm, xaAirBlkAttrs(blk)) }; return blk }(), acc),
+		)
+	}
+}
+
+// Run SYS-5 AIR-H Big-O rewrites (`map-keys` -> `map-len` incl. CFG/nil joins, multi-use & CFG-join proven-list `len` vs `0`) in O(V+E+I).
+func xaAirOptHBigoBlks(blocks []any, blkidx any, valtbl any) any {
+	nb := alLen(blocks)
+	if (!(alTruthy(xaAirOptHBigoHasCandP(blocks, 0, nb)))) {
+		return []any{blocks, nil, valtbl}
+	} else {
+		sc := xaAirOptHBigoScanBlks(
+			blocks,
+			0,
+			nb,
+			blkidx,
+			[]any{
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				nil,
+				map[any]any{},
+				nil,
+				nil,
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+				map[any]any{},
+			},
+		)
+		zm := alAt(sc, 0)
+		lm := alAt(sc, 1)
+		um := alAt(sc, 2)
+		mkM := alAt(sc, 3)
+		mkKs := alAt(sc, 4)
+		suM := alAt(sc, 5)
+		llRaw := alAt(sc, 6)
+		cmps := alAt(sc, 7)
+		pinM := alAt(sc, 8)
+		poutM := alAt(sc, 9)
+		pbadM := alAt(sc, 10)
+		nilm := alAt(sc, 11)
+		mkr := xaAirOptHBigoSolveMk(mkKs, mkM, um, suM, pinM, poutM, pbadM, nilm)
+		mkOk := alHead(mkr)
+		pbadLl := xaAirOptHBigoMarkOkBad(alTail(mkr), mkOk, pbadM)
+		llp := xaAirOptHBigoBuildLl(llRaw, lm, mkOk, map[any]any{}, nil)
+		llOk := xaAirOptHBigoSolveLl(alTail(llp), alHead(llp), cmps, zm, um, pinM, poutM, pbadLl)
+		if ((alLen(mkOk) == 0) && (alLen(llOk) == 0)) {
+			return []any{blocks, nil, valtbl}
+		} else {
+			return xaAirOptHBigoRwBlks(
+				blocks,
+				0,
+				nb,
+				blkidx,
+				zm,
+				nilm,
+				mkM,
+				mkOk,
+				alHead(llp),
+				llOk,
+				valtbl,
+				0,
+				nil,
+				map[any]any{},
+				nil,
+			)
 		}
 	}
 }

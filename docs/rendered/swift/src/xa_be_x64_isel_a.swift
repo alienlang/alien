@@ -2151,13 +2151,13 @@ private func xaBeX64R11Eff(_ ins: Any?, _ lblM: Any?) -> Any? {
         } else {
             return "none"
         }
-    case 10, 11, 12, 13, 18, 31, 32, 33, 34, 35, 36, 61, 62, 137, 138, 183, 207, 266:
+    case 10, 11, 12, 13, 18, 31, 32, 33, 34, 35, 36, 61, 62, 137, 138, 183, 207, 266, 280:
         if nth(1, ins) == 11 {
             return "read"
         } else {
             return "none"
         }
-    case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 263:
+    case 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 263, 279:
         if (nth(1, ins) == 11 || nth(2, ins) == 11) {
             return "read"
         } else {
@@ -2183,7 +2183,7 @@ private func xaBeX64R11Eff(_ ins: Any?, _ lblM: Any?) -> Any? {
         } else {
             return "none"
         }
-    case 56, 69, 77, 189:
+    case 56, 69, 77, 189, 281:
         if nth(2, ins) == 11 {
             return "read"
         } else if nth(1, ins) == 11 {

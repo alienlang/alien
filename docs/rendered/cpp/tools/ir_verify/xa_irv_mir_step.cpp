@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 111 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 113 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -626,25 +626,133 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// asks for it (xav-ubnd-step-inst), and the closure CFI words when bit 33 does (xav-amir-cfi-words, computed from the
 /// demoted kinds; otherwise the CFI slots of `st` carry over); `sw` packs the GPR read (bits 0..15) and write (bits
 /// 16..31) masks of `ins`; when its bit 34 is clear, `st` itself if every slot is unchanged.
+/// Join two slot-18 EFLAGS/cl words across a CFG merge: MAY-undef bits 0..4 union, MUST ZF_DEF bit 5 intersects,
+/// and known-cl class bits 6..7 survive only when equal on both incoming edges.
+[[nodiscard]] int64_t xav_amir_fu_join(int64_t a, int64_t b) {
+  return ((((a | b) & int64_t{31}) | ((a & b) & int64_t{32})) | al_if(((a & int64_t{192}) == (b & int64_t{192})), [&]() { return (a & int64_t{192}); }, [&]() { return int64_t{0}; }));
+}
+
+/// Step slot-18 EFLAGS/cl word `fu0`: bits 0..3=CF/ZF/OF/SF-PF MAY-undef, 4=bt-rr hint, 5=ZF MUST-defined bit,
+/// bits 6..7=known `cl & 63` class (0=unk, 1=0, 2=1, 3=>1); `tzcnt` (189) joins BMI1 `tzcnt` and pre-BMI1 `bsf`
+/// (so CF stays MAY-undef on baseline x86-64 without a verified BMI1 guarantee).
+// local
+[[nodiscard]] int64_t xav_amir_step_fu(std::vector<AlVal> ins, int64_t fu0, int64_t sw) {
+  const auto op = al_head(ins);
+  const auto fu = (fu0 & int64_t{63});
+  const auto cl0 = (al_shr(fu0, int64_t{6}) & int64_t{3});
+  if ((op == int64_t{9}) || (op == int64_t{59})) {
+    return int64_t{0};
+  } else {
+    const auto fl1 = [&]() -> AlVal {
+      if (op == int64_t{263}) {
+        if (!((fu & int64_t{32}) == int64_t{0})) {
+          return int64_t{60};
+        } else {
+          return int64_t{30};
+        }
+      } else if ((op == int64_t{78}) || (op == int64_t{139}) || (op == int64_t{189})) {
+        return int64_t{45};
+      } else if ((op == int64_t{37}) ||
+        (op == int64_t{63}) ||
+        (op == int64_t{64}) ||
+        (op == int64_t{77}) ||
+        (op == int64_t{281}) ||
+        ((op == int64_t{279}) && al_equal(xav_i3(ins), int64_t{5}))) {
+        return int64_t{10};
+      } else if ((op == int64_t{65}) || (op == int64_t{66}) || (op == int64_t{238})) {
+        return int64_t{15};
+      } else if (op == int64_t{280}) {
+        if (al_equal(xav_i2(ins), int64_t{1})) {
+          return int64_t{32};
+        } else {
+          return int64_t{36};
+        }
+      } else if ((op >= int64_t{34}) && (op <= int64_t{36})) {
+        const auto sc = (xav_i2(ins) & int64_t{63});
+        if (sc == int64_t{0}) {
+          return fu;
+        } else if (sc == int64_t{1}) {
+          return int64_t{32};
+        } else {
+          return int64_t{36};
+        }
+      } else if ((op == int64_t{57}) || (op == int64_t{58}) || (op == int64_t{67})) {
+        const auto xar_case_k = cl0;
+        if (al_is_int(xar_case_k)) {
+          switch (al_int(xar_case_k)) {
+            case int64_t{1}:
+            {
+              return fu;
+            }
+            case int64_t{2}:
+            {
+              return int64_t{32};
+            }
+            case int64_t{3}:
+            {
+              return int64_t{36};
+            }
+            default: break;
+          }
+        }
+        return ((fu & int64_t{47}) | int64_t{4});
+      } else if ((op == int64_t{137}) || (op == int64_t{183})) {
+        const auto sc = (xav_i2(ins) & ((op == int64_t{137}) ? int64_t{31} : int64_t{63}));
+        if (sc == int64_t{0}) {
+          return fu;
+        } else if (sc == int64_t{1}) {
+          return (fu & int64_t{42});
+        } else {
+          return ((fu & int64_t{42}) | int64_t{4});
+        }
+      } else if (((op >= int64_t{10}) && (op <= int64_t{13})) ||
+        ((op >= int64_t{22}) && (op <= int64_t{33})) ||
+        (op == int64_t{61}) ||
+        (op == int64_t{69}) ||
+        (op == int64_t{72}) ||
+        (op == int64_t{74}) ||
+        (op == int64_t{91}) ||
+        (op == int64_t{163}) ||
+        (op == int64_t{190}) ||
+        (op == int64_t{235}) ||
+        (op == int64_t{236}) ||
+        (op == int64_t{266}) ||
+        (op == int64_t{279})) {
+        return int64_t{32};
+      } else {
+        return fu;
+      }
+    }();
+    const auto cl1 = [&]() -> AlVal {
+      if ((op == int64_t{4}) && al_equal(xav_i1(ins), int64_t{1}) && al_truthy(fixnump(xav_i2(ins)))) {
+        const auto k = (xav_i2(ins) & int64_t{63});
+        if (k == int64_t{0}) {
+          return int64_t{1};
+        } else if (k == int64_t{1}) {
+          return int64_t{2};
+        } else {
+          return int64_t{3};
+        }
+      } else if (((op == int64_t{24}) ||
+          (op == int64_t{27}) ||
+          (op == int64_t{163}) ||
+          ((op == int64_t{279}) &&
+            (al_equal(xav_i3(ins), int64_t{1}) || al_equal(xav_i3(ins), int64_t{4})))) &&
+        al_equal(xav_i1(ins), int64_t{1}) &&
+        al_equal(xav_i2(ins), int64_t{1})) {
+        return int64_t{1};
+      } else if (!((sw & int64_t{131072}) == int64_t{0})) {
+        return int64_t{0};
+      } else {
+        return cl0;
+      }
+    }();
+    return (fl1 | al_shl(cl1, int64_t{6}));
+  }
+}
+
 [[nodiscard]] XaiAmirSt xav_amir_mk_stf(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, int64_t sw, XaiStrIntMap l2b, XaiStrSet code_lbls, int64_t rsp, int64_t nslots, int64_t flags, int64_t amask, int64_t r12b, int64_t vk, XaiRslotsMap rslots, auto soffs, int64_t aux, int64_t nfx, XaiFpMap fpm, XaiIntIntMap ubnds, int64_t um, int64_t cd) {
-  const auto op_f = al_head(ins);
-  const auto cd_2 = [&]() -> AlVal {
-    if (op_f == int64_t{263}) {
-      return (cd | int64_t{144115188075855872LL});
-    } else if (((op_f >= int64_t{10}) && (op_f <= int64_t{13})) ||
-      ((op_f >= int64_t{22}) && (op_f <= int64_t{33})) ||
-      (op_f == int64_t{9}) ||
-      (op_f == int64_t{59}) ||
-      (op_f == int64_t{61}) ||
-      (op_f == int64_t{69}) ||
-      (op_f == int64_t{91}) ||
-      (op_f == int64_t{163}) ||
-      (op_f == int64_t{266})) {
-      return (cd & (int64_t{144115188075855872LL} ^ int64_t{-1}));
-    } else {
-      return cd;
-    }
-  }();
+  const auto fu = xav_amir_step_fu(ins, al_at_c<18>(st), sw);
   const auto m = al_if(al_truthy(xav_fpm_bare_p(fpm)), [&]() { return int64_t{0}; }, [&]() { return (al_map_get_or(fpm, int64_t{36}, int64_t{0}) | al_map_get_or(fpm, int64_t{37}, int64_t{0})); });
   if ((m == int64_t{0}) && ((sw & int64_t{12884901888LL}) == int64_t{0})) {
     if (((sw & int64_t{17179869184LL}) == int64_t{0}) &&
@@ -654,7 +762,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       (flags == al_at_c<2>(st)) &&
       al_eq(fpm, al_at_c<10>(st)) &&
       al_eq(rslots, al_at_c<6>(st)) &&
-      (cd_2 == al_at_c<13>(st)) &&
+      (cd == al_at_c<13>(st)) &&
+      (fu == al_at_c<18>(st)) &&
       (amask == al_at_c<3>(st)) &&
       (r12b == al_at_c<4>(st)) &&
       (nfx == al_at_c<9>(st)) &&
@@ -678,11 +787,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
         fpm,
         ubnds,
         um,
-        cd_2,
+        cd,
         al_at_c<14>(st),
         al_at_c<15>(st),
         al_at_c<16>(st),
         al_at_c<17>(st),
+        fu,
       };
     }
   } else {
@@ -700,7 +810,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       }
     }();
     const auto nfx1 = al_if((m == int64_t{0}), [&]() { return nfx; }, [&]() { return xav_nfx_clr_mask(nfx, m); });
-    const auto cd1 = al_if((m == int64_t{0}), [&]() { return cd_2; }, [&]() { return xav_cd_clr_ptr60(cd_2, m); });
+    const auto cd1 = al_if((m == int64_t{0}), [&]() { return cd; }, [&]() { return xav_cd_clr_ptr60(cd, m); });
     const auto [ub1, um1] = [&]() -> std::tuple<AlVal, AlVal> {
       if ((sw & int64_t{4294967296LL}) == int64_t{0}) {
         return std::make_tuple(ubnds, um);
@@ -735,6 +845,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       al_eq(rslots, al_at_c<6>(st)) &&
       al_eq(cm, al_at_c<16>(st)) &&
       (cd1 == al_at_c<13>(st)) &&
+      (fu == al_at_c<18>(st)) &&
       (amask == al_at_c<3>(st)) &&
       (r12b == al_at_c<4>(st)) &&
       (nfx1 == al_at_c<9>(st)) &&
@@ -764,6 +875,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
         b,
         cm,
         ce,
+        fu,
       };
     }
   }
@@ -938,7 +1050,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 /// and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xav_amir_step_inst(std::vector<AlVal> ins, auto prev_ins, int64_t prev_vk, int64_t prev_aux, int64_t prev_nfx, XaiAmirSt st, std::string fn_name, int64_t idx, auto meta_ngc, bool is_jtbl_last, XaiStrIntMap l2b, AlVal rt_tbls, XaiStrSet code_lbls, int64_t need) {
-  if ((!((al_at_c<13>(st) & int64_t{144115188075855872LL}) == int64_t{0})) &&
+  if ((!((al_at_c<18>(st) & int64_t{1}) == int64_t{0})) &&
+    al_truthy([&]() -> AlVal {
+      const auto op0 = al_head(ins);
+      return ((op0 == int64_t{29}) || (op0 == int64_t{30}));
+    }())) {
+    return std::make_tuple(nullptr, st, al_cat(fn_name, "@", al_str(idx), ": opcode ", ((al_head(ins) == int64_t{29}) ? "adc" : "sbb"), " reads undefined CF after partial flag writer"));
+  } else if ((!((al_at_c<18>(st) & int64_t{15}) == int64_t{0})) &&
     al_truthy([&]() -> AlVal {
       const auto op0 = al_head(ins);
       return ((op0 == int64_t{5}) ||
@@ -948,9 +1066,27 @@ inline std::string al_read_file(const std::string&) { return {}; }
     }()) &&
     al_truthy([&]() -> AlVal {
       const auto cc0 = xav_i1(ins);
-      return (!(al_equal(cc0, "b") || al_equal(cc0, "ae")));
+      const auto fu = (al_at_c<18>(st) & int64_t{15});
+      const auto m = [&]() -> AlVal {
+        if (al_equal(cc0, "b") || al_equal(cc0, "ae")) {
+          return int64_t{1};
+        } else if (al_equal(cc0, "e") || al_equal(cc0, "ne")) {
+          return int64_t{2};
+        } else if (al_equal(cc0, "be") || al_equal(cc0, "a")) {
+          return int64_t{3};
+        } else if (al_equal(cc0, "o") || al_equal(cc0, "no")) {
+          return int64_t{4};
+        } else if (al_equal(cc0, "l") || al_equal(cc0, "ge")) {
+          return int64_t{12};
+        } else if (al_equal(cc0, "le") || al_equal(cc0, "g")) {
+          return int64_t{14};
+        } else {
+          return int64_t{8};
+        }
+      }();
+      return (!((fu & m) == int64_t{0}));
     }())) {
-    return std::make_tuple(nullptr, st, al_cat(fn_name, "@", al_str(idx), ": condition code '", al_str(xav_i1(ins)), "' reads non-CF flag after bt-rr (op 263)"));
+    return std::make_tuple(nullptr, st, al_if((!((al_at_c<18>(st) & int64_t{16}) == int64_t{0})), [&]() { return al_cat(fn_name, "@", al_str(idx), ": condition code '", al_str(xav_i1(ins)), "' reads non-CF flag after bt-rr (op 263)"); }, [&]() { return al_cat(fn_name, "@", al_str(idx), ": condition code '", al_str(xav_i1(ins)), "' reads undefined flag after partial flag writer"); }));
   } else {
     const auto op = al_head(ins);
     const auto rsp = al_at_c<0>(st);
@@ -4228,12 +4364,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto cur_aux = al_at_c<8>(st);
     const auto cur_nfx = al_at_c<9>(st);
     if ((!(al_truthy(xav_flag_pm(al_at_c<2>(st), int64_t{512})))) &&
-      ((al_at_c<13>(st) & int64_t{144115188075855872LL}) == int64_t{0}) &&
+      ((al_at_c<18>(st) & int64_t{15}) == int64_t{0}) &&
       ((op == int64_t{0}) ||
         (op == int64_t{75}) ||
         (op == int64_t{191}) ||
         (op == int64_t{267}) ||
-        (((op == int64_t{10}) || (op == int64_t{13}) || (op == int64_t{22}) || (op == int64_t{28})) &&
+        (((al_at_c<18>(st) & int64_t{63}) == int64_t{32}) &&
+          ((op == int64_t{10}) || (op == int64_t{13}) || (op == int64_t{22}) || (op == int64_t{28})) &&
           (!(xav_amir_nhr_flag_read_p(ins, op, rt_tbls, fn_name)))) ||
         (((op == int64_t{5}) || (op == int64_t{6})) && al_has(l2b, xav_lbl_key(xav_i2(ins)))) ||
         (((op == int64_t{7}) || (op == int64_t{8})) && al_has(l2b, xav_lbl_key(xav_i1(ins)))))) {
@@ -5933,8 +6070,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if (!((alen > int64_t{0}) &&
       al_is_int(al_head(ins)) &&
       (al_head(ins) >= int64_t{0}) &&
-      (al_head(ins) <= int64_t{278}))) {
-      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..278): ", al_str(ins)), code_lbls, owners, dup_err, ll);
+      (al_head(ins) <= int64_t{281}))) {
+      return std::make_tuple(al_cat(fname, "@", al_str(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..281): ", al_str(ins)), code_lbls, owners, dup_err, ll);
     } else if ((!(al_eq(al_head(ins), int64_t{0}))) || (alen < int64_t{2})) {
       return xav_amir_pre_insts(
         al_tail(insts),

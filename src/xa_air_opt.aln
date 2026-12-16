@@ -1301,7 +1301,7 @@
 (def xa-air-opt-h-kind-to-fact (k)
   (cond
     ((equal k "fix") "fix")
-    ((not (null (xa-air-kind-info k))) (list "kind" k))
+    ((or (equal k "list") (not (null (xa-air-kind-info k)))) (list "kind" k))
     (t nil)))
 
 ;; Extracts the low-3-bit runtime value tag (0..7) implied by a single fact, or -1 if unknown.

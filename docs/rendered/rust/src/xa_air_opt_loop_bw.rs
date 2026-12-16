@@ -4423,8 +4423,8 @@ pub fn xa_air_opt_lh_loop_safe_p(bids: Val, bm: Val) -> Val {
     }
 }
 
-/// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
-/// (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+/// Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+/// (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
 // local
 fn xa_air_opt_lh_op_ok_p(op: Val, allow_and: Val) -> Val {
     if (op == "l.umulh") {
@@ -4445,7 +4445,7 @@ fn xa_air_opt_lh_op_ok_p(op: Val, allow_and: Val) -> Val {
                         if (op == "l.xor") {
                             true
                         } else {
-                            (if al_truthy(&(allow_and)) { (op == "l.and") } else { None })
+                            (if al_truthy(&(allow_and)) { ((op == "l.and") || (op == "l.or")) } else { None })
                         }
                     }
                 }
@@ -4459,30 +4459,31 @@ fn xa_air_opt_lh_op_ok_p(op: Val, allow_and: Val) -> Val {
 fn xa_air_opt_lh_imm_info(op: Val, args: Val, allow_and: Val) -> Val {
     if (!(pairp(args) && pairp(tail(args)))) {
         None
-    } else {
-        if ((op == "l.shr") && al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i"))) {
-            let c = xa_air_v_op_arg1(nth(0, args));
-            if (numberp(c) && (!f64p(c)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(c))))) {
-                cons(0, c)
-            } else {
-                None
-            }
-        } else if (al_truthy(&(xa_air_opt_lh_op_ok_p(op, allow_and))) &&
-            (!((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) &&
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))) {
-            let c = xa_air_v_op_arg1(nth(1, args));
-            if (numberp(c) && (!f64p(c)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(c))))) {
-                cons(1, c)
-            } else {
-                None
-            }
+    } else if ((op == "l.shr") && al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-i"))) {
+        let c = xa_air_v_op_arg1(nth(0, args));
+        if (numberp(c) && (!f64p(c)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(c))))) {
+            cons(0, c)
         } else {
             None
         }
+    } else if (al_truthy(&(xa_air_opt_lh_op_ok_p(op, allow_and))) &&
+        (!((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) &&
+        al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))) {
+        let c = xa_air_v_op_arg1(nth(1, args));
+        if (numberp(c) &&
+            (!f64p(c)) &&
+            (!al_truthy(&(xa_air_opt_kb_imm32_p(c)))) &&
+            (!((op == "l.and") && (c == 4294967295)))) {
+            cons(1, c)
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
-/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
+/// Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask).
 // local
 fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, allow_and: Val, cnt_m: Val, ks: Val) -> Val {
     if (i >= n) {
@@ -4498,7 +4499,7 @@ fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, allow_and: Val, cn
         };
         if (!info.is_none()) {
             let c = tail(info);
-            let w = (if ((op == "l.umulh") || (op == "l.mulh") || (op == "l.mul")) { 12 } else { (if (op == "l.shr") { 8 } else { (if (op == "l.and") { 1 } else { 4 }) }) });
+            let w = (if ((op == "l.umulh") || (op == "l.mulh") || (op == "l.mul")) { 12 } else { (if (op == "l.shr") { 8 } else { (if ((op == "l.and") || (op == "l.or")) { 2 } else { 4 }) }) });
             let prev = (if cnt_m.contains_key(c) { cnt_m.get(c) } else { 0 });
             let nks = (if (prev == 0) { cons(c, ks) } else { ks });
             xa_air_opt_lh_count_insts(insts, al_wrap((i + 1)), n, allow_and, map_put(cnt_m, c, al_wrap((prev + w))), nks)

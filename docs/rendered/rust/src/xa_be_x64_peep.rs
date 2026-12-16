@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -970,7 +970,7 @@ pub fn xa_be_x64_peep_trim_acc_lbl(acc: Val, lbl: Val) -> Val {
 /// Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
 pub fn xa_be_x64_peep_single_gpr_def_p(op: Val) -> Val {
     match op {
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 261 | 266 | 271 | 272 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 261 | 266 | 271 | 272 | 279 | 280 | 281 => {
             true
         }
         _ => {
@@ -5751,6 +5751,131 @@ fn xa_be_x64_pp_hi32_dead_wl(r: i64, xs: Val, wl: Val, seen: Val, lt_m: Val, sin
                 None
             }
         }
+    }
+}
+
+/// Zero-alloc pre-check: true when `xs` contains any self-zero-extension `(56 d d)` on a non-frame GPR.
+// local
+fn xa_be_x64_has_op56_self_p(xs: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else if al_truthy(&({
+        let ins = head(xs);
+        (
+            (head(ins) == 56) &&
+            ((nth(1, ins) == nth(2, ins)) && ((!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))))
+        )
+    })) {
+        true
+    } else {
+        xa_be_x64_has_op56_self_p(tail(xs))
+    }
+}
+
+/// Fuse 64-bit ALU + trailing `(56 d d)` (`x & 0xffffffff`) into zero-extending 32-bit x86-64 ops (`266`/`279`/`280`/`281`),
+/// and `(56 d d) + (35 d k)` into `shrl` (`280`), when EFLAGS are dead after the fused pair.
+// local
+fn xa_be_x64_pp_alu32_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        let n56 = (pairp(r1) && ((head(head(r1)) == 56) && (nth(1, head(r1)) == nth(2, head(r1)))));
+        if (al_truthy(&(n56)) &&
+            ((op == 266) || (op == 279) || (op == 280) || (op == 281)) &&
+            (nth(1, head(r1)) == nth(1, ins))) {
+            xa_be_x64_pp_alu32_loop(tail(r1), cons(ins, acc))
+        } else if (al_truthy(&(n56)) &&
+            ((op == 23) || (op == 24) || (op == 25) || (op == 26) || (op == 27) || (op == 37)) &&
+            (nth(1, head(r1)) == nth(1, ins)) &&
+            (!(nth(1, ins) == 4)) &&
+            (!(nth(1, ins) == 5)) &&
+            al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(r1), 16)))) {
+            xa_be_x64_pp_alu32_loop(tail(r1), cons(
+                vec![
+                    279,
+                    nth(1, ins),
+                    nth(2, ins),
+                    {
+                        match op {
+                            23 => {
+                                0
+                            }
+                            24 => {
+                                1
+                            }
+                            25 => {
+                                2
+                            }
+                            26 => {
+                                3
+                            }
+                            27 => {
+                                4
+                            }
+                            _ => {
+                                5
+                            }
+                        }
+                    }
+                ],
+                acc
+            ))
+        } else if (al_truthy(&(n56)) &&
+            ((op == 11) || ((op == 12) && (!(nth(2, ins) == -2147483648)))) &&
+            (nth(1, head(r1)) == nth(1, ins)) &&
+            (!(nth(1, ins) == 4)) &&
+            (!(nth(1, ins) == 5)) &&
+            al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(r1), 16)))) {
+            xa_be_x64_pp_alu32_loop(tail(r1), cons(
+                vec![266, nth(1, ins), (if (op == 11) { nth(2, ins) } else { al_wrap((0 - nth(2, ins))) })],
+                acc
+            ))
+        } else if (al_truthy(&(n56)) &&
+            (op == 34) &&
+            (nth(1, head(r1)) == nth(1, ins)) &&
+            (!(nth(1, ins) == 4)) &&
+            (!(nth(1, ins) == 5)) &&
+            numberp(nth(2, ins)) &&
+            (!(f64p(nth(2, ins)))) &&
+            (nth(2, ins) >= 1) &&
+            (nth(2, ins) <= 31) &&
+            al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(r1), 16)))) {
+            xa_be_x64_pp_alu32_loop(tail(r1), cons(vec![280, nth(1, ins), nth(2, ins), 0], acc))
+        } else if (al_truthy(&(n56)) &&
+            (op == 77) &&
+            (nth(1, head(r1)) == nth(1, ins)) &&
+            (!(nth(1, ins) == 4)) &&
+            (!(nth(1, ins) == 5)) &&
+            al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(r1), 16)))) {
+            xa_be_x64_pp_alu32_loop(tail(r1), cons(vec![281, nth(1, ins), nth(2, ins), nth(3, ins)], acc))
+        } else if ((op == 56) &&
+            (nth(1, ins) == nth(2, ins)) &&
+            (!(nth(1, ins) == 4)) &&
+            (!(nth(1, ins) == 5)) &&
+            pairp(r1) &&
+            (head(head(r1)) == 35) &&
+            (nth(1, head(r1)) == nth(1, ins)) &&
+            numberp(nth(2, head(r1))) &&
+            (!(f64p(nth(2, head(r1))))) &&
+            (nth(2, head(r1)) >= 1) &&
+            (nth(2, head(r1)) <= 31) &&
+            al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(r1), 16)))) {
+            xa_be_x64_pp_alu32_loop(tail(r1), cons(vec![280, nth(1, ins), nth(2, head(r1)), 1], acc))
+        } else {
+            xa_be_x64_pp_alu32_loop(r1, cons(ins, acc))
+        }
+    }
+}
+
+/// Zero-alloc-guarded 32-bit zero-extending ALU fusion pass (O(n) no-op when no `(56 d d)` exists).
+pub fn xa_be_x64_pp_alu32_pass(ir: Val) -> Val {
+    if (pairp(ir) && al_truthy(&(xa_be_x64_has_op56_self_p(ir)))) {
+        xa_be_x64_pp_alu32_loop(ir, None)
+    } else {
+        ir
     }
 }
 

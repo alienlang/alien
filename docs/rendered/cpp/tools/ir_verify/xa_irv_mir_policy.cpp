@@ -4983,6 +4983,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       b,
       m,
       e,
+      al_at_c<18>(st),
     };
   }
 }
@@ -5004,15 +5005,41 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return (!((e & int64_t{4294967296LL}) == int64_t{0}));
 }
 
-/// State `dst` carrying the CFI slots of `src`.
+/// State `dst` carrying the CFI slots (14..17) and EFLAGS/cl slot (18) of `src`.
 [[nodiscard]] XaiAmirSt xav_amir_st_cfi_of(XaiAmirSt dst, XaiAmirSt src) {
-  return xav_amir_st_cfie(
+  const auto s1 = xav_amir_st_cfie(
     dst,
     al_at_c<14>(src),
     al_at_c<15>(src),
     al_at_c<16>(src),
     al_at_c<17>(src)
   );
+  const auto fu = al_at_c<18>(src);
+  if (al_at_c<18>(s1) == fu) {
+    return s1;
+  } else {
+    return std::vector<AlVal>{
+      al_at_c<0>(s1),
+      al_at_c<1>(s1),
+      al_at_c<2>(s1),
+      al_at_c<3>(s1),
+      al_at_c<4>(s1),
+      al_at_c<5>(s1),
+      al_at_c<6>(s1),
+      al_at_c<7>(s1),
+      al_at_c<8>(s1),
+      al_at_c<9>(s1),
+      al_at_c<10>(s1),
+      al_at_c<11>(s1),
+      al_at_c<12>(s1),
+      al_at_c<13>(s1),
+      al_at_c<14>(s1),
+      al_at_c<15>(s1),
+      al_at_c<16>(s1),
+      al_at_c<17>(s1),
+      fu,
+    };
+  }
 }
 
 /// CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by

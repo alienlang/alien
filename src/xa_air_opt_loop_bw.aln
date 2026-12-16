@@ -2552,29 +2552,31 @@
     ((let ((iv (get bm (car bids)))) (not (xa-air-opt-lh-blk-safe-p iv 0 (vec-len iv)))) nil)
     (t (xa-air-opt-lh-loop-safe-p (cdr bids) bm))))
 
-;; Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`
-;; (`allow-and` is nil on AArch64 so 1-insn `and-bm` bitmask immediates stay inline).
+;; Hoist non-imm32 constants from 64-bit multiplies, wrapping ALU (`l.add`/`l.sub`/`l.xor`), and on x86-64 `l.and`/`l.or`
+;; (`allow-and` is nil on AArch64 so 1-insn `and`/`orr` bitmask immediates stay inline; `0xffffffff` is never hoisted from `l.and`).
 (def- xa-air-opt-lh-op-ok-p (op allow-and)
   (or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")
       (equal op "l.add") (equal op "l.sub") (equal op "l.xor")
-      (and allow-and (equal op "l.and"))))
+      (and allow-and (or (equal op "l.and") (equal op "l.or")))))
 
 ;; Extract the hoistable non-imm32 `i64` constant `(pos . val)` of `ins` (`pos` = 0 for `l.shr` mask, 1 otherwise), or nil.
 (def- xa-air-opt-lh-imm-info (op args allow-and)
-  (if (not (and (pairp args) (pairp (cdr args))))
-    nil
-    (cond
-      ((and (equal op "l.shr") (eq (xa-air-v-op-tag (nth 0 args)) 'imm-i))
-       (let ((c (xa-air-v-op-arg1 (nth 0 args))))
-         (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c))) (cons 0 c) nil)))
-      ((and (xa-air-opt-lh-op-ok-p op allow-and)
-            (not (and (equal op "l.add") (equal (nth 1 args) '(imm-i 0))))
-            (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
-       (let ((c (xa-air-v-op-arg1 (nth 1 args))))
-         (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c))) (cons 1 c) nil)))
-      (t nil))))
+  (cond
+    ((not (and (pairp args) (pairp (cdr args)))) nil)
+    ((and (equal op "l.shr") (eq (xa-air-v-op-tag (nth 0 args)) 'imm-i))
+     (let ((c (xa-air-v-op-arg1 (nth 0 args))))
+       (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c))) (cons 0 c) nil)))
+    ((and (xa-air-opt-lh-op-ok-p op allow-and)
+          (not (and (equal op "l.add") (equal (nth 1 args) '(imm-i 0))))
+          (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
+     (let ((c (xa-air-v-op-arg1 (nth 1 args))))
+       (if (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c))
+                (not (and (equal op "l.and") (equal c 4294967295))))
+         (cons 1 c)
+         nil)))
+    (t nil)))
 
-;; Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU > `l.and`).
+;; Weight non-imm32 `i64` immediates in `insts[i..n)` for loop preheader hoisting (multiply > shift-mask > ALU/SWAR mask).
 (def- xa-air-opt-lh-count-insts ((insts vec) (i i64) (n i64) allow-and cnt-m ks)
   (if (fx>= i n)
     (cons cnt-m ks)
@@ -2588,7 +2590,7 @@
         (let* ((c (cdr info))
                (w (cond ((or (equal op "l.umulh") (equal op "l.mulh") (equal op "l.mul")) 12)
                         ((equal op "l.shr") 8)
-                        ((equal op "l.and") 1)
+                        ((or (equal op "l.and") (equal op "l.or")) 2)
                         (t 4)))
                (prev (if (has cnt-m c) (get cnt-m c) 0))
                (nks (if (fx= prev 0) (cons c ks) ks)))

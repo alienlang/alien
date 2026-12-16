@@ -1640,6 +1640,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{139}:
         case int64_t{163}:
         case int64_t{263}:
+        case int64_t{279}:
+        case int64_t{281}:
         {
           return xa_be_x64_leaf_rbits(ins, sexp(int64_t{1}, int64_t{2}), rmask, int64_t{0});
         }
@@ -1662,6 +1664,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{207}:
         case int64_t{141}:
         case int64_t{266}:
+        case int64_t{280}:
         {
           return xa_be_x64_leaf_rbits(ins, sexp(int64_t{1}), rmask, int64_t{0});
         }
@@ -2676,6 +2679,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             case int64_t{246}:
             case int64_t{247}:
             case int64_t{266}:
+            case int64_t{279}:
+            case int64_t{280}:
+            case int64_t{281}:
             {
               if (al_equal(al_nth(int64_t{1}, ins), scratch)) {
                 return al_sym("kill");

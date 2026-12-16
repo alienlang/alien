@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 113 fns, 0 structs | 3 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -126,17 +126,95 @@ pub fn xav_amir_step_fpm_inline(ins: Val, prev_ins: Val, op: Val, rsp: Val, fram
 /// asks for it (xav-ubnd-step-inst), and the closure CFI words when bit 33 does (xav-amir-cfi-words, computed from the
 /// demoted kinds; otherwise the CFI slots of `st` carry over); `sw` packs the GPR read (bits 0..15) and write (bits
 /// 16..31) masks of `ins`; when its bit 34 is clear, `st` itself if every slot is unchanged.
+/// Join two slot-18 EFLAGS/cl words across a CFG merge: MAY-undef bits 0..4 union, MUST ZF_DEF bit 5 intersects,
+/// and known-cl class bits 6..7 survive only when equal on both incoming edges.
+pub fn xav_amir_fu_join(a: i64, b: i64) -> i64 {
+    ((((a | b) & 31) | ((a & b) & 32)) | (if ((a & 192) == (b & 192)) { (a & 192) } else { 0 }))
+}
+
+/// Step slot-18 EFLAGS/cl word `fu0`: bits 0..3=CF/ZF/OF/SF-PF MAY-undef, 4=bt-rr hint, 5=ZF MUST-defined bit,
+/// bits 6..7=known `cl & 63` class (0=unk, 1=0, 2=1, 3=>1); `tzcnt` (189) joins BMI1 `tzcnt` and pre-BMI1 `bsf`
+/// (so CF stays MAY-undef on baseline x86-64 without a verified BMI1 guarantee).
+// local
+fn xav_amir_step_fu(ins: Vec<Val>, fu0: i64, sw: i64) -> i64 {
+    let op = head(ins);
+    let fu = (fu0 & 63);
+    let cl0 = ((fu0 >> 6) & 3);
+    if ((op == 9) || (op == 59)) {
+        0
+    } else {
+        let fl1 = (if (op == 263) { (if (!((fu & 32) == 0)) { 60 } else { 30 }) } else { (if ((op == 78) || (op == 139) || (op == 189)) { 45 } else { (if ((op == 37) ||
+            (op == 63) ||
+            (op == 64) ||
+            (op == 77) ||
+            (op == 281) ||
+            ((op == 279) && (xav_i3(ins) == 5))) { 10 } else { (if ((op == 65) || (op == 66) || (op == 238)) { 15 } else { (if (op == 280) { (if (xav_i2(ins) == 1) { 32 } else { 36 }) } else { (if ((op >= 34) && (op <= 36)) { {
+            let sc = (xav_i2(ins) & 63);
+            if (sc == 0) {
+                fu
+            } else if (sc == 1) {
+                32
+            } else {
+                36
+            }
+        } } else { (if ((op == 57) || (op == 58) || (op == 67)) { {
+            match cl0 {
+                1 => {
+                    fu
+                }
+                2 => {
+                    32
+                }
+                3 => {
+                    36
+                }
+                _ => {
+                    ((fu & 47) | 4)
+                }
+            }
+        } } else { (if ((op == 137) || (op == 183)) { {
+            let sc = (xav_i2(ins) & (if (op == 137) { 31 } else { 63 }));
+            if (sc == 0) {
+                fu
+            } else if (sc == 1) {
+                (fu & 42)
+            } else {
+                ((fu & 42) | 4)
+            }
+        } } else { (if (((op >= 10) && (op <= 13)) ||
+            ((op >= 22) && (op <= 33)) ||
+            (op == 61) ||
+            (op == 69) ||
+            (op == 72) ||
+            (op == 74) ||
+            (op == 91) ||
+            (op == 163) ||
+            (op == 190) ||
+            (op == 235) ||
+            (op == 236) ||
+            (op == 266) ||
+            (op == 279)) { 32 } else { fu }) }) }) }) }) }) }) }) });
+        let cl1 = (if ((op == 4) && (xav_i1(ins) == 1) && al_truthy(&(fixnump(xav_i2(ins))))) { {
+            let k = (xav_i2(ins) & 63);
+            if (k == 0) {
+                1
+            } else if (k == 1) {
+                2
+            } else {
+                3
+            }
+        } } else { (if (((op == 24) ||
+                (op == 27) ||
+                (op == 163) ||
+                ((op == 279) && ((xav_i3(ins) == 1) || (xav_i3(ins) == 4)))) &&
+            (xav_i1(ins) == 1) &&
+            (xav_i2(ins) == 1)) { 1 } else { (if (!((sw & 131072) == 0)) { 0 } else { cl0 }) }) });
+        (fl1 | al_wrap((cl1 << 6)))
+    }
+}
+
 pub fn xav_amir_mk_stf(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, l2b: XaiStrIntMap, code_lbls: XaiStrSet, rsp: i64, nslots: i64, flags: i64, amask: i64, r12b: i64, vk: i64, rslots: XaiRslotsMap, soffs: Val, aux: i64, nfx: i64, fpm: XaiFpMap, ubnds: XaiIntIntMap, um: i64, cd: i64) -> XaiAmirSt {
-    let op_f = head(ins);
-    let cd_2 = (if (op_f == 263) { (cd | 144115188075855872) } else { (if (((op_f >= 10) && (op_f <= 13)) ||
-        ((op_f >= 22) && (op_f <= 33)) ||
-        (op_f == 9) ||
-        (op_f == 59) ||
-        (op_f == 61) ||
-        (op_f == 69) ||
-        (op_f == 91) ||
-        (op_f == 163) ||
-        (op_f == 266)) { (cd & (144115188075855872 ^ -1)) } else { cd }) });
+    let fu = xav_amir_step_fu(ins, al_at(st, 18), sw);
     let m = if al_truthy(&(xav_fpm_bare_p(fpm))) {
         0
     } else {
@@ -150,7 +228,8 @@ pub fn xav_amir_mk_stf(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, l2b
             (flags == al_at(st, 2)) &&
             al_eq(fpm, al_at(st, 10)) &&
             al_eq(rslots, al_at(st, 6)) &&
-            (cd_2 == al_at(st, 13)) &&
+            (cd == al_at(st, 13)) &&
+            (fu == al_at(st, 18)) &&
             (amask == al_at(st, 3)) &&
             (r12b == al_at(st, 4)) &&
             (nfx == al_at(st, 9)) &&
@@ -174,11 +253,12 @@ pub fn xav_amir_mk_stf(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, l2b
                 fpm,
                 ubnds,
                 um,
-                cd_2,
+                cd,
                 al_at(st, 14),
                 al_at(st, 15),
                 al_at(st, 16),
-                al_at(st, 17)
+                al_at(st, 17),
+                fu
             ]
         }
     } else {
@@ -190,7 +270,7 @@ pub fn xav_amir_mk_stf(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, l2b
             xav_amir_pack_aux((aux & keep), ((aux >> 16) & keep), ((aux >> 32) & keep))
         };
         let nfx1 = (if (m == 0) { nfx } else { xav_nfx_clr_mask(nfx, m) });
-        let cd1 = (if (m == 0) { cd_2 } else { xav_cd_clr_ptr60(cd_2, m) });
+        let cd1 = (if (m == 0) { cd } else { xav_cd_clr_ptr60(cd, m) });
         let (ub1, um1) = (if ((sw & 4294967296) == 0) { (ubnds, um) } else { xav_ubnd_step_inst(ins, ubnds, um) });
         let (a, b, cm, ce) = if ((sw & 8589934592) == 0) {
     (al_at(st, 14), al_at(st, 15), al_at(st, 16), al_at(st, 17))
@@ -208,6 +288,7 @@ pub fn xav_amir_mk_stf(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, l2b
             al_eq(rslots, al_at(st, 6)) &&
             al_eq(cm, al_at(st, 16)) &&
             (cd1 == al_at(st, 13)) &&
+            (fu == al_at(st, 18)) &&
             (amask == al_at(st, 3)) &&
             (r12b == al_at(st, 4)) &&
             (nfx1 == al_at(st, 9)) &&
@@ -236,7 +317,8 @@ pub fn xav_amir_mk_stf(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, sw: i64, l2b
                 a,
                 b,
                 cm,
-                ce
+                ce,
+                fu
             ]
         }
     }
@@ -393,16 +475,28 @@ fn xav_amir_link_taint_fpm(f: XaiFpMap, ins: Vec<Val>, op: i64, mkind: i64, base
 /// post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 /// and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
 pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64, prev_nfx: i64, st: XaiAmirSt, fn_name: String, idx: i64, meta_ngc: Val, is_jtbl_last: bool, l2b: XaiStrIntMap, rt_tbls: Val, code_lbls: XaiStrSet, need: i64) -> Val {
-    if ((!((al_at(st, 13) & 144115188075855872) == 0)) &&
+    if ((!((al_at(st, 18) & 1) == 0)) &&
+        al_truthy(&({
+            let op0 = head(ins);
+            ((op0 == 29) || (op0 == 30))
+        }))) {
+        (None, st, concat(fn_name, "@", idx.to_string(), ": opcode ", (if (head(ins) == 29) { "adc" } else { "sbb" }), " reads undefined CF after partial flag writer"))
+    } else if ((!((al_at(st, 18) & 15) == 0)) &&
         al_truthy(&({
             let op0 = head(ins);
             ((op0 == 5) || ((op0 == 6) || ((op0 == 76) || (op0 == 140))))
         })) &&
         al_truthy(&({
             let cc0 = xav_i1(ins);
-            (!((cc0 == "b") || (cc0 == "ae")))
+            let fu = (al_at(st, 18) & 15);
+            let m = (if ((cc0 == "b") || (cc0 == "ae")) { 1 } else { (if ((cc0 == "e") || (cc0 == "ne")) { 2 } else { (if ((cc0 == "be") || (cc0 == "a")) { 3 } else { (if ((cc0 == "o") || (cc0 == "no")) { 4 } else { (if ((cc0 == "l") || (cc0 == "ge")) { 12 } else { (if ((cc0 == "le") || (cc0 == "g")) { 14 } else { 8 }) }) }) }) }) });
+            (!((fu & m) == 0))
         }))) {
-        (None, st, concat(fn_name, "@", idx.to_string(), ": condition code '", xav_i1(ins).to_string(), "' reads non-CF flag after bt-rr (op 263)"))
+        (None, st, if (!((al_at(st, 18) & 16) == 0)) {
+            concat(fn_name, "@", idx.to_string(), ": condition code '", xav_i1(ins).to_string(), "' reads non-CF flag after bt-rr (op 263)")
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": condition code '", xav_i1(ins).to_string(), "' reads undefined flag after partial flag writer")
+        })
     } else {
         let op = head(ins);
         let rsp = al_at(st, 0);
@@ -2825,12 +2919,13 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
         let cur_aux = al_at(st, 8);
         let cur_nfx = al_at(st, 9);
         if ((!(al_truthy(&(xav_flag_pm(al_at(st, 2), 512))))) &&
-            ((al_at(st, 13) & 144115188075855872) == 0) &&
+            ((al_at(st, 18) & 15) == 0) &&
             ((op == 0) ||
                 (op == 75) ||
                 (op == 191) ||
                 (op == 267) ||
-                (((op == 10) || (op == 13) || (op == 22) || (op == 28)) &&
+                (((al_at(st, 18) & 63) == 32) &&
+                    ((op == 10) || (op == 13) || (op == 22) || (op == 28)) &&
                     (!(al_truthy(&(xav_amir_nhr_flag_read_p(ins, op, rt_tbls, fn_name)))))) ||
                 (((op == 5) || (op == 6)) && l2b.contains_key(xav_lbl_key(xav_i2(ins)))) ||
                 (((op == 7) || (op == 8)) && l2b.contains_key(xav_lbl_key(xav_i1(ins)))))) {
@@ -4106,8 +4201,8 @@ fn xav_amir_pre_insts(insts: Val, idx: i64, fname: String, code_lbls: XaiStrSet,
     } else {
         let ins = head(insts);
         let alen = (if pairp(ins) { xav_list_len(ins) } else { -1 });
-        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 278))) {
-            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..278): ", ins.to_string()), code_lbls, owners, dup_err, ll)
+        if (!((alen > 0) && numberp(head(ins)) && (head(ins) >= 0) && (head(ins) <= 281))) {
+            (concat(fname, "@", idx.to_string(), ": malformed IR instruction (expected a proper list headed by an opcode 0..281): ", ins.to_string()), code_lbls, owners, dup_err, ll)
         } else if ((!(al_eq(head(ins), 0))) || (alen < 2)) {
             xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
         } else {

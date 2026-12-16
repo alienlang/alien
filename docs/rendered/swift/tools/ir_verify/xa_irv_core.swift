@@ -2218,11 +2218,35 @@ private func xavCheckInstOperandsB(_ ins: Any?, _ fnName: String, _ idx: Int64, 
         } else {
             return fnName + "@" + String(idx) + ": invalid cmovcc operand"
         }
-    case 77:
+    case 77, 281:
         if (alen == 4 && xavRegOkP(nth(1, ins)) && xavRegOkP(nth(2, ins)) && xavI32OkP(nth(3, ins))) {
             return nil
         } else {
             return fnName + "@" + String(idx) + ": invalid imul-rri operand"
+        }
+    case 279:
+        if (alen == 4 &&
+            xavRegOkP(nth(1, ins)) &&
+            xavRegOkP(nth(2, ins)) &&
+            (fixnump(nth(3, ins))) != nil &&
+            nth(3, ins) >= 0 &&
+            nth(3, ins) <= 5) {
+            return nil
+        } else {
+            return fnName + "@" + String(idx) + ": invalid alu32-rr operand in op 279"
+        }
+    case 280:
+        if (alen == 4 &&
+            xavRegOkP(nth(1, ins)) &&
+            (fixnump(nth(2, ins))) != nil &&
+            nth(2, ins) >= 1 &&
+            nth(2, ins) <= 31 &&
+            (fixnump(nth(3, ins))) != nil &&
+            nth(3, ins) >= 0 &&
+            nth(3, ins) <= 2) {
+            return nil
+        } else {
+            return fnName + "@" + String(idx) + ": invalid sh32-ri operand in op 280"
         }
     case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131:
         if ((alen == 4 || (alen == 5 && (op == 110 || op == 125) && nth(4, ins) == 0)) &&

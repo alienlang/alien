@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1358,6 +1358,43 @@ template <typename V = AlVal>
   }
 }
 
+/// Operand-bounds validation for 32-bit zero-extending ALU opcodes 279..281 (`alu32-rr`, `sh32-ri`, `imul-rri32`).
+// local
+[[nodiscard]] AlVal xav_amir_check_alu32_bounds(auto ins, std::string fn_name, int64_t idx, auto op, int64_t alen) {
+  if (op == int64_t{279}) {
+    if ((alen == int64_t{4}) &&
+      al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
+      al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
+      al_truthy(fixnump(xav_i3(ins))) &&
+      (xav_i3(ins) >= int64_t{0}) &&
+      (xav_i3(ins) <= int64_t{5})) {
+      return nullptr;
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid alu32-rr operand in op 279");
+    }
+  } else if (op == int64_t{280}) {
+    if ((alen == int64_t{4}) &&
+      al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
+      al_truthy(fixnump(xav_i2(ins))) &&
+      (xav_i2(ins) >= int64_t{1}) &&
+      (xav_i2(ins) <= int64_t{31}) &&
+      al_truthy(fixnump(xav_i3(ins))) &&
+      (xav_i3(ins) >= int64_t{0}) &&
+      (xav_i3(ins) <= int64_t{2})) {
+      return nullptr;
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid sh32-ri operand in op 280");
+    }
+  } else if ((alen == int64_t{4}) &&
+    al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
+    al_truthy(xav_reg_ok_p(xav_i2(ins))) &&
+    al_truthy(xav_i32_ok_p(xav_i3(ins)))) {
+    return nullptr;
+  } else {
+    return al_cat(fn_name, "@", al_str(idx), ": invalid imul-rri32 operand in op 281");
+  }
+}
+
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -1372,16 +1409,22 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{278}) ||
+      (op > int64_t{281}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..278: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..281: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
         switch (al_int(xar_case_k)) {
+          case int64_t{279}:
+          case int64_t{280}:
+          case int64_t{281}:
+          {
+            return xav_amir_check_alu32_bounds(ins, fn_name, idx, op, alen);
+          }
           case int64_t{0}:
           case int64_t{5}:
           case int64_t{6}:
@@ -2327,6 +2370,9 @@ template <typename V = AlVal>
     case int64_t{276}:
     case int64_t{277}:
     case int64_t{278}:
+    case int64_t{279}:
+    case int64_t{280}:
+    case int64_t{281}:
     {
       return true;
     }
@@ -2756,9 +2802,18 @@ template <typename V = AlVal>
       case int64_t{35}:
       case int64_t{36}:
       case int64_t{266}:
+      case int64_t{280}:
       {
         const auto b = xav_bitm(xav_i1(ins));
         return std::make_tuple(b, b, int64_t{0}, int64_t{0});
+      }
+      case int64_t{279}:
+      {
+        return std::make_tuple((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), xav_bitm(xav_i1(ins)), int64_t{0}, int64_t{0});
+      }
+      case int64_t{281}:
+      {
+        return std::make_tuple(xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), int64_t{0}, int64_t{0});
       }
       case int64_t{22}:
       case int64_t{28}:
@@ -2855,6 +2910,9 @@ template <typename V = AlVal>
       case int64_t{163}:
       case int64_t{186}:
       case int64_t{191}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         return std::make_tuple(int64_t{0}, int64_t{0}, int64_t{0}, int64_t{0});
       }
@@ -2882,7 +2940,7 @@ template <typename V = AlVal>
   return xav_mem_access_info(ins);
 }
 
-/// AIR MIR abstract state (14-element flat vector for O(1) indexed access):
+/// AIR MIR abstract state (19-element flat vector for O(1) indexed access):
 ///   0: rsp           (int <= 0, multiple of 8)
 ///   1: nslots        (int >= 0 from prologue push-i)
 ///   2: flags         (bit 0=framed, 1=has-pushi, 2=rbp-saved, 3=rbx-saved, 4=r14-saved, 5=r15-saved,
@@ -2914,10 +2972,10 @@ template <typename V = AlVal>
 ///                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
 ///                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
 ///                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
-///  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
-///                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
-///                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
-///                     xav-amir-mk-stf after each instruction.
+///  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, environment identity and fuel facts, Section 9d in
+///                     xa_irv_mir_policy.aln: fail-closed here, stepped by xav-amir-mk-stf)
+///  18: fu            (8-bit EFLAGS definedness & known-cl word: bits 0..3 CF/ZF/OF/SF+PF undef, 4 bt-rr hint,
+///                     5 ZF_DEF MUST-bit, 6..7 known `cl & 63` class 0=unk/1=0/2=1/3=>1; xav-amir-step-fu)
 [[nodiscard]] XaiAmirSt xav_amir_mk_st(int64_t rsp, int64_t nslots, int64_t flags, int64_t amask, int64_t r12b, int64_t vk, XaiRslotsMap rslots, auto soffs, int64_t aux, int64_t nfx, XaiFpMap fpm, XaiIntIntMap ubnds, int64_t um, int64_t cd) {
   return std::vector<AlVal>{
     rsp,
@@ -2938,6 +2996,7 @@ template <typename V = AlVal>
     int64_t{0},
     al_sym("all"),
     int64_t{0},
+    int64_t{0},
   };
 }
 
@@ -2953,7 +3012,7 @@ template <typename V = AlVal>
   return al_quasiquote(sexp(al_sym("fxand"), sexp(al_sym("fxshr"), al_unquote(cd), int64_t{16}), int64_t{15}));
 }
 
-/// Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, R2-03 bits 21..56, and bt-rr CF-only bit 57.
+/// Pack a state slot-13 word from its dead GPR mask, multi-value publication word, sticky `'clob`-spill bit 20, and R2-03 bits 21..56 (slot 18 `fu` tracks EFLAGS definedness and known-cl class).
 [[nodiscard]] int64_t xav_cd_pack(int64_t dead, int64_t mv, int64_t hi) {
   return (dead | (al_shl(mv, int64_t{16}) | (hi & int64_t{288230376150663168LL})));
 }
@@ -3610,7 +3669,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{278}) ||
+      (op > int64_t{281}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
@@ -4257,7 +4316,7 @@ template <typename V = AlVal>
   }
 }
 
-/// Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+/// Check structural equality of two 19-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 [[nodiscard]] bool xav_amir_st_eq_p(XaiAmirSt s1, XaiAmirSt s2) {
   return (al_eq(s1, s2) ||
     ((al_at_c<0>(s1) == al_at_c<0>(s2)) &&
@@ -4274,6 +4333,7 @@ template <typename V = AlVal>
       (al_at_c<9>(s1) == al_at_c<9>(s2)) &&
       (al_at_c<12>(s1) == al_at_c<12>(s2)) &&
       (al_at_c<13>(s1) == al_at_c<13>(s2)) &&
+      (al_at_c<18>(s1) == al_at_c<18>(s2)) &&
       xav_amir_soffs_eq_p(al_at_c<7>(s1), al_at_c<7>(s2)) &&
       al_truthy(xav_rslots_eq_p(al_at_c<6>(s1), al_at_c<6>(s2))) &&
       al_truthy(xav_fpm_eq_p(al_at_c<10>(s1), al_at_c<10>(s2))) &&
@@ -4328,6 +4388,7 @@ template <typename V = AlVal>
     const auto mnfx = xav_nfx_merge(al_at_c<9>(old), al_at_c<9>(new_));
     const auto mfpm = xav_fpm_merge(fpm1, fpm2);
     const auto mcd = xav_cd_join(al_at_c<13>(old), al_at_c<13>(new_));
+    const auto mfu = xav_amir_fu_join(al_at_c<18>(old), al_at_c<18>(new_));
     const auto [mub, mum] = xav_ubnd_merge(al_at_c<11>(old), al_at_c<12>(old), al_at_c<11>(new_), al_at_c<12>(new_));
     const auto [mca, mcb, mcm, mce] = xav_amir_cfi_join(old, new_);
     if ((mns == ns1) &&
@@ -4339,6 +4400,7 @@ template <typename V = AlVal>
       (mnfx == al_at_c<9>(old)) &&
       (mum == al_at_c<12>(old)) &&
       (mcd == al_at_c<13>(old)) &&
+      (mfu == al_at_c<18>(old)) &&
       al_eq(mrs, al_at_c<6>(old)) &&
       al_eq(mfpm, fpm1) &&
       al_eq(mub, al_at_c<11>(old)) &&
@@ -4367,6 +4429,7 @@ template <typename V = AlVal>
         mcb,
         mcm,
         mce,
+        mfu,
       });
     }
   }

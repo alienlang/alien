@@ -2195,7 +2195,7 @@ func xaAirOptDceRevRpoBlks(_ revRpo: XaAirOptIntList, _ blocks: [Any], _ usesM: 
 func xaAirOptHKindToFact(_ k: Any?) -> Any? {
     if k == "fix" {
         return "fix"
-    } else if xaAirKindInfo(k) != nil {
+    } else if (k == "list" || xaAirKindInfo(k) != nil) {
         return ["kind", k]
     } else {
         return nil

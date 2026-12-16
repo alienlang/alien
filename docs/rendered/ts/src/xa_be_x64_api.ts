@@ -1518,6 +1518,9 @@ export function xaBeX64GsGrowP(ins: unknown): unknown {
     case 266n:
     case 271n:
     case 272n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return al_bool((nth(1n, ins) === 4n));
     }
@@ -5266,7 +5269,10 @@ function xaBeX64PpRbOpOkP(ins: unknown): boolean {
     (op === 246n) ||
     (op === 247n) ||
     (op === 261n) ||
-    (op === 266n))) {
+    (op === 266n) ||
+    (op === 279n) ||
+    (op === 280n) ||
+    (op === 281n))) {
     const d = (((op === 76n) || (op === 140n) || (op === 145n)) ? nth(2n, ins) : nth(1n, ins));
     return (numberp(d) && (al_bool((!(d === 4n))) && al_bool((!(d === 5n)))));
   } else {

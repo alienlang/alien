@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 32 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 32 effectful]
 # effects: sys-exec=2, xa-jit-call=1, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2971,6 +2971,21 @@ def xa_lean_push_shiftimm(op, dst, imm, acc):
 def xa_lean_push_movimm(dst, imm, acc):
     return cons(xa_cat4(".movImm64 ", xa_lean_nat(dst), " ", xa_lean_int(imm)), acc)
 
+# Emit a `.alu32RR` Lean 4 `RawEncCheck` recording opcode 279 registers and sub-operation selector (`0..5`).
+def xa_lean_push_alu32rr(op, dst, src, kind, acc):
+    p1 = xa_cat5(".alu32RR ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ")
+    return cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_nat(kind)), acc)
+
+# Emit a `.sh32RI` Lean 4 `RawEncCheck` recording opcode 280 register, shift count (`1..31`), and direction (`0..2`).
+def xa_lean_push_sh32ri(op, dst, imm, kind, acc):
+    p1 = xa_cat5(".sh32RI ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ")
+    return cons(xa_cat4(p1, xa_lean_int(imm), " ", xa_lean_nat(kind)), acc)
+
+# Emit a `.imulRRI32` Lean 4 `RawEncCheck` recording opcode 281 dst/src registers and signed 32-bit immediate.
+def xa_lean_push_imulrri32(op, dst, src, imm, acc):
+    p1 = xa_cat5(".imulRRI32 ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ")
+    return cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_int(imm)), acc)
+
 # Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
 # (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
 # `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
@@ -2996,8 +3011,22 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
             return acc
     elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185):
         return xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 279):
+        if (al_num_eq(xa_list_len(ins), 4) and
+            numberp(nth(3, ins)) and
+            (not f64p(nth(3, ins))) and
+            (nth(3, ins) >= 0) and
+            (nth(3, ins) <= 5)):
+            return xa_lean_push_alu32rr(279, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        else:
+            return xa_lean_push_invalid(279, acc)
     elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143):
         return xa_lean_push_regmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 281):
+        if al_num_eq(xa_list_len(ins), 4):
+            return xa_lean_push_imulrri32(281, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        else:
+            return xa_lean_push_invalid(281, acc)
     elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 151):
         return xa_lean_push_regmem(op, nth(3, ins), nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 4):
@@ -3028,6 +3057,19 @@ def xa_lean_inst_checks(ins, va, tbl, acc):
         return xa_lean_push_aluimm(20, 0, nth(1, ins), acc)
     elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 183):
         return xa_lean_push_shiftimm(op, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 280):
+        if (al_num_eq(xa_list_len(ins), 4) and
+            numberp(nth(2, ins)) and
+            (not f64p(nth(2, ins))) and
+            (nth(2, ins) >= 1) and
+            (nth(2, ins) <= 31) and
+            numberp(nth(3, ins)) and
+            (not f64p(nth(3, ins))) and
+            (nth(3, ins) >= 0) and
+            (nth(3, ins) <= 2)):
+            return xa_lean_push_sh32ri(280, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        else:
+            return xa_lean_push_invalid(280, acc)
     elif al_equal(__xar_case_k, 40):
         return xa_lean_push_sib(40, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)
     elif al_equal(__xar_case_k, 41):

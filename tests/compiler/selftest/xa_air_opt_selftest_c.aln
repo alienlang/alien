@@ -2717,4 +2717,186 @@
       (xa-air-opt-kb-st-check (and (pairp al-o2) (equal (car (car al-o2)) '(51))
                                    (pairp al-a64) (equal (car (car al-a64)) '(align16-pad))
                                    (equal al-o1 uir) (equal al-os uir) (equal al-sa uir))
-        "h3-lib-o2-strict-align16-only"))))
+        "h3-lib-o2-strict-align16-only")
+      (xa-air-opt-kb-st-check
+        (let* ((a1 (xa-be-x64-pp-alu32-pass '((27 0 1) (56 0 0) (34 2 11) (56 2 2) (56 3 3) (35 3 5) (77 6 7 461845907) (56 6 6) (11 8 7) (56 8 8) (21))))
+              (a2 (xa-be-x64-pp-alu32-pass '((34 0 32) (56 0 0) (21))))
+              (a3 (xa-be-x64-pp-alu32-pass '((27 0 1) (56 0 0) (5 "e" "L1") (21))))
+              (lsm (put (map) -16 t))
+              (e280 (xa-be-x64-lv-elim-emg-sc '(3 5 -16 0) '((1 0 6) (280 0 5 1) (2 0 5 -16) (21)) '(1 1 1 1) lsm (map) (map) nil 1))
+              (e266 (xa-be-x64-lv-elim-emg-sc '(3 5 -16 0) '((1 0 6) (266 0 7) (2 0 5 -16) (21)) '(1 1 1 1) lsm (map) (map) nil 1))
+              (li1 (xa-lean-inst-checks '(279 0 1 6) 0 (map) nil))
+              (li2 (xa-lean-inst-checks '(280 0 32 0) 0 (map) nil))
+              (li3 (xa-lean-inst-checks '(280 0 0 1) 0 (map) nil))
+              (lv1 (xa-lean-inst-checks '(279 0 1 4) 0 (map) nil))
+              (lv2 (xa-lean-inst-checks '(280 2 11 1) 0 (map) nil))
+              (lv3 (xa-lean-inst-checks '(281 6 7 461845907) 0 (map) nil)))
+          (and (equal a1 '((279 0 1 4) (280 2 11 0) (280 3 5 1) (281 6 7 461845907) (266 8 7) (21)))
+               (equal a2 '((34 0 32) (56 0 0) (21)))
+               (equal a3 '((27 0 1) (56 0 0) (5 "e" "L1") (21)))
+               (pairp e280) (equal (nth 1 e280) '((280 6 5 1) (21)))
+               (pairp e266) (equal (nth 1 e266) '((266 6 7) (21)))
+               (fx= (xa-be-x64-crf-ins-cs-mask '(279 12 0 4)) 4096)
+               (fx= (xa-be-x64-crf-ins-cs-mask '(280 12 5 1)) 4096)
+               (fx= (xa-be-x64-crf-ins-cs-mask '(281 12 0 7)) 4096)
+               (equal (xa-be-x64-leaf-flags-def '(279 0 1 5)) '("cf" "of"))
+               (equal (xa-be-x64-leaf-flags-def '(281 0 1 3)) '("cf" "of"))
+               (equal (xa-be-x64-leaf-flags-def '(280 0 2 0)) '("cf" "pf" "zf" "sf"))
+               (equal (xa-be-x64-leaf-flags-def '(280 0 1 0)) '("cf" "pf" "zf" "sf" "of"))
+               (pairp li1) (equal (car li1) ".invalidOp 279")
+               (pairp li2) (equal (car li2) ".invalidOp 280")
+               (pairp li3) (equal (car li3) ".invalidOp 280")
+               (pairp lv1) (equal (car lv1) ".alu32RR 279 0 1 4")
+               (pairp lv2) (equal (car lv2) ".sh32RI 280 2 11 1")
+               (pairp lv3) (equal (car lv3) ".imulRRI32 281 6 7 461845907")))
+        "h4-alu32-peep-emg-crf-flags-lean-guards")
+      (xa-air-opt-kb-st-check
+        (let* ((src (cat "(air-module h4_bigo\n"
+                         "  (func f_num2 ((xs val ((kind list)))) -> (val)\n"
+                         "    (attrs (effects alloc read write))\n"
+                         "    (block entry ((xs val ((kind list))))\n"
+                         "      (= (z val) (h.const (i 0)))\n"
+                         "      (= (n val) (call.rt (sym \"rt_b_len\") xs))\n"
+                         "      (= (b1 val) (h.num.eq n z))\n"
+                         "      (= (b2 val) (h.num.gt n z))\n"
+                         "      (= (r val) (h.cons b1 b2))\n"
+                         "      (ret r)))\n"
+                         "  (func f_mk2 ((m val)) -> (val)\n"
+                         "    (attrs (effects alloc read write))\n"
+                         "    (block entry ((m val))\n"
+                         "      (= (ks val) (call.rt (sym \"rt_b_map_keys\") m))\n"
+                         "      (= (n val) (call.rt (sym \"rt_b_len\") ks))\n"
+                         "      (= (e val) (h.null? ks))\n"
+                         "      (= (r val) (h.cons e n))\n"
+                         "      (ret r)))\n"
+                         "  (func f_mk_join ((b b1) (m val) (n val)) -> (val)\n"
+                         "    (attrs (effects alloc read write))\n"
+                         "    (block entry ((b b1) (m val) (n val))\n"
+                         "      (br b left right))\n"
+                         "    (block left ()\n"
+                         "      (= (k1 val) (call.rt (sym \"rt_b_map_keys\") m))\n"
+                         "      (jump (join k1)))\n"
+                         "    (block right ()\n"
+                         "      (= (k2 val) (call.rt (sym \"rt_b_map_keys\") n))\n"
+                         "      (jump (join k2)))\n"
+                         "    (block join ((kp val))\n"
+                         "      (= (ln val) (call.rt (sym \"rt_b_len\") kp))\n"
+                         "      (ret ln)))\n"
+                         "  (func f_mk_join_nil ((b b1) (m val)) -> (val)\n"
+                         "    (attrs (effects alloc read write))\n"
+                         "    (block entry ((b b1) (m val))\n"
+                         "      (br b left right))\n"
+                         "    (block left ()\n"
+                         "      (= (k1 val) (call.rt (sym \"rt_b_map_keys\") m))\n"
+                         "      (jump (join k1)))\n"
+                         "    (block right ()\n"
+                         "      (= (e0 val) (h.const nil))\n"
+                         "      (jump (join e0)))\n"
+                         "    (block join ((kp val))\n"
+                         "      (= (ln val) (call.rt (sym \"rt_b_len\") kp))\n"
+                         "      (ret ln)))\n"
+                         "  (func f_ll_join ((b b1) (xs val ((kind list)))) -> (val)\n"
+                         "    (attrs (effects alloc read write))\n"
+                         "    (block entry ((b b1) (xs val ((kind list))))\n"
+                         "      (br b left right))\n"
+                         "    (block left ()\n"
+                         "      (= (l1 val) (call.rt (sym \"rt_b_len\") xs))\n"
+                         "      (jump (join l1)))\n"
+                         "    (block right ()\n"
+                         "      (= (l2 val) (call.rt (sym \"rt_b_length\") xs))\n"
+                         "      (jump (join l2)))\n"
+                         "    (block join ((lp val))\n"
+                         "      (= (z val) (h.const (i 0)))\n"
+                         "      (= (c1 b1) (h.num.eq lp z))\n"
+                         "      (= (c2 b1) (h.num.gt lp z))\n"
+                         "      (= (r val) (h.cons c1 c2))\n"
+                         "      (ret r)))\n"
+                         "  (func abn_catch ((b b1) (m val) (xs val)) -> (val)\n"
+                         "    (attrs (effects alloc read write trap))\n"
+                         "    (block entry ((b b1) (m val) (xs val))\n"
+                         "      (h.catch.enter (blk h))\n"
+                         "      (br b left right))\n"
+                         "    (block left ()\n"
+                         "      (= (k1 val) (call.rt (sym \"rt_b_map_keys\") m))\n"
+                         "      (h.catch.exit)\n"
+                         "      (jump (h k1)))\n"
+                         "    (block right ()\n"
+                         "      (h.catch-ret xs))\n"
+                         "    (block h ((kp val)) (attrs handler)\n"
+                         "      (= (ln val) (call.rt (sym \"rt_b_len\") kp))\n"
+                         "      (ret ln)))\n"
+                         "  (func abn_hcase ((x val) (m val) (xs val)) -> (val)\n"
+                         "    (attrs (effects alloc read write))\n"
+                         "    (block entry ((x val) (m val) (xs val))\n"
+                         "      (h.case x (((i 0) (left)) ((i 1) (join xs))) (default (join xs)))\n"
+                         "      (jump (left)))\n"
+                         "    (block left ()\n"
+                         "      (= (k1 val) (call.rt (sym \"rt_b_map_keys\") m))\n"
+                         "      (jump (join k1)))\n"
+                         "    (block join ((kp val))\n"
+                         "      (= (ln val) (call.rt (sym \"rt_b_len\") kp))\n"
+                         "      (ret ln)))\n"
+                         "  (func ref_join ((x val) (m val)) -> (val)\n"
+                         "    (attrs (effects read write alloc move hp trap div))\n"
+                         "    (block entry ((x val) (m val))\n"
+                         "      (= (c b1) (h.is (kind pair) x))\n"
+                         "      (br c thn els))\n"
+                         "    (block thn ()\n"
+                         "      (= (xr val) (h.refine x (fact (kind pair))))\n"
+                         "      (= (hd val) (h.car xr))\n"
+                         "      (= (p0 val) (call.rt (sym \"rt_b_print\") hd))\n"
+                         "      (= (e0 val) (h.const nil))\n"
+                         "      (jump (join e0)))\n"
+                         "    (block els ()\n"
+                         "      (= (k1 val) (call.rt (sym \"rt_b_map_keys\") m))\n"
+                         "      (jump (join k1)))\n"
+                         "    (block join ((kp val))\n"
+                         "      (= (ln val) (call.rt (sym \"rt_b_len\") kp))\n"
+                         "      (ret ln))))\n"))
+               (pr (xa-air-parse-str src))
+               (fs (if (xa-air-err-p pr) nil (xa-air-mod-funcs (cdr pr))))
+               (f0 (if (pairp fs) (xa-air-opt-h-fn-with-literals (nth 0 fs) nil) nil))
+               (f1 (if (and (pairp fs) (pairp (cdr fs))) (xa-air-opt-h-fn-with-literals (nth 1 fs) nil) nil))
+               (f2 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-fn-with-literals (nth 2 fs) nil) nil))
+               (f3 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-fn-with-literals (nth 3 fs) nil) nil))
+               (f4 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-fn-with-literals (nth 4 fs) nil) nil))
+               (f7 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-fn-dk-lit (nth 7 fs) (map) nil) nil))
+               (vm7 (if (null f7) nil (xa-air-verify-mod (xa-air-mk-mod "h4_ref" nil (list f7) nil))))
+               (bg1 (if (pairp fs) (xa-air-opt-h-bigo-blks (xa-air-fn-blocks (nth 1 fs)) (xa-air-fn-blkidx (nth 1 fs)) (xa-air-fn-valtbl (nth 1 fs))) nil))
+               (bg3 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-bigo-blks (xa-air-fn-blocks (nth 3 fs)) (xa-air-fn-blkidx (nth 3 fs)) (xa-air-fn-valtbl (nth 3 fs))) nil))
+               (bg4 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-bigo-blks (xa-air-fn-blocks (nth 4 fs)) (xa-air-fn-blkidx (nth 4 fs)) (xa-air-fn-valtbl (nth 4 fs))) nil))
+               (bg5 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-bigo-blks (xa-air-fn-blocks (nth 5 fs)) (xa-air-fn-blkidx (nth 5 fs)) (xa-air-fn-valtbl (nth 5 fs))) nil))
+               (bg6 (if (and (pairp fs) (fx>= (len fs) 8)) (xa-air-opt-h-bigo-blks (xa-air-fn-blocks (nth 6 fs)) (xa-air-fn-blkidx (nth 6 fs)) (xa-air-fn-valtbl (nth 6 fs))) nil))
+               (c1 (if (null f1) nil (xa-air-opt-st-find-inst f1 "call.rt")))
+               (c1-rt (if (null c1) "" (str (xa-air-v-op-arg1 (car (xa-air-inst-args c1))))))
+               (c2 (if (null f2) nil (xa-air-opt-st-find-inst f2 "call.rt")))
+               (c2-rt (if (null c2) "" (str (xa-air-v-op-arg1 (car (xa-air-inst-args c2))))))
+               (c3 (if (null f3) nil (xa-air-opt-st-find-inst f3 "call.rt")))
+               (c3-rt (if (null c3) "" (str (xa-air-v-op-arg1 (car (xa-air-inst-args c3))))))
+               (vt1 (if (null bg1) nil (nth 2 bg1)))
+               (ve-ks (if (null vt1) nil (get vt1 "ks")))
+               (ve-z (if (null vt1) nil (get vt1 "_bgz_0"))))
+          (and (not (null f0)) (not (null f1)) (not (null f2)) (not (null f3)) (not (null f4)) (not (null f7))
+               (pairp vm7) (car vm7)
+               (null (xa-air-opt-st-find-inst f0 "call.rt"))
+               (not (null (xa-air-opt-st-find-inst f0 "h.null?")))
+               (not (null (xa-air-opt-st-find-inst f0 "h.is")))
+               (equal c1-rt "rt_b_map_len")
+               (not (null (xa-air-opt-st-find-inst f1 "h.fx.eq")))
+               (equal c2-rt "rt_b_map_len")
+               (null (xa-air-opt-st-find-inst f2 "h.null?"))
+               (pairp bg3) (nth 1 bg3) (equal c3-rt "rt_b_map_len")
+               (pairp bg4) (nth 1 bg4)
+               (null (xa-air-opt-st-find-inst f4 "call.rt"))
+               (not (null (xa-air-opt-st-find-inst f4 "h.null?")))
+               (not (null (xa-air-opt-st-find-inst f4 "h.is")))
+               (pairp bg5) (null (nth 1 bg5))
+               (pairp bg6) (null (nth 1 bg6))
+               (pairp ve-ks) (numberp (nth 0 ve-ks)) (equal (nth 1 ve-ks) "val") (equal (nth 2 ve-ks) '("fix"))
+               (pairp ve-z) (numberp (nth 0 ve-z)) (equal (nth 1 ve-z) "val") (equal (nth 2 ve-z) '("fix"))
+               (not (has vt1 "n"))
+               (equal (xa-air-opt-lh-imm-info "l.or" '((var "x") (imm-i 9259542123273814144)) t) (cons 1 9259542123273814144))
+               (null (xa-air-opt-lh-imm-info "l.or" '((var "x") (imm-i 9259542123273814144)) nil))
+               (null (xa-air-opt-lh-imm-info "l.and" '((var "x") (imm-i 4294967295)) t))
+               (equal (xa-air-opt-lh-imm-info "l.and" '((var "x") (imm-i 9259542123273814144)) t) (cons 1 9259542123273814144))))
+        "h4-sys5-bigo-fires-num-eq-multi-map-keys-join-and-valtbl"))))

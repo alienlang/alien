@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1390,7 +1390,7 @@ fn xa_be_x64_nts_mid_ok_p(ins: Val, off: Val, r: Val) -> Val {
         96 | 115 => {
             (!(nth(1, ins) == 5))
         }
-        1 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 261 | 266 => {
+        1 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 61 | 62 | 69 | 70 | 77 | 78 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 261 | 266 | 279 | 280 | 281 => {
             let d = nth(1, ins);
             ((!(d == r)) && (!(d == 5)))
         }
@@ -1456,7 +1456,7 @@ fn xa_be_x64_nts_match(xs: Val, off: Val, r: Val, rem: Val, rev_mid: Val) -> Val
 fn xa_be_x64_nts_def_bit(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 261 | 266 | 271 | 272 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 261 | 266 | 271 | 272 | 279 | 280 | 281 => {
             let d = nth(1, ins);
             if (numberp(d) && (d >= 0) && (d <= 15)) {
                 al_wrap((1 << (d & 63)))
@@ -2096,7 +2096,7 @@ fn xa_be_x64_fcs_write_cs_mask(ins: Val) -> Val {
         0 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 263 | 39 | 41 | 43 | 45 | 50 | 51 | 52 | 63 | 64 | 65 | 66 | 238 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 188 | 190 | 191 | 267 | 192 | 248 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 262 | 264 | 265 | 268 | 269 | 270 | 273 | 274 | 275 | 276 | 277 | 278 => {
             0
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 | 183 | 187 | 189 | 245 | 246 | 247 | 261 | 266 | 271 | 272 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 | 183 | 187 | 189 | 245 | 246 | 247 | 261 | 266 | 271 | 272 | 279 | 280 | 281 => {
             let r = nth(1, ins);
             if ((r == 3) || (r == 12) || (r == 13) || (r == 14) || (r == 15)) {
                 al_wrap((1 << (r & 63)))
@@ -2429,6 +2429,9 @@ fn xa_be_x64_fcs_subst_ins(ins: Val, dup_m: Val) -> Val {
         4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 137 | 183 | 266 => {
             cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m), nth(2, ins)])
         }
+        280 => {
+            cons(true, vec![280, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m), nth(2, ins), nth(3, ins)])
+        }
         57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 138 | 207 | 141 => {
             cons(true, vec![op, xa_be_x64_fcs_subst_reg(nth(1, ins), dup_m)])
         }
@@ -2478,7 +2481,7 @@ fn xa_be_x64_fcs_subst_ins(ins: Val, dup_m: Val) -> Val {
                 ]
             )
         }
-        77 => {
+        77 | 279 | 281 => {
             cons(
                 true,
                 vec![
@@ -2701,7 +2704,7 @@ fn xa_be_x64_crf_rw11(ins: Val, cs: Val, save_off: Val) -> Val {
             4 | 15 | 16 => {
                 xa_be_x64_crf_wk(nth(1, ins), cs)
             }
-            1 | 2 | 14 | 38 | 56 | 69 | 77 | 135 | 143 | 245 | 261 | 189 => {
+            1 | 2 | 14 | 38 | 56 | 69 | 77 | 135 | 143 | 245 | 261 | 189 | 281 => {
                 (xa_be_x64_crf_wk(nth(1, ins), cs) | xa_be_x64_crf_rd(nth(2, ins), cs))
             }
             78 | 139 => {
@@ -2710,10 +2713,10 @@ fn xa_be_x64_crf_rw11(ins: Val, cs: Val, save_off: Val) -> Val {
             40 | 42 | 44 | 120 | 148 | 187 | 246 | 247 => {
                 (xa_be_x64_crf_wk(nth(1, ins), cs) | (xa_be_x64_crf_rd(nth(2, ins), cs) | xa_be_x64_crf_rd(nth(3, ins), cs)))
             }
-            23 | 24 | 25 | 26 | 29 | 30 | 37 => {
+            23 | 24 | 25 | 26 | 29 | 30 | 37 | 279 => {
                 (xa_be_x64_crf_wk(nth(1, ins), cs) | (xa_be_x64_crf_rd(nth(1, ins), cs) | xa_be_x64_crf_rd(nth(2, ins), cs)))
             }
-            11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 67 | 137 | 138 | 207 | 141 | 183 | 266 => {
+            11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 67 | 137 | 138 | 207 | 141 | 183 | 266 | 280 => {
                 (xa_be_x64_crf_wk(nth(1, ins), cs) | xa_be_x64_crf_rd(nth(1, ins), cs))
             }
             10 | 13 | 63 | 64 | 65 | 66 | 238 | 142 => {
@@ -2966,6 +2969,10 @@ pub fn xa_be_x64_pp_flags_dead_p(xs: Val, fuel: i64) -> Val {
             (op == 3) ||
             (op == 4) ||
             (op == 14) ||
+            (op == 34) ||
+            (op == 35) ||
+            (op == 36) ||
+            (op == 37) ||
             (op == 38) ||
             (op == 39) ||
             (op == 40) ||
@@ -2975,6 +2982,8 @@ pub fn xa_be_x64_pp_flags_dead_p(xs: Val, fuel: i64) -> Val {
             (op == 44) ||
             (op == 45) ||
             (op == 51) ||
+            (op == 56) ||
+            (op == 77) ||
             (op == 186) ||
             (op == 191) ||
             (op == 267) ||
@@ -2992,7 +3001,10 @@ pub fn xa_be_x64_pp_flags_dead_p(xs: Val, fuel: i64) -> Val {
             (op == 246) ||
             (op == 247) ||
             (op == 248) ||
-            (op == 261)) {
+            (op == 261) ||
+            (op == 279) ||
+            (op == 280) ||
+            (op == 281)) {
             xa_be_x64_pp_flags_dead_p(tail(xs), al_wrap((fuel - 1)))
         } else {
             None
@@ -3334,6 +3346,7 @@ fn xa_be_x64_pp_ow_work(a: Val, work: Val, lt_m: Val, single_ret_p: Val) -> Val 
                         (op == 138) ||
                         (op == 207) ||
                         (op == 266) ||
+                        (op == 280) ||
                         (op == 141) ||
                         (op == 142) ||
                         (op == 183)) &&
@@ -3347,7 +3360,9 @@ fn xa_be_x64_pp_ow_work(a: Val, work: Val, lt_m: Val, single_ret_p: Val) -> Val 
                         (op == 24) ||
                         (op == 28) ||
                         (op == 163) ||
-                        (op == 263)) &&
+                        (op == 263) ||
+                        (op == 279) ||
+                        (op == 281)) &&
                     (!(head(tail(ins)) == a)) &&
                     (!(nth(2, ins) == a))) ||
                 (((op == 3) || (op == 39) || (op == 136) || (op == 144)) &&
@@ -3754,7 +3769,7 @@ fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: HashMap<Val,
                     None
                 }
             }
-            4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 80 | 84 | 93 | 132 | 137 | 138 | 141 | 183 | 207 | 266 | 271 | 272 => {
+            4 | 10 | 11 | 12 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 70 | 80 | 84 | 93 | 132 | 137 | 138 | 141 | 183 | 207 | 266 | 271 | 272 | 280 => {
                 if (nth(1, ins) == 5) {
                     None
                 } else {
@@ -3768,7 +3783,7 @@ fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: HashMap<Val,
                     xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m)
                 }
             }
-            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 77 | 78 | 139 | 163 | 189 | 263 => {
+            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 77 | 78 | 139 | 163 | 189 | 263 | 279 | 281 => {
                 if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
                     None
                 } else {
@@ -3987,10 +4002,10 @@ fn xa_be_x64_lv_ovw_no_read_p(ins: Val, r: Val) -> Val {
 fn xa_be_x64_lv_emg_rw_mask(ins: Val, off: Val) -> Val {
     let op = head(ins);
     match op {
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 263 | 37 | 56 | 77 | 163 | 189 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 263 | 37 | 56 | 77 | 163 | 189 | 279 | 281 => {
             (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
         }
-        4 | 10 | 11 | 12 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 141 => {
+        4 | 10 | 11 | 12 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 141 | 266 | 280 => {
             al_wrap((1 << (nth(1, ins) & 63)))
         }
         140 => {
@@ -4058,7 +4073,7 @@ fn xa_be_x64_lv_emg_rw_mask(ins: Val, off: Val) -> Val {
 fn xa_be_x64_lv_emg_sub_ins(ins: Val, r: Val, f: Val) -> Val {
     let op = head(ins);
     match op {
-        4 | 10 | 11 | 12 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 141 => {
+        4 | 10 | 11 | 12 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 61 | 62 | 141 | 266 | 280 => {
             if (nth(1, ins) == r) {
                 cons(op, cons(f, tail(tail(ins))))
             } else {
@@ -4081,7 +4096,7 @@ fn xa_be_x64_lv_emg_sub_ins(ins: Val, r: Val, f: Val) -> Val {
                 ins
             }
         }
-        2 | 14 | 38 | 77 | 135 | 143 | 245 | 261 => {
+        2 | 14 | 38 | 77 | 135 | 143 | 245 | 261 | 279 | 281 => {
             let a = nth(1, ins);
             let b = nth(2, ins);
             if ((a == r) || (b == r)) {
@@ -5386,13 +5401,13 @@ pub fn xa_be_x64_lr_fn_ok(xs: Val, gc_lo: Val, safe_min: Val, slot_ok: Val) -> V
                         )
                     )
                 }
-                4 | 10 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 59 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 96 | 98 | 107 | 115 | 122 | 128 | 132 | 137 | 138 | 141 | 142 | 151 | 177 | 178 | 183 | 207 | 235 | 236 | 238 | 260 | 266 | 271 | 272 => {
+                4 | 10 | 13 | 15 | 16 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 59 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 96 | 98 | 107 | 115 | 122 | 128 | 132 | 137 | 138 | 141 | 142 | 151 | 177 | 178 | 183 | 207 | 235 | 236 | 238 | 260 | 266 | 271 | 272 | 280 => {
                     (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins))))))
                 }
                 17 | 71 | 79 | 81 | 92 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 140 | 171 | 259 => {
                     (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins))))))
                 }
-                2 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 38 | 56 | 69 | 77 | 78 | 135 | 139 | 143 | 163 | 189 | 211 | 245 | 261 => {
+                2 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 38 | 56 | 69 | 77 | 78 | 135 | 139 | 143 | 163 | 189 | 211 | 245 | 261 | 279 | 281 => {
                     (!(al_truthy(&(xa_be_x64_lr_gpr_p(nth(1, ins)))) && al_truthy(&(xa_be_x64_lr_gpr_p(nth(2, ins))))))
                 }
                 3 | 39 | 72 | 73 | 74 | 136 | 144 => {
@@ -5502,7 +5517,7 @@ fn xa_be_x64_lr_ins_info(ins: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slo
                 None
             }
         }
-        34 | 35 | 36 | 183 => {
+        34 | 35 | 36 | 183 | 280 => {
             let d = nth(1, ins);
             let k = nth(2, ins);
             if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) && numberp(k)) {
@@ -5511,7 +5526,7 @@ fn xa_be_x64_lr_ins_info(ins: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slo
                 None
             }
         }
-        23 | 24 | 25 | 26 | 27 | 37 => {
+        23 | 24 | 25 | 26 | 27 | 37 | 279 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) && al_truthy(&(xa_be_x64_lr_gpr_p(s)))) {
@@ -5531,7 +5546,7 @@ fn xa_be_x64_lr_ins_info(ins: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slo
                 None
             }
         }
-        77 => {
+        77 | 281 => {
             let d = nth(1, ins);
             let s = nth(2, ins);
             if (al_truthy(&(xa_be_x64_lr_gpr_p(d))) && al_truthy(&(xa_be_x64_lr_gpr_p(s)))) {
@@ -5687,98 +5702,6 @@ fn xa_be_x64_lr_slice(p_rev: Val, gc_lo: Val, safe_min: Val, init_bad: Val, slot
             }, cons(ins, k_acc), e_acc)
         } else {
             xa_be_x64_lr_slice(tail(p_rev), gc_lo, safe_min, init_bad, slot_ok, need_m, need_sl, k_acc, cons(ins, e_acc))
-        }
-    }
-}
-
-/// Fetch symbolic GPR value `r` from `reg-m` (defaulting to `(r <id>)`).
-// local
-fn xa_be_x64_lr_rg(reg_m: Val, r: Val) -> Val {
-    if reg_m.contains_key(r) {
-        reg_m.get(r)
-    } else {
-        vec![sym("r"), r]
-    }
-}
-
-/// Fetch symbolic frame-slot value `off` from `slot-m` (defaulting to `(s <off>)`).
-// local
-fn xa_be_x64_lr_sg(slot_m: Val, off: Val) -> Val {
-    if slot_m.contains_key(off) {
-        slot_m.get(off)
-    } else {
-        vec![sym("s"), off]
-    }
-}
-
-/// Symbolically execute allowed prefix ops `xs` into `(list reg-m slot-m fl wslots)` for translation validation.
-// local
-fn xa_be_x64_lr_sym_run(xs: Val, reg_m: Val, slot_m: Val, fl: Val, wsl: Val) -> Val {
-    if xs.is_none() {
-        vec![reg_m, slot_m, fl, wsl]
-    } else {
-        let ins = head(xs);
-        let op = head(ins);
-        match op {
-            1 => {
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), xa_be_x64_lr_rg(reg_m, nth(2, ins))), slot_m, fl, wsl)
-            }
-            4 => {
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![sym("k"), nth(2, ins)]), slot_m, fl, wsl)
-            }
-            163 => {
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![sym("k"), 0]), slot_m, vec![sym("z")], wsl)
-            }
-            14 => {
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![14, xa_be_x64_lr_rg(reg_m, nth(2, ins)), nth(3, ins)]), slot_m, fl, wsl)
-            }
-            10 | 13 => {
-                xa_be_x64_lr_sym_run(tail(xs), reg_m, slot_m, vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins)), nth(2, ins)], wsl)
-            }
-            22 | 28 | 263 => {
-                xa_be_x64_lr_sym_run(tail(xs), reg_m, slot_m, vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins)), xa_be_x64_lr_rg(reg_m, nth(2, ins))], wsl)
-            }
-            11 | 12 | 31 | 32 | 33 | 34 | 35 | 36 | 183 | 266 => {
-                let v = vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins)), nth(2, ins)];
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), v), slot_m, (if (((op == 34) || (op == 35) || (op == 36) || (op == 183)) && ((nth(2, ins) & 63) == 0)) { fl } else { (if (op == 183) { vec![sym("f"), fl, v] } else { v }) }), wsl)
-            }
-            61 | 62 => {
-                let v = vec![op, xa_be_x64_lr_rg(reg_m, nth(1, ins))];
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), v), slot_m, (if (op == 61) { v } else { fl }), wsl)
-            }
-            23 | 24 | 25 | 26 | 27 | 37 => {
-                let d = nth(1, ins);
-                let s = nth(2, ins);
-                let v = if ((op == 27) && (d == s)) {
-                    vec![sym("k"), 0]
-                } else {
-                    vec![op, xa_be_x64_lr_rg(reg_m, d), xa_be_x64_lr_rg(reg_m, s)]
-                };
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, d, v), slot_m, v, wsl)
-            }
-            77 => {
-                let v = vec![77, xa_be_x64_lr_rg(reg_m, nth(2, ins)), nth(3, ins)];
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), v), slot_m, v, wsl)
-            }
-            148 => {
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), vec![
-                    148,
-                    xa_be_x64_lr_rg(reg_m, nth(2, ins)),
-                    xa_be_x64_lr_rg(reg_m, nth(3, ins)),
-                    nth(4, ins),
-                    nth(5, ins)
-                ]), slot_m, fl, wsl)
-            }
-            2 => {
-                xa_be_x64_lr_sym_run(tail(xs), map_put(reg_m, nth(1, ins), xa_be_x64_lr_sg(slot_m, nth(3, ins))), slot_m, fl, wsl)
-            }
-            3 => {
-                let off = nth(2, ins);
-                xa_be_x64_lr_sym_run(tail(xs), reg_m, map_put(slot_m, off, xa_be_x64_lr_rg(reg_m, nth(3, ins))), fl, map_put(wsl, off, true))
-            }
-            _ => {
-                None
-            }
         }
     }
 }

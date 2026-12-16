@@ -673,11 +673,18 @@ function xaInstSize(ins, pos) {
       }
     }
     case 238n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
-      if ((nth(1n, ins) >= 8n)) {
-        return 3n;
+      if ((head(ins) === 238n)) {
+        if ((nth(1n, ins) >= 8n)) {
+          return 3n;
+        } else {
+          return 2n;
+        }
       } else {
-        return 2n;
+        return xaAlu32Size(head(ins), ins);
       }
     }
     case 1n:
@@ -2088,7 +2095,11 @@ function xaEncInstRaw(ins, vaddr, lbls, acc) {
     ((op >= 268n) && (op <= 278n)))) {
     return xaEncAvx2IntRaw(op, ins, acc);
   } else {
-    return xaEncInstRawHigh(ins, vaddr, lbls, acc);
+    if (((op >= 279n) && (op <= 281n))) {
+      return xaEncAlu32Raw(op, ins, acc);
+    } else {
+      return xaEncInstRawHigh(ins, vaddr, lbls, acc);
+    }
   }
 }
 
@@ -6051,6 +6062,9 @@ function xaObjX64UnwPreOkP(ins) {
     case 266n:
     case 271n:
     case 272n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       const d = nth(1n, ins);
       return al_bool((!(al_equal(d, 4n) || al_equal(d, 5n))));

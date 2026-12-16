@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1588,7 +1588,11 @@ function xcbLeafWrittenGprs(insts: unknown, a64P: boolean, w: XctAmap): unknown 
         (op === 35n) ||
         (op === 36n) ||
         (op === 148n) ||
-        (op === 163n)) &&
+        (op === 163n) ||
+        (op === 266n) ||
+        (op === 279n) ||
+        (op === 280n) ||
+        (op === 281n)) &&
       numberp(nth(1n, ins)))) {
       return xcbLeafWrittenGprs(tail(insts), null, mapPut(w, nth(1n, ins), true));
     } else {
@@ -3422,5 +3426,742 @@ export function xcbRtExtCall(c: XaiCfgMap, st: unknown, name: string, idx: bigin
     const st2 = xcbClobber(xcbClobber(xcbDropTcWords(st), 4039n, 0n, 0n), 65535n, 16n, 0n);
     return [c2, xcbDropSv(xcbKillBelowSp(xcbSetFlags(xcbSet(st2, 0n, r), true, null), xcbSp(st2)))];
   }
+}
+
+/**
+ * Extract 10-bit Level B flag status word from slot 4 of `fl` (bits 0..5 = SDM definedness `fu`,
+ * bits 6..9 = 4-bit per-flag secret taint `ft` for CF/ZF/OF/SF+PF); defaults to `(if (at fl 0) 960 0)`.
+ */
+export function xcbFlagsFu(fl: unknown): bigint {
+  if ((vecp(fl) && (al_len(fl) > 4n) && al_truthy(fixnump(al_at(fl, 4n))))) {
+    return al_at(fl, 4n);
+  } else if (al_truthy(al_at(fl, 0n))) {
+    return 960n;
+  } else {
+    return 0n;
+  }
+}
+
+/** 4-bit EFLAGS read mask for canonical x86-64 condition code `cc` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF). */
+// local
+function xcbCcMask(cc: string): bigint {
+  if ((al_equal(cc, "b") || al_equal(cc, "ae"))) {
+    return 1n;
+  } else if ((al_equal(cc, "e") || al_equal(cc, "ne"))) {
+    return 2n;
+  } else if ((al_equal(cc, "be") || al_equal(cc, "a"))) {
+    return 3n;
+  } else if ((al_equal(cc, "o") || al_equal(cc, "no"))) {
+    return 4n;
+  } else if ((al_equal(cc, "l") || al_equal(cc, "ge"))) {
+    return 12n;
+  } else if ((al_equal(cc, "le") || al_equal(cc, "g"))) {
+    return 14n;
+  } else {
+    return 8n;
+  }
+}
+
+/**
+ * Join two 10-bit Level B flag status words (bits 0..4 MAY-undef union, bit 5 MUST ZF_DEF intersects,
+ * bits 6..9 MAY-secret per-flag taint union).
+ */
+export function xcbFuJoin(a: bigint, b: bigint): bigint {
+  return (((a | b) & 991n) | ((a & b) & 32n));
+}
+
+/** Low 6 bits (`cl & 63`) of `v` when all 6 low bits are statically known, else `-1` (survives `xct-join` of 1 and 65). */
+export function xcbClKnown(v: unknown): bigint {
+  if ((((xctKz(v) | xctKo(v)) & 63n) === 63n)) {
+    return (xctKo(v) & 63n);
+  } else {
+    return -1n;
+  }
+}
+
+/** Per-condition-code secret taint of Level B flags vector `fl` from bits 6..9 (`ft`) of slot 4. */
+export function xcbFlagTaint(fl: unknown, cc: string): boolean {
+  return al_bool((!(((xcbFlagsFu(fl) >> 6n) & xcbCcMask(cc)) === 0n)));
+}
+
+/** Extended flag-source decisions for `"no-ovf"` (CF=OF=0 on non-overflowing `imul-rri`) and `"bt"` (known CF bit). */
+export function xcbDecideExt(k: string, cc: string, src: unknown): bigint {
+  if (al_equal(k, "no-ovf")) {
+    if ((al_equal(cc, "o") || al_equal(cc, "b"))) {
+      return 0n;
+    } else if ((al_equal(cc, "no") || al_equal(cc, "ae"))) {
+      return 1n;
+    } else {
+      return -1n;
+    }
+  } else if ((al_equal(k, "bt") && (nth(1n, src) >= 0n))) {
+    if (al_equal(cc, "b")) {
+      return nth(1n, src);
+    } else if (al_equal(cc, "ae")) {
+      return al_wrap((1n - nth(1n, src)));
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/** Effective flag taint for `adc`/`sbb` (29/30) and `cmovcc`/`setcc` (76/140) from per-flag bits 6..9 (`ft`). */
+export function xcbFlagUseTaint(fl: unknown, op: bigint, ins: unknown): boolean {
+  if (((op === 29n) || (op === 30n))) {
+    return al_bool((!(((xcbFlagsFu(fl) >> 6n) & 1n) === 0n)));
+  } else if ((((op === 76n) || (op === 140n)) && (xavListLen(ins) >= 2n) && stringp(nth(1n, ins)))) {
+    return xcbFlagTaint(fl, xcbCc(nth(1n, ins)));
+  } else {
+    return al_at(fl, 0n);
+  }
+}
+
+/**
+ * Level B CT transfer for `bt r64, r64` (263): records optional known CF bit `(r2 & 63)` of `r1`; conservative
+ * per-flag CF/ZF taint and OF/SF/PF definedness are stepped by `xcb-step-ft` and `xcb-step-fu`.
+ */
+export function xcbStepBt(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
+  if ((!((xavListLen(ins) === 3n) &&
+    al_truthy(xavRegOkP(nth(1n, ins))) &&
+    al_truthy(xavRegOkP(nth(2n, ins)))))) {
+    return [xctViol(c, (xcbWhere(c, idx) + ": invalid register in bt (fail closed)")), st, 3n, null];
+  } else {
+    const a = xcbReg(st, nth(1n, ins));
+    const b = xcbReg(st, nth(2n, ins));
+    const cfS = al_or(xctS(a), () => xctS(b));
+    const bi = (al_truthy(cfS) ? -1n : xcbClKnown(b));
+    const cfV = ((al_truthy(cfS) || (bi < 0n)) ? -1n : ((bi < 16n) ? ((!(((xctKo(a) >> (bi & 63n)) & 1n) === 0n)) ? 1n : ((!(((xctKz(a) >> (bi & 63n)) & 1n) === 0n)) ? 0n : -1n)) : (al_truthy(xctHz(a)) ? 0n : -1n)));
+    return [c, xcbSetFlags(
+      st,
+      (al_truthy(cfS) ? cfS : al_at(xcbFlags(st), 0n)),
+      ((cfV >= 0n) ? ["bt", cfV] : null)
+    ), 0n, null];
+  }
+}
+
+/**
+ * Level B CT transfer for variable shifts by `cl` (57/58/67) using statically known low-6-bit count `cl & 63`
+ * (0 = no-op, 1..63 = constant shift; conservative per-flag taint and OF definedness step in `xcb-step-ft`/`fu`).
+ */
+export function xcbStepShiftClImpl(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
+  if ((!((xavListLen(ins) === 2n) && al_truthy(xavRegOkP(nth(1n, ins)))))) {
+    return [xctViol(c, (xcbWhere(c, idx) + ": invalid register in variable shift (fail closed)")), st, 3n, null];
+  } else {
+    const op = nth(0n, ins);
+    const d = nth(1n, ins);
+    const a = xcbReg(st, d);
+    const cnt = xcbReg(st, 1n);
+    const c1 = (
+      al_truthy(xctS(cnt))
+        ? xctViol(c, (xcbWhere(c, idx) + ": secret variable shift count in cl"))
+        : c
+    );
+    const sc = (al_truthy(xctS(cnt)) ? -1n : xcbClKnown(cnt));
+    if ((sc === 0n)) {
+      return [c1, st, 0n, null];
+    } else if ((sc > 0n)) {
+      const r = ((op === 57n) ? xctShlK(a, sc) : ((op === 58n) ? xctShrK(a, sc, null) : xctShrK(a, sc, true)));
+      const st1 = xcbSet(st, d, r);
+      return [c1, xcbSetFlags(st1, xctS(a), ((sc === 1n) ? xcbArithSrc(r) : null)), 0n, null];
+    } else {
+      const r0 = xctData([a, cnt]);
+      const r = (((op === 67n) && al_truthy(xctFx(a))) ? mapPut(r0, 4n, true) : r0);
+      return [c1, xcbSetFlags(xcbSet(st, d, r), al_or(al_at(xcbFlags(st), 0n), () => xctS(r)), null), 0n, null];
+    }
+  }
+}
+
+/**
+ * Step conservative 6-bit SDM EFLAGS definedness word `fu` (MAY-undef bits 0..4, MUST ZF_DEF bit 5) across modeled
+ * x86-64 MIR instructions (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf`, leaving CF MAY-undef on baseline x86-64;
+ * hardware-entropy opcodes 235/236 remain intentionally fail-closed in Level B CT).
+ */
+// local
+function xcbStepFu(ins: unknown, st: unknown, fu: bigint): bigint {
+  const op = ((pairp(ins) && al_truthy(fixnump(head(ins)))) ? head(ins) : -1n);
+  if (((op === 9n) || (op === 59n))) {
+    return 0n;
+  } else if ((op === 263n)) {
+    if ((!((fu & 32n) === 0n))) {
+      return 60n;
+    } else {
+      return 30n;
+    }
+  } else if (((op === 78n) || (op === 139n) || (op === 189n))) {
+    return 45n;
+  } else if (((op === 37n) ||
+    (op === 63n) ||
+    (op === 64n) ||
+    (op === 77n) ||
+    (op === 281n) ||
+    ((op === 279n) && (xavListLen(ins) >= 4n) && al_equal(nth(3n, ins), 5n)))) {
+    return 10n;
+  } else if (((op === 65n) || (op === 66n) || (op === 238n))) {
+    return 15n;
+  } else if (((op === 280n) && (xavListLen(ins) >= 3n))) {
+    if (al_equal(nth(2n, ins), 1n)) {
+      return 32n;
+    } else {
+      return 36n;
+    }
+  } else if (((op >= 34n) && (op <= 36n) && (xavListLen(ins) >= 3n) && al_truthy(fixnump(nth(2n, ins))))) {
+    const sc = (nth(2n, ins) & 63n);
+    if ((sc === 0n)) {
+      return fu;
+    } else if ((sc === 1n)) {
+      return 32n;
+    } else {
+      return 36n;
+    }
+  } else if (((op === 57n) || (op === 58n) || (op === 67n))) {
+    const cnt = xcbReg(st, 1n);
+    const sc = (al_truthy(xctS(cnt)) ? -1n : xcbClKnown(cnt));
+    if ((sc === 0n)) {
+      return fu;
+    } else if ((sc === 1n)) {
+      return 32n;
+    } else if ((sc > 1n)) {
+      return 36n;
+    } else {
+      return ((fu & 47n) | 4n);
+    }
+  } else if (((op === 137n) && (xavListLen(ins) >= 3n) && al_truthy(fixnump(nth(2n, ins))))) {
+    const sc = (nth(2n, ins) & 31n);
+    if ((sc === 0n)) {
+      return fu;
+    } else if ((sc === 1n)) {
+      return (fu & 42n);
+    } else {
+      return ((fu & 42n) | 4n);
+    }
+  } else if ((((op >= 10n) && (op <= 13n)) ||
+    ((op >= 22n) && (op <= 33n)) ||
+    (op === 61n) ||
+    (op === 69n) ||
+    (op === 91n) ||
+    (op === 163n) ||
+    (op === 190n) ||
+    (op === 266n) ||
+    (op === 279n))) {
+    return 32n;
+  } else {
+    return fu;
+  }
+}
+
+/**
+ * Step conservative 4-bit MAY-secret per-flag taint `ft` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF) across modeled x86-64
+ * instruction `ins` (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf` so CF preserves incoming taint and taints on secret src).
+ */
+// local
+function xcbStepFt(ins: unknown, st: unknown, st1: unknown, ft0: bigint): bigint {
+  const op = ((pairp(ins) && al_truthy(fixnump(head(ins)))) ? head(ins) : -1n);
+  if (((op === 9n) || (op === 59n))) {
+    if (al_truthy(al_at(xcbFlags(st1), 0n))) {
+      return 15n;
+    } else {
+      return 0n;
+    }
+  } else if ((op === 263n)) {
+    return ((
+      (al_truthy(xctS(xcbReg(st, nth(1n, ins)))) || al_truthy(xctS(xcbReg(st, nth(2n, ins)))))
+        ? 1n
+        : 0n
+    ) | (ft0 & 14n));
+  } else if (((op === 78n) || (op === 139n))) {
+    return ((al_truthy(xctS(xcbReg(st, nth(2n, ins)))) ? 2n : 0n) | (ft0 & 13n));
+  } else if ((op === 189n)) {
+    return ((al_truthy(xctS(xcbReg(st, nth(2n, ins)))) ? 3n : 0n) | (ft0 & 13n));
+  } else if (((op === 37n) || ((op === 279n) && (xavListLen(ins) >= 4n) && al_equal(nth(3n, ins), 5n)))) {
+    return ((
+      (al_truthy(xctS(xcbReg(st, nth(1n, ins)))) || al_truthy(xctS(xcbReg(st, nth(2n, ins)))))
+        ? 5n
+        : 0n
+    ) | (ft0 & 10n));
+  } else if (((op === 63n) || (op === 64n))) {
+    return (((al_truthy(xctS(xcbReg(st, 0n))) || al_truthy(xctS(xcbReg(st, nth(1n, ins))))) ? 5n : 0n) | (ft0 & 10n));
+  } else if ((op === 77n)) {
+    const a = xcbReg(st, nth(2n, ins));
+    const imm = nth(3n, ins);
+    const noOvf = (al_truthy(xctFx(a)) ? (al_bool((imm >= 0n)) && al_bool((imm <= 8n))) : null);
+    return ((((!al_truthy(noOvf)) && al_truthy(xctS(a))) ? 5n : 0n) | (ft0 & 10n));
+  } else if ((op === 281n)) {
+    return ((al_truthy(xctS(xcbReg(st, nth(2n, ins)))) ? 5n : 0n) | (ft0 & 10n));
+  } else if (((op === 65n) || (op === 66n) || (op === 238n))) {
+    return (ft0 | (
+      (al_truthy(xctS(xcbReg(st, 0n))) ||
+        al_truthy(xctS(xcbReg(st, 2n))) ||
+        al_truthy(xctS(xcbReg(st, nth(1n, ins)))))
+        ? 15n
+        : 0n
+    ));
+  } else if (((op === 280n) && (xavListLen(ins) >= 3n))) {
+    const s = xctS(xcbReg(st, nth(1n, ins)));
+    if (al_equal(nth(2n, ins), 1n)) {
+      if (al_truthy(s)) {
+        return 15n;
+      } else {
+        return 0n;
+      }
+    } else {
+      return ((al_truthy(s) ? 11n : 0n) | (ft0 & 4n));
+    }
+  } else if (((op >= 34n) && (op <= 36n) && (xavListLen(ins) >= 3n) && al_truthy(fixnump(nth(2n, ins))))) {
+    const sc = (nth(2n, ins) & 63n);
+    const s = xctS(xcbReg(st, nth(1n, ins)));
+    if ((sc === 0n)) {
+      return ft0;
+    } else if ((sc === 1n)) {
+      if (al_truthy(s)) {
+        return 15n;
+      } else {
+        return 0n;
+      }
+    } else {
+      return ((al_truthy(s) ? 11n : 0n) | (ft0 & 4n));
+    }
+  } else if (((op === 57n) || (op === 58n) || (op === 67n))) {
+    const cnt = xcbReg(st, 1n);
+    const s = xctS(xcbReg(st, nth(1n, ins)));
+    const sc = (al_truthy(xctS(cnt)) ? -1n : xcbClKnown(cnt));
+    if ((sc === 0n)) {
+      return ft0;
+    } else if ((sc === 1n)) {
+      if (al_truthy(s)) {
+        return 15n;
+      } else {
+        return 0n;
+      }
+    } else if ((sc > 1n)) {
+      return ((al_truthy(s) ? 11n : 0n) | (ft0 & 4n));
+    } else {
+      return (ft0 | ((al_truthy(s) || al_truthy(xctS(cnt))) ? 15n : 0n));
+    }
+  } else if (((op === 137n) && (xavListLen(ins) >= 3n) && al_truthy(fixnump(nth(2n, ins))))) {
+    const sc = (nth(2n, ins) & 31n);
+    const s = xctS(xcbReg(st, nth(1n, ins)));
+    if ((sc === 0n)) {
+      return ft0;
+    } else if ((sc === 1n)) {
+      return ((al_truthy(s) ? 5n : 0n) | (ft0 & 10n));
+    } else {
+      return ((al_truthy(s) ? 1n : 0n) | (ft0 & 14n));
+    }
+  } else if ((((op >= 10n) && (op <= 13n)) ||
+    ((op >= 22n) && (op <= 33n)) ||
+    (op === 61n) ||
+    (op === 69n) ||
+    (op === 91n) ||
+    (op === 163n) ||
+    (op === 190n) ||
+    (op === 266n) ||
+    (op === 279n))) {
+    if (al_truthy(al_at(xcbFlags(st1), 0n))) {
+      return 15n;
+    } else {
+      return 0n;
+    }
+  } else {
+    return ft0;
+  }
+}
+
+/** Return `c` with a Level B violation if `ins` reads any flag marked undefined in pre-state `fu`. */
+// local
+function xcbCheckFuRead(c: XaiCfgMap, fu: bigint, ins: unknown, idx: bigint): XaiCfgMap {
+  const op = ((pairp(ins) && al_truthy(fixnump(head(ins)))) ? head(ins) : -1n);
+  const u = (fu & 15n);
+  if ((u === 0n)) {
+    return c;
+  } else if ((((op === 29n) || (op === 30n)) && (!((u & 1n) === 0n)))) {
+    return xctViol(
+      c,
+      (xcbWhere(c, idx) + ": opcode " + ((op === 29n) ? "adc" : "sbb") + " reads undefined CF after partial flag writer")
+    );
+  } else if ((((op === 5n) || (op === 6n) || (op === 76n) || (op === 140n)) &&
+    (xavListLen(ins) >= 2n) &&
+    stringp(nth(1n, ins)))) {
+    if ((!((u & xcbCcMask(xcbCc(nth(1n, ins)))) === 0n))) {
+      return xctViol(
+        c,
+        (xcbWhere(c, idx) + ": condition code '" + al_str(nth(1n, ins)) + "' reads undefined flag after partial flag writer")
+      );
+    } else {
+      return c;
+    }
+  } else {
+    return c;
+  }
+}
+
+/** Store updated 10-bit flag status word `w` (`fu` | `ft<<6`) into slot 4 of `st`'s flags vector and sync slot 0 `s`. */
+// local
+function xcbWithFu(st: unknown, w: bigint): unknown {
+  const fl = al_at(st, 1n);
+  const s = al_bool((!((w >> 6n) === 0n)));
+  if (((al_len(fl) > 4n) && al_equal(al_at(fl, 0n), s) && al_equal(al_at(fl, 4n), w))) {
+    return st;
+  } else {
+    return [al_at(st, 0n), [s, al_at(fl, 1n), al_at(fl, 2n), xcbFlagsK(fl), w], al_at(st, 2n), al_at(st, 3n)];
+  }
+}
+
+/** Level B x86-64 step wrapper enforcing conservative EFLAGS MAY-undefined and MAY-secret per-flag tracking (with a MUST ZF_DEF witness). */
+export function xcbStep(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
+  const w0 = xcbFlagsFu(xcbFlags(st));
+  const fu0 = (w0 & 63n);
+  const ft0 = (w0 >> 6n);
+  const [c1, st1, ctl, tgt] = xcbStepX64(c, st, ins, idx);
+  return [xcbCheckFuRead(c1, fu0, ins, idx), (
+    (ctl === 3n)
+      ? st1
+      : xcbWithFu(st1, (xcbStepFu(ins, st, fu0) | al_wrap((xcbStepFt(ins, st, st1, ft0) << 6n))))
+  ), ctl, tgt];
+}
+
+/**
+ * Level B CT transfer for 32-bit zero-extending ALU/shift opcodes 279 (`alu32-rr`) and 280 (`sh32-ri`, with true
+ * 32-bit bit-31 sign-extension semantics for `sarl` `k=2` so `uub` never under-approximates sign-extended results).
+ */
+export function xcbStepAlu32(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
+  const op = head(ins);
+  const al = xavListLen(ins);
+  if ((op === 279n)) {
+    if ((!((al === 4n) &&
+      al_truthy(xavRegOkP(nth(1n, ins))) &&
+      al_truthy(xavRegOkP(nth(2n, ins))) &&
+      al_truthy(fixnump(nth(3n, ins))) &&
+      (nth(3n, ins) >= 0n) &&
+      (nth(3n, ins) <= 5n)))) {
+      return [xctViol(c, (xcbWhere(c, idx) + ": invalid alu32-rr operand (fail closed)")), st, 3n, null];
+    } else {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      const k = nth(3n, ins);
+      const m32 = xctConst(4294967295n);
+      const a = xctAnd(xcbReg(st, d), m32);
+      const b = xctAnd(xcbReg(st, s), m32);
+      const op64 = (() => {
+        switch (k) {
+          case 0n:
+          {
+            return 23n;
+          }
+          case 1n:
+          {
+            return 24n;
+          }
+          case 2n:
+          {
+            return 25n;
+          }
+          case 3n:
+          {
+            return 26n;
+          }
+          case 4n:
+          {
+            return 27n;
+          }
+          default:
+          {
+            return 37n;
+          }
+        }
+      })();
+      if (((d === s) && ((k === 1n) || (k === 4n)))) {
+        return [c, xcbSetFlags(xcbSetVn(st, d, xctConst(0n), xcbFresh(idx)), null, ["eq"]), 0n, null];
+      } else {
+        const [r0, _src] = xcbAlu(op64, a, b, null);
+        const pubOp = (al_bool((!al_truthy(xctS(a)))) && al_bool((!al_truthy(xctS(b)))));
+        const fs = (
+          (k === 5n)
+            ? al_or(al_at(xcbFlags(st), 0n), () => al_bool((!al_truthy(pubOp))))
+            : al_bool((!al_truthy(pubOp)))
+        );
+        return [c, xcbSetFlags(xcbSetVn(st, d, xctAnd(r0, m32), xcbFresh(idx)), fs, null), 0n, null];
+      }
+    }
+  } else if ((!((al === 4n) &&
+    al_truthy(xavRegOkP(nth(1n, ins))) &&
+    al_truthy(fixnump(nth(2n, ins))) &&
+    (nth(2n, ins) >= 1n) &&
+    (nth(2n, ins) <= 31n) &&
+    al_truthy(fixnump(nth(3n, ins))) &&
+    (nth(3n, ins) >= 0n) &&
+    (nth(3n, ins) <= 2n)))) {
+    return [xctViol(c, (xcbWhere(c, idx) + ": invalid sh32-ri operand (fail closed)")), st, 3n, null];
+  } else {
+    const d = nth(1n, ins);
+    const imm = nth(2n, ins);
+    const k = nth(3n, ins);
+    const m32 = xctConst(4294967295n);
+    const a = xcbReg(st, d);
+    const a32 = xctAnd(a, m32);
+    const r = ((k === 0n) ? xctAnd(xctShlK(a32, imm), m32) : ((k === 1n) ? xctAnd(xctShrK(a32, imm, null), m32) : (() => {
+      const ua = ((al_truthy(xctNn(a32)) && al_truthy(xctScalarP(a32))) ? xctUubOf(a32) : null);
+      if ((al_truthy(xctHz(a)) || (numberp(ua) && (ua <= 2147483648n)))) {
+        return xctAnd(xctShrK(a32, imm, null), m32);
+      } else {
+        return xctWithNn(
+          xctMk(
+            xctS(a),
+            ((imm < 16n) ? (xctKz(a) >> (imm & 63n)) : 0n),
+            ((imm < 16n) ? (xctKo(a) >> (imm & 63n)) : 0n),
+            null,
+            true,
+            xctMemRs(a),
+            null
+          )
+        );
+      }
+    })()));
+    return [c, xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), xctS(a), null), 0n, null];
+  }
+}
+
+/**
+ * Direct CT unit checks for opcode 280 `sarl`, Level B undefined-OF rejection vs defined-ZF acceptance after `sh32-ri 2`,
+ * opcode 279/281 public CF/OF after secret flags, and opcode 279 distinct-source `vn` + `r0 == 0` conditional `diz` preservation.
+ */
+export function xcbAlu32SelftestOkP(): boolean {
+  const c0 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(xcbArchCtx(xctNewCtx(null), "x64"), "check", true), "fn", "xfn_a32"), "fnname", "xfn_a32"), "iv", []), "lmap", mapPut(new Map(), ".L1", 10n)), "mfns", new Map()), "states", new Map()), "leq", new Map());
+  const st0 = xcbEntryState(null, null);
+  const stSec = xcbSet(xcbSet(st0, 0n, xctConst(100n)), 1n, xctMk(true, 0n, 0n, null, null, null, null));
+  const stSrc = xcbSetVn(xcbSet(st0, 0n, xctConst(5n)), 1n, xctConst(-5n), 77n);
+  const stDiz0 = xcbSetVn(st0, 0n, xctMk(null, 0n, 0n, null, null, null, null), 88n);
+  const stDiz = [
+    mapPut(al_at(stDiz0, 0n), "diz", mapPut(new Map(), "slot0", true)),
+    al_at(stDiz0, 1n),
+    al_at(stDiz0, 2n),
+    al_at(stDiz0, 3n)
+  ];
+  const stSf = xcbSetFlags(xcbSet(xcbSet(st0, 0n, xctConst(42n)), 1n, xctConst(7n)), true, null);
+  const [c1, s1, _f1, _t1] = xcbStep(c0, st0, [4n, 0n, 2147483648n], 0n);
+  const [c2, s2, _f2, _t2] = xcbStep(c1, s1, [280n, 0n, 15n, 2n], 1n);
+  const [c3, s3, _f3, _t3] = xcbStep(c0, st0, [4n, 0n, 1000n], 2n);
+  const [c4, s4, _f4, _t4] = xcbStep(c3, s3, [280n, 0n, 2n, 2n], 3n);
+  const [c5, s5, _f5, _t5] = xcbStep(c0, stSec, [280n, 1n, 3n, 1n], 4n);
+  const [c6, s6, _f6, _t6] = xcbStep(c0, stSec, [279n, 0n, 1n, 0n], 5n);
+  const [c7, s7, _f7, _t7] = xcbStep(c0, stSrc, [279n, 0n, 1n, 0n], 6n);
+  const [c8, s8, _f8, _t8] = xcbStep(c0, stDiz, [279n, 1n, 0n, 0n], 7n);
+  const [c9, s9, _f9, _t9] = xcbStep(c0, stSf, [280n, 0n, 2n, 0n], 8n);
+  const [c9o, _s9o, _f9o, _t9o] = xcbStep(c9, s9, [5n, "o", ".L1"], 9n);
+  const [c9e, _s9e, _f9e, _t9e] = xcbStep(c9, s9, [5n, "e", ".L1"], 9n);
+  const [c10, s10, _f10, _t10] = xcbStep(c0, stSf, [279n, 0n, 1n, 5n], 10n);
+  const [c10b, _s10b, _f10b, _t10b] = xcbStep(c10, s10, [5n, "b", ".L1"], 11n);
+  const [c11, s11, _f11, _t11] = xcbStep(c0, stSf, [281n, 0n, 1n, 3n], 12n);
+  const [c11b, _s11b, _f11b, _t11b] = xcbStep(c11, s11, [5n, "b", ".L1"], 13n);
+  const vneg = xcbReg(s2, 0n);
+  const vpos = xcbReg(s4, 0n);
+  const vs1 = xcbReg(s5, 1n);
+  const vd279 = xcbReg(s6, 0n);
+  const vs279 = xcbReg(s7, 1n);
+  const vd279p = xcbReg(s7, 0n);
+  return (
+    ((c2.get("viol") ?? null) === null)
+      ? (
+        ((c4.get("viol") ?? null) === null)
+          ? (
+            ((c5.get("viol") ?? null) === null)
+              ? (
+                ((c6.get("viol") ?? null) === null)
+                  ? (
+                    ((c7.get("viol") ?? null) === null)
+                      ? (
+                        ((c8.get("viol") ?? null) === null)
+                          ? (
+                            pairp((c9o.get("viol") ?? null))
+                              ? (
+                                ((c9e.get("viol") ?? null) === null)
+                                  ? (
+                                    ((c10b.get("viol") ?? null) === null)
+                                      ? (
+                                        ((c11b.get("viol") ?? null) === null)
+                                          ? (
+                                            al_truthy(xctNn(vneg))
+                                              ? (
+                                                al_truthy(xctFx(vneg))
+                                                  ? (
+                                                    ((xctUubOf(vneg) === null) || (xctUubOf(vneg) > 4294901760n))
+                                                      ? (
+                                                        al_truthy(xctNn(vpos))
+                                                          ? (
+                                                            numberp(xctUubOf(vpos))
+                                                              ? (
+                                                                (xctUubOf(vpos) <= 251n)
+                                                                  ? (
+                                                                    al_truthy(xctS(vs1))
+                                                                      ? (
+                                                                        al_truthy(al_at(xcbFlags(s5), 0n))
+                                                                          ? (
+                                                                            al_truthy(xctS(vd279))
+                                                                              ? (
+                                                                                al_truthy(al_at(xcbFlags(s6), 0n))
+                                                                                  ? (
+                                                                                    (!al_truthy(xctNn(vs279)))
+                                                                                      ? (
+                                                                                        al_equal(vs279, xcbReg(stSrc, 1n))
+                                                                                          ? (
+                                                                                            al_equal(xcbVn(s7, 1n), 77n)
+                                                                                              ? (
+                                                                                                al_equal(xcbVn(s8, 0n), 88n)
+                                                                                                  ? (
+                                                                                                    al_equal(xcbDiz(s8), xcbDiz(stDiz))
+                                                                                                      ? (
+                                                                                                        (!(al_truthy(xcbFlagTaint(xcbFlags(s9), "e"))))
+                                                                                                          ? (
+                                                                                                            al_truthy(xcbFlagTaint(xcbFlags(s9), "o"))
+                                                                                                              ? (
+                                                                                                                al_truthy(xctNn(vd279p))
+                                                                                                                  ? (al_truthy(xctFx(vd279p)) ? xcbBtClSelftestOkP(c0, st0, stSf) : null)
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Direct CT unit checks for `bt` (263), CL shifts (0/1/1|65/unknown), `sh32; ror32 1`, mixed shift/imul join,
+ * `imul-rri` `no-ovf` / `imul-rr` (37) public CF, and 64-bit `shl ri` (34) defined ZF vs undefined OF parity.
+ */
+// local
+function xcbBtClSelftestOkP(c0: XaiCfgMap, st0: unknown, stSf: unknown): boolean {
+  const sec = xctMk(true, 0n, 0n, null, null, null, null);
+  const stSecF = xcbWithFu(xcbSet(xcbSet(stSf, 0n, xctConst(2n)), 1n, xctConst(1n)), 992n);
+  const stPubF = xcbWithFu(xcbSetFlags(xcbSet(xcbSet(st0, 0n, sec), 1n, xctConst(1n)), null, null), 32n);
+  const stCl0 = xcbWithFu(xcbSetFlags(xcbSet(xcbSet(st0, 0n, sec), 1n, xctConst(0n)), null, null), 32n);
+  const stCl1 = xcbSet(xcbSet(stSf, 0n, xctConst(8n)), 1n, xctConst(1n));
+  const stCl65 = xcbSet(xcbSet(stSf, 0n, xctConst(8n)), 1n, xctConst(65n));
+  const stCljoin = xcbJoin(stCl1, stCl65, 4n);
+  const [cb1, sb1, _fb1, _tb1] = xcbStep(c0, stSecF, [263n, 0n, 1n], 0n);
+  const [cb1e, _s1e, _f1e, _t1e] = xcbStep(cb1, sb1, [5n, "e", ".L1"], 1n);
+  const [cb1b, _s1b, _f1b, _t1b] = xcbStep(cb1, sb1, [5n, "b", ".L1"], 1n);
+  const [cb2, sb2, _fb2, _tb2] = xcbStep(c0, stPubF, [263n, 0n, 1n], 2n);
+  const [cb2e, _s2e, _f2e, _t2e] = xcbStep(cb2, sb2, [5n, "e", ".L1"], 3n);
+  const [cb2b, _s2b, _f2b, _t2b] = xcbStep(cb2, sb2, [5n, "b", ".L1"], 3n);
+  const [cc0, sc0, _fc0, _tc0] = xcbStep(c0, stCl0, [57n, 0n], 4n);
+  const [cc0e, _sc0e, _fc0e, _tc0e] = xcbStep(cc0, sc0, [5n, "o", ".L1"], 5n);
+  const [cc1, sc1, _fc1, _tc1] = xcbStep(c0, stCljoin, [57n, 0n], 6n);
+  const [cc1o, _sc1o, _fc1o, _tc1o] = xcbStep(cc1, sc1, [5n, "o", ".L1"], 7n);
+  const [cm77, sm77, _fm77, _tm77] = xcbStep(c0, xcbSet(stSf, 1n, xctConst(31n)), [77n, 0n, 1n, 3n], 8n);
+  const [cm77b, _sm77b, _fm77b, _tm77b] = xcbStep(cm77, sm77, [5n, "b", ".L1"], 9n);
+  const [cm37, sm37, _fm37, _tm37] = xcbStep(c0, stSf, [37n, 0n, 1n], 10n);
+  const [cm37b, _sm37b, _fm37b, _tm37b] = xcbStep(cm37, sm37, [5n, "b", ".L1"], 11n);
+  const [cs64, ss64, _fs64, _ts64] = xcbStep(c0, stSf, [34n, 0n, 2n], 12n);
+  const [cs64e, _ss64e, _fs64e, _ts64e] = xcbStep(cs64, ss64, [5n, "e", ".L1"], 13n);
+  const [cs64o, _ss64o, _fs64o, _ts64o] = xcbStep(cs64, ss64, [5n, "o", ".L1"], 13n);
+  const [cr0, sr0, _fr0, _tr0] = xcbStep(cs64, ss64, [137n, 0n, 1n], 14n);
+  const [cr0o, _sr0o, _fr0o, _tr0o] = xcbStep(cr0, sr0, [5n, "o", ".L1"], 15n);
+  const [cr0e, _sr0e, _fr0e, _tr0e] = xcbStep(cr0, sr0, [5n, "e", ".L1"], 15n);
+  const smix = xcbJoin(ss64, sm37, 4n);
+  const [cmxb, _smxb, _fmxb, _tmxb] = xcbStep(c0, smix, [5n, "b", ".L1"], 16n);
+  const [cmxe, _smxe, _fmxe, _tmxe] = xcbStep(c0, smix, [5n, "e", ".L1"], 16n);
+  const [ctz, stz, _ftz, _ttz] = xcbStep(c0, stSecF, [189n, 0n, 1n], 17n);
+  const [ctzb, _stzb, _ftzb, _ttzb] = xcbStep(ctz, stz, [5n, "b", ".L1"], 18n);
+  const [ctze, _stze, _ftze, _ttze] = xcbStep(ctz, stz, [5n, "e", ".L1"], 18n);
+  return (
+    pairp((cb1e.get("viol") ?? null)) &&
+    (
+      al_bool(((cb1b.get("viol") ?? null) === null)) &&
+      (
+        al_bool((xcbDecide("b", al_at(xcbFlags(sb1), 1n)) === 1n)) &&
+        (
+          al_bool(((cb2e.get("viol") ?? null) === null)) &&
+          (
+            pairp((cb2b.get("viol") ?? null)) &&
+            (
+              al_bool(((cc0e.get("viol") ?? null) === null)) &&
+              (
+                al_bool((xcbClKnown(xcbReg(stCljoin, 1n)) === 1n)) &&
+                (
+                  al_bool(((cc1o.get("viol") ?? null) === null)) &&
+                  (
+                    al_bool(((cm77b.get("viol") ?? null) === null)) &&
+                    (
+                      al_bool(((cm37b.get("viol") ?? null) === null)) &&
+                      (
+                        al_bool(((cs64e.get("viol") ?? null) === null)) &&
+                        (
+                          pairp((cs64o.get("viol") ?? null)) &&
+                          (
+                            al_bool(((cr0o.get("viol") ?? null) === null)) &&
+                            (
+                              al_bool(((cr0e.get("viol") ?? null) === null)) &&
+                              (
+                                al_bool(((cmxb.get("viol") ?? null) === null)) &&
+                                (
+                                  pairp((cmxe.get("viol") ?? null)) &&
+                                  (pairp((ctzb.get("viol") ?? null)) && al_bool(((ctze.get("viol") ?? null) === null)))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1064,13 +1064,18 @@ func xaAirOptHEnrichConsumer(opstr any, args any, attrs any, fm any) any {
 				alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym")) &&
 				pairp(alTail(args))) {
 				rtn := alStr(xaAirVOpArg1(nth(0, args)))
-				if (alEqual(rtn, "rt_b_len") || alEqual(rtn, "rt_b_at")) {
+				if (alEqual(rtn, "rt_b_len") || alEqual(rtn, "rt_b_length") || alEqual(rtn, "rt_b_at")) {
 					f1 := xaAirOptHOpFacts(nth(1, args), fm)
 					a1 := func() any {
 						if alTruthy(xaAirOptHFactsSatisfyP(f1, "string")) {
 							return xaAirOptAttrsSet(attrs, "k1", "string")
 						} else if alTruthy(xaAirOptHFactsSatisfyP(f1, "vec")) {
 							return xaAirOptAttrsSet(attrs, "k1", "vec")
+						} else if ((!(alEqual(rtn, "rt_b_at"))) &&
+							(alTruthy(xaAirOptHFactsSatisfyP(f1, "list")) ||
+								alTruthy(xaAirOptHFactsSatisfyP(f1, "pair")) ||
+								alTruthy(xaAirOptHFactsSatisfyP(f1, "nil")))) {
+							return xaAirOptAttrsSet(attrs, "k1", "list")
 						} else {
 							return attrs
 						}
@@ -1085,6 +1090,12 @@ func xaAirOptHEnrichConsumer(opstr any, args any, attrs any, fm any) any {
 						}
 					}()
 					return alCons(a2, nil)
+				} else if (alEqual(rtn, "rt_b_map_keys") || alEqual(rtn, "rt_b_map_len")) {
+					if alTruthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1, args), fm), "map")) {
+						return alCons(xaAirOptAttrsSet(attrs, "k1", "map"), nil)
+					} else {
+						return nil
+					}
 				} else if (alEqual(rtn, "rt_b_f64") || alEqual(rtn, "rt_b_f64_i64") || alEqual(rtn, "rt_b_f64_to_str")) {
 					if alTruthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1, args), fm), "fix")) {
 						return alCons(xaAirOptAttrsSet(attrs, "k1", "fix"), nil)
@@ -1192,7 +1203,7 @@ func xaAirOptHFilterIrFacts(flist any, acc any) any {
 				alEqual(alHead(f), "kind") &&
 				pairp(alTail(f)) &&
 				stringp(nth(1, f)) &&
-				(!(xaAirKindInfo(nth(1, f)) == nil)))) {
+				(alEqual(nth(1, f), "list") || (!(xaAirKindInfo(nth(1, f)) == nil))))) {
 			return xaAirOptHFilterIrFacts(alTail(flist), alCons(f, acc))
 		} else {
 			return xaAirOptHFilterIrFacts(alTail(flist), acc)
@@ -5308,11 +5319,15 @@ func xaAirOptHFnWithLiterals(fn any, literals any) any {
 	mvM := xaAirOptHMvMapOf(fn, literals)
 	pt := xaAirOptHPassthruCore(blocks0)
 	fr := xaAirOptHFactsWithRpoMv(alHead(pt), blkidx0, mvM)
+	bg := xaAirOptHBigoBlks(nth(0, fr), blkidx0, valtbl0)
+	bgBlks := nth(0, bg)
+	bgChg := nth(1, bg)
+	valtbl1 := nth(2, bg)
 	rr0 := nth(2, fr)
-	nbh := alLen(nth(0, fr))
-	hasHnd := func() any { if (nbh <= 1) { return nil }; return xaAirOptHasHandlerP(nth(0, fr), 0, nbh) }()
-	gv := xaAirOptGvnJt(nth(0, fr), blkidx0, rr0, true, valtbl0, hasHnd, true)
-	pre := func() any { if alTruthy(nth(2, gv)) { return xaAirOptHPreAfterJt(nth(0, gv), blkidx0, valtbl0, hasHnd) }; return alCons(nth(0, gv), nil) }()
+	nbh := alLen(bgBlks)
+	hasHnd := func() any { if (nbh <= 1) { return nil }; return xaAirOptHasHandlerP(bgBlks, 0, nbh) }()
+	gv := xaAirOptGvnJt(bgBlks, blkidx0, rr0, true, valtbl1, hasHnd, true)
+	pre := func() any { if alTruthy(nth(2, gv)) { return xaAirOptHPreAfterJt(nth(0, gv), blkidx0, valtbl1, hasHnd) }; return alCons(nth(0, gv), nil) }()
 	preChg := alTail(pre)
 	preBlks := alHead(pre)
 	blkidx1 := func() any { if (alTruthy(preChg) && (alLen(preBlks) > nbh)) { return xaAirOptEfpBidx(preBlks, nbh, alLen(preBlks), blkidx0) }; return blkidx0 }()
@@ -5347,6 +5362,7 @@ func xaAirOptHFnWithLiterals(fn any, literals any) any {
 	dr := xaAirOptDceAfterPrune(pr, alOr(hasHnd, func() any { return hasHcase }))
 	rf := func() any {
 		if (alTruthy(alTail(pt)) ||
+			alTruthy(bgChg) ||
 			alTruthy(nth(2, gv)) ||
 			alTruthy(preChg) ||
 			alTruthy(alTail(cr)) ||
@@ -5359,6 +5375,7 @@ func xaAirOptHFnWithLiterals(fn any, literals any) any {
 	if (pairp(rf) && alTruthy(nth(1, rf))) {
 		return xaAirOptRebuildFnBi(fn, nth(0, rf), nth(2, rf))
 	} else if (alTruthy(alTail(pt)) ||
+		alTruthy(bgChg) ||
 		alTruthy(nth(1, fr)) ||
 		alTruthy(nth(1, gv)) ||
 		alTruthy(preChg) ||
@@ -5456,5 +5473,147 @@ func xaAirOptHModOpts(hmod any, noInlineP any) any {
 // Public AIR-H module optimizer entry point with bounded inlining enabled.
 func xaAirOptHMod(hmod any) any {
 	return xaAirOptHModOpts(hmod, nil)
+}
+
+// Substitute renamed SSA variables from `ren-m` inside flat operand list `ops` (non-recursive on `blk-ref`/`sw-arm`).
+// local
+func xaAirOptHBigoSubFlat(ops any, renM any, acc any) any {
+	if (ops == nil) {
+		return reverse(acc)
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		return xaAirOptHBigoSubFlat(
+			alTail(ops),
+			renM,
+			alCons(func() any { if (alEq(tg, alSym("var")) && alHas(renM, xaAirVOpArg1(op))) { return []any{alSym("var"), alGet(renM, xaAirVOpArg1(op))} }; return op }(), acc),
+		)
+	}
+}
+
+// Substitute renamed SSA variables from `ren-m` inside operand list `ops` (handling `var`, `blk-ref`, and `sw-arm`).
+// local
+func xaAirOptHBigoSubOps(ops any, renM any, acc any) any {
+	if (ops == nil) {
+		return reverse(acc)
+	} else {
+		op := alHead(ops)
+		tg := xaAirVOpTag(op)
+		nop := func() any {
+			if (alEq(tg, alSym("var")) && alHas(renM, xaAirVOpArg1(op))) {
+				return []any{alSym("var"), alGet(renM, xaAirVOpArg1(op))}
+			} else if alEq(tg, alSym("blk-ref")) {
+				return []any{alSym("blk-ref"), xaAirVOpArg1(op), xaAirOptHBigoSubFlat(xaAirVOpArg2(op), renM, nil)}
+			} else if alEq(tg, alSym("sw-arm")) {
+				br := nth(2, op)
+				nbr := func() any { if alEq(xaAirVOpTag(br), alSym("blk-ref")) { return []any{alSym("blk-ref"), xaAirVOpArg1(br), xaAirOptHBigoSubFlat(xaAirVOpArg2(br), renM, nil)} }; return br }()
+				return []any{alSym("sw-arm"), nth(1, op), nbr}
+			} else {
+				return op
+			}
+		}()
+		return xaAirOptHBigoSubOps(alTail(ops), renM, alCons(nop, acc))
+	}
+}
+
+// Substitute renamed SSA variables inside `"len-of"` fact entries of `fs`.
+// local
+func xaAirOptHBigoSubFacts(fs any, renM any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(fs)
+		return xaAirOptHBigoSubFacts(
+			alTail(fs),
+			renM,
+			alCons(func() any {
+				if (pairp(f) &&
+					pairp(alTail(f)) &&
+					stringp(nth(1, f)) &&
+					alEqual(alHead(f), "len-of") &&
+					alHas(renM, nth(1, f))) {
+					return []any{"len-of", alGet(renM, nth(1, f))}
+				} else {
+					return f
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Apply `ren-m` substitutions across parameter facts `ps`.
+// local
+func xaAirOptHBigoSubParams(ps any, renM any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		pfs := xaAirVParamFacts(p)
+		return xaAirOptHBigoSubParams(
+			alTail(ps),
+			renM,
+			alCons(func() any { if (pfs == nil) { return p }; return []any{xaAirVParamName(p), xaAirVParamType(p), xaAirOptHBigoSubFacts(pfs, renM, nil)} }(), acc),
+		)
+	}
+}
+
+// Apply `ren-m` substitutions across instruction vector `insts[i..n)`.
+// local
+func xaAirOptHBigoSubInsts(insts []any, i int64, n int64, renM any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ins := alVecRef(insts, i)
+		args := xaAirInstArgs(ins)
+		fs := xaAirInstFacts(ins)
+		nargs := xaAirOptHBigoSubOps(args, renM, nil)
+		nfs := func() any { if (fs == nil) { return fs }; return xaAirOptHBigoSubFacts(fs, renM, nil) }()
+		return xaAirOptHBigoSubInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			renM,
+			alCons(xaAirMkInst(
+				xaAirInstDsts(ins),
+				xaAirInstOp(ins),
+				nargs,
+				nfs,
+				xaAirInstSrc(ins),
+				xaAirInstAttrs(ins),
+			), acc),
+		)
+	}
+}
+
+// Apply `ren-m` substitutions across all blocks `[b..nb)` when any `len(map-keys)` or `len(xs)` call was collapsed.
+func xaAirOptHBigoSubBlks(blocks []any, b int64, nb int64, renM any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, b)
+		iv := xaAirBlkInsts(blk)
+		tm := xaAirBlkTerm(blk)
+		nps := xaAirOptHBigoSubParams(xaAirBlkParams(blk), renM, nil)
+		niv := xaAirOptHBigoSubInsts(iv, 0, alLen(iv), renM, nil)
+		ntm := func() any {
+			if (tm == nil) {
+				return tm
+			} else {
+				return xaAirMkTerm(
+					xaAirTermOp(tm),
+					xaAirOptHBigoSubOps(xaAirTermArgs(tm), renM, nil),
+					xaAirTermSrc(tm),
+					xaAirTermAttrs(tm),
+				)
+			}
+		}()
+		return xaAirOptHBigoSubBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			renM,
+			alCons(xaAirMkBlk(b, xaAirBlkName(blk), nps, niv, ntm, xaAirBlkAttrs(blk)), acc),
+		)
+	}
 }
 

@@ -2559,7 +2559,7 @@ func xaAirOptDceRevRpoBlks(revRpo XaAirOptIntList, blocks []any, usesM XaAirOptU
 func xaAirOptHKindToFact(k any) any {
 	if alEqual(k, "fix") {
 		return "fix"
-	} else if (!(xaAirKindInfo(k) == nil)) {
+	} else if (alEqual(k, "list") || (!(xaAirKindInfo(k) == nil))) {
 		return []any{"kind", k}
 	} else {
 		return nil

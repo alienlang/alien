@@ -1966,7 +1966,7 @@
   (if (and (fx= (at st 14) a) (fx= (at st 15) b) (eq (at st 16) m) (fx= (at st 17) e))
     st
     (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8) (at st 9)
-         (at st 10) (at st 11) (at st 12) (at st 13) a b m e)))
+         (at st 10) (at st 11) (at st 12) (at st 13) a b m e (at st 18))))
 
 ;; State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16) and its environment word kept, minus every WR
 ;; code word `b` no longer marks W (WR is a subset of W).
@@ -1977,9 +1977,14 @@
 (def xav-cfe-en-p ((e i64)) -> bool
   (not (fx= (fxand e 4294967296) 0)))
 
-;; State `dst` carrying the CFI slots of `src`.
+;; State `dst` carrying the CFI slots (14..17) and EFLAGS/cl slot (18) of `src`.
 (def xav-amir-st-cfi-of ((dst xai-amir-st) (src xai-amir-st)) -> xai-amir-st
-  (xav-amir-st-cfie dst (at src 14) (at src 15) (at src 16) (at src 17)))
+  (let ((s1 (xav-amir-st-cfie dst (at src 14) (at src 15) (at src 16) (at src 17)))
+        (fu (at src 18)))
+    (if (fx= (at s1 18) fu)
+      s1
+      (vec (at s1 0) (at s1 1) (at s1 2) (at s1 3) (at s1 4) (at s1 5) (at s1 6) (at s1 7) (at s1 8) (at s1 9)
+           (at s1 10) (at s1 11) (at s1 12) (at s1 13) (at s1 14) (at s1 15) (at s1 16) (at s1 17) fu))))
 
 ;; CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by
 ;; intersection.

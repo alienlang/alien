@@ -709,6 +709,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   case int64_t{263}:
                   case int64_t{266}:
                   case int64_t{267}:
+                  case int64_t{279}:
+                  case int64_t{280}:
+                  case int64_t{281}:
                   {
                     return true;
                   }
@@ -1170,6 +1173,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         case int64_t{183}:
         case int64_t{207}:
         case int64_t{266}:
+        case int64_t{280}:
         {
           return xa_be_leaf_x64_fp_sp_p(al_nth(int64_t{1}, ins));
         }
@@ -1207,6 +1211,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         case int64_t{245}:
         case int64_t{261}:
         case int64_t{263}:
+        case int64_t{279}:
+        case int64_t{281}:
         {
           return al_or(
             xa_be_leaf_x64_fp_sp_p(al_nth(int64_t{1}, ins)),
@@ -2895,6 +2901,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
         case int64_t{246}:
         case int64_t{247}:
         case int64_t{266}:
+        case int64_t{279}:
+        case int64_t{280}:
+        case int64_t{281}:
         {
           return al_equal(al_nth(int64_t{1}, ins), r);
         }

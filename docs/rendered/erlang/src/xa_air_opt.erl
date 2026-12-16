@@ -2486,7 +2486,7 @@ xa_air_opt_dce_rev_rpo_blks(RevRpo, Blocks, UsesM, BlksM, Changed) ->
 xa_air_opt_h_kind_to_fact(K) ->
     case (K =:= "fix") of
         true -> "fix";
-        false -> case (not al_null(xa_air_kind_info(K))) of
+        false -> case ((K =:= "list") orelse (not al_null(xa_air_kind_info(K)))) of
             true -> ["kind", K];
             false -> nil
         end

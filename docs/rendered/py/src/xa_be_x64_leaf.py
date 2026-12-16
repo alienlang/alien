@@ -424,13 +424,13 @@ def xa_be_x64_leaf_mins_ok_p_opts(ins, lm, win64_p):
         return (stringp(nth(1, ins)) and al_bool((nth(2, ins) in lm)))
     elif (al_num_eq(op, 7) or al_num_eq(op, 8)):
         return al_bool((nth(1, ins) in lm))
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163, 263, 279, 281])):
         return (
             xa_be_x64_leaf_reg_ok_p_win(nth(2, ins), win64_p)
             if al_truthy(xa_be_x64_leaf_reg_ok_p_win(nth(1, ins), win64_p))
             else None
         )
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 207, 141, 266])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 207, 141, 266, 280])):
         return xa_be_x64_leaf_reg_ok_p_win(nth(1, ins), win64_p)
     elif al_num_eq(op, 148):
         return (
@@ -502,6 +502,19 @@ def xa_be_x64_leaf_flags_def(ins):
     op = head(ins)
     if al_truthy(xa_be_x64_leaf_in_p(op, [10, 11, 12, 13, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 61, 69, 91, 163, 266])):
         return xa_be_x64_leaf_all_flags()
+    elif al_num_eq(op, 279):
+        if al_equal(nth(3, ins), 5):
+            return ["cf", "of"]
+        else:
+            return xa_be_x64_leaf_all_flags()
+    elif (al_num_eq(op, 280) and numberp(nth(2, ins))):
+        c = nth(2, ins)
+        if al_num_eq(c, 1):
+            return xa_be_x64_leaf_all_flags()
+        elif ((c >= 2) and (c <= 31)):
+            return ["cf", "pf", "zf", "sf"]
+        else:
+            return None
     elif al_num_eq(op, 263):
         return ["cf", "of", "sf", "af", "pf"]
     elif (al_truthy(xa_be_x64_leaf_in_p(op, [34, 35, 36])) and numberp(nth(2, ins))):
@@ -512,7 +525,7 @@ def xa_be_x64_leaf_flags_def(ins):
             return xa_be_x64_leaf_all_flags()
         else:
             return ["cf", "pf", "zf", "sf"]
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [37, 77])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [37, 77, 281])):
         return ["cf", "of"]
     elif al_truthy(xa_be_x64_leaf_in_p(op, [78, 139])):
         return ["zf"]
@@ -630,7 +643,10 @@ def xa_be_x64_leaf_flags_dead_p(xs, live, tails, seen):
         145,
         148,
         163,
-        266
+        266,
+        279,
+        280,
+        281
     ])):
         return xa_be_x64_leaf_flags_dead_p(tail(xs), xa_be_x64_leaf_minus(live, xa_be_x64_leaf_flags_def(head(xs)), None), tails, seen)
     else:
@@ -675,7 +691,7 @@ def xa_be_x64_leaf_reads_reg_p(ins, r):
         195
     ])):
         return None
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [1, 2, 14, 38, 56, 77, 79, 92, 95, 114, 135, 143, 245, 261, 281])):
         return al_equal(nth(2, ins), r)
     elif al_truthy(xa_be_x64_leaf_in_p(op, [3, 39, 136, 144])):
         return (al_equal(nth(1, ins), r) or al_equal(nth(3, ins), r))
@@ -697,9 +713,9 @@ def xa_be_x64_leaf_reads_reg_p(ins, r):
         return xa_be_x64_leaf_in_p(r, tail(tail(ins)))
     elif al_truthy(xa_be_x64_leaf_in_p(op, [57, 58, 67])):
         return (al_equal(nth(1, ins), r) or al_equal(r, 1))
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 61, 62, 137, 183, 138, 207, 141, 266, 280])):
         return al_equal(nth(1, ins), r)
-    elif al_truthy(xa_be_x64_leaf_in_p(op, [22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263])):
+    elif al_truthy(xa_be_x64_leaf_in_p(op, [22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 69, 78, 139, 163, 189, 263, 279])):
         return (al_equal(nth(1, ins), r) or al_equal(nth(2, ins), r))
     else:
         return True

@@ -1286,7 +1286,10 @@ def xa_dws_x64_dst_loc(ins):
             al_num_eq(op, 141) or
             al_num_eq(op, 145) or
             al_num_eq(op, 148) or
-            al_num_eq(op, 266)):
+            al_num_eq(op, 266) or
+            al_num_eq(op, 279) or
+            al_num_eq(op, 280) or
+            al_num_eq(op, 281)):
             return cons(sym("gpr"), a1)
         else:
             return None

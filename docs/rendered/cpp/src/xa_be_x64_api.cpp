@@ -2262,6 +2262,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{266}:
       case int64_t{271}:
       case int64_t{272}:
+      case int64_t{279}:
+      case int64_t{280}:
+      case int64_t{281}:
       {
         return (al_nth(int64_t{1}, ins) == int64_t{4});
       }
@@ -7055,7 +7058,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (op == int64_t{246}) ||
     (op == int64_t{247}) ||
     (op == int64_t{261}) ||
-    (op == int64_t{266})) {
+    (op == int64_t{266}) ||
+    (op == int64_t{279}) ||
+    (op == int64_t{280}) ||
+    (op == int64_t{281})) {
     const auto d = al_if(((op == int64_t{76}) || (op == int64_t{140}) || (op == int64_t{145})), [&]() { return al_nth(int64_t{2}, ins); }, [&]() { return al_nth(int64_t{1}, ins); });
     return (al_is_int(d) && (!(d == int64_t{4})) && (!(d == int64_t{5})));
   } else {

@@ -2256,6 +2256,7 @@ function xaBeX64R11Eff(ins, lblM) {
     case 183n:
     case 207n:
     case 266n:
+    case 280n:
     {
       if ((nth(1n, ins) === 11n)) {
         return sym("read");
@@ -2274,6 +2275,7 @@ function xaBeX64R11Eff(ins, lblM) {
     case 30n:
     case 37n:
     case 263n:
+    case 279n:
     {
       if (((nth(1n, ins) === 11n) || (nth(2n, ins) === 11n))) {
         return sym("read");
@@ -2311,6 +2313,7 @@ function xaBeX64R11Eff(ins, lblM) {
     case 69n:
     case 77n:
     case 189n:
+    case 281n:
     {
       if ((nth(2n, ins) === 11n)) {
         return sym("read");

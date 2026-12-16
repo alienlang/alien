@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -823,9 +823,12 @@ pub fn xa_air_opt_h_enrich_consumer(opstr: Val, args: Val, attrs: Val, fm: Val) 
                 al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
                 pairp(tail(args))) {
                 let rtn = (xa_air_v_op_arg1(nth(0, args))).to_string();
-                if ((rtn == "rt_b_len") || (rtn == "rt_b_at")) {
+                if ((rtn == "rt_b_len") || (rtn == "rt_b_length") || (rtn == "rt_b_at")) {
                     let f1 = xa_air_opt_h_op_facts(nth(1, args), fm);
-                    let a1 = (if al_truthy(&(xa_air_opt_h_facts_satisfy_p(f1, "string"))) { xa_air_opt_attrs_set(attrs, "k1", "string") } else { (if al_truthy(&(xa_air_opt_h_facts_satisfy_p(f1, "vec"))) { xa_air_opt_attrs_set(attrs, "k1", "vec") } else { attrs }) });
+                    let a1 = (if al_truthy(&(xa_air_opt_h_facts_satisfy_p(f1, "string"))) { xa_air_opt_attrs_set(attrs, "k1", "string") } else { (if al_truthy(&(xa_air_opt_h_facts_satisfy_p(f1, "vec"))) { xa_air_opt_attrs_set(attrs, "k1", "vec") } else { (if ((!(rtn == "rt_b_at")) &&
+                        (al_truthy(&(xa_air_opt_h_facts_satisfy_p(f1, "list"))) ||
+                            al_truthy(&(xa_air_opt_h_facts_satisfy_p(f1, "pair"))) ||
+                            al_truthy(&(xa_air_opt_h_facts_satisfy_p(f1, "nil"))))) { xa_air_opt_attrs_set(attrs, "k1", "list") } else { attrs }) }) });
                     let a2 = if ((rtn == "rt_b_at") &&
                             pairp(tail(tail(args))) &&
                             al_truthy(&(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(2, args), fm), "fix")))) {
@@ -834,6 +837,12 @@ pub fn xa_air_opt_h_enrich_consumer(opstr: Val, args: Val, attrs: Val, fm: Val) 
                         a1
                     };
                     cons(a2, None)
+                } else if ((rtn == "rt_b_map_keys") || (rtn == "rt_b_map_len")) {
+                    if al_truthy(&(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "map"))) {
+                        cons(xa_air_opt_attrs_set(attrs, "k1", "map"), None)
+                    } else {
+                        None
+                    }
                 } else if ((rtn == "rt_b_f64") || (rtn == "rt_b_f64_i64") || (rtn == "rt_b_f64_to_str")) {
                     if al_truthy(&(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "fix"))) {
                         cons(xa_air_opt_attrs_set(attrs, "k1", "fix"), None)
@@ -993,7 +1002,7 @@ pub fn xa_air_opt_h_filter_ir_facts(flist: Val, acc: Val) -> Val {
                 (head(f) == "kind") &&
                 pairp(tail(f)) &&
                 stringp(nth(1, f)) &&
-                (!((xa_air_kind_info(nth(1, f))).is_none())))) {
+                ((nth(1, f) == "list") || (!((xa_air_kind_info(nth(1, f))).is_none()))))) {
             xa_air_opt_h_filter_ir_facts(tail(flist), cons(f, acc))
         } else {
             xa_air_opt_h_filter_ir_facts(tail(flist), acc)
@@ -4399,12 +4408,16 @@ pub fn xa_air_opt_h_fn_with_literals(fn_: Val, literals: Val) -> Val {
     let mv_m = xa_air_opt_h_mv_map_of(fn_, literals);
     let pt = xa_air_opt_h_passthru_core(blocks0);
     let fr = xa_air_opt_h_facts_with_rpo_mv(head(pt), blkidx0, mv_m);
+    let bg = xa_air_opt_h_bigo_blks(nth(0, fr), blkidx0, valtbl0);
+    let bg_blks = nth(0, bg);
+    let bg_chg = nth(1, bg);
+    let valtbl1 = nth(2, bg);
     let rr0 = nth(2, fr);
-    let nbh = (nth(0, fr)).len();
-    let has_hnd = (if (nbh <= 1) { None } else { xa_air_opt_has_handler_p(nth(0, fr), 0, nbh) });
-    let gv = xa_air_opt_gvn_jt(nth(0, fr), blkidx0, rr0, true, valtbl0, has_hnd, true);
+    let nbh = bg_blks.len();
+    let has_hnd = (if (nbh <= 1) { None } else { xa_air_opt_has_handler_p(bg_blks, 0, nbh) });
+    let gv = xa_air_opt_gvn_jt(bg_blks, blkidx0, rr0, true, valtbl1, has_hnd, true);
     let pre = if al_truthy(&(nth(2, gv))) {
-        xa_air_opt_h_pre_after_jt(nth(0, gv), blkidx0, valtbl0, has_hnd)
+        xa_air_opt_h_pre_after_jt(nth(0, gv), blkidx0, valtbl1, has_hnd)
     } else {
         cons(nth(0, gv), None)
     };
@@ -4437,6 +4450,7 @@ pub fn xa_air_opt_h_fn_with_literals(fn_: Val, literals: Val) -> Val {
     };
     let dr = xa_air_opt_dce_after_prune(pr, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }));
     let rf = if (al_truthy(&(tail(pt))) ||
+            al_truthy(&(bg_chg)) ||
             al_truthy(&(nth(2, gv))) ||
             al_truthy(&(pre_chg)) ||
             al_truthy(&(tail(cr))) ||
@@ -4448,6 +4462,7 @@ pub fn xa_air_opt_h_fn_with_literals(fn_: Val, literals: Val) -> Val {
     if (pairp(rf) && al_truthy(&(nth(1, rf)))) {
         xa_air_opt_rebuild_fn_bi(fn_, nth(0, rf), nth(2, rf))
     } else if (al_truthy(&(tail(pt))) ||
+        al_truthy(&(bg_chg)) ||
         al_truthy(&(nth(1, fr))) ||
         al_truthy(&(nth(1, gv))) ||
         al_truthy(&(pre_chg)) ||
@@ -4547,5 +4562,143 @@ pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
 /// Public AIR-H module optimizer entry point with bounded inlining enabled.
 pub fn xa_air_opt_h_mod(hmod: Val) -> Val {
     xa_air_opt_h_mod_opts(hmod, None)
+}
+
+/// Substitute renamed SSA variables from `ren-m` inside flat operand list `ops` (non-recursive on `blk-ref`/`sw-arm`).
+// local
+fn xa_air_opt_h_bigo_sub_flat(ops: Val, ren_m: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        let op = head(ops);
+        let tg = xa_air_v_op_tag(op);
+        xa_air_opt_h_bigo_sub_flat(tail(ops), ren_m, cons(
+            if (al_eq(tg, sym("var")) && ren_m.contains_key(xa_air_v_op_arg1(op))) {
+                vec![sym("var"), ren_m.get(xa_air_v_op_arg1(op))]
+            } else {
+                op
+            },
+            acc
+        ))
+    }
+}
+
+/// Substitute renamed SSA variables from `ren-m` inside operand list `ops` (handling `var`, `blk-ref`, and `sw-arm`).
+// local
+fn xa_air_opt_h_bigo_sub_ops(ops: Val, ren_m: Val, acc: Val) -> Val {
+    if ops.is_none() {
+        reverse(acc)
+    } else {
+        let op = head(ops);
+        let tg = xa_air_v_op_tag(op);
+        let nop = (if (al_eq(tg, sym("var")) && ren_m.contains_key(xa_air_v_op_arg1(op))) { vec![sym("var"), ren_m.get(xa_air_v_op_arg1(op))] } else { (if al_eq(tg, sym("blk-ref")) { vec![
+            sym("blk-ref"),
+            xa_air_v_op_arg1(op),
+            xa_air_opt_h_bigo_sub_flat(xa_air_v_op_arg2(op), ren_m, None)
+        ] } else { (if al_eq(tg, sym("sw-arm")) { {
+            let br = nth(2, op);
+            let nbr = if al_eq(xa_air_v_op_tag(br), sym("blk-ref")) {
+                vec![
+                    sym("blk-ref"),
+                    xa_air_v_op_arg1(br),
+                    xa_air_opt_h_bigo_sub_flat(xa_air_v_op_arg2(br), ren_m, None)
+                ]
+            } else {
+                br
+            };
+            vec![sym("sw-arm"), nth(1, op), nbr]
+        } } else { op }) }) });
+        xa_air_opt_h_bigo_sub_ops(tail(ops), ren_m, cons(nop, acc))
+    }
+}
+
+/// Substitute renamed SSA variables inside `"len-of"` fact entries of `fs`.
+// local
+fn xa_air_opt_h_bigo_sub_facts(fs: Val, ren_m: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fs);
+        xa_air_opt_h_bigo_sub_facts(tail(fs), ren_m, cons(
+            if (pairp(f) &&
+                    pairp(tail(f)) &&
+                    stringp(nth(1, f)) &&
+                    (head(f) == "len-of") &&
+                    ren_m.contains_key(nth(1, f))) {
+                vec!["len-of", ren_m.get(nth(1, f))]
+            } else {
+                f
+            },
+            acc
+        ))
+    }
+}
+
+/// Apply `ren-m` substitutions across parameter facts `ps`.
+// local
+fn xa_air_opt_h_bigo_sub_params(ps: Val, ren_m: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        let pfs = xa_air_v_param_facts(p);
+        xa_air_opt_h_bigo_sub_params(tail(ps), ren_m, cons(
+            if pfs.is_none() {
+                p
+            } else {
+                vec![xa_air_v_param_name(p), xa_air_v_param_type(p), xa_air_opt_h_bigo_sub_facts(pfs, ren_m, None)]
+            },
+            acc
+        ))
+    }
+}
+
+/// Apply `ren-m` substitutions across instruction vector `insts[i..n)`.
+// local
+fn xa_air_opt_h_bigo_sub_insts(insts: Vec<Val>, i: i64, n: i64, ren_m: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let args = xa_air_inst_args(ins);
+        let fs = xa_air_inst_facts(ins);
+        let nargs = xa_air_opt_h_bigo_sub_ops(args, ren_m, None);
+        let nfs = (if fs.is_none() { fs } else { xa_air_opt_h_bigo_sub_facts(fs, ren_m, None) });
+        xa_air_opt_h_bigo_sub_insts(insts, al_wrap((i + 1)), n, ren_m, cons(
+            xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                nargs,
+                nfs,
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            ),
+            acc
+        ))
+    }
+}
+
+/// Apply `ren-m` substitutions across all blocks `[b..nb)` when any `len(map-keys)` or `len(xs)` call was collapsed.
+pub fn xa_air_opt_h_bigo_sub_blks(blocks: Vec<Val>, b: i64, nb: i64, ren_m: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let iv = xa_air_blk_insts(blk);
+        let tm = xa_air_blk_term(blk);
+        let nps = xa_air_opt_h_bigo_sub_params(xa_air_blk_params(blk), ren_m, None);
+        let niv = xa_air_opt_h_bigo_sub_insts(iv, 0, iv.len(), ren_m, None);
+        let ntm = if tm.is_none() {
+            tm
+        } else {
+            xa_air_mk_term(
+                xa_air_term_op(tm),
+                xa_air_opt_h_bigo_sub_ops(xa_air_term_args(tm), ren_m, None),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            )
+        };
+        xa_air_opt_h_bigo_sub_blks(blocks, al_wrap((b + 1)), nb, ren_m, cons(xa_air_mk_blk(b, xa_air_blk_name(blk), nps, niv, ntm, xa_air_blk_attrs(blk)), acc))
+    }
 }
 

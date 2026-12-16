@@ -3437,6 +3437,7 @@ template <typename V = AlVal>
         }
       }
       case int64_t{77}:
+      case int64_t{281}:
       {
         if ((alen == int64_t{4}) &&
           xav_reg_ok_p(al_nth(int64_t{1}, ins)) &&
@@ -3445,6 +3446,34 @@ template <typename V = AlVal>
           return nullptr;
         } else {
           return al_cat(fn_name, "@", al_str(idx), ": invalid imul-rri operand");
+        }
+      }
+      case int64_t{279}:
+      {
+        if ((alen == int64_t{4}) &&
+          xav_reg_ok_p(al_nth(int64_t{1}, ins)) &&
+          xav_reg_ok_p(al_nth(int64_t{2}, ins)) &&
+          al_truthy(fixnump(al_nth(int64_t{3}, ins))) &&
+          (al_nth(int64_t{3}, ins) >= int64_t{0}) &&
+          (al_nth(int64_t{3}, ins) <= int64_t{5})) {
+          return nullptr;
+        } else {
+          return al_cat(fn_name, "@", al_str(idx), ": invalid alu32-rr operand in op 279");
+        }
+      }
+      case int64_t{280}:
+      {
+        if ((alen == int64_t{4}) &&
+          xav_reg_ok_p(al_nth(int64_t{1}, ins)) &&
+          al_truthy(fixnump(al_nth(int64_t{2}, ins))) &&
+          (al_nth(int64_t{2}, ins) >= int64_t{1}) &&
+          (al_nth(int64_t{2}, ins) <= int64_t{31}) &&
+          al_truthy(fixnump(al_nth(int64_t{3}, ins))) &&
+          (al_nth(int64_t{3}, ins) >= int64_t{0}) &&
+          (al_nth(int64_t{3}, ins) <= int64_t{2})) {
+          return nullptr;
+        } else {
+          return al_cat(fn_name, "@", al_str(idx), ": invalid sh32-ri operand in op 280");
         }
       }
       case int64_t{108}:

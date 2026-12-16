@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 227 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -228,10 +228,10 @@ function xaOpIdStr(op, tbl) {
   }
 }
 
-/** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs. */
+/** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/alu32/ascii/align/SSE add) to dense integer opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdA(op) {
-  return xaOpIdStr(op, "|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|");
+  return xaOpIdStr(op, "|add-ri:11|add32-ri:266|add-rr:23|alu32-rr:279|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|");
 }
 
 /** Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs. */
@@ -266,7 +266,7 @@ function xaOpIdP(op) {
 /** Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdS(op) {
-  return xaOpIdStr(op, "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|");
+  return xaOpIdStr(op, "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|sh32-ri:280|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|");
 }
 
 /** Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs. */
@@ -337,7 +337,11 @@ function xaOpId(op) {
       }
       case 105n:
       {
-        return xaOpIdStr(op, "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|");
+        if (al_equal(op, "imul-rri32")) {
+          return 281n;
+        } else {
+          return xaOpIdStr(op, "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|");
+        }
       }
       case 106n:
       {
@@ -2153,6 +2157,9 @@ function xaPeepFwdDst(x) {
     case 247n:
     case 261n:
     case 266n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return nth(1n, x);
     }
@@ -2492,6 +2499,9 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 266n:
     case 271n:
     case 272n:
+    case 279n:
+    case 280n:
+    case 281n:
     {
       return al_bool((nth(1n, ins) === reg));
     }
@@ -2533,6 +2543,9 @@ function xaPeepEflagsSafeNextP(ins) {
       case 59n:
       case 163n:
       case 266n:
+      case 279n:
+      case 280n:
+      case 281n:
       {
         return true;
       }
@@ -3680,6 +3693,8 @@ function xaGcdRegpos(op) {
     case 139n:
     case 163n:
     case 263n:
+    case 279n:
+    case 281n:
     {
       return [1n, 2n];
     }
@@ -3728,6 +3743,7 @@ function xaGcdRegpos(op) {
     case 266n:
     case 271n:
     case 272n:
+    case 280n:
     {
       return [1n];
     }
@@ -4290,6 +4306,7 @@ function xaGcdFwd(xs, i, gen, kill, evs, st) {
       case 138n:
       case 207n:
       case 266n:
+      case 280n:
       {
         if ((al_eq(head(tail(ins)), 5n) || (!(al_vec_ref(st, 5n) === null)))) {
           return xaGcdFwdGen(xs, i, gen, kill, evs, st);
@@ -4315,6 +4332,8 @@ function xaGcdFwd(xs, i, gen, kill, evs, st) {
       case 139n:
       case 163n:
       case 263n:
+      case 279n:
+      case 281n:
       {
         if ((al_eq(head(tail(ins)), 5n) ||
           al_eq(head(tail(tail(ins))), 5n) ||
@@ -6045,6 +6064,8 @@ function xaGasInst(ins) {
     return xaGasInstLow(op, ins);
   } else if ((op < 120n)) {
     return xaGasInstMid(op, ins);
+  } else if (((op >= 279n) && (op <= 281n))) {
+    return xaGasAlu32(op, ins);
   } else if ((((op >= 249n) && (op <= 260n)) ||
     (op === 264n) ||
     (op === 265n) ||
@@ -6314,6 +6335,200 @@ function xaEncAdd32riRaw(dst, imm, acc) {
     return cons(xaPk2U32(129n, mrm, xaChkI32(imm, "add32-ri")), acc);
   } else {
     return cons(xaPk3U32(65n, 129n, mrm, xaChkI32(imm, "add32-ri")), acc);
+  }
+}
+
+/**
+ * Size, raw x86-64 encoding, and Intel-syntax GAS rendering for 32-bit zero-extending ALU opcodes 279..281:
+ *   279 (alu32-rr d s k): 0=add 1=sub 2=or 3=and 4=xor 5=imul (32-bit r32, r32)
+ *   280 (sh32-ri d imm k): 0=shl 1=shr 2=sar (32-bit r32, imm in 1..31)
+ *   281 (imul-rri32 d s imm32): 3-operand 32-bit imul r32, r32, imm8/imm32
+ */
+/** @param {bigint} op @returns {bigint} */
+function xaAlu32Size(op, ins) {
+  const d = nth(1n, ins);
+  const s = nth(2n, ins);
+  if ((op === 279n)) {
+    return al_wrap((((nth(3n, ins) === 5n) ? 3n : 2n) + (((d >= 8n) || (s >= 8n)) ? 1n : 0n)));
+  } else if ((op === 280n)) {
+    return al_wrap((((s === 1n) ? 2n : 3n) + xaRegHi(d)));
+  } else {
+    return al_wrap(((al_truthy(xaI8Fits(nth(3n, ins))) ? 3n : 6n) + (((d >= 8n) || (s >= 8n)) ? 1n : 0n)));
+  }
+}
+
+/** Encode x86-64 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`). */
+/** @param {bigint} op */
+function xaEncAlu32Raw(op, ins, acc) {
+  const d = xaChkReg16(nth(1n, ins), "alu32");
+  if ((op === 279n)) {
+    const s = xaChkReg16(nth(2n, ins), "alu32-rr");
+    const k = nth(3n, ins);
+    if ((!(numberp(k) && (!f64p(k)) && (k >= 0n) && (k <= 5n)))) {
+      throw new Error(("alu32-rr: invalid kind " + al_str(k)));
+    } else if ((k === 5n)) {
+      const rex = xaRex(0n, xaRegHi(d), 0n, xaRegHi(s));
+      const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+      if ((rex === 64n)) {
+        return cons(xaPk3(15n, 175n, mrm), acc);
+      } else {
+        return cons(xaPk4(rex, 15n, 175n, mrm), acc);
+      }
+    } else {
+      const opc = (() => {
+        switch (k) {
+          case 0n:
+          {
+            return 1n;
+          }
+          case 1n:
+          {
+            return 41n;
+          }
+          case 2n:
+          {
+            return 9n;
+          }
+          case 3n:
+          {
+            return 33n;
+          }
+          default:
+          {
+            return 49n;
+          }
+        }
+      })();
+      const rex = xaRex(0n, xaRegHi(s), 0n, xaRegHi(d));
+      const mrm = xaModrm(3n, xaRegLo(s), xaRegLo(d));
+      if ((rex === 64n)) {
+        return cons(xaPk2(opc, mrm), acc);
+      } else {
+        return cons(xaPk3(rex, opc, mrm), acc);
+      }
+    }
+  } else if ((op === 280n)) {
+    const imm = nth(2n, ins);
+    const k = nth(3n, ins);
+    if ((!(numberp(imm) &&
+      (!f64p(imm)) &&
+      (imm >= 1n) &&
+      (imm <= 31n) &&
+      numberp(k) &&
+      (!f64p(k)) &&
+      (k >= 0n) &&
+      (k <= 2n)))) {
+      throw new Error(("sh32-ri: invalid shift/kind " + al_str(imm) + "/" + al_str(k)));
+    } else {
+      const ext = (() => {
+        switch (k) {
+          case 0n:
+          {
+            return 4n;
+          }
+          case 1n:
+          {
+            return 5n;
+          }
+          default:
+          {
+            return 7n;
+          }
+        }
+      })();
+      const hi = xaRegHi(d);
+      const mrm = xaModrm(3n, ext, xaRegLo(d));
+      if ((imm === 1n)) {
+        if ((hi === 0n)) {
+          return cons(xaPk2(209n, mrm), acc);
+        } else {
+          return cons(xaPk3(65n, 209n, mrm), acc);
+        }
+      } else if ((hi === 0n)) {
+        return cons(xaPk3(193n, mrm, imm), acc);
+      } else {
+        return cons(xaPk4(65n, 193n, mrm, imm), acc);
+      }
+    }
+  } else {
+    const s = xaChkReg16(nth(2n, ins), "imul-rri32");
+    const imm = xaChkI32(nth(3n, ins), "imul-rri32");
+    const rex = xaRex(0n, xaRegHi(d), 0n, xaRegHi(s));
+    const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+    if (al_truthy(xaI8Fits(imm))) {
+      if ((rex === 64n)) {
+        return cons(xaPk3(107n, mrm, imm), acc);
+      } else {
+        return cons(xaPk4(rex, 107n, mrm, imm), acc);
+      }
+    } else if ((rex === 64n)) {
+      return cons(xaPk2U32(105n, mrm, imm), acc);
+    } else {
+      return cons(xaPk3U32(rex, 105n, mrm, imm), acc);
+    }
+  }
+}
+
+/** Render GAS Intel-syntax assembly for 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`). */
+/** @param {bigint} op @returns {string} */
+function xaGasAlu32(op, ins) {
+  const dn = xaReg32Name(nth(1n, ins));
+  if ((op === 279n)) {
+    return xaCat5((() => {
+      switch (nth(3n, ins)) {
+        case 0n:
+        {
+          return "  add ";
+        }
+        case 1n:
+        {
+          return "  sub ";
+        }
+        case 2n:
+        {
+          return "  or ";
+        }
+        case 3n:
+        {
+          return "  and ";
+        }
+        case 4n:
+        {
+          return "  xor ";
+        }
+        case 5n:
+        {
+          return "  imul ";
+        }
+        default:
+        {
+          throw new Error(("alu32-rr: invalid kind " + al_str(nth(3n, ins))));
+        }
+      }
+    })(), dn, ", ", xaReg32Name(nth(2n, ins)), "\n");
+  } else if ((op === 280n)) {
+    return xaCat5((() => {
+      switch (nth(3n, ins)) {
+        case 0n:
+        {
+          return "  shl ";
+        }
+        case 1n:
+        {
+          return "  shr ";
+        }
+        case 2n:
+        {
+          return "  sar ";
+        }
+        default:
+        {
+          throw new Error(("sh32-ri: invalid kind " + al_str(nth(3n, ins))));
+        }
+      }
+    })(), dn, ", ", al_str(nth(2n, ins)), "\n");
+  } else {
+    return xaCat5("  imul ", dn, ", ", xaCat3(xaReg32Name(nth(2n, ins)), ", ", al_str(nth(3n, ins))), "\n");
   }
 }
 

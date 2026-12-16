@@ -2,12 +2,12 @@
 ;;; Section 13: Level B Constant-Time Taint Verifier (post-RA x86-64 MIR) & CT Driver
 ;;; ============================================================================
 ;;; Machine state (vec regs flags slots loc): regs maps 0..15 (rax..r15) and 16..31 (xmm0..15) to abstract values
-;;; (xct-mk); flags is (vec s src) where src describes the last flag writer precisely enough to decide some
-;;; conditions; slots maps stack offsets (relative to the function's entry rsp) to abstract values; loc is the
-;;; block-local identity map (register -> dynamic value number, "h<vn>" -> vn of the value it is (shl x 3) of,
-;;; "sv<off>" -> (off . vn) for an active aligned 8-byte private stack slot holding a pure public scalar), cleared at
-;;; every label so identities never cross a loop back-edge. The region store, violations and call summaries live
-;;; in the shared context map (Section 12).
+;;; (xct-mk); flags is (vec s src x k fu) where s is any-flag secret taint, src/x/k record compare/decision facts,
+;;; and fu packs 6-bit SDM definedness (bits 0..5) plus 4-bit per-flag taint ft (bits 6..9: CF/ZF/OF/SF+PF);
+;;; slots maps stack offsets (relative to the function's entry rsp) to abstract values; loc is the block-local
+;;; identity map (register -> dynamic value number, "h<vn>" -> vn of the value it is (shl x 3) of, "sv<off>" ->
+;;; (off . vn) for an active aligned 8-byte private stack slot holding a pure public scalar), cleared at every label
+;;; so identities never cross a loop back-edge. The region store, violations and call summaries live in context.
 
 ;; Register accessor (an absent register is fail-closed top).
 (def xcb-reg (st (r i64))
@@ -99,17 +99,17 @@
 (def xcb-set-sh3 (st vn orig)
   (if (or (null vn) (null orig)) st (vec (at st 0) (at st 1) (at st 2) (put (at st 3) (cat "h" (str vn)) orig))))
 
-;; Flags accessor: (vec s src).
+;; Flags accessor: 5-element vector (vec s src x k fu) with bits 0..5 SDM definedness and bits 6..9 per-flag taint.
 (def xcb-flags (st) (at st 1))
 
-;; Replace the flags (the optional third flags element records (vn-of-left . right-non-negative) for compares).
-(def xcb-set-flags (st s src) (vec (at st 0) (vec s src nil) (at st 2) (at st 3)))
+;; Replace flags (slot 3 = compare right-operand `k`, slot 4 = 6-bit SDM definedness + 4-bit per-flag taint `ft`).
+(def xcb-set-flags (st s src) (vec (at st 0) (vec s src nil nil (if s 960 0)) (at st 2) (at st 3)))
 
 ;; Replace the flags, recording compare operand facts x.
-(def xcb-set-flags-x (st s src x) (vec (at st 0) (vec s src x) (at st 2) (at st 3)))
+(def xcb-set-flags-x (st s src x) (vec (at st 0) (vec s src x nil (if s 960 0)) (at st 2) (at st 3)))
 
 ;; Replace the flags, recording compare operand facts x and the right operand's known value k (see `xcb-small-k`).
-(def xcb-set-flags-xk (st s src x k) (vec (at st 0) (vec s src x k) (at st 2) (at st 3)))
+(def xcb-set-flags-xk (st s src x k) (vec (at st 0) (vec s src x k (if s 960 0)) (at st 2) (at st 3)))
 
 ;; Known right operand value recorded by the last compare, or nil.
 (def xcb-flags-k (fl) (if (fx> (len fl) 3) (at fl 3) nil))
@@ -234,7 +234,8 @@
               (regs (xcb-join-map (at a 0) (at b 0)))
               (sp (let ((v (get regs spk))) (if (null v) nil (xct-so v)))))
          (vec regs
-              (vec (or (at fa 0) (at fb 0)) (if (equal (at fa 1) (at fb 1)) (at fa 1) nil) nil)
+              (let ((w (xcb-fu-join (xcb-flags-fu fa) (xcb-flags-fu fb))))
+                (vec (not (fx= (fxshr w 6) 0)) (if (equal (at fa 1) (at fb 1)) (at fa 1) nil) nil nil w))
               (if (null sp) (map) (xcb-join-map (at a 2) (at b 2)))
               (map))))))
 
@@ -246,7 +247,7 @@
 
 ;; Canonical string of a state.
 (def xcb-ser (st) -> str
-  (if (null st) "_" (cat (xcb-ser-map (at st 0)) "|" (str (at (at st 1) 0)) (str (at (at st 1) 1)) "|" (xcb-ser-map (at st 2)))))
+  (if (null st) "_" (cat (xcb-ser-map (at st 0)) "|" (str (at (at st 1) 0)) (str (at (at st 1) 1)) ":" (str (xcb-flags-fu (at st 1))) "|" (xcb-ser-map (at st 2)))))
 
 ;; Location string for violation messages.
 (def xcb-where ((c xai-cfg-map) (idx i64)) -> str
@@ -283,10 +284,8 @@
          (t -1)))
       ((equal k "zf")
        (cond ((equal cc "e") (nth 1 src)) ((equal cc "ne") (fx- 1 (nth 1 src))) (t -1)))
-      ((equal k "no-ovf")
-       (cond ((equal cc "o") 0) ((equal cc "no") 1) (t -1)))
       ((equal k "vals") (xcb-decide-vals cc (nth 1 src) (nth 2 src)))
-      (t -1))))
+      (t (xcb-decide-ext k cc src)))))
 
 ;; Decide cc for cmp x, y over small non-negative integers (signed and unsigned orders agree, no overflow).
 (def xcb-decide-vals ((cc str) (x i64) (y i64)) -> i64
@@ -745,17 +744,9 @@
                         (t (xcb-set-flags st2 (xct-s a) (xcb-arith-src r))))
                 0 nil)))))
 
-;; Variable shifts by cl: a secret count is a sink; enforces exact arity and GPR 0..15.
+;; Variable shifts by cl: a secret count is a sink; enforces exact arity, GPR 0..15, and exact known `cl & 63` transfer.
 (def xcb-step-shift-cl ((c xai-cfg-map) st ins (idx i64))
-  (if (not (and (fx= (xav-list-len ins) 2) (xav-reg-ok-p (nth 1 ins))))
-    (values (xct-viol c (cat (xcb-where c idx) ": invalid register in variable shift (fail closed)")) st 3 nil)
-    (let* ((d (nth 1 ins))
-           (a (xcb-reg st d))
-           (cnt (xcb-reg st 1))
-           (c1 (if (xct-s cnt) (xct-viol c (cat (xcb-where c idx) ": secret variable shift count in cl")) c))
-           (r0 (xct-data (list a cnt)))
-           (r (if (and (fx= (nth 0 ins) 67) (xct-fx a)) (put r0 4 t) r0)))
-      (values c1 (xcb-set-flags (xcb-set st d r) (or (at (xcb-flags st) 0) (xct-s r)) nil) 0 nil))))
+  (xcb-step-shift-cl-impl c st ins idx))
 
 ;; cmp/test (rr and ri): flags only; enforces exact arity and x86-64 register/imm32 encodability.
 (def xcb-step-cmp ((c xai-cfg-map) st ins (idx i64))
@@ -794,7 +785,7 @@
   (let* ((op (nth 0 ins))
          (al (xav-list-len ins))
          (fl (xcb-flags st))
-         (fs (at fl 0)))
+         (fs (xcb-flag-use-taint fl op ins)))
     (cond
       ((or (fx= op 29) (fx= op 30))
        (if (not (and (fx= al 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins))))
@@ -1005,18 +996,19 @@
                  (nm (cond ((fx= op 65) "div") ((fx= op 66) "idiv") (t "div-r32")))
                  (c1 (if (xct-s r) (xct-viol c (cat (xcb-where c idx) ": secret operand to variable-latency " nm)) c)))
             (values c1 (xcb-set-flags (xcb-set (xcb-set st 0 r) 2 r) (or (at (xcb-flags st) 0) (xct-s r)) nil) 0 nil)))))
-      ((fx= op 77)
+      ((or (fx= op 77) (fx= op 281))
        (let ((d (nth 1 ins))
              (s (nth 2 ins))
              (imm (nth 3 ins)))
          (if (or (not (fx= al 4)) (not (xav-reg-ok-p d)) (not (xav-reg-ok-p s)) (not (xav-i32-ok-p imm)))
            (values (xct-viol c (cat (xcb-where c idx) ": imul-rri operand out of x86-64 i32 range (fail closed)")) st 3 nil)
            (let* ((a (xcb-reg st s))
-                  (no-ovf (and (xct-fx a) (fx>= imm 0) (fx<= imm 8)))
-                  (res (if (fx= imm 8) (xct-shl-k a 3) (xct-mul a (xct-const imm)))))
+                  (no-ovf (and (fx= op 77) (xct-fx a) (fx>= imm 0) (fx<= imm 8)))
+                  (res0 (if (and (fx= op 77) (fx= imm 8)) (xct-shl-k a 3) (xct-mul a (xct-const imm))))
+                  (res (if (fx= op 281) (xct-and res0 (xct-const 4294967295)) res0)))
              (values c (xcb-set-flags (xcb-set st d res)
                                       (or (at (xcb-flags st) 0) (xct-s a))
-                                      (cond (no-ovf (list "no-ovf")) ((not (xct-s a)) (list "pub-o")) (t nil)))
+                                      (if no-ovf (list "no-ovf") nil))
                      0 nil)))))
       ((or (fx= op 69) (fx= op 78) (fx= op 189) (fx= op 139))
        (if (not (and (fx= al 3) (xav-reg-ok-p (nth 1 ins)) (xav-reg-ok-p (nth 2 ins))))
@@ -1813,7 +1805,7 @@
              (st-live (xcb-kill-below-sp st sp))
              (cpfx (cat "al:" lbl "@"))
              (cregs0 (xcb-regs-drop-di-pfx (del (del (xcb-rebase (at st 0) neg-off nil) "lr-reg") "lr-slot") cpfx))
-             (cst (vec (put (put cregs0 spk (xct-mk nil 0 0 nil nil nil 0)) "sbfree" (xcb-sbfree0)) (vec t nil nil) (map) (map)))
+             (cst (vec (put (put cregs0 spk (xct-mk nil 0 0 nil nil nil 0)) "sbfree" (xcb-sbfree0)) (vec t nil nil nil 960) (map) (map)))
              (cmod (if (equal (get c "arch") "a64")
                      nil
                      (let ((m (get c "spmod")))
@@ -1827,7 +1819,7 @@
                    (regs (put (if tail-p back (put back spk (xcb-reg st spk))) "sbfree" (get-or (at st 0) "sbfree" (xcb-sbfree0))))
                    (fr (xcb-sbfree-ids ex))
                    (loc0 (xcb-call-loc0 c2 st lbl tail-p idx ex-diz cpfx)))
-              (values c2 (xcb-after-call c2 (xcb-sbfree-add (vec regs (vec t nil nil) (xcb-dangle-map (at st-live 2) fr) loc0) fr))))))))))
+              (values c2 (xcb-after-call c2 (xcb-sbfree-add (vec regs (vec t nil nil nil 960) (xcb-dangle-map (at st-live 2) fr) loc0) fr))))))))))
 
 ;; Caller slots after a module call: when `unkwr`, `unkst`, or `unkstk` is sticky, join active caller slots with
 ;; unknown bits (secret when `unkst`/`unkstk`, `"unk"` region when `unkptr`); restore AArch64 LR only if not `unkwr`/`unkst`.
@@ -1955,8 +1947,8 @@
            (local (xcb-local-tgt-p c tgt))
            (sel (and local (xct-declass-p c (get c "fnname")) (xcb-pure-tail-p c (get (get c "lmap") tgt) 0) (xcb-pure-tail-p c (fx+ idx 1) 0)))
            (cc (xcb-cc (nth 1 ins)))
-           (pub-o (and (pairp (at fl 1)) (equal (car (at fl 1)) "pub-o") (or (equal cc "o") (equal cc "no"))))
-           (c1 (if (and (fx< dec 0) (at fl 0) (not pub-o) (not sel))
+           (fs (xcb-flag-taint fl cc))
+           (c1 (if (and (fx< dec 0) fs (not sel))
                  (xct-viol c (cat (xcb-where c idx) ": jcc " (str (nth 1 ins)) " on secret RFLAGS (secret branch)"))
                  c)))
       (xcb-jcc-out c c1 (xcb-edge-states st (xcb-sp st) cc fl) ins idx dec tgt local))))
@@ -2135,19 +2127,21 @@
 
 ;; Dispatch one MIR instruction: (values c st ctl tgt) with ctl 0 fallthrough, 1 conditional edge to tgt plus
 ;; fallthrough, 2 jump to tgt, 3 stop. Unmodeled opcodes fail closed.
-(def xcb-step ((c xai-cfg-map) st ins (idx i64))
+(def xcb-step-x64 ((c xai-cfg-map) st ins (idx i64))
   (let ((op (if (fx>= (xav-list-len ins) 1) (car ins) nil)))
     (cond
       ((not (fixnump op)) (values (xct-viol c (cat (xcb-where c idx) ": malformed or non-numeric MIR opcode")) st 3 nil))
       ((fx= op 0) (values c st 0 nil))
       ((and (or (fx= op 11) (fx= op 12) (fx= op 31)) (equal (nth 1 ins) 4)) (xcb-step-rsp c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 11 12 23 24 25 26 27 31 32 33 37 266)) (xcb-step-alu c st ins idx))
+      ((or (fx= op 279) (fx= op 280)) (xcb-step-alu32 c st ins idx))
       ((or (fx= op 34) (fx= op 35) (fx= op 36)) (xcb-step-shift-k c st ins idx))
       ((or (fx= op 57) (fx= op 58) (fx= op 67)) (xcb-step-shift-cl c st ins idx))
-      ((or (fx= op 10) (fx= op 22) (fx= op 13) (fx= op 28) (fx= op 263)) (xcb-step-cmp c st ins idx))
+      ((or (fx= op 10) (fx= op 22) (fx= op 13) (fx= op 28)) (xcb-step-cmp c st ins idx))
+      ((fx= op 263) (xcb-step-bt c st ins idx))
       ((or (fx= op 29) (fx= op 30) (fx= op 76) (fx= op 140)) (xcb-step-flag-use c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 1 4 14 56 141 145 148 163)) (xcb-step-mov c st ins idx))
-      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 238 69 77 78 189 137 138 207 139)) (xcb-step-unary c st ins idx))
+      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 238 69 77 78 189 137 138 207 139 281)) (xcb-step-unary c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                        (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 210 211 245 246 247 248 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171 261))
        (xcb-step-mem c st ins idx))
@@ -2475,7 +2469,8 @@
                  (xcb-avx2-all-clear-p c0 st-pub pub-clear 30)
                  (xcb-avx2-all-fail-p c0 st-sec (list (list 270 8 1 2 1) (list 270 8 2 1 0)) 50 0 "floating-point MIR opcode 270")
                  (xcb-avx2-all-fail-p c0 st-lo (list (list 270 8 3 2 31)) 52 0 "floating-point MIR opcode 270")
-                 (xcb-avx2-all-fail-p c0 st-pub bad-ops 60 3 "invalid x86-64 SIMD operand"))))))))
+                 (xcb-avx2-all-fail-p c0 st-pub bad-ops 60 3 "invalid x86-64 SIMD operand")
+                 (xcb-alu32-selftest-ok-p))))))))
 
 ;; Direct unit checks for l.tag (unaligned secret pointer + invalid immediate 0/7/arity) and l.fix.word without tag0.
 (def- xcb-unop-selftest-ok-p () -> bool
@@ -2569,7 +2564,7 @@
          (fpr (list 16 17 18 19 20 21 22 23))
          (regs2 (xcb-bind-typed-args regs argr fpr ps avs)))
     (vec (put (put (put (put regs2 12 (xct-hp-entry-av)) 4 (xct-mk nil 0 0 nil nil nil 0)) "tcself" (xca-tc-av)) "sbfree" (xcb-sbfree0))
-         (vec t nil nil) (map) (map))))
+         (vec t nil nil nil 960) (map) (map))))
 
 ;; Seed public upper 128-bit lanes "yh0".."yh15" for ymm0..ymm15 in the x86-64 entry register map.
 (def xcb-entry-yh-loop ((k i64) (m xct-amap)) -> xct-amap

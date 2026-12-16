@@ -17,27 +17,63 @@
 ;; asks for it (xav-ubnd-step-inst), and the closure CFI words when bit 33 does (xav-amir-cfi-words, computed from the
 ;; demoted kinds; otherwise the CFI slots of `st` carry over); `sw` packs the GPR read (bits 0..15) and write (bits
 ;; 16..31) masks of `ins`; when its bit 34 is clear, `st` itself if every slot is unchanged.
+;; Join two slot-18 EFLAGS/cl words across a CFG merge: MAY-undef bits 0..4 union, MUST ZF_DEF bit 5 intersects,
+;; and known-cl class bits 6..7 survive only when equal on both incoming edges.
+(def xav-amir-fu-join ((a i64) (b i64)) -> i64
+  (fxor (fxor (fxand (fxor a b) 31) (fxand (fxand a b) 32))
+        (if (fx= (fxand a 192) (fxand b 192)) (fxand a 192) 0)))
+
+;; Step slot-18 EFLAGS/cl word `fu0`: bits 0..3=CF/ZF/OF/SF-PF MAY-undef, 4=bt-rr hint, 5=ZF MUST-defined bit,
+;; bits 6..7=known `cl & 63` class (0=unk, 1=0, 2=1, 3=>1); `tzcnt` (189) joins BMI1 `tzcnt` and pre-BMI1 `bsf`
+;; (so CF stays MAY-undef on baseline x86-64 without a verified BMI1 guarantee).
+(def- xav-amir-step-fu ((ins list) (fu0 i64) (sw i64)) -> i64
+  (let* ((op (car ins))
+         (fu (fxand fu0 63))
+         (cl0 (fxand (fxshr fu0 6) 3)))
+    (if (or (fx= op 9) (fx= op 59))
+      0
+      (let ((fl1 (cond
+                   ((fx= op 263) (if (not (fx= (fxand fu 32) 0)) 60 30))
+                   ((or (fx= op 78) (fx= op 139) (fx= op 189)) 45)
+                   ((or (fx= op 37) (fx= op 63) (fx= op 64) (fx= op 77) (fx= op 281) (and (fx= op 279) (equal (xav-i3 ins) 5))) 10)
+                   ((or (fx= op 65) (fx= op 66) (fx= op 238)) 15)
+                   ((fx= op 280) (if (equal (xav-i2 ins) 1) 32 36))
+                   ((and (fx>= op 34) (fx<= op 36))
+                    (let ((sc (fxand (xav-i2 ins) 63))) (cond ((fx= sc 0) fu) ((fx= sc 1) 32) (t 36))))
+                   ((or (fx= op 57) (fx= op 58) (fx= op 67))
+                    (case cl0 (1 fu) (2 32) (3 36) (else (fxor (fxand fu 47) 4))))
+                   ((or (fx= op 137) (fx= op 183))
+                    (let ((sc (fxand (xav-i2 ins) (if (fx= op 137) 31 63))))
+                      (cond ((fx= sc 0) fu) ((fx= sc 1) (fxand fu 42)) (t (fxor (fxand fu 42) 4)))))
+                   ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 33))
+                        (fx= op 61) (fx= op 69) (fx= op 72) (fx= op 74) (fx= op 91) (fx= op 163) (fx= op 190)
+                        (fx= op 235) (fx= op 236) (fx= op 266) (fx= op 279))
+                    32)
+                   (t fu)))
+            (cl1 (cond
+                   ((and (fx= op 4) (equal (xav-i1 ins) 1) (fixnump (xav-i2 ins)))
+                    (let ((k (fxand (xav-i2 ins) 63))) (cond ((fx= k 0) 1) ((fx= k 1) 2) (t 3))))
+                   ((and (or (fx= op 24) (fx= op 27) (fx= op 163)
+                             (and (fx= op 279) (or (equal (xav-i3 ins) 1) (equal (xav-i3 ins) 4))))
+                         (equal (xav-i1 ins) 1) (equal (xav-i2 ins) 1))
+                    1)
+                   ((not (fx= (fxand sw 131072) 0)) 0)
+                   (t cl0))))
+        (fxor fl1 (fxshl cl1 6))))))
+
 (def xav-amir-mk-stf ((ins list) prev-ins (st xai-amir-st) (sw i64) (l2b xai-str-int-map) (code-lbls xai-str-set)
                       (rsp i64) (nslots i64) (flags i64) (amask i64) (r12b i64) (vk i64) (rslots xai-rslots-map) soffs
                       (aux i64) (nfx i64) (fpm xai-fp-map) (ubnds xai-int-int-map) (um i64) (cd i64)) -> xai-amir-st
-  (let* ((op-f (car ins))
-         ;; Track `bt-rr` (op 263) CF-only flag state in `cd` bit 57 (`144115188075855872`): set by op 263, cleared by
-         ;; any complete RFLAGS writer (`10..13`, `22..33`, `9`, `59`, `61`, `69`, `91`, `163`).
-         (cd (cond
-               ((fx= op-f 263) (fxor cd 144115188075855872))
-               ((or (and (fx>= op-f 10) (fx<= op-f 13)) (and (fx>= op-f 22) (fx<= op-f 33))
-                    (fx= op-f 9) (fx= op-f 59) (fx= op-f 61) (fx= op-f 69) (fx= op-f 91) (fx= op-f 163) (fx= op-f 266))
-                (fxand cd (fxxor 144115188075855872 -1)))
-               (t cd)))
+  (let* ((fu (xav-amir-step-fu ins (at st 18) sw))
          (m (if (xav-fpm-bare-p fpm) 0 (fxor (get-or fpm 36 0) (get-or fpm 37 0)))))
     (if (and (fx= m 0) (fx= (fxand sw 12884901888) 0))
       (if (and (fx= (fxand sw 17179869184) 0) (fx= aux (at st 8)) (fx= vk (at st 5)) (fx= rsp (at st 0))
-               (fx= flags (at st 2)) (eq fpm (at st 10)) (eq rslots (at st 6)) (fx= cd (at st 13))
+               (fx= flags (at st 2)) (eq fpm (at st 10)) (eq rslots (at st 6)) (fx= cd (at st 13)) (fx= fu (at st 18))
                (fx= amask (at st 3)) (fx= r12b (at st 4)) (fx= nfx (at st 9)) (fx= nslots (at st 1))
                (eq soffs (at st 7)) (eq ubnds (at st 11)) (fx= um (at st 12)))
         st
         (vec rsp nslots flags amask r12b vk rslots soffs aux nfx fpm ubnds um cd
-             (at st 14) (at st 15) (at st 16) (at st 17)))
+             (at st 14) (at st 15) (at st 16) (at st 17) fu))
       (let* ((keep (fxand (fxxor m 65535) 65535))
              (vk1 (if (fx= m 0) vk (xav-vk-clobber-mask-loop vk m 0)))
              (aux1 (if (fx= m 0)
@@ -51,11 +87,11 @@
                               (xav-amir-cfi-words ins prev-ins st sw (fxand (fxshr aux1 16) 65535) vk1 l2b code-lbls))
             (if (and (fx= (fxand sw 17179869184) 0) (fx= aux1 (at st 8)) (fx= vk1 (at st 5)) (fx= a (at st 14))
                      (fx= b (at st 15)) (fx= rsp (at st 0)) (fx= flags (at st 2)) (eq fpm (at st 10))
-                     (eq rslots (at st 6)) (eq cm (at st 16)) (fx= cd1 (at st 13)) (fx= amask (at st 3))
+                     (eq rslots (at st 6)) (eq cm (at st 16)) (fx= cd1 (at st 13)) (fx= fu (at st 18)) (fx= amask (at st 3))
                      (fx= r12b (at st 4)) (fx= nfx1 (at st 9)) (fx= nslots (at st 1)) (eq soffs (at st 7))
                      (eq ub1 (at st 11)) (fx= um1 (at st 12)) (fx= ce (at st 17)))
               st
-              (vec rsp nslots flags amask r12b vk1 rslots soffs aux1 nfx1 fpm ub1 um1 cd1 a b cm ce))))))))
+              (vec rsp nslots flags amask r12b vk1 rslots soffs aux1 nfx1 fpm ub1 um1 cd1 a b cm ce fu))))))))
 
 ;; xav-amir-mk-stf over the stage fields of a state `nst` (a stage that kept `st` or built `nst` with xav-amir-mk-st),
 ;; reusing `st` when nothing changed.
@@ -137,11 +173,28 @@
 ;; post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 ;; and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
 (def xav-amir-step-inst ((ins list) prev-ins (prev-vk i64) (prev-aux i64) (prev-nfx i64) (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (is-jtbl-last bool) (l2b xai-str-int-map) (rt-tbls any) (code-lbls xai-str-set) (need i64))
-  (if (and (not (fx= (fxand (at st 13) 144115188075855872) 0))
-           (let ((op0 (car ins))) (or (fx= op0 5) (fx= op0 6) (fx= op0 76) (fx= op0 140)))
-           (let ((cc0 (xav-i1 ins))) (not (or (equal cc0 "b") (equal cc0 "ae")))))
-    (values nil st (cat fn-name "@" (str idx) ": condition code '" (str (xav-i1 ins)) "' reads non-CF flag after bt-rr (op 263)"))
-  (let* ((op (car ins))
+  (cond
+    ((and (not (fx= (fxand (at st 18) 1) 0)) (let ((op0 (car ins))) (or (fx= op0 29) (fx= op0 30))))
+     (values nil st
+       (cat fn-name "@" (str idx) ": opcode " (if (fx= (car ins) 29) "adc" "sbb") " reads undefined CF after partial flag writer")))
+    ((and (not (fx= (fxand (at st 18) 15) 0))
+          (let ((op0 (car ins))) (or (fx= op0 5) (fx= op0 6) (fx= op0 76) (fx= op0 140)))
+          (let* ((cc0 (xav-i1 ins)) (fu (fxand (at st 18) 15))
+                 (m (cond
+                      ((or (equal cc0 "b") (equal cc0 "ae")) 1)
+                      ((or (equal cc0 "e") (equal cc0 "ne")) 2)
+                      ((or (equal cc0 "be") (equal cc0 "a")) 3)
+                      ((or (equal cc0 "o") (equal cc0 "no")) 4)
+                      ((or (equal cc0 "l") (equal cc0 "ge")) 12)
+                      ((or (equal cc0 "le") (equal cc0 "g")) 14)
+                      (t 8))))
+            (not (fx= (fxand fu m) 0))))
+     (values nil st
+       (if (not (fx= (fxand (at st 18) 16) 0))
+         (cat fn-name "@" (str idx) ": condition code '" (str (xav-i1 ins)) "' reads non-CF flag after bt-rr (op 263)")
+         (cat fn-name "@" (str idx) ": condition code '" (str (xav-i1 ins)) "' reads undefined flag after partial flag writer"))))
+    (t
+     (let* ((op (car ins))
          (rsp (at st 0))
          (nslots (at st 1))
          (flags (at st 2))
@@ -241,7 +294,7 @@
              (values nil st (cat fn-name "@" (str idx) ": saved frame link escapes into an XMM register")))
             (t (xav-amir-step-regs ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc is-jtbl-last l2b rt-tbls code-lbls
                  rmask wmask (fxor mkind (fxor (fxshl base 4) (fxor (fxshl width 10) (if is-uncounted-cs-save 65536 0))))
-                 disp be sw)))))))))
+                 disp be sw))))))))))
 
 ;; Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
 (def- xav-amir-step-regs-err ((ins list) prev-ins (st xai-amir-st) (l2b xai-str-int-map) (mkind i64) (base i64)
@@ -1654,9 +1707,9 @@
        ;; Fast path: labels, nop/align, flag-only cmp/test, and local jcc/jmp outside GC prologue leave `st`, `lrip`,
        ;; and `catch-edges` unchanged; a cmp/test of r12 or r13 in a mir-nhr function steps (xav-amir-nhr-flag-read-p).
        (if (and (not (xav-flag-pm (at st 2) 512))
-                (fx= (fxand (at st 13) 144115188075855872) 0)
+                (fx= (fxand (at st 18) 15) 0)
                 (or (fx= op 0) (fx= op 75) (fx= op 191) (fx= op 267)
-                    (and (or (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28))
+                    (and (fx= (fxand (at st 18) 63) 32) (or (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28))
                          (not (xav-amir-nhr-flag-read-p ins op rt-tbls fn-name)))
                     (and (or (fx= op 5) (fx= op 6)) (has l2b (xav-lbl-key (xav-i2 ins))))
                     (and (or (fx= op 7) (fx= op 8)) (has l2b (xav-lbl-key (xav-i1 ins))))))
@@ -2414,8 +2467,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 278)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..278): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 281)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..281): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1521,7 +1521,11 @@ fn xcb_leaf_written_gprs(insts: Val, a64_p: bool, w: XctAmap) -> Val {
                 (op == 35) ||
                 (op == 36) ||
                 (op == 148) ||
-                (op == 163)) &&
+                (op == 163) ||
+                (op == 266) ||
+                (op == 279) ||
+                (op == 280) ||
+                (op == 281)) &&
             numberp(nth(1, ins))) {
             xcb_leaf_written_gprs(tail(insts), None, map_put(w, nth(1, ins), true))
         } else {
@@ -3398,5 +3402,728 @@ pub fn xcb_rt_ext_call(c: XaiCfgMap, st: Val, name: String, idx: i64, a64_p: boo
         let st2 = xcb_clobber(xcb_clobber(xcb_drop_tc_words(st), 4039, 0, 0), 65535, 16, 0);
         (c2, xcb_drop_sv(xcb_kill_below_sp(xcb_set_flags(xcb_set(st2, 0, r), true, None), xcb_sp(st2))))
     }
+}
+
+/// Extract 10-bit Level B flag status word from slot 4 of `fl` (bits 0..5 = SDM definedness `fu`,
+/// bits 6..9 = 4-bit per-flag secret taint `ft` for CF/ZF/OF/SF+PF); defaults to `(if (at fl 0) 960 0)`.
+pub fn xcb_flags_fu(fl: Val) -> i64 {
+    if (vecp(fl) && (fl.len() > 4) && al_truthy(&(fixnump(al_at(fl, 4))))) {
+        al_at(fl, 4)
+    } else if al_truthy(&(al_at(fl, 0))) {
+        960
+    } else {
+        0
+    }
+}
+
+/// 4-bit EFLAGS read mask for canonical x86-64 condition code `cc` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF).
+// local
+fn xcb_cc_mask(cc: String) -> i64 {
+    if ((cc == "b") || (cc == "ae")) {
+        1
+    } else if ((cc == "e") || (cc == "ne")) {
+        2
+    } else if ((cc == "be") || (cc == "a")) {
+        3
+    } else if ((cc == "o") || (cc == "no")) {
+        4
+    } else if ((cc == "l") || (cc == "ge")) {
+        12
+    } else if ((cc == "le") || (cc == "g")) {
+        14
+    } else {
+        8
+    }
+}
+
+/// Join two 10-bit Level B flag status words (bits 0..4 MAY-undef union, bit 5 MUST ZF_DEF intersects,
+/// bits 6..9 MAY-secret per-flag taint union).
+pub fn xcb_fu_join(a: i64, b: i64) -> i64 {
+    (((a | b) & 991) | ((a & b) & 32))
+}
+
+/// Low 6 bits (`cl & 63`) of `v` when all 6 low bits are statically known, else `-1` (survives `xct-join` of 1 and 65).
+pub fn xcb_cl_known(v: Val) -> i64 {
+    if (((xct_kz(v) | xct_ko(v)) & 63) == 63) {
+        (xct_ko(v) & 63)
+    } else {
+        -1
+    }
+}
+
+/// Per-condition-code secret taint of Level B flags vector `fl` from bits 6..9 (`ft`) of slot 4.
+pub fn xcb_flag_taint(fl: Val, cc: String) -> bool {
+    (!(((xcb_flags_fu(fl) >> 6) & xcb_cc_mask(cc)) == 0))
+}
+
+/// Extended flag-source decisions for `"no-ovf"` (CF=OF=0 on non-overflowing `imul-rri`) and `"bt"` (known CF bit).
+pub fn xcb_decide_ext(k: String, cc: String, src: Val) -> i64 {
+    if (k == "no-ovf") {
+        if ((cc == "o") || (cc == "b")) {
+            0
+        } else if ((cc == "no") || (cc == "ae")) {
+            1
+        } else {
+            -1
+        }
+    } else if ((k == "bt") && (nth(1, src) >= 0)) {
+        if (cc == "b") {
+            nth(1, src)
+        } else if (cc == "ae") {
+            al_wrap((1 - nth(1, src)))
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+}
+
+/// Effective flag taint for `adc`/`sbb` (29/30) and `cmovcc`/`setcc` (76/140) from per-flag bits 6..9 (`ft`).
+pub fn xcb_flag_use_taint(fl: Val, op: i64, ins: Val) -> bool {
+    if ((op == 29) || (op == 30)) {
+        (!(((xcb_flags_fu(fl) >> 6) & 1) == 0))
+    } else if (((op == 76) || (op == 140)) && (xav_list_len(ins) >= 2) && stringp(nth(1, ins))) {
+        xcb_flag_taint(fl, xcb_cc(nth(1, ins)))
+    } else {
+        al_at(fl, 0)
+    }
+}
+
+/// Level B CT transfer for `bt r64, r64` (263): records optional known CF bit `(r2 & 63)` of `r1`; conservative
+/// per-flag CF/ZF taint and OF/SF/PF definedness are stepped by `xcb-step-ft` and `xcb-step-fu`.
+pub fn xcb_step_bt(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    if (!((xav_list_len(ins) == 3) &&
+        al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
+        al_truthy(&(xav_reg_ok_p(nth(2, ins)))))) {
+        (xct_viol(c, concat(xcb_where(c, idx), ": invalid register in bt (fail closed)")), st, 3, None)
+    } else {
+        let a = xcb_reg(st, nth(1, ins));
+        let b = xcb_reg(st, nth(2, ins));
+        let cf_s = al_or(xct_s(a), || xct_s(b));
+        let bi = (if al_truthy(&(cf_s)) { -1 } else { xcb_cl_known(b) });
+        let cf_v = (if (al_truthy(&(cf_s)) || (bi < 0)) { -1 } else { (if (bi < 16) { (if (!(((xct_ko(a) >> (bi & 63)) & 1) == 0)) { 1 } else { (if (!(((xct_kz(a) >> (bi & 63)) & 1) == 0)) { 0 } else { -1 }) }) } else { (if al_truthy(&(xct_hz(a))) { 0 } else { -1 }) }) });
+        (c, xcb_set_flags(
+            st,
+            (if al_truthy(&(cf_s)) { cf_s } else { al_at(xcb_flags(st), 0) }),
+            (if (cf_v >= 0) { vec!["bt", cf_v] } else { None })
+        ), 0, None)
+    }
+}
+
+/// Level B CT transfer for variable shifts by `cl` (57/58/67) using statically known low-6-bit count `cl & 63`
+/// (0 = no-op, 1..63 = constant shift; conservative per-flag taint and OF definedness step in `xcb-step-ft`/`fu`).
+pub fn xcb_step_shift_cl_impl(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    if (!((xav_list_len(ins) == 2) && al_truthy(&(xav_reg_ok_p(nth(1, ins)))))) {
+        (xct_viol(c, concat(xcb_where(c, idx), ": invalid register in variable shift (fail closed)")), st, 3, None)
+    } else {
+        let op = nth(0, ins);
+        let d = nth(1, ins);
+        let a = xcb_reg(st, d);
+        let cnt = xcb_reg(st, 1);
+        let c1 = if al_truthy(&(xct_s(cnt))) {
+            xct_viol(c, concat(xcb_where(c, idx), ": secret variable shift count in cl"))
+        } else {
+            c
+        };
+        let sc = (if al_truthy(&(xct_s(cnt))) { -1 } else { xcb_cl_known(cnt) });
+        if (sc == 0) {
+            (c1, st, 0, None)
+        } else if (sc > 0) {
+            let r = (if (op == 57) { xct_shl_k(a, sc) } else { (if (op == 58) { xct_shr_k(a, sc, None) } else { xct_shr_k(a, sc, true) }) });
+            let st1 = xcb_set(st, d, r);
+            (c1, xcb_set_flags(st1, xct_s(a), (if (sc == 1) { xcb_arith_src(r) } else { None })), 0, None)
+        } else {
+            let r0 = xct_data(vec![a, cnt]);
+            let r = (if ((op == 67) && al_truthy(&(xct_fx(a)))) { map_put(r0, 4, true) } else { r0 });
+            (c1, xcb_set_flags(xcb_set(st, d, r), al_or(al_at(xcb_flags(st), 0), || xct_s(r)), None), 0, None)
+        }
+    }
+}
+
+/// Step conservative 6-bit SDM EFLAGS definedness word `fu` (MAY-undef bits 0..4, MUST ZF_DEF bit 5) across modeled
+/// x86-64 MIR instructions (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf`, leaving CF MAY-undef on baseline x86-64;
+/// hardware-entropy opcodes 235/236 remain intentionally fail-closed in Level B CT).
+// local
+fn xcb_step_fu(ins: Val, st: Val, fu: i64) -> i64 {
+    let op = (if (pairp(ins) && al_truthy(&(fixnump(head(ins))))) { head(ins) } else { -1 });
+    if ((op == 9) || (op == 59)) {
+        0
+    } else if (op == 263) {
+        if (!((fu & 32) == 0)) {
+            60
+        } else {
+            30
+        }
+    } else if ((op == 78) || (op == 139) || (op == 189)) {
+        45
+    } else if ((op == 37) ||
+        (op == 63) ||
+        (op == 64) ||
+        (op == 77) ||
+        (op == 281) ||
+        ((op == 279) && (xav_list_len(ins) >= 4) && (nth(3, ins) == 5))) {
+        10
+    } else if ((op == 65) || (op == 66) || (op == 238)) {
+        15
+    } else if ((op == 280) && (xav_list_len(ins) >= 3)) {
+        if (nth(2, ins) == 1) {
+            32
+        } else {
+            36
+        }
+    } else if ((op >= 34) && (op <= 36) && (xav_list_len(ins) >= 3) && al_truthy(&(fixnump(nth(2, ins))))) {
+        let sc = (nth(2, ins) & 63);
+        if (sc == 0) {
+            fu
+        } else if (sc == 1) {
+            32
+        } else {
+            36
+        }
+    } else if ((op == 57) || (op == 58) || (op == 67)) {
+        let cnt = xcb_reg(st, 1);
+        let sc = (if al_truthy(&(xct_s(cnt))) { -1 } else { xcb_cl_known(cnt) });
+        if (sc == 0) {
+            fu
+        } else if (sc == 1) {
+            32
+        } else if (sc > 1) {
+            36
+        } else {
+            ((fu & 47) | 4)
+        }
+    } else if ((op == 137) && (xav_list_len(ins) >= 3) && al_truthy(&(fixnump(nth(2, ins))))) {
+        let sc = (nth(2, ins) & 31);
+        if (sc == 0) {
+            fu
+        } else if (sc == 1) {
+            (fu & 42)
+        } else {
+            ((fu & 42) | 4)
+        }
+    } else if (((op >= 10) && (op <= 13)) ||
+        ((op >= 22) && (op <= 33)) ||
+        (op == 61) ||
+        (op == 69) ||
+        (op == 91) ||
+        (op == 163) ||
+        (op == 190) ||
+        (op == 266) ||
+        (op == 279)) {
+        32
+    } else {
+        fu
+    }
+}
+
+/// Step conservative 4-bit MAY-secret per-flag taint `ft` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF) across modeled x86-64
+/// instruction `ins` (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf` so CF preserves incoming taint and taints on secret src).
+// local
+fn xcb_step_ft(ins: Val, st: Val, st1: Val, ft0: i64) -> i64 {
+    let op = (if (pairp(ins) && al_truthy(&(fixnump(head(ins))))) { head(ins) } else { -1 });
+    if ((op == 9) || (op == 59)) {
+        if al_truthy(&(al_at(xcb_flags(st1), 0))) {
+            15
+        } else {
+            0
+        }
+    } else if (op == 263) {
+        (if (al_truthy(&(xct_s(xcb_reg(st, nth(1, ins))))) || al_truthy(&(xct_s(xcb_reg(st, nth(2, ins)))))) {
+            1
+        } else {
+            0
+        } | (ft0 & 14))
+    } else if ((op == 78) || (op == 139)) {
+        ((if al_truthy(&(xct_s(xcb_reg(st, nth(2, ins))))) { 2 } else { 0 }) | (ft0 & 13))
+    } else if (op == 189) {
+        ((if al_truthy(&(xct_s(xcb_reg(st, nth(2, ins))))) { 3 } else { 0 }) | (ft0 & 13))
+    } else if ((op == 37) || ((op == 279) && (xav_list_len(ins) >= 4) && (nth(3, ins) == 5))) {
+        (if (al_truthy(&(xct_s(xcb_reg(st, nth(1, ins))))) || al_truthy(&(xct_s(xcb_reg(st, nth(2, ins)))))) {
+            5
+        } else {
+            0
+        } | (ft0 & 10))
+    } else if ((op == 63) || (op == 64)) {
+        (if (al_truthy(&(xct_s(xcb_reg(st, 0)))) || al_truthy(&(xct_s(xcb_reg(st, nth(1, ins)))))) {
+            5
+        } else {
+            0
+        } | (ft0 & 10))
+    } else if (op == 77) {
+        let a = xcb_reg(st, nth(2, ins));
+        let imm = nth(3, ins);
+        let no_ovf = (if al_truthy(&(xct_fx(a))) { ((imm >= 0) && (imm <= 8)) } else { None });
+        ((if ((!al_truthy(&(no_ovf))) && al_truthy(&(xct_s(a)))) { 5 } else { 0 }) | (ft0 & 10))
+    } else if (op == 281) {
+        ((if al_truthy(&(xct_s(xcb_reg(st, nth(2, ins))))) { 5 } else { 0 }) | (ft0 & 10))
+    } else if ((op == 65) || (op == 66) || (op == 238)) {
+        (ft0 | if (al_truthy(&(xct_s(xcb_reg(st, 0)))) ||
+                al_truthy(&(xct_s(xcb_reg(st, 2)))) ||
+                al_truthy(&(xct_s(xcb_reg(st, nth(1, ins)))))) {
+            15
+        } else {
+            0
+        })
+    } else if ((op == 280) && (xav_list_len(ins) >= 3)) {
+        let s = xct_s(xcb_reg(st, nth(1, ins)));
+        if (nth(2, ins) == 1) {
+            if al_truthy(&(s)) {
+                15
+            } else {
+                0
+            }
+        } else {
+            ((if al_truthy(&(s)) { 11 } else { 0 }) | (ft0 & 4))
+        }
+    } else if ((op >= 34) && (op <= 36) && (xav_list_len(ins) >= 3) && al_truthy(&(fixnump(nth(2, ins))))) {
+        let sc = (nth(2, ins) & 63);
+        let s = xct_s(xcb_reg(st, nth(1, ins)));
+        if (sc == 0) {
+            ft0
+        } else if (sc == 1) {
+            if al_truthy(&(s)) {
+                15
+            } else {
+                0
+            }
+        } else {
+            ((if al_truthy(&(s)) { 11 } else { 0 }) | (ft0 & 4))
+        }
+    } else if ((op == 57) || (op == 58) || (op == 67)) {
+        let cnt = xcb_reg(st, 1);
+        let s = xct_s(xcb_reg(st, nth(1, ins)));
+        let sc = (if al_truthy(&(xct_s(cnt))) { -1 } else { xcb_cl_known(cnt) });
+        if (sc == 0) {
+            ft0
+        } else if (sc == 1) {
+            if al_truthy(&(s)) {
+                15
+            } else {
+                0
+            }
+        } else if (sc > 1) {
+            ((if al_truthy(&(s)) { 11 } else { 0 }) | (ft0 & 4))
+        } else {
+            (ft0 | (if (al_truthy(&(s)) || al_truthy(&(xct_s(cnt)))) { 15 } else { 0 }))
+        }
+    } else if ((op == 137) && (xav_list_len(ins) >= 3) && al_truthy(&(fixnump(nth(2, ins))))) {
+        let sc = (nth(2, ins) & 31);
+        let s = xct_s(xcb_reg(st, nth(1, ins)));
+        if (sc == 0) {
+            ft0
+        } else if (sc == 1) {
+            ((if al_truthy(&(s)) { 5 } else { 0 }) | (ft0 & 10))
+        } else {
+            ((if al_truthy(&(s)) { 1 } else { 0 }) | (ft0 & 14))
+        }
+    } else if (((op >= 10) && (op <= 13)) ||
+        ((op >= 22) && (op <= 33)) ||
+        (op == 61) ||
+        (op == 69) ||
+        (op == 91) ||
+        (op == 163) ||
+        (op == 190) ||
+        (op == 266) ||
+        (op == 279)) {
+        if al_truthy(&(al_at(xcb_flags(st1), 0))) {
+            15
+        } else {
+            0
+        }
+    } else {
+        ft0
+    }
+}
+
+/// Return `c` with a Level B violation if `ins` reads any flag marked undefined in pre-state `fu`.
+// local
+fn xcb_check_fu_read(c: XaiCfgMap, fu: i64, ins: Val, idx: i64) -> XaiCfgMap {
+    let op = (if (pairp(ins) && al_truthy(&(fixnump(head(ins))))) { head(ins) } else { -1 });
+    let u = (fu & 15);
+    if (u == 0) {
+        c
+    } else if (((op == 29) || (op == 30)) && (!((u & 1) == 0))) {
+        xct_viol(
+            c,
+            concat(xcb_where(c, idx), ": opcode ", (if (op == 29) { "adc" } else { "sbb" }), " reads undefined CF after partial flag writer")
+        )
+    } else if (((op == 5) || (op == 6) || (op == 76) || (op == 140)) &&
+        (xav_list_len(ins) >= 2) &&
+        stringp(nth(1, ins))) {
+        if (!((u & xcb_cc_mask(xcb_cc(nth(1, ins)))) == 0)) {
+            xct_viol(
+                c,
+                concat(xcb_where(c, idx), ": condition code '", (nth(1, ins)).to_string(), "' reads undefined flag after partial flag writer")
+            )
+        } else {
+            c
+        }
+    } else {
+        c
+    }
+}
+
+/// Store updated 10-bit flag status word `w` (`fu` | `ft<<6`) into slot 4 of `st`'s flags vector and sync slot 0 `s`.
+// local
+fn xcb_with_fu(st: Val, w: i64) -> Val {
+    let fl = al_at(st, 1);
+    let s = (!((w >> 6) == 0));
+    if ((fl.len() > 4) && (al_at(fl, 0) == s) && (al_at(fl, 4) == w)) {
+        st
+    } else {
+        vec![
+            al_at(st, 0),
+            vec![s, al_at(fl, 1), al_at(fl, 2), xcb_flags_k(fl), w],
+            al_at(st, 2),
+            al_at(st, 3)
+        ]
+    }
+}
+
+/// Level B x86-64 step wrapper enforcing conservative EFLAGS MAY-undefined and MAY-secret per-flag tracking (with a MUST ZF_DEF witness).
+pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    let w0 = xcb_flags_fu(xcb_flags(st));
+    let fu0 = (w0 & 63);
+    let ft0 = (w0 >> 6);
+    let (c1, st1, ctl, tgt) = xcb_step_x64(c, st, ins, idx);
+    (xcb_check_fu_read(c1, fu0, ins, idx), if (ctl == 3) {
+        st1
+    } else {
+        xcb_with_fu(st1, (xcb_step_fu(ins, st, fu0) | al_wrap((xcb_step_ft(ins, st, st1, ft0) << 6))))
+    }, ctl, tgt)
+}
+
+/// Level B CT transfer for 32-bit zero-extending ALU/shift opcodes 279 (`alu32-rr`) and 280 (`sh32-ri`, with true
+/// 32-bit bit-31 sign-extension semantics for `sarl` `k=2` so `uub` never under-approximates sign-extended results).
+pub fn xcb_step_alu32(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
+    let op = head(ins);
+    let al = xav_list_len(ins);
+    if (op == 279) {
+        if (!((al == 4) &&
+            al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
+            al_truthy(&(xav_reg_ok_p(nth(2, ins)))) &&
+            al_truthy(&(fixnump(nth(3, ins)))) &&
+            (nth(3, ins) >= 0) &&
+            (nth(3, ins) <= 5))) {
+            (xct_viol(c, concat(xcb_where(c, idx), ": invalid alu32-rr operand (fail closed)")), st, 3, None)
+        } else {
+            let d = nth(1, ins);
+            let s = nth(2, ins);
+            let k = nth(3, ins);
+            let m32 = xct_const(4294967295);
+            let a = xct_and(xcb_reg(st, d), m32);
+            let b = xct_and(xcb_reg(st, s), m32);
+            let op64 = {
+                match k {
+                    0 => {
+                        23
+                    }
+                    1 => {
+                        24
+                    }
+                    2 => {
+                        25
+                    }
+                    3 => {
+                        26
+                    }
+                    4 => {
+                        27
+                    }
+                    _ => {
+                        37
+                    }
+                }
+            };
+            if ((d == s) && ((k == 1) || (k == 4))) {
+                (c, xcb_set_flags(xcb_set_vn(st, d, xct_const(0), xcb_fresh(idx)), None, vec!["eq"]), 0, None)
+            } else {
+                let (r0, _src) = xcb_alu(op64, a, b, None);
+                let pub_op = ((!al_truthy(&(xct_s(a)))) && (!al_truthy(&(xct_s(b)))));
+                let fs = if (k == 5) {
+                    al_or(al_at(xcb_flags(st), 0), || (!al_truthy(&(pub_op))))
+                } else {
+                    (!al_truthy(&(pub_op)))
+                };
+                (c, xcb_set_flags(xcb_set_vn(st, d, xct_and(r0, m32), xcb_fresh(idx)), fs, None), 0, None)
+            }
+        }
+    } else if (!((al == 4) &&
+        al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
+        al_truthy(&(fixnump(nth(2, ins)))) &&
+        (nth(2, ins) >= 1) &&
+        (nth(2, ins) <= 31) &&
+        al_truthy(&(fixnump(nth(3, ins)))) &&
+        (nth(3, ins) >= 0) &&
+        (nth(3, ins) <= 2))) {
+        (xct_viol(c, concat(xcb_where(c, idx), ": invalid sh32-ri operand (fail closed)")), st, 3, None)
+    } else {
+        let d = nth(1, ins);
+        let imm = nth(2, ins);
+        let k = nth(3, ins);
+        let m32 = xct_const(4294967295);
+        let a = xcb_reg(st, d);
+        let a32 = xct_and(a, m32);
+        let r = (if (k == 0) { xct_and(xct_shl_k(a32, imm), m32) } else { (if (k == 1) { xct_and(xct_shr_k(a32, imm, None), m32) } else { {
+            let ua = if (al_truthy(&(xct_nn(a32))) && al_truthy(&(xct_scalar_p(a32)))) {
+                xct_uub_of(a32)
+            } else {
+                None
+            };
+            if (al_truthy(&(xct_hz(a))) || (numberp(ua) && (ua <= 2147483648))) {
+                xct_and(xct_shr_k(a32, imm, None), m32)
+            } else {
+                xct_with_nn(
+                    xct_mk(
+                        xct_s(a),
+                        (if (imm < 16) { (xct_kz(a) >> (imm & 63)) } else { 0 }),
+                        (if (imm < 16) { (xct_ko(a) >> (imm & 63)) } else { 0 }),
+                        None,
+                        true,
+                        xct_mem_rs(a),
+                        None
+                    )
+                )
+            }
+        } }) });
+        (c, xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), xct_s(a), None), 0, None)
+    }
+}
+
+/// Direct CT unit checks for opcode 280 `sarl`, Level B undefined-OF rejection vs defined-ZF acceptance after `sh32-ri 2`,
+/// opcode 279/281 public CF/OF after secret flags, and opcode 279 distinct-source `vn` + `r0 == 0` conditional `diz` preservation.
+pub fn xcb_alu32_selftest_ok_p() -> bool {
+    let c0 = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(xcb_arch_ctx(xct_new_ctx(None), "x64"), "check", true), "fn", "xfn_a32"), "fnname", "xfn_a32"), "iv", vec![]), "lmap", map_put(HashMap::new(), ".L1", 10)), "mfns", HashMap::new()), "states", HashMap::new()), "leq", HashMap::new());
+    let st0 = xcb_entry_state(None, None);
+    let st_sec = xcb_set(xcb_set(st0, 0, xct_const(100)), 1, xct_mk(true, 0, 0, None, None, None, None));
+    let st_src = xcb_set_vn(xcb_set(st0, 0, xct_const(5)), 1, xct_const(-5), 77);
+    let st_diz0 = xcb_set_vn(st0, 0, xct_mk(None, 0, 0, None, None, None, None), 88);
+    let st_diz = vec![
+        map_put(al_at(st_diz0, 0), "diz", map_put(HashMap::new(), "slot0", true)),
+        al_at(st_diz0, 1),
+        al_at(st_diz0, 2),
+        al_at(st_diz0, 3)
+    ];
+    let st_sf = xcb_set_flags(xcb_set(xcb_set(st0, 0, xct_const(42)), 1, xct_const(7)), true, None);
+    let (c1, s1, _f1, _t1) = xcb_step(c0, st0, vec![4, 0, 2147483648], 0);
+    let (c2, s2, _f2, _t2) = xcb_step(c1, s1, vec![280, 0, 15, 2], 1);
+    let (c3, s3, _f3, _t3) = xcb_step(c0, st0, vec![4, 0, 1000], 2);
+    let (c4, s4, _f4, _t4) = xcb_step(c3, s3, vec![280, 0, 2, 2], 3);
+    let (c5, s5, _f5, _t5) = xcb_step(c0, st_sec, vec![280, 1, 3, 1], 4);
+    let (c6, s6, _f6, _t6) = xcb_step(c0, st_sec, vec![279, 0, 1, 0], 5);
+    let (c7, s7, _f7, _t7) = xcb_step(c0, st_src, vec![279, 0, 1, 0], 6);
+    let (c8, s8, _f8, _t8) = xcb_step(c0, st_diz, vec![279, 1, 0, 0], 7);
+    let (c9, s9, _f9, _t9) = xcb_step(c0, st_sf, vec![280, 0, 2, 0], 8);
+    let (c9o, _s9o, _f9o, _t9o) = xcb_step(c9, s9, vec![5, "o", ".L1"], 9);
+    let (c9e, _s9e, _f9e, _t9e) = xcb_step(c9, s9, vec![5, "e", ".L1"], 9);
+    let (c10, s10, _f10, _t10) = xcb_step(c0, st_sf, vec![279, 0, 1, 5], 10);
+    let (c10b, _s10b, _f10b, _t10b) = xcb_step(c10, s10, vec![5, "b", ".L1"], 11);
+    let (c11, s11, _f11, _t11) = xcb_step(c0, st_sf, vec![281, 0, 1, 3], 12);
+    let (c11b, _s11b, _f11b, _t11b) = xcb_step(c11, s11, vec![5, "b", ".L1"], 13);
+    let vneg = xcb_reg(s2, 0);
+    let vpos = xcb_reg(s4, 0);
+    let vs1 = xcb_reg(s5, 1);
+    let vd279 = xcb_reg(s6, 0);
+    let vs279 = xcb_reg(s7, 1);
+    let vd279p = xcb_reg(s7, 0);
+    if c2.get("viol").is_none() {
+        if c4.get("viol").is_none() {
+            if c5.get("viol").is_none() {
+                if c6.get("viol").is_none() {
+                    if c7.get("viol").is_none() {
+                        if c8.get("viol").is_none() {
+                            if pairp(c9o.get("viol")) {
+                                if c9e.get("viol").is_none() {
+                                    if c10b.get("viol").is_none() {
+                                        if c11b.get("viol").is_none() {
+                                            if al_truthy(&(xct_nn(vneg))) {
+                                                if al_truthy(&(xct_fx(vneg))) {
+                                                    if (xct_uub_of(vneg).is_none() || (xct_uub_of(vneg) > 4294901760)) {
+                                                        if al_truthy(&(xct_nn(vpos))) {
+                                                            if numberp(xct_uub_of(vpos)) {
+                                                                if (xct_uub_of(vpos) <= 251) {
+                                                                    if al_truthy(&(xct_s(vs1))) {
+                                                                        if al_truthy(&(al_at(xcb_flags(s5), 0))) {
+                                                                            if al_truthy(&(xct_s(vd279))) {
+                                                                                if al_truthy(&(al_at(xcb_flags(s6), 0))) {
+                                                                                    if (!al_truthy(&(xct_nn(vs279)))) {
+                                                                                        if (vs279 == xcb_reg(st_src, 1)) {
+                                                                                            if (xcb_vn(s7, 1) == 77) {
+                                                                                                if (xcb_vn(s8, 0) == 88) {
+                                                                                                    if (xcb_diz(s8) == xcb_diz(st_diz)) {
+                                                                                                        if (!(al_truthy(&(xcb_flag_taint(xcb_flags(s9), "e"))))) {
+                                                                                                            if al_truthy(&(xcb_flag_taint(xcb_flags(s9), "o"))) {
+                                                                                                                if al_truthy(&(xct_nn(vd279p))) {
+                                                                                                                    (if al_truthy(&(xct_fx(vd279p))) { xcb_bt_cl_selftest_ok_p(c0, st0, st_sf) } else { None })
+                                                                                                                } else {
+                                                                                                                    None
+                                                                                                                }
+                                                                                                            } else {
+                                                                                                                None
+                                                                                                            }
+                                                                                                        } else {
+                                                                                                            None
+                                                                                                        }
+                                                                                                    } else {
+                                                                                                        None
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    None
+                                                                                                }
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Direct CT unit checks for `bt` (263), CL shifts (0/1/1|65/unknown), `sh32; ror32 1`, mixed shift/imul join,
+/// `imul-rri` `no-ovf` / `imul-rr` (37) public CF, and 64-bit `shl ri` (34) defined ZF vs undefined OF parity.
+// local
+fn xcb_bt_cl_selftest_ok_p(c0: XaiCfgMap, st0: Val, st_sf: Val) -> bool {
+    let sec = xct_mk(true, 0, 0, None, None, None, None);
+    let st_sec_f = xcb_with_fu(xcb_set(xcb_set(st_sf, 0, xct_const(2)), 1, xct_const(1)), 992);
+    let st_pub_f = xcb_with_fu(xcb_set_flags(xcb_set(xcb_set(st0, 0, sec), 1, xct_const(1)), None, None), 32);
+    let st_cl0 = xcb_with_fu(xcb_set_flags(xcb_set(xcb_set(st0, 0, sec), 1, xct_const(0)), None, None), 32);
+    let st_cl1 = xcb_set(xcb_set(st_sf, 0, xct_const(8)), 1, xct_const(1));
+    let st_cl65 = xcb_set(xcb_set(st_sf, 0, xct_const(8)), 1, xct_const(65));
+    let st_cljoin = xcb_join(st_cl1, st_cl65, 4);
+    let (cb1, sb1, _fb1, _tb1) = xcb_step(c0, st_sec_f, vec![263, 0, 1], 0);
+    let (cb1e, _s1e, _f1e, _t1e) = xcb_step(cb1, sb1, vec![5, "e", ".L1"], 1);
+    let (cb1b, _s1b, _f1b, _t1b) = xcb_step(cb1, sb1, vec![5, "b", ".L1"], 1);
+    let (cb2, sb2, _fb2, _tb2) = xcb_step(c0, st_pub_f, vec![263, 0, 1], 2);
+    let (cb2e, _s2e, _f2e, _t2e) = xcb_step(cb2, sb2, vec![5, "e", ".L1"], 3);
+    let (cb2b, _s2b, _f2b, _t2b) = xcb_step(cb2, sb2, vec![5, "b", ".L1"], 3);
+    let (cc0, sc0, _fc0, _tc0) = xcb_step(c0, st_cl0, vec![57, 0], 4);
+    let (cc0e, _sc0e, _fc0e, _tc0e) = xcb_step(cc0, sc0, vec![5, "o", ".L1"], 5);
+    let (cc1, sc1, _fc1, _tc1) = xcb_step(c0, st_cljoin, vec![57, 0], 6);
+    let (cc1o, _sc1o, _fc1o, _tc1o) = xcb_step(cc1, sc1, vec![5, "o", ".L1"], 7);
+    let (cm77, sm77, _fm77, _tm77) = xcb_step(c0, xcb_set(st_sf, 1, xct_const(31)), vec![77, 0, 1, 3], 8);
+    let (cm77b, _sm77b, _fm77b, _tm77b) = xcb_step(cm77, sm77, vec![5, "b", ".L1"], 9);
+    let (cm37, sm37, _fm37, _tm37) = xcb_step(c0, st_sf, vec![37, 0, 1], 10);
+    let (cm37b, _sm37b, _fm37b, _tm37b) = xcb_step(cm37, sm37, vec![5, "b", ".L1"], 11);
+    let (cs64, ss64, _fs64, _ts64) = xcb_step(c0, st_sf, vec![34, 0, 2], 12);
+    let (cs64e, _ss64e, _fs64e, _ts64e) = xcb_step(cs64, ss64, vec![5, "e", ".L1"], 13);
+    let (cs64o, _ss64o, _fs64o, _ts64o) = xcb_step(cs64, ss64, vec![5, "o", ".L1"], 13);
+    let (cr0, sr0, _fr0, _tr0) = xcb_step(cs64, ss64, vec![137, 0, 1], 14);
+    let (cr0o, _sr0o, _fr0o, _tr0o) = xcb_step(cr0, sr0, vec![5, "o", ".L1"], 15);
+    let (cr0e, _sr0e, _fr0e, _tr0e) = xcb_step(cr0, sr0, vec![5, "e", ".L1"], 15);
+    let smix = xcb_join(ss64, sm37, 4);
+    let (cmxb, _smxb, _fmxb, _tmxb) = xcb_step(c0, smix, vec![5, "b", ".L1"], 16);
+    let (cmxe, _smxe, _fmxe, _tmxe) = xcb_step(c0, smix, vec![5, "e", ".L1"], 16);
+    let (ctz, stz, _ftz, _ttz) = xcb_step(c0, st_sec_f, vec![189, 0, 1], 17);
+    let (ctzb, _stzb, _ftzb, _ttzb) = xcb_step(ctz, stz, vec![5, "b", ".L1"], 18);
+    let (ctze, _stze, _ftze, _ttze) = xcb_step(ctz, stz, vec![5, "e", ".L1"], 18);
+    (
+        pairp(cb1e.get("viol")) &&
+        (
+            cb1b.get("viol").is_none() &&
+            (
+                (xcb_decide("b", al_at(xcb_flags(sb1), 1)) == 1) &&
+                (
+                    cb2e.get("viol").is_none() &&
+                    (
+                        pairp(cb2b.get("viol")) &&
+                        (
+                            cc0e.get("viol").is_none() &&
+                            (
+                                (xcb_cl_known(xcb_reg(st_cljoin, 1)) == 1) &&
+                                (
+                                    cc1o.get("viol").is_none() &&
+                                    (
+                                        cm77b.get("viol").is_none() &&
+                                        (
+                                            cm37b.get("viol").is_none() &&
+                                            (
+                                                cs64e.get("viol").is_none() &&
+                                                (
+                                                    pairp(cs64o.get("viol")) &&
+                                                    (
+                                                        cr0o.get("viol").is_none() &&
+                                                        (
+                                                            cr0e.get("viol").is_none() &&
+                                                            (
+                                                                cmxb.get("viol").is_none() &&
+                                                                (pairp(cmxe.get("viol")) && (pairp(ctzb.get("viol")) && ctze.get("viol").is_none()))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 

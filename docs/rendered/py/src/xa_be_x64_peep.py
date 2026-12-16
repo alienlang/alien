@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 144 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -811,7 +811,7 @@ def xa_be_x64_peep_trim_acc_lbl(acc, lbl):
 # Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
 def xa_be_x64_peep_single_gpr_def_p(op):
     __xar_case_k = op
-    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 261) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272):
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 261) or al_equal(__xar_case_k, 266) or al_equal(__xar_case_k, 271) or al_equal(__xar_case_k, 272) or al_equal(__xar_case_k, 279) or al_equal(__xar_case_k, 280) or al_equal(__xar_case_k, 281):
         return True
     else:
         return None
@@ -5449,4 +5449,112 @@ def xa_be_x64_pp_hi32_dead_wl(r: int, xs, wl, seen, lt_m, single_ret_p, fuel: in
                 return xa_be_x64_pp_hi32_dead_wl(r, tail(xs), wl, seen, lt_m, single_ret_p, al_wrap((fuel - 1)))
             else:
                 return None
+
+# Zero-alloc pre-check: true when `xs` contains any self-zero-extension `(56 d d)` on a non-frame GPR.
+# local
+def xa_be_x64_has_op56_self_p(xs) -> bool:
+    if (xs is None):
+        return None
+    elif al_truthy((
+        lambda ins:
+            (
+                al_bool(al_num_eq(head(ins), 56)) and
+                (
+                    al_bool(al_num_eq(nth(1, ins), nth(2, ins))) and
+                    (al_bool((not al_num_eq(nth(1, ins), 4))) and al_bool((not al_num_eq(nth(1, ins), 5))))
+                )
+            )
+    )(head(xs))):
+        return True
+    else:
+        return xa_be_x64_has_op56_self_p(tail(xs))
+
+# Fuse 64-bit ALU + trailing `(56 d d)` (`x & 0xffffffff`) into zero-extending 32-bit x86-64 ops (`266`/`279`/`280`/`281`),
+# and `(56 d d) + (35 d k)` into `shrl` (`280`), when EFLAGS are dead after the fused pair.
+# local
+def xa_be_x64_pp_alu32_loop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        n56 = (
+            pairp(r1) and
+            (
+                al_bool(al_num_eq(head(head(r1)), 56)) and
+                al_bool(al_num_eq(nth(1, head(r1)), nth(2, head(r1))))
+            )
+        )
+        if (al_truthy(n56) and
+            (al_num_eq(op, 266) or al_num_eq(op, 279) or al_num_eq(op, 280) or al_num_eq(op, 281)) and
+            al_num_eq(nth(1, head(r1)), nth(1, ins))):
+            return xa_be_x64_pp_alu32_loop(tail(r1), cons(ins, acc))
+        elif (al_truthy(n56) and
+            (al_num_eq(op, 23) or
+                al_num_eq(op, 24) or
+                al_num_eq(op, 25) or
+                al_num_eq(op, 26) or
+                al_num_eq(op, 27) or
+                al_num_eq(op, 37)) and
+            al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+            (not al_num_eq(nth(1, ins), 4)) and
+            (not al_num_eq(nth(1, ins), 5)) and
+            al_truthy(xa_be_x64_pp_flags_dead_p(tail(r1), 16))):
+            return xa_be_x64_pp_alu32_loop(tail(r1), cons(
+                [
+                    279,
+                    nth(1, ins),
+                    nth(2, ins),
+                    (lambda __xar_k: (0 if al_equal(__xar_k, 23) else (1 if al_equal(__xar_k, 24) else (2 if al_equal(__xar_k, 25) else (3 if al_equal(__xar_k, 26) else (4 if al_equal(__xar_k, 27) else 5))))))(op)
+                ],
+                acc
+            ))
+        elif (al_truthy(n56) and
+            (al_num_eq(op, 11) or (al_num_eq(op, 12) and (not al_equal(nth(2, ins), -2147483648)))) and
+            al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+            (not al_num_eq(nth(1, ins), 4)) and
+            (not al_num_eq(nth(1, ins), 5)) and
+            al_truthy(xa_be_x64_pp_flags_dead_p(tail(r1), 16))):
+            return xa_be_x64_pp_alu32_loop(tail(r1), cons([266, nth(1, ins), (nth(2, ins) if al_num_eq(op, 11) else al_wrap((0 - nth(2, ins))))], acc))
+        elif (al_truthy(n56) and
+            al_num_eq(op, 34) and
+            al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+            (not al_num_eq(nth(1, ins), 4)) and
+            (not al_num_eq(nth(1, ins), 5)) and
+            numberp(nth(2, ins)) and
+            (not f64p(nth(2, ins))) and
+            (nth(2, ins) >= 1) and
+            (nth(2, ins) <= 31) and
+            al_truthy(xa_be_x64_pp_flags_dead_p(tail(r1), 16))):
+            return xa_be_x64_pp_alu32_loop(tail(r1), cons([280, nth(1, ins), nth(2, ins), 0], acc))
+        elif (al_truthy(n56) and
+            al_num_eq(op, 77) and
+            al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+            (not al_num_eq(nth(1, ins), 4)) and
+            (not al_num_eq(nth(1, ins), 5)) and
+            al_truthy(xa_be_x64_pp_flags_dead_p(tail(r1), 16))):
+            return xa_be_x64_pp_alu32_loop(tail(r1), cons([281, nth(1, ins), nth(2, ins), nth(3, ins)], acc))
+        elif (al_num_eq(op, 56) and
+            al_num_eq(nth(1, ins), nth(2, ins)) and
+            (not al_num_eq(nth(1, ins), 4)) and
+            (not al_num_eq(nth(1, ins), 5)) and
+            pairp(r1) and
+            al_num_eq(head(head(r1)), 35) and
+            al_num_eq(nth(1, head(r1)), nth(1, ins)) and
+            numberp(nth(2, head(r1))) and
+            (not f64p(nth(2, head(r1)))) and
+            (nth(2, head(r1)) >= 1) and
+            (nth(2, head(r1)) <= 31) and
+            al_truthy(xa_be_x64_pp_flags_dead_p(tail(r1), 16))):
+            return xa_be_x64_pp_alu32_loop(tail(r1), cons([280, nth(1, ins), nth(2, head(r1)), 1], acc))
+        else:
+            return xa_be_x64_pp_alu32_loop(r1, cons(ins, acc))
+
+# Zero-alloc-guarded 32-bit zero-extending ALU fusion pass (O(n) no-op when no `(56 d d)` exists).
+def xa_be_x64_pp_alu32_pass(ir):
+    if (pairp(ir) and al_truthy(xa_be_x64_has_op56_self_p(ir))):
+        return xa_be_x64_pp_alu32_loop(ir, None)
+    else:
+        return ir
 

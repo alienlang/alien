@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 227 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -169,9 +169,9 @@ fn xa_op_id_str(op: String, tbl: String) -> i64 {
     }
 }
 
-/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
+/// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/alu32/ascii/align/SSE add) to dense integer opcode IDs.
 pub fn xa_op_id_a(op: String) -> i64 {
-    xa_op_id_str(op, "|add-ri:11|add32-ri:266|add-rr:23|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|")
+    xa_op_id_str(op, "|add-ri:11|add32-ri:266|add-rr:23|alu32-rr:279|and-ri:31|and-rr:26|adc-rr:29|ascii:48|align8:50|align16:51|align32:191|align64:267|addsd-xx:86|addpd-xx:99|addss-xx:118|addps-xx:169|")
 }
 
 /// Map 'c'-prefixed x86-64 IR mnemonics (cmp/call/cpuid/cqo/cmovcc/FP conversions) to opcode IDs.
@@ -201,7 +201,7 @@ pub fn xa_op_id_p(op: String) -> i64 {
 
 /// Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
 pub fn xa_op_id_s(op: String) -> i64 {
-    xa_op_id_str(op, "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|")
+    xa_op_id_str(op, "|sub-ri:12|sub-rr:24|sbb-rr:30|shl-ri:34|shr-ri:35|sar-ri:36|sh32-ri:280|syscall:53|shl-rcl:57|shr-rcl:58|sar-rcl:67|subsd-xx:87|subpd-xx:194|subps-xx:198|sqrtsd-xx:90|sqrtpd-xx:209|setcc:140|sha256rnds2-xx:158|sha256msg1-xx:159|sha256msg2-xx:160|sha1rnds4-xxi:239|sha1nexte-xx:240|sha1msg1-xx:241|sha1msg2-xx:242|shufps-xxi:221|")
 }
 
 /// Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
@@ -262,7 +262,11 @@ pub fn xa_op_id(op: Val) -> i64 {
                 }
             }
             105 => {
-                xa_op_id_str(op, "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|")
+                if (op == "imul-rri32") {
+                    281
+                } else {
+                    xa_op_id_str(op, "|imul-rr:37|imul-r:64|idiv-r:66|imul-rri:77|in-al-dx:227|in-ax-dx:228|in-eax-dx:229|")
+                }
             }
             106 => {
                 xa_op_id_str(op, "|jcc:5|jcc-s:6|jmp:7|jmp-s:8|jmp-r:60|")
@@ -1833,7 +1837,7 @@ pub fn xa_o2_thread_inst(ins: Val, ftbl: Val) -> Val {
 /// forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.
 pub fn xa_peep_fwd_dst(x: Val) -> Val {
     match head(x) {
-        1 | 2 | 4 | 14 | 15 | 16 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 77 | 61 | 62 | 38 | 40 | 42 | 44 | 187 | 163 | 245 | 246 | 247 | 261 | 266 => {
+        1 | 2 | 4 | 14 | 15 | 16 | 11 | 12 | 23 | 24 | 25 | 26 | 27 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 77 | 61 | 62 | 38 | 40 | 42 | 44 | 187 | 163 | 245 | 246 | 247 | 261 | 266 | 279 | 280 | 281 => {
             nth(1, x)
         }
         10 | 13 | 22 | 28 | 263 => {
@@ -1952,7 +1956,7 @@ pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
         3 | 10 | 13 | 17 | 22 | 28 | 263 | 39 | 41 | 43 | 45 | 188 | 190 | 248 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 249 | 250 | 251 | 252 | 253 | 254 | 255 | 256 | 257 | 258 | 259 | 262 | 264 | 265 | 268 | 269 | 270 | 273 | 274 | 275 | 276 | 277 | 278 => {
             None
         }
-        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 | 260 | 261 | 266 | 271 | 272 => {
+        1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 245 | 246 | 247 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 | 260 | 261 | 266 | 271 | 272 | 279 | 280 | 281 => {
             (nth(1, ins) == reg)
         }
         76 | 140 | 145 => {
@@ -1970,7 +1974,7 @@ pub fn xa_peep_eflags_safe_next_p(ins: Val) -> Val {
         None
     } else {
         match head(ins) {
-            9 | 10 | 11 | 12 | 13 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 | 33 | 59 | 163 | 266 => {
+            9 | 10 | 11 | 12 | 13 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 31 | 32 | 33 | 59 | 163 | 266 | 279 | 280 | 281 => {
                 true
             }
             _ => {
@@ -2862,10 +2866,10 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 267 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 | 243 | 244 => {
             None
         }
-        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 | 263 => {
+        1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 | 263 | 279 | 281 => {
             vec![1, 2]
         }
-        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 | 235 | 236 | 260 | 266 | 271 | 272 => {
+        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 | 235 | 236 | 260 | 266 | 271 | 272 | 280 => {
             vec![1]
         }
         2 | 14 | 38 | 135 | 143 | 245 | 261 => {
@@ -3203,14 +3207,14 @@ pub fn xa_gcd_fwd(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Va
         let ins = head(xs);
         let op = head(ins);
         match op {
-            10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 4 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 57 | 58 | 67 | 18 | 20 | 70 | 137 | 183 | 138 | 207 | 266 => {
+            10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 4 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 57 | 58 | 67 | 18 | 20 | 70 | 137 | 183 | 138 | 207 | 266 | 280 => {
                 if (al_eq(head(tail(ins)), 5) || (!st[5].is_none())) {
                     xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
                 } else {
                     xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
                 }
             }
-            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 | 263 => {
+            22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 | 263 | 279 | 281 => {
                 if (al_eq(head(tail(ins)), 5) || al_eq(head(tail(tail(ins))), 5) || (!st[5].is_none())) {
                     xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
                 } else {
@@ -4551,6 +4555,8 @@ pub fn xa_gas_inst(ins: Val) -> Val {
         xa_gas_inst_low(op, ins)
     } else if (op < 120) {
         xa_gas_inst_mid(op, ins)
+    } else if ((op >= 279) && (op <= 281)) {
+        xa_gas_alu32(op, ins)
     } else if (((op >= 249) && (op <= 260)) || (op == 264) || (op == 265) || ((op >= 268) && (op <= 278))) {
         xa_gas_avx2_int(op, ins)
     } else {
@@ -4797,6 +4803,176 @@ pub fn xa_enc_add32ri_raw(dst: Val, imm: Val, acc: Val) -> Val {
         cons(xa_pk2_u32(129, mrm, xa_chk_i32(imm, "add32-ri")), acc)
     } else {
         cons(xa_pk3_u32(65, 129, mrm, xa_chk_i32(imm, "add32-ri")), acc)
+    }
+}
+
+/// Size, raw x86-64 encoding, and Intel-syntax GAS rendering for 32-bit zero-extending ALU opcodes 279..281:
+///   279 (alu32-rr d s k): 0=add 1=sub 2=or 3=and 4=xor 5=imul (32-bit r32, r32)
+///   280 (sh32-ri d imm k): 0=shl 1=shr 2=sar (32-bit r32, imm in 1..31)
+///   281 (imul-rri32 d s imm32): 3-operand 32-bit imul r32, r32, imm8/imm32
+pub fn xa_alu32_size(op: i64, ins: Val) -> i64 {
+    let d = nth(1, ins);
+    let s = nth(2, ins);
+    if (op == 279) {
+        al_wrap(((if (nth(3, ins) == 5) { 3 } else { 2 }) + (if ((d >= 8) || (s >= 8)) { 1 } else { 0 })))
+    } else if (op == 280) {
+        al_wrap(((if (s == 1) { 2 } else { 3 }) + xa_reg_hi(d)))
+    } else {
+        al_wrap(((if al_truthy(&(xa_i8_fits(nth(3, ins)))) { 3 } else { 6 }) + (if ((d >= 8) || (s >= 8)) { 1 } else { 0 })))
+    }
+}
+
+/// Encode x86-64 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`).
+pub fn xa_enc_alu32_raw(op: i64, ins: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(nth(1, ins), "alu32");
+    if (op == 279) {
+        let s = xa_chk_reg16(nth(2, ins), "alu32-rr");
+        let k = nth(3, ins);
+        if (!(numberp(k) && (!f64p(k)) && (k >= 0) && (k <= 5))) {
+            panic!("{}", concat("alu32-rr: invalid kind ", k.to_string()));
+        } else if (k == 5) {
+            let rex = xa_rex(0, xa_reg_hi(d), 0, xa_reg_hi(s));
+            let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+            if (rex == 64) {
+                cons(xa_pk3(15, 175, mrm), acc)
+            } else {
+                cons(xa_pk4(rex, 15, 175, mrm), acc)
+            }
+        } else {
+            let opc = {
+                match k {
+                    0 => {
+                        1
+                    }
+                    1 => {
+                        41
+                    }
+                    2 => {
+                        9
+                    }
+                    3 => {
+                        33
+                    }
+                    _ => {
+                        49
+                    }
+                }
+            };
+            let rex = xa_rex(0, xa_reg_hi(s), 0, xa_reg_hi(d));
+            let mrm = xa_modrm(3, xa_reg_lo(s), xa_reg_lo(d));
+            if (rex == 64) {
+                cons(xa_pk2(opc, mrm), acc)
+            } else {
+                cons(xa_pk3(rex, opc, mrm), acc)
+            }
+        }
+    } else if (op == 280) {
+        let imm = nth(2, ins);
+        let k = nth(3, ins);
+        if (!(numberp(imm) &&
+            (!f64p(imm)) &&
+            (imm >= 1) &&
+            (imm <= 31) &&
+            numberp(k) &&
+            (!f64p(k)) &&
+            (k >= 0) &&
+            (k <= 2))) {
+            panic!("{}", concat("sh32-ri: invalid shift/kind ", imm.to_string(), "/", k.to_string()));
+        } else {
+            let ext = {
+                match k {
+                    0 => {
+                        4
+                    }
+                    1 => {
+                        5
+                    }
+                    _ => {
+                        7
+                    }
+                }
+            };
+            let hi = xa_reg_hi(d);
+            let mrm = xa_modrm(3, ext, xa_reg_lo(d));
+            if (imm == 1) {
+                if (hi == 0) {
+                    cons(xa_pk2(209, mrm), acc)
+                } else {
+                    cons(xa_pk3(65, 209, mrm), acc)
+                }
+            } else if (hi == 0) {
+                cons(xa_pk3(193, mrm, imm), acc)
+            } else {
+                cons(xa_pk4(65, 193, mrm, imm), acc)
+            }
+        }
+    } else {
+        let s = xa_chk_reg16(nth(2, ins), "imul-rri32");
+        let imm = xa_chk_i32(nth(3, ins), "imul-rri32");
+        let rex = xa_rex(0, xa_reg_hi(d), 0, xa_reg_hi(s));
+        let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+        if al_truthy(&(xa_i8_fits(imm))) {
+            if (rex == 64) {
+                cons(xa_pk3(107, mrm, imm), acc)
+            } else {
+                cons(xa_pk4(rex, 107, mrm, imm), acc)
+            }
+        } else if (rex == 64) {
+            cons(xa_pk2_u32(105, mrm, imm), acc)
+        } else {
+            cons(xa_pk3_u32(rex, 105, mrm, imm), acc)
+        }
+    }
+}
+
+/// Render GAS Intel-syntax assembly for 32-bit zero-extending ALU opcodes 279 (`alu32-rr`), 280 (`sh32-ri`), and 281 (`imul-rri32`).
+pub fn xa_gas_alu32(op: i64, ins: Val) -> String {
+    let dn = xa_reg32_name(nth(1, ins));
+    if (op == 279) {
+        xa_cat5({
+            match nth(3, ins) {
+                0 => {
+                    "  add "
+                }
+                1 => {
+                    "  sub "
+                }
+                2 => {
+                    "  or "
+                }
+                3 => {
+                    "  and "
+                }
+                4 => {
+                    "  xor "
+                }
+                5 => {
+                    "  imul "
+                }
+                _ => {
+                    panic!("{}", concat("alu32-rr: invalid kind ", (nth(3, ins)).to_string()));
+                }
+            }
+        }, dn, ", ", xa_reg32_name(nth(2, ins)), "\n")
+    } else if (op == 280) {
+        xa_cat5({
+            match nth(3, ins) {
+                0 => {
+                    "  shl "
+                }
+                1 => {
+                    "  shr "
+                }
+                2 => {
+                    "  sar "
+                }
+                _ => {
+                    panic!("{}", concat("sh32-ri: invalid kind ", (nth(3, ins)).to_string()));
+                }
+            }
+        }, dn, ", ", (nth(2, ins)).to_string(), "\n")
+    } else {
+        xa_cat5("  imul ", dn, ", ", xa_cat3(xa_reg32_name(nth(2, ins)), ", ", (nth(3, ins)).to_string()), "\n")
     }
 }
 

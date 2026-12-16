@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 238 fns, 0 structs | 32 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 32 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3436,6 +3436,24 @@ pub fn xa_lean_push_movimm(dst: Val, imm: Val, acc: Val) -> Val {
     cons(xa_cat4(".movImm64 ", xa_lean_nat(dst), " ", xa_lean_int(imm)), acc)
 }
 
+/// Emit a `.alu32RR` Lean 4 `RawEncCheck` recording opcode 279 registers and sub-operation selector (`0..5`).
+pub fn xa_lean_push_alu32rr(op: Val, dst: Val, src: Val, kind: Val, acc: Val) -> Val {
+    let p1 = xa_cat5(".alu32RR ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
+    cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_nat(kind)), acc)
+}
+
+/// Emit a `.sh32RI` Lean 4 `RawEncCheck` recording opcode 280 register, shift count (`1..31`), and direction (`0..2`).
+pub fn xa_lean_push_sh32ri(op: Val, dst: Val, imm: Val, kind: Val, acc: Val) -> Val {
+    let p1 = xa_cat5(".sh32RI ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
+    cons(xa_cat4(p1, xa_lean_int(imm), " ", xa_lean_nat(kind)), acc)
+}
+
+/// Emit a `.imulRRI32` Lean 4 `RawEncCheck` recording opcode 281 dst/src registers and signed 32-bit immediate.
+pub fn xa_lean_push_imulrri32(op: Val, dst: Val, src: Val, imm: Val, acc: Val) -> Val {
+    let p1 = xa_cat5(".imulRRI32 ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
+    cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_int(imm)), acc)
+}
+
 /// Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
 /// (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
 /// `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
@@ -3467,8 +3485,26 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 78 | 189 | 139 | 79 | 80 | 82 | 83 | 84 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 99 | 100 | 101 | 102 | 116 | 117 | 118 | 119 | 132 | 133 | 152 | 153 | 154 | 156 | 158 | 159 | 160 | 163 | 168 | 184 | 185 => {
             xa_lean_push_regreg(op, nth(1, ins), nth(2, ins), acc)
         }
+        279 => {
+            if ((xa_list_len(ins) == 4) &&
+                numberp(nth(3, ins)) &&
+                (!(f64p(nth(3, ins)))) &&
+                (nth(3, ins) >= 0) &&
+                (nth(3, ins) <= 5)) {
+                xa_lean_push_alu32rr(279, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            } else {
+                xa_lean_push_invalid(279, acc)
+            }
+        }
         2 | 14 | 38 | 81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 135 | 143 => {
             xa_lean_push_regmem(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        281 => {
+            if (xa_list_len(ins) == 4) {
+                xa_lean_push_imulrri32(281, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            } else {
+                xa_lean_push_invalid(281, acc)
+            }
         }
         3 | 39 | 72 | 73 | 74 | 96 | 98 | 107 | 115 | 122 | 128 | 136 | 144 | 151 => {
             xa_lean_push_regmem(op, nth(3, ins), nth(1, ins), nth(2, ins), acc)
@@ -3513,6 +3549,21 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
         }
         34 | 35 | 36 | 137 | 183 => {
             xa_lean_push_shiftimm(op, nth(1, ins), nth(2, ins), acc)
+        }
+        280 => {
+            if ((xa_list_len(ins) == 4) &&
+                numberp(nth(2, ins)) &&
+                (!(f64p(nth(2, ins)))) &&
+                (nth(2, ins) >= 1) &&
+                (nth(2, ins) <= 31) &&
+                numberp(nth(3, ins)) &&
+                (!(f64p(nth(3, ins)))) &&
+                (nth(3, ins) >= 0) &&
+                (nth(3, ins) <= 2)) {
+                xa_lean_push_sh32ri(280, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            } else {
+                xa_lean_push_invalid(280, acc)
+            }
         }
         40 => {
             xa_lean_push_sib(40, nth(1, ins), nth(2, ins), nth(3, ins), 0, xa_idx_disp(ins), acc)

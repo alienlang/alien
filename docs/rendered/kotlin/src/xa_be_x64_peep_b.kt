@@ -635,7 +635,7 @@ private fun xaBeX64ExtDefMask(ins: Any?): Any? {
         17L -> {
             return 2048L
         }
-        1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 19L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 70L, 77L, 78L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 141L, 143L, 148L, 163L, 183L, 187L, 189L, 245L, 246L, 247L, 261L, 266L, 271L, 272L -> {
+        1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 19L, 23L, 24L, 25L, 26L, 27L, 29L, 30L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 42L, 44L, 56L, 57L, 58L, 61L, 62L, 67L, 69L, 70L, 77L, 78L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 141L, 143L, 148L, 163L, 183L, 187L, 189L, 245L, 246L, 247L, 261L, 266L, 271L, 272L, 279L, 280L, 281L -> {
             return 1L shl nth(1L, ins)
         }
         76L, 140L, 145L -> {
@@ -1172,7 +1172,9 @@ private fun xaBeX64SpMentionsRegP(ins: Any?, r: Any?): Any? {
             op == 245L ||
             op == 261L ||
             op == 163L ||
-            op == 189L) -> {
+            op == 189L ||
+            op == 279L ||
+            op == 281L) -> {
             return (nth(1L, ins) == r || nth(2L, ins) == r)
         }
         (op == 3L || op == 39L || op == 72L || op == 73L || op == 74L || op == 136L || op == 144L) -> {
@@ -1210,7 +1212,8 @@ private fun xaBeX64SpMentionsRegP(ins: Any?, r: Any?): Any? {
             op == 141L ||
             op == 142L ||
             op == 183L ||
-            op == 266L) -> {
+            op == 266L ||
+            op == 280L) -> {
             return nth(1L, ins) == r
         }
         (op == 40L ||
@@ -5752,7 +5755,7 @@ private fun xaBeX64StSlotDeadP(xs: Any?, off: Any?, fuel: Long): Any? {
             }
             ((run {
                     when (op) {
-                        1L, 3L, 4L, 11L, 12L, 14L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 61L, 62L, 77L, 142L, 148L, 163L, 183L -> {
+                        1L, 3L, 4L, 11L, 12L, 14L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 34L, 35L, 36L, 37L, 61L, 62L, 77L, 142L, 148L, 163L, 183L, 266L, 279L, 280L, 281L -> {
                             true
                         }
                         else -> {

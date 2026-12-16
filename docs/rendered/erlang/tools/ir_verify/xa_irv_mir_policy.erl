@@ -4044,7 +4044,8 @@ xav_amir_st_cfie(St, A, B, M, E) ->
                 A,
                 B,
                 M,
-                E
+                E,
+                al_at(St, 18)
             ])
     end.
 
@@ -4059,10 +4060,36 @@ xav_amir_st_cfi(St, A, B, M) ->
 xav_cfe_en_p(E) ->
     (not ((E band 4294967296) =:= 0)).
 
-%% State `dst` carrying the CFI slots of `src`.
+%% State `dst` carrying the CFI slots (14..17) and EFLAGS/cl slot (18) of `src`.
 % -spec xav_amir_st_cfi_of(xai_amir_st(), xai_amir_st()) -> xai_amir_st().
 xav_amir_st_cfi_of(Dst, Src) ->
-    xav_amir_st_cfie(Dst, al_at(Src, 14), al_at(Src, 15), al_at(Src, 16), al_at(Src, 17)).
+    S1 = xav_amir_st_cfie(Dst, al_at(Src, 14), al_at(Src, 15), al_at(Src, 16), al_at(Src, 17)),
+    Fu = al_at(Src, 18),
+    case (al_at(S1, 18) =:= Fu) of
+        true -> S1;
+        false ->
+            al_vec([
+                al_at(S1, 0),
+                al_at(S1, 1),
+                al_at(S1, 2),
+                al_at(S1, 3),
+                al_at(S1, 4),
+                al_at(S1, 5),
+                al_at(S1, 6),
+                al_at(S1, 7),
+                al_at(S1, 8),
+                al_at(S1, 9),
+                al_at(S1, 10),
+                al_at(S1, 11),
+                al_at(S1, 12),
+                al_at(S1, 13),
+                al_at(S1, 14),
+                al_at(S1, 15),
+                al_at(S1, 16),
+                al_at(S1, 17),
+                Fu
+            ])
+    end.
 
 %% CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm cfe), F and S by union, the rest by
 %% intersection.

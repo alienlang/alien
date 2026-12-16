@@ -2766,6 +2766,7 @@ function xavCheckInstOperandsB(ins: unknown, fnName: string, idx: bigint, op: un
       }
     }
     case 77n:
+    case 281n:
     {
       if (((alen === 4n) &&
         al_truthy(xavRegOkP(nth(1n, ins))) &&
@@ -2774,6 +2775,34 @@ function xavCheckInstOperandsB(ins: unknown, fnName: string, idx: bigint, op: un
         return null;
       } else {
         return (fnName + "@" + al_str(idx) + ": invalid imul-rri operand");
+      }
+    }
+    case 279n:
+    {
+      if (((alen === 4n) &&
+        al_truthy(xavRegOkP(nth(1n, ins))) &&
+        al_truthy(xavRegOkP(nth(2n, ins))) &&
+        al_truthy(fixnump(nth(3n, ins))) &&
+        (nth(3n, ins) >= 0n) &&
+        (nth(3n, ins) <= 5n))) {
+        return null;
+      } else {
+        return (fnName + "@" + al_str(idx) + ": invalid alu32-rr operand in op 279");
+      }
+    }
+    case 280n:
+    {
+      if (((alen === 4n) &&
+        al_truthy(xavRegOkP(nth(1n, ins))) &&
+        al_truthy(fixnump(nth(2n, ins))) &&
+        (nth(2n, ins) >= 1n) &&
+        (nth(2n, ins) <= 31n) &&
+        al_truthy(fixnump(nth(3n, ins))) &&
+        (nth(3n, ins) >= 0n) &&
+        (nth(3n, ins) <= 2n))) {
+        return null;
+      } else {
+        return (fnName + "@" + al_str(idx) + ": invalid sh32-ri operand in op 280");
       }
     }
     case 108n:

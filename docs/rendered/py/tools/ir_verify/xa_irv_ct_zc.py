@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1282,7 +1282,11 @@ def xcb_leaf_written_gprs(insts, a64_p: bool, w: XctAmap):
                 al_num_eq(op, 35) or
                 al_num_eq(op, 36) or
                 al_num_eq(op, 148) or
-                al_num_eq(op, 163)) and
+                al_num_eq(op, 163) or
+                al_num_eq(op, 266) or
+                al_num_eq(op, 279) or
+                al_num_eq(op, 280) or
+                al_num_eq(op, 281)) and
             numberp(nth(1, ins))):
             return xcb_leaf_written_gprs(tail(insts), None, map_put(w, nth(1, ins), True))
         else:
@@ -2902,4 +2906,647 @@ def xcb_rt_ext_call(c: XaiCfgMap, st, name: str, idx: int, a64_p: bool):
     else:
         st2 = xcb_clobber(xcb_clobber(xcb_drop_tc_words(st), 4039, 0, 0), 65535, 16, 0)
         return (c2, xcb_drop_sv(xcb_kill_below_sp(xcb_set_flags(xcb_set(st2, 0, r), True, None), xcb_sp(st2))))
+
+# Extract 10-bit Level B flag status word from slot 4 of `fl` (bits 0..5 = SDM definedness `fu`,
+# bits 6..9 = 4-bit per-flag secret taint `ft` for CF/ZF/OF/SF+PF); defaults to `(if (at fl 0) 960 0)`.
+def xcb_flags_fu(fl) -> int:
+    if (vecp(fl) and (al_len(fl) > 4) and al_truthy(fixnump(al_at(fl, 4)))):
+        return al_at(fl, 4)
+    elif al_truthy(al_at(fl, 0)):
+        return 960
+    else:
+        return 0
+
+# 4-bit EFLAGS read mask for canonical x86-64 condition code `cc` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF).
+# local
+def xcb_cc_mask(cc: str) -> int:
+    if (al_equal(cc, "b") or al_equal(cc, "ae")):
+        return 1
+    elif (al_equal(cc, "e") or al_equal(cc, "ne")):
+        return 2
+    elif (al_equal(cc, "be") or al_equal(cc, "a")):
+        return 3
+    elif (al_equal(cc, "o") or al_equal(cc, "no")):
+        return 4
+    elif (al_equal(cc, "l") or al_equal(cc, "ge")):
+        return 12
+    elif (al_equal(cc, "le") or al_equal(cc, "g")):
+        return 14
+    else:
+        return 8
+
+# Join two 10-bit Level B flag status words (bits 0..4 MAY-undef union, bit 5 MUST ZF_DEF intersects,
+# bits 6..9 MAY-secret per-flag taint union).
+def xcb_fu_join(a: int, b: int) -> int:
+    return (((a | b) & 991) | ((a & b) & 32))
+
+# Low 6 bits (`cl & 63`) of `v` when all 6 low bits are statically known, else `-1` (survives `xct-join` of 1 and 65).
+def xcb_cl_known(v) -> int:
+    if al_num_eq(((xct_kz(v) | xct_ko(v)) & 63), 63):
+        return (xct_ko(v) & 63)
+    else:
+        return -1
+
+# Per-condition-code secret taint of Level B flags vector `fl` from bits 6..9 (`ft`) of slot 4.
+def xcb_flag_taint(fl, cc: str) -> bool:
+    return al_bool((not al_num_eq(((xcb_flags_fu(fl) >> 6) & xcb_cc_mask(cc)), 0)))
+
+# Extended flag-source decisions for `"no-ovf"` (CF=OF=0 on non-overflowing `imul-rri`) and `"bt"` (known CF bit).
+def xcb_decide_ext(k: str, cc: str, src) -> int:
+    if al_equal(k, "no-ovf"):
+        if (al_equal(cc, "o") or al_equal(cc, "b")):
+            return 0
+        elif (al_equal(cc, "no") or al_equal(cc, "ae")):
+            return 1
+        else:
+            return -1
+    elif (al_equal(k, "bt") and (nth(1, src) >= 0)):
+        if al_equal(cc, "b"):
+            return nth(1, src)
+        elif al_equal(cc, "ae"):
+            return al_wrap((1 - nth(1, src)))
+        else:
+            return -1
+    else:
+        return -1
+
+# Effective flag taint for `adc`/`sbb` (29/30) and `cmovcc`/`setcc` (76/140) from per-flag bits 6..9 (`ft`).
+def xcb_flag_use_taint(fl, op: int, ins) -> bool:
+    if (al_num_eq(op, 29) or al_num_eq(op, 30)):
+        return al_bool((not al_num_eq(((xcb_flags_fu(fl) >> 6) & 1), 0)))
+    elif ((al_num_eq(op, 76) or al_num_eq(op, 140)) and
+        (xav_list_len(ins) >= 2) and
+        stringp(nth(1, ins))):
+        return xcb_flag_taint(fl, xcb_cc(nth(1, ins)))
+    else:
+        return al_at(fl, 0)
+
+# Level B CT transfer for `bt r64, r64` (263): records optional known CF bit `(r2 & 63)` of `r1`; conservative
+# per-flag CF/ZF taint and OF/SF/PF definedness are stepped by `xcb-step-ft` and `xcb-step-fu`.
+def xcb_step_bt(c: XaiCfgMap, st, ins, idx: int):
+    if (not (al_num_eq(xav_list_len(ins), 3) and
+        al_truthy(xav_reg_ok_p(nth(1, ins))) and
+        al_truthy(xav_reg_ok_p(nth(2, ins))))):
+        return (xct_viol(c, (xcb_where(c, idx) + ": invalid register in bt (fail closed)")), st, 3, None)
+    else:
+        a = xcb_reg(st, nth(1, ins))
+        b = xcb_reg(st, nth(2, ins))
+        cf_s = al_or(xct_s(a), lambda: xct_s(b))
+        bi = (-1 if al_truthy(cf_s) else xcb_cl_known(b))
+        cf_v = (-1 if (al_truthy(cf_s) or (bi < 0)) else ((1 if (not al_num_eq(((xct_ko(a) >> (bi & 63)) & 1), 0)) else (0 if (not al_num_eq(((xct_kz(a) >> (bi & 63)) & 1), 0)) else -1)) if (bi < 16) else (0 if al_truthy(xct_hz(a)) else -1)))
+        return (c, xcb_set_flags(
+            st,
+            (cf_s if al_truthy(cf_s) else al_at(xcb_flags(st), 0)),
+            (["bt", cf_v] if (cf_v >= 0) else None)
+        ), 0, None)
+
+# Level B CT transfer for variable shifts by `cl` (57/58/67) using statically known low-6-bit count `cl & 63`
+# (0 = no-op, 1..63 = constant shift; conservative per-flag taint and OF definedness step in `xcb-step-ft`/`fu`).
+def xcb_step_shift_cl_impl(c: XaiCfgMap, st, ins, idx: int):
+    if (not (al_num_eq(xav_list_len(ins), 2) and al_truthy(xav_reg_ok_p(nth(1, ins))))):
+        return (xct_viol(c, (xcb_where(c, idx) + ": invalid register in variable shift (fail closed)")), st, 3, None)
+    else:
+        op = nth(0, ins)
+        d = nth(1, ins)
+        a = xcb_reg(st, d)
+        cnt = xcb_reg(st, 1)
+        c1 = (
+            xct_viol(c, (xcb_where(c, idx) + ": secret variable shift count in cl"))
+            if al_truthy(xct_s(cnt))
+            else c
+        )
+        sc = (-1 if al_truthy(xct_s(cnt)) else xcb_cl_known(cnt))
+        if al_num_eq(sc, 0):
+            return (c1, st, 0, None)
+        elif (sc > 0):
+            r = (xct_shl_k(a, sc) if al_num_eq(op, 57) else (xct_shr_k(a, sc, None) if al_num_eq(op, 58) else xct_shr_k(a, sc, True)))
+            st1 = xcb_set(st, d, r)
+            return (c1, xcb_set_flags(st1, xct_s(a), (xcb_arith_src(r) if al_num_eq(sc, 1) else None)), 0, None)
+        else:
+            r0 = xct_data([a, cnt])
+            r = (map_put(r0, 4, True) if (al_num_eq(op, 67) and al_truthy(xct_fx(a))) else r0)
+            return (c1, xcb_set_flags(xcb_set(st, d, r), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(r)), None), 0, None)
+
+# Step conservative 6-bit SDM EFLAGS definedness word `fu` (MAY-undef bits 0..4, MUST ZF_DEF bit 5) across modeled
+# x86-64 MIR instructions (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf`, leaving CF MAY-undef on baseline x86-64;
+# hardware-entropy opcodes 235/236 remain intentionally fail-closed in Level B CT).
+# local
+def xcb_step_fu(ins, st, fu: int) -> int:
+    op = (head(ins) if (pairp(ins) and al_truthy(fixnump(head(ins)))) else -1)
+    if (al_num_eq(op, 9) or al_num_eq(op, 59)):
+        return 0
+    elif al_num_eq(op, 263):
+        if (not al_num_eq((fu & 32), 0)):
+            return 60
+        else:
+            return 30
+    elif (al_num_eq(op, 78) or al_num_eq(op, 139) or al_num_eq(op, 189)):
+        return 45
+    elif (al_num_eq(op, 37) or
+        al_num_eq(op, 63) or
+        al_num_eq(op, 64) or
+        al_num_eq(op, 77) or
+        al_num_eq(op, 281) or
+        (al_num_eq(op, 279) and (xav_list_len(ins) >= 4) and al_equal(nth(3, ins), 5))):
+        return 10
+    elif (al_num_eq(op, 65) or al_num_eq(op, 66) or al_num_eq(op, 238)):
+        return 15
+    elif (al_num_eq(op, 280) and (xav_list_len(ins) >= 3)):
+        if al_equal(nth(2, ins), 1):
+            return 32
+        else:
+            return 36
+    elif ((op >= 34) and (op <= 36) and (xav_list_len(ins) >= 3) and al_truthy(fixnump(nth(2, ins)))):
+        sc = (nth(2, ins) & 63)
+        if al_num_eq(sc, 0):
+            return fu
+        elif al_num_eq(sc, 1):
+            return 32
+        else:
+            return 36
+    elif (al_num_eq(op, 57) or al_num_eq(op, 58) or al_num_eq(op, 67)):
+        cnt = xcb_reg(st, 1)
+        sc = (-1 if al_truthy(xct_s(cnt)) else xcb_cl_known(cnt))
+        if al_num_eq(sc, 0):
+            return fu
+        elif al_num_eq(sc, 1):
+            return 32
+        elif (sc > 1):
+            return 36
+        else:
+            return ((fu & 47) | 4)
+    elif (al_num_eq(op, 137) and (xav_list_len(ins) >= 3) and al_truthy(fixnump(nth(2, ins)))):
+        sc = (nth(2, ins) & 31)
+        if al_num_eq(sc, 0):
+            return fu
+        elif al_num_eq(sc, 1):
+            return (fu & 42)
+        else:
+            return ((fu & 42) | 4)
+    elif (((op >= 10) and (op <= 13)) or
+        ((op >= 22) and (op <= 33)) or
+        al_num_eq(op, 61) or
+        al_num_eq(op, 69) or
+        al_num_eq(op, 91) or
+        al_num_eq(op, 163) or
+        al_num_eq(op, 190) or
+        al_num_eq(op, 266) or
+        al_num_eq(op, 279)):
+        return 32
+    else:
+        return fu
+
+# Step conservative 4-bit MAY-secret per-flag taint `ft` (bit 0=CF, 1=ZF, 2=OF, 3=SF/PF) across modeled x86-64
+# instruction `ins` (`tzcnt` 189 joins BMI1 `tzcnt` and pre-BMI1 `bsf` so CF preserves incoming taint and taints on secret src).
+# local
+def xcb_step_ft(ins, st, st1, ft0: int) -> int:
+    op = (head(ins) if (pairp(ins) and al_truthy(fixnump(head(ins)))) else -1)
+    if (al_num_eq(op, 9) or al_num_eq(op, 59)):
+        if al_truthy(al_at(xcb_flags(st1), 0)):
+            return 15
+        else:
+            return 0
+    elif al_num_eq(op, 263):
+        return ((
+            1
+            if (al_truthy(xct_s(xcb_reg(st, nth(1, ins)))) or al_truthy(xct_s(xcb_reg(st, nth(2, ins)))))
+            else 0
+        ) | (ft0 & 14))
+    elif (al_num_eq(op, 78) or al_num_eq(op, 139)):
+        return ((2 if al_truthy(xct_s(xcb_reg(st, nth(2, ins)))) else 0) | (ft0 & 13))
+    elif al_num_eq(op, 189):
+        return ((3 if al_truthy(xct_s(xcb_reg(st, nth(2, ins)))) else 0) | (ft0 & 13))
+    elif (al_num_eq(op, 37) or
+        (al_num_eq(op, 279) and (xav_list_len(ins) >= 4) and al_equal(nth(3, ins), 5))):
+        return ((
+            5
+            if (al_truthy(xct_s(xcb_reg(st, nth(1, ins)))) or al_truthy(xct_s(xcb_reg(st, nth(2, ins)))))
+            else 0
+        ) | (ft0 & 10))
+    elif (al_num_eq(op, 63) or al_num_eq(op, 64)):
+        return ((5 if (al_truthy(xct_s(xcb_reg(st, 0))) or al_truthy(xct_s(xcb_reg(st, nth(1, ins))))) else 0) | (ft0 & 10))
+    elif al_num_eq(op, 77):
+        a = xcb_reg(st, nth(2, ins))
+        imm = nth(3, ins)
+        no_ovf = ((al_bool((imm >= 0)) and al_bool((imm <= 8))) if al_truthy(xct_fx(a)) else None)
+        return ((5 if ((not al_truthy(no_ovf)) and al_truthy(xct_s(a))) else 0) | (ft0 & 10))
+    elif al_num_eq(op, 281):
+        return ((5 if al_truthy(xct_s(xcb_reg(st, nth(2, ins)))) else 0) | (ft0 & 10))
+    elif (al_num_eq(op, 65) or al_num_eq(op, 66) or al_num_eq(op, 238)):
+        return (ft0 | (
+            15
+            if (al_truthy(xct_s(xcb_reg(st, 0))) or
+                al_truthy(xct_s(xcb_reg(st, 2))) or
+                al_truthy(xct_s(xcb_reg(st, nth(1, ins)))))
+            else 0
+        ))
+    elif (al_num_eq(op, 280) and (xav_list_len(ins) >= 3)):
+        s = xct_s(xcb_reg(st, nth(1, ins)))
+        if al_equal(nth(2, ins), 1):
+            if al_truthy(s):
+                return 15
+            else:
+                return 0
+        else:
+            return ((11 if al_truthy(s) else 0) | (ft0 & 4))
+    elif ((op >= 34) and (op <= 36) and (xav_list_len(ins) >= 3) and al_truthy(fixnump(nth(2, ins)))):
+        sc = (nth(2, ins) & 63)
+        s = xct_s(xcb_reg(st, nth(1, ins)))
+        if al_num_eq(sc, 0):
+            return ft0
+        elif al_num_eq(sc, 1):
+            if al_truthy(s):
+                return 15
+            else:
+                return 0
+        else:
+            return ((11 if al_truthy(s) else 0) | (ft0 & 4))
+    elif (al_num_eq(op, 57) or al_num_eq(op, 58) or al_num_eq(op, 67)):
+        cnt = xcb_reg(st, 1)
+        s = xct_s(xcb_reg(st, nth(1, ins)))
+        sc = (-1 if al_truthy(xct_s(cnt)) else xcb_cl_known(cnt))
+        if al_num_eq(sc, 0):
+            return ft0
+        elif al_num_eq(sc, 1):
+            if al_truthy(s):
+                return 15
+            else:
+                return 0
+        elif (sc > 1):
+            return ((11 if al_truthy(s) else 0) | (ft0 & 4))
+        else:
+            return (ft0 | (15 if (al_truthy(s) or al_truthy(xct_s(cnt))) else 0))
+    elif (al_num_eq(op, 137) and (xav_list_len(ins) >= 3) and al_truthy(fixnump(nth(2, ins)))):
+        sc = (nth(2, ins) & 31)
+        s = xct_s(xcb_reg(st, nth(1, ins)))
+        if al_num_eq(sc, 0):
+            return ft0
+        elif al_num_eq(sc, 1):
+            return ((5 if al_truthy(s) else 0) | (ft0 & 10))
+        else:
+            return ((1 if al_truthy(s) else 0) | (ft0 & 14))
+    elif (((op >= 10) and (op <= 13)) or
+        ((op >= 22) and (op <= 33)) or
+        al_num_eq(op, 61) or
+        al_num_eq(op, 69) or
+        al_num_eq(op, 91) or
+        al_num_eq(op, 163) or
+        al_num_eq(op, 190) or
+        al_num_eq(op, 266) or
+        al_num_eq(op, 279)):
+        if al_truthy(al_at(xcb_flags(st1), 0)):
+            return 15
+        else:
+            return 0
+    else:
+        return ft0
+
+# Return `c` with a Level B violation if `ins` reads any flag marked undefined in pre-state `fu`.
+# local
+def xcb_check_fu_read(c: XaiCfgMap, fu: int, ins, idx: int) -> XaiCfgMap:
+    op = (head(ins) if (pairp(ins) and al_truthy(fixnump(head(ins)))) else -1)
+    u = (fu & 15)
+    if al_num_eq(u, 0):
+        return c
+    elif ((al_num_eq(op, 29) or al_num_eq(op, 30)) and (not al_num_eq((u & 1), 0))):
+        return xct_viol(
+            c,
+            (xcb_where(c, idx) + ": opcode " + ("adc" if al_num_eq(op, 29) else "sbb") + " reads undefined CF after partial flag writer")
+        )
+    elif ((al_num_eq(op, 5) or al_num_eq(op, 6) or al_num_eq(op, 76) or al_num_eq(op, 140)) and
+        (xav_list_len(ins) >= 2) and
+        stringp(nth(1, ins))):
+        if (not al_num_eq((u & xcb_cc_mask(xcb_cc(nth(1, ins)))), 0)):
+            return xct_viol(
+                c,
+                (xcb_where(c, idx) + ": condition code '" + str(nth(1, ins)) + "' reads undefined flag after partial flag writer")
+            )
+        else:
+            return c
+    else:
+        return c
+
+# Store updated 10-bit flag status word `w` (`fu` | `ft<<6`) into slot 4 of `st`'s flags vector and sync slot 0 `s`.
+# local
+def xcb_with_fu(st, w: int):
+    fl = al_at(st, 1)
+    s = al_bool((not al_num_eq((w >> 6), 0)))
+    if ((al_len(fl) > 4) and al_equal(al_at(fl, 0), s) and al_equal(al_at(fl, 4), w)):
+        return st
+    else:
+        return [al_at(st, 0), [s, al_at(fl, 1), al_at(fl, 2), xcb_flags_k(fl), w], al_at(st, 2), al_at(st, 3)]
+
+# Level B x86-64 step wrapper enforcing conservative EFLAGS MAY-undefined and MAY-secret per-flag tracking (with a MUST ZF_DEF witness).
+def xcb_step(c: XaiCfgMap, st, ins, idx: int):
+    w0 = xcb_flags_fu(xcb_flags(st))
+    fu0 = (w0 & 63)
+    ft0 = (w0 >> 6)
+    c1, st1, ctl, tgt = xcb_step_x64(c, st, ins, idx)
+    return (xcb_check_fu_read(c1, fu0, ins, idx), (
+        st1
+        if al_num_eq(ctl, 3)
+        else xcb_with_fu(st1, (xcb_step_fu(ins, st, fu0) | al_wrap((xcb_step_ft(ins, st, st1, ft0) << 6))))
+    ), ctl, tgt)
+
+# Level B CT transfer for 32-bit zero-extending ALU/shift opcodes 279 (`alu32-rr`) and 280 (`sh32-ri`, with true
+# 32-bit bit-31 sign-extension semantics for `sarl` `k=2` so `uub` never under-approximates sign-extended results).
+def xcb_step_alu32(c: XaiCfgMap, st, ins, idx: int):
+    op = head(ins)
+    al = xav_list_len(ins)
+    if al_num_eq(op, 279):
+        if (not (al_num_eq(al, 4) and
+            al_truthy(xav_reg_ok_p(nth(1, ins))) and
+            al_truthy(xav_reg_ok_p(nth(2, ins))) and
+            al_truthy(fixnump(nth(3, ins))) and
+            (nth(3, ins) >= 0) and
+            (nth(3, ins) <= 5))):
+            return (xct_viol(c, (xcb_where(c, idx) + ": invalid alu32-rr operand (fail closed)")), st, 3, None)
+        else:
+            d = nth(1, ins)
+            s = nth(2, ins)
+            k = nth(3, ins)
+            m32 = xct_const(4294967295)
+            a = xct_and(xcb_reg(st, d), m32)
+            b = xct_and(xcb_reg(st, s), m32)
+            op64 = (lambda __xar_k: (23 if al_equal(__xar_k, 0) else (24 if al_equal(__xar_k, 1) else (25 if al_equal(__xar_k, 2) else (26 if al_equal(__xar_k, 3) else (27 if al_equal(__xar_k, 4) else 37))))))(k)
+            if (al_num_eq(d, s) and (al_num_eq(k, 1) or al_num_eq(k, 4))):
+                return (c, xcb_set_flags(xcb_set_vn(st, d, xct_const(0), xcb_fresh(idx)), None, ["eq"]), 0, None)
+            else:
+                r0, _src = xcb_alu(op64, a, b, None)
+                pub_op = (al_bool((not al_truthy(xct_s(a)))) and al_bool((not al_truthy(xct_s(b)))))
+                fs = (
+                    al_or(al_at(xcb_flags(st), 0), lambda: al_bool((not al_truthy(pub_op))))
+                    if al_num_eq(k, 5)
+                    else al_bool((not al_truthy(pub_op)))
+                )
+                return (c, xcb_set_flags(xcb_set_vn(st, d, xct_and(r0, m32), xcb_fresh(idx)), fs, None), 0, None)
+    elif (not (al_num_eq(al, 4) and
+        al_truthy(xav_reg_ok_p(nth(1, ins))) and
+        al_truthy(fixnump(nth(2, ins))) and
+        (nth(2, ins) >= 1) and
+        (nth(2, ins) <= 31) and
+        al_truthy(fixnump(nth(3, ins))) and
+        (nth(3, ins) >= 0) and
+        (nth(3, ins) <= 2))):
+        return (xct_viol(c, (xcb_where(c, idx) + ": invalid sh32-ri operand (fail closed)")), st, 3, None)
+    else:
+        d = nth(1, ins)
+        imm = nth(2, ins)
+        k = nth(3, ins)
+        m32 = xct_const(4294967295)
+        a = xcb_reg(st, d)
+        a32 = xct_and(a, m32)
+        r = (xct_and(xct_shl_k(a32, imm), m32) if al_num_eq(k, 0) else (xct_and(xct_shr_k(a32, imm, None), m32) if al_num_eq(k, 1) else (
+            lambda ua:
+                (
+                    xct_and(xct_shr_k(a32, imm, None), m32)
+                    if (al_truthy(xct_hz(a)) or (numberp(ua) and (ua <= 2147483648)))
+                    else xct_with_nn(
+                        xct_mk(
+                            xct_s(a),
+                            ((xct_kz(a) >> (imm & 63)) if (imm < 16) else 0),
+                            ((xct_ko(a) >> (imm & 63)) if (imm < 16) else 0),
+                            None,
+                            True,
+                            xct_mem_rs(a),
+                            None
+                        )
+                    )
+                )
+        )((xct_uub_of(a32) if (al_truthy(xct_nn(a32)) and al_truthy(xct_scalar_p(a32))) else None))))
+        return (c, xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), xct_s(a), None), 0, None)
+
+# Direct CT unit checks for opcode 280 `sarl`, Level B undefined-OF rejection vs defined-ZF acceptance after `sh32-ri 2`,
+# opcode 279/281 public CF/OF after secret flags, and opcode 279 distinct-source `vn` + `r0 == 0` conditional `diz` preservation.
+def xcb_alu32_selftest_ok_p() -> bool:
+    c0 = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(xcb_arch_ctx(xct_new_ctx(None), "x64"), "check", True), "fn", "xfn_a32"), "fnname", "xfn_a32"), "iv", []), "lmap", map_put({}, ".L1", 10)), "mfns", {}), "states", {}), "leq", {})
+    st0 = xcb_entry_state(None, None)
+    st_sec = xcb_set(xcb_set(st0, 0, xct_const(100)), 1, xct_mk(True, 0, 0, None, None, None, None))
+    st_src = xcb_set_vn(xcb_set(st0, 0, xct_const(5)), 1, xct_const(-5), 77)
+    st_diz0 = xcb_set_vn(st0, 0, xct_mk(None, 0, 0, None, None, None, None), 88)
+    st_diz = [
+        map_put(al_at(st_diz0, 0), "diz", map_put({}, "slot0", True)),
+        al_at(st_diz0, 1),
+        al_at(st_diz0, 2),
+        al_at(st_diz0, 3)
+    ]
+    st_sf = xcb_set_flags(xcb_set(xcb_set(st0, 0, xct_const(42)), 1, xct_const(7)), True, None)
+    c1, s1, _f1, _t1 = xcb_step(c0, st0, [4, 0, 2147483648], 0)
+    c2, s2, _f2, _t2 = xcb_step(c1, s1, [280, 0, 15, 2], 1)
+    c3, s3, _f3, _t3 = xcb_step(c0, st0, [4, 0, 1000], 2)
+    c4, s4, _f4, _t4 = xcb_step(c3, s3, [280, 0, 2, 2], 3)
+    c5, s5, _f5, _t5 = xcb_step(c0, st_sec, [280, 1, 3, 1], 4)
+    c6, s6, _f6, _t6 = xcb_step(c0, st_sec, [279, 0, 1, 0], 5)
+    c7, s7, _f7, _t7 = xcb_step(c0, st_src, [279, 0, 1, 0], 6)
+    c8, s8, _f8, _t8 = xcb_step(c0, st_diz, [279, 1, 0, 0], 7)
+    c9, s9, _f9, _t9 = xcb_step(c0, st_sf, [280, 0, 2, 0], 8)
+    c9o, _s9o, _f9o, _t9o = xcb_step(c9, s9, [5, "o", ".L1"], 9)
+    c9e, _s9e, _f9e, _t9e = xcb_step(c9, s9, [5, "e", ".L1"], 9)
+    c10, s10, _f10, _t10 = xcb_step(c0, st_sf, [279, 0, 1, 5], 10)
+    c10b, _s10b, _f10b, _t10b = xcb_step(c10, s10, [5, "b", ".L1"], 11)
+    c11, s11, _f11, _t11 = xcb_step(c0, st_sf, [281, 0, 1, 3], 12)
+    c11b, _s11b, _f11b, _t11b = xcb_step(c11, s11, [5, "b", ".L1"], 13)
+    vneg = xcb_reg(s2, 0)
+    vpos = xcb_reg(s4, 0)
+    vs1 = xcb_reg(s5, 1)
+    vd279 = xcb_reg(s6, 0)
+    vs279 = xcb_reg(s7, 1)
+    vd279p = xcb_reg(s7, 0)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (xcb_bt_cl_selftest_ok_p(c0, st0, st_sf) if al_truthy(xct_fx(vd279p)) else None)
+                                                                                                                    if al_truthy(xct_nn(vd279p))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(xcb_flag_taint(xcb_flags(s9), "o"))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if (not al_truthy(xcb_flag_taint(xcb_flags(s9), "e")))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_equal(xcb_diz(s8), xcb_diz(st_diz))
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_equal(xcb_vn(s8, 0), 88)
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_equal(xcb_vn(s7, 1), 77)
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_equal(vs279, xcb_reg(st_src, 1))
+                                                                                            else None
+                                                                                        )
+                                                                                        if (not al_truthy(xct_nn(vs279)))
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_truthy(al_at(xcb_flags(s6), 0))
+                                                                                    else None
+                                                                                )
+                                                                                if al_truthy(xct_s(vd279))
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy(al_at(xcb_flags(s5), 0))
+                                                                            else None
+                                                                        )
+                                                                        if al_truthy(xct_s(vs1))
+                                                                        else None
+                                                                    )
+                                                                    if (xct_uub_of(vpos) <= 251)
+                                                                    else None
+                                                                )
+                                                                if numberp(xct_uub_of(vpos))
+                                                                else None
+                                                            )
+                                                            if al_truthy(xct_nn(vpos))
+                                                            else None
+                                                        )
+                                                        if ((xct_uub_of(vneg) is None) or (xct_uub_of(vneg) > 4294901760))
+                                                        else None
+                                                    )
+                                                    if al_truthy(xct_fx(vneg))
+                                                    else None
+                                                )
+                                                if al_truthy(xct_nn(vneg))
+                                                else None
+                                            )
+                                            if (c11b.get("viol") is None)
+                                            else None
+                                        )
+                                        if (c10b.get("viol") is None)
+                                        else None
+                                    )
+                                    if (c9e.get("viol") is None)
+                                    else None
+                                )
+                                if pairp(c9o.get("viol"))
+                                else None
+                            )
+                            if (c8.get("viol") is None)
+                            else None
+                        )
+                        if (c7.get("viol") is None)
+                        else None
+                    )
+                    if (c6.get("viol") is None)
+                    else None
+                )
+                if (c5.get("viol") is None)
+                else None
+            )
+            if (c4.get("viol") is None)
+            else None
+        )
+        if (c2.get("viol") is None)
+        else None
+    )
+
+# Direct CT unit checks for `bt` (263), CL shifts (0/1/1|65/unknown), `sh32; ror32 1`, mixed shift/imul join,
+# `imul-rri` `no-ovf` / `imul-rr` (37) public CF, and 64-bit `shl ri` (34) defined ZF vs undefined OF parity.
+# local
+def xcb_bt_cl_selftest_ok_p(c0: XaiCfgMap, st0, st_sf) -> bool:
+    sec = xct_mk(True, 0, 0, None, None, None, None)
+    st_sec_f = xcb_with_fu(xcb_set(xcb_set(st_sf, 0, xct_const(2)), 1, xct_const(1)), 992)
+    st_pub_f = xcb_with_fu(xcb_set_flags(xcb_set(xcb_set(st0, 0, sec), 1, xct_const(1)), None, None), 32)
+    st_cl0 = xcb_with_fu(xcb_set_flags(xcb_set(xcb_set(st0, 0, sec), 1, xct_const(0)), None, None), 32)
+    st_cl1 = xcb_set(xcb_set(st_sf, 0, xct_const(8)), 1, xct_const(1))
+    st_cl65 = xcb_set(xcb_set(st_sf, 0, xct_const(8)), 1, xct_const(65))
+    st_cljoin = xcb_join(st_cl1, st_cl65, 4)
+    cb1, sb1, _fb1, _tb1 = xcb_step(c0, st_sec_f, [263, 0, 1], 0)
+    cb1e, _s1e, _f1e, _t1e = xcb_step(cb1, sb1, [5, "e", ".L1"], 1)
+    cb1b, _s1b, _f1b, _t1b = xcb_step(cb1, sb1, [5, "b", ".L1"], 1)
+    cb2, sb2, _fb2, _tb2 = xcb_step(c0, st_pub_f, [263, 0, 1], 2)
+    cb2e, _s2e, _f2e, _t2e = xcb_step(cb2, sb2, [5, "e", ".L1"], 3)
+    cb2b, _s2b, _f2b, _t2b = xcb_step(cb2, sb2, [5, "b", ".L1"], 3)
+    cc0, sc0, _fc0, _tc0 = xcb_step(c0, st_cl0, [57, 0], 4)
+    cc0e, _sc0e, _fc0e, _tc0e = xcb_step(cc0, sc0, [5, "o", ".L1"], 5)
+    cc1, sc1, _fc1, _tc1 = xcb_step(c0, st_cljoin, [57, 0], 6)
+    cc1o, _sc1o, _fc1o, _tc1o = xcb_step(cc1, sc1, [5, "o", ".L1"], 7)
+    cm77, sm77, _fm77, _tm77 = xcb_step(c0, xcb_set(st_sf, 1, xct_const(31)), [77, 0, 1, 3], 8)
+    cm77b, _sm77b, _fm77b, _tm77b = xcb_step(cm77, sm77, [5, "b", ".L1"], 9)
+    cm37, sm37, _fm37, _tm37 = xcb_step(c0, st_sf, [37, 0, 1], 10)
+    cm37b, _sm37b, _fm37b, _tm37b = xcb_step(cm37, sm37, [5, "b", ".L1"], 11)
+    cs64, ss64, _fs64, _ts64 = xcb_step(c0, st_sf, [34, 0, 2], 12)
+    cs64e, _ss64e, _fs64e, _ts64e = xcb_step(cs64, ss64, [5, "e", ".L1"], 13)
+    cs64o, _ss64o, _fs64o, _ts64o = xcb_step(cs64, ss64, [5, "o", ".L1"], 13)
+    cr0, sr0, _fr0, _tr0 = xcb_step(cs64, ss64, [137, 0, 1], 14)
+    cr0o, _sr0o, _fr0o, _tr0o = xcb_step(cr0, sr0, [5, "o", ".L1"], 15)
+    cr0e, _sr0e, _fr0e, _tr0e = xcb_step(cr0, sr0, [5, "e", ".L1"], 15)
+    smix = xcb_join(ss64, sm37, 4)
+    cmxb, _smxb, _fmxb, _tmxb = xcb_step(c0, smix, [5, "b", ".L1"], 16)
+    cmxe, _smxe, _fmxe, _tmxe = xcb_step(c0, smix, [5, "e", ".L1"], 16)
+    ctz, stz, _ftz, _ttz = xcb_step(c0, st_sec_f, [189, 0, 1], 17)
+    ctzb, _stzb, _ftzb, _ttzb = xcb_step(ctz, stz, [5, "b", ".L1"], 18)
+    ctze, _stze, _ftze, _ttze = xcb_step(ctz, stz, [5, "e", ".L1"], 18)
+    return (
+        pairp(cb1e.get("viol")) and
+        (
+            al_bool((cb1b.get("viol") is None)) and
+            (
+                al_bool(al_num_eq(xcb_decide("b", al_at(xcb_flags(sb1), 1)), 1)) and
+                (
+                    al_bool((cb2e.get("viol") is None)) and
+                    (
+                        pairp(cb2b.get("viol")) and
+                        (
+                            al_bool((cc0e.get("viol") is None)) and
+                            (
+                                al_bool(al_num_eq(xcb_cl_known(xcb_reg(st_cljoin, 1)), 1)) and
+                                (
+                                    al_bool((cc1o.get("viol") is None)) and
+                                    (
+                                        al_bool((cm77b.get("viol") is None)) and
+                                        (
+                                            al_bool((cm37b.get("viol") is None)) and
+                                            (
+                                                al_bool((cs64e.get("viol") is None)) and
+                                                (
+                                                    pairp(cs64o.get("viol")) and
+                                                    (
+                                                        al_bool((cr0o.get("viol") is None)) and
+                                                        (
+                                                            al_bool((cr0e.get("viol") is None)) and
+                                                            (
+                                                                al_bool((cmxb.get("viol") is None)) and
+                                                                (pairp(cmxe.get("viol")) and (pairp(ctzb.get("viol")) and al_bool((ctze.get("viol") is None))))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
