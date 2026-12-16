@@ -10,6 +10,8 @@
           quiet-cpus select-quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
           parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p insns-stable-p rss-spread-within-p parse-rss-kb
           run-dynamic-pool run-solo-task can-backfill-builds-p band-cost split-rep-compiles
+          solo-rss-compile-ids split-solo-rss-compiles solo-rss-rep-limit compile-out-path
+          baseline-pc-lib-os-compat-p run-and-absorb-solo-rss
           stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec path-absent-p clean-stage2-files
           absorb-stage2-reps
           stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks
@@ -1195,6 +1197,156 @@
   ;; Partitions repeating compiles (all except full1/heavy1) into #(nonrss-compiles rss-compiles) with zero overlap.
   (def split-rep-compiles ((cs (list any)) (rss-ids (list str))) -> (vec any)
     (split-rep-loop cs rss-ids nil nil))
+
+  ;; Compiles whose peak RSS is sensitive to Phase-1 / extra-reps parallel context inflation and therefore
+  ;; run all repetitions 1..reps strictly solo on one pinned quiet physical core in Phase 2 (v3.0.8).
+  (def solo-rss-compile-ids () -> (list str)
+    (list "pc_lib_os"))
+
+  ;; Loop of split-solo-rss-compiles: preserves original order in both partitions in a single O(n) pass.
+  (def- split-solo-rss-loop ((cs (list any)) (sids (list str)) (par (list any)) (solo (list any))) -> (vec any)
+    (if (null cs)
+      (vec (reverse par) (reverse solo))
+      (let ((c (car cs)))
+        (if (member-str (at c 0) sids)
+          (split-solo-rss-loop (cdr cs) sids par (cons c solo))
+          (split-solo-rss-loop (cdr cs) sids (cons c par) solo)))))
+
+  ;; Partitions compile catalog entries into #(parallel-compiles solo-rss-compiles) with zero overlap.
+  (def split-solo-rss-compiles ((cs (list any))) -> (vec any)
+    (split-solo-rss-loop cs (solo-rss-compile-ids) nil nil))
+
+  ;; Repetition ceiling for a solo RSS compile entry (full1/heavy1 drops to 1 when maxrss is unavailable).
+  (def solo-rss-rep-limit ((cfg any) (c (vec any)) (max-rep i64)) -> i64
+    (if (and (or (equal (at c 1) "full1") (equal (at c 1) "heavy1")) (not (rss-ok-p cfg)))
+      1
+      max-rep))
+
+  ;; Single-source O(1) output artifact path for compile catalog entry (rep 1 has no .r1 suffix, matching
+  ;; Phase-3 size/format consumers; reps >= 2 carry .r<rep> suffix). Shared with check_perf_guard:compile-out.
+  (def compile-out-path ((work str) (id str) (rep i64) (kind str) (target str)) -> str
+    (cat work "/" id (if (fx= rep 1) "" (cat ".r" (str rep)))
+         (cond
+           ((equal kind "elf") ".elf")
+           ((s/starts-with target "wasm32") ".wasm")
+           ((s/contains target "windows") ".obj")
+           (t ".o"))))
+
+  ;; True when baseline base-m is compatible with cfg's pc_lib_os RSS measurement mode.
+  ;; Rejects legacy/parallel baselines ONLY when the current run will actually collect mem.pc_lib_os.max_rss_kb
+  ;; (rss-ok-p is true and pc_lib_os is selected in cfg["compiles"]), allowing non-RSS runs on no-CC hosts.
+  (def- has-compile-id-p ((cs (list any)) (id str)) -> bool
+    (cond
+      ((null cs) nil)
+      ((equal (at (car cs) 0) id) t)
+      (t (has-compile-id-p (cdr cs) id))))
+
+  (def baseline-pc-lib-os-compat-p ((cfg any) (base-m any)) -> bool
+    (if (and (mapp base-m)
+             (rss-ok-p cfg)
+             (has base-m "mem.pc_lib_os.max_rss_kb")
+             (has-compile-id-p (get cfg "compiles") "pc_lib_os"))
+      (and (has base-m "__pc_lib_os_rss_solo__") (not (null (get base-m "__pc_lib_os_rss_solo__"))))
+      t))
+
+  ;; Derives the O(1) output artifact path directly from catalog entry c without rescanning compile-catalog.
+  (def- solo-compile-out ((cfg any) (c (vec any)) (rep i64)) -> str
+    (compile-out-path (get cfg "work") (at c 0) rep (at c 5) (at c 4)))
+
+  ;; Builds the cold compile argv for catalog entry c writing to out.
+  (def- solo-compile-argv ((cfg any) (c (vec any)) (out str)) -> (list str)
+    (append (list (get cfg "alien") "--no-macro-cache" "--file" (at c 2) (at c 3) "--target" (at c 4))
+            (append (at c 6) (list (if (equal (at c 5) "elf") "--out-elf" "--out-obj") out))))
+
+  ;; Formats integer list xs as comma-separated values (e.g. "84100, 84100, 85428").
+  (def- fmt-int-csv-m ((xs (list i64)) (acc str)) -> str
+    (if (null xs)
+      acc
+      (fmt-int-csv-m (cdr xs) (cat acc (if (equal acc "") "" ", ") (str (car xs))))))
+
+  ;; Absorbs one completed solo RSS compile repetition: returns #(st1 ok-bool) in O(1) without scanning errors.
+  ;; Validates rc, non-empty output, rep-1 byte-for-byte identity, complete 4-counter PMU, and strict positive RSS.
+  (def- absorb-solo-rss-one ((cfg any) (st any) (c (vec any)) (r any) (rep i64)) -> (vec any) (!fs-ro !try)
+    (let* ((id (at c 0))
+           (tid (cat "c:" id ":" (str rep)))
+           (out (solo-compile-out cfg c rep))
+           (out1 (solo-compile-out cfg c 1))
+           (pf (perf-file cfg tid))
+           (pp (if (and (get cfg "perf") (sh/file-p pf)) (parse-perf-v3 (read-file-or-empty pf)) (vec -1 -1 -1 -1 -1)))
+           (nf (ns-file cfg tid))
+           (ns (if (sh/file-p nf) (at (scan-uint (s/trim (read-file-or-empty nf)) 0 0 0) 0) 0))
+           (us0 (cond ((fx>= (at pp 4) 50) (at pp 4)) ((fx>= ns 50000) (fx/ ns 1000)) (t (fx* (at r 4) 1000))))
+           (us (if (fx>= us0 50) us0 -1))
+           (pfx (cat "compile." id)))
+      (cond
+        ((null r) (vec (add-err st (cat "compile " id " rep " (str rep) ": no result")) nil))
+        ((not (fx= (at r 1) 0))
+         (vec (add-err st (cat "compile " id " failed rc=" (str (at r 1)) ": " (tail-text (at r 3)))) nil))
+        ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
+         (vec (add-err st (cat "compile " id " exited 0 without writing " out)) nil))
+        ((and (fx> rep 1) (or (not (sh/file-p out1)) (fx<= (sh/file-size out1) 0)))
+         (vec (add-err st (cat "compile " id ": repetition 1 output missing for comparison")) nil))
+        ((and (fx> rep 1) (not (sh/files-equal-p out out1)))
+         (vec (add-err st (cat "compile " id ": repetition " (str rep) " output differs from rep 1")) nil))
+        (t (let* ((pmu-err (cond
+                             ((not (get cfg "perf")) "")
+                             ((fx<= (at pp 0) 0) (cat pfx ": perf produced no instruction count (" tid ")"))
+                             ((not (perf-sample-ok-p cfg pp))
+                              (cat pfx ": perf produced incomplete 4-counter PMU sample (" tid ")"))
+                             (t "")))
+                  (st1 (if (equal pmu-err "") st (add-err st pmu-err)))
+                  (sm0 (get st1 "samples"))
+                  (s1 (add-sample sm0 (cat pfx ".insns") (if (fx> (at pp 0) 0) (at pp 0) -1)))
+                  (s2 (if (and (get cfg "perf") (get cfg "perf-full"))
+                        (add-sample (add-sample (add-sample s1 (cat pfx ".cycles") (if (fx> (at pp 1) 0) (at pp 1) -1))
+                                                (cat pfx ".branches") (if (fx> (at pp 2) 0) (at pp 2) -1))
+                                    (cat pfx ".branch_misses") (at pp 3))
+                        s1))
+                  (st2 (put st1 "samples" (add-sample s2 (cat pfx ".wall_us") us))))
+             (if (rss-ok-p cfg)
+               (let ((kb (parse-rss-kb (read-file-or-empty (rss-file cfg tid)))))
+                 (if (fx> kb 0)
+                   (vec (put st2 "samples" (add-sample (get st2 "samples") (cat "mem." id ".max_rss_kb") kb))
+                        (equal pmu-err ""))
+                   (vec (add-err st2 (cat "mem." id ": no peak RSS recorded")) nil)))
+               (vec st2 (equal pmu-err ""))))))))
+
+  ;; Runs repetitions rep..end-rep of one solo RSS compile strictly 1-at-a-time pinned on one quiet physical core.
+  ;; Fails closed if maxrss is active without CPU pinning; catches execution throws via xa-try; stops immediately
+  ;; in O(1) after any repetition that fails validation (rc!=0, empty output, bad RSS/PMU, SHA mismatch).
+  (def- run-solo-rss-one ((cfg any) (st any) (c (vec any)) (rep i64) (end-rep i64)) -> any (!io !fs-ro !exec !try)
+    (cond
+      ((fx> rep end-rep) st)
+      ((and (rss-ok-p cfg) (not (stage2-pin-ready-p cfg)))
+       (add-err st (cat "solo RSS " (at c 0) ": requires taskset and an allowed physical CPU for pinned solo measurement")))
+      (t (let* ((id (at c 0))
+                (tid (cat "c:" id ":" (str rep)))
+                (out (solo-compile-out cfg c rep))
+                (tk (vec 1 tid (solo-compile-argv cfg c out) (single-compile-env) (get cfg "root") t t
+                         (if (rss-ok-p cfg) (rss-file cfg tid) "") (perf-file cfg tid) (ns-file cfg tid)))
+                (tr (xa-try (lambda () -> any (run-solo-task cfg tk))))
+                (r (if (eq (at tr 0) 'ok) (at tr 1) (vec tid 1 "" (str (at tr 1)) 0)))
+                (ar (absorb-solo-rss-one cfg st c r rep)))
+           (if (not (at ar 1))
+             (at ar 0)
+             (run-solo-rss-one cfg (at ar 0) c (fx+ rep 1) end-rep))))))
+
+  ;; Runs all selected solo RSS compiles (v3.0.8: pc_lib_os) strictly solo in Phase 2 (single production path
+  ;; shared with selftest), logging chronological per-rep KiB on [INFO] solo RSS <id> when start-rep == 1.
+  (def run-and-absorb-solo-rss ((cfg any) (st any) (cs (list any)) (start-rep i64) (max-rep i64)) -> any (!io !fs-ro !exec !try)
+    (if (null cs)
+      st
+      (let* ((c (car cs))
+             (id (at c 0))
+             (end-rep (solo-rss-rep-limit cfg c max-rep))
+             (st1 (if (fx<= start-rep end-rep) (run-solo-rss-one cfg st c start-rep end-rep) st))
+             (raw-rs (if (fx= start-rep 1) (get (get st1 "samples") (cat "mem." id ".max_rss_kb")) nil))
+             (st2 (if (pairp raw-rs)
+                    (put st1 "notes"
+                         (cons (cat "solo RSS " id " (reps: " (fmt-int-csv-m (reverse raw-rs) "") " KiB)")
+                               (get st1 "notes")))
+                    st1)))
+        (run-and-absorb-solo-rss cfg st2 (cdr cs) start-rep max-rep))))
 
   ;; True when cfg is eligible for the quiet 3-core stage2_self fast path:
   ;; budgeted host (stage2-rss-budget > 0), normal run (neither --ratchet, --baseline, nor --stage2-solo),
