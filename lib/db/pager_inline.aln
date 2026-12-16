@@ -193,33 +193,36 @@
            (if (fx= tc 5) (enc-row (strbuf-push-str! (push-uv sb (len x)) x) vs types j n (fxor bm (fxshl 1 sh)) nb o zs)
              (fail-row sb o zs)))))))
 
-  ;; Append the batch rows rows[i..n) to sb (enc-row each), stopping at the first row that fails.
-  (def- batch-enc ((sb !strbuf) (rows (vec dbt/DbRow)) (types i64) (nb i64) (zs str) (i i64) (n i64)) -> !strbuf
+  ;; Append the batch rows rows[i..n) to sb (enc-row each), stopping at the first row that fails (arity, type, or > INL-MAX).
+  (def- batch-enc ((sb !strbuf) (rows (vec dbt/DbRow)) (types i64) (ncols i64) (nb i64) (zs str) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((vs (dbt/dbrow-vals (at rows i)))
              (o (strbuf-len sb))
-             ((s1 !strbuf) (enc-row sb vs types 0 (len vs) 0 nb o zs)))
-        (if (fx= (fxmod (fx- (strbuf-len s1) o) 7) 0) (batch-enc s1 rows types nb zs (fx+ i 1) n) s1))))
+             ((s1 !strbuf) (if (fx= (len vs) ncols)
+                             (enc-row sb vs types 0 ncols 0 nb o zs)
+                             (fail-row sb o zs))))
+        (if (fx= (fxmod (fx- (strbuf-len s1) o) 7) 0) (batch-enc s1 rows types ncols nb zs (fx+ i 1) n) s1))))
 
   ;; The inline encodings of rows as one byte string with no per-row string (the fresh-load path of db.pager_schema),
   ;; in one pass per value: row by row the encoded values (inl-encode-typed's bytes after its bitmap), zero padding, the
   ;; nb bitmap bytes and the entry count k, 7 k bytes in all, so the string length is 7 times the total entry count and
   ;; a reader walks the rows from the end (inl-batch-head, inl-batch-data reassemble inl-encode-typed's byte order). A
-  ;; length that is not a multiple of 7 (fail-row) means a value does not fit its column type or a row exceeds INL-MAX.
+  ;; length that is not a multiple of 7 (fail-row) means a row arity or type mismatch or a row over INL-MAX.
   (def inl-encode-batch ((rows (vec dbt/DbRow)) (types i64) (ncols i64)) -> str
     (if (or (fx< ncols 0) (fx> ncols 20))
       "!"
       (let* ((n (len rows))
              (cap0 (if (fx> n 4194300) 67108864 (fx+ (fx* n 16) 64)))
              (cap (if (fx> cap0 67108864) 67108864 cap0)))
-        (strbuf-to-str (batch-enc (strbuf-new cap) rows types (fxshr (fx+ ncols 3) 2) (bytes-u64 0) 0 n)))))
+        (strbuf-to-str (batch-enc (strbuf-new cap) rows types ncols (fxshr (fx+ ncols 3) 2) (bytes-u64 0) 0 n)))))
 
   ;; Head word of the batch row whose 7 k bytes start at byte o of bs (k entries, data words from slot base, nb bitmap
   ;; bytes stored just before the last byte): the bitmap, then the first 6 - nb value bytes (0 when out of bounds).
   (def inl-batch-head ((bs str) (o i64) (k i64) (base i64) (nb i64)) -> i64
     (let ((blen (len bs)))
-      (if (or (fx< o 0) (fx< k 1) (fx> k 10) (fx< nb 0) (fx> nb 5) (fx> o blen) (fx> (fx* 7 k) (fx- blen o)))
+      (if (or (fx< o 0) (fx< k 1) (fx> k 10) (fx< base 0) (fx> base (fx- 32 k))
+              (fx< nb 0) (fx> nb 5) (fx> o blen) (fx> (fx* 7 k) (fx- blen o)))
         0
         (let* ((e (fx+ o (fx* 7 k)))
                (bm (le-at bs (fx- (fx- e 1) nb) nb 0))
