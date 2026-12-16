@@ -1253,6 +1253,59 @@
           (and (res/err-p r17) (equal (res/err-err r17) "ERR_ARG: V14 table count exceeds limit")
                (res/err-p r257) (equal (res/err-err r257) "ERR_ARG: V14 table count exceeds limit"))))))
 
+;; Group E: 61-bit timer/expiry saturation across os_net_core_ifc, os_net_core_route, and os_net_core_pipe.
+(def- test-group-e-timer-saturation () -> (list (pair str bool))
+  (let* ((hi 1152921504606846900)
+         (mx 1152921504606846975)
+         (lip (prof/os-net-ipv4-bytes 192 168 1 10))
+         (pip (prof/os-net-ipv4-bytes 93 184 216 34))
+         ;; 1. os_net_core_ifc: all 4 tuple-hold sites saturate at FIXNUM_MAX and keep port busy across sweep.
+         (t0 (ifc/net-tuple-table-new 1))
+         (r1 (ifc/net-tuple-reserve t0 1 5 1 lip pip 443 nil 1 1 500 (list 50000) hi))
+         (tc1 (ifc/net-tuple-close (ifc/tupleallocresult-table r1) (ifc/tupleallocresult-token-id r1) hi))
+         (e1 (get (ifc/tupletable-entries tc1) (ifc/tupleallocresult-token-id r1)))
+         (close-ok (and (fx= (ifc/tupleentry-hold-until-ms e1) mx)
+                        (ifc/net-tuple-port-busy-p tc1 lip 50000 hi)
+                        (fx= (ifc/tupletable-total-count (ifc/net-tuple-sweep tc1 hi)) 1)))
+         (r2 (ifc/net-tuple-reserve t0 1 5 1 lip pip 443 nil 2 1 500 (list 50001) hi))
+         (tid2 (ifc/tupleallocresult-token-id r2))
+         (tx2 (ifc/net-tuple-tx-complete
+                (ifc/net-tuple-close (ifc/net-tuple-add-tx (ifc/tupleallocresult-table r2) tid2) tid2 hi)
+                tid2 hi))
+         (e2 (get (ifc/tupletable-entries tx2) tid2))
+         (txc-ok (and (fx= (ifc/tupleentry-hold-until-ms e2) mx)
+                      (ifc/net-tuple-port-busy-p tx2 lip 50001 hi)
+                      (fx= (ifc/tupletable-total-count (ifc/net-tuple-sweep tx2 hi)) 1)))
+         (r3 (ifc/net-tuple-reserve t0 1 5 1 lip pip 443 nil 3 1 500 (list 50002) hi))
+         (tr3 (ifc/net-tuple-ifc-retire (ifc/tupleallocresult-table r3) hi))
+         (e3 (get (ifc/tupletable-entries tr3) (ifc/tupleallocresult-token-id r3)))
+         (ret-ok (and (fx= (ifc/tupleentry-hold-until-ms e3) mx)
+                      (ifc/net-tuple-port-busy-p tr3 lip 50002 hi)
+                      (fx= (ifc/tupletable-total-count (ifc/net-tuple-sweep tr3 hi)) 1)))
+         (r4 (ifc/net-tuple-reserve t0 1 5 1 lip pip 443 nil 4 1 500 (list 50003) hi))
+         (tid4 (ifc/tupleallocresult-token-id r4))
+         (tr4 (ifc/net-tuple-ifc-confirm-retire
+                (ifc/net-tuple-ifc-retire (ifc/net-tuple-add-tx (ifc/tupleallocresult-table r4) tid4) hi) hi))
+         (e4 (get (ifc/tupletable-entries tr4) tid4))
+         (conf-ok (and (fx= (ifc/tupleentry-hold-until-ms e4) mx)
+                       (ifc/net-tuple-port-busy-p tr4 lip 50003 hi)
+                       (fx= (ifc/tupletable-total-count (ifc/net-tuple-sweep tr4 hi)) 1)))
+         ;; 2. os_net_core_route: os-net-dns-capped-expiry-ms saturates at FIXNUM_MAX and cache lookup hits.
+         (cexp (route/os-net-dns-capped-expiry-ms hi 60))
+         (jexp (route/os-net-dns-joint-expiry-2 hi 60 hi 300))
+         (tkt-hi (route/make-dnssourceticket (route/DNS-SRC-DOH) 1 0 1 1 cexp 0 0 0))
+         (cm1 (route/route-dns-cache-put (map) hi 5 1 1 0 1 "sat.example" 1 (list pip) 60 tkt-hi))
+         (cg1 (route/route-dns-cache-get-at cm1 hi 1 1 0 1 5 1 "sat.example" 1))
+         (ce1 (cdr cg1))
+         (route-ok (and (fx= cexp mx) (fx= (car jexp) mx) (not (cdr jexp))
+                        (not (null ce1))
+                        (if (null ce1) nil (fx= (route/dnscacheentry-expires-ms ce1) mx)))))
+    (list
+      (ck "E1: os_net_core_ifc tuple-hold deadlines saturate at FIXNUM_MAX across all 4 close/retire sites"
+          (and close-ok txc-ok ret-ok conf-ok))
+      (ck "E2: os_net_core_route os-net-dns-capped-expiry-ms saturates at FIXNUM_MAX and preserves cache hit"
+          route-ok))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1274,7 +1327,8 @@
                (section "Group D3: no-IRQ admin-only drain & pre-close active_ops" (test-group-d-admin-drain))
                (section "Group D4: respawn power/fault races & active_ops==1 enable claim" (test-group-d-respawn-races))
                (section "Group D5: leaf-PermitLock power-xn, M6 revocation & initial-up" (test-group-d-power-xn))
-               (section "Group D6: positive Path A/B resume & isolated V24/v3/ACT-LOST" (test-group-d-resume-paths))))
+               (section "Group D6: positive Path A/B resume & isolated V24/v3/ACT-LOST" (test-group-d-resume-paths))
+               (section "Group E: 61-bit timer saturation (core_ifc, core_route)" (test-group-e-timer-saturation))))
          (total (sum-at rs 0 0))
          (fails (sum-at rs 1 0)))
     (print (cat "OS_NET_V3_POLICY_CHECKS=" (str total) " FAILURES=" (str fails)))
