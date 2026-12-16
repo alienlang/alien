@@ -743,53 +743,12 @@ def xa_air_l_uniq_fresh_base(bn, argc):
 # gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
 # diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 def xa_air_l_ro_upd_idx(bn, argc):
-    if (al_num_eq(argc, 8) and al_equal(bn, "f32-vec-dot-batch")):
-        return 7
-    elif (al_num_eq(argc, 9) and al_equal(bn, "ext-bytes-f32-dot-batch")):
-        return 8
-    elif (al_num_eq(argc, 4) and al_equal(bn, "ext-bytes-f32-beam-search")):
-        return 3
-    elif (al_num_eq(argc, 9) and al_equal(bn, "u8-vec-png-unfilter-row")):
-        return 2
-    elif ((al_num_eq(argc, 8) and al_equal(bn, "u8-vec-byte-op")) or
-        (al_num_eq(argc, 6) and (al_equal(bn, "i32-vec-vp8l-xform") or al_equal(bn, "u8-vec-vp8-lpf"))) or
-        (al_num_eq(argc, 5) and al_equal(bn, "i32-vec-simd-batch"))):
-        return 1
-    elif ((al_num_eq(argc, 8) and
-            (al_equal(bn, "u8-vec-blit-2d") or
-                al_equal(bn, "u8-vec-macc-u8") or
-                al_equal(bn, "u8-vec-resample-h") or
-                al_equal(bn, "u8-vec-resample-v16") or
-                al_equal(bn, "secret-slot-quic-1rtt-seal-into"))) or
-        (al_num_eq(argc, 7) and
-            (al_equal(bn, "u8-vec-deinterleave") or
-                al_equal(bn, "u8-vec-interleave") or
-                al_equal(bn, "secret-slot-aead-seal-into") or
-                al_equal(bn, "secret-slot-aead-open-into") or
-                al_equal(bn, "secret-slot-quic-1rtt-open-into") or
-                al_equal(bn, "i32-vec-argon2-fill-block") or
-                al_equal(bn, "i64-vec-jpeg-fdct8x8"))) or
-        (al_num_eq(argc, 6) and (al_equal(bn, "u8-vec-lut256") or al_equal(bn, "u8-vec-swizzle4"))) or
-        (al_num_eq(argc, 5) and
-            (al_equal(bn, "u8-vec-copy") or
-                al_equal(bn, "i32-vec-jpeg-idct8x8") or
-                al_equal(bn, "i32-vec-cms3-add")))):
-        return 0
-    elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
-        return 6
-    elif (al_num_eq(argc, 6) and
-        (al_equal(bn, "u8-vec-hamming-rows") or al_equal(bn, "u8-vec-adc-rows"))):
-        return 5
-    elif ((al_num_eq(argc, 4) and al_equal(bn, "f64-beam-reset")) or
-        (al_num_eq(argc, 7) and al_equal(bn, "f64-beam-merge")) or
-        (al_num_eq(argc, 2) and al_equal(bn, "f64-beam-pop")) or
-        (al_num_eq(argc, 3) and al_equal(bn, "f64-beam-sort")) or
-        (al_num_eq(argc, 10) and al_equal(bn, "f32-vec-rng-select")) or
-        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-step")) or
-        (al_num_eq(argc, 10) and al_equal(bn, "f32-beam-search")) or
-        (al_num_eq(argc, 4) and
-            (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")))):
-        return 0
+    code = xa_kv_uint(
+        bn,
+        " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 "
+    )
+    if ((code >= 0) and al_num_eq(argc, (code >> 4))):
+        return (code & 15)
     else:
         return -1
 

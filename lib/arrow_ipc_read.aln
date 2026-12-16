@@ -98,18 +98,22 @@
 
   ;; Decodes one compressed buffer: an 8-byte little-endian uncompressed length (-1: the rest is stored raw), else
   ;; one frame whose output must be exactly that long (a declared 0 still needs one valid empty frame, as in
-  ;; Arrow C++). Callers charge job-cost to the byte budget first.
+  ;; Arrow C++). Single-uncompressed-block LZ4 frames borrow the input string zero-copy. Callers charge job-cost first.
   (def run-job ((j Job)) -> (r/Result m/Buf str)
     (let ((s (job-src j)) (p (job-pos j)) (n (job-len j)) (cost (job-cost j)))
       (cond ((fx< cost 0) (r/Err "arrow: invalid compressed buffer length prefix"))
             ((fx< n 8) (r/Err "arrow: compressed buffer shorter than its length prefix"))
             ((and (fx= cost 0) (fx= (bytes-u32-at s p) 4294967295)) (r/Ok (m/make-buf s (fx+ p 8) (fx- n 8))))
-            (t (let ((res (if (fx= (job-codec j) 0)
-                            (z4/frame-decompress-range s (fx+ p 8) (fx+ p n) cost)
-                            (zstd/decompress-limits (sub s (fx+ p 8) (fx+ p n)) cost 134217728))))
-                 (match res
+            ((fx= (job-codec j) 0)
+             (bind ((rq i64) (rn i64)) (z4/raw-frame-span s (fx+ p 8) (fx+ p n) cost)
+               (if (and (fx>= rq 0) (fx= rn cost))
+                 (r/Ok (m/make-buf s rq rn))
+                 (match (z4/frame-decompress-range s (fx+ p 8) (fx+ p n) cost)
                    ((r/Err e) (r/Err (cat "arrow: " e)))
-                   ((r/Ok x) (if (fx= (len x) cost) (r/Ok (m/make-buf x 0 cost)) (r/Err "arrow: decompressed buffer length mismatch")))))))))
+                   ((r/Ok x) (if (fx= (len x) cost) (r/Ok (m/make-buf x 0 cost)) (r/Err "arrow: decompressed buffer length mismatch")))))))
+            (t (match (zstd/decompress-limits (sub s (fx+ p 8) (fx+ p n)) cost 134217728)
+                 ((r/Err e) (r/Err (cat "arrow: " e)))
+                 ((r/Ok x) (if (fx= (len x) cost) (r/Ok (m/make-buf x 0 cost)) (r/Err "arrow: decompressed buffer length mismatch"))))))))
 
   ;; True when j is a valid raw (-1 length prefix) buffer needing no decompression.
   (def- raw-job? ((j Job) (cost i64)) -> bool
@@ -146,6 +150,12 @@
           ((raw-job? j cost)
            (let ((raw-buf (m/make-buf (job-src j) (fx+ (job-pos j) 8) (fx- (job-len j) 8))))
              (split-jobs js (fx+ i 1) n (vec-set out i (r/Ok raw-buf)) act acnt abytes)))
+          ((fx= (job-codec j) 0)
+           (let ((s (job-src j)) (p (job-pos j)) (jn (job-len j)))
+             (bind ((rq i64) (rn i64)) (z4/raw-frame-span s (fx+ p 8) (fx+ p jn) cost)
+               (if (and (fx>= rq 0) (fx= rn cost))
+                 (split-jobs js (fx+ i 1) n (vec-set out i (r/Ok (m/make-buf s rq rn))) act acnt abytes)
+                 (split-jobs js (fx+ i 1) n out (cons (cons i j) act) (fx+ acnt 1) (fx+ abytes jn))))))
           (t
            (split-jobs js (fx+ i 1) n out (cons (cons i j) act) (fx+ acnt 1) (fx+ abytes (job-len j))))))))
 
@@ -319,28 +329,24 @@
       (let ((x (bytes-u32-at s q)))
         (if (or (fx< x prev) (fx> x lim)) -1 (offsets32-tail s (fx+ q 4) qend x lim)))))
 
-  ;; Checks 16 int32 offsets (64 bytes, 1 cache line) per iteration via untagged u64 differences (zero tag shifts,
-  ;; zero spills, single branch).
+  ;; Checks 16 int32 offsets (64 bytes, 1 cache line) per iteration via untagged u64 differences with a balanced
+  ;; depth-4 u64-or error tree (zero tag shifts, zero spills, single branch, 4x shorter dependency chain).
   (def- offsets32-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (lim i64)) -> i64
     (if (fx>= q qstop) (offsets32-tail s q qend prev lim)
       (let* ((up (u64 prev)) (ulim (u64 lim))
-             (x0 (u64 (bytes-u32-at s q))) (b0 (u64- x0 up))
-             (x1 (u64 (bytes-u32-at s (fx+ q 4)))) (b1 (u64-or b0 (u64- x1 x0)))
-             (x2 (u64 (bytes-u32-at s (fx+ q 8)))) (b2 (u64-or b1 (u64- x2 x1)))
-             (x3 (u64 (bytes-u32-at s (fx+ q 12)))) (b3 (u64-or b2 (u64- x3 x2)))
-             (x4 (u64 (bytes-u32-at s (fx+ q 16)))) (b4 (u64-or b3 (u64- x4 x3)))
-             (x5 (u64 (bytes-u32-at s (fx+ q 20)))) (b5 (u64-or b4 (u64- x5 x4)))
-             (x6 (u64 (bytes-u32-at s (fx+ q 24)))) (b6 (u64-or b5 (u64- x6 x5)))
-             (x7 (u64 (bytes-u32-at s (fx+ q 28)))) (b7 (u64-or b6 (u64- x7 x6)))
-             (x8 (u64 (bytes-u32-at s (fx+ q 32)))) (b8 (u64-or b7 (u64- x8 x7)))
-             (x9 (u64 (bytes-u32-at s (fx+ q 36)))) (b9 (u64-or b8 (u64- x9 x8)))
-             (xa (u64 (bytes-u32-at s (fx+ q 40)))) (ba (u64-or b9 (u64- xa x9)))
-             (xb (u64 (bytes-u32-at s (fx+ q 44)))) (bb (u64-or ba (u64- xb xa)))
-             (xc (u64 (bytes-u32-at s (fx+ q 48)))) (bc (u64-or bb (u64- xc xb)))
-             (xd (u64 (bytes-u32-at s (fx+ q 52)))) (bd (u64-or bc (u64- xd xc)))
-             (xe (u64 (bytes-u32-at s (fx+ q 56)))) (be (u64-or bd (u64- xe xd)))
-             (xf (u64 (bytes-u32-at s (fx+ q 60))))
-             (bad (u64-or be (u64-or (u64- xf xe) (u64- ulim xf)))))
+             (x0 (u64 (bytes-u32-at s q))) (x1 (u64 (bytes-u32-at s (fx+ q 4))))
+             (x2 (u64 (bytes-u32-at s (fx+ q 8)))) (x3 (u64 (bytes-u32-at s (fx+ q 12))))
+             (d0 (u64-or (u64-or (u64- x0 up) (u64- x1 x0)) (u64-or (u64- x2 x1) (u64- x3 x2))))
+             (x4 (u64 (bytes-u32-at s (fx+ q 16)))) (x5 (u64 (bytes-u32-at s (fx+ q 20))))
+             (x6 (u64 (bytes-u32-at s (fx+ q 24)))) (x7 (u64 (bytes-u32-at s (fx+ q 28))))
+             (d1 (u64-or (u64-or (u64- x4 x3) (u64- x5 x4)) (u64-or (u64- x6 x5) (u64- x7 x6))))
+             (x8 (u64 (bytes-u32-at s (fx+ q 32)))) (x9 (u64 (bytes-u32-at s (fx+ q 36))))
+             (xa (u64 (bytes-u32-at s (fx+ q 40)))) (xb (u64 (bytes-u32-at s (fx+ q 44))))
+             (d2 (u64-or (u64-or (u64- x8 x7) (u64- x9 x8)) (u64-or (u64- xa x9) (u64- xb xa))))
+             (xc (u64 (bytes-u32-at s (fx+ q 48)))) (xd (u64 (bytes-u32-at s (fx+ q 52))))
+             (xe (u64 (bytes-u32-at s (fx+ q 56)))) (xf (u64 (bytes-u32-at s (fx+ q 60))))
+             (d3 (u64-or (u64-or (u64- xc xb) (u64- xd xc)) (u64-or (u64- xe xd) (u64-or (u64- xf xe) (u64- ulim xf)))))
+             (bad (u64-or (u64-or d0 d1) (u64-or d2 d3))))
         (if (not (u64= (u64-shr bad 63) 0)) -1
           (let ((nx (u64-and xf 2147483647)))
             (offsets32-fast s (fx+ q 64) qstop qend (if (fixnump nx) nx 0) lim))))))

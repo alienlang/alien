@@ -265,6 +265,88 @@
                (match (lz4/block-decompress-limit (z4/fast-block (car xs)) (len (car xs))) ((r/Ok y) (equal y (car xs))) (_ nil)))
            (lz4-all? (cdr xs)))))
 
+;; Builds a valid single-uncompressed-block LZ4 frame around payload (with optional 8-byte content size).
+(def- mk-raw-lz4-frame ((payload str) (with-size bool) (decl-override i64)) -> str
+  (let* ((flg (if with-size 104 96)) (bd 112)
+         (hdr (if with-size (cat (bytes-byte flg) (bytes-byte bd) (bytes-u64 (if (fx>= decl-override 0) decl-override (len payload))))
+                            (cat (bytes-byte flg) (bytes-byte bd))))
+         (hc (fxand (fxshr (bytes-xxh32 hdr 0 (len hdr) 0) 8) 255)))
+    (cat (bytes-u32 407708164) hdr (bytes-byte hc) (bytes-u32 (fxor 2147483648 (len payload))) payload (bytes-u32 0))))
+
+;; Builds an 8-byte-stride buffer exercising hi in 1..4, dist = 8, low in 0..4 (k = 0,1,2,3,4) in dec-fast.
+(def- stride8-buf ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (stride8-buf (strbuf-push-u64! sb (fx+ (fx* i 13) (fxshl (fxand i 3) 16))) (fx+ i 1) n)))
+
+;; Verifies zero-copy single-uncompressed-block LZ4 frames (Opus d010c248 M1) and zero-stall dec-fast stride-8 decode.
+(def- lz4-raw-frame-and-stride? () -> bool
+  (let* ((p "hello-zero-copy-lz4-uncompressed-block-payload-0123456789")
+         (f-sz (mk-raw-lz4-frame p t -1))
+         (f-nosz (mk-raw-lz4-frame p nil -1))
+         (f-empty (mk-raw-lz4-frame "" t -1))
+         (f-bad-decl (mk-raw-lz4-frame p t (fx+ (len p) 1)))
+         (f-trail (cat f-sz (bytes-byte 0)))
+         (f-bad-hc (cat (sub f-sz 0 14) (bytes-byte (fxxor (byte f-sz 14) 1)) (sub f-sz 15 (len f-sz))))
+         (span-ok (bind ((q1 i64) (n1 i64)) (z4/raw-frame-span f-sz 0 (len f-sz) (len p))
+                    (bind ((q2 i64) (n2 i64)) (z4/raw-frame-span f-nosz 0 (len f-nosz) (len p))
+                      (bind ((q3 i64) (n3 i64)) (z4/raw-frame-span f-empty 0 (len f-empty) 0)
+                        (bind ((q4 i64) (_4 i64)) (z4/raw-frame-span f-bad-decl 0 (len f-bad-decl) 1000)
+                          (bind ((q5 i64) (_5 i64)) (z4/raw-frame-span f-trail 0 (len f-trail) 1000)
+                            (bind ((q6 i64) (_6 i64)) (z4/raw-frame-span f-bad-hc 0 (len f-bad-hc) 1000)
+                              (bind ((q7 i64) (_7 i64)) (z4/raw-frame-span f-sz 0 (len f-sz) (fx- (len p) 1))
+                                (and (fx>= q1 0) (fx= n1 (len p)) (equal (sub f-sz q1 (fx+ q1 n1)) p)
+                                     (fx>= q2 0) (fx= n2 (len p)) (equal (sub f-nosz q2 (fx+ q2 n2)) p)
+                                     (fx>= q3 0) (fx= n3 0)
+                                     (fx< q4 0) (fx< q5 0) (fx< q6 0) (fx< q7 0))))))))))
+         (dec-ok (and (match (z4/frame-decompress-range f-sz 0 (len f-sz) (len p)) ((r/Ok y) (equal y p)) (_ nil))
+                      (match (z4/frame-decompress-range f-nosz 0 (len f-nosz) (len p)) ((r/Ok y) (equal y p)) (_ nil))
+                      (match (z4/frame-decompress-range f-empty 0 (len f-empty) 0) ((r/Ok y) (equal y "")) (_ nil))
+                      (r/err-p (z4/frame-decompress-range f-bad-decl 0 (len f-bad-decl) 1000))
+                      (r/err-p (z4/frame-decompress-range f-bad-hc 0 (len f-bad-hc) 1000))
+                      (r/err-p (z4/frame-decompress-range f-sz 0 (len f-sz) (fx- (len p) 1)))))
+         (packed (z4/decompress-bucket-packed (list (z4/make-decspec f-sz 0 (len f-sz) (len p))
+                                                    (z4/make-decspec f-nosz 0 (len f-nosz) (len p)))))
+         (pk-ok (and (equal (car packed) "")
+                     (match (at (car (cdr packed)) 2) ((r/Ok y) (equal y p)) (_ nil))
+                     (match (at (car (cdr (cdr packed))) 2) ((r/Ok y) (equal y p)) (_ nil))))
+         (s8 (stride8-buf (strbuf-new 32768) 0 4096))
+         (s8-ok (match (z4/frame s8)
+                  ((r/Ok fr) (match (z4/frame-decompress-range fr 0 (len fr) (len s8)) ((r/Ok y) (equal y s8)) (_ nil)))
+                  (_ nil))))
+    (and span-ok dec-ok pk-ok s8-ok)))
+
+;; Builds a single-uncompressed-block LZ4 frame with explicit FLG, BD and end-mark word (no content size).
+(def- mk-raw-lz4-frame-x ((payload str) (flg i64) (bd i64) (endmark i64)) -> str
+  (let* ((hdr (cat (bytes-byte flg) (bytes-byte bd)))
+         (hc (fxand (fxshr (bytes-xxh32 hdr 0 (len hdr) 0) 8) 255)))
+    (cat (bytes-u32 407708164) hdr (bytes-byte hc) (bytes-u32 (fxor 2147483648 (len payload))) payload (bytes-u32 endmark))))
+
+;; True when raw-frame-span declines s under limit (falls back to the full decoder).
+(def- raw-span-declines? ((s str) (limit i64)) -> bool
+  (bind ((q i64) (_n i64)) (z4/raw-frame-span s 0 (len s) limit) (fx< q 0)))
+
+;; Swing247 review seal: every raw-frame-span guard (limit without content size, block max, end mark, block-checksum FLG,
+;; BD kind) and the decode-status check of block-decompress-to-u8-cap / block-decompress-range are pinned.
+(def- lz4-raw-frame-negatives? () -> bool
+  (let* ((p "swing247-raw-frame-guard-payload-0123456789")
+         (big (bytes-from-tvec (u8-vec-make 65537 97) 0 65537))
+         (blk (z4/fast-block p))
+         (u-ok (z4/block-decompress-to-u8-cap blk 0 (len blk) (len p) (len p)))
+         (u-long (z4/block-decompress-to-u8-cap blk 0 (len blk) (fx+ (len p) 1) (fx+ (len p) 1)))
+         (u-trunc (z4/block-decompress-to-u8-cap blk 0 (fx- (len blk) 1) (len p) (len p))))
+    (and (raw-span-declines? (mk-raw-lz4-frame-x p 96 112 0) (fx- (len p) 1))
+         (not (raw-span-declines? (mk-raw-lz4-frame-x p 96 112 0) (len p)))
+         (raw-span-declines? (mk-raw-lz4-frame-x big 96 64 0) 1000000)
+         (not (raw-span-declines? (mk-raw-lz4-frame-x big 96 80 0) 1000000))
+         (raw-span-declines? (mk-raw-lz4-frame-x p 96 112 1) 1000)
+         (raw-span-declines? (mk-raw-lz4-frame-x p 112 112 0) 1000)
+         (raw-span-declines? (mk-raw-lz4-frame-x p 80 112 0) 1000)
+         (raw-span-declines? (mk-raw-lz4-frame-x p 96 48 0) 1000)
+         (fx= (len u-ok) (fx+ (len p) 48)) (equal (bytes-from-tvec u-ok 0 (len p)) p)
+         (fx= (len u-long) 0) (fx= (len u-trunc) 0)
+         (r/err-p (z4/block-decompress-range blk 0 (fx- (len blk) 1) (len p)))
+         (match (z4/block-decompress-range blk 0 (len blk) (len p)) ((r/Ok y) (equal y p)) (_ nil)))))
+
 ;; Runs every check (fixtures are read with fs-ro; io prints the name of a failing case).
 (def main () -> str (!io !fs-ro)
   (cond
@@ -279,4 +361,6 @@
     ((not (cursor?)) "FAIL: stream cursor")
     ((not (empties?)) "FAIL: empty tables")
     ((not (lz4?)) "FAIL: LZ4 encoder")
+    ((not (lz4-raw-frame-and-stride?)) "FAIL: LZ4 zero-copy raw frame and stride-8 decode")
+    ((not (lz4-raw-frame-negatives?)) "FAIL: LZ4 zero-copy raw frame guards and LZ4_RAW decode status")
     (t "ALL_TESTS_PASSED")))

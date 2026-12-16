@@ -2084,121 +2084,17 @@ pub fn xa_air_opt_h_inline_data_ok_p(args: Val, data_kinds: Val) -> Val {
 /// closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
 /// leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
 pub fn xa_air_opt_h_inline_leaf_rt_p(rt_name: Val) -> Val {
-    if (!stringp(rt_name)) {
-        None
-    } else {
-        (
-            (rt_name == "rt_ffi_find_json_special") ||
-            (
-                (rt_name == "rt_ffi_skip_json_ws") ||
-                (
-                    (rt_name == "rt_ffi_span_eq") ||
-                    (
-                        (rt_name == "rt_ffi_memeq") ||
-                        (
-                            (rt_name == "rt_ffi_copy_at") ||
-                            (
-                                (rt_name == "rt_ffi_memcpy") ||
-                                (
-                                    (rt_name == "rt_ffi_memset") ||
-                                    (
-                                        (rt_name == "rt_ffi_read_u8") ||
-                                        (
-                                            (rt_name == "rt_ffi_write_u8") ||
-                                            (
-                                                (rt_name == "rt_ffi_read_i64_fx") ||
-                                                (
-                                                    (rt_name == "rt_ffi_read_i32") ||
-                                                    (
-                                                        (rt_name == "rt_ffi_read_u32") ||
-                                                        (
-                                                            (rt_name == "rt_ffi_write_i32") ||
-                                                            (
-                                                                (rt_name == "rt_ffi_read_u32_be") ||
-                                                                (
-                                                                    (rt_name == "rt_ffi_write_u32_be") ||
-                                                                    (
-                                                                        (rt_name == "rt_ffi_read_u64_be") ||
-                                                                        (
-                                                                            (rt_name == "rt_ffi_write_u64_be") ||
-                                                                            (
-                                                                                (rt_name == "rt_ffi_write_i64") ||
-                                                                                (
-                                                                                    (rt_name == "rt_ffi_read_f64") ||
-                                                                                    (
-                                                                                        (rt_name == "rt_ffi_write_f64") ||
-                                                                                        (
-                                                                                            (rt_name == "rt_ffi_read_f32") ||
-                                                                                            (
-                                                                                                (rt_name == "rt_ffi_write_f32") ||
-                                                                                                (
-                                                                                                    (rt_name == "rt_ffi_f64_dot_ptr") ||
-                                                                                                    (
-                                                                                                        (rt_name == "rt_ffi_scan_copy_json_str") ||
-                                                                                                        (
-                                                                                                            (rt_name == "rt_ffi_parse_i64_to") ||
-                                                                                                            (
-                                                                                                                (rt_name == "rt_ffi_read_leb128_to") ||
-                                                                                                                (
-                                                                                                                    (rt_name == "rt_ffi_read_zigzag_to") ||
-                                                                                                                    (
-                                                                                                                        (rt_name == "rt_ffi_read_zigzag_array") ||
-                                                                                                                        (
-                                                                                                                            (rt_name == "rt_ffi_parse_f64_to") ||
-                                                                                                                            (
-                                                                                                                                (rt_name == "rt_ffi_write_leb128") ||
-                                                                                                                                (
-                                                                                                                                    (rt_name == "rt_ffi_write_zigzag") ||
-                                                                                                                                    (
-                                                                                                                                        (rt_name == "rt_ffi_write_zigzag_from") ||
-                                                                                                                                        (
-                                                                                                                                            (rt_name == "rt_ffi_write_zigzag_array") ||
-                                                                                                                                            (
-                                                                                                                                                (rt_name == "rt_ffi_write_bytes") ||
-                                                                                                                                                (
-                                                                                                                                                    (rt_name == "rt_ffi_write_i64_dec") ||
-                                                                                                                                                    (
-                                                                                                                                                        (rt_name == "rt_ffi_crc32c") ||
-                                                                                                                                                        (
-                                                                                                                                                            (rt_name == "rt_ffi_xxh64") ||
-                                                                                                                                                            ((rt_name == "rt_ffi_find_byte") || (rt_name == "rt_ffi_write_i32_vec"))
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
+    if stringp(rt_name) {
+        if al_truthy(&(string_eq_at(rt_name, 0, "rt_ffi_"))) {
+            xa_set_has(
+                rt_name,
+                " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
             )
-        )
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 

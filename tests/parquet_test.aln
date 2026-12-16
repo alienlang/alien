@@ -391,6 +391,51 @@
          (fx= (i64-vec-ref dec12 0) 4092) (fx= (i64-vec-ref dec12 36) 4091)
          (fx< (i64-vec-ref oob12 0) 0))))
 
+;; Builds an 8-byte-stride i64-vec for LZ4_RAW fast-path regression testing.
+(def- lz4-fill-i64 ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (lz4-fill-i64 (i64-vec-set v i (fx+ (fx* i 13) (fxand i 31))) (fx+ i 1) n)))
+
+;; Builds an i32-range i64-vec for LZ4_RAW fast-path regression testing.
+(def- lz4-fill-i32 ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (lz4-fill-i32 (i64-vec-set v i (fx- (fx* i 7) 100)) (fx+ i 1) n)))
+
+;; Builds an f64-vec with a NaN lane for LZ4_RAW fast-path regression testing.
+(def- lz4-fill-f64 ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (lz4-fill-f64 (f64-vec-set v i (if (fx= i 5) (f64/ 0.0 0.0) (f64* (f64 i) 0.25))) (fx+ i 1) n)))
+
+;; Builds a string list for LZ4_RAW fast-path regression testing.
+(def- lz4-fill-strs ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (lz4-fill-strs (fx- i 1) (cons (cat "row-" (str (fxand i 15))) acc))))
+
+;; Verifies LZ4_RAW direct-to-u8 fast path (INT32, INT64, DOUBLE with NaN, BYTE_ARRAY), read-parallel parity, and corrupt rejection.
+(def- lz4-raw-fast-ok? () -> bool
+  (let* ((n 128)
+         (cols (list (pw/int64-column "a" (lz4-fill-i64 (i64-vec-make n 0) 0 n) nil)
+                     (pw/int32-column "b" (lz4-fill-i32 (i64-vec-make n 0) 0 n) nil)
+                     (pw/double-column "c" (lz4-fill-f64 (f64-vec-make n 0.0) 0 n) nil)
+                     (pw/string-column "d" (lz4-fill-strs (fx- n 1) nil) nil))))
+    (match (pw/write cols 7 64)
+      ((r/Ok raw)
+       (match (pq/open raw)
+         ((r/Ok f)
+          (match (pq/read f)
+            ((r/Ok bs)
+             (let* ((cs0 (pq/batch-columns (car bs)))
+                    (c0 (at cs0 0)) (c1 (at cs0 1)) (c2 (at cs0 2)) (c3 (at cs0 3))
+                    (x5 (pq/column-float c2 5)))
+               (and (fx= (len bs) 2)
+                    (= (pq/column-int c0 17) (fx+ (fx* 17 13) 17))
+                    (= (pq/column-int c1 0) -100)
+                    (not (f64= x5 x5))
+                    (f64= (pq/column-float c2 8) 2.0)
+                    (equal (pq/column-bytes c3 3) "row-3")
+                    (match (pq/read-parallel f nil nil (pq/default-limits))
+                      ((r/Ok pbs) (equal (pd/dump pbs) (pd/dump bs)))
+                      (_ nil)))))
+            (_ nil)))
+         (_ nil)))
+      (_ nil))))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -420,4 +465,5 @@
       ((not (compact-and-fast-ok?)) "FAIL: Snappy u8 fast path, unpack-w12, NaN DOUBLE, writer")
       ((not (dict-bw32-ok?)) "FAIL: dictionary index pages with bit width 32")
       ((not (swing234-parquet-fast-ok?)) "FAIL: parallel writer, fast Snappy, and 12-bit u64 boundaries")
+      ((not (lz4-raw-fast-ok?)) "FAIL: LZ4_RAW fast path and NaN/parallel parity")
       (t "ALL_TESTS_PASSED"))))

@@ -920,51 +920,10 @@ func xaFsCheckAirTys(ps any, fnNm any, ctx any) any {
 // True when `op` is in the strict positive freestanding AIR-L ALU/bit/cmp/ptr/mem/atomic/fence allowlist.
 // local
 func xaFsAirOpBaseP(op any) any {
-	return (alEqual(op, "l.add") ||
-		alEqual(op, "l.sub") ||
-		alEqual(op, "l.mul") ||
-		alEqual(op, "l.umulh") ||
-		alEqual(op, "l.mulh") ||
-		alEqual(op, "l.neg") ||
-		alEqual(op, "l.and") ||
-		alEqual(op, "l.or") ||
-		alEqual(op, "l.xor") ||
-		alEqual(op, "l.not") ||
-		alEqual(op, "l.shl") ||
-		alEqual(op, "l.shr") ||
-		alEqual(op, "l.sar") ||
-		alEqual(op, "l.ctz") ||
-		alEqual(op, "l.clz") ||
-		alEqual(op, "l.bswap") ||
-		alEqual(op, "l.zext") ||
-		alEqual(op, "l.sext") ||
-		alEqual(op, "l.trunc") ||
-		alEqual(op, "l.eq") ||
-		alEqual(op, "l.ne") ||
-		alEqual(op, "l.lt") ||
-		alEqual(op, "l.le") ||
-		alEqual(op, "l.gt") ||
-		alEqual(op, "l.ge") ||
-		alEqual(op, "l.ult") ||
-		alEqual(op, "l.ule") ||
-		alEqual(op, "l.ugt") ||
-		alEqual(op, "l.uge") ||
-		alEqual(op, "l.select") ||
-		alEqual(op, "l.i64.to.ptr") ||
-		alEqual(op, "l.ptr.to.i64") ||
-		alEqual(op, "l.ptr.add") ||
-		alEqual(op, "l.load") ||
-		alEqual(op, "l.load.imm") ||
-		alEqual(op, "l.loadx") ||
-		alEqual(op, "l.store") ||
-		alEqual(op, "l.storex") ||
-		alEqual(op, "l.load.vol") ||
-		alEqual(op, "l.store.vol") ||
-		alEqual(op, "l.load.acq") ||
-		alEqual(op, "l.store.rel") ||
-		alEqual(op, "l.cas") ||
-		alEqual(op, "l.xadd") ||
-		alEqual(op, "l.fence"))
+	return xaSetHas(
+		op,
+		" l.add l.sub l.mul l.umulh l.mulh l.neg l.and l.or l.xor l.not l.shl l.shr l.sar l.ctz l.clz l.bswap l.zext l.sext l.trunc l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.i64.to.ptr l.ptr.to.i64 l.ptr.add l.load l.load.imm l.loadx l.store l.storex l.load.vol l.store.vol l.load.acq l.store.rel l.cas l.xadd l.fence ",
+	)
 }
 
 // Audit one `l.isa` instruction against `--allow-priv-isa`, target ISA, and AArch64 sysreg allowlist + direction.
@@ -3781,207 +3740,18 @@ func xaFsBuildElf(isX64 any, codeBytes any, layout any, oobOff any, leafAlign an
 // True when `s` is a C99 or C++20 reserved keyword.
 // local
 func xaFsCKeywordP(s any) any {
-	return xaAirDualStrMemP(
+	return xaSetHas(
 		s,
-		[]any{
-			"alignas",
-			"alignof",
-			"and",
-			"and_eq",
-			"asm",
-			"auto",
-			"bitand",
-			"bitor",
-			"bool",
-			"break",
-			"case",
-			"catch",
-			"char",
-			"char8_t",
-			"char16_t",
-			"char32_t",
-			"class",
-			"compl",
-			"concept",
-			"const",
-			"consteval",
-			"constexpr",
-			"constinit",
-			"const_cast",
-			"continue",
-			"co_await",
-			"co_return",
-			"co_yield",
-			"decltype",
-			"default",
-			"delete",
-			"do",
-			"double",
-			"dynamic_cast",
-			"else",
-			"enum",
-			"explicit",
-			"export",
-			"extern",
-			"false",
-			"float",
-			"for",
-			"friend",
-			"goto",
-			"if",
-			"inline",
-			"int",
-			"long",
-			"mutable",
-			"namespace",
-			"new",
-			"noexcept",
-			"not",
-			"not_eq",
-			"nullptr",
-			"operator",
-			"or",
-			"or_eq",
-			"private",
-			"protected",
-			"public",
-			"register",
-			"reinterpret_cast",
-			"requires",
-			"restrict",
-			"return",
-			"short",
-			"signed",
-			"sizeof",
-			"static",
-			"static_assert",
-			"static_cast",
-			"struct",
-			"switch",
-			"template",
-			"this",
-			"thread_local",
-			"throw",
-			"true",
-			"try",
-			"typedef",
-			"typeid",
-			"typename",
-			"union",
-			"unsigned",
-			"using",
-			"virtual",
-			"void",
-			"volatile",
-			"wchar_t",
-			"while",
-			"xor",
-			"xor_eq",
-			"typeof",
-			"typeof_unqual",
-			"_Bool",
-			"_Complex",
-			"_Imaginary",
-		},
+		" alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t char16_t char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return co_yield decltype default delete do double dynamic_cast else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept not not_eq nullptr operator or or_eq private protected public register reinterpret_cast requires restrict return short signed sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq typeof typeof_unqual _Bool _Complex _Imaginary ",
 	)
 }
 
 // True when `s` collides with a standard `<stdint.h>` typedef or macro name.
 // local
 func xaFsStdintIdentP(s any) any {
-	return xaAirDualStrMemP(
+	return xaSetHas(
 		s,
-		[]any{
-			"int8_t",
-			"int16_t",
-			"int32_t",
-			"int64_t",
-			"uint8_t",
-			"uint16_t",
-			"uint32_t",
-			"uint64_t",
-			"intptr_t",
-			"uintptr_t",
-			"intmax_t",
-			"uintmax_t",
-			"int_least8_t",
-			"int_least16_t",
-			"int_least32_t",
-			"int_least64_t",
-			"uint_least8_t",
-			"uint_least16_t",
-			"uint_least32_t",
-			"uint_least64_t",
-			"int_fast8_t",
-			"int_fast16_t",
-			"int_fast32_t",
-			"int_fast64_t",
-			"uint_fast8_t",
-			"uint_fast16_t",
-			"uint_fast32_t",
-			"uint_fast64_t",
-			"INT8_MIN",
-			"INT16_MIN",
-			"INT32_MIN",
-			"INT64_MIN",
-			"INT8_MAX",
-			"INT16_MAX",
-			"INT32_MAX",
-			"INT64_MAX",
-			"UINT8_MAX",
-			"UINT16_MAX",
-			"UINT32_MAX",
-			"UINT64_MAX",
-			"INT_LEAST8_MIN",
-			"INT_LEAST16_MIN",
-			"INT_LEAST32_MIN",
-			"INT_LEAST64_MIN",
-			"INT_LEAST8_MAX",
-			"INT_LEAST16_MAX",
-			"INT_LEAST32_MAX",
-			"INT_LEAST64_MAX",
-			"UINT_LEAST8_MAX",
-			"UINT_LEAST16_MAX",
-			"UINT_LEAST32_MAX",
-			"UINT_LEAST64_MAX",
-			"INT_FAST8_MIN",
-			"INT_FAST16_MIN",
-			"INT_FAST32_MIN",
-			"INT_FAST64_MIN",
-			"INT_FAST8_MAX",
-			"INT_FAST16_MAX",
-			"INT_FAST32_MAX",
-			"INT_FAST64_MAX",
-			"UINT_FAST8_MAX",
-			"UINT_FAST16_MAX",
-			"UINT_FAST32_MAX",
-			"UINT_FAST64_MAX",
-			"INTPTR_MIN",
-			"INTPTR_MAX",
-			"UINTPTR_MAX",
-			"INTMAX_MIN",
-			"INTMAX_MAX",
-			"UINTMAX_MAX",
-			"PTRDIFF_MIN",
-			"PTRDIFF_MAX",
-			"SIZE_MAX",
-			"WCHAR_MIN",
-			"WCHAR_MAX",
-			"WINT_MIN",
-			"WINT_MAX",
-			"SIG_ATOMIC_MIN",
-			"SIG_ATOMIC_MAX",
-			"INT8_C",
-			"INT16_C",
-			"INT32_C",
-			"INT64_C",
-			"UINT8_C",
-			"UINT16_C",
-			"UINT32_C",
-			"UINT64_C",
-			"INTMAX_C",
-			"UINTMAX_C",
-		},
+		" int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t intmax_t uintmax_t int_least8_t int_least16_t int_least32_t int_least64_t uint_least8_t uint_least16_t uint_least32_t uint_least64_t int_fast8_t int_fast16_t int_fast32_t int_fast64_t uint_fast8_t uint_fast16_t uint_fast32_t uint_fast64_t INT8_MIN INT16_MIN INT32_MIN INT64_MIN INT8_MAX INT16_MAX INT32_MAX INT64_MAX UINT8_MAX UINT16_MAX UINT32_MAX UINT64_MAX INT_LEAST8_MIN INT_LEAST16_MIN INT_LEAST32_MIN INT_LEAST64_MIN INT_LEAST8_MAX INT_LEAST16_MAX INT_LEAST32_MAX INT_LEAST64_MAX UINT_LEAST8_MAX UINT_LEAST16_MAX UINT_LEAST32_MAX UINT_LEAST64_MAX INT_FAST8_MIN INT_FAST16_MIN INT_FAST32_MIN INT_FAST64_MIN INT_FAST8_MAX INT_FAST16_MAX INT_FAST32_MAX INT_FAST64_MAX UINT_FAST8_MAX UINT_FAST16_MAX UINT_FAST32_MAX UINT_FAST64_MAX INTPTR_MIN INTPTR_MAX UINTPTR_MAX INTMAX_MIN INTMAX_MAX UINTMAX_MAX PTRDIFF_MIN PTRDIFF_MAX SIZE_MAX WCHAR_MIN WCHAR_MAX WINT_MIN WINT_MAX SIG_ATOMIC_MIN SIG_ATOMIC_MAX INT8_C INT16_C INT32_C INT64_C UINT8_C UINT16_C UINT32_C UINT64_C INTMAX_C UINTMAX_C ",
 	)
 }
 
