@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 70 fns, 2 structs | 0 effectful]
 -module(acr_tls_crypto).
--export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, tls_cipher_hash_len/1, tls_hash/2, tls_th/2, tls_hmac/3, tls_traffic_key/2, tls_traffic_iv/2, tls_key_cipher/1, hkdf_extract_h/3, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_h/5, hkdf_expand_label_impl/4, derive_secret_h/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, sha384_impl/1, hmac_sha384_impl/2, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
+-export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, tls_cipher_hash_len/1, tls_hash/2, tls_th/2, tls_hmac/3, tls_traffic_key/2, tls_traffic_iv/2, tls_key_cipher/1, hkdf_extract_h/3, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_h/5, hkdf_expand_label_impl/4, derive_secret_h/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, sha384_impl/1, hmac_sha384_impl/2, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, mgf1_h/3, mgf1_sha256/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 
 %% Represent an unsigned 64-bit word as two independent fixnum lanes.
 -record(word64, {hi, lo}).
@@ -615,20 +615,50 @@ ecdsa_p256_sign_impl(PrivateKey, Msg) ->
         _ -> nil
     end.
 
-%% Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
+%% Expand RFC 8017 MGF1 blocks (hl=32 SHA-256 or hl=48 SHA-384) into an exact-sized affine strbuf (zero sub interning).
 % local
-% -spec mgf1_loop(string(), integer(), integer(), string()) -> string().
-mgf1_loop(Seed, MaskLen, Counter, Acc) ->
-    case (al_len(Acc) >= MaskLen) of
-        true -> al_sub(Acc, 0, MaskLen);
-        false -> mgf1_loop(Seed, MaskLen, al_wrap((Counter + 1)), (Acc ++ sha256((Seed ++ bytes_u32_be(Counter)))))
+% !unique: Sb: !strbuf
+% -spec mgf1_loop(integer(), string(), integer(), integer(), integer(), strbuf()) -> string().
+mgf1_loop(Hl, Seed, MaskLen, Done, Counter, Sb) ->
+    case (Done >= MaskLen) of
+        true -> strbuf_to_str(Sb);
+        false ->
+            Mb = strbuf_new(al_wrap((al_len(Seed) + 4))),
+            Mb_1 = strbuf_push_str_bang(Mb, Seed),
+            Mb_2 = strbuf_push_byte_bang(Mb_1, ((Counter bsr 24) band 255)),
+            Mb_3 = strbuf_push_byte_bang(Mb_2, ((Counter bsr 16) band 255)),
+            Mb_4 = strbuf_push_byte_bang(Mb_3, ((Counter bsr 8) band 255)),
+            Mb_5 = strbuf_push_byte_bang(Mb_4, (Counter band 255)),
+            Block = tls_hash(Hl, strbuf_to_str(Mb_5)),
+            Rem = al_wrap((MaskLen - Done)),
+            case (Rem >= Hl) of
+                true ->
+                    Sb1 = strbuf_push_str_bang(Sb, Block),
+                    mgf1_loop(Hl, Seed, MaskLen, al_wrap((Done + Hl)), al_wrap((Counter + 1)), Sb1);
+                false ->
+                    Sb1_1 = strbuf_push_slice_bang(Sb, Block, 0, Rem),
+                    strbuf_to_str(Sb1_1)
+            end
+    end.
+
+%% RFC 8017 MGF1 using SHA-256 (hl=32) or SHA-384 (hl=48) with exact pre-sized strbuf output.
+% -spec mgf1_h(integer(), string(), integer()) -> string().
+mgf1_h(Hl, Seed, MaskLen) ->
+    case (not ((Hl =:= 32) orelse (Hl =:= 48))) of
+        true -> error("Invalid MGF1 hash length");
+        false -> case ((MaskLen < 0) orelse (MaskLen > al_wrap((4294967296 * Hl)))) of
+            true -> error("Invalid MGF1 mask length");
+            false -> case (MaskLen =:= 0) of
+                true -> "";
+                false -> mgf1_loop(Hl, Seed, MaskLen, 0, 0, strbuf_new(MaskLen))
+            end
+        end
     end.
 
 %% MGF1 with SHA-256.
-% local
 % -spec mgf1_sha256(string(), integer()) -> string().
 mgf1_sha256(Seed, MaskLen) ->
-    mgf1_loop(Seed, MaskLen, 0, "").
+    mgf1_h(32, Seed, MaskLen).
 
 %% Require a run of zero bytes followed by the PSS 0x01 delimiter.
 % local

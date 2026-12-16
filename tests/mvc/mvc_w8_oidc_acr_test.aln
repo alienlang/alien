@@ -563,6 +563,29 @@
     (chk "failed refresh refuses an older JWKS" (null (as/jwks-refresh-doc nil d 10 3600011)))
     (chk "a successful refresh replaces the expired JWKS" (equal (as/jwks-refresh-doc d "old" 10 3600011) d))))
 
+;; Run n warm jwks-get cache hits alternating providers, returning count of non-nil hits.
+(def- jwks-warm-hits ((j (pid as/JwksMsg)) (n i64) (ok i64)) -> i64 (!io !actors !try)
+  (if (fx<= n 0) ok
+    (let* ((p (if (fx= (fxmod n 2) 0) "idp" "idp2"))
+           (d (as/jwks-get j p "k1" 2000)))
+      (jwks-warm-hits j (fx- n 1) (if (not (null d)) (fx+ ok 1) ok)))))
+
+;; Regression P2-CR7: O(1) lazy JwGet hits serve 400 lookups with zero extra network fetches and preserve dead-fetcher sweep.
+(def- test-jwks-o1-hits ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((j (authsvc-jwks-or-fail (env-svc e)))
+         (_w1 (as/jwks-get j "idp" "k1" 3000))
+         (_w2 (as/jwks-get j "idp2" "k1" 3000))
+         (h1-0 (jwks-hits (env-counter e) "/jwks"))
+         (h2-0 (jwks-hits (env-counter e) "/jwks2"))
+         (got (jwks-warm-hits j 400 0))
+         (h1-1 (jwks-hits (env-counter e) "/jwks"))
+         (h2-1 (jwks-hits (env-counter e) "/jwks2"))
+         (unconf (as/jwks-get j "no-such-provider" "k1" 2000)))
+    (chk "400 warm JWKS cache hits all succeeded" (fx= got 400))
+    (chk "warm hits issued zero extra /jwks fetches" (fx= h1-0 h1-1))
+    (chk "warm hits issued zero extra /jwks2 fetches" (fx= h2-0 h2-1))
+    (chk "unconfigured provider returns nil cleanly" (null unconf))))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (let ((e (boot)))
@@ -571,6 +594,7 @@
     (test-email e)
     (test-link e)
     (test-jwks e)
+    (test-jwks-o1-hits e)
     (test-revoked-anon e)
     (test-exchange-revocation e "sub-revoked-link" "owner@example.com")
     (test-exchange-revocation e "sub-revoked-create" "fresh@example.com")
