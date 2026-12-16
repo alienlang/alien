@@ -755,10 +755,10 @@ func xaTgtCapDenyAndroid() -> Int {
 
 /// Reject capabilities without a runtime implementation on browser wasm32.
 func xaTgtCapDenyWasmUnknown() -> Int {
-    return xaAirCapBit("try") | (xaAirCapBit("fs-ro") | (xaAirCapBit("fs-rw") | (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit"))))))
+    return xaAirCapBit("fs-ro") | (xaAirCapBit("fs-rw") | (xaAirCapBit("net") | (xaAirCapBit("exec") | (xaAirCapBit("actors") | xaAirCapBit("jit")))))
 }
 
-/// WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+/// WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 func xaTgtCapDenyWasmWasi() -> Int {
     return xaTgtCapDenyWasmUnknown()
 }

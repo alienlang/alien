@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 202 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 204 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_emit_vi32ext/5, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_build_promo_plan/2, xa_be_wasm_emit_promo_inits/2, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_fns_compact_tc_ok_p/1, xa_be_wasm_compact_tc_cand_p/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1]).
+-export([xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_emit_vi32ext/5, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_blk_live_p/2, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_obj_shake_user_lmod_pair/7, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_caps_push_vec/3, xa_be_wasm_analyze_caps/5, xa_be_wasm_build_promo_plan/2, xa_be_wasm_emit_promo_inits/2, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_lh_match_v128/12, xa_be_wasm_mcu_marshals_nogc_p/2, xa_be_wasm_exp_nogc_int_p/1, xa_be_wasm_exps_scalar_only_p/1, xa_be_wasm_fns_no_high_tc_p/1, xa_be_wasm_mcu_cand_p/7, xa_be_wasm_shadow_lo_mc/1, xa_be_wasm_shadow_soft_mc/1, xa_be_wasm_mcu_exp_params/4, xa_be_wasm_init_sync_memlim/2, xa_be_wasm_gen_export_mcu/7, xa_be_wasm_dtree_to_switch_fn/1, xa_be_wasm_g_leaf_err/0, xa_be_wasm_msg_i64ovf/0, xa_be_wasm_lasterr_append_vec/5, xa_be_wasm_last_error_body/1, xa_be_wasm_leaf_cold_body/1, xa_be_wasm_prep_leaf_mod/3, xa_be_wasm_index_wleaf_recs/2, xa_be_wasm_init_ffi_arena/2, xa_be_wasm_save_state/3, xa_be_wasm_host_return_body/1, xa_be_wasm_fns_compact_tc_ok_p/1, xa_be_wasm_compact_tc_cand_p/3, xa_be_wasm_build_rt_checked/10, xa_be_wasm_mc_nogrow/1, xa_be_wasm_nogrow_set/1, xa_be_wasm_diet_error_routines/2]).
 
 %% Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
 % local
@@ -1037,10 +1037,17 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     TailRev = xa_be_wasm_build_tail_rev(Mod, RefFinal),
     Rtdata = xa_be_wasm_flatten_live_blks(RtBlks, RefFinal, nil),
     RawKept = xa_be_wasm_flatten_live_blks(RawBlks, RefFinal, nil),
-    OwnKept = case (al_truthy(maps:get("mcu-nogc", Mc3b, nil)) orelse al_truthy(xa_be_wasm_o(Mc3b, "compact"))) of
-        true -> xa_be_wasm_shake_own_data(Owndata, RefFinal, al_pairp(maps:get("thunk-ord", Mc3b, nil)), nil);
-        false -> Owndata
-    end,
+    OwnKept = xa_be_wasm_shake_own_data(
+        Owndata,
+        RefFinal,
+        al_pairp(maps:get("thunk-ord", Mc3b, nil)),
+        case maps:get("mcu-nogc", Mc3b, nil) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                xa_be_wasm_o(Mc3b, "compact")
+        end,
+        nil
+    ),
     Udata = begin
         _Th1_1 = D7,
         _Th2_1 = xa_emit_data_strs(al_nth(2, Jf), Mod, _Th1_1),
@@ -1431,6 +1438,7 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_b_sym") orelse
                 (Nm =:= "rt_str_range_to_sym") orelse
                 (Nm =:= "rt_b_slice_to_symbol") orelse
+                (Nm =:= "rt_b_xa_try") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "parse_lisp")) orelse
                 (Nm =:= "rt_b_format_program") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "wire_dec"))) of
@@ -1510,14 +1518,19 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
             end,
             M12 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "_vec")) orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "vecx")) orelse
+                (Nm =:= "rt_b_xa_try") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "parse_lisp")) orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "wire_dec"))) of
                 true -> al_put(M11, "has-vec", true);
                 false -> M11
             end,
-            M12b = case ((Nm =:= "rt_b_spawn") orelse (Nm =:= "rt_b_self") orelse (Nm =:= "rt_b_make_pid")) of
-                true -> al_put(M12, "has-pid", true);
+            M12a = case (Nm =:= "rt_b_xa_try") of
+                true -> al_put(M12, "uses-try", true);
                 false -> M12
+            end,
+            M12b = case ((Nm =:= "rt_b_spawn") orelse (Nm =:= "rt_b_self") orelse (Nm =:= "rt_b_make_pid")) of
+                true -> al_put(M12a, "has-pid", true);
+                false -> M12a
             end,
             M13 = case al_truthy(xa_be_wasm_str_has_p(Nm, "wire_dec")) of
                 true -> xa_be_wasm_caps_all_subtypes(M12b);
@@ -2089,7 +2102,7 @@ xa_be_wasm_build_promo_plan(Recs, Mc) ->
     true -> 30;
     false -> 28
 end + case al_truthy(xa_be_wasm_has_imp_p(Mc)) of
-    true -> 6;
+    true -> 1;
     false -> 0
 end)),
             HasT = begin
@@ -4884,32 +4897,52 @@ xa_be_wasm_gen_export_leaf(Csym, Pvts, Rvt, Ps, Wle, Ret, Mc) ->
 
 %% Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB, `rt_wasm_msg_i64ovf`) from `owndata`.
 % local
-xa_be_wasm_shake_own_data(Xs, RefFinal, HasThunks, Acc) ->
+xa_be_wasm_shake_own_data(Xs, RefFinal, HasThunks, DietP, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             X = al_car(Xs),
-            case ((is_list(X) andalso X =/= []) andalso
+            case (al_truthy(DietP) andalso
+                (is_list(X) andalso X =/= []) andalso
                 (al_car(X) =:= 0) andalso
                 (al_nth(1, X) =:= "rt_wasm_crc32c_tab") andalso
                 (not maps:is_key("rt_wasm_crc32c_tab", RefFinal)) andalso
                 al_pairp(al_cdr(Xs))) of
-                true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(Xs)), RefFinal, HasThunks, Acc);
-                false -> case ((is_list(X) andalso X =/= []) andalso
+                true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(Xs)), RefFinal, HasThunks, DietP, Acc);
+                false -> case (al_truthy(DietP) andalso
+                    (is_list(X) andalso X =/= []) andalso
                     (al_car(X) =:= 0) andalso
                     (al_nth(1, X) =:= "rt_wasm_tail_argv") andalso
                     (not al_truthy(HasThunks)) andalso
                     (not maps:is_key("rt_wasm_tail_argv", RefFinal)) andalso
                     al_pairp(al_cdr(Xs))) of
-                    true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(Xs)), RefFinal, HasThunks, Acc);
-                    false -> case ((is_list(X) andalso X =/= []) andalso
+                    true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(Xs)), RefFinal, HasThunks, DietP, Acc);
+                    false -> case (al_truthy(DietP) andalso
+                        (is_list(X) andalso X =/= []) andalso
                         (al_car(X) =:= 0) andalso
                         (al_nth(1, X) =:= "rt_wasm_msg_i64ovf") andalso
                         (not maps:is_key("rt_wasm_msg_i64ovf", RefFinal)) andalso
                         al_pairp(al_cdr(Xs)) andalso
                         al_pairp(al_cdr(al_cdr(Xs)))) of
-                        true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(al_cdr(Xs))), RefFinal, HasThunks, Acc);
-                        false -> xa_be_wasm_shake_own_data(al_cdr(Xs), RefFinal, HasThunks, al_cons(X, Acc))
+                        true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(al_cdr(Xs))), RefFinal, HasThunks, DietP, Acc);
+                        false -> case ((is_list(X) andalso X =/= []) andalso
+                            (al_car(X) =:= 0) andalso
+                            (al_nth(1, X) =:= "rt_wasm_try_syms") andalso
+                            (not maps:is_key("rt_wasm_try_syms", RefFinal)) andalso
+                            al_pairp(al_cdr(Xs)) andalso
+                            al_pairp(al_cdr(al_cdr(Xs)))) of
+                            true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(al_cdr(Xs))), RefFinal, HasThunks, DietP, Acc);
+                            false -> case ((is_list(X) andalso X =/= []) andalso
+                                (al_car(X) =:= 0) andalso
+                                ((al_nth(1, X) =:= "rt_wasm_ok") orelse
+                                    (al_nth(1, X) =:= "rt_wasm_err") orelse
+                                    (al_nth(1, X) =:= "rt_wasm_msg_bad_try")) andalso
+                                (not maps:is_key(al_nth(1, X), RefFinal)) andalso
+                                al_pairp(al_cdr(Xs))) of
+                                true -> xa_be_wasm_shake_own_data(al_cdr(al_cdr(Xs)), RefFinal, HasThunks, DietP, Acc);
+                                false -> xa_be_wasm_shake_own_data(al_cdr(Xs), RefFinal, HasThunks, DietP, al_cons(X, Acc))
+                            end
+                        end
                     end
                 end
             end
@@ -4976,6 +5009,100 @@ xa_be_wasm_save_state(Sv, Mc, Acc) ->
                 lset(al_wrap((Sv + 5)))
             )
     end.
+
+%% Body of rt_wasm_host_return(target_rec: i64): cold recovery when a host import returns with `$act != 2` or
+%% `$imp_rec != target_rec` (a re-entered export trapped or unwound through a nested host JS exception). Walks the
+%% `$imp_rec` chain to the outermost abandoned record above `target_rec`, restores its saved state, poisons busy
+%% handles, and sets `$act = 1`.
+xa_be_wasm_host_return_body(Mc) ->
+    TgP = xa_be_wasm_has_tg_p(Mc),
+    TryP = xa_be_wasm_uses_try_p(Mc),
+    Scr56 = (xa_be_wasm_scratch(Mc) + 56),
+    Scr60 = (xa_be_wasm_scratch(Mc) + 60),
+    Scr72 = (xa_be_wasm_scratch(Mc) + 72),
+    xa_be_wasm_asm(
+        nil,
+        call_fn("rt_wasm_sync_memlim", Mc),
+        gget(xa_be_wasm_g_imp_rec()),
+        ltee(3),
+        i64(0),
+        op(82),
+        lget(3),
+        lget(0),
+        op(82),
+        op(113),
+        nil,
+        xa_obj_wasm_block(64),
+        xa_obj_wasm_loop(64),
+        lget(3),
+        op(167),
+        mem(41, 3, 0),
+        ltee(4),
+        lget(0),
+        op(81),
+        lget(4),
+        op(80),
+        op(114),
+        xa_obj_wasm_br_if(1),
+        lget(4),
+        lset(3),
+        br(0),
+        end_(),
+        end_(),
+        lget(3),
+        gset(xa_be_wasm_g_imp_rec()),
+        xa_be_wasm_restore_imp_rec_at(1, 2, Mc),
+        xa_be_wasm_poison_busy_handles(Mc),
+        xa_be_wasm_acc_append(
+            case al_truthy(TryP) of
+                true ->
+                    xa_be_wasm_asm(
+                        nil,
+                        i32(Scr56),
+                        lget(1),
+                        mem(40, 2, 40),
+                        mem(54, 2, 0),
+                        i32(Scr60),
+                        lget(1),
+                        mem(40, 2, 44),
+                        mem(54, 2, 0),
+                        i32(Scr72),
+                        lget(1),
+                        mem(41, 3, 64),
+                        mem(55, 3, 0)
+                    );
+                false -> nil
+            end
+        ),
+        xa_be_wasm_acc_append(
+            case al_truthy(TgP) of
+                true ->
+                    xa_be_wasm_asm(
+                        nil,
+                        lget(1),
+                        mem(41, 3, 48),
+                        gset(xa_be_wasm_g_tg_ssp()),
+                        lget(1),
+                        mem(41, 3, 56),
+                        gset(xa_be_wasm_g_tg_state())
+                    );
+                false -> nil
+            end
+        ),
+        lget(1),
+        mem(41, 3, 0),
+        gset(xa_be_wasm_g_imp_rec()),
+        lget(1),
+        op(173),
+        i64(xa_be_wasm_host_rec_size()),
+        op(124),
+        gset(xa_be_wasm_g_ssp()),
+        else_(),
+        xa_be_wasm_poison_busy_handles(Mc),
+        end_(),
+        i32(1),
+        gset(xa_be_wasm_g_act())
+    ).
 
 %% True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
 % local
@@ -5356,6 +5483,7 @@ xa_be_wasm_rt_nogrow_p(Nm) ->
         (Nm =:= "rt_wasm_wall_ns") orelse
         (Nm =:= "rt_wasm_oob_trap") orelse
         (Nm =:= "rt_wasm_stack_trap") orelse
+        (Nm =:= "rt_wasm_bad_try_trap") orelse
         (Nm =:= "rt_w1d_vec_writable") orelse
         (Nm =:= "rt_w1d_in_nursery") orelse
         (Nm =:= "rt_w1d_hash_seed")).
@@ -5473,6 +5601,31 @@ xa_be_wasm_nogrow_set(Fns) ->
     Known = xa_be_wasm_fn_name_set(Fns, #{}),
     Sm = xa_be_wasm_grow_summaries(Fns, Known, nil, #{}),
     xa_be_wasm_gc_complement(Fns, xa_be_wasm_gc_close(al_car(Sm), al_cdr(Sm), #{}), #{}).
+
+%% Compact Wasm32 `rt_b_error`, `rt_wasm_error_str`, and outlined guard helpers (parsed via `xa-std-parse-lisp`
+%% for 0 B quote-init `.text` overhead; includes untruncated `xa-try` error stashing when `try-p`).
+xa_be_wasm_diet_error_routines(TryP, ArenaP) ->
+    xa_append_fast(
+        case al_truthy(TryP) of
+            true -> xa_be_wasm_diet_try_stash_routines(ArenaP);
+            false -> nil
+        end,
+        xa_std_parse_lisp(
+            ("(routine \"rt_wasm_error_str\" ((msg val)) -> () (attrs noguard noreturn)" ++ case al_truthy(TryP) of
+                true -> " (if (!= (call \"rt_try_stash_str\" msg) 0) (progn (sys-void exit_group 1) (ret)))";
+                false -> ""
+            end ++ " (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 msg) (call-void \"rt_fatal_nl\" msg) (sys-void exit_group 1) (ret)) (routine \"rt_err_val\" ((a val)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (let ((s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a))))" ++ case al_truthy(TryP) of
+                true -> " (if (!= (call \"rt_try_stash_str\" s) 0) (progn (sys-void exit_group 1) (ret)))";
+                false -> ""
+            end ++ " (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 s)) (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret)) (routine \"rt_b_error\" ((argc i64) (argv ptr)) -> () (attrs noguard noreturn)" ++ case al_truthy(TryP) of
+                true -> " (if (== argc 1) (tailcall \"rt_err_val\" (load val argv 0)))";
+                false -> ""
+            end ++ " (let ((av i64 (ptr->i64 argv)) (i i64 0)) (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (if (<= argc 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_msg_error\"))) (while (< i argc) (if (> i 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_sp\"))) (let* ((a val (loadx val (i64->ptr av) i 8 0)) (s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a)))) (call-void \"rt_write_cstr\" 2 s)) (set! i (+ i 1)))" ++ case al_truthy(TryP) of
+                true -> " (call-void \"rt_try_stash_argv\" argc av)";
+                false -> ""
+            end ++ " (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret))) (routine \"rt_wasm_chk_tag2\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 2) (call-void \"rt_err_type\")) (ret)) (routine \"rt_wasm_chk_pair\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 1) (call-void \"rt_err_pair\")) (ret)) (routine \"rt_wasm_chk_sub\" ((v val) (sub i64)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) sub)) (call-void \"rt_err_type\"))) (ret)) (routine \"rt_wasm_vref0\" ((v val)) -> (val) (attrs noguard) (let ((p ptr (i64->ptr (- (val->i64 v) 5)))) (if (== (and (load i64 p 0) 248) 104) (ret (load val p 16)) (ret (load val p 8))))) (routine \"rt_wasm_vref1\" ((v val)) -> (val) (attrs noguard) (tailcall \"rt_b_vec_ref\" v (i64->val 8))) (routine \"rt_wasm_match_adt2\" ((v val) (vlen val) (t0 i64) (t1 i64) (ma val) (mf val)) -> (i64) (attrs noguard) (let ((lf i64 (val->i64 vlen))) (if (< lf 8) (call-void \"rt_wasm_error_str\" mf)) (let ((tg i64 (val->i64 (call \"rt_wasm_vref0\" v)))) (if (== tg t0) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 1))) (if (== tg t1) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 0))) (call-void \"rt_wasm_error_str\" mf) (ret 0)))) (routine \"rt_wasm_chk_i64\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_i64_val\" v)) (ret)) (routine \"rt_wasm_chk_int\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_not_num\")) (ret)) (routine \"rt_wasm_chk_tag_msg\" ((v val) (tg i64) (msg val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) tg) (call-void \"rt_wasm_error_str\" msg)) (ret)) (routine \"rt_wasm_chk_struct\" ((v val) (len_fx i64) (sym val)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104) (== (shl (load i64 (i64->ptr (- w 5)) 8) 3) len_fx) (== (val->i64 (load val (i64->ptr (- w 5)) 16)) (val->i64 sym))) (ret)) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret))) (routine \"rt_wasm_chk_adt\" ((v val) (lo_w i64) (hi_w i64)) -> (i64) (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104)) (let ((lfx i64 (shl (load i64 (i64->ptr (- w 5)) 8) 3))) (if (>= lfx 8) (let ((t0 i64 (val->i64 (load val (i64->ptr (- w 5)) 16)))) (if (and (== (and t0 7) 0) (>= t0 lo_w) (< t0 hi_w)) (ret lfx)))))) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret 0))) (routine \"rt_wasm_f64_from_num\" ((x val)) -> (val) (attrs noguard) (let* ((w i64 (val->i64 x)) (tg i64 (and w 7))) (if (== tg 0) (tailcall \"rt_f64_box\" (i64->f64 (sar w 3)))) (if (== tg 5) (progn (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (ret x))) (if (== tg 6) (let ((f f64 (call \"rt_f64_unbox\" x))) (tailcall \"rt_f64_box\" f))) (call-void \"rt_err_not_num\") (ret (nil)))) (routine \"rt_b_error_str\" ((msg val)) -> () (attrs noguard noreturn) (if (== (and (val->i64 msg) 7) 2) (tailcall \"rt_wasm_error_str\" msg)) (tailcall \"rt_wasm_error_str\" (data \"rt_d_msg_error\"))) (routine \"rt_err_vsz\" ((mx i64)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (if (not (or (== mx 33554432) (== mx 134217724) (== mx 268435456))) (tailcall \"rt_prim_oob\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz1\")) (let ((buf ptr (alloca 16)) (idx i64 16) (u i64 mx)) (while (!= u 0) (set! idx (- idx 1)) (store i8 buf idx (trunc i8 (+ (urem u 10) 48))) (set! u (udiv u 10))) (call-void \"rt_write_all\" 2 (+ (ptr->i64 buf) idx) (- 16 idx))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz2\")) (sys-void exit_group 1) (ret))")
+        )
+    ).
 
 %% Alien semantics helpers
 

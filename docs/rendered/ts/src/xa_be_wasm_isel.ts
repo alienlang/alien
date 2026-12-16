@@ -466,7 +466,7 @@ export function xaBeWasmChkStub(nb: unknown): unknown {
  * outlined `__wasm_chkN` helper when present, falling back to inline checking for custom widths or unit fixtures.
  */
 export function xaBeWasmChkAddr(nb: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
-  const snm = xaBeWasmChkStub(nb);
+  const snm = (al_truthy(xaBeWasmTryNoehP(mc)) ? null : xaBeWasmChkStub(nb));
   const info = ((snm === null) ? null : xaBeWasmFnInfo(snm, mc));
   if ((!(info === null))) {
     return xaObjWasmCall(nth(0n, info), acc);
@@ -580,7 +580,7 @@ export function xaBeWasmAddr(base: unknown, off: unknown, nb: unknown, fx: unkno
 /** Fold 1..4096 into a SIMD memarg: a passing biased check proves base did not wrap and fits wasm32. */
 export function xaBeWasmVmemAddr(base: unknown, off: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const k = (al_eq(xaAirVOpTag(off), sym("imm-i")) ? xaAirVOpArg1(off) : 0n);
-  const info = xaBeWasmFnInfo("__wasm_chk16_off", mc);
+  const info = (al_truthy(xaBeWasmTryNoehP(mc)) ? null : xaBeWasmFnInfo("__wasm_chk16_off", mc));
   if (((!(info === null)) && (1n <= k) && (k <= 4096n))) {
     const r = xaBeWasmOp(base, 126n, null, fx, mc, acc);
     return [xaObjWasmCall(nth(0n, info), xaObjWasmI64Const((4096n - k), head(r))), tail(r), k];
@@ -1106,7 +1106,7 @@ export function xaBeWasmEmitCallCore(nm: unknown, cargs: unknown, fx: unknown, m
 export function xaBeWasmEmitCall(ins: unknown, bi: unknown, ii: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const inl = xaBeWasmEmitCallInline(ins, bi, ii, fx, mc, acc);
   if ((!(inl === null))) {
-    return inl;
+    return cons(xaBeWasmTryChk(fx, tail(inl), head(inl)), tail(inl));
   } else {
     const args = xaAirInstArgs(ins);
     const nm = xaAirVCalleeName(args);
@@ -1130,7 +1130,8 @@ export function xaBeWasmEmitCall(ins: unknown, bi: unknown, ii: unknown, fx: unk
       const p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null);
       return xaBeWasmNativePad(tail(p), xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(head(p), fx, nth(0n, cr)));
     })() : xaBeWasmRecv(ds, nth(2n, cr), null, fx, nth(0n, cr))));
-    return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a1), nth(1n, cr));
+    const a2 = xaBeWasmTryChk(fx, nth(1n, cr), a1);
+    return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a2), nth(1n, cr));
   }
 }
 
@@ -1147,7 +1148,7 @@ export function xaBeWasmCloCallee(clo: unknown, argc: unknown, tailP: unknown, f
     op(82n),
     if_(64n),
     call(nth(0n, xaBeWasmFnInfo("rt_err_notfn", mc))),
-    unreach(),
+    xaBeWasmAccAppend((al_truthy(xaBeWasmTryNoehP(mc)) ? xaBeWasmTryRet(fx, mc, null) : xaObjWasmUnreachable(null))),
     end(),
     lget(ta),
     xaBeWasmCloArgv(tailP, fx),
@@ -1182,7 +1183,7 @@ export function xaBeWasmEmitCallClo(ins: unknown, bi: unknown, ii: unknown, fx: 
       ? xaBeWasmSetPre(xaAirVDstName(head(ds)), dsk, 126n, fx, a3)
       : xaBeWasmRecv(ds, 126n, null, fx, a3)
   );
-  return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a4), tail(r2));
+  return cons(xaBeWasmReloadAt(bi, ii, xs, fx, xaBeWasmTryChk(fx, tail(r2), a4)), tail(r2));
 }
 
 /**
@@ -1210,7 +1211,14 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
     (!(hdrInfo === null)))) {
     const sz = xaBeWasmAlign(xaAirVOpArg1(opN), 8n);
     const r1 = xaBeWasmOp(opH, 126n, null, fx, mc, xaObjWasmI64Const(sz, xaBeWasmSlotPre(sk, fx, acc)));
-    return cons(xaBeWasmSetPre(dn, sk, 126n, fx, xaObjWasmCall(nth(0n, hdrInfo), head(r1))), tail(r1));
+    return cons(
+      xaBeWasmTryChk(
+        fx,
+        tail(r1),
+        xaBeWasmSetPre(dn, sk, 126n, fx, xaObjWasmCall(nth(0n, hdrInfo), head(r1)))
+      ),
+      tail(r1)
+    );
   } else {
     const r0 = (
       al_truthy(immP)
@@ -1229,6 +1237,7 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
                 i64(sz),
                 call(slowIdx),
                 lset(dl),
+                xaBeWasmTryChk(fx, mc),
                 xaBeWasmReloadAt(bi, ii, xs, fx),
                 end(),
                 lget(dl),
@@ -1257,6 +1266,7 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
                 xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
                 i64(sz),
                 call(slowIdx),
+                xaBeWasmTryChk(fx, mc),
                 xaBeWasmReloadAt(bi, ii, xs, fx),
                 end(),
                 ltee(dl),
@@ -1271,7 +1281,7 @@ export function xaBeWasmEmitAlloc(ins: unknown, bi: unknown, ii: unknown, fx: un
           const r = xaBeWasmOp(opN, 126n, null, fx, mc, a1);
           return cons(
             xaBeWasmAsm(
-              xaBeWasmReloadAt(bi, ii, xs, fx, xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), head(r))),
+              xaBeWasmReloadAt(bi, ii, xs, fx, xaBeWasmTryChk(fx, tail(r), xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), head(r)))),
               ltee(dl),
               op(167n)
             ),
@@ -1308,9 +1318,11 @@ export function xaBeWasmEmitAllocFill(ins: unknown, bi: unknown, ii: unknown, fx
   const a2 = (() => {
     const __th_1 = head(r1);
     const __th_2 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc", mc)), __th_1);
-    const __th_3 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_2);
-    const __th_4 = xaObjWasmLocalTee(tb, __th_3);
-    return xaObjWasmOp(167n, __th_4);
+    const __th_3 = xaObjWasmLocalSet(tb, __th_2);
+    const __th_4 = xaBeWasmTryChk(fx, mc, __th_3);
+    const __th_5 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_4);
+    const __th_6 = xaObjWasmLocalGet(tb, __th_5);
+    return xaObjWasmOp(167n, __th_6);
   })();
   const r2 = xaBeWasmOp(opH, 126n, null, fx, tail(r1), a2);
   const a3 = xaObjWasmLocalGet(tb, xaObjWasmMem(55n, 3n, 0n, head(r2)));
@@ -1320,7 +1332,8 @@ export function xaBeWasmEmitAllocFill(ins: unknown, bi: unknown, ii: unknown, fx
     const __th_1 = head(r4);
     const __th_2 = xaObjWasmI64Const(wbs, __th_1);
     const __th_3 = xaObjWasmI64Const((al_truthy(vfill) ? 1n : 0n), __th_2);
-    return xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_alloc_fill", tail(r4))), __th_3);
+    const __th_4 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_alloc_fill", tail(r4))), __th_3);
+    return xaBeWasmTryChk(fx, tail(r4), __th_4);
   })();
   return cons(xaBeWasmSetFromLocal(xaAirVDstName(head(xaAirInstDsts(ins))), tb, fx, a5), tail(r4));
 }
@@ -1362,8 +1375,9 @@ export function xaBeWasmEmitCloNew(ins: unknown, bi: unknown, ii: unknown, fx: u
       const __th_5 = xaObjWasmI64Const(nenv, __th_4);
       const __th_6 = xaObjWasmI64Const(7n, __th_5);
       const __th_7 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_alloc_clo", mc)), __th_6);
-      const __th_8 = xaBeWasmReloadAt(bi, ii, xs, fx, __th_7);
-      return xaObjWasmLocalSet(tb, __th_8);
+      const __th_8 = xaObjWasmLocalSet(tb, __th_7);
+      const __th_9 = xaBeWasmTryChk(fx, mc, __th_8);
+      return xaBeWasmReloadAt(bi, ii, xs, fx, __th_9);
     })();
     const r = xaBeWasmCloFill(envs, 0n, fx, mc, a1);
     return cons(xaBeWasmSetFromLocal(dname, tb, fx, head(r)), tail(r));
@@ -1384,7 +1398,7 @@ export function xaBeWasmCloFill(envs: unknown, i: unknown, fx: unknown, mc: unkn
       return xaObjWasmOp(124n, __th_3);
     })();
     const r = xaBeWasmOp(head(envs), 126n, null, fx, mc, a0);
-    const a2 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_rem_slot", mc)), head(r));
+    const a2 = xaBeWasmTryChk(fx, tail(r), xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_rem_slot", mc)), head(r)));
     return xaBeWasmCloFill(tail(envs), al_wrap((i + 1n)), fx, tail(r), a2);
   }
 }
@@ -1471,7 +1485,7 @@ export function xaBeWasmDivremFallback(ins: unknown, kind: unknown, fx: unknown,
     op(80n),
     if_(64n),
     call(nth(0n, xaBeWasmFnInfo("rt_div_zero", mc))),
-    unreach(),
+    xaBeWasmAccAppend((al_truthy(xaBeWasmTryNoehP(mc)) ? xaBeWasmTryRet(fx, mc, null) : xaObjWasmUnreachable(null))),
     end()
   );
   const a3 = xaBeWasmStrCase(
@@ -1756,7 +1770,14 @@ export function xaBeWasmEmitStoreWb(ins: unknown, fx: unknown, mc: unknown, acc:
       })()
   );
   const r2 = xaBeWasmOp(v, 126n, null, fx, tail(r1), head(r1));
-  return cons(xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_rem_slot", tail(r2))), head(r2)), tail(r2));
+  return cons(
+    xaBeWasmTryChk(
+      fx,
+      tail(r2),
+      xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_rem_slot", tail(r2))), head(r2))
+    ),
+    tail(r2)
+  );
 }
 
 /** Push the i32 address of a TC slot (+ optional index*8, bounds-checked when dynamic). */
@@ -1828,7 +1849,7 @@ export function xaBeWasmEmitMemBulk(ins: unknown, copyP: unknown, fx: unknown, m
     const r0 = xaBeWasmOp(nth(0n, args), 126n, null, fx, mc, acc);
     const r1 = xaBeWasmOp(nth(1n, args), (al_truthy(copyP) ? 126n : 127n), null, fx, tail(r0), head(r0));
     const r2 = xaBeWasmOp(nth(2n, args), 126n, null, fx, tail(r1), head(r1));
-    return cons(xaObjWasmCall(nth(0n, sinfo), head(r2)), tail(r2));
+    return cons(xaBeWasmTryChk(fx, tail(r2), xaObjWasmCall(nth(0n, sinfo), head(r2))), tail(r2));
   } else {
     const tc = (fx.get("tc") ?? null);
     const r0 = xaBeWasmOp(nth(2n, args), 126n, null, fx, mc, acc);
@@ -2061,7 +2082,11 @@ export function xaBeWasmEmitArenaExit(ins: unknown, bi: unknown, ii: unknown, fx
       const __th_4 = xaObjWasmLocalGet((fx.get("ta") ?? null), __th_3);
       return xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_arena_exit", mc)), __th_4);
     })();
-    const a2 = (pairp(dsts) ? xaBeWasmSet(xaAirVDstName(head(dsts)), 126n, fx, a1) : xaObjWasmDrop(a1));
+    const a2 = xaBeWasmTryChk(
+      fx,
+      tail(r),
+      (pairp(dsts) ? xaBeWasmSet(xaAirVDstName(head(dsts)), 126n, fx, a1) : xaObjWasmDrop(a1))
+    );
     return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a2), tail(r));
   } else {
     const r = xaBeWasmStage(args, 0n, fx, mc, a0);
@@ -2069,7 +2094,8 @@ export function xaBeWasmEmitArenaExit(ins: unknown, bi: unknown, ii: unknown, fx
     const a1 = (() => {
       const __th_1 = head(r);
       const __th_2 = xaBeWasmScrubLoop(0n, (fx.get("N") ?? null), keep, fx, __th_1);
-      return xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_arena_exit_mv", mc)), __th_2);
+      const __th_3 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_arena_exit_mv", mc)), __th_2);
+      return xaBeWasmTryChk(fx, tail(r), __th_3);
     })();
     const a2 = xaBeWasmClearStage(xaListLen(args), fx, xaBeWasmUnstage(dsts, 0n, fx, a1));
     return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a2), tail(r));
@@ -2494,6 +2520,7 @@ export function xaBeWasmLowerInst(ins: unknown, bi: unknown, ii: unknown, fx: un
             acc,
             xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx),
             call(nth(0n, xaBeWasmFnInfo("rt_arena_enter", mc))),
+            xaBeWasmTryChk(fx, mc),
             xaBeWasmReloadAt(bi, ii, xs, fx)
           ),
           mc
@@ -2555,20 +2582,22 @@ export function xaBeWasmEmitCallExt(ins: unknown, bi: unknown, ii: unknown, fx: 
       const __th_1 = head(r);
       const __th_2 = xaBeWasmHostEnter(fx, mc, __th_1);
       const __th_3 = xaObjWasmCall(nth(0n, imp), __th_2);
-      const __th_4 = xaBeWasmHostLeave(mc, __th_3);
+      const __th_4 = xaBeWasmHostLeave(fx, mc, __th_3);
       return xaBeWasmHostLeaveTg(fx, mc, __th_4);
     })();
     const rvt = nth(2n, imp);
     const dsts = xaAirInstDsts(ins);
     const a2 = ((dsts === null) ? ((rvt === null) ? a1 : xaObjWasmDrop(a1)) : ((rvt === null) ? xaBeWasmSet(xaAirVDstName(head(dsts)), 126n, fx, xaObjWasmI64Const(0n, a1)) : ((rvt === 127n) ? xaBeWasmSet(xaAirVDstName(head(dsts)), 126n, fx, cons((al_truthy(nth(3n, imp)) ? 172n : 173n), a1)) : xaBeWasmSet(xaAirVDstName(head(dsts)), rvt, fx, a1))));
-    return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a2), tail(r));
+    return cons(xaBeWasmReloadAt(bi, ii, xs, fx, xaBeWasmTryChk(fx, tail(r), a2)), tail(r));
   }
 }
 
-/** Push extern-call arguments converted to their host valtypes (i64 raw words wrap to i32 where needed). */
+/** Push extern-call arguments converted to their host valtypes (folding constant i32 directly without i64+wrap). */
 export function xaBeWasmExtArgs(ops: unknown, vts: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   if (((ops === null) || (vts === null))) {
     return cons(acc, mc);
+  } else if (((head(vts) === 127n) && al_eq(xaAirVOpTag(head(ops)), sym("imm-i")))) {
+    return xaBeWasmExtArgs(tail(ops), tail(vts), fx, mc, xaObjWasmI32Const(xaAirVOpArg1(head(ops)), acc));
   } else {
     const r = xaBeWasmOp(head(ops), ((head(vts) === 127n) ? 126n : head(vts)), null, fx, mc, acc);
     return xaBeWasmExtArgs(tail(ops), tail(vts), fx, tail(r), ((head(vts) === 127n) ? cons(167n, head(r)) : head(r)));
@@ -2592,40 +2621,62 @@ function xaBeWasmHostLeaveTg(fx: unknown, mc: unknown, acc: unknown): unknown {
 }
 
 /**
- * Fast 1-deep global host-import exit: restores `$imp_rec = 0` and `$act = 1` inline when `$act == 0`, memory size is
- * unchanged, and `$imp_rec == -1`; falls back to `rt_wasm_host_return` on nested depth, host memory.grow, or reentrant traps.
+ * Lazy `$act == 2` host-import exit: 0 calls and 0 memory accesses on non-reentrant calls when memory.size is unchanged;
+ * resyncs memlim on host memory.grow and calls `rt_wasm_host_return(saved_imp_rec)` if a re-entered export trapped
+ * (`$act != 2`) or unwound through a nested host JS exception (`$imp_rec != saved_imp_rec`).
  */
 // local
-function xaBeWasmHostLeave(mc: unknown, acc: unknown): unknown {
-  if (al_truthy(xaBeWasmHasImpP(mc))) {
+function xaBeWasmHostLeave(fx: unknown, mc: unknown, acc: unknown): unknown {
+  const ta = (fx.get("ta") ?? null);
+  const a0 = xaBeWasmAsm(
+    acc,
+    msize(),
+    gget(xaBeWasmGPages(mc)),
+    op(71n),
+    if_(64n),
+    callFn("rt_wasm_sync_memlim", mc),
+    end(),
+    gget(xaBeWasmGAct()),
+    i32(2n),
+    op(71n),
+    gget(xaBeWasmGImpRec()),
+    lget(ta),
+    op(82n),
+    op(114n),
+    if_(64n),
+    lget(ta),
+    callFn("rt_wasm_host_return", mc),
+    end(),
+    i32(1n),
+    gset(xaBeWasmGAct())
+  );
+  if (al_truthy(xaBeWasmUsesTryP(mc))) {
+    const scr = xaBeWasmScratch(mc);
+    const le = xaBeWasmLasterr(mc);
     return xaBeWasmAsm(
-      acc,
-      gget(xaBeWasmGAct()),
-      msize(),
-      gget(xaBeWasmGPages(mc)),
-      op(71n),
-      op(114n),
-      gget(xaBeWasmGImpRec()),
-      i64(-1n),
-      op(82n),
-      op(114n),
+      a0,
+      i32((scr + 56n)),
+      mem(40n, 2n, 0n),
       if_(64n),
-      callFn("rt_wasm_host_return", mc),
-      else_(),
+      i32((scr + 24n)),
+      i32(0n),
+      mem(54n, 2n, 0n),
+      i32((scr + 72n)),
       i64(0n),
-      gset(xaBeWasmGImpRec()),
-      i32(1n),
-      gset(xaBeWasmGAct()),
+      mem(55n, 3n, 0n),
+      i32(le),
+      i32(0n),
+      mem(58n, 0n, 0n),
       end()
     );
   } else {
-    return xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), acc);
+    return a0;
   }
 }
 
 /**
- * Publish suspended caller state for a host import call: 1-deep global fast path (`$imp_rec == 0 -> -1`, zero memory
- * stores) or cold `__wasm_host_enter_nest` shadow-stack record for reentrant depth >= 2. Call arguments stay on stack.
+ * Lazy host-import entry: save `$imp_rec` in `ta` and set `$act = 2` (0 memory traffic); re-entering exports snapshot
+ * state lazily via `rt_wasm_reenter_push`. Call arguments remain on the operand stack.
  */
 export function xaBeWasmHostEnter(fx: unknown, mc: unknown, acc: unknown): unknown {
   const a0 = (
@@ -2639,47 +2690,13 @@ export function xaBeWasmHostEnter(fx: unknown, mc: unknown, acc: unknown): unkno
       )
       : acc
   );
-  const caps = (mc.get("caps") ?? null);
-  const cm = xaBeWasmCompactMemP(mc);
-  const saveAd = (
-    ((!al_truthy(cm)) && ((caps === null) || (!((caps.get("uses-arena") ?? null) === null))))
-      ? xaBeWasmAsm(null, i32(xaBeWasmTcArenaDepth()), mem(41n, 3n, 0n), gset(xaBeWasmGFastAd(mc)))
-      : null
+  return xaBeWasmAsm(
+    a0,
+    gget(xaBeWasmGImpRec()),
+    lset((fx.get("ta") ?? null)),
+    i32(2n),
+    gset(xaBeWasmGAct())
   );
-  const saveFc = (
-    ((!al_truthy(cm)) && ((caps === null) || (!((caps.get("uses-ffi-cleanup") ?? null) === null))))
-      ? xaBeWasmAsm(null, i32(xaBeWasmTcFfiTop()), mem(41n, 3n, 0n), gset(xaBeWasmGFastFc(mc)))
-      : null
-  );
-  const saveCs = (
-    (!al_truthy(cm))
-      ? xaBeWasmAsm(null, i32(xaBeWasmTcCstrTop()), mem(41n, 3n, 0n), gset(xaBeWasmGFastCs(mc)))
-      : null
-  );
-  if (al_truthy(xaBeWasmHasImpP(mc))) {
-    return xaBeWasmAsm(
-      a0,
-      gget(xaBeWasmGImpRec()),
-      op(80n),
-      if_(64n),
-      gget(xaBeWasmGSsp()),
-      gset(xaBeWasmGFastSsp(mc)),
-      gget(xaBeWasmGFp()),
-      gset(xaBeWasmGFastFp(mc)),
-      xaBeWasmAccAppend(saveAd),
-      xaBeWasmAccAppend(saveFc),
-      xaBeWasmAccAppend(saveCs),
-      i64(-1n),
-      gset(xaBeWasmGImpRec()),
-      i32(0n),
-      gset(xaBeWasmGAct()),
-      else_(),
-      callFn("__wasm_host_enter_nest", mc),
-      end()
-    );
-  } else {
-    return xaBeWasmAsm(a0, callFn("__wasm_host_enter_nest", mc));
-  }
 }
 
 /** Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks. */

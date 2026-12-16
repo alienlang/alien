@@ -844,10 +844,10 @@ fun xaTgtCapDenyAndroid(): Long {
 
 // Reject capabilities without a runtime implementation on browser wasm32.
 fun xaTgtCapDenyWasmUnknown(): Long {
-    return xaAirCapBit("try") or (xaAirCapBit("fs-ro") or (xaAirCapBit("fs-rw") or (xaAirCapBit("net") or (xaAirCapBit("exec") or (xaAirCapBit("actors") or xaAirCapBit("jit"))))))
+    return xaAirCapBit("fs-ro") or (xaAirCapBit("fs-rw") or (xaAirCapBit("net") or (xaAirCapBit("exec") or (xaAirCapBit("actors") or xaAirCapBit("jit")))))
 }
 
-// WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+// WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 fun xaTgtCapDenyWasmWasi(): Long {
     return xaTgtCapDenyWasmUnknown()
 }

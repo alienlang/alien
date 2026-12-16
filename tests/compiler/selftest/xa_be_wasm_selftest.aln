@@ -106,6 +106,13 @@
             (list "simd-memarg" (xa-obj-wasm-pp-run (list 32 0 253 0 4 33 33 1 32 1 26) nil) (list 32 0 253 0 4 33 26))
             (list "simd-load-lane" (xa-obj-wasm-pp-run (list 32 0 32 1 253 84 0 0 32 33 2 32 2 26) nil)
                   (list 32 0 32 1 253 84 0 0 32 26))
+            (list "push-zero-rets-v128" (reverse (xa-be-wasm-push-zero-rets (list 123) nil))
+                  (list 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+            (list "trap-result-noeh-v128"
+                  (let ((r (xa-obj-wasm-pp-body (list 65 1 tbr 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 64 nil (list 123) -8)))
+                    (xa-obj-wasm-pp-fix (nth 0 r) (xa-obj-wasm-pp-imp-map 0 16 (map)) (nth 3 r) nil))
+                  (list 2 64 2 123 65 1 13 1 253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 11 15 11 16 7
+                        253 12 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 15))
             (list "shake-ref-func"
                   (nth 2 (car (car (xa-obj-wasm-pp-shake
                                      (list (xa-obj-wasm-pp-rec (list 210 3 26)) (xa-obj-wasm-pp-rec (list 16 1))

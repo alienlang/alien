@@ -6,6 +6,7 @@
 func xaBeWasmOutlinedFrameP(_ fx: Any?, _ mc: Any?) -> Any? {
     let ng = fx["noguard"]
     return (!(fx["has-hnd"] != nil) &&
+        !(xaBeWasmTryNoehP(mc) != nil) &&
         (xaBeWasmFnInfo("__wasm_epi", mc)) != nil &&
         (xaBeWasmFnInfo("__wasm_epi1", mc)) != nil &&
         (xaBeWasmFnInfo((ng != nil ? "__wasm_pro_ng" : "__wasm_pro"), mc)) != nil &&
@@ -343,7 +344,27 @@ func xaBeWasmPro(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
         let tot = (8 * (n + 2)) + rb
         let ng = fx["noguard"]
         let outP = xaBeWasmOutlinedFrameP(fx, mc)
-        if (outP != nil && n == 0 && rb == 0) {
+        if (!(outP != nil) && fx["ssp-only"] != nil) {
+            let ta = fx["ta"]
+            let nat = (fx["ssp384"] != nil ? 384 : fx["nat"])
+            let lim = (ng != nil ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc))
+            let err = xaBeWasmFidx((ng != nil ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc)
+            return xaBeWasmAsm(
+                acc,
+                gget(xaBeWasmGSsp()),
+                i64(nat),
+                op(125),
+                ltee(ta),
+                i64(lim),
+                op(83),
+                `if`(64),
+                call(err),
+                xaBeWasmAccAppend((xaBeWasmTryNoehP(mc) != nil ? xaObjWasmReturn(xaBeWasmPushZeroRets(fx["res"], nil)) : xaObjWasmUnreachable(nil))),
+                end(),
+                lget(ta),
+                gset(xaBeWasmGSsp())
+            )
+        } else if (outP != nil && n == 0 && rb == 0) {
             let _chk = (tot == 16 ? true : fatalError("xa-be-wasm: __wasm_pro0 requires tot == 16"))
             return xaObjWasmCall(nth(0, xaBeWasmFnInfo((ng != nil ? "__wasm_pro0_ng" : "__wasm_pro0"), mc)), acc)
         } else if (outP != nil && fx["ssp-only"] != nil && fx["ssp384"] != nil) {
@@ -379,7 +400,7 @@ func xaBeWasmPro(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
                 op(83),
                 `if`(64),
                 call(err),
-                unreach(),
+                xaBeWasmAccAppend((xaBeWasmTryNoehP(mc) != nil ? xaObjWasmReturn(xaBeWasmPushZeroRets(fx["res"], nil)) : xaObjWasmUnreachable(nil))),
                 end(),
                 lget(ta),
                 op(167),
@@ -747,8 +768,9 @@ func xaBeWasmGuardRet(_ tg: Any?, _ pvt: Any?, _ fx: Any?, _ mc: Any?, _ acc: An
             } else {
                 let __th_1 = acc
                 let __th_2 = xaBeWasmConv(pvt, 126, __th_1)
-                let __th_3 = xaObjWasmI64Const(tg, __th_2)
-                return xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_3)
+                let __th_3 = xaBeWasmTryChk(fx, mc, __th_2)
+                let __th_4 = xaObjWasmI64Const(tg, __th_3)
+                return xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_4)
             }
         }())
         let __th_1 = a1
@@ -791,7 +813,7 @@ func xaBeWasmEmitTailcallClo(_ tm: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) ->
             lset(ti2),
             op(26),
             op(26),
-            op(26),
+            lset(ta),
             xaBeWasmEpi(fx, r2.1),
             gget(xaBeWasmGTgSsp()),
             gget(xaBeWasmGSsp()),
@@ -856,17 +878,18 @@ func xaBeWasmLowerTerm(_ tm: Any?, _ bi: Any?, _ fx: Any?, _ mc: Any?, _ acc: An
             let targs = args.1
             if xaListLen(targs) == 1 {
                 let r = xaBeWasmOps(targs, [126], fx, mc, acc)
-                return (xaObjWasmUnreachable(xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_val", r.1)), r.0)), r.1)
+                let a1 = xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_val", r.1)), r.0)
+                return ((xaBeWasmTryNoehP(r.1) != nil ? xaBeWasmTryRet(fx, r.1, a1) : xaObjWasmUnreachable(a1)), r.1)
             } else {
                 let r = xaBeWasmStage(targs, 0, fx, mc, acc)
-                return (({
+                let a1 = ({
                     let __th_1 = r.0
                     let __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1)
                     let __th_3 = xaBeWasmArgv32(fx, __th_2)
                     let __th_4 = xaObjWasmOp(173, __th_3)
-                    let __th_5 = xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", r.1)), __th_4)
-                    return xaObjWasmUnreachable(__th_5)
-                }()), r.1)
+                    return xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", r.1)), __th_4)
+                }())
+                return ((xaBeWasmTryNoehP(r.1) != nil ? xaBeWasmTryRet(fx, r.1, a1) : xaObjWasmUnreachable(a1)), r.1)
             }
         } else {
             let fnm = xaBeWasmTrapFn(kind)
@@ -876,10 +899,11 @@ func xaBeWasmLowerTerm(_ tm: Any?, _ bi: Any?, _ fx: Any?, _ mc: Any?, _ acc: An
             let r = xaBeWasmOps(xaBeWasmTakePad(args.1, np, nil), xaBeWasmInfoPvts(info), fx, mc, acc)
             let a1 = xaObjWasmCall(nth(0, info), r.0)
             let a2 = (xaBeWasmInfoRvt(info) == nil ? a1 : xaObjWasmDrop(a1))
-            return (xaObjWasmUnreachable(a2), r.1)
+            return ((xaBeWasmTryNoehP(r.1) != nil ? xaBeWasmTryRet(fx, r.1, a2) : xaObjWasmUnreachable(a2)), r.1)
         }
     } else if op == "unreachable" {
-        return (xaObjWasmUnreachable(xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_type", mc)), acc)), mc)
+        let a1 = xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_type", mc)), acc)
+        return ((xaBeWasmTryNoehP(mc) != nil ? xaBeWasmTryRet(fx, mc, a1) : xaObjWasmUnreachable(a1)), mc)
     } else {
         fatalError("unsupported on wasm32: AIR terminator " + op)
     }
@@ -1840,6 +1864,7 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
             let ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
             if (framed != nil &&
                 !(hasHnd != nil) &&
+                !(xaBeWasmTryNoehP(mc) != nil) &&
                 (xaBeWasmO(mc, "compact")) != nil &&
                 (xaBeWasmFnInfo("__wasm_epi", mc)) != nil &&
                 (xaBeWasmFnInfo("__wasm_epi1", mc)) != nil &&
@@ -1858,6 +1883,7 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
             let ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
             if (framed != nil &&
                 !(hasHnd != nil) &&
+                !(xaBeWasmTryNoehP(mc) != nil) &&
                 (xaBeWasmO(mc, "compact")) != nil &&
                 (xaBeWasmFnInfo("__wasm_epi", mc)) != nil &&
                 (xaBeWasmFnInfo("__wasm_epi1", mc)) != nil &&

@@ -1511,10 +1511,10 @@ template <typename A = AlVal, typename B = AlVal>
 
 /// Reject capabilities without a runtime implementation on browser wasm32.
 [[nodiscard]] AlInt xa_tgt_cap_deny_wasm_unknown() {
-  return (xa_air_cap_bit("try") | (xa_air_cap_bit("fs-ro") | (xa_air_cap_bit("fs-rw") | (xa_air_cap_bit("net") | (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit")))))));
+  return (xa_air_cap_bit("fs-ro") | (xa_air_cap_bit("fs-rw") | (xa_air_cap_bit("net") | (xa_air_cap_bit("exec") | (xa_air_cap_bit("actors") | xa_air_cap_bit("jit"))))));
 }
 
-/// WASI implements stdio and clocks but not filesystem access or xa-try, so use the same deny mask.
+/// WASI implements stdio, clocks, and xa-try, but not filesystem/network/exec/actors/jit.
 [[nodiscard]] AlInt xa_tgt_cap_deny_wasm_wasi() {
   return xa_tgt_cap_deny_wasm_unknown();
 }

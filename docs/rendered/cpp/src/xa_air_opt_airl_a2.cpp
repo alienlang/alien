@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8194,13 +8194,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
 /// after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
-[[nodiscard]] AlVal xa_air_opt_l_sc_sr_cascade(auto blks, auto blkidx, auto valtbl, auto rr, auto has_hnd, auto has_hcase, auto chg, auto rem) {
+[[nodiscard]] AlVal xa_air_opt_l_sc_sr_cascade_tgt(auto blks, auto blkidx, auto valtbl, auto rr, auto has_hnd, auto has_hcase, auto chg, auto rem, auto wasm_p) {
   if ((rem <= int64_t{0}) || (al_len(blks) <= int64_t{1})) {
     return al_list(blks, blkidx, chg, rr);
   } else {
     const auto vr0 = xa_air_opt_rebuild_vt_loop(blks, int64_t{0}, al_len(blks), AlMap{}, nullptr, int64_t{0});
     const auto vt0 = al_if(al_is_null(vr0), [&]() { return valtbl; }, [&]() { return al_nth(int64_t{0}, vr0); });
-    const auto sr = xa_air_opt_l_sr_with_rpo_opt(blks, vt0, blkidx, has_hnd);
+    const auto sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blks, vt0, blkidx, has_hnd, wasm_p);
     const auto sr_blks = al_nth(int64_t{0}, sr);
     const auto sr_chg = al_nth(int64_t{1}, sr);
     if (!al_truthy(sr_chg)) {
@@ -8221,7 +8221,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto sc_chg = al_nth(int64_t{2}, sc);
       const auto sc_rr = al_nth(int64_t{3}, sc);
       if (al_truthy(al_tail(tr)) || al_truthy(sc_chg)) {
-        return xa_air_opt_l_sc_sr_cascade(
+        return xa_air_opt_l_sc_sr_cascade_tgt(
           sc_blks,
           sc_bi,
           vt0,
@@ -8229,13 +8229,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           has_hnd,
           has_hcase,
           true,
-          al_fx_sub(rem, int64_t{1})
+          al_fx_sub(rem, int64_t{1}),
+          wasm_p
         );
       } else {
         return al_list(sc_blks, sc_bi, true, sc_rr);
       }
     }
   }
+}
+
+[[nodiscard]] AlVal xa_air_opt_l_sc_sr_cascade(auto blks, auto blkidx, auto valtbl, auto rr, auto has_hnd, auto has_hcase, auto chg, auto rem) {
+  return xa_air_opt_l_sc_sr_cascade_tgt(
+    blks,
+    blkidx,
+    valtbl,
+    rr,
+    has_hnd,
+    has_hcase,
+    chg,
+    rem,
+    nullptr
+  );
 }
 
 /// Collects vars consumed outside `(l.eq|l.ne X 0)` (car) and outside `(l.and X 7)` (cdr) across all blocks.

@@ -4748,12 +4748,20 @@ func xaAirLExtMarshalOne(v any, ty any, st any) any {
 			st,
 		)
 	} else if alEqual(ty, "bool") {
+		r1 := xaAirLEmit1("vb", "i64", "l.val.bits", []any{[]any{alSym("var"), v}}, st)
+		r2 := xaAirLEmit1(
+			"bc",
+			"b1",
+			"l.ne",
+			[]any{[]any{alSym("var"), alHead(r1)}, []any{alSym("imm-i"), 7}},
+			alTail(r1),
+		)
 		return xaAirLEmit1(
 			"fa",
 			"i64",
-			"call.rt",
-			[]any{[]any{alSym("imm-sym"), "rt_ffi_val_to_bool"}, []any{alSym("var"), v}},
-			st,
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(r2)}},
+			alTail(r2),
 		)
 	} else if alEqual(ty, "c-str") {
 		return xaAirLEmit1(
@@ -4922,13 +4930,14 @@ func xaAirLExtUnmarshalRet(rty any, rawV any, st any) any {
 			[]any{[]any{alSym("var"), alHead(r1)}, []any{alSym("imm-i"), 32}},
 			alTail(r1),
 		)
-		return xaAirLEmit1(
-			"rv",
-			"val",
-			"call.rt",
-			[]any{[]any{alSym("imm-sym"), "rt_ffi_i64_to_val"}, []any{alSym("var"), alHead(r2)}},
+		r3 := xaAirLEmit1(
+			"s3",
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(r2)}, []any{alSym("imm-i"), 3}},
 			alTail(r2),
 		)
+		return xaAirLEmit1("rv", "val", "l.fix.word", []any{[]any{alSym("var"), alHead(r3)}}, alTail(r3))
 	} else if alEqual(rty, "u32") {
 		r1 := xaAirLEmit1(
 			"u1",
@@ -4937,13 +4946,14 @@ func xaAirLExtUnmarshalRet(rty any, rawV any, st any) any {
 			[]any{[]any{alSym("var"), rawV}, []any{alSym("imm-i"), 4294967295}},
 			st,
 		)
-		return xaAirLEmit1(
-			"rv",
-			"val",
-			"call.rt",
-			[]any{[]any{alSym("imm-sym"), "rt_ffi_u64_to_val"}, []any{alSym("var"), alHead(r1)}},
+		r2 := xaAirLEmit1(
+			"u2",
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(r1)}, []any{alSym("imm-i"), 3}},
 			alTail(r1),
 		)
+		return xaAirLEmit1("rv", "val", "l.fix.word", []any{[]any{alSym("var"), alHead(r2)}}, alTail(r2))
 	} else if alEqual(rty, "f64") {
 		return xaAirLEmit1(
 			"rv",

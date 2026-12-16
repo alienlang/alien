@@ -2596,7 +2596,8 @@ xa_air_opt_bw_tidy(Fn) ->
     Blocks0 = xa_air_fn_blocks(Fn),
     Valtbl0 = xa_air_fn_valtbl(Fn),
     Blkidx0 = xa_air_fn_blkidx(Fn),
-    Sr = xa_air_opt_l_sr_with_rpo_opt(Blocks0, Valtbl0, Blkidx0, nil),
+    WasmP = xa_air_opt_wasm_div_p(Fn),
+    Sr = xa_air_opt_l_sr_with_rpo_opt_tgt(Blocks0, Valtbl0, Blkidx0, nil, WasmP),
     Hc = al_nth(3, Sr),
     Tr = xa_air_opt_l_jump_thread_core_opt(al_nth(0, Sr), Hc),
     Sc = xa_air_opt_l_simp_cfg_core(

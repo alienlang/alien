@@ -64,12 +64,15 @@ function xaBeWasmOutlinedFrameP(fx, mc) {
   return (
     al_bool((!(al_truthy((fx.get("has-hnd") ?? null))))) &&
     (
-      al_bool((!(xaBeWasmFnInfo("__wasm_epi", mc) === null))) &&
+      al_bool((!al_truthy(xaBeWasmTryNoehP(mc)))) &&
       (
-        al_bool((!(xaBeWasmFnInfo("__wasm_epi1", mc) === null))) &&
+        al_bool((!(xaBeWasmFnInfo("__wasm_epi", mc) === null))) &&
         (
-          al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc) === null))) &&
-          al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc) === null)))
+          al_bool((!(xaBeWasmFnInfo("__wasm_epi1", mc) === null))) &&
+          (
+            al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc) === null))) &&
+            al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc) === null)))
+          )
         )
       )
     )
@@ -396,7 +399,33 @@ function xaBeWasmPro(fx, mc, acc) {
     const tot = al_wrap((al_wrap((8n * al_wrap((n + 2n)))) + rb));
     const ng = (fx.get("noguard") ?? null);
     const outP = xaBeWasmOutlinedFrameP(fx, mc);
-    if ((al_truthy(outP) && (n === 0n) && (rb === 0n))) {
+    if (((!al_truthy(outP)) && al_truthy((fx.get("ssp-only") ?? null)))) {
+      const ta = (fx.get("ta") ?? null);
+      const nat = (al_truthy((fx.get("ssp384") ?? null)) ? 384n : (fx.get("nat") ?? null));
+      const lim = (al_truthy(ng) ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc));
+      const err = xaBeWasmFidx((al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc);
+      return xaBeWasmAsm(
+        acc,
+        gget(xaBeWasmGSsp()),
+        i64(nat),
+        op(125n),
+        ltee(ta),
+        i64(lim),
+        op(83n),
+        if_(64n),
+        call(err),
+        xaBeWasmAccAppend(
+          (
+            al_truthy(xaBeWasmTryNoehP(mc))
+              ? xaObjWasmReturn(xaBeWasmPushZeroRets((fx.get("res") ?? null), null))
+              : xaObjWasmUnreachable(null)
+          )
+        ),
+        end(),
+        lget(ta),
+        gset(xaBeWasmGSsp())
+      );
+    } else if ((al_truthy(outP) && (n === 0n) && (rb === 0n))) {
       const _chk = (
         (tot === 16n)
           ? true
@@ -438,7 +467,13 @@ function xaBeWasmPro(fx, mc, acc) {
         op(83n),
         if_(64n),
         call(err),
-        unreach(),
+        xaBeWasmAccAppend(
+          (
+            al_truthy(xaBeWasmTryNoehP(mc))
+              ? xaObjWasmReturn(xaBeWasmPushZeroRets((fx.get("res") ?? null), null))
+              : xaObjWasmUnreachable(null)
+          )
+        ),
         end(),
         lget(ta),
         op(167n),
@@ -819,8 +854,9 @@ function xaBeWasmGuardRet(tg, pvt, fx, mc, acc) {
         : (() => {
           const __th_1 = acc;
           const __th_2 = xaBeWasmConv(pvt, 126n, __th_1);
-          const __th_3 = xaObjWasmI64Const(tg, __th_2);
-          return xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_3);
+          const __th_3 = xaBeWasmTryChk(fx, mc, __th_2);
+          const __th_4 = xaObjWasmI64Const(tg, __th_3);
+          return xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_retguard", mc)), __th_4);
         })()
     );
     const __th_1 = a1;
@@ -871,7 +907,7 @@ function xaBeWasmEmitTailcallClo(tm, fx, mc, acc) {
         lset(ti2),
         op(26n),
         op(26n),
-        op(26n),
+        lset(ta),
         xaBeWasmEpi(fx, tail(r2)),
         gget(xaBeWasmGTgSsp()),
         gget(xaBeWasmGSsp()),
@@ -941,21 +977,30 @@ function xaBeWasmLowerTerm(tm, bi, fx, mc, acc) {
       const targs = tail(args);
       if ((xaListLen(targs) === 1n)) {
         const r = xaBeWasmOps(targs, [126n], fx, mc, acc);
+        const a1 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_err_val", tail(r))), head(r));
         return cons(
-          xaObjWasmUnreachable(xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_err_val", tail(r))), head(r))),
+          (
+            al_truthy(xaBeWasmTryNoehP(tail(r)))
+              ? xaBeWasmTryRet(fx, tail(r), a1)
+              : xaObjWasmUnreachable(a1)
+          ),
           tail(r)
         );
       } else {
         const r = xaBeWasmStage(targs, 0n, fx, mc, acc);
+        const a1 = (() => {
+          const __th_1 = head(r);
+          const __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1);
+          const __th_3 = xaBeWasmArgv32(fx, __th_2);
+          const __th_4 = xaObjWasmOp(173n, __th_3);
+          return xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_b_error", tail(r))), __th_4);
+        })();
         return cons(
-          (() => {
-            const __th_1 = head(r);
-            const __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1);
-            const __th_3 = xaBeWasmArgv32(fx, __th_2);
-            const __th_4 = xaObjWasmOp(173n, __th_3);
-            const __th_5 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_b_error", tail(r))), __th_4);
-            return xaObjWasmUnreachable(__th_5);
-          })(),
+          (
+            al_truthy(xaBeWasmTryNoehP(tail(r)))
+              ? xaBeWasmTryRet(fx, tail(r), a1)
+              : xaObjWasmUnreachable(a1)
+          ),
           tail(r)
         );
       }
@@ -971,10 +1016,18 @@ function xaBeWasmLowerTerm(tm, bi, fx, mc, acc) {
       const r = xaBeWasmOps(xaBeWasmTakePad(tail(args), np, null), xaBeWasmInfoPvts(info), fx, mc, acc);
       const a1 = xaObjWasmCall(nth(0n, info), head(r));
       const a2 = ((xaBeWasmInfoRvt(info) === null) ? a1 : xaObjWasmDrop(a1));
-      return cons(xaObjWasmUnreachable(a2), tail(r));
+      return cons(
+        (
+          al_truthy(xaBeWasmTryNoehP(tail(r)))
+            ? xaBeWasmTryRet(fx, tail(r), a2)
+            : xaObjWasmUnreachable(a2)
+        ),
+        tail(r)
+      );
     }
   } else if (al_equal(op, "unreachable")) {
-    return cons(xaObjWasmUnreachable(xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_err_type", mc)), acc)), mc);
+    const a1 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_err_type", mc)), acc);
+    return cons((al_truthy(xaBeWasmTryNoehP(mc)) ? xaBeWasmTryRet(fx, mc, a1) : xaObjWasmUnreachable(a1)), mc);
   } else {
     throw new Error(("unsupported on wasm32: AIR terminator " + op));
   }
@@ -2011,6 +2064,7 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
       const ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard");
       if ((al_truthy(framed) &&
         (!al_truthy(hasHnd)) &&
+        (!al_truthy(xaBeWasmTryNoehP(mc))) &&
         al_truthy(xaBeWasmO(mc, "compact")) &&
         (!(xaBeWasmFnInfo("__wasm_epi", mc) === null)) &&
         (!(xaBeWasmFnInfo("__wasm_epi1", mc) === null)) &&
@@ -2029,6 +2083,7 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
       const ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard");
       if ((al_truthy(framed) &&
         (!al_truthy(hasHnd)) &&
+        (!al_truthy(xaBeWasmTryNoehP(mc))) &&
         al_truthy(xaBeWasmO(mc, "compact")) &&
         (!(xaBeWasmFnInfo("__wasm_epi", mc) === null)) &&
         (!(xaBeWasmFnInfo("__wasm_epi1", mc) === null)) &&

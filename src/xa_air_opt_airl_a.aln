@@ -1022,6 +1022,13 @@
            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
              (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id
              (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))
+      ;; On Wasm32, non-power-of-two udiv/urem is a single native 1-byte opcode (~8 cycles) vs software rt_wasm_umulh.
+      ((and (get tag0-m "?tgt-wasm") (fx< (xa-air-opt-u64-pow2-exp d) 1))
+       (let ((hz (xa-air-opt-tags-has-p attrs "nz")))
+         (if (and hz (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) d))
+           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep)
+           (let ((nins (xa-air-mk-inst dsts opstr (list a0 (list 'imm-i d)) facts isrc (if hz attrs (xa-air-opt-attrs-set attrs "nz" t)))))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))))
       (t
        (let* ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
               (sr (xa-air-opt-l-emit-udivrem-sr is-rem dsts a0 d facts isrc attrs valtbl tmp-id acc0)))
@@ -1066,6 +1073,13 @@
            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
              (nth 1 cr) (nth 2 cr) cb1-m not-b1-m (nth 3 cr) (nth 0 cr) (list (nth 4 cr) alloc-m fstore1) tmp-id
              (xa-air-opt-l-sr-acc insts i nins acc chg t) t))))
+      ;; On Wasm32, non-power-of-two sdiv/srem is a single native 1-byte opcode (~8 cycles) vs software rt_wasm_mulh.
+      ((and (get tag0-m "?tgt-wasm") (fx< (xa-air-opt-u64-pow2-exp d) 1))
+       (let ((hz (xa-air-opt-tags-has-p attrs "nz")))
+         (if (and hz (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) d))
+           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep)
+           (let ((nins (xa-air-mk-inst dsts opstr (list a0 (list 'imm-i d)) facts isrc (if hz attrs (xa-air-opt-attrs-set attrs "nz" t)))))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))))
       (t
        (let* ((acc0 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)))
               (sr (xa-air-opt-l-emit-sdivrem-sr is-rem dsts a0 d facts isrc attrs valtbl tmp-id acc0)))
@@ -1575,45 +1589,34 @@
       (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl nt0 nci ncb1 nnotb1 ndef nfit nsubst ntmp nblks-m
         (or cfg-chg tchg) nhcase))))
 
-;; Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
-;; Returns (blocks changed rpo-pair has-hcase).
-(def xa-air-opt-l-sr-with-rpo-opt (blocks valtbl blkidx has-hnd)
+;; Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
+(def xa-air-opt-l-sr-with-rpo-opt-tgt (blocks valtbl blkidx has-hnd wasm-p)
   (let ((nb (vec-len blocks)))
-    (if (fx<= nb 0)
-      (list blocks nil nil nil)
+    (if (fx<= nb 0) (list blocks nil nil nil)
       (let* ((rpo-pair (if (fx= nb 1) (cons (list 0) (put (map) 0 0)) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd)))
-             (rpo (car rpo-pair))
-             (rr (xa-air-opt-l-sr-rpo-loop rpo blocks valtbl
-                   (map) (map) (map) (map) (map) (map) (map) 0 (map) nil nil))
-             (subst (nth 0 rr))
-             (blks-m (nth 1 rr))
-             (cfg-chg (nth 2 rr))
-             (has-hcase (nth 3 rr)))
+             (rr (xa-air-opt-l-sr-rpo-loop (car rpo-pair) blocks valtbl
+                   (if wasm-p (put (map) "?tgt-wasm" t) (map)) (map) (map) (map) (map) (map) (map) 0 (map) nil nil))
+             (subst (nth 0 rr)) (blks-m (nth 1 rr)) (cfg-chg (nth 2 rr)) (has-hcase (nth 3 rr)))
         (if (and (fx= (map-len blks-m) 0) (fx= (map-len subst) 0))
           (list blocks nil rpo-pair has-hcase)
-          (let* ((blks0 (if (fx= (map-len blks-m) 0)
-                          blocks
-                          (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil)))
-                 (all-vis (fx= (xa-air-opt-rn-count (cdr rpo-pair)) nb))
-                 (blks1 (if (or (fx= (map-len subst) 0) all-vis)
-                          blks0
-                          (xa-air-opt-apply-subst-blks blks0 0 (vec-len blks0) subst nil))))
+          (let* ((blks0 (if (fx= (map-len blks-m) 0) blocks (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil)))
+                 (blks1 (if (or (fx= (map-len subst) 0) (fx= (xa-air-opt-rn-count (cdr rpo-pair)) nb))
+                          blks0 (xa-air-opt-apply-subst-blks blks0 0 (vec-len blks0) subst nil))))
             (list blks1 t (if cfg-chg nil rpo-pair) has-hcase)))))))
-
-;; Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
+(def xa-air-opt-l-sr-with-rpo-opt (blocks valtbl blkidx has-hnd) (xa-air-opt-l-sr-with-rpo-opt-tgt blocks valtbl blkidx has-hnd nil))
 (def xa-air-opt-l-sr-with-rpo (blocks valtbl blkidx)
-  (let ((nb (vec-len blocks)))
-    (xa-air-opt-l-sr-with-rpo-opt blocks valtbl blkidx (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks 0 nb)))))
-
-;; Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
-(def xa-air-opt-l-sr-core (blocks valtbl blkidx)
-  (let ((sr (xa-air-opt-l-sr-with-rpo blocks valtbl blkidx)))
-    (cons (nth 0 sr) (nth 1 sr))))
-
-;; Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
+  (let ((nb (vec-len blocks))) (xa-air-opt-l-sr-with-rpo-opt blocks valtbl blkidx (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blocks 0 nb)))))
+(def xa-air-opt-l-sr-core (blocks valtbl blkidx) (let ((sr (xa-air-opt-l-sr-with-rpo blocks valtbl blkidx))) (cons (nth 0 sr) (nth 1 sr))))
+(def xa-air-opt-wasm-div-p (fn)
+  (let ((at (xa-air-fn-attrs fn)))
+    (and (xa-air-v-has-attr-p at "tgt-wasm")
+         (or (xa-air-v-has-attr-p at "no-loop-vec") (xa-air-v-has-attr-p at "opt-size")
+             (xa-air-v-has-attr-p at "wasm-compact") (not (xa-air-v-has-attr-p at "loop-opt"))))))
 (def xa-air-opt-l-sr (fn)
-  (let ((sr (xa-air-opt-l-sr-core (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn))))
-    (if (null (cdr sr)) fn (xa-air-opt-rebuild-fn fn (car sr)))))
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+         (sr (xa-air-opt-l-sr-with-rpo-opt-tgt blks (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn)
+               (if (fx<= nb 1) nil (xa-air-opt-has-handler-p blks 0 nb)) (xa-air-opt-wasm-div-p fn))))
+    (if (null (nth 1 sr)) fn (xa-air-opt-rebuild-fn fn (nth 0 sr)))))
 
 ;; True when some entry block parameter of `ps` has type `"val"`.
 (def- xa-air-pwf-ptw-val-param-p (ps)

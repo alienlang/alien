@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 173 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_dbp_mark_ops/2, xa_air_dbp_mark_facts/2, xa_air_dbp_filter/3, xa_air_opt_drop_dead_bp_fn/1, xa_air_uiv_in_edges/6, xa_air_uiv_set_nth/4, xa_air_uiv_fact_refs/5, xa_air_uiv_find_vbits/4, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4, xa_air_shake_mod_data/1, xa_air_r8_cd_strided_bce_fn/1, xa_air_opt_lh_loop_safe_p/2, xa_air_opt_lh_pick_best/5, xa_air_opt_l_hoist_imm64_fn/1]).
+-export([xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_acc/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt_tgt/5, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_wasm_div_p/1, xa_air_opt_l_sr/1, xa_air_pwf_utbl_pvec_p/1, xa_air_pwf_ptw_tag/2, xa_qs_marker_p/1, xa_air_m4b_wproof_route/4, xa_air_dbp_mark_ops/2, xa_air_dbp_mark_facts/2, xa_air_dbp_filter/3, xa_air_opt_drop_dead_bp_fn/1, xa_air_uiv_in_edges/6, xa_air_uiv_set_nth/4, xa_air_uiv_fact_refs/5, xa_air_uiv_find_vbits/4, xa_air_opt_unbox_tag_iv_fn/1, xa_air_ipa_lr_lpres/3, xa_air_ipa_lr_stamp_insts/7, xa_air_ipa_lr_narrow_inter/4, xa_air_shake_mod_data/1, xa_air_r8_cd_strided_bce_fn/1, xa_air_opt_lh_loop_safe_p/2, xa_air_opt_lh_pick_best/5, xa_air_opt_l_hoist_imm64_fn/1]).
 
 %% Tag-0 & constant-i64 helpers
 %% Checks whether an i64 operand is provably a multiple of 8 (low 3 tag bits == 0) for tag0/mask optimizations.
@@ -2688,28 +2688,80 @@ xa_air_opt_l_sr_unsigned_divrem(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M,
                                 true
                             )
                     end;
-                    false -> Acc0 = case al_truthy(Chg) of
-                        true -> Acc;
-                        false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
-                    end,
-                    Sr = xa_air_opt_l_emit_udivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
-                    xa_air_opt_l_sr_insts(
-                        Insts,
-                        al_wrap((I + 1)),
-                        N,
-                        Valtbl,
-                        Blocks,
-                        Tag0M,
-                        Ci64M,
-                        Cb1M,
-                        NotB1M,
-                        DefM,
-                        Subst,
-                        Ext1,
-                        al_cdr(Sr),
-                        al_car(Sr),
-                        true
-                    )
+                    false -> case (al_truthy(maps:get("?tgt-wasm", Tag0M, nil)) andalso (xa_air_opt_u64_pow2_exp(D) < 1)) of
+                        true -> Hz = xa_air_opt_tags_has_p(Attrs, "nz"),
+                        case (al_truthy(Hz) andalso (xa_air_v_op_tag(A1) =:= 'imm-i') andalso (xa_air_v_op_arg1(A1) == D)) of
+                            true ->
+                                xa_air_opt_l_sr_insts(
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    Valtbl,
+                                    Blocks,
+                                    Tag0M,
+                                    Ci64M,
+                                    Cb1M,
+                                    NotB1M,
+                                    DefM,
+                                    Subst,
+                                    Ext1,
+                                    TmpId,
+                                    AccKeep,
+                                    NchgKeep
+                                );
+                            false ->
+                                Nins_3 = xa_air_mk_inst(
+                                    Dsts,
+                                    Opstr,
+                                    [A0, ['imm-i', D]],
+                                    Facts,
+                                    Isrc,
+                                    case al_truthy(Hz) of
+                                        true -> Attrs;
+                                        false -> xa_air_opt_attrs_set(Attrs, "nz", true)
+                                    end
+                                ),
+                                xa_air_opt_l_sr_insts(
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    Valtbl,
+                                    Blocks,
+                                    Tag0M,
+                                    Ci64M,
+                                    Cb1M,
+                                    NotB1M,
+                                    DefM,
+                                    Subst,
+                                    Ext1,
+                                    TmpId,
+                                    xa_air_opt_l_sr_acc(Insts, I, Nins_3, Acc, Chg, true),
+                                    true
+                                )
+                        end;
+                        false -> Acc0 = case al_truthy(Chg) of
+                            true -> Acc;
+                            false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+                        end,
+                        Sr = xa_air_opt_l_emit_udivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
+                        xa_air_opt_l_sr_insts(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            Valtbl,
+                            Blocks,
+                            Tag0M,
+                            Ci64M,
+                            Cb1M,
+                            NotB1M,
+                            DefM,
+                            Subst,
+                            Ext1,
+                            al_cdr(Sr),
+                            al_car(Sr),
+                            true
+                        )
+                    end
                 end
             end
         end
@@ -2833,28 +2885,80 @@ xa_air_opt_l_sr_signed_divrem(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, N
                             true
                         )
                 end;
-                false -> Acc0 = case al_truthy(Chg) of
-                    true -> Acc;
-                    false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
-                end,
-                Sr = xa_air_opt_l_emit_sdivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
-                xa_air_opt_l_sr_insts(
-                    Insts,
-                    al_wrap((I + 1)),
-                    N,
-                    Valtbl,
-                    Blocks,
-                    Tag0M,
-                    Ci64M,
-                    Cb1M,
-                    NotB1M,
-                    DefM,
-                    Subst,
-                    Ext1,
-                    al_cdr(Sr),
-                    al_car(Sr),
-                    true
-                )
+                false -> case (al_truthy(maps:get("?tgt-wasm", Tag0M, nil)) andalso (xa_air_opt_u64_pow2_exp(D) < 1)) of
+                    true -> Hz = xa_air_opt_tags_has_p(Attrs, "nz"),
+                    case (al_truthy(Hz) andalso (xa_air_v_op_tag(A1) =:= 'imm-i') andalso (xa_air_v_op_arg1(A1) == D)) of
+                        true ->
+                            xa_air_opt_l_sr_insts(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                Valtbl,
+                                Blocks,
+                                Tag0M,
+                                Ci64M,
+                                Cb1M,
+                                NotB1M,
+                                DefM,
+                                Subst,
+                                Ext1,
+                                TmpId,
+                                AccKeep,
+                                NchgKeep
+                            );
+                        false ->
+                            Nins_3 = xa_air_mk_inst(
+                                Dsts,
+                                Opstr,
+                                [A0, ['imm-i', D]],
+                                Facts,
+                                Isrc,
+                                case al_truthy(Hz) of
+                                    true -> Attrs;
+                                    false -> xa_air_opt_attrs_set(Attrs, "nz", true)
+                                end
+                            ),
+                            xa_air_opt_l_sr_insts(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                Valtbl,
+                                Blocks,
+                                Tag0M,
+                                Ci64M,
+                                Cb1M,
+                                NotB1M,
+                                DefM,
+                                Subst,
+                                Ext1,
+                                TmpId,
+                                xa_air_opt_l_sr_acc(Insts, I, Nins_3, Acc, Chg, true),
+                                true
+                            )
+                    end;
+                    false -> Acc0 = case al_truthy(Chg) of
+                        true -> Acc;
+                        false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
+                    end,
+                    Sr = xa_air_opt_l_emit_sdivrem_sr(IsRem, Dsts, A0, D, Facts, Isrc, Attrs, Valtbl, TmpId, Acc0),
+                    xa_air_opt_l_sr_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Valtbl,
+                        Blocks,
+                        Tag0M,
+                        Ci64M,
+                        Cb1M,
+                        NotB1M,
+                        DefM,
+                        Subst,
+                        Ext1,
+                        al_cdr(Sr),
+                        al_car(Sr),
+                        true
+                    )
+                end
             end
         end
     end.
@@ -4338,9 +4442,8 @@ xa_air_opt_l_sr_rpo_loop(Rpo, Blocks, Valtbl, Tag0M, Ci64M, Cb1M, NotB1M, DefM, 
             )
     end.
 
-%% Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
-%% Returns (blocks changed rpo-pair has-hcase).
-xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
+%% Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
+xa_air_opt_l_sr_with_rpo_opt_tgt(Blocks, Valtbl, Blkidx, HasHnd, WasmP) ->
     Nb = al_len(Blocks),
     case (Nb =< 0) of
         true -> [Blocks, nil, nil, nil];
@@ -4349,8 +4452,25 @@ xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
                 true -> al_cons([0], al_put(#{}, 0, 0));
                 false -> xa_air_opt_blks_rpo_opt(Blocks, Blkidx, HasHnd)
             end,
-            Rpo = al_car(RpoPair),
-            Rr = xa_air_opt_l_sr_rpo_loop(Rpo, Blocks, Valtbl, #{}, #{}, #{}, #{}, #{}, #{}, #{}, 0, #{}, nil, nil),
+            Rr = xa_air_opt_l_sr_rpo_loop(
+                al_car(RpoPair),
+                Blocks,
+                Valtbl,
+                case al_truthy(WasmP) of
+                    true -> al_put(#{}, "?tgt-wasm", true);
+                    false -> #{}
+                end,
+                #{},
+                #{},
+                #{},
+                #{},
+                #{},
+                #{},
+                0,
+                #{},
+                nil,
+                nil
+            ),
             Subst = al_nth(0, Rr),
             BlksM = al_nth(1, Rr),
             CfgChg = al_nth(2, Rr),
@@ -4362,8 +4482,7 @@ xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
                         true -> Blocks;
                         false -> xa_air_opt_h_merge_blks(Blocks, 0, Nb, BlksM, nil)
                     end,
-                    AllVis = (xa_air_opt_rn_count(al_cdr(RpoPair)) =:= Nb),
-                    Blks1 = case ((al_len(Subst) =:= 0) orelse al_truthy(AllVis)) of
+                    Blks1 = case ((al_len(Subst) =:= 0) orelse (xa_air_opt_rn_count(al_cdr(RpoPair)) =:= Nb)) of
                         true -> Blks0;
                         false -> xa_air_opt_apply_subst_blks(Blks0, 0, al_len(Blks0), Subst, nil)
                     end,
@@ -4379,7 +4498,9 @@ xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
             end
     end.
 
-%% Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
+xa_air_opt_l_sr_with_rpo_opt(Blocks, Valtbl, Blkidx, HasHnd) ->
+    xa_air_opt_l_sr_with_rpo_opt_tgt(Blocks, Valtbl, Blkidx, HasHnd, nil).
+
 xa_air_opt_l_sr_with_rpo(Blocks, Valtbl, Blkidx) ->
     Nb = al_len(Blocks),
     xa_air_opt_l_sr_with_rpo_opt(
@@ -4392,17 +4513,46 @@ xa_air_opt_l_sr_with_rpo(Blocks, Valtbl, Blkidx) ->
         end
     ).
 
-%% Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 xa_air_opt_l_sr_core(Blocks, Valtbl, Blkidx) ->
     Sr = xa_air_opt_l_sr_with_rpo(Blocks, Valtbl, Blkidx),
     al_cons(al_nth(0, Sr), al_nth(1, Sr)).
 
-%% Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
+xa_air_opt_wasm_div_p(Fn) ->
+    At = xa_air_fn_attrs(Fn),
+    case al_truthy(xa_air_v_has_attr_p(At, "tgt-wasm")) of
+        true ->
+            case xa_air_v_has_attr_p(At, "no-loop-vec") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_air_v_has_attr_p(At, "opt-size") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case xa_air_v_has_attr_p(At, "wasm-compact") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    (not al_truthy(xa_air_v_has_attr_p(At, "loop-opt")))
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
 xa_air_opt_l_sr(Fn) ->
-    Sr = xa_air_opt_l_sr_core(xa_air_fn_blocks(Fn), xa_air_fn_valtbl(Fn), xa_air_fn_blkidx(Fn)),
-    case al_null(al_cdr(Sr)) of
+    Blks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blks),
+    Sr = xa_air_opt_l_sr_with_rpo_opt_tgt(
+        Blks,
+        xa_air_fn_valtbl(Fn),
+        xa_air_fn_blkidx(Fn),
+        case (Nb =< 1) of
+            true -> nil;
+            false -> xa_air_opt_has_handler_p(Blks, 0, Nb)
+        end,
+        xa_air_opt_wasm_div_p(Fn)
+    ),
+    case al_null(al_nth(1, Sr)) of
         true -> Fn;
-        false -> xa_air_opt_rebuild_fn(Fn, al_car(Sr))
+        false -> xa_air_opt_rebuild_fn(Fn, al_nth(0, Sr))
     end.
 
 %% True when some entry block parameter of `ps` has type `"val"`.
