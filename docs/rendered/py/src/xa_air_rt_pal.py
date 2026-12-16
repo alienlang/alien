@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8613,6 +8613,23 @@ def xa_air_rt_pal_ffi_buf_vecs():
             ]
         ]
     ])])
+
+# Return OS/PAL syscall-bridge, threading, and --lib lifecycle routines (eagerly expanded, excluding foreign-memory
+# FFI/mut-bytes helpers whose AIR references core/w1d data and routines).
+def xa_air_rt_pal_sys_routines():
+    return xa_air_rt_pal_concat([
+        xa_air_rt_w1n_expand_list(xa_air_rt_pal_vdso_resolver(), None, xa_air_rt_w1n_stmpl(), None),
+        xa_air_rt_w1n_expand_list(xa_air_rt_pal_vdso_clock(), None, xa_air_rt_w1n_stmpl(), None),
+        xa_air_rt_pal_core_routines(),
+        xa_air_rt_pal_fs_routines(),
+        xa_air_rt_pal_sync_net_routines(),
+        xa_air_rt_pal_compat_routines(),
+        xa_air_rt_pal_darwin_reuse_routines(),
+        xa_air_rt_w1n_expand_list(xa_air_rt_pal_lib_trim_routines(), None, xa_air_rt_w1n_stmpl(), None),
+        xa_air_rt_w1n_expand_list(xa_air_rt_pal_lib_exit_trim_routines(), None, xa_air_rt_w1n_stmpl(), None),
+        xa_air_rt_w1n_expand_list(xa_air_rt_pal_lib_fast_routines(), None, xa_air_rt_w1n_stmpl(), None),
+        xa_air_rt_pal_lib_routines()
+    ])
 
 # Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines (eagerly expanded).
 def xa_air_rt_pal_routines():
