@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 150 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 151 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5686,6 +5686,40 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     } else {
       throw std::runtime_error(al_str("xa-air-rt: invalid data-list item"));
     }
+  }
+}
+
+/// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
+[[nodiscard]] AlVal xa_air_rt_s_while_fix(auto x, auto env, auto base, auto cands, auto brk, auto assigned) {
+  const auto head = xa_air_rt_s_fact_add_all(base, cands);
+  const auto c0 = xa_air_rt_s_rewrite_add_cmp(
+    xa_air_rt_s_fold_and(al_nth(int64_t{1}, x), env, head),
+    env,
+    head,
+    assigned
+  );
+  const auto c = xa_air_rt_s_expr(c0, al_sym("bool"), env, head);
+  const auto r = xa_air_rt_s_stmts(
+    al_tail(al_tail(x)),
+    env,
+    xa_air_rt_s_cond_facts(al_nth(int64_t{1}, x), true, env, head),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto kept = al_if(al_truthy(al_nth(int64_t{2}, r)), [&]() { return cands; }, [&]() { return xa_air_rt_s_provable(al_nth(int64_t{1}, r), cands, nullptr); });
+  if (!(al_equal(kept, cands))) {
+    return xa_air_rt_s_while_fix(x, env, base, kept, brk, assigned);
+  } else {
+    return al_list(
+      al_cons(al_sym("while"), al_cons(c, al_nth(int64_t{0}, r))),
+      xa_air_rt_s_join_all(
+        al_nth(int64_t{3}, r),
+        xa_air_rt_s_cond_facts(al_nth(int64_t{1}, x), nullptr, env, head)
+      ),
+      nullptr,
+      brk
+    );
   }
 }
 

@@ -391,29 +391,59 @@ fun xaAirOptLCmpResultP(op: Any?, valtbl: Any?): Any? {
 
 // Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 // including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+// Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 fun xaAirOptLUnmaskShiftCount(op: Any?, valtbl: Any?, blocks: Any?): Any? {
     if (!(xaAirVOpTag(op) == "var")) {
         return op
     } else {
         val ent = xaAirVValEntry(xaAirVOpArg1(op), valtbl)
-        if (!((nth(5L, ent)).toString() == "l.and")) {
-            return op
-        } else {
-            val blk = xaAirVBlkAt(blocks, nth(3L, ent))
-            val ins = xaAirVInstAt(xaAirBlkInsts(blk), nth(4L, ent))
-            val args = xaAirInstArgs(ins)
-            val a = nth(0L, args)
-            val b = nth(1L, args)
-            when {
-                a == listOf("imm-i", 63L) -> {
-                    return b
+        val dop = (nth(5L, ent)).toString()
+        when {
+            dop == "l.and" -> {
+                val blk = xaAirVBlkAt(blocks, nth(3L, ent))
+                val ins = xaAirVInstAt(xaAirBlkInsts(blk), nth(4L, ent))
+                val args = xaAirInstArgs(ins)
+                val a = nth(0L, args)
+                val b = nth(1L, args)
+                when {
+                    a == listOf("imm-i", 63L) -> {
+                        return b
+                    }
+                    b == listOf("imm-i", 63L) -> {
+                        return a
+                    }
+                    else -> {
+                        return op
+                    }
                 }
-                b == listOf("imm-i", 63L) -> {
-                    return a
+            }
+            (dop == "l.add" || dop == "l.sub") -> {
+                val blk = xaAirVBlkAt(blocks, nth(3L, ent))
+                val ins = xaAirVInstAt(xaAirBlkInsts(blk), nth(4L, ent))
+                val args = xaAirInstArgs(ins)
+                val a = nth(0L, args)
+                val b = nth(1L, args)
+                when {
+                    (xaAirVOpTag(b) == "imm-i" &&
+                        numberp(xaAirVOpArg1(b)) &&
+                        !f64p(xaAirVOpArg1(b)) &&
+                        (xaAirVOpArg1(b) % 64L) == 0L) -> {
+                        return a
+                    }
+                    (dop == "l.add" &&
+                        xaAirVOpTag(a) == "imm-i" &&
+                        numberp(xaAirVOpArg1(a)) &&
+                        !f64p(xaAirVOpArg1(a)) &&
+                        (xaAirVOpArg1(a) % 64L) == 0L) -> {
+                        return b
+                    }
+                    else -> {
+                        return op
+                    }
                 }
-                else -> {
-                    return op
-                }
+            }
+            else -> {
+                return op
             }
         }
     }
@@ -1330,6 +1360,37 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                     return xaAirOptLSrSext(
                         insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
                         tmpId, accKeep, nchgKeep, d0, args, fit61M, allocM, fstore1
+                    )
+                }
+                (c2 == 116L &&
+                    opstr == "l.trunc" &&
+                    pairp(args) &&
+                    pairp(args.second) &&
+                    xaAirVOpTag(nth(1L, args)) == "var" &&
+                    defM.containsKey(xaAirVOpArg1(nth(1L, args))) &&
+                    run {
+                        val zd = defM[xaAirVOpArg1(nth(1L, args))]
+                        (pairp(zd) &&
+                            zd.first == "zext-narrow" &&
+                            nth(1L, zd) == xaAirVParamType(dsts.first).toString())
+                    }) -> {
+                    val orig_2 = nth(2L, defM[xaAirVOpArg1(nth(1L, args))])
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        (subst + (d0 to orig_2)),
+                        ext1,
+                        tmpId,
+                        if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null),
+                        true
                     )
                 }
                 (olen == 5L && isI64 != null && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) -> {
@@ -3163,7 +3224,19 @@ private fun xaAirOptLSrZext(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, b
         val sty = if (sOp == null) null else (xaAirVOpType(sOp, valtbl)).toString()
         val isSmall = (sty == "b1" || sty == "i8" || sty == "i16" || sty == "i32")
         val nfit = if (isSmall != null) (fit61M + (d0 to true)) else fit61M
-        val ndef = if (sty == "b1" && xaAirVOpTag(sOp) == "var") (defM + (d0 to listOf("zext-b1", sOp))) else defM
+        val ndef = run {
+            when {
+                (sty == "b1" && xaAirVOpTag(sOp) == "var") -> {
+                    (defM + (d0 to listOf("zext-b1", sOp)))
+                }
+                ((sty == "i8" || sty == "i16" || sty == "i32") && xaAirVOpTag(sOp) == "var") -> {
+                    (defM + (d0 to listOf("zext-narrow", sty, sOp)))
+                }
+                else -> {
+                    defM
+                }
+            }
+        }
         val next = if (nfit == fit61M) ext1 else listOf(nfit, allocM, fstore1)
         return xaAirOptLSrInsts(
             insts,

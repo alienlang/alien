@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 62 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 66 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -11,6 +11,7 @@ class AlienError(RuntimeError): pass
 def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
@@ -25,8 +26,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if (a is b or a == b) else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Update cmod :data slot (index 16) cleanly without forward macro xa-cmod-upd
@@ -103,61 +110,30 @@ def xa_be_a64_rt_bclo_data_loop(refs, bclo_tbl, seen, acc):
                 return xa_be_a64_rt_bclo_data_loop(tail(refs), bclo_tbl, map_put(seen, clbl, True), acc1)
 
 # Emit static runtime error messages, CLI flag strings, and benchmark/GC-stats formatting labels.
+# local
+def xa_be_a64_parse_cstrs(s, i: int, n: int, acc):
+    if (i >= n):
+        return acc
+    else:
+        bar = string_find(s, "|", i)
+        end = (n if (bar < 0) else bar)
+        tb = string_find(s, "\t", i)
+        return xa_be_a64_parse_cstrs(s, al_wrap((end + 1)), n, xa_rev_prepend(
+            xa_be_a64_rt_packed_cstr_data(al_sub(s, i, tb), al_sub(s, al_wrap((tb + 1)), end)),
+            acc
+        ))
+
 def xa_be_a64_rt_data_strs():
-    return reverse(
-        xa_air_rt_pal_concat_rev(
-            [
-                xa_be_a64_rt_str_data("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
-                xa_be_a64_rt_str_data("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
-                xa_be_a64_rt_str_data("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_sbworker", "--sandbox-worker"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_gcsize", "--gc-size"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_gcthresh", "--gc-thresh"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_call", "--call"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_arg", "--arg"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_intarg", "--int-arg"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_args", "--args"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_filearg", "--file-arg"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_filearg2", "--file-arg2"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_alnfilearg", "--aln-file-arg"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_alnmanifest", "--aln-manifest"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_out", "--out"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_outelf", "--out-elf"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_outelfhex", "--out-elf-hex"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_jitaln", "--jit-aln"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_bench", "--bench"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_gcstats", "--gc-stats"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_raw", "--raw"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_fmtprog", "--format-program"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_profile", "--profile"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_profjson", "--profile-json"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_compd", "--compile-daemon"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_rinit", "--repl-init"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_rstep", "--repl-step"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_rreply", "--repl-reply"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_tsep", "--turn-sep"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_sfile", "--script-file"),
-                xa_be_a64_rt_packed_cstr_data("a64_fl_dashdash", "--"),
-                xa_be_a64_rt_packed_cstr_data("a64_cstr_xa_cli_main", "xa-cli-main"),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_bench_pfx", "BENCH_MS="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gccoll_pfx", "GC_COLLECTIONS="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_minor", " MINOR="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_major", " MAJOR="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_alloc", " ALLOC_BYTES="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_live", " LIVE_BYTES="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_wswept", " WEAK_SWEPT="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_tpeak", " TRUE_PEAK_LIVE="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_plos", " PEAK_LOS="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_gc_apeak", " ARENA_PEAK="),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_dot", "."),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_nl", "\n"),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_bad_call", "Unknown --call function\n"),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_init_oom", "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n"),
-                xa_be_a64_rt_packed_cstr_data("a64_msg_bad_cli", "Invalid CLI option\n")
-            ],
-            None
-        )
+    acc0 = xa_air_rt_pal_concat_rev(
+        [
+            xa_be_a64_rt_str_data("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
+            xa_be_a64_rt_str_data("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
+            xa_be_a64_rt_str_data("a64_d_msg_bad_ret", "return-val outside catch-return\n")
+        ],
+        None
     )
+    s = "a64_fl_sbworker\t--sandbox-worker|a64_fl_gcsize\t--gc-size|a64_fl_gcthresh\t--gc-thresh|a64_fl_call\t--call|a64_fl_arg\t--arg|a64_fl_intarg\t--int-arg|a64_fl_args\t--args|a64_fl_filearg\t--file-arg|a64_fl_filearg2\t--file-arg2|a64_fl_alnfilearg\t--aln-file-arg|a64_fl_alnmanifest\t--aln-manifest|a64_fl_out\t--out|a64_fl_outelf\t--out-elf|a64_fl_outelfhex\t--out-elf-hex|a64_fl_jitaln\t--jit-aln|a64_fl_bench\t--bench|a64_fl_gcstats\t--gc-stats|a64_fl_raw\t--raw|a64_fl_fmtprog\t--format-program|a64_fl_profile\t--profile|a64_fl_profjson\t--profile-json|a64_fl_compd\t--compile-daemon|a64_fl_rinit\t--repl-init|a64_fl_rstep\t--repl-step|a64_fl_rreply\t--repl-reply|a64_fl_tsep\t--turn-sep|a64_fl_sfile\t--script-file|a64_fl_dashdash\t--|a64_cstr_xa_cli_main\txa-cli-main|a64_msg_bench_pfx\tBENCH_MS=|a64_msg_gccoll_pfx\tGC_COLLECTIONS=|a64_msg_gc_minor\t MINOR=|a64_msg_gc_major\t MAJOR=|a64_msg_gc_alloc\t ALLOC_BYTES=|a64_msg_gc_live\t LIVE_BYTES=|a64_msg_gc_wswept\t WEAK_SWEPT=|a64_msg_gc_tpeak\t TRUE_PEAK_LIVE=|a64_msg_gc_plos\t PEAK_LOS=|a64_msg_gc_apeak\t ARENA_PEAK=|a64_msg_dot\t.|a64_msg_nl\t\n|a64_msg_bad_call\tUnknown --call function\n|a64_msg_init_oom\tOut of memory: cannot map the GC heap (try a smaller --gc-size)\n|a64_msg_bad_cli\tInvalid CLI option\n|"
+    return reverse(xa_be_a64_parse_cstrs(s, 0, al_len(s), acc0))
 
 # Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
 # local
@@ -300,226 +276,51 @@ def xa_be_a64_rt_data_globals_base_tgt(tgt_desc, minos):
 # Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
 # symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 # local
+def xa_be_a64_parse_uint(s, i: int, end: int, acc: int):
+    if (i >= end):
+        return acc
+    else:
+        return xa_be_a64_parse_uint(s, al_wrap((i + 1)), end, al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))))
+
+# local
+def xa_be_a64_parse_rt_data(s, i: int, n: int, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        sp = string_find(s, " ", i)
+        end = (n if (sp < 0) else sp)
+        if (al_num_eq(al_wrap((end - i)), 1) and al_num_eq(al_at(s, i), 65)):
+            return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("align8")], acc))
+        else:
+            co = string_find(s, ":", i)
+            nm = al_sub(s, i, co)
+            if (al_num_eq(al_wrap((co - i)), 1) and al_num_eq(al_at(s, i), 66)):
+                return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("bytes"), al_sub(s, al_wrap((co + 1)), end)], acc))
+            elif (al_num_eq(al_wrap((co - i)), 1) and al_num_eq(al_at(s, i), 85)):
+                return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("u64"), xa_be_a64_parse_uint(s, al_wrap((co + 1)), end, 0)], acc))
+            elif (al_num_eq(al_wrap((co - i)), 1) and al_num_eq(al_at(s, i), 90)):
+                return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("zeros"), xa_be_a64_parse_uint(s, al_wrap((co + 1)), end, 0)], acc))
+            else:
+                tag = al_at(s, al_wrap((co + 1)))
+                acc1 = cons([sym("lbl"), nm], acc)
+                if al_num_eq(tag, 48):
+                    return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("u64"), 0], acc1))
+                elif al_num_eq(tag, 108):
+                    return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, acc1)
+                elif al_num_eq(tag, 117):
+                    return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("u64"), xa_be_a64_parse_uint(s, al_wrap((co + 2)), end, 0)], acc1))
+                elif al_num_eq(tag, 109):
+                    return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("u64"), al_wrap((0 - xa_be_a64_parse_uint(s, al_wrap((co + 2)), end, 0)))], acc1))
+                else:
+                    return xa_be_a64_parse_rt_data(s, al_wrap((end + 1)), n, cons([sym("zeros"), xa_be_a64_parse_uint(s, al_wrap((co + 2)), end, 0)], acc1))
+
+# local
+def xa_be_a64_parse_rt_data_str(s):
+    return xa_be_a64_parse_rt_data(s, 0, al_len(s), None)
+
+# local
 def xa_be_a64_rt_data_globals_base_core():
-    return [
-        [sym("align8")],
-        [sym("lbl"), "a64_static_roots_start"],
-        [sym("lbl"), "rt_static_roots_start"],
-        [sym("lbl"), "rt_val_t"],
-        [sym("u64"), 7],
-        [sym("lbl"), "rt_user_cli_list"],
-        [sym("u64"), 7],
-        [sym("lbl"), "rt_cli_call_args"],
-        [sym("u64"), 7],
-        [sym("lbl"), "rt_ffi_state_root"],
-        [sym("u64"), 7],
-        [sym("lbl"), "rt_static_roots_end"],
-        [sym("lbl"), "rt_cli_argc"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_cli_argv"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_cli_envp"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_main_stk_limit"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_nur_rsv_base"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_nur_rsv_end"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_arena_epoch_gen"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_const_frozen"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_perm_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_perm_ptr"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_perm_end"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_sym_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_sym_buckets"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_hash_seed"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_semi_size"],
-        [sym("u64"), 33554432],
-        [sym("lbl"), "rt_multicore_active"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_weak_swept"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_node_id"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_next_local_id"],
-        [sym("u64"), 2],
-        [sym("lbl"), "rt_ffi_handle_next_gen"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_actor_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_actor_buckets"],
-        [sym("zeros"), 8192],
-        [sym("lbl"), "rt_mon_fl_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_mon_freelist"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_msg_slab_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_msg_slab_head"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_msg_slab_cnt"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_xf_blk_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_xf_blk_head"],
-        [sym("zeros"), 40],
-        [sym("lbl"), "rt_xf_blk_cnt"],
-        [sym("zeros"), 40],
-        [sym("lbl"), "rt_dead_thr_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_dead_thr_head"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_inited"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_nworkers"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_wake_seq"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l0_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l0_job"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l0_gen"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l0_done"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l0_scratch"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l0_inline_job"],
-        [sym("zeros"), 2112],
-        [sym("lbl"), "rt_pool_l1_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l1_job"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l1_done"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l1_helpers"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_l1_inline_job"],
-        [sym("zeros"), 320],
-        [sym("lbl"), "rt_pool_fut_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_fut_ring"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_fut_head"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_pool_fut_tail"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_peer_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_peer_buckets"],
-        [sym("zeros"), 2048],
-        [sym("lbl"), "rt_listen_fd"],
-        [sym("u64"), -1],
-        [sym("lbl"), "rt_ext_bytes_default_reg"],
-        [sym("bytes"), "TYBTXE2R"],
-        [sym("u64"), 549755813889],
-        [sym("u64"), 0],
-        [sym("u64"), 1],
-        [sym("u64"), 1],
-        [sym("u64"), 536870912],
-        [sym("u64"), 0],
-        [sym("zeros"), 24],
-        [sym("u64"), 1],
-        [sym("zeros"), 40],
-        [sym("lbl"), "rt_ext_bytes_reg_ptr"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_ext_bytes_state"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_mut_bytes_gen"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_listen_port"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_tcp_conn_cnt"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_remote_pend"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_cpend_next"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_conn_pend"],
-        [sym("zeros"), 2048],
-        [sym("lbl"), "rt_hs_next"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_hs_slots"],
-        [sym("zeros"), 256],
-        [sym("lbl"), "rt_ux_fd_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_ux_fd_generation"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_unix_fd_tab"],
-        [sym("zeros"), 32768],
-        [sym("lbl"), "rt_shm_generation"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_shm_tab"],
-        [sym("zeros"), 2048],
-        [sym("lbl"), "rt_proc_lock"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_proc_generation"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_rl_stdin_poison"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_media_hw_flags"],
-        [sym("u64"), 0],
-        [sym("lbl"), "rt_proc_tab"],
-        [sym("zeros"), 2048],
-        [sym("lbl"), "rt_mmap_tab"],
-        [sym("zeros"), 8208],
-        [sym("lbl"), "rt_uring_tab"],
-        [sym("zeros"), 8208],
-        [sym("lbl"), "rt_slab_pool"],
-        [sym("zeros"), 544],
-        [sym("lbl"), "rt_opt_sbworker"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_call_cstr"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_out_cstr"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_outelf_cstr"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_outelfhex_cstr"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_jit_cstr"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_bench"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_gcstats"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_raw"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_fmtprog"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_profile"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_profjson"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_compd"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_rinit"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_rstep"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_rreply"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_tsep"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_opt_sfile"],
-        [sym("u64"), 0],
-        [sym("lbl"), "a64_bench_t0"],
-        [sym("zeros"), 16],
-        [sym("lbl"), "a64_bench_t1"],
-        [sym("zeros"), 16]
-    ]
+    return xa_be_a64_parse_rt_data_str("A a64_static_roots_start:l rt_static_roots_start:l rt_val_t:u7 rt_user_cli_list:u7 rt_cli_call_args:u7 rt_ffi_state_root:u7 rt_static_roots_end:l rt_cli_argc:0 rt_cli_argv:0 rt_cli_envp:0 rt_main_stk_limit:0 rt_nur_rsv_base:0 rt_nur_rsv_end:0 rt_arena_epoch_gen:0 rt_const_frozen:0 rt_perm_lock:0 rt_perm_ptr:0 rt_perm_end:0 rt_sym_lock:0 rt_sym_buckets:0 rt_hash_seed:0 rt_semi_size:u33554432 rt_multicore_active:0 rt_weak_swept:0 rt_node_id:0 rt_next_local_id:u2 rt_ffi_handle_next_gen:0 rt_actor_lock:0 rt_actor_buckets:z8192 rt_mon_fl_lock:0 rt_mon_freelist:0 rt_msg_slab_lock:0 rt_msg_slab_head:0 rt_msg_slab_cnt:0 rt_xf_blk_lock:0 rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock:0 rt_dead_thr_head:0 rt_pool_lock:0 rt_pool_inited:0 rt_pool_nworkers:0 rt_pool_wake_seq:0 rt_pool_l0_lock:0 rt_pool_l0_job:0 rt_pool_l0_gen:0 rt_pool_l0_done:0 rt_pool_l0_scratch:0 rt_pool_l0_inline_job:z2112 rt_pool_l1_lock:0 rt_pool_l1_job:0 rt_pool_l1_done:0 rt_pool_l1_helpers:0 rt_pool_l1_inline_job:z320 rt_pool_fut_lock:0 rt_pool_fut_ring:0 rt_pool_fut_head:0 rt_pool_fut_tail:0 rt_peer_lock:0 rt_peer_buckets:z2048 rt_listen_fd:m1 rt_ext_bytes_default_reg:l B:TYBTXE2R U:549755813889 U:0 U:1 U:1 U:536870912 U:0 Z:24 U:1 Z:40 rt_ext_bytes_reg_ptr:0 rt_ext_bytes_state:0 rt_mut_bytes_gen:0 rt_listen_port:0 rt_tcp_conn_cnt:0 rt_remote_pend:0 rt_cpend_next:0 rt_conn_pend:z2048 rt_hs_next:0 rt_hs_slots:z256 rt_ux_fd_lock:0 rt_ux_fd_generation:0 rt_unix_fd_tab:z32768 rt_shm_generation:0 rt_shm_tab:z2048 rt_proc_lock:0 rt_proc_generation:0 rt_rl_stdin_poison:0 rt_media_hw_flags:0 rt_proc_tab:z2048 rt_mmap_tab:z8208 rt_uring_tab:z8208 rt_slab_pool:z544 rt_opt_sbworker:0 a64_opt_call_cstr:0 a64_opt_out_cstr:0 a64_opt_outelf_cstr:0 a64_opt_outelfhex_cstr:0 a64_opt_jit_cstr:0 a64_opt_bench:0 a64_opt_gcstats:0 a64_opt_raw:0 a64_opt_fmtprog:0 a64_opt_profile:0 a64_opt_profjson:0 a64_opt_compd:0 a64_opt_rinit:0 a64_opt_rstep:0 a64_opt_rreply:0 a64_opt_tsep:0 a64_opt_sfile:0 a64_bench_t0:z16 a64_bench_t1:z16 ")
 
 # Emit NUL-terminated C string names for every exported symbol in `rt_jit_symtab`.
 def xa_be_a64_rt_jsym_strs_loop(syms, idx, acc):

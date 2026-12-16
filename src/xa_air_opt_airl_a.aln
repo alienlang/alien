@@ -196,21 +196,33 @@
 
 ;; Bypass an SSA count mask at the shift use. AIR reduces every shift count modulo 64,
 ;; including shifts of narrow integers. Normal DCE handles an otherwise unused mask.
+;; Also strips `(l.add/l.sub y (i K))` when `(K mod 64) == 0`, since shift counts wrap modulo 64.
 (def xa-air-opt-l-unmask-shift-count (op valtbl blocks)
   (if (not (eq (xa-air-v-op-tag op) 'var))
     op
-    (let ((ent (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
-      (if (not (equal (str (nth 5 ent)) "l.and"))
-        op
-        (let* ((blk (xa-air-v-blk-at blocks (nth 3 ent)))
-               (ins (xa-air-v-inst-at (xa-air-blk-insts blk) (nth 4 ent)))
-               (args (xa-air-inst-args ins))
-               (a (nth 0 args))
-               (b (nth 1 args)))
-          (cond
-            ((equal a '(imm-i 63)) b)
-            ((equal b '(imm-i 63)) a)
-            (t op)))))))
+    (let* ((ent (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl))
+           (dop (str (nth 5 ent))))
+      (cond
+        ((equal dop "l.and")
+         (let* ((blk (xa-air-v-blk-at blocks (nth 3 ent)))
+                (ins (xa-air-v-inst-at (xa-air-blk-insts blk) (nth 4 ent)))
+                (args (xa-air-inst-args ins))
+                (a (nth 0 args)) (b (nth 1 args)))
+           (cond ((equal a '(imm-i 63)) b) ((equal b '(imm-i 63)) a) (t op))))
+        ((or (equal dop "l.add") (equal dop "l.sub"))
+         (let* ((blk (xa-air-v-blk-at blocks (nth 3 ent)))
+                (ins (xa-air-v-inst-at (xa-air-blk-insts blk) (nth 4 ent)))
+                (args (xa-air-inst-args ins))
+                (a (nth 0 args)) (b (nth 1 args)))
+           (cond
+             ((and (eq (xa-air-v-op-tag b) 'imm-i) (numberp (xa-air-v-op-arg1 b)) (not (f64p (xa-air-v-op-arg1 b)))
+                   (= (mod (xa-air-v-op-arg1 b) 64) 0))
+              a)
+             ((and (equal dop "l.add") (eq (xa-air-v-op-tag a) 'imm-i) (numberp (xa-air-v-op-arg1 a))
+                   (not (f64p (xa-air-v-op-arg1 a))) (= (mod (xa-air-v-op-arg1 a) 64) 0))
+              b)
+             (t op))))
+        (t op)))))
 
 ;; Remove a nearby block from the remaining layout, rebuilding only the short prefix scanned.
 (def xa-air-opt-remove-nearby-block (ord bid budget prefix)
@@ -739,6 +751,13 @@
             ((and (fx= c2 115) is-i64 (equal opstr "l.sext") (pairp args))
              (xa-air-opt-l-sr-sext insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc-keep nchg-keep d0 args fit61-m alloc-m fstore1))
+            ((and (fx= c2 116) (equal opstr "l.trunc") (pairp args) (pairp (cdr args))
+                  (eq (xa-air-v-op-tag (nth 1 args)) 'var) (has def-m (xa-air-v-op-arg1 (nth 1 args)))
+                  (let ((zd (get def-m (xa-air-v-op-arg1 (nth 1 args)))))
+                    (and (pairp zd) (eq (car zd) 'zext-narrow) (equal (nth 1 zd) (str (xa-air-v-param-type (car dsts)))))))
+             (let ((orig (nth 2 (get def-m (xa-air-v-op-arg1 (nth 1 args))))))
+               (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m
+                 (put subst d0 orig) ext1 tmp-id (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t)))
             ((and (fx= olen 5) is-i64 (pairp args) (or (equal opstr "l.ctz") (equal opstr "l.not")))
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
                (put def-m d0 (list (if (fx= c2 99) 'ctz 'not) (nth 0 args))) subst ext1 tmp-id acc-keep nchg-keep))
@@ -1408,9 +1427,12 @@
       (let* ((sty (if (null s-op) nil (str (xa-air-v-op-type s-op valtbl))))
              (is-small (or (equal sty "b1") (equal sty "i8") (equal sty "i16") (equal sty "i32")))
              (nfit (if is-small (put fit61-m d0 t) fit61-m))
-             (ndef (if (and (equal sty "b1") (eq (xa-air-v-op-tag s-op) 'var))
-                     (put def-m d0 (list 'zext-b1 s-op))
-                     def-m))
+             (ndef (cond
+                     ((and (equal sty "b1") (eq (xa-air-v-op-tag s-op) 'var))
+                      (put def-m d0 (list 'zext-b1 s-op)))
+                     ((and (or (equal sty "i8") (equal sty "i16") (equal sty "i32")) (eq (xa-air-v-op-tag s-op) 'var))
+                      (put def-m d0 (list 'zext-narrow sty s-op)))
+                     (t def-m)))
              (next (if (eq nfit fit61-m) ext1 (list nfit alloc-m fstore1))))
         (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m ndef subst next tmp-id acc-keep nchg-keep))
       (let* ((rv (if (eq cv 'true) 1 0))

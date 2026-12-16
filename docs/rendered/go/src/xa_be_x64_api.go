@@ -2739,7 +2739,18 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 					return sr0
 				}
 			}()
-			return xaBeX64PpR2PassEx4(irClean0, sr, alAnd((!alTruthy(hasSw)), func() any { return noEh }), o2Reloc)
+			irPp := xaBeX64PpR2PassEx5(
+				irClean0,
+				sr,
+				alAnd((!alTruthy(hasSw)), func() any { return noEh }),
+				o2Reloc,
+				alAnd(noguardP, func() any { return xaBeX64FnHasVolP(blks, 0, xaAirVNblks(blks)) }),
+			)
+			if (alTruthy(noguardP) && (!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size"))))) {
+				return xaBeX64AlignBackedgeLoops(xaBeX64TailMergeMovTramp(xaBeX64StripDeadPushPop(irPp)))
+			} else {
+				return irPp
+			}
 		}
 	}()
 	return xaDwsX64FinishFn(

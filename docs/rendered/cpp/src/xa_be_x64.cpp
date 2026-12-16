@@ -820,10 +820,14 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 /// Resolve an AIR function name to its x86-64 code label, defaulting to "xfn_<name>".
 [[nodiscard]] AlVal xa_be_x64_fn_lbl(auto fname, auto fn_lbl_map) {
   const auto h = al_if(al_is_null(fn_lbl_map), [&]() { return nullptr; }, [&]() { return al_get(fn_lbl_map, fname); });
-  if (al_is_null(h)) {
-    return al_cat("xfn_", fname);
-  } else {
+  if (!al_is_null(h)) {
     return al_nth(int64_t{0}, h);
+  } else if (al_is_str(fname) &&
+    (al_len(fname) >= int64_t{4}) &&
+    al_string_eq_at(fname, int64_t{0}, "xfn_")) {
+    return fname;
+  } else {
+    return al_cat("xfn_", fname);
   }
 }
 
@@ -929,216 +933,17 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 [[nodiscard]] bool xa_be_x64_rt_nogc_p(std::string rt_name) {
   if (al_len(rt_name) < int64_t{6}) {
     return false;
-  } else if (al_equal(rt_name, "rt_w1d_in_nursery") ||
-    al_equal(rt_name, "rt_w1d_vec_writable") ||
-    al_equal(rt_name, "rt_w1d_hash_seed") ||
-    al_equal(rt_name, "rt_err_i32_rng") ||
-    al_equal(rt_name, "rt_err_u8_rng")) {
-    return true;
   } else if (al_truthy(xa_be_x64_fpx_soft_nogc_p(rt_name))) {
     return true;
   } else if (al_truthy(xa_word_rt_nogc_p(rt_name))) {
     return true;
-  } else if ((al_at_c<3>(rt_name) == int64_t{98}) && (al_at_c<4>(rt_name) == int64_t{95})) {
-    const auto xar_case_k = al_at_c<5>(rt_name);
-    if (al_is_int(xar_case_k)) {
-      switch (al_int(xar_case_k)) {
-        case int64_t{98}:
-        {
-          return (al_equal(rt_name, "rt_b_bytes_byte") ||
-            al_equal(rt_name, "rt_b_bytes_u32_at") ||
-            al_equal(rt_name, "rt_b_bytes_find_byte") ||
-            al_equal(rt_name, "rt_b_bytes_find_non_ascii") ||
-            al_equal(rt_name, "rt_b_bytes_skip_ws") ||
-            al_equal(rt_name, "rt_b_bytes_find_html_special") ||
-            al_equal(rt_name, "rt_b_bytes_find_byte_in") ||
-            al_equal(rt_name, "rt_b_bytes_scan_atom") ||
-            al_equal(rt_name, "rt_b_bytes_find_json_special") ||
-            al_equal(rt_name, "rt_b_bytes_skip_json_ws"));
-        }
-        case int64_t{99}:
-        {
-          return (al_equal(rt_name, "rt_b_char_code") || al_equal(rt_name, "rt_b_char_code_at"));
-        }
-        case int64_t{101}:
-        {
-          return (al_equal(rt_name, "rt_b_eq") || al_equal(rt_name, "rt_b_equal"));
-        }
-        case int64_t{102}:
-        {
-          return (al_equal(rt_name, "rt_b_fx_add") ||
-            al_equal(rt_name, "rt_b_fx_sub") ||
-            al_equal(rt_name, "rt_b_fx_mul") ||
-            al_equal(rt_name, "rt_b_fx_div") ||
-            al_equal(rt_name, "rt_b_fx_mod") ||
-            al_equal(rt_name, "rt_b_fx_lt") ||
-            al_equal(rt_name, "rt_b_fx_gt") ||
-            al_equal(rt_name, "rt_b_fx_le") ||
-            al_equal(rt_name, "rt_b_fx_ge") ||
-            al_equal(rt_name, "rt_b_fx_eq") ||
-            al_equal(rt_name, "rt_b_fxand") ||
-            al_equal(rt_name, "rt_b_fxor") ||
-            al_equal(rt_name, "rt_b_fxxor") ||
-            al_equal(rt_name, "rt_b_fxshl") ||
-            al_equal(rt_name, "rt_b_fxshr") ||
-            al_equal(rt_name, "rt_b_fx_sub_v") ||
-            al_equal(rt_name, "rt_b_functionp") ||
-            al_equal(rt_name, "rt_b_futurep") ||
-            al_equal(rt_name, "rt_b_f64p") ||
-            al_equal(rt_name, "rt_b_f64_vecp") ||
-            al_equal(rt_name, "rt_b_f32_vecp") ||
-            al_equal(rt_name, "rt_b_f64_vec_len") ||
-            al_equal(rt_name, "rt_b_f32_vec_len") ||
-            al_equal(rt_name, "rt_b_f64_lt") ||
-            al_equal(rt_name, "rt_b_f64_gt") ||
-            al_equal(rt_name, "rt_b_f64_eq") ||
-            al_equal(rt_name, "rt_b_f64_vec_sum_u") ||
-            al_equal(rt_name, "rt_b_f64_vec_dot_u"));
-        }
-        case int64_t{103}:
-        {
-          return (al_equal(rt_name, "rt_b_gt") || al_equal(rt_name, "rt_b_ge"));
-        }
-        case int64_t{105}:
-        {
-          return (al_equal(rt_name, "rt_b_i64_vecp") ||
-            al_equal(rt_name, "rt_b_i32_vecp") ||
-            al_equal(rt_name, "rt_b_i64_vec_len") ||
-            al_equal(rt_name, "rt_b_i32_vec_len") ||
-            al_equal(rt_name, "rt_b_i32_vec_ref"));
-        }
-        case int64_t{108}:
-        {
-          return (al_equal(rt_name, "rt_b_len") ||
-            al_equal(rt_name, "rt_b_length") ||
-            al_equal(rt_name, "rt_b_lt") ||
-            al_equal(rt_name, "rt_b_le"));
-        }
-        case int64_t{109}:
-        {
-          return (al_equal(rt_name, "rt_b_map_get") ||
-            al_equal(rt_name, "rt_b_map_has") ||
-            al_equal(rt_name, "rt_b_map_len") ||
-            al_equal(rt_name, "rt_b_mapp") ||
-            al_equal(rt_name, "rt_b_map_get_raw") ||
-            al_equal(rt_name, "rt_b_map_has_raw") ||
-            al_equal(rt_name, "rt_b_map_get_sym_raw") ||
-            al_equal(rt_name, "rt_b_map_has_sym_raw") ||
-            al_equal(rt_name, "rt_b_map_get_id_sub") ||
-            al_equal(rt_name, "rt_b_map_get_str_sub"));
-        }
-        case int64_t{110}:
-        {
-          return (al_equal(rt_name, "rt_b_null") ||
-            al_equal(rt_name, "rt_b_not") ||
-            al_equal(rt_name, "rt_b_numberp") ||
-            al_equal(rt_name, "rt_b_num_eq") ||
-            al_equal(rt_name, "rt_b_nth"));
-        }
-        case int64_t{112}:
-        {
-          return (al_equal(rt_name, "rt_b_pairp") || al_equal(rt_name, "rt_b_pidp"));
-        }
-        case int64_t{114}:
-        {
-          return (al_equal(rt_name, "rt_b_recv_stash_take") ||
-            al_equal(rt_name, "rt_b_recv_stash_put") ||
-            al_equal(rt_name, "rt_b_recv_deadline"));
-        }
-        case int64_t{115}:
-        {
-          return (al_equal(rt_name, "rt_b_symbolp") ||
-            al_equal(rt_name, "rt_b_stringp") ||
-            al_equal(rt_name, "rt_b_slicep") ||
-            al_equal(rt_name, "rt_b_string_length") ||
-            al_equal(rt_name, "rt_b_slice_len") ||
-            al_equal(rt_name, "rt_b_string_eq_at") ||
-            al_equal(rt_name, "rt_b_string_find") ||
-            al_equal(rt_name, "rt_b_slice_ref") ||
-            al_equal(rt_name, "rt_b_slice_eq") ||
-            al_equal(rt_name, "rt_b_shm_ring_attach") ||
-            al_equal(rt_name, "rt_b_shm_ring_close"));
-        }
-        case int64_t{117}:
-        {
-          return (al_equal(rt_name, "rt_b_u8_vecp") ||
-            al_equal(rt_name, "rt_b_u8_vec_len") ||
-            al_equal(rt_name, "rt_b_u8_vec_ref") ||
-            al_equal(rt_name, "rt_b_u8_vec_find") ||
-            al_equal(rt_name, "rt_b_u8_vec_sum") ||
-            al_equal(rt_name, "rt_b_unix_close"));
-        }
-        case int64_t{118}:
-        {
-          return (al_equal(rt_name, "rt_b_vecp") || al_equal(rt_name, "rt_b_vec_len"));
-        }
-        default: break;
-      }
-    }
-    return false;
+  } else if ((al_at_c<3>(rt_name) == int64_t{102}) && al_truthy(xa_be_x64_ffi_nogc_p(rt_name))) {
+    return true;
   } else {
-    const auto xar_case_k = al_at_c<3>(rt_name);
-    if (al_is_int(xar_case_k)) {
-      switch (al_int(xar_case_k)) {
-        case int64_t{97}:
-        {
-          return (al_equal(rt_name, "rt_arena_enter") ||
-            al_equal(rt_name, "rt_arena_exit_mv") ||
-            al_equal(rt_name, "rt_arena_unwind_to") ||
-            al_equal(rt_name, "rt_arena_unwind_to_depth"));
-        }
-        case int64_t{98}:
-        {
-          return al_equal(rt_name, "rt_big_cmp_abs");
-        }
-        case int64_t{99}:
-        {
-          return (al_equal(rt_name, "rt_cmp") ||
-            al_equal(rt_name, "rt_cmp_i") ||
-            al_equal(rt_name, "rt_crc32c_hw"));
-        }
-        case int64_t{101}:
-        {
-          return (al_equal(rt_name, "rt_equal_bool") || al_equal(rt_name, "rt_el_core"));
-        }
-        case int64_t{102}:
-        {
-          return (al_equal(rt_name, "rt_f64_unbox") ||
-            al_equal(rt_name, "rt_f64_from_i64_u") ||
-            al_equal(rt_name, "rt_f64_both") ||
-            al_equal(rt_name, "rt_fatal_str") ||
-            al_truthy(xa_be_x64_ffi_nogc_p(rt_name)));
-        }
-        case int64_t{109}:
-        {
-          return al_equal(rt_name, "rt_map_get_str_range");
-        }
-        case int64_t{114}:
-        {
-          return (al_equal(rt_name, "rt_rem_slot") || al_equal(rt_name, "rt_ryu_ent_mv"));
-        }
-        case int64_t{115}:
-        {
-          return (al_equal(rt_name, "rt_slice_chk") ||
-            al_equal(rt_name, "rt_str_range_eq") ||
-            al_equal(rt_name, "rt_sha256_blocks_shani") ||
-            al_equal(rt_name, "rt_sha1_blocks_shani"));
-        }
-        case int64_t{118}:
-        {
-          return (al_equal(rt_name, "rt_val_to_i64") || al_equal(rt_name, "rt_val_to_raw_i64"));
-        }
-        case int64_t{120}:
-        {
-          return (al_equal(rt_name, "rt_x64_detect_avx2_fma") ||
-            al_equal(rt_name, "rt_x64_detect_avx512vl_dq") ||
-            al_equal(rt_name, "rt_x64_detect_sse41") ||
-            al_equal(rt_name, "rt_x64_detect_sha_ni"));
-        }
-        default: break;
-      }
-    }
-    return false;
+    return al_truthy(xa_set_has(
+      rt_name,
+      " rt_w1d_in_nursery rt_w1d_vec_writable rt_w1d_hash_seed rt_err_i32_rng rt_err_u8_rng rt_b_bytes_byte rt_b_bytes_u32_at rt_b_bytes_find_byte rt_b_bytes_find_non_ascii rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_find_byte_in rt_b_bytes_scan_atom rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_char_code rt_b_char_code_at rt_b_eq rt_b_equal rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fx_sub_v rt_b_functionp rt_b_futurep rt_b_f64p rt_b_f64_vecp rt_b_f32_vecp rt_b_f64_vec_len rt_b_f32_vec_len rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_gt rt_b_ge rt_b_i64_vecp rt_b_i32_vecp rt_b_i64_vec_len rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_len rt_b_length rt_b_lt rt_b_le rt_b_map_get rt_b_map_has rt_b_map_len rt_b_mapp rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_null rt_b_not rt_b_numberp rt_b_num_eq rt_b_nth rt_b_pairp rt_b_pidp rt_b_recv_stash_take rt_b_recv_stash_put rt_b_recv_deadline rt_b_symbolp rt_b_stringp rt_b_slicep rt_b_string_length rt_b_slice_len rt_b_string_eq_at rt_b_string_find rt_b_slice_ref rt_b_slice_eq rt_b_shm_ring_attach rt_b_shm_ring_close rt_b_u8_vecp rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_unix_close rt_b_vecp rt_b_vec_len rt_arena_enter rt_arena_exit_mv rt_arena_unwind_to rt_arena_unwind_to_depth rt_big_cmp_abs rt_cmp rt_cmp_i rt_crc32c_hw rt_equal_bool rt_el_core rt_f64_unbox rt_f64_from_i64_u rt_f64_both rt_fatal_str rt_map_get_str_range rt_rem_slot rt_ryu_ent_mv rt_slice_chk rt_str_range_eq rt_sha256_blocks_shani rt_sha1_blocks_shani rt_val_to_i64 rt_val_to_raw_i64 rt_x64_detect_avx2_fma rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sha_ni "
+    ));
   }
 }
 

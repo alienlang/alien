@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 246 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -463,7 +463,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_rt_s_bl_bits_args(auto xs, auto pol, auto env, auto fs, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_bl_if(auto c, auto a, auto b, auto env, auto fs);
 [[nodiscard]] AlVal xa_air_rt_s_bl_ret_pair(auto xs, auto env);
-[[nodiscard]] AlVal xa_air_rt_s_fold_and(auto c, auto env, auto fs);
 [[nodiscard]] AlVal xa_air_rt_s_fold_and_loop(auto xs, auto env, auto fs, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_inv_args(auto xs, auto assigned, auto pfx, auto st, auto acc);
 [[nodiscard]] AlVal xa_air_rt_s_split_last(auto xs, auto acc);
@@ -905,9 +904,9 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   );
 }
 
-/// Forgets atom x (and any derived `xa-s-sar-*-<x>` and MMIO-alignment atoms when x is a slice length), keeping implied facts.
+/// Forgets atom x (and any derived `xa-s-sum|*`, `xa-s-sar-*`, and MMIO-alignment atoms), keeping implied facts.
 [[nodiscard]] AlVal xa_air_rt_s_elim(auto fs, auto x) {
-  const auto fs1 = xa_air_rt_s_elim_one(fs, x);
+  const auto fs1 = xa_air_rt_s_elim_one(xa_air_rt_s_elim_sums(fs, x), x);
   if ((al_len(x) >= int64_t{9}) && al_equal(al_sub(x, int64_t{0}, int64_t{9}), "xa-s-len-")) {
     return xa_air_rt_s_elim_mmio_align(
       xa_air_rt_s_elim_ones(
@@ -1464,14 +1463,12 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         al_equal(a, xa_air_rt_s_zero()),
         [&]() -> AlVal {
           return al_or(
-            ((al_len(a) >= int64_t{9}) && al_equal(al_sub(a, int64_t{0}, int64_t{9}), "xa-s-len-")),
+            ((al_len(a) >= int64_t{9}) &&
+              (al_equal(al_sub(a, int64_t{0}, int64_t{9}), "xa-s-len-") ||
+                al_equal(al_sub(a, int64_t{0}, int64_t{9}), "xa-s-sar-") ||
+                al_equal(al_sub(a, int64_t{0}, int64_t{9}), "xa-s-sum|"))),
             [&]() -> AlVal {
-              return al_or(
-                ((al_len(a) >= int64_t{9}) && al_equal(al_sub(a, int64_t{0}, int64_t{9}), "xa-s-sar-")),
-                [&]() -> AlVal {
-                  return xa_sb_has_p(a, rel);
-                }
-              );
+              return xa_sb_has_p(a, rel);
             }
           );
         }
@@ -1581,7 +1578,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return nullptr;
     }
   } else {
-    return nullptr;
+    return xa_air_rt_s_lin_sum_atom(x, env);
   }
 }
 
@@ -1684,38 +1681,44 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   const auto la = xa_air_rt_s_rel_lin(a, env, fs_2);
   const auto lb = xa_air_rt_s_rel_lin(b, env, fs_2);
   const auto z = al_cons(xa_air_rt_s_zero(), int64_t{0});
-  if (al_eq(op, al_sym("<"))) {
-    if (al_truthy(pol)) {
-      return xa_air_rt_s_fact_lin(fs_2, la, lb, int64_t{-1});
-    } else {
-      return xa_air_rt_s_fact_lin(fs_2, lb, la, int64_t{0});
-    }
-  } else if (al_eq(op, al_sym("<="))) {
-    if (al_truthy(pol)) {
-      return xa_air_rt_s_fact_lin(fs_2, la, lb, int64_t{0});
-    } else {
-      return xa_air_rt_s_fact_lin(fs_2, lb, la, int64_t{-1});
-    }
-  } else if ((al_eq(op, al_sym("=")) && al_truthy(pol)) ||
-    (al_eq(op, al_sym("!=")) && (!al_truthy(pol)))) {
-    return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, la, lb, int64_t{0}), lb, la, int64_t{0});
-  } else if (al_eq(op, al_sym("u<")) || al_eq(op, al_sym("u<="))) {
-    const auto strict = (al_eq(op, al_sym("u<")) ? int64_t{-1} : int64_t{0});
-    if (al_truthy(pol) && al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))) {
-      return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, la, int64_t{0}), la, lb, strict);
-    } else if ((!al_truthy(pol)) && al_truthy(xa_air_rt_s_nonneg_p(fs_2, la))) {
-      return xa_air_rt_s_fact_lin(
-        xa_air_rt_s_fact_lin(fs_2, z, lb, int64_t{0}),
-        lb,
-        la,
-        (int64_t{-1} - strict)
-      );
-    } else {
-      return fs_2;
-    }
-  } else {
-    return fs_2;
-  }
+  return xa_air_rt_s_post_cmp_sums(
+    la,
+    lb,
+    [&]() -> AlVal {
+      if (al_eq(op, al_sym("<"))) {
+        if (al_truthy(pol)) {
+          return xa_air_rt_s_fact_lin(fs_2, la, lb, int64_t{-1});
+        } else {
+          return xa_air_rt_s_fact_lin(fs_2, lb, la, int64_t{0});
+        }
+      } else if (al_eq(op, al_sym("<="))) {
+        if (al_truthy(pol)) {
+          return xa_air_rt_s_fact_lin(fs_2, la, lb, int64_t{0});
+        } else {
+          return xa_air_rt_s_fact_lin(fs_2, lb, la, int64_t{-1});
+        }
+      } else if ((al_eq(op, al_sym("=")) && al_truthy(pol)) ||
+        (al_eq(op, al_sym("!=")) && (!al_truthy(pol)))) {
+        return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, la, lb, int64_t{0}), lb, la, int64_t{0});
+      } else if (al_eq(op, al_sym("u<")) || al_eq(op, al_sym("u<="))) {
+        const auto strict = (al_eq(op, al_sym("u<")) ? int64_t{-1} : int64_t{0});
+        if (al_truthy(pol) && al_truthy(xa_air_rt_s_nonneg_p(fs_2, lb))) {
+          return xa_air_rt_s_fact_lin(xa_air_rt_s_fact_lin(fs_2, z, la, int64_t{0}), la, lb, strict);
+        } else if ((!al_truthy(pol)) && al_truthy(xa_air_rt_s_nonneg_p(fs_2, la))) {
+          return xa_air_rt_s_fact_lin(
+            xa_air_rt_s_fact_lin(fs_2, z, lb, int64_t{0}),
+            lb,
+            la,
+            (int64_t{-1} - strict)
+          );
+        } else {
+          return fs_2;
+        }
+      } else {
+        return fs_2;
+      }
+    }()
+  );
 }
 
 /// Adds the facts implied by bool condition c evaluating to pol (and/or/not follow short-circuit order).
@@ -2107,7 +2110,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto l = xa_air_rt_s_rel_lin(e, env, fs);
     const auto sbs = al_if(al_is_null(l), [&]() { return xa_air_rt_s_sar_bounds(fs, e, env); }, [&]() { return nullptr; });
     const auto next = xa_air_rt_s_sar_add_bounds(xa_air_rt_s_assign_lin(fs, x, l), x, sbs);
-    const auto hi = al_if(al_is_null(l), [&]() { return xa_air_rt_s_unsigned_upper(e, env, fs); }, [&]() { return nullptr; });
+    const auto hi = al_if((al_is_null(l) || al_truthy(xa_air_rt_s_sum_atom_p(al_head(l)))), [&]() { return xa_air_rt_s_unsigned_upper(e, env, fs); }, [&]() { return nullptr; });
     if (al_is_null(hi)) {
       return next;
     } else {
@@ -2123,10 +2126,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 
 /// Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
 [[nodiscard]] AlVal xa_air_rt_s_assign_lin(auto fs, auto x, auto l) {
-  if (al_is_null(l)) {
+  if (al_is_null(l) || al_truthy(xa_air_rt_s_sum_has_p(al_head(l), x))) {
     return xa_air_rt_s_elim(fs, x);
   } else if (al_equal(al_head(l), x)) {
-    return xa_air_rt_s_shift(fs, x, al_tail(l), nullptr);
+    return xa_air_rt_s_shift(xa_air_rt_s_elim_sums(fs, x), x, al_tail(l), nullptr);
   } else {
     const auto fs1 = xa_air_rt_s_elim(fs, x);
     return xa_air_rt_s_fact_add(
@@ -2150,7 +2153,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     }
   );
   if ((al_truthy(lo) && al_truthy(hi)) ||
-    al_truthy(xa_air_rt_s_scaled_inbounds_p(idx, n, w, env, fs))) {
+    al_truthy(xa_air_rt_s_scaled_inbounds_p(idx, n, w, env, fs)) ||
+    al_truthy(xa_air_rt_s_sum_inbounds_p(idx, n, w, env, fs))) {
     return al_sym("none");
   } else if (al_truthy(hi)) {
     return al_sym("neg");
@@ -2173,23 +2177,23 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   return ((!al_is_null(u)) && ((u + (al_tail(l) + w)) <= int64_t{4611686018427387904LL}));
 }
 
-/// Keeps the facts of cands that still follow from fs.
+/// Keeps the facts of cands that still follow from fs, weakening failing strict bounds (k < 0) to 0 when provable.
 [[nodiscard]] AlVal xa_air_rt_s_provable(auto fs, auto cands, auto acc) {
   if (al_is_null(cands)) {
     return al_reverse(acc);
   } else {
     const auto c = al_head(cands);
+    const auto a = al_nth(int64_t{0}, c);
+    const auto b = al_nth(int64_t{1}, c);
+    const auto k = al_nth(int64_t{2}, c);
     return xa_air_rt_s_provable(
       fs,
       al_tail(cands),
       [&]() -> AlVal {
-        if (al_truthy(xa_air_rt_s_prove(
-          fs,
-          al_nth(int64_t{0}, c),
-          al_nth(int64_t{1}, c),
-          al_nth(int64_t{2}, c)
-        ))) {
+        if (al_truthy(xa_air_rt_s_prove(fs, a, b, k))) {
           return al_cons(c, acc);
+        } else if ((k < int64_t{0}) && al_truthy(xa_air_rt_s_prove(fs, a, b, int64_t{0}))) {
+          return al_cons(al_list(a, b, int64_t{0}), acc);
         } else {
           return acc;
         }
@@ -3162,14 +3166,48 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   } else {
     const auto ys = xa_air_rt_s_bl_ret_pair(xs, env);
     const auto r = xa_air_rt_s_stmt(al_head(ys), env, fs, brk);
-    return xa_air_rt_s_stmts(
-      al_tail(ys),
-      env,
-      al_if(al_truthy(al_nth(int64_t{2}, r)), [&]() { return fs; }, [&]() { return al_nth(int64_t{1}, r); }),
-      al_nth(int64_t{3}, r),
-      al_cons(al_nth(int64_t{0}, r), acc),
-      al_or(exits, [&]() -> AlVal { return al_nth(int64_t{2}, r); })
-    );
+    if ((!(al_truthy(al_nth(int64_t{2}, r)))) &&
+      al_is_pair(al_head(ys)) &&
+      al_eq(al_head(al_head(ys)), al_sym("while")) &&
+      al_is_pair(al_tail(ys)) &&
+      al_is_pair(al_head(al_tail(ys))) &&
+      al_eq(al_head(al_head(al_tail(ys))), al_sym("if"))) {
+      const auto r2 = xa_air_rt_s_stmt(
+        al_head(al_tail(ys)),
+        env,
+        al_nth(int64_t{1}, r),
+        al_nth(int64_t{3}, r)
+      );
+      const auto fs2 = [&]() -> AlVal {
+        if (al_truthy(al_nth(int64_t{2}, r2))) {
+          return al_nth(int64_t{1}, r);
+        } else {
+          return xa_air_rt_s_while_nonzero_trip(
+            al_head(ys),
+            al_head(al_tail(ys)),
+            fs,
+            al_nth(int64_t{1}, r2)
+          );
+        }
+      }();
+      return xa_air_rt_s_stmts(
+        al_tail(al_tail(ys)),
+        env,
+        fs2,
+        al_nth(int64_t{3}, r2),
+        al_cons(al_nth(int64_t{0}, r2), al_cons(al_nth(int64_t{0}, r), acc)),
+        al_or(exits, [&]() -> AlVal { return al_nth(int64_t{2}, r2); })
+      );
+    } else {
+      return xa_air_rt_s_stmts(
+        al_tail(ys),
+        env,
+        al_if(al_truthy(al_nth(int64_t{2}, r)), [&]() { return fs; }, [&]() { return al_nth(int64_t{1}, r); }),
+        al_nth(int64_t{3}, r),
+        al_cons(al_nth(int64_t{0}, r), acc),
+        al_or(exits, [&]() -> AlVal { return al_nth(int64_t{2}, r); })
+      );
+    }
   }
 }
 
@@ -3267,7 +3305,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
-// local
 [[nodiscard]] AlVal xa_air_rt_s_rewrite_add_cmp(auto c, auto env, auto fs, auto assigned) {
   const auto m = xa_air_rt_s_match_add_cmp(c, env, assigned);
   if ((!al_is_null(m)) &&
@@ -3280,40 +3317,6 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     );
   } else {
     return c;
-  }
-}
-
-/// Expands a while loop: candidate invariants that fail at the end of the body are dropped and the body re-expanded.
-[[nodiscard]] AlVal xa_air_rt_s_while_fix(auto x, auto env, auto base, auto cands, auto brk, auto assigned) {
-  const auto head = xa_air_rt_s_fact_add_all(base, cands);
-  const auto c0 = xa_air_rt_s_rewrite_add_cmp(
-    xa_air_rt_s_fold_and(al_nth(int64_t{1}, x), env, head),
-    env,
-    head,
-    assigned
-  );
-  const auto c = xa_air_rt_s_expr(c0, al_sym("bool"), env, head);
-  const auto r = xa_air_rt_s_stmts(
-    al_tail(al_tail(x)),
-    env,
-    xa_air_rt_s_cond_facts(al_nth(int64_t{1}, x), true, env, head),
-    nullptr,
-    nullptr,
-    nullptr
-  );
-  const auto kept = al_if(al_truthy(al_nth(int64_t{2}, r)), [&]() { return cands; }, [&]() { return xa_air_rt_s_provable(al_nth(int64_t{1}, r), cands, nullptr); });
-  if (xa_list_len(kept) < xa_list_len(cands)) {
-    return xa_air_rt_s_while_fix(x, env, base, kept, brk, assigned);
-  } else {
-    return al_list(
-      al_cons(al_sym("while"), al_cons(c, al_nth(int64_t{0}, r))),
-      xa_air_rt_s_join_all(
-        al_nth(int64_t{3}, r),
-        xa_air_rt_s_cond_facts(al_nth(int64_t{1}, x), nullptr, env, head)
-      ),
-      nullptr,
-      brk
-    );
   }
 }
 
@@ -5802,12 +5805,30 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
             assigned,
             depth
           ),
-          al_nth(int64_t{1}, r1),
+          xa_air_rt_s_sum3_after_while(
+            al_nth(int64_t{1}, x),
+            al_tail(al_tail(x)),
+            assigned,
+            fs,
+            al_nth(int64_t{1}, r1)
+          ),
           al_nth(int64_t{2}, r1),
           al_nth(int64_t{3}, r1)
         );
       } else {
-        return xa_air_rt_s_while_version(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs);
+        const auto vr = xa_air_rt_s_while_version(x, env, env2, fs, assigned, depth, brk, r1, g1, lens, ivs);
+        return al_list(
+          al_nth(int64_t{0}, vr),
+          xa_air_rt_s_sum3_after_while(
+            al_nth(int64_t{1}, x),
+            al_tail(al_tail(x)),
+            assigned,
+            fs,
+            al_nth(int64_t{1}, vr)
+          ),
+          al_nth(int64_t{2}, vr),
+          al_nth(int64_t{3}, vr)
+        );
       }
     }
   }

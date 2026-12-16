@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 188 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 190 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4194,8 +4194,10 @@ function xaAirOptLKindGuardFold(fn) {
  * straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
  * FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
  * W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
+ * First stage of `xa-air-opt-l-fn` (`allow-ml-p` controls 16B SIMD memloop, disabled on GPR-only freestanding modules).
  */
-function xaAirOptLFnPre(fn0) {
+// local
+function xaAirOptLFnPreEx(fn0, allowMlP) {
   const wasmP = xaAirVHasAttrP(xaAirFnAttrs(fn0), "tgt-wasm");
   const f0 = xaAirOptLAlgFoldFn(xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptKbLo32Fn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))));
   const f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0));
@@ -4208,10 +4210,11 @@ function xaAirOptLFnPre(fn0) {
       ? xaAirOptLFnCore(f1)
       : f1
   );
+  const f2m = (al_truthy(allowMlP) ? xaAirOptR8MemloopFn(f2) : f2);
   const f3 = (
     al_truthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size"))
       ? xaAirOptLO2Pre(f2)
-      : xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2))))
+      : xaAirOptR8FoldIdxMemFn(xaAirOptR8IfconvIncFn(xaAirOptR8ColdRetFn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(xaAirOptR8SinkExtractFn(f2m))))))))
   );
   const f4 = xaAirOptKbLo32Fn(xaAirOptLO2PostPre(f3));
   if (al_truthy(wasmP)) {
@@ -4219,6 +4222,10 @@ function xaAirOptLFnPre(fn0) {
   } else {
     return xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(f4));
   }
+}
+
+function xaAirOptLFnPre(fn0) {
+  return xaAirOptLFnPreEx(fn0, true);
 }
 
 /** Full AIR-L optimization pipeline for one function (`pre` followed by `post`, which includes string/int specialization). */
@@ -4407,13 +4414,27 @@ function xaAirOptLFnsLoop(fns, acc) {
   }
 }
 
+/** Applies `xa-air-opt-l-fn-pre-ex` across a module's function list. */
+// local
+function xaAirOptLFnsPreLoopEx(fns, allowMlP, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptLFnsPreLoopEx(tail(fns), allowMlP, cons(xaAirOptLFnPreEx(head(fns), allowMlP), acc));
+  }
+}
+
 /** Public AIR-L module optimizer entry point: optimizes all functions and recomputes effect fixpoints. */
 function xaAirOptLMod(lmod) {
   if ((!(pairp(lmod) && al_eq(head(lmod), sym("air-mod"))))) {
     return xaAirErr("xa-air-opt-l-mod: expected air-mod record");
   } else {
+    const fsP = al_equal(al_str(xaAirModName(lmod)), "freestanding");
     const fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod));
-    const fns0b = xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod));
+    const cpIdx = (al_truthy(fsP) ? null : xaAirOptR8ConstpropIndex(fns0));
+    const fns0p = (al_truthy(fsP) ? xaAirOptLFnsPreLoopEx(fns0, null, null) : xaAirOptLFnsPreLoop(fns0, null));
+    const fns0a = (al_truthy(fsP) ? fns0p : xaAirOptR8ConstpropMod(fns0p, cpIdx));
+    const fns0b = xaAirPtwModPassSafe(fns0a, xaAirModData(lmod));
     const fns1 = xaAirPtwPostFnsData(fns0b, xaAirModData(lmod));
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);

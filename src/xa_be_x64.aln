@@ -169,7 +169,10 @@
 ;; Resolve an AIR function name to its x86-64 code label, defaulting to "xfn_<name>".
 (def xa-be-x64-fn-lbl (fname fn-lbl-map)
   (let ((h (if (null fn-lbl-map) nil (get fn-lbl-map fname))))
-    (if (null h) (cat "xfn_" fname) (nth 0 h))))
+    (cond
+      ((not (null h)) (nth 0 h))
+      ((and (stringp fname) (fx>= (len fname) 4) (string-eq-at fname 0 "xfn_")) fname)
+      (t (cat "xfn_" fname)))))
 
 ;; Resolve a function or __xa_b_ builtin name to its static closure label, keeping
 ;; builtin closure lookup immune to user-function label map hijacking.
