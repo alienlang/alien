@@ -5,7 +5,8 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_swift_views
-  (export emit-swift-views)
+  (import touch.aot_native_common :as nc)
+  (export emit-swift-views emit-swift-views-for)
 
   ;; Emit ScrollOffsetKey and per-window UIKit HostWindowAnchor (keyboardLayoutGuide).
   (def- swift-ui-views-anchor ((app-name str)) -> str
@@ -97,191 +98,8 @@ fileprivate struct " app-name "HostWindowAnchor: UIViewRepresentable {
 #endif
 "))
 
-  ;; Emit default-deny SwiftUI ImagePolicy and ImageLoader slot/cache state.
-  (def- swift-ui-image-policy ((app-name str)) -> str
-    (cat "
-public struct " app-name "ImagePolicy: Swift.Sendable {
-  public let allowedHosts: Swift.Set<Swift.String>
-  public let maxRedirects: Swift.Int
-  public let maxDownloadBytes: Swift.Int
-  public let maxInFlight: Swift.Int
-  public let maxDecodedCacheBytes: Swift.Int
-  public let maxPixels: Swift.Int
-  public init(allowedHosts: Swift.Set<Swift.String> = [],
-              maxRedirects: Swift.Int = 5,
-              maxDownloadBytes: Swift.Int = 10 * 1024 * 1024,
-              maxInFlight: Swift.Int = 4,
-              maxDecodedCacheBytes: Swift.Int = 32 * 1024 * 1024,
-              maxPixels: Swift.Int = 16_777_216) {
-    self.allowedHosts = Swift.Set(allowedHosts.map { $0.lowercased() })
-    self.maxRedirects = Swift.max(0, maxRedirects)
-    self.maxDownloadBytes = Swift.max(1024, maxDownloadBytes)
-    self.maxInFlight = Swift.max(1, maxInFlight)
-    self.maxDecodedCacheBytes = Swift.max(4096, maxDecodedCacheBytes)
-    self.maxPixels = Swift.max(1, maxPixels)
-  }
-}
-
-public final class " app-name "ImageLoader: @unchecked Swift.Sendable {
-  public let policy: " app-name "ImagePolicy
-  #if canImport(Foundation) && canImport(ImageIO) && canImport(CoreGraphics)
-  private let lock = Foundation.NSLock()
-  private let session: Foundation.URLSession = Foundation.URLSession(configuration: .ephemeral)
-  private var inFlight = 0
-  private var inFlightBytes = 0
-  private var waiters: [CheckedContinuation<Void, Never>] = []
-  private var cacheOrder: [Swift.String] = []
-  private var cacheMap: [Swift.String: (cg: CGImage, bytes: Swift.Int)] = [:]
-  private var cacheBytes = 0
-
-  private final class RedirectGuard: Foundation.NSObject, Foundation.URLSessionTaskDelegate, @unchecked Swift.Sendable {
-    let policy: " app-name "ImagePolicy
-    private let glock = Foundation.NSLock()
-    private var hops = 0
-    init(policy: " app-name "ImagePolicy) { self.policy = policy }
-    nonisolated func urlSession(_ session: Foundation.URLSession, task: Foundation.URLSessionTask,
-                                willPerformHTTPRedirection response: Foundation.HTTPURLResponse,
-                                newRequest request: Foundation.URLRequest,
-                                completionHandler: @escaping @Sendable (Foundation.URLRequest?) -> Void) {
-      glock.lock()
-      let nextHops = hops + 1; hops = nextHops
-      glock.unlock()
-      guard nextHops <= policy.maxRedirects,
-            let url = request.url, url.scheme?.lowercased() == \"https\",
-            let host = url.host?.lowercased(), policy.allowedHosts.contains(host),
-            " app-name "Runtime.validImageUri(url.absoluteString) else {
-        completionHandler(nil); return
-      }
-      completionHandler(request)
-    }
-  }
-  #endif
-
-  public init(policy: " app-name "ImagePolicy = " app-name "ImagePolicy()) {
-    self.policy = policy
-  }
-
-  #if canImport(Foundation) && canImport(ImageIO) && canImport(CoreGraphics)
-  deinit { session.finishTasksAndInvalidate() }
-"))
-
-  ;; Emit aggregate-budgeted SwiftUI ImageLoader acquire/decode/cache methods.
-  (def- swift-ui-image-loader ((app-name str)) -> str
-    (cat "  private func acquireSlot() async {
-    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-      lock.lock()
-      if inFlight < policy.maxInFlight {
-        inFlight += 1; lock.unlock(); cont.resume()
-      } else {
-        waiters.append(cont); lock.unlock()
-      }
-    }
-  }
-
-  private func releaseSlot() {
-    lock.lock()
-    if !waiters.isEmpty {
-      let next = waiters.removeFirst(); lock.unlock(); next.resume()
-    } else {
-      inFlight = Swift.max(0, inFlight - 1); lock.unlock()
-    }
-  }
-
-  private func cachedImage(_ key: Swift.String) -> CGImage? {
-    lock.lock(); defer { lock.unlock() }
-    guard let entry = cacheMap[key] else { return nil }
-    cacheOrder.removeAll { $0 == key }; cacheOrder.append(key)
-    return entry.cg
-  }
-
-  private func reserveDecodeBytes(_ est: Swift.Int) -> Swift.Bool {
-    guard est > 0 && est <= policy.maxDecodedCacheBytes else { return false }
-    lock.lock(); defer { lock.unlock() }
-    while cacheBytes + inFlightBytes + est > policy.maxDecodedCacheBytes && !cacheOrder.isEmpty {
-      let oldK = cacheOrder.removeFirst()
-      if let old = cacheMap.removeValue(forKey: oldK) { cacheBytes = Swift.max(0, cacheBytes - old.bytes) }
-    }
-    if cacheBytes + inFlightBytes + est > policy.maxDecodedCacheBytes { return false }
-    inFlightBytes += est
-    return true
-  }
-
-  private func releaseDecodeBytes(_ est: Swift.Int) {
-    lock.lock(); inFlightBytes = Swift.max(0, inFlightBytes - est); lock.unlock()
-  }
-
-  private func storeImage(_ key: Swift.String, _ cg: CGImage, reservedEst: Swift.Int) -> Swift.Bool {
-    let (actual, ov) = cg.bytesPerRow.multipliedReportingOverflow(by: cg.height)
-    guard !ov && actual > 0 && actual <= policy.maxDecodedCacheBytes else { return false }
-    lock.lock(); defer { lock.unlock() }
-    let otherInFlight = Swift.max(0, inFlightBytes - reservedEst)
-    if let prev = cacheMap.removeValue(forKey: key) {
-      cacheBytes = Swift.max(0, cacheBytes - prev.bytes)
-      cacheOrder.removeAll { $0 == key }
-    }
-    while cacheBytes + otherInFlight + actual > policy.maxDecodedCacheBytes && !cacheOrder.isEmpty {
-      let oldK = cacheOrder.removeFirst()
-      if let old = cacheMap.removeValue(forKey: oldK) { cacheBytes = Swift.max(0, cacheBytes - old.bytes) }
-    }
-    guard cacheBytes + otherInFlight + actual <= policy.maxDecodedCacheBytes else { return false }
-    cacheMap[key] = (cg, actual); cacheOrder.append(key); cacheBytes += actual
-    return true
-  }
-
-  public func loadHttps(uri: Swift.String) async -> CGImage? {
-    guard !policy.allowedHosts.isEmpty, uri.hasPrefix(\"https://\"),
-          " app-name "Runtime.validImageUri(uri),
-          let url = Foundation.URL(string: uri),
-          let host = url.host?.lowercased(), policy.allowedHosts.contains(host) else { return nil }
-    if let hit = cachedImage(uri) { return hit }
-    await acquireSlot()
-    defer { releaseSlot() }
-    if _Concurrency.Task.isCancelled { return nil }
-    if let hit = cachedImage(uri) { return hit }
-    do {
-      var req = Foundation.URLRequest(url: url)
-      req.timeoutInterval = 5.0
-      let guardDel = RedirectGuard(policy: policy)
-      let (asyncBytes, resp) = try await session.bytes(for: req, delegate: guardDel)
-      guard let http = resp as? Foundation.HTTPURLResponse, http.statusCode == 200,
-            let fUrl = http.url, fUrl.scheme?.lowercased() == \"https\",
-            let fHost = fUrl.host?.lowercased(), policy.allowedHosts.contains(fHost),
-            " app-name "Runtime.validImageUri(fUrl.absoluteString) else { return nil }
-      var data = Foundation.Data()
-      data.reserveCapacity(Swift.min(policy.maxDownloadBytes, 65536))
-      for try await b in asyncBytes {
-        if _Concurrency.Task.isCancelled || data.count >= policy.maxDownloadBytes { return nil }
-        data.append(b)
-      }
-      guard !data.isEmpty, let src = CGImageSourceCreateWithData(data as CFData, nil),
-            CGImageSourceGetCount(src) == 1,
-            let uti = CGImageSourceGetType(src) as Swift.String?,
-            (uti == \"public.png\" || uti == \"public.jpeg\" || uti == \"org.webmproject.webp\"),
-            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-            let pw = props[kCGImagePropertyPixelWidth] as? Swift.Int,
-            let ph = props[kCGImagePropertyPixelHeight] as? Swift.Int,
-            pw > 0 && ph > 0 && pw <= policy.maxPixels / ph else { return nil }
-      let depth = Swift.max(8, (props[kCGImagePropertyDepth] as? Swift.Int) ?? 8)
-      let bpp = Swift.max(4, ((depth + 7) / 8) * 4)
-      let dw = Swift.min(pw, 4096); let dh = Swift.min(ph, 4096)
-      let (rawRow, ovR) = dw.multipliedReportingOverflow(by: bpp)
-      let (padRow, ovP) = rawRow.addingReportingOverflow(63)
-      let rowBytes = (padRow / 64) * 64
-      let (est, ovE) = rowBytes.multipliedReportingOverflow(by: dh)
-      guard !ovR && !ovP && !ovE && reserveDecodeBytes(est) else { return nil }
-      defer { releaseDecodeBytes(est) }
-      guard let cg = " app-name "Store.decodeBoundedImageSource(src, maxDim: 4096, maxDecodedBytes: Swift.Int64(Swift.min(policy.maxDecodedCacheBytes, est)))
-      else { return nil }
-      guard storeImage(uri, cg, reservedEst: est) else { return nil }
-      return cg
-    } catch { return nil }
-  }
-  #endif
-}
-"))
-
-  ;; Emit SwiftUI route-active environment key, RemoteImageView, and focus-aware TextFieldView.
-  (def- swift-ui-form-views ((app-name str)) -> str
+  ;; Emit SwiftUI route-active environment key.
+  (def- swift-ui-route-key ((app-name str)) -> str
     (cat "
 fileprivate struct " app-name "RouteActiveKey: EnvironmentKey {
   static let defaultValue: Swift.Bool = true
@@ -293,7 +111,11 @@ fileprivate extension EnvironmentValues {
     set { self[" app-name "RouteActiveKey.self] = newValue }
   }
 }
+"))
 
+  ;; Emit SwiftUI StyledImage and RemoteImageView helpers when IMAGE VNodes are reachable.
+  (def- swift-ui-remote-image ((app-name str)) -> str
+    (cat "
 @ViewBuilder
 fileprivate func " app-name "StyledImage(_ img: Image, fitMode: Swift.Int32, constrainCrop: Swift.Bool) -> some View {
   if fitMode == 1 {
@@ -328,7 +150,11 @@ fileprivate struct " app-name "RemoteImageView: View {
     }
   }
 }
+"))
 
+  ;; Emit SwiftUI focus-aware TextFieldView when TEXT_FIELD VNodes are reachable.
+  (def- swift-ui-form-views ((app-name str)) -> str
+    (cat "
 fileprivate struct " app-name "TextFieldView: View {
   let ph: Swift.String; let bind: Binding<Swift.String>
   let inputType: Swift.Int32; let retKey: Swift.Int32; let enabled: Swift.Bool
@@ -401,24 +227,9 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {
 }
 "))
 
-  ;; Emit declarative SwiftUI RootView shell and modal/dismiss presentation drivers.
-  (def- swift-ui-views ((app-name str)) -> str
+  ;; Emit SwiftUI RootView modal/navStack helper methods when presentations are reachable.
+  (def- swift-ui-views-pres-helpers ((app-name str)) -> str
     (cat "
-public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
-  @Environment(\\.displayScale) private var displayScale
-  @Environment(\\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\\.layoutDirection) private var sysLayoutDir
-  private var _modalPresent = SwiftUI.State<Swift.Bool>(initialValue: false)
-  private var _navTracker = SwiftUI.State<" app-name "NavAnimTracker>(initialValue: " app-name "NavAnimTracker())
-  public let store: " app-name "Store
-  public let nativeSlot: Slot
-  public let imageLoader: " app-name "ImageLoader
-
-  public init(store: " app-name "Store, nativeSlot: Slot,
-              imageLoader: " app-name "ImageLoader = " app-name "ImageLoader()) {
-    self.store = store; self.nativeSlot = nativeSlot; self.imageLoader = imageLoader
-  }
-
   private func dismissCommitted(_ sc: " app-name "Runtime.WireScreen, _ rev: Swift.UInt64, _ ce: Swift.UInt32, _ tick: Swift.UInt64) {
     let key = \"\\(sc.screenId):\\(sc.root.wireId):\\(rev):\\(tick)\"
     store.dismissCommittedScreen(screenId: sc.screenId, rootWireId: sc.root.wireId,
@@ -469,19 +280,11 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
     }
     .animation(navAnim, value: bgScreens.map(\\.screenId))
   }
+"))
 
-  private func reportGeo(_ sz: CGSize, _ ins: EdgeInsets) {
-    let sysRtl = (sysLayoutDir == .rightToLeft)
-    store.updateViewport(widthPt: Swift.Double(sz.width + ins.leading + ins.trailing),
-                         heightPt: Swift.Double(sz.height + ins.top + ins.bottom), scale: Swift.Double(displayScale),
-                         safeTop: Swift.Double(ins.top), safeBot: Swift.Double(ins.bottom),
-                         safeLeft: Swift.Double(sysRtl ? ins.trailing : ins.leading), safeRight: Swift.Double(sysRtl ? ins.leading : ins.trailing),
-                         kbBot: store.currentKeyboardBotPt)
-  }
-
-  public var body: some View {
-    let snap = store.snapshot
-    let topSc = snap.screens.last
+  ;; Emit SwiftUI RootView modal/sheet/alert body when presentations are reachable.
+  (def- swift-ui-views-pres-body ((app-name str)) -> str
+    (cat "    let topSc = snap.screens.last
     let topAlert = (topSc?.presKind == 3) ? topSc : nil
     let topSheet = (topSc?.presKind == 2) ? topSc : nil
     let bgScreens = (topAlert != nil || topSheet != nil) ? Swift.Array(snap.screens.dropLast()) : snap.screens
@@ -545,9 +348,69 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
         .onChange(of: geo.safeAreaInsets) { _, ins in reportGeo(geo.size, ins) }
         .onChange(of: displayScale) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
         .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
-    }
+    }\n"))
+
+  ;; Emit declarative SwiftUI RootView shell tailored to reachable presentations and slots.
+  (def- swift-ui-views ((app-name str) (mf nc/MirFeatures)) -> str
+    (let ((has-pres (nc/mirfeatures-has-present mf))
+          (has-img (nc/mf-has-vnode? mf 7)))
+      (cat "
+public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {
+  @Environment(\\.displayScale) private var displayScale
+  @Environment(\\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\\.layoutDirection) private var sysLayoutDir
+"
+           (if has-pres
+             (cat "  private var _modalPresent = SwiftUI.State<Swift.Bool>(initialValue: false)\n"
+                  "  private var _navTracker = SwiftUI.State<" app-name "NavAnimTracker>(initialValue: " app-name "NavAnimTracker())\n")
+             "")
+           "  public let store: " app-name "Store
+  public let nativeSlot: Slot
+"
+           (if has-img (cat "  public let imageLoader: " app-name "ImageLoader\n") "")
+           "
+  public init(store: " app-name "Store, nativeSlot: Slot"
+           (if has-img (cat ",\n              imageLoader: " app-name "ImageLoader = " app-name "ImageLoader()") "")
+           ") {
+    self.store = store; self.nativeSlot = nativeSlot"
+           (if has-img "; self.imageLoader = imageLoader" "")
+           "
   }
-"))
+"
+           (if has-pres (swift-ui-views-pres-helpers app-name) "")
+           "
+  private func reportGeo(_ sz: CGSize, _ ins: EdgeInsets) {
+    let sysRtl = (sysLayoutDir == .rightToLeft)
+    store.updateViewport(widthPt: Swift.Double(sz.width + ins.leading + ins.trailing),
+                         heightPt: Swift.Double(sz.height + ins.top + ins.bottom), scale: Swift.Double(displayScale),
+                         safeTop: Swift.Double(ins.top), safeBot: Swift.Double(ins.bottom),
+                         safeLeft: Swift.Double(sysRtl ? ins.trailing : ins.leading), safeRight: Swift.Double(sysRtl ? ins.leading : ins.trailing),
+                         kbBot: store.currentKeyboardBotPt)
+  }
+
+  public var body: some View {
+    let snap = store.snapshot
+"
+           (if has-pres
+             (swift-ui-views-pres-body app-name)
+             (cat "    GeometryReader { geo in
+      Group {
+        if let root = snap.mainRoot {
+          renderNode(root, rowInstanceId: nil, rowBindInc: nil, tightW: true, tightH: true)
+            .environment(\\.amRouteActive_" app-name ", true)
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        #if canImport(UIKit)
+        .background(" app-name "HostWindowAnchor(onWindow: { store.bindHostWindow($0) }, onKeyboard: { store.updateKeyboardBottom($0) }))
+        #endif
+        .onAppear { reportGeo(geo.size, geo.safeAreaInsets) }
+        .onChange(of: geo.size) { _, ns in reportGeo(ns, geo.safeAreaInsets) }
+        .onChange(of: geo.safeAreaInsets) { _, ins in reportGeo(geo.size, ins) }
+        .onChange(of: displayScale) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
+        .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
+    }\n"))
+           "  }\n")))
 
   ;; Emit SwiftUI RootView static color, property, and handler lookup helpers.
   (def- swift-ui-views-helpers ((app-name str)) -> str
@@ -872,11 +735,13 @@ fileprivate struct " app-name "GestureModifier: ViewModifier {
 }
 "))
 
-  ;; Emit RootView accessibility, gesture application, renderNode/renderVNode, and children renderer.
-  (def- swift-ui-views-gestures ((app-name str)) -> str
+  ;; Emit RootView optional accessibility and gesture application helpers.
+  (def- swift-ui-views-gestures ((app-name str) (has-a11y bool) (has-gest bool)) -> str
     (cat "
 extension " app-name "RootView {
-  @ViewBuilder
+"
+         (if has-a11y
+           (cat "  @ViewBuilder
   fileprivate func applyAccessibility<V: View>(_ view: V, vn: " app-name "Runtime.AlienVNode) -> some View {
     let tid = Self.strProp(vn, 105)
     let a11yTraits = Self.i32Prop(vn, 22)
@@ -906,7 +771,10 @@ extension " app-name "RootView {
       if !tid.isEmpty { vTr.accessibilityIdentifier(tid) } else { vTr }
     }
   }
-
+")
+           "")
+         (if has-gest
+           (cat "
   @ViewBuilder
   fileprivate func applyGestures<V: View>(_ view: V, vn: " app-name "Runtime.AlienVNode, wireId: Swift.UInt32,
                                           ve: Swift.UInt32, me: Swift.UInt64, ce: Swift.UInt32,
@@ -925,11 +793,18 @@ extension " app-name "RootView {
         pinchHid: pinchHid, panHid: panHid, swipeHid: swipeHid, isToggle: vn.kind == 10))
     } else { view }
   }
-"))
+")
+           "")))
 
-  ;; Emit SwiftUI recursive node, style-frame, and children renderers.
-  (def- swift-ui-views-vnode ((app-name str)) -> str
-    (cat "
+  ;; Emit SwiftUI recursive node, style-frame, and optional children renderers.
+  (def- swift-ui-views-vnode ((app-name str) (mf nc/MirFeatures)) -> str
+    (let ((has-gest (nc/mf-has-gestures? mf))
+          (has-bg (nc/mf-has-bg-style? mf))
+          (has-tx (nc/mf-has-transform? mf))
+          (has-a11y (nc/mf-has-a11y? mf))
+          (has-lay (or (nc/mf-has-overlay? mf) (nc/mf-has-flex? mf)))
+          (has-kids (or (nc/mf-has-overlay? mf) (nc/mf-has-flex? mf))))
+      (cat "
   @ViewBuilder
   fileprivate func renderNode(_ wt: " app-name "Runtime.WireTree, rowInstanceId: Swift.UInt64?, rowBindInc: Swift.UInt64?,
                               inFlexParent: Swift.Bool = false, inOverlayParent: Swift.Bool = false,
@@ -970,10 +845,6 @@ extension " app-name "RootView {
                                   wireKids: wireKids, rowWires: rowWires,
                                   rowInstanceId: rowInstanceId, rowBindInc: rowBindInc,
                                   tightW: childTightW, tightH: childTightH, allowPaneSlide: allowPaneSlide))
-    let bg = Self.i32Prop(vn, 1)
-    let rad = CGFloat(Self.i32Prop(vn, 5)) / 16.0
-    let op = Swift.Double(Self.i32Prop(vn, 8)) / 255.0
-    let scQ8 = Self.i32Prop(vn, 23); let txQ4 = Self.i32Prop(vn, 24); let tyQ4 = Self.i32Prop(vn, 25); let rotQ4 = Self.i32Prop(vn, 26)
     let padT = vn.kind == 8 ? CGFloat(0) : CGFloat(vn.style.padTopQ4) / 16.0
     let padR = vn.kind == 8 ? CGFloat(0) : CGFloat(vn.style.padRightQ4) / 16.0
     let padB = vn.kind == 8 ? CGFloat(0) : CGFloat(vn.style.padBottomQ4) / 16.0
@@ -986,9 +857,6 @@ extension " app-name "RootView {
     let maxWOpt: CGFloat? = effMaxW < 536870911 ? CGFloat(effMaxW) / 16.0 : nil
     let minHOpt: CGFloat? = vn.style.minHQ4 > 0 ? CGFloat(vn.style.minHQ4) / 16.0 : nil
     let maxHOpt: CGFloat? = effMaxH < 536870911 ? CGFloat(effMaxH) / 16.0 : nil
-    let ve = store.snapshot.viewEpoch; let me = store.snapshot.mountEpoch; let ce = store.snapshot.codeEpoch
-    let binc = rowInstanceId.flatMap { store.rowBindingIncarnation(rowInstanceId: $0, wireId: wireId) }
-      ?? store.baseBindingIncarnation(wireId: wireId) ?? rowBindInc
     let padRtl = ((vn.style.layoutFlags >> 5) & 1) != 0
     let effPadRtl = (padRtl != (sysLayoutDir == .rightToLeft))
     let padded = base.padding(EdgeInsets(top: padT, leading: effPadRtl ? padR : padL, bottom: padB, trailing: effPadRtl ? padL : padR))
@@ -1005,18 +873,26 @@ extension " app-name "RootView {
           .frame(width: wOpt, height: hOpt, alignment: fAlign)
       }
     }
-    let styled = framed
-      .background(bg != 0 ? Self.rgbaColor(bg) : Color.clear)
-      .clipShape(RoundedRectangle(cornerRadius: rad))
-      .scaleEffect(CGFloat(scQ8 > 0 ? scQ8 : 256) / 256.0)
-      .rotationEffect(.degrees(Swift.Double(rotQ4) / 16.0))
-      .offset(x: CGFloat(txQ4) / 16.0, y: CGFloat(tyQ4) / 16.0)
-      .opacity(op)
-    let gestured = applyGestures(styled, vn: vn, wireId: wireId, ve: ve, me: me, ce: ce, rowInstanceId: rowInstanceId, binc: binc)
-    applyAccessibility(gestured, vn: vn)
-      .layoutValue(key: " app-name "FlexItemKey.self, value: " app-name "FlexItemMeta(kind: vn.kind, style: vn.style))
-  }
-
+"
+           (if has-bg
+             "    let bg = Self.i32Prop(vn, 1)\n    let rad = CGFloat(Self.i32Prop(vn, 5)) / 16.0\n    let bgStyled = framed.background(bg != 0 ? Self.rgbaColor(bg) : Color.clear).clipShape(RoundedRectangle(cornerRadius: rad))\n"
+             "    let bgStyled = framed\n")
+           (if has-tx
+             "    let op = Swift.Double(Self.i32Prop(vn, 8)) / 255.0\n    let scQ8 = Self.i32Prop(vn, 23); let txQ4 = Self.i32Prop(vn, 24); let tyQ4 = Self.i32Prop(vn, 25); let rotQ4 = Self.i32Prop(vn, 26)\n    let styled = bgStyled.scaleEffect(CGFloat(scQ8 > 0 ? scQ8 : 256) / 256.0).rotationEffect(.degrees(Swift.Double(rotQ4) / 16.0)).offset(x: CGFloat(txQ4) / 16.0, y: CGFloat(tyQ4) / 16.0).opacity(op)\n"
+             "    let styled = bgStyled\n")
+           (if has-gest
+             (cat "    let ve = store.snapshot.viewEpoch; let me = store.snapshot.mountEpoch; let ce = store.snapshot.codeEpoch\n"
+                  "    let binc = rowInstanceId.flatMap { store.rowBindingIncarnation(rowInstanceId: $0, wireId: wireId) }\n"
+                  "      ?? store.baseBindingIncarnation(wireId: wireId) ?? rowBindInc\n"
+                  "    let gestured = applyGestures(styled, vn: vn, wireId: wireId, ve: ve, me: me, ce: ce, rowInstanceId: rowInstanceId, binc: binc)\n")
+             "    let gestured = styled\n")
+           (if has-a11y "    applyAccessibility(gestured, vn: vn)\n" "    gestured\n")
+           (if has-lay
+             (cat "      .layoutValue(key: " app-name "FlexItemKey.self, value: " app-name "FlexItemMeta(kind: vn.kind, style: vn.style))\n")
+             "")
+           "  }\n"
+           (if has-kids
+             (cat "
   @ViewBuilder
   fileprivate func renderChildren(_ vn: " app-name "Runtime.AlienVNode, _ wireKids: [" app-name "Runtime.WireTree]?,
                                   _ rowInstanceId: Swift.UInt64?, _ rowBindInc: Swift.UInt64?,
@@ -1040,14 +916,31 @@ extension " app-name "RootView {
       }
     }
   }
-}
-"))
+")
+             "")
+           "}\n")))
 
-  ;; Emit declarative SwiftUI 13-kind View switch.
-  (def- swift-ui-views-b ((app-name str)) -> str
-    (cat "
-extension " app-name "RootView {
-  @ViewBuilder
+  ;; Emit declarative SwiftUI View switch part 1 (kinds 0..5) tailored to MirFeatures mf.
+  (def- swift-ui-views-b ((app-name str) (mf nc/MirFeatures)) -> str
+    (let* ((has-ovr (nc/mf-has-overlay? mf))
+           (has-v (nc/mf-has-vnode? mf 1))
+           (has-h (nc/mf-has-vnode? mf 2))
+           (has-cont (or has-ovr has-v has-h))
+           (has-flow (nc/mf-has-flow? mf))
+           (has-txt (nc/mf-has-vnode? mf 4))
+           (has-btn (nc/mf-has-vnode? mf 5))
+           (has-tf (nc/mf-has-vnode? mf 6))
+           (has-img (nc/mf-has-vnode? mf 7))
+           (has-sv (nc/mf-has-vnode? mf 8))
+           (has-ll (nc/mf-has-vnode? mf 9))
+           (has-tog (nc/mf-has-vnode? mf 10))
+           (has-nat (nc/mf-has-vnode? mf 12))
+           (need-disp (or has-btn has-tf has-sv has-ll has-tog has-nat))
+           (need-me (or need-disp has-img))
+           (has-slide (nc/mf-has-slide-pane? mf)))
+      (cat "\nextension " app-name "RootView {\n"
+           (if has-cont
+             (cat "  @ViewBuilder
   fileprivate func renderContainerKind(vn: " app-name "Runtime.AlienVNode,
                                        wireKids: [" app-name "Runtime.WireTree]?,
                                        rowInstanceId: Swift.UInt64?, rowBindInc: Swift.UInt64?,
@@ -1056,44 +949,46 @@ extension " app-name "RootView {
     let minIWQ4: Swift.Int64 = vn.style.minWQ4 > 0 ? Swift.max(0, Swift.Int64(vn.style.minWQ4) - Swift.Int64(vn.style.padLeftQ4) - Swift.Int64(vn.style.padRightQ4)) : 0
     let minIHQ4: Swift.Int64 = vn.style.minHQ4 > 0 ? Swift.max(0, Swift.Int64(vn.style.minHQ4) - Swift.Int64(vn.style.padTopQ4) - Swift.Int64(vn.style.padBottomQ4)) : 0
     let padRQ4: Swift.Int64 = Swift.Int64(vn.style.padRightQ4)
-    switch vn.kind {
-    case 0, 3:
-      " app-name "OverlayLayout(alignItems: vn.style.alignItems, tightW: tightW, tightH: tightH, rtl: rtl, sysRtl: sysRtl, minWQ4: minIWQ4, minHQ4: minIHQ4, padRightQ4: padRQ4) {
-        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inOverlayParent: true, parentAlign: vn.style.alignItems, tightW: tightW, tightH: tightH)
-      }
-    case 1:
-      let wmV = vn.style.layoutFlags & 3
-      let acV = (vn.style.layoutFlags >> 2) & 7
-      if (wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0 {
-        " app-name "FlowLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),
-          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acV,
-          reverseLines: wmV == 2, tightMain: tightH, tightCross: tightW, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {
-          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)
-        }
-      } else {
-        " app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),
-          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {
-          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)
-        }
-      }
-    default:
-      let wmH = vn.style.layoutFlags & 3
-      let acH = (vn.style.layoutFlags >> 2) & 7
-      if wmH == 1 || wmH == 2 {
-        " app-name "FlowLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),
-          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acH,
-          reverseLines: wmH == 2, tightMain: tightW, tightCross: tightH, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {
-          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)
-        }
-      } else {
-        " app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),
-          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {
-          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)
-        }
-      }
-    }
-  }
-
+    switch vn.kind {\n"
+                  (if has-ovr
+                    (cat "    case 0, 3:\n      " app-name "OverlayLayout(alignItems: vn.style.alignItems, tightW: tightW, tightH: tightH, rtl: rtl, sysRtl: sysRtl, minWQ4: minIWQ4, minHQ4: minIHQ4, padRightQ4: padRQ4) {\n"
+                         "        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inOverlayParent: true, parentAlign: vn.style.alignItems, tightW: tightW, tightH: tightH)\n      }\n")
+                    "")
+                  (if has-v
+                    (cat "    case 1:\n"
+                         (if has-flow
+                           (cat "      let wmV = vn.style.layoutFlags & 3\n      let acV = (vn.style.layoutFlags >> 2) & 7\n"
+                                "      if (wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0 {\n"
+                                "        " app-name "FlowLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
+                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acV,\n"
+                                "          reverseLines: wmV == 2, tightMain: tightH, tightCross: tightW, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {\n"
+                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)\n        }\n      } else {\n"
+                                "        " app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
+                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {\n"
+                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)\n        }\n      }\n")
+                           (cat "      " app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
+                                "        alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {\n"
+                                "        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)\n      }\n")))
+                    "")
+                  (if has-h
+                    (cat "    case 2:\n"
+                         (if has-flow
+                           (cat "      let wmH = vn.style.layoutFlags & 3\n      let acH = (vn.style.layoutFlags >> 2) & 7\n"
+                                "      if wmH == 1 || wmH == 2 {\n"
+                                "        " app-name "FlowLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
+                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acH,\n"
+                                "          reverseLines: wmH == 2, tightMain: tightW, tightCross: tightH, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {\n"
+                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)\n        }\n      } else {\n"
+                                "        " app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
+                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {\n"
+                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)\n        }\n      }\n")
+                           (cat "      " app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
+                                "        alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {\n"
+                                "        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)\n      }\n")))
+                    "")
+                  "    default: EmptyView()\n    }\n  }\n")
+             "")
+           "
   @ViewBuilder
   fileprivate func renderKind(vn: " app-name "Runtime.AlienVNode, wireId: Swift.UInt32,
                               scrollGen: Swift.UInt32, jumpSeq: Swift.UInt32,
@@ -1103,32 +998,38 @@ extension " app-name "RootView {
                               rowInstanceId: Swift.UInt64?, rowBindInc: Swift.UInt64?,
                               tightW: Swift.Bool = false, tightH: Swift.Bool = false,
                               allowPaneSlide: Swift.Bool = true) -> some View {
-    let gap = CGFloat(vn.style.gapQ4) / 16.0
-    let rtl = ((vn.style.layoutFlags >> 5) & 1) != 0
-    let navTrans = Self.i32Prop(vn, 21)
-    let ve = store.snapshot.viewEpoch; let me = store.snapshot.mountEpoch; let ce = store.snapshot.codeEpoch
-    let binc = rowInstanceId.flatMap { store.rowBindingIncarnation(rowInstanceId: $0, wireId: wireId) }
-      ?? store.baseBindingIncarnation(wireId: wireId) ?? rowBindInc
-    if allowPaneSlide && vn.kind <= 3 && (navTrans == 1 || navTrans == 2) && vn.children.count == 1,
-       case .vnodeVal(let onlyKid) = vn.children[0] {
-      " app-name "SlidePaneHost(trans: navTrans, durMs: Self.i32Prop(vn, 27), curve: Self.optI32Prop(vn, 28) ?? 1,
-        rtl: rtl, paneKey: onlyKid.key) {
-        renderContainerKind(vn: vn, wireKids: wireKids, rowInstanceId: rowInstanceId, rowBindInc: rowBindInc,
-                            tightW: tightW, tightH: tightH, rtl: rtl)
-      }
-    } else {
-    switch vn.kind {
-    case 0, 1, 2, 3:
-      renderContainerKind(vn: vn, wireKids: wireKids, rowInstanceId: rowInstanceId, rowBindInc: rowBindInc,
-                          tightW: tightW, tightH: tightH, rtl: rtl)
-    case 4:
+"
+           (if has-sv "    let gap = CGFloat(vn.style.gapQ4) / 16.0\n" "")
+           (if has-cont "    let rtl = ((vn.style.layoutFlags >> 5) & 1) != 0\n" "")
+           (if need-disp "    let ve = store.snapshot.viewEpoch; let ce = store.snapshot.codeEpoch\n" "")
+           (if need-me "    let me = store.snapshot.mountEpoch\n" "")
+           (if need-disp
+             "    let binc = rowInstanceId.flatMap { store.rowBindingIncarnation(rowInstanceId: $0, wireId: wireId) }\n      ?? store.baseBindingIncarnation(wireId: wireId) ?? rowBindInc\n"
+             "")
+           (if (and has-slide has-cont)
+             (cat "    let navTrans = Self.i32Prop(vn, 21)\n"
+                  "    if allowPaneSlide && vn.kind <= 3 && (navTrans == 1 || navTrans == 2) && vn.children.count == 1,\n"
+                  "       case .vnodeVal(let onlyKid) = vn.children[0] {\n"
+                  "      " app-name "SlidePaneHost(trans: navTrans, durMs: Self.i32Prop(vn, 27), curve: Self.optI32Prop(vn, 28) ?? 1,\n"
+                  "        rtl: rtl, paneKey: onlyKid.key) {\n"
+                  "        renderContainerKind(vn: vn, wireKids: wireKids, rowInstanceId: rowInstanceId, rowBindInc: rowBindInc,\n"
+                  "                            tightW: tightW, tightH: tightH, rtl: rtl)\n      }\n    } else {\n")
+             "")
+           "    switch vn.kind {\n"
+           (if has-cont
+             "    case 0, 1, 2, 3:\n      renderContainerKind(vn: vn, wireKids: wireKids, rowInstanceId: rowInstanceId, rowBindInc: rowBindInc,\n                          tightW: tightW, tightH: tightH, rtl: rtl)\n"
+             "")
+           (if has-txt
+             "    case 4:
       let ml = Self.i32Prop(vn, 14)
       Text(Self.strProp(vn, 100))
         .font(.system(size: CGFloat(Self.i32Prop(vn, 3)) / 16.0, weight: Self.fontWeight(Self.i32Prop(vn, 4))))
         .foregroundStyle(Self.rgbaColor(Self.i32Prop(vn, 2)))
         .multilineTextAlignment(Self.textAlign(Self.i32Prop(vn, 15)))
-        .lineLimit(ml > 0 ? Swift.Int(ml) : nil)
-    case 5:
+        .lineLimit(ml > 0 ? Swift.Int(ml) : nil)\n"
+             "")
+           (if has-btn
+             "    case 5:
       let btnEnabled = Self.i32Prop(vn, 11) != 0
       let btnW = Self.fontWeight(Self.i32Prop(vn, 4))
       let customBtn = (Self.handlerOf(vn, 17) != nil || Self.handlerOf(vn, 3) != nil)
@@ -1156,12 +1057,22 @@ extension " app-name "RootView {
             .foregroundStyle(Self.rgbaColor(Self.i32Prop(vn, 2)))
         }
         .disabled(!btnEnabled)
-      }
-"))
+      }\n"
+             ""))))
 
-  ;; Emit declarative SwiftUI View switch part 2 (kinds 6..12) for Phase 0 size hygiene.
-  (def- swift-ui-views-b2 ((app-name str)) -> str
-    (cat "    case 6:
+  ;; Emit declarative SwiftUI View switch part 2 (reachable kinds 6..12) tailored to MirFeatures mf.
+  (def- swift-ui-views-b2 ((app-name str) (mf nc/MirFeatures)) -> str
+    (let* ((has-tf (nc/mf-has-vnode? mf 6))
+           (has-img (nc/mf-has-vnode? mf 7))
+           (has-sv (nc/mf-has-vnode? mf 8))
+           (has-ll (nc/mf-has-vnode? mf 9))
+           (has-tog (nc/mf-has-vnode? mf 10))
+           (has-sp (nc/mf-has-vnode? mf 11))
+           (has-nat (nc/mf-has-vnode? mf 12))
+           (has-cont (or (nc/mf-has-overlay? mf) (nc/mf-has-vnode? mf 1) (nc/mf-has-vnode? mf 2)))
+           (has-slide (and (nc/mf-has-slide-pane? mf) has-cont)))
+      (cat (if has-tf
+             (cat "    case 6:
       let tfEnabled = Self.i32Prop(vn, 11) != 0
       let inputType = Self.i32Prop(vn, 30)
       let retKey = Self.i32Prop(vn, 31)
@@ -1177,8 +1088,10 @@ extension " app-name "RootView {
           }
         }
       )
-      " app-name "TextFieldView(ph: ph, bind: bind, inputType: inputType, retKey: retKey, enabled: tfEnabled, focusProp: focusProp)
-    case 7:
+      " app-name "TextFieldView(ph: ph, bind: bind, inputType: inputType, retKey: retKey, enabled: tfEnabled, focusProp: focusProp)\n")
+             "")
+           (if has-img
+             (cat "    case 7:
       let uri = Self.strProp(vn, 106)
       let assetProp = Self.strProp(vn, 102)
       let fitMode = Self.i32Prop(vn, 18)
@@ -1190,15 +1103,21 @@ extension " app-name "RootView {
       } else if uri.hasPrefix(\"https://\") && " app-name "Runtime.validImageUri(uri) {
         " app-name "RemoteImageView(loader: imageLoader, uri: uri, fitMode: fitMode, constrainCrop: constrainCrop, mountEpoch: me)
       } else if " app-name "Runtime.validImageUri(uri) { Color.gray.opacity(0.15) }
-      else { Color.clear }
-    case 8:
+      else { Color.clear }\n")
+             "")
+           (if has-sv
+             "    case 8:
       renderScrollView(vn: vn, wireId: wireId, jumpSeq: jumpSeq, scrollY: scrollY, maxScroll: maxScroll, gap: gap,
                        wireKids: wireKids, ve: ve, me: me, ce: ce,
-                       rowInstanceId: rowInstanceId, rowBindInc: rowBindInc, binc: binc)
-    case 9:
+                       rowInstanceId: rowInstanceId, rowBindInc: rowBindInc, binc: binc)\n"
+             "")
+           (if has-ll
+             "    case 9:
       renderLazyList(vn: vn, wireId: wireId, scrollGen: scrollGen, jumpSeq: jumpSeq, scrollY: scrollY, maxScroll: maxScroll,
-                     rowWires: rowWires, ve: ve, me: me, ce: ce, binc: binc)
-    case 10:
+                     rowWires: rowWires, ve: ve, me: me, ce: ce, binc: binc)\n"
+             "")
+           (if has-tog
+             "    case 10:
       let tgEnabled = Self.i32Prop(vn, 11) != 0
       Toggle(Self.strProp(vn, 100), isOn: Binding(
         get: { Self.i32Prop(vn, 10) != 0 },
@@ -1212,25 +1131,25 @@ extension " app-name "RootView {
           }
         }
       ))
-      .disabled(!tgEnabled)
-    case 11: Spacer()
-    case 12:
+      .disabled(!tgEnabled)\n"
+             "")
+           (if has-sp "    case 11: Spacer()\n" "")
+           (if has-nat
+             "    case 12:
       let nkind = Self.strProp(vn, 108); let ncfg = Self.strProp(vn, 109)
       nativeSlot.makeNativeView(kind: nkind, config: ncfg, wireId: wireId) { code, payload in
         if let hid = Self.handlerOf(vn, 18) {
           store.dispatchNativeEvent(wireId: wireId, handlerId: hid, code: code, payload: payload, viewEpoch: ve,
                                     expectedRev: nil, expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me)
         }
-      }
-    default: EmptyView()
-    }
-    }
-  }
-}
-"))
+      }\n"
+             "")
+           "    default: EmptyView()\n    }\n"
+           (if has-slide "    }\n" "")
+           "  }\n}\n")))
 
-  ;; Emit SwiftUI FlexItemKey and OverlayLayout (AM_VIEW_BOX / ZSTACK).
-  (def- swift-ui-overlay-layout ((app-name str)) -> str
+  ;; Emit SwiftUI FlexItemKey layout value metadata shared by Overlay/Flex/Flow layouts.
+  (def- swift-ui-flex-item-key ((app-name str)) -> str
     (cat "
 fileprivate struct " app-name "FlexItemMeta {
   let kind: Swift.UInt8
@@ -1240,7 +1159,11 @@ fileprivate struct " app-name "FlexItemMeta {
 fileprivate struct " app-name "FlexItemKey: SwiftUI.LayoutValueKey {
   static let defaultValue: " app-name "FlexItemMeta? = nil
 }
+"))
 
+  ;; Emit SwiftUI OverlayLayout (AM_VIEW_BOX / ZSTACK).
+  (def- swift-ui-overlay-layout ((app-name str)) -> str
+    (cat "
 fileprivate struct " app-name "OverlayLayout: SwiftUI.Layout {
   let alignItems: Swift.UInt8
   let tightW: Swift.Bool
@@ -1707,8 +1630,8 @@ fileprivate struct " app-name "FlowLayout: SwiftUI.Layout {
 }
 "))
 
-  ;; Emit SwiftUI ScrollMountModifier and ScrollView renderer.
-  (def- swift-ui-views-lazy ((app-name str)) -> str
+  ;; Emit SwiftUI ScrollMountModifier shared by ScrollView and LazyList.
+  (def- swift-ui-scroll-mount-mod ((app-name str)) -> str
     (cat "
 fileprivate struct " app-name "ScrollMountModifier: ViewModifier {
   let store: " app-name "Store
@@ -1769,7 +1692,11 @@ fileprivate struct " app-name "ScrollMountModifier: ViewModifier {
       }
   }
 }
+"))
 
+  ;; Emit SwiftUI ScrollView renderer (with optional .refreshable when AM_EV_REFRESH is reachable).
+  (def- swift-ui-views-lazy ((app-name str) (has-ref bool)) -> str
+    (cat "
 extension " app-name "RootView {
   @ViewBuilder
   fileprivate func renderScrollView(vn: " app-name "Runtime.AlienVNode, wireId: Swift.UInt32,
@@ -1832,13 +1759,14 @@ extension " app-name "RootView {
         onUnmount: { g in store.cancelScrollViewJump(wireId: wireId, mountGen: g) }))
     }
     .id(hKey)
-    .refreshable { if let hid = Self.handlerOf(vn, 12) { store.dispatchRefresh(wireId: wireId, handlerId: hid, viewEpoch: ve, expectedRev: nil, expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me) } }
-  }
-}
-"))
+"
+         (if has-ref
+           "    .refreshable { if let hid = Self.handlerOf(vn, 12) { store.dispatchRefresh(wireId: wireId, handlerId: hid, viewEpoch: ve, expectedRev: nil, expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me) } }\n"
+           "")
+         "  }\n}\n"))
 
-  ;; Emit SwiftUI LazyList renderer, host-scoped LazyRowCell, and default-slot initializer.
-  (def- swift-ui-views-lazy-b ((app-name str)) -> str
+  ;; Emit SwiftUI LazyList renderer and host-scoped LazyRowCell.
+  (def- swift-ui-views-lazy-b ((app-name str) (has-ref bool)) -> str
     (cat "
 extension " app-name "RootView {
   @ViewBuilder
@@ -1903,8 +1831,11 @@ extension " app-name "RootView {
         onUnmount: { g in store.cancelLazyJump(listId: vn.listId, mountGen: g) }))
     }
     .id(hKey)
-    .refreshable { if let hid = Self.handlerOf(vn, 12) { store.dispatchRefresh(wireId: wireId, handlerId: hid, viewEpoch: ve, expectedRev: nil, expectedCodeEpoch: ce, expectedBindInc: binc, expectedMountEpoch: me) } }
-  }
+"
+         (if has-ref
+           "    .refreshable { if let hid = Self.handlerOf(vn, 12) { store.dispatchRefresh(wireId: wireId, handlerId: hid, viewEpoch: ve, expectedRev: nil, expectedCodeEpoch: ce, expectedBindInc: binc, expectedMountEpoch: me) } }\n"
+           "")
+         "  }
 }
 
 fileprivate final class " app-name "RowTokenBox {
@@ -1943,36 +1874,62 @@ fileprivate struct " app-name "LazyRowCell: View {
     }
   }
 }
+"))
 
+  ;; Emit default-slot RootView convenience initializer and close #if canImport(SwiftUI).
+  (def- swift-ui-views-default-init ((app-name str) (has-img bool)) -> str
+    (cat "
 extension " app-name "RootView where Slot == " app-name "DefaultNativeSlot {
-  public init(store: " app-name "Store, imageLoader: " app-name "ImageLoader = " app-name "ImageLoader()) {
-    self.store = store; self.nativeSlot = " app-name "DefaultNativeSlot(); self.imageLoader = imageLoader
+  public init(store: " app-name "Store"
+         (if has-img (cat ", imageLoader: " app-name "ImageLoader = " app-name "ImageLoader()") "")
+         ") {
+    self.store = store; self.nativeSlot = " app-name "DefaultNativeSlot()"
+         (if has-img "; self.imageLoader = imageLoader" "")
+         "
   }
 }
 #endif
 "))
 
+  ;; Emit SwiftUI declarative view renderers, gestures, and layout helpers tailored to MirFeatures mf.
+  (def emit-swift-views-for ((app-name str) (mf nc/MirFeatures)) -> str
+    (let* ((has-tf (nc/mf-has-vnode? mf 6))
+           (has-img (nc/mf-has-vnode? mf 7))
+           (has-sv (nc/mf-has-vnode? mf 8))
+           (has-ll (nc/mf-has-vnode? mf 9))
+           (has-pres (nc/mirfeatures-has-present mf))
+           (has-gest (nc/mf-has-gestures? mf))
+           (has-ovr (nc/mf-has-overlay? mf))
+           (has-flex (nc/mf-has-flex? mf))
+           (has-flow (nc/mf-has-flow? mf))
+           (has-ref (nc/mf-has-event? mf 12))
+           (need-scroll-mod (or has-sv has-ll)))
+      (bytes-concat
+       (list (swift-ui-views-anchor app-name)
+             (swift-ui-route-key app-name)
+             (if has-img (swift-ui-remote-image app-name) "")
+             (if has-tf (swift-ui-form-views app-name) "")
+             (if has-pres (swift-ui-nav-tracker app-name) "")
+             (swift-ui-views app-name mf)
+             (swift-ui-views-helpers app-name)
+             (if has-img (swift-ui-views-render app-name) "")
+             (if has-gest (swift-ui-gesture-mod app-name) "")
+             (if has-gest (swift-ui-gesture-mod-b app-name) "")
+             (swift-ui-views-gestures app-name (nc/mf-has-a11y? mf) has-gest)
+             (swift-ui-views-vnode app-name mf)
+             (swift-ui-views-b app-name mf)
+             (swift-ui-views-b2 app-name mf)
+             (if (or has-ovr has-flex) (swift-ui-flex-item-key app-name) "")
+             (if has-ovr (swift-ui-overlay-layout app-name) "")
+             (if has-flex (swift-ui-flex-layout-a app-name) "")
+             (if has-flex (swift-ui-flex-layout-b app-name) "")
+             (if has-flow (swift-ui-flow-layout-a app-name) "")
+             (if has-flow (swift-ui-flow-layout-b app-name) "")
+             (if need-scroll-mod (swift-ui-scroll-mount-mod app-name) "")
+             (if has-sv (swift-ui-views-lazy app-name has-ref) "")
+             (if has-ll (swift-ui-views-lazy-b app-name has-ref) "")
+             (swift-ui-views-default-init app-name has-img)))))
+
   ;; Emit all SwiftUI declarative view renderers, gestures, and layout helpers for app-name.
   (def emit-swift-views ((app-name str)) -> str
-    (bytes-concat
-     (list (swift-ui-views-anchor app-name)
-           (swift-ui-image-policy app-name)
-           (swift-ui-image-loader app-name)
-           (swift-ui-form-views app-name)
-           (swift-ui-nav-tracker app-name)
-           (swift-ui-views app-name)
-           (swift-ui-views-helpers app-name)
-           (swift-ui-views-render app-name)
-           (swift-ui-gesture-mod app-name)
-           (swift-ui-gesture-mod-b app-name)
-           (swift-ui-views-gestures app-name)
-           (swift-ui-views-vnode app-name)
-           (swift-ui-views-b app-name)
-           (swift-ui-views-b2 app-name)
-           (swift-ui-overlay-layout app-name)
-           (swift-ui-flex-layout-a app-name)
-           (swift-ui-flex-layout-b app-name)
-           (swift-ui-flow-layout-a app-name)
-           (swift-ui-flow-layout-b app-name)
-           (swift-ui-views-lazy app-name)
-           (swift-ui-views-lazy-b app-name)))))
+    (emit-swift-views-for app-name (nc/mf-all-features))))

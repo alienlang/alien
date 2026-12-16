@@ -1451,9 +1451,14 @@
        "                       (v-node 5 18 (vec (make-prop 100 \"Dis\")) (vec (make-bind 2 5)) nil (default-style) nil)\n"
        "                       (v-node 5 19 (vec (make-prop 100 \"Sib\")) (vec (make-bind 2 6)) nil (default-style) nil))\n"
        "                  (default-style) nil)))\n"
-       "      (if (= (State-push s) 1)\n"
-       "        (view-tree root (make-present 1 1 \"Detail\" (v-node 5 20 (vec (make-prop 100 \"Sc\")) (vec (make-bind 2 9)) nil (default-style) nil)))\n"
-       "        root))))\n"
+       "      (if (= (State-tap s) -999)\n"
+       "        (v-node 3 99 (vec (make-prop 1 -1) (make-prop 8 200) (make-prop 21 2) (make-prop 103 \"a11y\")) nil\n"
+       "          (vec (v-node 7 98 (vec (make-prop 102 \"img\")) nil nil (default-style) nil)\n"
+       "               (v-node 2 97 nil nil nil (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 (pack-layout-flags 1 0 0)) nil))\n"
+       "          (default-style) nil)\n"
+       "        (if (= (State-push s) 1)\n"
+       "          (view-tree root (make-present 1 1 \"Detail\" (v-node 5 20 (vec (make-prop 100 \"Sc\")) (vec (make-bind 2 9)) nil (default-style) nil)))\n"
+       "          root)))))\n"
        "(def render-row ((s State) (lid i64) (idx i64)) -> VNode (v-node 4 (+ 100 idx) (vec (make-prop 100 \"r\")) nil nil (default-style) nil))\n"))
 
 ;; Find the first byte index of non-empty needle in hay, or -1 if absent.
@@ -2323,6 +2328,330 @@
          (_ (check-huge-strpool work-dir swiftc kotlinc java-bin jar-bin)))
     0))
 
+;; Extract a Linux-compilable Swift Store shim (with Observation stub) from generated Swift UI source.
+(def- extract-swift-store-shim ((sw-src str) (app-name str)) -> str
+  (let* ((cut1 (str-find-idx sw-src "#if canImport(SwiftUI)" 0))
+         (cut2 (str-find-idx sw-src (cat "@MainActor\npublic final class " app-name "Store") 0))
+         (cut3-so (str-find-idx sw-src (cat "fileprivate struct " app-name "ScrollOffsetKey") 0))
+         (cut3-ha (str-find-idx sw-src (cat "#if canImport(UIKit)\nfileprivate struct " app-name "HostWindowAnchor") 0))
+         (cut3 (if (> cut3-so 0) cut3-so cut3-ha))
+         (_ (need (and (> cut1 0) (> cut2 cut1) (> cut3 cut2)) (cat "swift store shim bounds for " app-name))))
+    (cat (sub sw-src 0 cut1)
+         "\n#if canImport(Foundation)\nimport Foundation\n#endif\n"
+         "public enum Observation {\n"
+         "  public protocol Observable {}\n"
+         "  public final class ObservationRegistrar: @unchecked Sendable {\n"
+         "    public init() {}\n"
+         "    public func access<S, M>(_ s: S, keyPath: KeyPath<S, M>) {}\n"
+         "    public func withMutation<S, M, T>(of s: S, keyPath: KeyPath<S, M>, _ b: () throws -> T) rethrows -> T { try b() }\n"
+         "  }\n}\n"
+         "public struct " app-name "EffectReceipt: Swift.Sendable, Swift.Hashable {\n"
+         "  public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64\n"
+         "  public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8\n}\n"
+         (sub sw-src cut2 cut3) "\n")))
+
+;; Write all emitted KotlinFiles except skip-name and return their output paths.
+(def- write-kt-except ((dir str) (fs (list kt/KotlinFile)) (skip-name str)) -> (list str) (!fs)
+  (if (null fs) nil
+    (let* ((f (car fs))
+           (p (kt/kotlinfile-path f))
+           (rest (write-kt-except dir (cdr fs) skip-name)))
+      (if (equal p skip-name) rest
+        (let* ((full (cat dir "/" p))
+               (_ (write-file full (kt/kotlinfile-content f))))
+          (cons full rest))))))
+
+;; Build "(a0 (hN s)) (a1 (hN s)) ..." bindings for the memoized call-chain probe.
+(def- mk-chain-binds ((i i64) (n i64) (callee i64)) -> str
+  (if (>= i n) ""
+    (cat (if (= i 0) "" " ") "(a" (str i) " (h" (str callee) " s))"
+         (mk-chain-binds (+ i 1) n callee))))
+
+;; Build "a0 a1 ..." child references for the memoized call-chain probe.
+(def- mk-chain-kids ((i i64) (n i64)) -> str
+  (if (>= i n) ""
+    (cat (if (= i 0) "" " ") "a" (str i) (mk-chain-kids (+ i 1) n))))
+
+;; Build a lv..1 helper chain where each level binds k calls to the next level.
+(def- mk-chain-fns ((lv i64) (k i64)) -> str
+  (if (<= lv 0) ""
+    (cat "(def h" (str lv) " ((s State)) (let* (" (mk-chain-binds 0 k (+ lv 1))
+         ") (v-vstack " (str lv) " (default-style) (vec " (mk-chain-kids 0 k) "))))\n"
+         (mk-chain-fns (- lv 1) k))))
+
+;; Verify memoized presentation analysis stays linear on a 7-level x 32-call let* chain.
+(def- check-mf-chain-memo () -> i64 (!io)
+  (let* ((src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                   "(def h7 ((s State)) (v-text 1 (default-style) \"x\"))\n"
+                   (mk-chain-fns 6 32)
+                   "(def view ((s State)) (h1 s))\n"))
+         (ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "MemoChain" "com.shake.mc" t nil 2 63))) "MemoChainUi.kt"))
+         (_ (need (not (str-contains? ui "ModalBottomSheet(")) "mf chain memo: no false presentation"))
+         (_ (need (str-contains? ui "MemoChainFlexBox(") "mf chain memo: retains VStack FlexBox")))
+    0))
+
+;; Verify Swift 6 M2 fail-closed custom-hook validation across init, event, migrate, and renderRow.
+(def- check-swift-m2-hook-rejection ((d str) (m2-src str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sw (sw/swift-ok-src (sw/aot-compile-swift-src m2-src (nc/make-swiftemitopts "M2Sw" t nil 2 63))))
+         (drv (cat (extract-swift-store-shim sw "M2Sw")
+                   "\nfinal class M2Flag: @unchecked Sendable { var fv = false; var fr = false }\n"
+                   "@main struct M2SwMain {\n  @MainActor static func main() {\n"
+                   "    let base = M2SwKernel.defaultHooks()\n"
+                   "    let mkSp: @Sendable () -> M2SwRuntime.AlienVal = { .vnodeVal(M2SwRuntime.AlienVNode(kind: 11, key: 1, style: M2SwRuntime.AmLayoutStyle(), props: [], binds: [], children: [], fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0)) }\n"
+                   "    let badInit = M2SwRuntime.KernelHooks(profile: base.profile, policyMask: base.policyMask, moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool, hasMigrate: false, hasRenderRow: true, fnInit: base.fnInit, fnUpdate: base.fnUpdate, fnView: { _, _ in mkSp() }, fnMigrate: nil, fnRenderRow: base.fnRenderRow)\n"
+                   "    let s0 = M2SwStore(hooks: badInit)\n"
+                   "    precondition(s0.snapshot.revision == 0 && s0.snapshot.mainRoot == nil)\n"
+                   "    let badPres = M2SwRuntime.KernelHooks(profile: base.profile, policyMask: base.policyMask, moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool, hasMigrate: false, hasRenderRow: true, fnInit: base.fnInit, fnUpdate: base.fnUpdate, fnView: { ctx, st in\n"
+                   "      let r = try base.fnView(ctx, st)\n"
+                   "      let sr: M2SwRuntime.AlienVal = .vnodeVal(M2SwRuntime.AlienVNode(kind: 4, key: 99, style: M2SwRuntime.AmLayoutStyle(), props: [], binds: [], children: [], fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0))\n"
+                   "      let p = try M2SwRuntime.mkVec(ctx, [.intVal(1), .intVal(2), try M2SwRuntime.mkStr(ctx, Array(\"S\".utf8)), sr])\n"
+                   "      return try M2SwRuntime.mkVec(ctx, [r, p])\n"
+                   "    }, fnMigrate: nil, fnRenderRow: base.fnRenderRow)\n"
+                   "    let sP = M2SwStore(hooks: badPres)\n"
+                   "    precondition(sP.snapshot.revision == 0 && sP.snapshot.screens.isEmpty)\n"
+                   "    let fl = M2Flag()\n"
+                   "    let dyn = M2SwRuntime.KernelHooks(profile: base.profile, policyMask: base.policyMask, moduleCapMask: base.moduleCapMask, schemaDesc: base.schemaDesc, schemaHash: base.schemaHash, strPool: base.strPool, hasMigrate: false, hasRenderRow: true, fnInit: base.fnInit, fnUpdate: base.fnUpdate,\n"
+                   "      fnView: { ctx, st in fl.fv ? mkSp() : try base.fnView(ctx, st) }, fnMigrate: nil,\n"
+                   "      fnRenderRow: { ctx, st, lid, ri in fl.fr ? mkSp() : try base.fnRenderRow!(ctx, st, lid, ri) })\n"
+                   "    let s = M2SwStore(hooks: dyn)\n"
+                   "    precondition(s.snapshot.revision == 1 && s.snapshot.mainRoot != nil)\n"
+                   "    let amst0 = s.snapshot.stateAmst\n"
+                   "    let btnW = s.snapshot.mainRoot!.children[0].wireId\n"
+                   "    fl.fv = true\n"
+                   "    s.dispatchTap(wireId: btnW, handlerId: 1)\n"
+                   "    precondition(s.snapshot.revision == 1 && s.snapshot.stateAmst == amst0)\n"
+                   "    precondition(s.migrateFromSnapshot(amst0) == M2SwRuntime.AmStatus.errInvalid && s.snapshot.revision == 1)\n"
+                   "    fl.fv = false; fl.fr = true\n"
+                   "    precondition(s.renderRow(listId: 1, rowIndex: 0) == nil)\n"
+                   "    fl.fr = false\n"
+                   "    precondition(s.renderRow(listId: 1, rowIndex: 0)?.kind == 4)\n"
+                   "    s.dispatchTap(wireId: btnW, handlerId: 1)\n"
+                   "    precondition(s.snapshot.revision == 2 && s.snapshot.stateAmst != amst0)\n"
+                   "  }\n}\n"))
+         (_ (write-file (cat d "/m2_sw.swift") drv))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/m2_sw.swift") "-o" (cat d "/m2_sw_bin")) "swiftc M2 all-paths custom-hook rejection"))
+         (_ (run-ok (list (cat d "/m2_sw_bin")) "run M2 all-paths custom-hook rejection")))
+    0))
+
+;; Verify Kotlin JVM M2 fail-closed custom-hook validation across init, event, migrate, reset, and renderRow.
+(def- check-kotlin-m2-hook-rejection ((d str) (m2-src str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((kd (cat d "/kt_m2"))
+         (_ (run-ok (list "mkdir" "-p" (cat kd "/src")) "mkdir kt_m2"))
+         (kt-fs (kt/kotlin-ok-files (kt/aot-compile-kotlin-src m2-src (nc/make-kotlinemitopts "M2Kt" "com.shake.m2kt" t nil 2 63))))
+         (ui-src (find-kt-content kt-fs "M2KtUi.kt"))
+         (sh-a (str-find-idx ui-src "public data class M2KtEffectReceipt" 0))
+         (sh-b (str-find-idx ui-src "public typealias M2KtNativeViewSlot" 0))
+         (sh-c (str-find-idx ui-src "public class M2KtStateHolder(" 0))
+         (sh-d (str-find-idx ui-src "public class M2KtViewModel" 0))
+         (_ (need (and (> sh-a 0) (> sh-b sh-a) (> sh-c sh-b) (> sh-d sh-c)) "kt m2 shim bounds"))
+         (shim (cat "package com.shake.m2kt\n"
+                    "import java.util.LinkedHashMap\n"
+                    "import java.util.concurrent.atomic.AtomicLong\n"
+                    "public interface StateFlow<out T> { val value: T }\n"
+                    "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>\n"
+                    "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this\n"
+                    (sub ui-src sh-a sh-b) "\n"
+                    (sub ui-src sh-c sh-d) "\n"))
+         (_ (write-file (cat kd "/src/M2KtStateHolderShim.kt") shim))
+         (non-ui (write-kt-except (cat kd "/src") kt-fs "M2KtUi.kt"))
+         (drv (cat "package com.shake.m2kt\n"
+                   "fun main() {\n"
+                   "  val base = M2KtKernel.callbacks()\n"
+                   "  fun mkSp(): M2KtRuntime.AlienVal = M2KtRuntime.AlienVal.VNodeVal(M2KtRuntime.AlienVNode(11, 1L, M2KtRuntime.AmLayoutStyle(), emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                   "  val badSpacerCb = M2KtRuntime.KernelCallbacks(base.capMask, base.schemaDesc, base.schemaHash, base.strPool, base.entryInit, base.entryUpdate, { _, _ -> mkSp() }, null, base.entryRenderRow)\n"
+                   "  M2KtStateHolder(cb = badSpacerCb).use { bad ->\n"
+                   "    check(bad.snapshot.value.revision == 0L && bad.snapshot.value.lastError == M2KtRuntime.AmStatus.ERR_INVALID && bad.snapshot.value.tree.mainRoot == null)\n"
+                   "  }\n"
+                   "  val badPresCb = M2KtRuntime.KernelCallbacks(base.capMask, base.schemaDesc, base.schemaHash, base.strPool, base.entryInit, base.entryUpdate,\n"
+                   "    { ctx, st -> val r = base.entryView(ctx, st)\n"
+                   "      val sr = M2KtRuntime.AlienVal.VNodeVal(M2KtRuntime.AlienVNode(4, 99L, M2KtRuntime.AmLayoutStyle(), emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                   "      val p = M2KtRuntime.mkVec(ctx, arrayOf(M2KtRuntime.AlienVal.IntVal(1L), M2KtRuntime.AlienVal.IntVal(2L), M2KtRuntime.mkStr(ctx, \"S\".toByteArray(), false), sr))\n"
+                   "      M2KtRuntime.mkVec(ctx, arrayOf(r, p)) }, null, base.entryRenderRow)\n"
+                   "  M2KtStateHolder(cb = badPresCb).use { badP ->\n"
+                   "    check(badP.snapshot.value.revision == 0L && badP.snapshot.value.lastError == M2KtRuntime.AmStatus.ERR_INVALID && badP.snapshot.value.tree.screens.isEmpty())\n"
+                   "  }\n"
+                   "  var fv = false; var fr = false\n"
+                   "  val dynCb = M2KtRuntime.KernelCallbacks(base.capMask, base.schemaDesc, base.schemaHash, base.strPool, base.entryInit, base.entryUpdate,\n"
+                   "    { ctx, st -> if (fv) mkSp() else base.entryView(ctx, st) }, null,\n"
+                   "    { ctx, st, lid, ri -> if (fr) mkSp() else base.entryRenderRow!!.invoke(ctx, st, lid, ri) })\n"
+                   "  M2KtStateHolder(cb = dynCb).use { h ->\n"
+                   "    val s0 = h.snapshot.value\n"
+                   "    check(s0.revision == 1L && s0.lastError == null && s0.tree.mainRoot != null)\n"
+                   "    val mr = s0.tree.mainRoot!!\n"
+                   "    val mp = h.nodeIdentKey(\"M\", mr)\n"
+                   "    val btnM = h.lookupMountId(h.nodeIdentKey(mp, (mr.children[0] as M2KtRuntime.AlienVal.VNodeVal).n), null)\n"
+                   "    val btnI = h.lookupBindInc(btnM, 2, 1L, null)\n"
+                   "    val amst0 = s0.stateAmst\n"
+                   "    fv = true\n"
+                   "    check(h.dispatchUI(2, btnM, 1L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = btnI, expectedMountEpoch = s0.mountEpoch) == M2KtRuntime.AmStatus.ERR_INVALID)\n"
+                   "    check(h.snapshot.value.revision == 1L)\n"
+                   "    check(h.migrateFromSnapshot(amst0) == M2KtRuntime.AmStatus.ERR_INVALID && h.snapshot.value.revision == 1L)\n"
+                   "    check(h.resetStore() == M2KtRuntime.AmStatus.ERR_INVALID && h.snapshot.value.revision == 1L)\n"
+                   "    fv = false; fr = true\n"
+                   "    val badRow = h.renderRow(1L, 0L, 1L)\n"
+                   "    check(badRow.first == M2KtRuntime.AmStatus.ERR_INVALID && badRow.second == null)\n"
+                   "    fr = false\n"
+                   "    val goodRow = h.renderRow(1L, 0L, 1L)\n"
+                   "    check(goodRow.first == 0 && goodRow.second?.kind == 4)\n"
+                   "    check(h.dispatchUI(2, btnM, 1L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = btnI, expectedMountEpoch = s0.mountEpoch) == 0)\n"
+                   "    check(h.snapshot.value.revision == 2L && h.snapshot.value.lastError == null)\n"
+                   "  }\n"
+                   "}\n"))
+         (_ (write-file (cat kd "/src/M2KtM2Main.kt") drv))
+         (srcs (append (list (cat kd "/src/M2KtStateHolderShim.kt") (cat kd "/src/M2KtM2Main.kt")) non-ui))
+         (jar (cat kd "/m2kt_m2.jar"))
+         (_ (run-ok (append (list kotlinc "-include-runtime" "-d" jar) srcs) "kotlinc M2 all-paths custom-hook rejection"))
+         (_ (run-ok (list java-bin "-jar" jar) "run kotlinc M2 all-paths custom-hook rejection")))
+    0))
+
+;; Verify lexical-shadowing, parallel-let, dynamic, and ScrollView-only MirFeatures soundness probes.
+(def- check-shaking-soundness-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dyn-src (cat "(struct State (x i64))\n"
+                       "(def init () -> State (make-State 0))\n"
+                       "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                       "(def mk-node ((pr (list (pair i64 str))) (bd (list (pair i64 i64))) (st (vec i64))) -> VNode\n"
+                       "  (v-node 2 1 pr bd nil st nil))\n"
+                       "(def mk-view ((s State)) (view-tree (mk-node nil nil (default-style)) (make-present 2 1 \"Sh\" (v-text 2 (default-style) \"hi\"))))\n"
+                       "(def view ((s State)) (mk-view s))\n"))
+         (dyn-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src dyn-src (nc/make-kotlinemitopts "DynApp" "com.shake.dyn" t nil 2 63))) "DynAppUi.kt"))
+         (_ (need (str-contains? dyn-ui "DynAppAttachGestures(") "soundness: dynamic binds retains AttachGestures"))
+         (_ (need (str-contains? dyn-ui "DynAppFlowBox(") "soundness: dynamic style retains FlowBox"))
+         (_ (need (str-contains? dyn-ui "DynAppSlidePaneHost(") "soundness: dynamic props retains SlidePaneHost"))
+         (_ (need (str-contains? dyn-ui "ModalBottomSheet(") "soundness: helper view-tree retains ModalBottomSheet"))
+         (_ (need (str-contains? dyn-ui ".graphicsLayer(") "soundness: dynamic props retains graphicsLayer"))
+         ;; Lexical shadowing & parallel-let rebinding probes (H2 regression)
+         (sh-bind-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                           "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                           "(def view ((s State)) (let* ((bs (vec (make-bind 17 7))) (saved bs) (bs nil))\n"
+                           "  (v-node 5 1 (vec (make-prop 100 \"Go\")) saved nil (default-style) nil)))\n"))
+         (sh-bind-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src sh-bind-src (nc/make-kotlinemitopts "ShBind" "com.shake.sb" t nil 2 63))) "ShBindUi.kt"))
+         (sh-bind-sw (sw/swift-ok-src (sw/aot-compile-swift-src sh-bind-src (nc/make-swiftemitopts "ShBind" t nil 2 63))))
+         (_ (need (str-contains? sh-bind-ui "ShBindAttachGestures(") "shadow bind retains kt AttachGestures"))
+         (_ (need (str-contains? sh-bind-ui "ShBindRenderDoubleTapButton(") "shadow bind retains kt DoubleTapButton"))
+         (_ (need (str-contains? sh-bind-sw "ShBindGestureModifier") "shadow bind retains sw GestureModifier"))
+         (par-let-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                           "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                           "(def view ((s State)) (let ((bs (vec (make-bind 2 9))))\n"
+                           "  (let ((saved bs) (bs nil)) (v-node 0 1 nil saved nil (default-style) nil))))\n"))
+         (par-let-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src par-let-src (nc/make-kotlinemitopts "ParLet" "com.shake.pl" t nil 2 63))) "ParLetUi.kt"))
+         (_ (need (str-contains? par-let-ui "ParLetAttachGestures(") "parallel-let swap retains AttachGestures"))
+         (sh-pf-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                         "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                         "(def view ((s State)) (let* ((ps (vec (make-prop 1 -1) (make-prop 8 128) (make-prop 21 1) (make-prop 103 \"L\")))\n"
+                         "  (sp ps) (ps nil)\n"
+                         "  (st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 1))\n"
+                         "  (ss st) (st (default-style)))\n"
+                         "  (v-node 2 1 sp nil nil ss nil)))\n"))
+         (sh-pf-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src sh-pf-src (nc/make-kotlinemitopts "ShPf" "com.shake.spf" t nil 2 63))) "ShPfUi.kt"))
+         (_ (need (str-contains? sh-pf-ui "ShPfFlowBox(") "shadow style retains FlowBox"))
+         (_ (need (str-contains? sh-pf-ui "ShPfSlidePaneHost(") "shadow prop retains SlidePaneHost"))
+         (_ (need (str-contains? sh-pf-ui ".graphicsLayer(") "shadow prop retains graphicsLayer"))
+         (sh-pr-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                         "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                         "(def view ((s State)) (let* ((p (view-tree (v-text 1 (default-style) \"a\") (make-present 1 2 \"Sh\" (v-text 2 (default-style) \"b\"))))\n"
+                         "  (saved p) (p (v-text 3 (default-style) \"c\"))) saved))\n"))
+         (sh-pr-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src sh-pr-src (nc/make-kotlinemitopts "ShPr" "com.shake.spr" t nil 2 63))) "ShPrUi.kt"))
+         (_ (need (str-contains? sh-pr-ui "ModalBottomSheet(") "shadow present retains ModalBottomSheet"))
+         ;; ScrollView-without-LazyList H1 + L2 SlidePaneHost narrowing + live swiftc Store check
+         (sv-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                      "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                      "(def view ((s State)) (v-node 8 1 (vec (make-prop 21 1)) nil nil (default-style) nil))\n"))
+         (sv-ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src sv-src (nc/make-kotlinemitopts "SvOnly" "com.shake.sv" t nil 2 63))) "SvOnlyUi.kt"))
+         (sv-sw (sw/swift-ok-src (sw/aot-compile-swift-src sv-src (nc/make-swiftemitopts "SvOnly" t nil 2 63))))
+         (_ (need (not (str-contains? sv-ui "SvOnlySlidePaneHost(")) "L2: ScrollView-only omits SlidePaneHost"))
+         (_ (need (str-contains? sv-sw "func nextScrollMountGen()") "H1: ScrollView-only defines nextScrollMountGen"))
+         (_ (write-file (cat d "/sv_only.swift")
+              (cat (extract-swift-store-shim sv-sw "SvOnly")
+                   "\n@main struct SvMain {\n  @MainActor static func main() {\n"
+                   "    let s = SvOnlyStore(); let g = s.nextScrollMountGen()\n"
+                   "    precondition(g == 1 && s.snapshot.revision == 1)\n  }\n}\n")))
+         (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat d "/sv_only.swift") "-o" (cat d "/sv_only_bin")) "swiftc SvOnly nextScrollMountGen"))
+         (_ (run-ok (list (cat d "/sv_only_bin")) "run SvOnly nextScrollMountGen"))
+         ;; Memoized presentation chain + M2 fail-closed custom-hook validation across all paths on Swift 6 & Kotlin JVM
+         (_ (check-mf-chain-memo))
+         (m2-src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                      "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (+ (State-x s) 1)) nil))\n"
+                      "(def render-row ((s State) (lid i64) (idx i64)) -> VNode (v-text (+ 100 idx) (default-style) \"row\"))\n"
+                      "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-button 2 (default-style) \"Go\" 1) (v-lazy-list 3 (default-style) 1 5 640 2 4 0 0 0))))\n"))
+         (_ (check-swift-m2-hook-rejection d m2-src swiftc))
+         (_ (check-kotlin-m2-hook-rejection d m2-src kotlinc java-bin)))
+    0))
+
+;; Verify whole-program MirFeatures dead-runtime & dead-UI tree-shaking across PulseFeed, AlienPic compact, and full AlienPic.
+(def- check-dead-runtime-shaking ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d (cat work-dir "/shake_reg"))
+         (_ (run-ok (list "mkdir" "-p" d) "mkdir shake_reg"))
+         (pf-src (read-file "examples/touch/pulse_feed.aln"))
+         (ap-src (read-file "examples/touch/alienpic.aln"))
+         (apf-src (read-file "examples/alienpic/alienpic.aln"))
+         (pf-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src pf-src (nc/make-kotlinemitopts "PulseFeed" "com.shake.pf" t nil 2 63))))
+         (pf-ui (find-kt-content pf-kt "PulseFeedUi.kt"))
+         (pf-rt (find-kt-content pf-kt "PulseFeedRuntime.kt"))
+         (pf-sw (sw/swift-ok-src (sw/aot-compile-swift-src pf-src (nc/make-swiftemitopts "PulseFeed" t nil 2 63))))
+         (ap-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src ap-src (nc/make-kotlinemitopts "AlienPic" "com.shake.ap" t nil 2 63))))
+         (ap-ui (find-kt-content ap-kt "AlienPicUi.kt"))
+         (ap-sw (sw/swift-ok-src (sw/aot-compile-swift-src ap-src (nc/make-swiftemitopts "AlienPic" t nil 2 63))))
+         (apf-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src apf-src (nc/make-kotlinemitopts "AlienPicFull" "com.shake.apf" t nil 2 63))))
+         (apf-ui (find-kt-content apf-kt "AlienPicFullUi.kt"))
+         (apf-sw (sw/swift-ok-src (sw/aot-compile-swift-src apf-src (nc/make-swiftemitopts "AlienPicFull" t nil 2 63))))
+         ;; 1. PulseFeed: absent unused widgets/gestures/modals; Kotlin Runtime retains HeadlessSession/AtobSerializer for JVM oracles
+         (_ (need (not (str-contains? pf-ui "OutlinedTextField(")) "shake pf kt OutlinedTextField"))
+         (_ (need (not (str-contains? pf-ui "ModalBottomSheet(")) "shake pf kt ModalBottomSheet"))
+         (_ (need (not (str-contains? pf-ui "AlertDialog(")) "shake pf kt AlertDialog"))
+         (_ (need (not (str-contains? pf-ui "PullToRefreshBox(")) "shake pf kt PullToRefreshBox"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedRenderSwitch(")) "shake pf kt RenderSwitch"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedNavStackHost(")) "shake pf kt NavStackHost"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedSlidePaneHost(")) "shake pf kt SlidePaneHost"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedImageLoader")) "shake pf kt ImageLoader"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedFlowBox(")) "shake pf kt FlowBox"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedFlexBox(")) "shake pf kt FlexBox"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedOverlayBox(")) "shake pf kt OverlayBox"))
+         (_ (need (not (str-contains? pf-ui "PulseFeedAttachGestures(")) "shake pf kt AttachGestures"))
+         (_ (need (not (str-contains? pf-ui ".graphicsLayer(")) "shake pf kt graphicsLayer"))
+         (_ (need (str-contains? pf-rt "object AtobSerializer") "keep pf kt AtobSerializer for JVM oracle"))
+         (_ (need (str-contains? pf-rt "class HeadlessSession") "keep pf kt HeadlessSession for JVM oracle"))
+         (_ (need (str-contains? pf-ui "PulseFeedRenderLazyList(") "keep pf kt RenderLazyList"))
+         (_ (need (not (str-contains? pf-sw "PulseFeedTextFieldView")) "shake pf sw TextFieldView"))
+         (_ (need (not (str-contains? pf-sw "PulseFeedImageLoader")) "shake pf sw ImageLoader"))
+         (_ (need (not (str-contains? pf-sw "PulseFeedFlowLayout")) "shake pf sw FlowLayout"))
+         (_ (need (not (str-contains? pf-sw "PulseFeedFlexLayout")) "shake pf sw FlexLayout"))
+         (_ (need (not (str-contains? pf-sw "PulseFeedOverlayLayout")) "shake pf sw OverlayLayout"))
+         (_ (need (not (str-contains? pf-sw "PulseFeedGestureModifier")) "shake pf sw GestureModifier"))
+         (_ (need (not (str-contains? pf-sw "PulseFeedSlidePaneHost")) "shake pf sw SlidePaneHost"))
+         (_ (need (not (str-contains? pf-sw "runAtscScript(")) "shake pf sw runAtscScript"))
+         (_ (need (str-contains? pf-sw "renderLazyList(") "keep pf sw renderLazyList"))
+         ;; 2. Compact AlienPic (examples/touch/alienpic.aln) & Full AlienPic (examples/alienpic/alienpic.aln)
+         (_ (need (not (str-contains? ap-ui "OutlinedTextField(")) "shake ap kt OutlinedTextField"))
+         (_ (need (not (str-contains? ap-ui "ModalBottomSheet(")) "shake ap kt ModalBottomSheet"))
+         (_ (need (not (str-contains? ap-ui "PullToRefreshBox(")) "shake ap kt PullToRefreshBox"))
+         (_ (need (not (str-contains? ap-ui "AlienPicRenderSwitch(")) "shake ap kt RenderSwitch"))
+         (_ (need (not (str-contains? ap-ui "AlienPicFlowBox(")) "shake ap kt FlowBox"))
+         (_ (need (not (str-contains? ap-ui "AlienPicRenderScrollView(")) "shake ap kt RenderScrollView"))
+         (_ (need (str-contains? ap-ui "AlienPicImageLoader") "keep ap kt ImageLoader"))
+         (_ (need (str-contains? ap-ui "AlienPicOverlayBox(") "keep ap kt OverlayBox"))
+         (_ (need (str-contains? ap-ui "AlienPicFlexBox(") "keep ap kt FlexBox"))
+         (_ (need (str-contains? ap-ui "AlienPicAttachGestures(") "keep ap kt AttachGestures"))
+         (_ (need (not (str-contains? ap-sw "AlienPicTextFieldView")) "shake ap sw TextFieldView"))
+         (_ (need (not (str-contains? ap-sw "AlienPicFlowLayout")) "shake ap sw FlowLayout"))
+         (_ (need (not (str-contains? ap-sw "runAtscScript(")) "shake ap sw runAtscScript"))
+         (_ (need (str-contains? ap-sw "AlienPicImageLoader") "keep ap sw ImageLoader"))
+         (_ (need (not (str-contains? apf-ui "AlienPicFullRenderSwitch(")) "shake apf kt RenderSwitch"))
+         (_ (need (str-contains? apf-ui "OutlinedTextField(") "keep apf kt OutlinedTextField"))
+         (_ (need (str-contains? apf-ui "ModalBottomSheet(") "keep apf kt ModalBottomSheet"))
+         (_ (need (str-contains? apf-ui "PullToRefreshBox(") "keep apf kt PullToRefreshBox"))
+         (_ (need (not (str-contains? apf-sw "runAtscScript(")) "shake apf sw runAtscScript"))
+         ;; 3. Compile shaken PulseFeed, compact AlienPic, and full AlienPic Swift outputs under swiftc -Osize
+         (_ (write-file (cat d "/pf.swift") pf-sw))
+         (_ (write-file (cat d "/ap.swift") ap-sw))
+         (_ (write-file (cat d "/apf.swift") apf-sw))
+         (_ (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/pf.swift") "-o" (cat d "/pf.o")) "swiftc shaken PulseFeed"))
+         (_ (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/ap.swift") "-o" (cat d "/ap.o")) "swiftc shaken AlienPic compact"))
+         (_ (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/apf.swift") "-o" (cat d "/apf.o")) "swiftc shaken AlienPic full"))
+         (_ (check-shaking-soundness-probes d swiftc kotlinc java-bin)))
+    (print "[PASS] dead-runtime shaking: PulseFeed/AlienPic(compact+full) + shadowing/ScrollView-only/M2 custom-hook probes OK")
+    0))
+
 ;; Run checked-in Swift 6 Store + Layout + Kotlin FlexBox/MaxRep/UI/HugeView regression tests.
 (def- check-ui-store-regressions ((work-dir str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((_ (check-swift-ui-store-regressions work-dir swiftc))
@@ -2424,7 +2753,7 @@
          (_ (write-file (cat d "/HostDrv.kt") drv))
          (_ (run-kt-driver kotlinc java-bin (cat d "/h1.jar") (cat d "/HostDrv.kt")
                            (cat d "/hdrv.jar") "com.parity.host1.HostDrvKt" "hostile Kotlin runtime hardening"))
-         (sw-ui (sw/swift-ok-src (sw/aot-compile-swift-src src1 (nc/make-swiftemitopts "HostSw" t nil 2 63))))
+         (sw-ui (sw/swift-ok-src (sw/aot-compile-swift-src (ui-store-probe-src) (nc/make-swiftemitopts "HostSw" t nil 2 63))))
          (_ (need (s/contains sw-ui "(!s.isFinite || s >= 536870911.0) ? 536870911 : Swift.Int64(s)")
                   "Swift toQ4 must clamp large finite CGFloat before Int64 conversion"))
          (sw-probe (cat "import Foundation\n"
@@ -2739,5 +3068,6 @@
         (check-hostile-codegen-hardening work-dir swiftc kotlinc java-bin)
         (check-audit-stress work-dir swiftc kotlinc java-bin)
         (check-ui-store-regressions work-dir swiftc kotlinc java-bin jar-bin)
+        (check-dead-runtime-shaking work-dir swiftc kotlinc java-bin)
         (print "[PASS] test_native_codegen_parity: ALL GATES PASSED")
         0))))
