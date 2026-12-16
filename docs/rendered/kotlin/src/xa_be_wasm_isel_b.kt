@@ -72,7 +72,8 @@ private fun xaBeWasmNfFatalRtP(nm: Any?): Any? {
         nm == "rt_err_not_num" ||
         nm == "rt_err_type" ||
         nm == "rt_err_pair" ||
-        nm == "rt_wasm_error_str")
+        nm == "rt_wasm_error_str" ||
+        nm == "rt_b_error_str")
 }
 
 // Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
@@ -5141,8 +5142,20 @@ fun xaBeWasmExpParamsAt(ps: Any?, si: Any?, li: Any?, fx: Any?, mc: Any?, acc: A
         return acc
     } else {
         val ty = ps.first.second.toString()
-        if (ty == "c-bytes" || ty == "c-mut-bytes") {
-            val rfn = if (ty == "c-mut-bytes") "rt_ffi_cmutbytes_to_val" else "rt_ffi_cbytes_to_val"
+        if (ty == "c-bytes" || ty == "c-bytes-view" || ty == "c-mut-bytes") {
+            val rfn = run {
+                when {
+                    ty == "c-mut-bytes" -> {
+                        "rt_ffi_cmutbytes_to_val"
+                    }
+                    ty == "c-bytes-view" -> {
+                        "rt_ffi_cbytes_view_to_val"
+                    }
+                    else -> {
+                        "rt_ffi_cbytes_to_val"
+                    }
+                }
+            }
             val push = xaBeWasmAsm(null, lget(li), op(173L), lget(li + 1L), op(173L), callFn(rfn, mc))
             return xaBeWasmExpParamsAt(ps.second, si + 1L, li + 2L, fx, mc, xaBeWasmSlotPut(si, push, fx, acc))
         } else {
@@ -5169,7 +5182,7 @@ fun xaBeWasmFfiPvts(ps: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val ty = ps.first.second.toString()
-        if (ty == "c-bytes" || ty == "c-mut-bytes") {
+        if (ty == "c-bytes" || ty == "c-bytes-view" || ty == "c-mut-bytes") {
             return xaBeWasmFfiPvts(ps.second, Pair(127L, Pair(127L, acc)))
         } else {
             return xaBeWasmFfiPvts(ps.second, Pair(xaBeWasmFfiVt(ty), acc))

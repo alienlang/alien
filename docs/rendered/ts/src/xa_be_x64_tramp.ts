@@ -1224,12 +1224,12 @@ function xaBeX64TrampMarshalArgsSysvGo(params: unknown, idx: unknown, gi: unknow
       })();
       const a2 = (al_truthy(lastRegP) ? cons([1n, dstReg, 0n], a1) : cons([3n, 5n, gcOff, 0n], a1));
       return xaBeX64TrampMarshalArgsSysvGo(rest, al_wrap((idx + 1n)), ngi, nfi, nso, outerOff, cSym, null, a2);
-    } else if ((al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes"))) {
+    } else if ((al_equal(fty, "c-bytes") || al_equal(fty, "c-bytes-view") || al_equal(fty, "c-mut-bytes"))) {
       const lenInStk = al_bool((ngi >= 6n));
       const lenOff = (al_truthy(lenInStk) ? al_wrap((208n + nso)) : al_wrap((ngi * 8n)));
       const ngi2 = (al_truthy(lenInStk) ? ngi : al_wrap((ngi + 1n)));
       const nso2 = (al_truthy(lenInStk) ? al_wrap((nso + 8n)) : nso);
-      const rtFn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
+      const rtFn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : (al_equal(fty, "c-bytes-view") ? "rt_ffi_cbytes_view_to_val" : "rt_ffi_cbytes_to_val"));
       const a1 = (() => {
         const __th_1 = a0;
         const __th_2 = cons([2n, 7n, 10n, srcOff], __th_1);
@@ -1328,9 +1328,9 @@ function xaBeX64TrampMarshalArgsWin64At(params: unknown, idx: unknown, slot: unk
       const __th_3 = cons([9n, "rt_ffi_cstr_to_val"], __th_2);
       const __th_4 = cons([3n, 5n, gcOff, 0n], __th_3);
       return xaBeX64TrampMarshalArgsWin64At(tail(params), al_wrap((idx + 1n)), al_wrap((slot + 1n)), outerOff, __th_4);
-    } else if ((al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes"))) {
+    } else if ((al_equal(fty, "c-bytes") || al_equal(fty, "c-bytes-view") || al_equal(fty, "c-mut-bytes"))) {
       const lenOff = xaBeX64Win64SlotOff(al_wrap((slot + 1n)), null);
-      const rtFn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
+      const rtFn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : (al_equal(fty, "c-bytes-view") ? "rt_ffi_cbytes_view_to_val" : "rt_ffi_cbytes_to_val"));
       const __th_1 = a0;
       const __th_2 = cons([2n, 7n, 10n, srcOff], __th_1);
       const __th_3 = cons([2n, 6n, 10n, lenOff], __th_2);
@@ -2300,7 +2300,7 @@ export function xaBeX64CountParamTys(params: unknown, ng: unknown, nf: unknown):
     const fty = xaBeX64ParamFty(head(params));
     if ((al_equal(fty, "f64") || al_equal(fty, "f32"))) {
       return xaBeX64CountParamTys(tail(params), ng, al_wrap((nf + 1n)));
-    } else if ((al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes"))) {
+    } else if ((al_equal(fty, "c-bytes") || al_equal(fty, "c-bytes-view") || al_equal(fty, "c-mut-bytes"))) {
       return xaBeX64CountParamTys(tail(params), al_wrap((ng + 2n)), nf);
     } else {
       return xaBeX64CountParamTys(tail(params), al_wrap((ng + 1n)), nf);

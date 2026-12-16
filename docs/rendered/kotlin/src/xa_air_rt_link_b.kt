@@ -219,6 +219,7 @@ private fun xaAirRtRefsUseEbP(refs: Any?): Any? {
                     nm == "rt_ffi_ext_bytes_wrap" ||
                     nm == "rt_clo_ffi_ext_bytes_wrap" ||
                     nm == "rt_ffi_cmutbytes_to_val" ||
+                    nm == "rt_ffi_cbytes_view_to_val" ||
                     nm == "rt_b_ext_bytes_from_str" ||
                     nm == "rt_lib_ext_bytes_register"))
         } -> {

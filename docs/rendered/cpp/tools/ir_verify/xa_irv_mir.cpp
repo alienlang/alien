@@ -3364,6 +3364,7 @@ template <typename V = AlVal>
     al_equal(tgt, "rt_gc_oom") ||
     al_equal(tgt, "rt_fatal") ||
     al_equal(tgt, "rt_fatal_str") ||
+    al_equal(tgt, "rt_b_error_str") ||
     al_equal(tgt, "rt_err_pair") ||
     al_equal(tgt, "rt_err_pair_val") ||
     al_equal(tgt, "rt_err_not_num") ||
@@ -3969,6 +3970,7 @@ template <typename V = AlVal>
       (al_is_str(tgt) &&
         (al_equal(tgt, "rt_unwind_return") ||
           al_equal(tgt, "rt_b_error") ||
+          al_equal(tgt, "rt_b_error_str") ||
           al_equal(tgt, "rt_b_error_sb") ||
           al_string_eq_at(tgt, int64_t{0}, "rt_sb_") ||
           al_string_eq_at(tgt, int64_t{0}, "rt_sandbox_") ||

@@ -1876,7 +1876,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(lbl, "rt_sandbox_fuel_err") ||
       al_equal(lbl, "rt_gc_oom") ||
       al_equal(lbl, "rt_fatal_str") ||
-      al_equal(lbl, "rt_b_error")));
+      al_equal(lbl, "rt_b_error") ||
+      al_equal(lbl, "rt_b_error_str")));
 }
 
 /// True when `ins` touches `x28` (reg 28) outside safe `[x28 + off]` loads, `[x28 + off<512]` stores, or noreturn `bl`.

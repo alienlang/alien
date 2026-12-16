@@ -1925,6 +1925,20 @@ private fun xaBeWasmDietErrorRoutines(): Any? {
         ),
         listOf(
             "routine",
+            "rt_b_error_str",
+            listOf(listOf("msg", "val")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "noreturn"),
+            listOf(
+                "if",
+                listOf("==", listOf("and", listOf("val->i64", "msg"), 7L), 2L),
+                listOf("tailcall", "rt_wasm_error_str", "msg")
+            ),
+            listOf("tailcall", "rt_wasm_error_str", listOf("data", "rt_d_msg_error"))
+        ),
+        listOf(
+            "routine",
             "rt_b_error",
             listOf(listOf("argc", "i64"), listOf("argv", "ptr")),
             "->",
@@ -8165,6 +8179,7 @@ private fun xaBeWasmExpProots(ps: Any?, acc: Any?): Any? {
                 "c-str"(Pair("rt_ffi_cstr_to_val", acc)),
                 "c-bytes"(Pair("rt_ffi_cbytes_to_val", acc)),
                 "c-mut-bytes"(Pair("rt_ffi_cmutbytes_to_val", acc)),
+                "c-bytes-view"(Pair("rt_ffi_cbytes_view_to_val", acc)),
                 `else`(acc)
             )
         )

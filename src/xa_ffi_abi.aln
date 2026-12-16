@@ -121,6 +121,7 @@
            (equal ty "c-ptr")
            (equal ty "c-str")
            (equal ty "c-bytes")
+           (equal ty "c-bytes-view")
            (equal ty "c-mut-bytes"))))
 
 ;; Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
@@ -160,7 +161,7 @@
     ((or (equal ty "f64") (equal ty "f32")) "f64")
     ((equal ty "bool") "bool")
     ((or (equal ty "c-str") (equal ty "c-bytes")) "str")
-    ((equal ty "c-mut-bytes") "mut-bytes")
+    ((or (equal ty "c-mut-bytes") (equal ty "c-bytes-view")) "mut-bytes")
     (t 0)))
 
 ;; Extract the lowercased atomic raw type symbol string from `raw-ty`, or nil if absent/compound.
@@ -194,7 +195,7 @@
        (equal norm-ty "bool"))
       ((or (equal ffi-ty "c-str") (equal ffi-ty "c-bytes"))
        (equal norm-ty "str"))
-      ((equal ffi-ty "c-mut-bytes")
+      ((or (equal ffi-ty "c-mut-bytes") (equal ffi-ty "c-bytes-view"))
        (equal norm-ty "mut-bytes"))
       (t nil))))
 
@@ -218,7 +219,7 @@
          (let* ((ps (xa-ffi-parse-params-loop-opts raw-ps nil nil (cat ctx " c-fn") nil t))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
-             ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-mut-bytes"))
+             ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
               (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as c-fn return type"))))))
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid c-fn return type " (str raw-ret))))))
@@ -251,7 +252,7 @@
                (cond
                  ((equal ty "void")
                   (error (cat "FFI error in " (cat ctx ": void is only allowed as a return type"))))
-                 ((and (or (equal ty "c-bytes") (equal ty "c-mut-bytes")) (or allow-cfn in-cfn))
+                 ((and (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes")) (or allow-cfn in-cfn))
                   (error (cat "FFI error in " (cat ctx (cat ": " (cat ty " is only supported in export-c parameters in v1"))))))
                  ((null (xa-ffi-atomic-param-type-valid-p ty))
                   (error (cat "FFI error in " (cat ctx (cat ": invalid FFI parameter type " (str raw-ty))))))
@@ -299,7 +300,7 @@
                 (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx t nil))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
-             ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-mut-bytes"))
+             ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
               (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as return type in v1"))))))
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
@@ -378,7 +379,7 @@
                   (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil nil))
                   (rty (xa-ffi-type-tok raw-ret)))
              (cond
-               ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-mut-bytes"))
+               ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
                 (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as return type in v1"))))))
                ((null (xa-ffi-ret-type-valid-p rty))
                 (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
@@ -418,7 +419,7 @@
                 (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil t))
                 (rty (xa-ffi-type-tok raw-ret)))
            (cond
-             ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-mut-bytes"))
+             ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
               (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as return type in v1"))))))
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
@@ -1371,7 +1372,7 @@
     ((equal ty "bool") "bool")
     ((equal ty "c-ptr") "void *")
     ((equal ty "c-str") "const char *")
-    ((equal ty "c-bytes") "const uint8_t *")
+    ((or (equal ty "c-bytes") (equal ty "c-bytes-view")) "const uint8_t *")
     ((equal ty "c-mut-bytes") "uint8_t *")
     ((equal ty "void") "void")
     (t (error (cat "FFI error: unknown FFI type for C99 header: " (str ty))))))
@@ -1459,7 +1460,7 @@
            (pnm0 (if (has cb-set pnm-raw) (cat "p_" pnm-raw) pnm-raw))
            (pnm (xa-ffi-c99-dedup-param pnm0 idx seen))
            (nseen0 (put seen pnm t))
-           (is-cb (or (equal (cdr p) "c-bytes") (equal (cdr p) "c-mut-bytes")))
+           (is-cb (or (equal (cdr p) "c-bytes") (equal (cdr p) "c-bytes-view") (equal (cdr p) "c-mut-bytes")))
            (lnm0 (if is-cb (cat pnm "_len") ""))
            (lnm (if is-cb (xa-ffi-c99-dedup-param (if (has cb-set lnm0) (cat "p_" lnm0) lnm0) idx nseen0) ""))
            (nseen (if is-cb (put nseen0 lnm t) nseen0))
@@ -1720,7 +1721,7 @@
     (reverse acc)
     (let* ((ty (xa-ffi-param-ty-of (car ps)))
            (sz (xa-ffi-type-size ty)))
-      (if (or (equal ty "c-bytes") (equal ty "c-mut-bytes"))
+      (if (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
         (let* ((p-cls (if (fx< pos 4) "gpr" "stack"))
                (p-slot (if (fx< pos 4) pos (fx+ 32 (fx* (fx- pos 4) 8))))
                (p1 (fx+ pos 1))
@@ -1744,7 +1745,7 @@
            (sz (xa-ffi-type-size ty))
            (is-fpr (xa-ffi-type-is-fpr-p ty)))
       (cond
-        ((or (equal ty "c-bytes") (equal ty "c-mut-bytes"))
+        ((or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
          (let* ((p-cls (if (fx< gpr max-gpr) "gpr" "stack"))
                 (p-slot (if (fx< gpr max-gpr) gpr stk-off))
                 (g1 (if (fx< gpr max-gpr) (fx+ gpr 1) gpr))
@@ -1774,7 +1775,7 @@
            (is-fpr (xa-ffi-type-is-fpr-p ty))
            (is-var (and (fx> nfixed 0) (fx>= idx nfixed))))
       (cond
-        ((or (equal ty "c-bytes") (equal ty "c-mut-bytes"))
+        ((or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
          (let* ((p-cls (if (fx< gpr 8) "gpr" "stack"))
                 (p-off (if (fx< gpr 8) gpr (xa-ffi-align-up stk-off 8)))
                 (g1 (if (fx< gpr 8) (fx+ gpr 1) gpr))

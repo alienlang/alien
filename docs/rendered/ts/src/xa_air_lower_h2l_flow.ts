@@ -2002,7 +2002,7 @@ export function xaAirH2lFpMatVt(ps: unknown, subst: unknown, valtbl: unknown): u
 export function xaAirH2lBlksLoopTerm(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, bvt: unknown, fp: unknown, up: unknown, seed: unknown, insts: unknown, term: unknown, st1: unknown, st: unknown): unknown {
   const st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_len(insts), bvt, blocks, st1));
   const sub2 = xaAirH2lStSubst(st2);
-  const nterm = ((term === null) ? null : ((al_len(sub2) === 0n) ? term : (() => {
+  const nterm0 = ((term === null) ? null : ((al_len(sub2) === 0n) ? term : (() => {
     const targs = xaAirTermArgs(term);
     const ntargs = xaAirH2lSubstOps(targs, sub2);
     if (al_eq(ntargs, targs)) {
@@ -2011,7 +2011,11 @@ export function xaAirH2lBlksLoopTerm(blocks: unknown, b: unknown, nb: unknown, v
       return xaAirMkTerm(xaAirTermOp(term), ntargs, xaAirTermSrc(term), xaAirTermAttrs(term));
     }
   })()));
-  return xaAirH2lBlksLoop(blocks, al_wrap((b + 1n)), nb, valtbl, fp, up, seed, xaAirH2lStSetSubst(xaWordU64CloseBoth(nterm, fp, up, valtbl, blocks, st2), xaAirH2lStSubst(st)));
+  const errPr = xaAirH2lMaybeErrorStrTerm(term, nterm0, bvt, blocks, st2);
+  return xaAirH2lBlksLoop(blocks, al_wrap((b + 1n)), nb, valtbl, fp, up, seed, xaAirH2lStSetSubst(
+    xaWordU64CloseBoth(head(errPr), fp, up, valtbl, blocks, tail(errPr)),
+    xaAirH2lStSubst(st)
+  ));
 }
 
 /** Append all deferred per-function shared cold trap blocks at the end of the lowered function. */
@@ -4596,7 +4600,8 @@ export function xaAirH2lFnCore(fn: unknown, fnBase: unknown, dataMap: unknown): 
   );
   const fattrs = xaAirFnAttrs(fn);
   const szP = al_or(xaAirVHasAttrP(fattrs, "opt-size"), () => xaAirVHasAttrP(fattrs, "wasm-compact"));
-  const o2P = ((al_truthy(szP) && al_truthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) ? sym("size-wasm") : (al_truthy(szP) ? sym("size") : (al_truthy(xaAirVHasAttrP(fattrs, "loop-opt")) ? true : null)));
+  const wasmP = xaAirVHasAttrP(fattrs, "tgt-wasm");
+  const o2P = ((al_truthy(szP) && al_truthy(wasmP)) ? sym("size-wasm") : (al_truthy(szP) ? sym("size") : ((al_truthy(wasmP) && al_truthy(xaAirVHasAttrP(fattrs, "loop-opt"))) ? sym("o2-wasm") : (al_truthy(xaAirVHasAttrP(fattrs, "loop-opt")) ? true : null))));
   const uvals0 = (al_truthy(nth(6n, sr)) ? xaAirH2lReserveParams(fparams, valtbl) : null);
   const st0a = xaAirH2lStSetO2(
     xaAirH2lStSetElidebox(

@@ -1277,7 +1277,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
       case int64_t{25}:
       {
-        if (al_equal(rt_name, "rt_b_bytes_find_non_ascii")) {
+        if (al_equal(rt_name, "rt_b_bytes_find_non_ascii") ||
+          al_equal(rt_name, "rt_ffi_cbytes_view_to_val")) {
           return int64_t{2};
         } else {
           return int64_t{-1};

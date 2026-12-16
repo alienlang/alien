@@ -1133,12 +1133,12 @@ def xa_be_x64_tramp_marshal_args_sysv_go(params, idx, gi, fi, so, outer_off, c_s
             )(a0)
             a2 = (cons([1, dst_reg, 0], a1) if al_truthy(last_reg_p) else cons([3, 5, gc_off, 0], a1))
             return xa_be_x64_tramp_marshal_args_sysv_go(rest, al_wrap((idx + 1)), ngi, nfi, nso, outer_off, c_sym, None, a2)
-        elif (al_equal(fty, "c-bytes") or al_equal(fty, "c-mut-bytes")):
+        elif (al_equal(fty, "c-bytes") or al_equal(fty, "c-bytes-view") or al_equal(fty, "c-mut-bytes")):
             len_in_stk = al_bool((ngi >= 6))
             len_off = (al_wrap((208 + nso)) if al_truthy(len_in_stk) else al_wrap((ngi * 8)))
             ngi2 = (ngi if al_truthy(len_in_stk) else al_wrap((ngi + 1)))
             nso2 = (al_wrap((nso + 8)) if al_truthy(len_in_stk) else nso)
-            rt_fn = ("rt_ffi_cmutbytes_to_val" if al_equal(fty, "c-mut-bytes") else "rt_ffi_cbytes_to_val")
+            rt_fn = ("rt_ffi_cmutbytes_to_val" if al_equal(fty, "c-mut-bytes") else ("rt_ffi_cbytes_view_to_val" if al_equal(fty, "c-bytes-view") else "rt_ffi_cbytes_to_val"))
             a1 = (
                 lambda __th_1:
                     (
@@ -1230,9 +1230,9 @@ def xa_be_x64_tramp_marshal_args_win64_at(params, idx, slot, outer_off, acc):
             __th_3 = cons([9, "rt_ffi_cstr_to_val"], __th_2)
             __th_4 = cons([3, 5, gc_off, 0], __th_3)
             return xa_be_x64_tramp_marshal_args_win64_at(tail(params), al_wrap((idx + 1)), al_wrap((slot + 1)), outer_off, __th_4)
-        elif (al_equal(fty, "c-bytes") or al_equal(fty, "c-mut-bytes")):
+        elif (al_equal(fty, "c-bytes") or al_equal(fty, "c-bytes-view") or al_equal(fty, "c-mut-bytes")):
             len_off = xa_be_x64_win64_slot_off(al_wrap((slot + 1)), None)
-            rt_fn = ("rt_ffi_cmutbytes_to_val" if al_equal(fty, "c-mut-bytes") else "rt_ffi_cbytes_to_val")
+            rt_fn = ("rt_ffi_cmutbytes_to_val" if al_equal(fty, "c-mut-bytes") else ("rt_ffi_cbytes_view_to_val" if al_equal(fty, "c-bytes-view") else "rt_ffi_cbytes_to_val"))
             __th_1 = a0
             __th_2 = cons([2, 7, 10, src_off], __th_1)
             __th_3 = cons([2, 6, 10, len_off], __th_2)
@@ -2474,7 +2474,7 @@ def xa_be_x64_count_param_tys(params, ng, nf):
         fty = xa_be_x64_param_fty(head(params))
         if (al_equal(fty, "f64") or al_equal(fty, "f32")):
             return xa_be_x64_count_param_tys(tail(params), ng, al_wrap((nf + 1)))
-        elif (al_equal(fty, "c-bytes") or al_equal(fty, "c-mut-bytes")):
+        elif (al_equal(fty, "c-bytes") or al_equal(fty, "c-bytes-view") or al_equal(fty, "c-mut-bytes")):
             return xa_be_x64_count_param_tys(tail(params), al_wrap((ng + 2)), nf)
         else:
             return xa_be_x64_count_param_tys(tail(params), al_wrap((ng + 1)), nf)

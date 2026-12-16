@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 199 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7166,5 +7166,106 @@ func xaAirOptR6PostR4ufFn(fn any) any {
 	u := xaAirOptR5UntagAffineFn(fn)
 	f1 := func() any { if alEq(u, fn) { return fn }; return xaAirOptLCfgDce(xaAirOptR3WinGuardFn(xaAirOptR4I32Sar3Fn(xaAirR2jLoop(u, 16)))) }()
 	return xaAirR8SinkCallAddkFn(f1)
+}
+
+// Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
+func xaAirDtBlkKey(b any) any {
+	ps := xaAirBlkParams(b)
+	is := xaAirBlkInsts(b)
+	ni := func() any { if vecp(is) { return alLen(is) }; return 0 }()
+	tm := xaAirBlkTerm(b)
+	if (tm == nil) {
+		return nil
+	} else {
+		top := alStr(xaAirTermOp(tm))
+		ta := xaAirTermArgs(tm)
+		if (ps == nil) {
+			if ((ni == 0) && alEqual(top, "unreachable")) {
+				return "unr"
+			} else if ((ni == 0) &&
+				alEqual(top, "trap") &&
+				(xaListLen(ta) == 1) &&
+				alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym"))) {
+				return alCat("t0:", alStr(xaAirVOpArg1(alHead(ta))))
+			} else if ((ni == 0) &&
+				alEqual(top, "trap") &&
+				(xaListLen(ta) == 2) &&
+				alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym")) &&
+				alEqual(alStr(xaAirVOpArg1(alHead(ta))), "user") &&
+				alEq(xaAirVOpTag(nth(1, ta)), alSym("imm-data"))) {
+				return alCat("u1:", alStr(xaAirVOpArg1(nth(1, ta))))
+			} else if ((ni == 1) &&
+				alEqual(top, "trap") &&
+				(xaListLen(ta) == 2) &&
+				alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym")) &&
+				alEqual(alStr(xaAirVOpArg1(alHead(ta))), "user") &&
+				alEq(xaAirVOpTag(nth(1, ta)), alSym("var"))) {
+				i0 := alVecRef(is, 0)
+				ds := xaAirInstDsts(i0)
+				ia := xaAirInstArgs(i0)
+				if (alEqual(alStr(xaAirInstOp(i0)), "h.const") &&
+					pairp(ds) &&
+					(alTail(ds) == nil) &&
+					alEqual(nth(0, alHead(ds)), xaAirVOpArg1(nth(1, ta))) &&
+					(xaListLen(ia) == 1) &&
+					alEq(xaAirVOpTag(alHead(ia)), alSym("imm-data"))) {
+					return alCat("u1:", alStr(xaAirVOpArg1(alHead(ia))))
+				} else {
+					return nil
+				}
+			} else if ((ni == 1) && alEqual(top, "unreachable")) {
+				i0 := alVecRef(is, 0)
+				ia := xaAirInstArgs(i0)
+				if (alEqual(alStr(xaAirInstOp(i0)), "call.rt") &&
+					(xaAirInstDsts(i0) == nil) &&
+					(xaListLen(ia) == 2) &&
+					alEq(xaAirVOpTag(alHead(ia)), alSym("imm-sym")) &&
+					alEqual(alStr(xaAirVOpArg1(alHead(ia))), "rt_b_error_str") &&
+					alEq(xaAirVOpTag(nth(1, ia)), alSym("imm-data"))) {
+					return alCat("es:", alStr(xaAirVOpArg1(nth(1, ia))))
+				} else {
+					return nil
+				}
+			} else if ((ni == 2) && alEqual(top, "unreachable")) {
+				i0 := alVecRef(is, 0)
+				ds0 := xaAirInstDsts(i0)
+				ia0 := xaAirInstArgs(i0)
+				i1 := alVecRef(is, 1)
+				ia1 := xaAirInstArgs(i1)
+				if (alEqual(alStr(xaAirInstOp(i0)), "h.const") &&
+					pairp(ds0) &&
+					(alTail(ds0) == nil) &&
+					(xaListLen(ia0) == 1) &&
+					alEq(xaAirVOpTag(alHead(ia0)), alSym("imm-data")) &&
+					alEqual(alStr(xaAirInstOp(i1)), "call.rt") &&
+					(xaAirInstDsts(i1) == nil) &&
+					(xaListLen(ia1) == 2) &&
+					alEq(xaAirVOpTag(alHead(ia1)), alSym("imm-sym")) &&
+					alEqual(alStr(xaAirVOpArg1(alHead(ia1))), "rt_b_error_str") &&
+					alEq(xaAirVOpTag(nth(1, ia1)), alSym("var")) &&
+					alEqual(xaAirVOpArg1(nth(1, ia1)), nth(0, alHead(ds0)))) {
+					return alCat("es:", alStr(xaAirVOpArg1(alHead(ia0))))
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else if (pairp(ps) &&
+			(alTail(ps) == nil) &&
+			alEqual(alStr(nth(1, alHead(ps))), "val") &&
+			(xaAirVParamFacts(alHead(ps)) == nil) &&
+			(ni == 0) &&
+			alEqual(top, "trap") &&
+			(xaListLen(ta) == 2) &&
+			alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym")) &&
+			alEqual(alStr(xaAirVOpArg1(alHead(ta))), "i64") &&
+			alEq(xaAirVOpTag(nth(1, ta)), alSym("var")) &&
+			alEqual(xaAirVOpArg1(nth(1, ta)), nth(0, alHead(ps)))) {
+			return "i64p"
+		} else {
+			return nil
+		}
+	}
 }
 

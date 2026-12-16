@@ -7187,7 +7187,8 @@ inline std::string al_string_downcase(std::string s) {
   const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
   const auto bclo_flbls0 = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
   const auto bclo_flbls1 = al_if(al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-bytes")), [&]() { return al_cons("rt_ffi_cbytes_to_val", bclo_flbls0); }, [&]() { return bclo_flbls0; });
-  const auto bclo_flbls = al_if(al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-mut-bytes")), [&]() { return al_cons("rt_ffi_cmutbytes_to_val", bclo_flbls1); }, [&]() { return bclo_flbls1; });
+  const auto bclo_flbls2 = al_if(al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-mut-bytes")), [&]() { return al_cons("rt_ffi_cmutbytes_to_val", bclo_flbls1); }, [&]() { return bclo_flbls1; });
+  const auto bclo_flbls = al_if(al_truthy(xa_be_wasm_exps_has_ty_p(exps, "c-bytes-view")), [&]() { return al_cons("rt_ffi_cbytes_view_to_val", bclo_flbls2); }, [&]() { return bclo_flbls2; });
   const auto caps0 = xa_be_wasm_analyze_caps(lmod2, data_map, exps, exts, bclo_flbls);
   const auto rt_chk = xa_be_wasm_build_rt_checked(
     td,

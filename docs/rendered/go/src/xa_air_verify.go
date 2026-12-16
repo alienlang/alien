@@ -3872,6 +3872,7 @@ func xaAirVCheckTailcallDirect(cname any, callee any, args any, rgA any, valtbl 
 func xaAirVRtTaggedValNameP(cname any) any {
 	return (stringp(cname) &&
 		(!(alEqual(cname, "rt_b_error"))) &&
+		(!(alEqual(cname, "rt_b_error_str"))) &&
 		(alEqual(cname, "rt_call_clo") ||
 			alEqual(cname, "rt_call_clo_vec") ||
 			((alLen(cname) >= 5) && alEqual(alSub(cname, 0, 5), "rt_b_"))))

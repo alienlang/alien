@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 242 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7021,6 +7021,46 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_r2u_rounds(r, al_fx_sub(rem, int64_t{1}));
       }
     }
+  }
+}
+
+/// Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,
+/// avoiding argv stack staging, GC-slot scrubbing, and pulling `rt_b_error` / `rt_b_format_sexp`.
+[[nodiscard]] AlVal xa_air_h2l_maybe_error_str_term(auto orig_term, auto nterm, auto valtbl, auto blocks, auto st2) {
+  const auto op0 = al_if(al_is_null(nterm), [&]() { return nullptr; }, [&]() { return xa_air_term_op(nterm); });
+  const auto top = al_if(al_is_null(op0), [&]() { return ""; }, [&]() { return al_str(op0); });
+  const auto targs = al_if(al_is_null(nterm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(nterm); });
+  if ((al_truthy(xa_air_h2l_st_sz_p(st2)) || al_truthy(xa_air_h2l_st_o2_p(st2))) &&
+    (!al_truthy(xa_air_h2l_st_wasm_p(st2))) &&
+    al_equal(top, "trap") &&
+    al_is_pair(targs) &&
+    al_is_pair(al_tail(targs)) &&
+    al_is_null(al_tail(al_tail(targs))) &&
+    al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("imm-sym")) &&
+    al_equal(al_str(xa_air_v_op_arg1(al_head(targs))), "user") &&
+    al_truthy([&]() -> AlVal {
+      const auto kmap = xa_air_h2l_st_kmap(st2);
+      const auto otargs = al_if(al_is_null(orig_term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(orig_term); });
+      const auto k0 = al_if((al_is_pair(otargs) && al_is_pair(al_tail(otargs))), [&]() { return xa_air_h2l_op_known_kind(al_nth(int64_t{1}, otargs), kmap, valtbl, blocks); }, [&]() { return nullptr; });
+      const auto k1 = xa_air_h2l_op_known_kind(al_nth(int64_t{1}, targs), kmap, valtbl, blocks);
+      return ((al_is_str(k0) && al_equal(xa_air_h2l_norm_kind(k0), "string")) ||
+        (al_is_str(k1) && al_equal(xa_air_h2l_norm_kind(k1), "string")));
+    }())) {
+    const auto src = xa_air_term_src(nterm);
+    const auto st3 = xa_air_h2l_emit_inst(
+      xa_air_mk_inst(
+        nullptr,
+        "call.rt",
+        al_list(al_list(al_sym("imm-sym"), "rt_b_error_str"), al_nth(int64_t{1}, targs)),
+        nullptr,
+        src,
+        nullptr
+      ),
+      st2
+    );
+    return al_cons(xa_air_mk_term("unreachable", nullptr, src, nullptr), st3);
+  } else {
+    return al_cons(nterm, st2);
   }
 }
 

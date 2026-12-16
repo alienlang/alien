@@ -1789,12 +1789,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         a2
       );
-    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes")) {
+    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-bytes-view") || al_equal(fty, "c-mut-bytes")) {
       const auto len_in_stk = (ngi >= int64_t{6});
       const auto len_off = al_if(al_truthy(len_in_stk), [&]() { return al_fx_add(int64_t{208}, nso); }, [&]() { return al_fx_mul(ngi, int64_t{8}); });
       const auto ngi2 = al_if(al_truthy(len_in_stk), [&]() { return ngi; }, [&]() { return al_fx_add(ngi, int64_t{1}); });
       const auto nso2 = al_if(al_truthy(len_in_stk), [&]() { return al_fx_add(nso, int64_t{8}); }, [&]() { return nso; });
-      const auto rt_fn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
+      const auto rt_fn = [&]() -> AlVal {
+        if (al_equal(fty, "c-mut-bytes")) {
+          return "rt_ffi_cmutbytes_to_val";
+        } else if (al_equal(fty, "c-bytes-view")) {
+          return "rt_ffi_cbytes_view_to_val";
+        } else {
+          return "rt_ffi_cbytes_to_val";
+        }
+      }();
       const auto a1 = [&]() -> AlVal {
         [[maybe_unused]] const auto _x_th_1 = a0;
         [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
@@ -1959,9 +1967,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         outer_off,
         _x_th_4
       );
-    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes")) {
+    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-bytes-view") || al_equal(fty, "c-mut-bytes")) {
       const auto len_off = xa_be_x64_win64_slot_off(al_fx_add(slot, int64_t{1}), nullptr);
-      const auto rt_fn = (al_equal(fty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
+      const auto rt_fn = [&]() -> AlVal {
+        if (al_equal(fty, "c-mut-bytes")) {
+          return "rt_ffi_cmutbytes_to_val";
+        } else if (al_equal(fty, "c-bytes-view")) {
+          return "rt_ffi_cbytes_view_to_val";
+        } else {
+          return "rt_ffi_cbytes_to_val";
+        }
+      }();
       [[maybe_unused]] const auto _x_th_1 = a0;
       [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(int64_t{2}, int64_t{7}, int64_t{10}, src_off), _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(int64_t{2}, int64_t{6}, int64_t{10}, len_off), _x_th_2);
@@ -3195,7 +3211,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto fty = xa_be_x64_param_fty(al_head(params));
     if (al_equal(fty, "f64") || al_equal(fty, "f32")) {
       return xa_be_x64_count_param_tys(al_tail(params), ng, al_fx_add(nf, int64_t{1}));
-    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-mut-bytes")) {
+    } else if (al_equal(fty, "c-bytes") || al_equal(fty, "c-bytes-view") || al_equal(fty, "c-mut-bytes")) {
       return xa_be_x64_count_param_tys(al_tail(params), al_fx_add(ng, int64_t{2}), nf);
     } else {
       return xa_be_x64_count_param_tys(al_tail(params), al_fx_add(ng, int64_t{1}), nf);

@@ -640,7 +640,7 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 false -> -1
             end
         end;
-        25 -> case (RtName =:= "rt_b_bytes_find_non_ascii") of
+        25 -> case ((RtName =:= "rt_b_bytes_find_non_ascii") orelse (RtName =:= "rt_ffi_cbytes_view_to_val")) of
             true -> 2;
             false -> -1
         end;

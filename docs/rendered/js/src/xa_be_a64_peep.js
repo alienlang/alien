@@ -213,40 +213,43 @@ function xaBeA64RtNhrP(callee) {
                     (
                       al_bool((!(al_equal(callee, "rt_fatal_str")))) &&
                       (
-                        al_bool((!(al_equal(callee, "rt_w1d_in_nursery")))) &&
+                        al_bool((!(al_equal(callee, "rt_b_error_str")))) &&
                         (
-                          al_bool((!(al_equal(callee, "rt_w1d_vec_writable")))) &&
+                          al_bool((!(al_equal(callee, "rt_w1d_in_nursery")))) &&
                           (
-                            al_bool((!(al_equal(callee, "rt_w1d_hash_seed")))) &&
+                            al_bool((!(al_equal(callee, "rt_w1d_vec_writable")))) &&
                             (
-                              al_bool((!(al_equal(callee, "rt_w1d_strbuf_writable")))) &&
+                              al_bool((!(al_equal(callee, "rt_w1d_hash_seed")))) &&
                               (
-                                al_bool((!(al_equal(callee, "rt_b_equal")))) &&
+                                al_bool((!(al_equal(callee, "rt_w1d_strbuf_writable")))) &&
                                 (
-                                  al_bool((!(al_equal(callee, "rt_equal_bool")))) &&
+                                  al_bool((!(al_equal(callee, "rt_b_equal")))) &&
                                   (
-                                    al_bool((!(al_equal(callee, "rt_b_assoc")))) &&
+                                    al_bool((!(al_equal(callee, "rt_equal_bool")))) &&
                                     (
-                                      al_bool((!(al_equal(callee, "rt_b_member")))) &&
+                                      al_bool((!(al_equal(callee, "rt_b_assoc")))) &&
                                       (
-                                        al_bool((!(al_equal(callee, "rt_b_map_get")))) &&
+                                        al_bool((!(al_equal(callee, "rt_b_member")))) &&
                                         (
-                                          al_bool((!(al_equal(callee, "rt_b_map_has")))) &&
+                                          al_bool((!(al_equal(callee, "rt_b_map_get")))) &&
                                           (
-                                            al_bool((!(al_equal(callee, "rt_b_map_get_raw")))) &&
+                                            al_bool((!(al_equal(callee, "rt_b_map_has")))) &&
                                             (
-                                              al_bool((!(al_equal(callee, "rt_b_map_has_raw")))) &&
+                                              al_bool((!(al_equal(callee, "rt_b_map_get_raw")))) &&
                                               (
-                                                al_bool((!(al_equal(callee, "rt_b_map_get_sym_raw")))) &&
+                                                al_bool((!(al_equal(callee, "rt_b_map_has_raw")))) &&
                                                 (
-                                                  al_bool((!(al_equal(callee, "rt_b_map_has_sym_raw")))) &&
+                                                  al_bool((!(al_equal(callee, "rt_b_map_get_sym_raw")))) &&
                                                   (
-                                                    al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
+                                                    al_bool((!(al_equal(callee, "rt_b_map_has_sym_raw")))) &&
                                                     (
-                                                      al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                                                      al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
                                                       (
-                                                        al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
-                                                        (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                                                        al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                                                        (
+                                                          al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
+                                                          (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                                                        )
                                                       )
                                                     )
                                                   )

@@ -2144,7 +2144,10 @@ function xaAcrCfgKnownTrapP(lbl: unknown): unknown {
                           al_equal(lbl, "rt_sb_cap_err") ||
                           (
                             al_equal(lbl, "rt_sandbox_fuel_err") ||
-                            (al_equal(lbl, "rt_b_error") || al_equal(lbl, "rt_unwind_return"))
+                            (
+                              al_equal(lbl, "rt_b_error") ||
+                              (al_equal(lbl, "rt_b_error_str") || al_equal(lbl, "rt_unwind_return"))
+                            )
                           )
                         )
                       )

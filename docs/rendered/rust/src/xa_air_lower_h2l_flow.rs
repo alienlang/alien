@@ -1960,7 +1960,7 @@ pub fn xa_air_h2l_fp_mat_vt(ps: Val, subst: Val, valtbl: Val) -> Val {
 pub fn xa_air_h2l_blks_loop_term(blocks: Val, b: Val, nb: Val, valtbl: Val, bvt: Val, fp: Val, up: Val, seed: Val, insts: Val, term: Val, st1: Val, st: Val) -> Val {
     let st2 = xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, insts.len(), bvt, blocks, st1));
     let sub2 = xa_air_h2l_st_subst(st2);
-    let nterm = (if term.is_none() { None } else { (if (sub2.len() == 0) { term } else { {
+    let nterm0 = (if term.is_none() { None } else { (if (sub2.len() == 0) { term } else { {
         let targs = xa_air_term_args(term);
         let ntargs = xa_air_h2l_subst_ops(targs, sub2);
         if al_eq(ntargs, targs) {
@@ -1969,8 +1969,9 @@ pub fn xa_air_h2l_blks_loop_term(blocks: Val, b: Val, nb: Val, valtbl: Val, bvt:
             xa_air_mk_term(xa_air_term_op(term), ntargs, xa_air_term_src(term), xa_air_term_attrs(term))
         }
     } }) });
+    let err_pr = xa_air_h2l_maybe_error_str_term(term, nterm0, bvt, blocks, st2);
     xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, up, seed, xa_air_h2l_st_set_subst(
-        xa_word_u64_close_both(nterm, fp, up, valtbl, blocks, st2),
+        xa_word_u64_close_both(head(err_pr), fp, up, valtbl, blocks, tail(err_pr)),
         xa_air_h2l_st_subst(st)
     ))
 }
@@ -4566,7 +4567,8 @@ pub fn xa_air_h2l_fn_core(fn_: Val, fn_base: Val, data_map: Val) -> Val {
     };
     let fattrs = xa_air_fn_attrs(fn_);
     let sz_p = al_or(xa_air_v_has_attr_p(fattrs, "opt-size"), || xa_air_v_has_attr_p(fattrs, "wasm-compact"));
-    let o2_p = (if (al_truthy(&(sz_p)) && al_truthy(&(xa_air_v_has_attr_p(fattrs, "tgt-wasm")))) { sym("size-wasm") } else { (if al_truthy(&(sz_p)) { sym("size") } else { (if al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt"))) { true } else { None }) }) });
+    let wasm_p = xa_air_v_has_attr_p(fattrs, "tgt-wasm");
+    let o2_p = (if (al_truthy(&(sz_p)) && al_truthy(&(wasm_p))) { sym("size-wasm") } else { (if al_truthy(&(sz_p)) { sym("size") } else { (if (al_truthy(&(wasm_p)) && al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt")))) { sym("o2-wasm") } else { (if al_truthy(&(xa_air_v_has_attr_p(fattrs, "loop-opt"))) { true } else { None }) }) }) });
     let uvals0 = (if al_truthy(&(nth(6, sr))) { xa_air_h2l_reserve_params(fparams, valtbl) } else { None });
     let st0a = xa_air_h2l_st_set_o2(
         xa_air_h2l_st_set_elidebox(

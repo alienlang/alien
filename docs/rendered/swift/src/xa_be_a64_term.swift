@@ -1732,7 +1732,11 @@ private func xaBeA64LowerTermG2(_ st: Any?, _ bid: Any?, _ airFn: Any?, _ opstr:
             return xaBeA64EmitTrapCall(xaBeA64TrapLabel(kind), fr, st)
         }
     } else if opstr == "unreachable" {
-        return xaBeA64EmitTrapCall("rt_err_type", fr, st)
+        if (pairp(st.0) && st.0.0 == ["bl", "rt_b_error_str"]) {
+            return xaBeA64Emit(["brk", 0], st)
+        } else {
+            return xaBeA64EmitTrapCall("rt_err_type", fr, st)
+        }
     } else {
         fatalError("Unknown AIR terminator in xa_be_a64: " + opstr)
     }

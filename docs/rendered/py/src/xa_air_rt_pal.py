@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -142,6 +142,7 @@ def xa_air_rt_pal_data():
         [sym("data"), "rt_d_mb_revoked", "string", "mut-bytes: slice revoked after export-c return\n"],
         [sym("data"), "rt_d_mb_wrong_thr", "string", "mut-bytes: wrong thread\n"],
         [sym("data"), "rt_d_mb_cap", "string", "c-mut-bytes: too many active borrowed slices (max 64)\n"],
+        [sym("data"), "rt_d_mb_ro", "string", "c-bytes-view: read-only view cannot be mutated\n"],
         [sym("data"), "rt_d_ffi_bmi2_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
         [sym("data"), "rt_d_lib_pagesz", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
         [sym("data"), "rt_d_pal_main_stk_top", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
@@ -5862,12 +5863,127 @@ def xa_air_rt_pal_drop_fallback_tramp(fns, acc):
     else:
         return xa_air_rt_pal_drop_fallback_tramp(tail(fns), cons(head(fns), acc))
 
+# Read-only `c-bytes-view` marshaler and reader resolver (shares the 64-slot TC LIFO revocation stack with `mut-bytes`).
+# local
+def xa_air_rt_pal_bytes_view_core():
+    return [
+        [
+            sym("routine"),
+            "rt_ffi_cbytes_view_to_val",
+            [[sym("p"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("v"), sym("val"), [sym("call"), "rt_ffi_cmutbytes_to_val", sym("p"), sym("n")]],
+                    [sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("and"), sym("w"), 7], 5],
+                    [
+                        sym("let"),
+                        [[sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]]]],
+                        [sym("store"), sym("i64"), sym("op"), 8, [sym("or"), [sym("load"), sym("i64"), sym("op"), 8], 64]]
+                    ]
+                ],
+                [sym("ret"), sym("v")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_mut_bytes_resolve_ro",
+            [[sym("v"), sym("val")]],
+            sym("->"),
+            [sym("i64"), sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("progn"), [sym("call-void"), "rt_sb_cap_err"], [sym("ret"), 0, 0]]
+            ],
+            [
+                sym("let"),
+                [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("and"), sym("w"), 7], 5],
+                    [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), 0, 0]]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("op"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]]],
+                        [sym("sub"), sym("i64"), [sym("and"), [sym("load"), sym("i64"), sym("op"), 0], 248]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("sub"), 96],
+                        [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), 0, 0]]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [sym("raw_idx"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 8]],
+                            [sym("gen"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 16]],
+                            [sym("otc"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 24]],
+                            [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("otc"), sym("tc")],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_mb_wrong_thr"]],
+                                [sym("ret"), 0, 0]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("=="), sym("gen"), 0], [sym("u>="), sym("raw_idx"), 128]],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_mb_revoked"]],
+                                [sym("ret"), 0, 0]
+                            ]
+                        ],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("sp"),
+                                    sym("ptr"),
+                                    [
+                                        sym("i64->ptr"),
+                                        [sym("+"), [sym("+"), sym("tc"), 74240], [sym("*"), [sym("and"), sym("raw_idx"), 63], 48]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("load"), sym("i64"), sym("sp"), 16], sym("gen")],
+                                [
+                                    sym("progn"),
+                                    [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_mb_revoked"]],
+                                    [sym("ret"), 0, 0]
+                                ]
+                            ],
+                            [sym("ret"), [sym("load"), sym("i64"), sym("sp"), 24], [sym("load"), sym("i64"), sym("sp"), 32]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+
 # Zero-copy borrowed mutable output slice (`c-mut-bytes` -> `mut-bytes`, subtag 96) with LIFO TC revocation.
 # Slot table at TC+74240..77311 (64 x 48B): {prev_cleanup @0, sz=1 @8, gen @16, base @24, len @32, idx @40};
 # current stack depth at TC+74224. Automatically revoked on export-c return/trap via TC[70064] (ffi-cleanup-top).
 # local
 def xa_air_rt_pal_mut_bytes_core():
-    return xa_append_fast([
+    return xa_append_fast(xa_air_rt_pal_bytes_view_core(), xa_append_fast([
         [
             sym("routine"),
             "rt_ffi_cmutbytes_to_val",
@@ -6095,6 +6211,11 @@ def xa_air_rt_pal_mut_bytes_core():
                         ],
                         [
                             sym("if"),
+                            [sym("!="), [sym("and"), sym("sidx"), 64], 0],
+                            [sym("progn"), [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_mb_ro"]], [sym("ret"), 0, 0]]
+                        ],
+                        [
+                            sym("if"),
                             [sym("or"), [sym("=="), sym("gen"), 0], [sym("u>="), sym("sidx"), 64]],
                             [
                                 sym("progn"),
@@ -6162,7 +6283,7 @@ def xa_air_rt_pal_mut_bytes_core():
             [
                 sym("let-mv"),
                 [[sym("base"), sym("i64")], [sym("blen"), sym("i64")]],
-                [sym("call"), "rt_mut_bytes_resolve", sym("v")],
+                [sym("call"), "rt_mut_bytes_resolve_ro", sym("v")],
                 [sym("ret"), [sym("i64->val"), [sym("shl"), sym("blen"), 3]]]
             ]
         ]
@@ -6186,7 +6307,7 @@ def xa_air_rt_pal_mut_bytes_core():
                     [
                         sym("let-mv"),
                         [[sym("base"), sym("i64")], [sym("blen"), sym("i64")]],
-                        [sym("call"), "rt_mut_bytes_resolve", sym("v")],
+                        [sym("call"), "rt_mut_bytes_resolve_ro", sym("v")],
                         [
                             sym("let"),
                             [[sym("off"), sym("i64"), [sym("sar"), sym("ow"), 3]]],
@@ -6245,7 +6366,7 @@ def xa_air_rt_pal_mut_bytes_core():
                     [
                         sym("let-mv"),
                         [[sym("base"), sym("i64")], [sym("blen"), sym("i64")]],
-                        [sym("call"), "rt_mut_bytes_resolve", sym("v")],
+                        [sym("call"), "rt_mut_bytes_resolve_ro", sym("v")],
                         [
                             sym("let"),
                             [[sym("off"), sym("i64"), [sym("sar"), sym("ow"), 3]]],
@@ -6269,7 +6390,7 @@ def xa_air_rt_pal_mut_bytes_core():
                 ]
             ]
         ]
-    ))
+    )))
 
 # Checked LE byte/u16/u32/i64 writers and bulk fill/copy on `mut-bytes` (zero heap allocation, nogc).
 # local
@@ -6480,7 +6601,7 @@ def xa_air_rt_pal_mut_bytes_write():
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("sw"), 5]], 8]
                             ]
                         ],
-                        [sym("if"), [sym("=="), sym("sub"), 96], [sym("tailcall"), "rt_mut_bytes_resolve", sym("src")]],
+                        [sym("if"), [sym("=="), sym("sub"), 96], [sym("tailcall"), "rt_mut_bytes_resolve_ro", sym("src")]],
                         [sym("if"), [sym("=="), sym("sub"), 64], [sym("tailcall"), "rt_ext_bytes_resolve", sym("src")]]
                     ]
                 ],

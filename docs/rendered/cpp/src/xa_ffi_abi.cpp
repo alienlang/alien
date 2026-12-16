@@ -704,6 +704,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_equal(ty, "c-ptr") ||
       al_equal(ty, "c-str") ||
       al_equal(ty, "c-bytes") ||
+      al_equal(ty, "c-bytes-view") ||
       al_equal(ty, "c-mut-bytes")));
 }
 
@@ -757,7 +758,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "bool";
   } else if (al_equal(ty, "c-str") || al_equal(ty, "c-bytes")) {
     return "str";
-  } else if (al_equal(ty, "c-mut-bytes")) {
+  } else if (al_equal(ty, "c-mut-bytes") || al_equal(ty, "c-bytes-view")) {
     return "mut-bytes";
   } else {
     return int64_t{0};
@@ -806,7 +807,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_equal(norm_ty, "bool");
   } else if (al_equal(ffi_ty, "c-str") || al_equal(ffi_ty, "c-bytes")) {
     return al_equal(norm_ty, "str");
-  } else if (al_equal(ffi_ty, "c-mut-bytes")) {
+  } else if (al_equal(ffi_ty, "c-mut-bytes") || al_equal(ffi_ty, "c-bytes-view")) {
     return al_equal(norm_ty, "mut-bytes");
   } else {
     return nullptr;
@@ -839,7 +840,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         true
       );
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes") || al_equal(rty, "c-mut-bytes")) {
+      if (al_equal(rty, "c-str") ||
+        al_equal(rty, "c-bytes") ||
+        al_equal(rty, "c-bytes-view") ||
+        al_equal(rty, "c-mut-bytes")) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as c-fn return type"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid c-fn return type ", al_str(raw_ret))))));
@@ -885,7 +889,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         const auto ty = xa_ffi_type_tok(raw_ty);
         if (al_equal(ty, "void")) {
           throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, ": void is only allowed as a return type"))));
-        } else if ((al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes")) &&
+        } else if ((al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes")) &&
           (al_truthy(allow_cfn) || al_truthy(in_cfn))) {
           throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(ty, " is only supported in export-c parameters in v1"))))));
         } else if (al_is_null(xa_ffi_atomic_param_type_valid_p(ty))) {
@@ -951,7 +955,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto ctx = al_cat("extern-c ", al_str(aname_sym));
       const auto params = xa_ffi_parse_params_loop_opts(raw_ps, nullptr, nullptr, ctx, true, nullptr);
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes") || al_equal(rty, "c-mut-bytes")) {
+      if (al_equal(rty, "c-str") ||
+        al_equal(rty, "c-bytes") ||
+        al_equal(rty, "c-bytes-view") ||
+        al_equal(rty, "c-mut-bytes")) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as return type in v1"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
@@ -1047,7 +1054,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto ctx = al_cat("export-c ", c_sym);
       const auto params = xa_ffi_parse_params_loop_opts(raw_ps, nullptr, nullptr, ctx, nullptr, nullptr);
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes") || al_equal(rty, "c-mut-bytes")) {
+      if (al_equal(rty, "c-str") ||
+        al_equal(rty, "c-bytes") ||
+        al_equal(rty, "c-bytes-view") ||
+        al_equal(rty, "c-mut-bytes")) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as return type in v1"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
@@ -1099,7 +1109,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto ctx = al_cat("ffi-callback ", al_str(afn_sym));
       const auto params = xa_ffi_parse_params_loop_opts(raw_ps, nullptr, nullptr, ctx, nullptr, true);
       const auto rty = xa_ffi_type_tok(raw_ret);
-      if (al_equal(rty, "c-str") || al_equal(rty, "c-bytes") || al_equal(rty, "c-mut-bytes")) {
+      if (al_equal(rty, "c-str") ||
+        al_equal(rty, "c-bytes") ||
+        al_equal(rty, "c-bytes-view") ||
+        al_equal(rty, "c-mut-bytes")) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": ", al_cat(rty, " is param-only and disallowed as return type in v1"))))));
       } else if (al_is_null(xa_ffi_ret_type_valid_p(rty))) {
         throw std::runtime_error(al_str(al_cat("FFI error in ", al_cat(ctx, al_cat(": invalid FFI return type ", al_str(raw_ret))))));
@@ -2608,7 +2621,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "void *";
   } else if (al_equal(ty, "c-str")) {
     return "const char *";
-  } else if (al_equal(ty, "c-bytes")) {
+  } else if (al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view")) {
     return "const uint8_t *";
   } else if (al_equal(ty, "c-mut-bytes")) {
     return "uint8_t *";
@@ -2793,7 +2806,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto pnm0 = al_if(al_has(cb_set, pnm_raw), [&]() { return al_cat("p_", pnm_raw); }, [&]() { return pnm_raw; });
     const auto pnm = xa_ffi_c99_dedup_param(pnm0, idx, seen);
     const auto nseen0 = al_put(seen, pnm, true);
-    const auto is_cb = (al_equal(al_tail(p), "c-bytes") || al_equal(al_tail(p), "c-mut-bytes"));
+    const auto is_cb = (al_equal(al_tail(p), "c-bytes") ||
+      al_equal(al_tail(p), "c-bytes-view") ||
+      al_equal(al_tail(p), "c-mut-bytes"));
     const auto lnm0 = al_if(al_truthy(is_cb), [&]() { return al_cat(pnm, "_len"); }, [&]() { return ""; });
     const auto lnm = [&]() -> AlVal {
       if (al_truthy(is_cb)) {
@@ -3216,7 +3231,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else {
     const auto ty = xa_ffi_param_ty_of(al_head(ps));
     const auto sz = xa_ffi_type_size(ty);
-    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes")) {
+    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes")) {
       const auto p_cls = ((pos < int64_t{4}) ? "gpr" : "stack");
       const auto p_slot = al_if((pos < int64_t{4}), [&]() { return pos; }, [&]() { return al_fx_add(int64_t{32}, al_fx_mul(al_fx_sub(pos, int64_t{4}), int64_t{8})); });
       const auto p1 = al_fx_add(pos, int64_t{1});
@@ -3264,7 +3279,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto ty = xa_ffi_param_ty_of(al_head(ps));
     const auto sz = xa_ffi_type_size(ty);
     const auto is_fpr = xa_ffi_type_is_fpr_p(ty);
-    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes")) {
+    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes")) {
       const auto p_cls = ((gpr < max_gpr) ? "gpr" : "stack");
       const auto p_slot = al_if((gpr < max_gpr), [&]() { return gpr; }, [&]() { return stk_off; });
       const auto g1 = al_if((gpr < max_gpr), [&]() { return al_fx_add(gpr, int64_t{1}); }, [&]() { return gpr; });
@@ -3325,7 +3340,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto sz = xa_ffi_type_size(ty);
     const auto is_fpr = xa_ffi_type_is_fpr_p(ty);
     const auto is_var = ((nfixed > int64_t{0}) && (idx >= nfixed));
-    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes")) {
+    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes")) {
       const auto p_cls = ((gpr < int64_t{8}) ? "gpr" : "stack");
       const auto p_off = al_if((gpr < int64_t{8}), [&]() { return gpr; }, [&]() { return xa_ffi_align_up(stk_off, int64_t{8}); });
       const auto g1 = al_if((gpr < int64_t{8}), [&]() { return al_fx_add(gpr, int64_t{1}); }, [&]() { return gpr; });

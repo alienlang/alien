@@ -644,7 +644,7 @@ private func xaBeA64RtFixedArity1G2(_ rtName: Any?) -> Any? {
             return -1
         }
     case 25:
-        if rtName == "rt_b_bytes_find_non_ascii" {
+        if (rtName == "rt_b_bytes_find_non_ascii" || rtName == "rt_ffi_cbytes_view_to_val") {
             return 2
         } else {
             return -1

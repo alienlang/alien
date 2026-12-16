@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 212 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_r22_fn/1, xa_air_r1_collect_lt/11, xa_air_r1_lt_ok_p/9, xa_air_r1_any_dom_s3/6, xa_air_opt_lv_lin_mul/4, xa_air_opt_lv_lin_mul_root/3, xa_air_opt_lv_match_sdiv/2, xa_air_opt_lv_match_fdiv/2, xa_air_opt_lv_match_fmod/3, xa_air_opt_lv_i32_unwrap/1, xa_air_opt_lv_i32_get_iv/2, xa_air_opt_lv_i32_lnames/3, xa_air_opt_lv_sv_small_div/7, xa_air_opt_r8_memloop_fn/1, xa_air_opt_r8_fold_idx_mem_fn/1, xa_air_opt_r8_constprop_index/1, xa_air_opt_r8_constprop_mod/2, xa_air_opt_r8_sink_extract_fn/1, xa_air_opt_r8_cold_ret_fn/1, xa_air_opt_r8_ifconv_inc_fn/1, xa_air_rt_s_sum_atom/2, xa_air_rt_s_sum_atom_p/1, xa_air_rt_s_sum_parts/1, xa_air_rt_s_sum_atoms_for/3, xa_air_rt_s_sum_noovf_p/3, xa_air_rt_s_prop_sum_lb/3, xa_air_rt_s_sum_inbounds_p/5, xa_air_rt_s_lin_sum_atom/2, xa_air_rt_s_post_cmp_sums/3, xa_air_rt_s_elim_sums/2, xa_air_rt_s_sum_has_p/2, xa_air_rt_s_sum3_after_while/5, xa_air_rt_s_while_nonzero_trip/4, xa_air_dt_unsafe_p/3, xa_air_opt_dedup_traps_fn/1, xa_air_r8_mk/4, xa_air_r8_opstr/1, xa_air_r8_load3_var/2, xa_air_r8_term_edges/4, xa_air_r8_ren_blk/6, xa_air_r8_emit_zand/5, xa_air_r8_fresh_n/5, xa_air_r8_loop_ctx/4, xa_air_r8_hdr_dset/4, xa_air_kd_sec_backs/7, xa_air_opt_kd_sec_bounds/9, xa_air_kd_has_self_tc_p/4, xa_air_kd_param_rng_fact/2, xa_air_kd_merge_b0_seed/2, xa_air_kd_build_mod8_m/5, xa_air_kd_stamp_hdr_rngs/4]).
 
@@ -6388,76 +6388,6 @@ xa_air_dt_unsafe_p(Blks, Bi, Nb) ->
                     al_truthy(xa_air_dt_unsafe_insts_p(Is, 0, al_len(Is))))) of
                 true -> true;
                 false -> xa_air_dt_unsafe_p(Blks, al_wrap((Bi + 1)), Nb)
-            end
-    end.
-
-%% Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
-% local
-xa_air_dt_blk_key(B) ->
-    Ps = xa_air_blk_params(B),
-    Is = xa_air_blk_insts(B),
-    Ni = case (is_tuple(Is) andalso element(1, Is) =:= al_vec) of
-        true -> al_len(Is);
-        false -> 0
-    end,
-    Tm = xa_air_blk_term(B),
-    case (Tm =:= nil orelse Tm =:= []) of
-        true -> nil;
-        false ->
-            Top = al_str(xa_air_term_op(Tm)),
-            Ta = xa_air_term_args(Tm),
-            case (Ps =:= nil orelse Ps =:= []) of
-                true -> case ((Ni =:= 0) andalso (Top =:= "unreachable")) of
-                    true -> "unr";
-                    false -> case ((Ni =:= 0) andalso
-                        (Top =:= "trap") andalso
-                        (xa_list_len(Ta) =:= 1) andalso
-                        (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym')) of
-                        true -> ("t0:" ++ al_str(xa_air_v_op_arg1(al_car(Ta))));
-                        false -> case ((Ni =:= 0) andalso
-                            (Top =:= "trap") andalso
-                            (xa_list_len(Ta) =:= 2) andalso
-                            (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym') andalso
-                            (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "user") andalso
-                            (xa_air_v_op_tag(al_nth(1, Ta)) =:= 'imm-data')) of
-                            true -> ("u1:" ++ al_str(xa_air_v_op_arg1(al_nth(1, Ta))));
-                            false -> case ((Ni =:= 1) andalso
-                                (Top =:= "trap") andalso
-                                (xa_list_len(Ta) =:= 2) andalso
-                                (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym') andalso
-                                (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "user") andalso
-                                (xa_air_v_op_tag(al_nth(1, Ta)) =:= var)) of
-                                true -> I0 = al_at(Is, 0),
-                                Ds = xa_air_inst_dsts(I0),
-                                Ia = xa_air_inst_args(I0),
-                                case ((al_str(xa_air_inst_op(I0)) =:= "h.const") andalso
-                                    (is_list(Ds) andalso Ds =/= []) andalso
-                                    al_null(al_cdr(Ds)) andalso
-                                    (al_nth(0, al_car(Ds)) =:= xa_air_v_op_arg1(al_nth(1, Ta))) andalso
-                                    (xa_list_len(Ia) =:= 1) andalso
-                                    (xa_air_v_op_tag(al_car(Ia)) =:= 'imm-data')) of
-                                    true -> ("u1:" ++ al_str(xa_air_v_op_arg1(al_car(Ia))));
-                                    false -> nil
-                                end;
-                                false -> nil
-                            end
-                        end
-                    end
-                end;
-                false -> case ((is_list(Ps) andalso Ps =/= []) andalso
-                    al_null(al_cdr(Ps)) andalso
-                    (al_str(al_nth(1, al_car(Ps))) =:= "val") andalso
-                    al_null(xa_air_v_param_facts(al_car(Ps))) andalso
-                    (Ni =:= 0) andalso
-                    (Top =:= "trap") andalso
-                    (xa_list_len(Ta) =:= 2) andalso
-                    (xa_air_v_op_tag(al_car(Ta)) =:= 'imm-sym') andalso
-                    (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "i64") andalso
-                    (xa_air_v_op_tag(al_nth(1, Ta)) =:= var) andalso
-                    (xa_air_v_op_arg1(al_nth(1, Ta)) =:= al_nth(0, al_car(Ps)))) of
-                    true -> "i64p";
-                    false -> nil
-                end
             end
     end.
 

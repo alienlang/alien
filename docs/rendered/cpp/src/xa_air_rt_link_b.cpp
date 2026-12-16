@@ -654,6 +654,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_ffi_ext_bytes_wrap") ||
         al_equal(nm, "rt_clo_ffi_ext_bytes_wrap") ||
         al_equal(nm, "rt_ffi_cmutbytes_to_val") ||
+        al_equal(nm, "rt_ffi_cbytes_view_to_val") ||
         al_equal(nm, "rt_b_ext_bytes_from_str") ||
         al_equal(nm, "rt_lib_ext_bytes_register")));
   }())) {

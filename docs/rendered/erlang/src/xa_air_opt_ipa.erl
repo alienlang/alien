@@ -4767,7 +4767,8 @@ xa_be_x64_tc_ovf_noreturn_p(Lbl) ->
             (Lbl =:= "rt_sandbox_fuel_err") orelse
             (Lbl =:= "rt_gc_oom") orelse
             (Lbl =:= "rt_fatal_str") orelse
-            (Lbl =:= "rt_b_error"))).
+            (Lbl =:= "rt_b_error") orelse
+            (Lbl =:= "rt_b_error_str"))).
 
 %% Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via
 %% canonical prologue/epilogue (`push`/`pop`/`mov rbp,rsp`/`mov rsp,rbp`) or aligned 64-bit `[rbp-k]` load/store.
