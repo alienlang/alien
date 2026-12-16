@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 112 fns, 7 structs | 91 effectful]
+% [Alien pure view (erlang) | 114 fns, 7 structs | 93 effectful]
 % effects: spawn=6
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_send_file/4, acr_http_route/3, acr_http_route_prefix/3, acr_http_router_typed/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_https_serve_opts/5, acr_https_serve/4, acr_https_serve_routes_opts/5, acr_https_serve_routes/4, acr_http_request/7, acr_http_get/3, acr_http_post/5, acr_https_fetch_pinned/8, acr_https_connect_pinned/4, acr_https_session_request/6, acr_https_session_close/1, acr_http_serve_multi/4, acr_http_pool_start/2, acr_http_pool_request/8, acr_http_pool_stats/1, acr_http_pool_stop/1]).
@@ -165,11 +165,11 @@ a___acr_rt_tcp_write(Fd, Data, TimeoutMs) ->
 % !caps: !io
 % -spec write_http_wire(integer(), string(), integer()) -> boolean().
 write_http_wire(Fd, Wire, TimeoutMs) ->
-    _XarT18Tmp700 = a___acr_rt_tcp_write(Fd, Wire, TimeoutMs),
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = a___acr_rt_tcp_write(Fd, Wire, TimeoutMs),
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true -> nil;
         false ->
-            Nw = _XarT18Tmp700,
+            Nw = _XarT18Tmp703,
             (Nw =:= al_len(Wire))
     end.
 
@@ -185,54 +185,62 @@ write_http_response_parts(Fd, Status, Hdrs, Body, KeepAlive, TimeoutMs, HeadP) -
 % !caps: !io
 % -spec write_http_response(integer(), httpresp(), boolean(), integer(), boolean()) -> boolean().
 write_http_response(Fd, Resp, KeepAlive, TimeoutMs, HeadP) ->
-    _XarT18Tmp700 = Resp,
-    _XarT18Tmp701 = is_map(_XarT18Tmp700),
-    _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-        true -> maps:get(':status', _XarT18Tmp700, nil);
-        false -> nil
-    end,
-    _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-        true ->
-            case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                true -> is_map_key(':status', _XarT18Tmp700);
-                false -> true
-            end;
-        false -> nil
-    end,
-    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+    _XarT18Tmp703 = Resp,
+    _XarT18Tmp704 = is_map(_XarT18Tmp703),
     _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-        true -> maps:get(':headers', _XarT18Tmp700, nil);
+        true -> maps:get(':status', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
         true ->
             case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                true -> is_map_key(':headers', _XarT18Tmp700);
+                true -> is_map_key(':status', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
     _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-        true -> maps:get(':body', _XarT18Tmp700, nil);
+        true -> maps:get(':headers', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
         true ->
             case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                true -> is_map_key(':body', _XarT18Tmp700);
+                true -> is_map_key(':headers', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp707) andalso al_truthy(_XarT18Tmp709)) of
+    _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
+    _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
+        true -> maps:get(':body', _XarT18Tmp703, nil);
+        false -> nil
+    end,
+    _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
         true ->
-            Status = _XarT18Tmp702,
-            Hdrs = _XarT18Tmp705,
-            Body = _XarT18Tmp708,
+            case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
+                true -> is_map_key(':body', _XarT18Tmp703);
+                false -> true
+            end;
+        false -> nil
+    end,
+    case (al_truthy(_XarT18Tmp710) andalso al_truthy(_XarT18Tmp712)) of
+        true ->
+            Status = _XarT18Tmp705,
+            Hdrs = _XarT18Tmp708,
+            Body = _XarT18Tmp711,
             write_http_response_parts(Fd, Status, Hdrs, Body, KeepAlive, TimeoutMs, HeadP);
         false -> erlang:error(match_failure)
     end.
+
+%% Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 and coalesces close_notify in one flush.
+% local
+% !caps: !io
+% -spec tls_write_http_response_parts_close(acr_tls:tlsconnection(), integer(), httprespheaders(), string(), boolean()) -> boolean().
+tls_write_http_response_parts_close(Conn, Status, Hdrs, Body, HeadP) ->
+    Wire = format_http_response_parts(Status, Hdrs, Body, nil, HeadP),
+    acr_tls:acr_tls_write_and_close_notify(Conn, Wire).
 
 %% Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
 % local
@@ -247,51 +255,51 @@ tls_write_http_response_parts(Conn, Status, Hdrs, Body, KeepAlive, HeadP) ->
 % !caps: !io
 % -spec tls_write_http_response(acr_tls:tlsconnection(), httpresp(), boolean(), boolean()) -> acr_tls:tlsconnection() | nil.
 tls_write_http_response(Conn, Resp, KeepAlive, HeadP) ->
-    _XarT18Tmp700 = Resp,
-    _XarT18Tmp701 = is_map(_XarT18Tmp700),
-    _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-        true -> maps:get(':status', _XarT18Tmp700, nil);
-        false -> nil
-    end,
-    _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-        true ->
-            case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                true -> is_map_key(':status', _XarT18Tmp700);
-                false -> true
-            end;
-        false -> nil
-    end,
-    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+    _XarT18Tmp703 = Resp,
+    _XarT18Tmp704 = is_map(_XarT18Tmp703),
     _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-        true -> maps:get(':headers', _XarT18Tmp700, nil);
+        true -> maps:get(':status', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
         true ->
             case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                true -> is_map_key(':headers', _XarT18Tmp700);
+                true -> is_map_key(':status', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
     _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-        true -> maps:get(':body', _XarT18Tmp700, nil);
+        true -> maps:get(':headers', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
         true ->
             case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                true -> is_map_key(':body', _XarT18Tmp700);
+                true -> is_map_key(':headers', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp707) andalso al_truthy(_XarT18Tmp709)) of
+    _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
+    _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
+        true -> maps:get(':body', _XarT18Tmp703, nil);
+        false -> nil
+    end,
+    _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
         true ->
-            Status = _XarT18Tmp702,
-            Hdrs = _XarT18Tmp705,
-            Body = _XarT18Tmp708,
+            case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
+                true -> is_map_key(':body', _XarT18Tmp703);
+                false -> true
+            end;
+        false -> nil
+    end,
+    case (al_truthy(_XarT18Tmp710) andalso al_truthy(_XarT18Tmp712)) of
+        true ->
+            Status = _XarT18Tmp705,
+            Hdrs = _XarT18Tmp708,
+            Body = _XarT18Tmp711,
             tls_write_http_response_parts(Conn, Status, Hdrs, Body, KeepAlive, HeadP);
         false -> erlang:error(match_failure)
     end.
@@ -426,13 +434,20 @@ tls_gate_linger(Me, DeadlineNs) ->
             end
     end.
 
+%% Entry point for a connection-scoped TLS stream gate actor (avoids per-connection closure allocation).
+% local
+% !caps: (!io !actors)
+% -spec tls_gate_start(pid()) -> atom().
+tls_gate_start(Owner) ->
+    erlang:monitor(process, Owner),
+    tls_gate_loop(Owner, 1, idle, nil, nil, nil).
+
 %% Spawn the gate for connection actor owner; it exits with owner (after the grace period if it streamed).
 % local
 % !caps: (!io !actors)
 % -spec tls_gate_spawn(pid()) -> pid().
 tls_gate_spawn(Owner) ->
-    spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Owner),
-    tls_gate_loop(Owner, 1, idle, nil, nil, nil) end, nil) end).
+    spawn(fun() -> tls_gate_start(Owner) end).
 
 %% Build a GateRes; the typed signature carries the tuple type out of recv-match clauses.
 % local
@@ -522,65 +537,65 @@ tls_gate_request(Gate, Cmd, Key, Nonce, WaitMs, RawFd) ->
 % !caps: (!io !actors)
 % -spec tls_gate_call(httpstreamhandle(), string(), boolean()) -> boolean().
 tls_gate_call(St, Wire, Finish) ->
-    _XarT18Tmp700 = St,
-    _XarT18Tmp701 = is_map(_XarT18Tmp700),
-    _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-        true -> maps:get(':tls-gate', _XarT18Tmp700, nil);
-        false -> nil
-    end,
-    _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-        true ->
-            case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                true -> is_map_key(':tls-gate', _XarT18Tmp700);
-                false -> true
-            end;
-        false -> nil
-    end,
-    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+    _XarT18Tmp703 = St,
+    _XarT18Tmp704 = is_map(_XarT18Tmp703),
     _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-        true -> maps:get(':tls-sid', _XarT18Tmp700, nil);
+        true -> maps:get(':tls-gate', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
         true ->
             case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                true -> is_map_key(':tls-sid', _XarT18Tmp700);
+                true -> is_map_key(':tls-gate', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
     _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-        true -> maps:get(':tls-fd', _XarT18Tmp700, nil);
+        true -> maps:get(':tls-sid', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
         true ->
             case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                true -> is_map_key(':tls-fd', _XarT18Tmp700);
+                true -> is_map_key(':tls-sid', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
     _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
-        true -> maps:get(':timeout-ms', _XarT18Tmp700, nil);
+        true -> maps:get(':tls-fd', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
         true ->
             case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
-                true -> is_map_key(':timeout-ms', _XarT18Tmp700);
+                true -> is_map_key(':tls-fd', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp710) andalso al_truthy(_XarT18Tmp712)) of
+    _XarT18Tmp713 = case al_truthy(_XarT18Tmp710) of true -> _XarT18Tmp712; false -> nil end,
+    _XarT18Tmp714 = case al_truthy(_XarT18Tmp713) of
+        true -> maps:get(':timeout-ms', _XarT18Tmp703, nil);
+        false -> nil
+    end,
+    _XarT18Tmp715 = case al_truthy(_XarT18Tmp713) of
         true ->
-            Gate = _XarT18Tmp702,
-            Sid = _XarT18Tmp705,
-            RawFd = _XarT18Tmp708,
-            Tmo = _XarT18Tmp711,
+            case (_XarT18Tmp714 =:= nil orelse _XarT18Tmp714 =:= false) of
+                true -> is_map_key(':timeout-ms', _XarT18Tmp703);
+                false -> true
+            end;
+        false -> nil
+    end,
+    case (al_truthy(_XarT18Tmp713) andalso al_truthy(_XarT18Tmp715)) of
+        true ->
+            Gate = _XarT18Tmp705,
+            Sid = _XarT18Tmp708,
+            RawFd = _XarT18Tmp711,
+            Tmo = _XarT18Tmp714,
             Me = self(),
             Nonce = sys_time_ns(),
             Res = tls_gate_request(
@@ -607,79 +622,79 @@ tls_gate_call(St, Wire, Finish) ->
 % !caps: (!io !actors)
 % -spec acr_http_stream_start(httpstreamreq(), integer(), #{K => U} | nil) -> httpstreamhandle().
 acr_http_stream_start(Rq, Status0, Headers) ->
-    _XarT18Tmp700 = Rq,
-    _XarT18Tmp701 = is_map(_XarT18Tmp700),
-    _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-        true -> maps:get(':fd', _XarT18Tmp700, nil);
-        false -> nil
-    end,
-    _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-        true ->
-            case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                true -> is_map_key(':fd', _XarT18Tmp700);
-                false -> true
-            end;
-        false -> nil
-    end,
-    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+    _XarT18Tmp703 = Rq,
+    _XarT18Tmp704 = is_map(_XarT18Tmp703),
     _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-        true -> maps:get(':method', _XarT18Tmp700, nil);
+        true -> maps:get(':fd', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
         true ->
             case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                true -> is_map_key(':method', _XarT18Tmp700);
+                true -> is_map_key(':fd', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
     _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-        true -> maps:get(':version', _XarT18Tmp700, nil);
+        true -> maps:get(':method', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
         true ->
             case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                true -> is_map_key(':version', _XarT18Tmp700);
+                true -> is_map_key(':method', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
     _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
-        true -> maps:get(':keep-alive', _XarT18Tmp700, nil);
+        true -> maps:get(':version', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
         true ->
             case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
-                true -> is_map_key(':keep-alive', _XarT18Tmp700);
+                true -> is_map_key(':version', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp713 = case al_truthy(_XarT18Tmp710) of true -> _XarT18Tmp712; false -> nil end,
     _XarT18Tmp714 = case al_truthy(_XarT18Tmp713) of
-        true -> maps:get(':write-timeout-ms', _XarT18Tmp700, nil);
+        true -> maps:get(':keep-alive', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp715 = case al_truthy(_XarT18Tmp713) of
         true ->
             case (_XarT18Tmp714 =:= nil orelse _XarT18Tmp714 =:= false) of
-                true -> is_map_key(':write-timeout-ms', _XarT18Tmp700);
+                true -> is_map_key(':keep-alive', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
-    case (al_truthy(_XarT18Tmp713) andalso al_truthy(_XarT18Tmp715)) of
+    _XarT18Tmp716 = case al_truthy(_XarT18Tmp713) of true -> _XarT18Tmp715; false -> nil end,
+    _XarT18Tmp717 = case al_truthy(_XarT18Tmp716) of
+        true -> maps:get(':write-timeout-ms', _XarT18Tmp703, nil);
+        false -> nil
+    end,
+    _XarT18Tmp718 = case al_truthy(_XarT18Tmp716) of
         true ->
-            Fd = _XarT18Tmp702,
-            Method = _XarT18Tmp705,
-            Version = _XarT18Tmp708,
-            ReqKa = _XarT18Tmp711,
-            Tmo = _XarT18Tmp714,
+            case (_XarT18Tmp717 =:= nil orelse _XarT18Tmp717 =:= false) of
+                true -> is_map_key(':write-timeout-ms', _XarT18Tmp703);
+                false -> true
+            end;
+        false -> nil
+    end,
+    case (al_truthy(_XarT18Tmp716) andalso al_truthy(_XarT18Tmp718)) of
+        true ->
+            Fd = _XarT18Tmp705,
+            Method = _XarT18Tmp708,
+            Version = _XarT18Tmp711,
+            ReqKa = _XarT18Tmp714,
+            Tmo = _XarT18Tmp717,
             Status = valid_http_status(Status0),
             NoBody = case status_no_body_p(Status) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -701,65 +716,65 @@ acr_http_stream_start(Rq, Status0, Headers) ->
                 false -> nil
             end,
             Wire = stream_head_wire(Status, Hdrs, NoBody, Raw, KaEff),
-            _XarT18Tmp700_1 = Rq,
-            _XarT18Tmp701_1 = is_map(_XarT18Tmp700_1),
-            _XarT18Tmp702_1 = case al_truthy(_XarT18Tmp701_1) of
-                true -> maps:get(':tls-conn', _XarT18Tmp700_1, nil);
-                false -> nil
-            end,
-            _XarT18Tmp703_1 = case al_truthy(_XarT18Tmp701_1) of
-                true ->
-                    case (_XarT18Tmp702_1 =:= nil orelse _XarT18Tmp702_1 =:= false) of
-                        true -> is_map_key(':tls-conn', _XarT18Tmp700_1);
-                        false -> true
-                    end;
-                false -> nil
-            end,
-            _XarT18Tmp704_1 = case al_truthy(_XarT18Tmp701_1) of true -> _XarT18Tmp703_1; false -> nil end,
+            _XarT18Tmp703_1 = Rq,
+            _XarT18Tmp704_1 = is_map(_XarT18Tmp703_1),
             _XarT18Tmp705_1 = case al_truthy(_XarT18Tmp704_1) of
-                true -> maps:get(':tls-owner', _XarT18Tmp700_1, nil);
+                true -> maps:get(':tls-conn', _XarT18Tmp703_1, nil);
                 false -> nil
             end,
             _XarT18Tmp706_1 = case al_truthy(_XarT18Tmp704_1) of
                 true ->
                     case (_XarT18Tmp705_1 =:= nil orelse _XarT18Tmp705_1 =:= false) of
-                        true -> is_map_key(':tls-owner', _XarT18Tmp700_1);
+                        true -> is_map_key(':tls-conn', _XarT18Tmp703_1);
                         false -> true
                     end;
                 false -> nil
             end,
             _XarT18Tmp707_1 = case al_truthy(_XarT18Tmp704_1) of true -> _XarT18Tmp706_1; false -> nil end,
             _XarT18Tmp708_1 = case al_truthy(_XarT18Tmp707_1) of
-                true -> maps:get(':tls-gate', _XarT18Tmp700_1, nil);
+                true -> maps:get(':tls-owner', _XarT18Tmp703_1, nil);
                 false -> nil
             end,
             _XarT18Tmp709_1 = case al_truthy(_XarT18Tmp707_1) of
                 true ->
                     case (_XarT18Tmp708_1 =:= nil orelse _XarT18Tmp708_1 =:= false) of
-                        true -> is_map_key(':tls-gate', _XarT18Tmp700_1);
+                        true -> is_map_key(':tls-owner', _XarT18Tmp703_1);
                         false -> true
                     end;
                 false -> nil
             end,
             _XarT18Tmp710_1 = case al_truthy(_XarT18Tmp707_1) of true -> _XarT18Tmp709_1; false -> nil end,
             _XarT18Tmp711_1 = case al_truthy(_XarT18Tmp710_1) of
-                true -> maps:get(':tls-epoch', _XarT18Tmp700_1, nil);
+                true -> maps:get(':tls-gate', _XarT18Tmp703_1, nil);
                 false -> nil
             end,
             _XarT18Tmp712_1 = case al_truthy(_XarT18Tmp710_1) of
                 true ->
                     case (_XarT18Tmp711_1 =:= nil orelse _XarT18Tmp711_1 =:= false) of
-                        true -> is_map_key(':tls-epoch', _XarT18Tmp700_1);
+                        true -> is_map_key(':tls-gate', _XarT18Tmp703_1);
                         false -> true
                     end;
                 false -> nil
             end,
-            case (al_truthy(_XarT18Tmp710_1) andalso al_truthy(_XarT18Tmp712_1)) of
+            _XarT18Tmp713_1 = case al_truthy(_XarT18Tmp710_1) of true -> _XarT18Tmp712_1; false -> nil end,
+            _XarT18Tmp714_1 = case al_truthy(_XarT18Tmp713_1) of
+                true -> maps:get(':tls-epoch', _XarT18Tmp703_1, nil);
+                false -> nil
+            end,
+            _XarT18Tmp715_1 = case al_truthy(_XarT18Tmp713_1) of
                 true ->
-                    TlsConn = _XarT18Tmp702_1,
-                    Owner = _XarT18Tmp705_1,
-                    Gate = _XarT18Tmp708_1,
-                    Epoch = _XarT18Tmp711_1,
+                    case (_XarT18Tmp714_1 =:= nil orelse _XarT18Tmp714_1 =:= false) of
+                        true -> is_map_key(':tls-epoch', _XarT18Tmp703_1);
+                        false -> true
+                    end;
+                false -> nil
+            end,
+            case (al_truthy(_XarT18Tmp713_1) andalso al_truthy(_XarT18Tmp715_1)) of
+                true ->
+                    TlsConn = _XarT18Tmp705_1,
+                    Owner = _XarT18Tmp708_1,
+                    Gate = _XarT18Tmp711_1,
+                    Epoch = _XarT18Tmp714_1,
                     Me = self(),
                     case (Me =:= Owner) of
                         true ->
@@ -780,28 +795,28 @@ acr_http_stream_start(Rq, Status0, Headers) ->
                         false -> #{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody, ':raw' => nil}
                     end;
                 false ->
-                    _XarT18Tmp701_2 = is_map(_XarT18Tmp700_1),
-                    _XarT18Tmp702_2 = case al_truthy(_XarT18Tmp701_2) of
-                        true -> maps:get(':tls-conn', _XarT18Tmp700_1, nil);
+                    _XarT18Tmp704_2 = is_map(_XarT18Tmp703_1),
+                    _XarT18Tmp705_2 = case al_truthy(_XarT18Tmp704_2) of
+                        true -> maps:get(':tls-conn', _XarT18Tmp703_1, nil);
                         false -> nil
                     end,
-                    _XarT18Tmp703_2 = case al_truthy(_XarT18Tmp701_2) of
+                    _XarT18Tmp706_2 = case al_truthy(_XarT18Tmp704_2) of
                         true ->
-                            case (_XarT18Tmp702_2 =:= nil orelse _XarT18Tmp702_2 =:= false) of
-                                true -> is_map_key(':tls-conn', _XarT18Tmp700_1);
+                            case (_XarT18Tmp705_2 =:= nil orelse _XarT18Tmp705_2 =:= false) of
+                                true -> is_map_key(':tls-conn', _XarT18Tmp703_1);
                                 false -> true
                             end;
                         false -> nil
                     end,
-                    case (al_truthy(_XarT18Tmp701_2) andalso al_truthy(_XarT18Tmp703_2)) of
+                    case (al_truthy(_XarT18Tmp704_2) andalso al_truthy(_XarT18Tmp706_2)) of
                         true -> #{':fd' => Fd, ':keep-alive' => nil, ':timeout-ms' => Tmo, ':ok' => nil, ':no-body' => NoBody, ':raw' => nil};
                         false ->
                             Ok = begin
-                                _XarT18Tmp700_2 = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
-                                case (_XarT18Tmp700_2 =:= nil orelse _XarT18Tmp700_2 =:= false) of
+                                _XarT18Tmp703_2 = acr_net:acr_tcp_write_opt(Fd, Wire, Tmo),
+                                case (_XarT18Tmp703_2 =:= nil orelse _XarT18Tmp703_2 =:= false) of
                                     true -> nil;
                                     false ->
-                                        Nw = _XarT18Tmp700_2,
+                                        Nw = _XarT18Tmp703_2,
                                         (Nw =:= al_len(Wire))
                                 end
                             end,
@@ -816,93 +831,93 @@ acr_http_stream_start(Rq, Status0, Headers) ->
 % !caps: (!io !actors)
 % -spec acr_http_stream_chunk(httpstreamhandle(), string()) -> boolean().
 acr_http_stream_chunk(St, Data) ->
-    _XarT18Tmp700 = St,
-    _XarT18Tmp701 = is_map(_XarT18Tmp700),
-    _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-        true -> maps:get(':ok', _XarT18Tmp700, nil);
-        false -> nil
-    end,
-    _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-        true ->
-            case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                true -> is_map_key(':ok', _XarT18Tmp700);
-                false -> true
-            end;
-        false -> nil
-    end,
-    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+    _XarT18Tmp703 = St,
+    _XarT18Tmp704 = is_map(_XarT18Tmp703),
     _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-        true -> maps:get(':no-body', _XarT18Tmp700, nil);
+        true -> maps:get(':ok', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
         true ->
             case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                true -> is_map_key(':no-body', _XarT18Tmp700);
+                true -> is_map_key(':ok', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
     _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-        true -> maps:get(':fd', _XarT18Tmp700, nil);
+        true -> maps:get(':no-body', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
         true ->
             case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                true -> is_map_key(':fd', _XarT18Tmp700);
+                true -> is_map_key(':no-body', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
     _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
-        true -> maps:get(':timeout-ms', _XarT18Tmp700, nil);
+        true -> maps:get(':fd', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
         true ->
             case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
-                true -> is_map_key(':timeout-ms', _XarT18Tmp700);
+                true -> is_map_key(':fd', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp713 = case al_truthy(_XarT18Tmp710) of true -> _XarT18Tmp712; false -> nil end,
     _XarT18Tmp714 = case al_truthy(_XarT18Tmp713) of
-        true -> maps:get(':raw', _XarT18Tmp700, nil);
+        true -> maps:get(':timeout-ms', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp715 = case al_truthy(_XarT18Tmp713) of
         true ->
             case (_XarT18Tmp714 =:= nil orelse _XarT18Tmp714 =:= false) of
-                true -> is_map_key(':raw', _XarT18Tmp700);
+                true -> is_map_key(':timeout-ms', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp716 = case al_truthy(_XarT18Tmp713) of true -> _XarT18Tmp715; false -> nil end,
     _XarT18Tmp717 = case al_truthy(_XarT18Tmp716) of
-        true -> maps:get(':tls-gate', _XarT18Tmp700, nil);
+        true -> maps:get(':raw', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp718 = case al_truthy(_XarT18Tmp716) of
         true ->
             case (_XarT18Tmp717 =:= nil orelse _XarT18Tmp717 =:= false) of
-                true -> is_map_key(':tls-gate', _XarT18Tmp700);
+                true -> is_map_key(':raw', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
-    case al_truthy(_XarT18Tmp716) of
+    _XarT18Tmp719 = case al_truthy(_XarT18Tmp716) of true -> _XarT18Tmp718; false -> nil end,
+    _XarT18Tmp720 = case al_truthy(_XarT18Tmp719) of
+        true -> maps:get(':tls-gate', _XarT18Tmp703, nil);
+        false -> nil
+    end,
+    _XarT18Tmp721 = case al_truthy(_XarT18Tmp719) of
         true ->
-            Ok = _XarT18Tmp702,
-            NoBody = _XarT18Tmp705,
-            Fd = _XarT18Tmp708,
-            Tmo = _XarT18Tmp711,
-            Raw = _XarT18Tmp714,
-            Gate = _XarT18Tmp717,
+            case (_XarT18Tmp720 =:= nil orelse _XarT18Tmp720 =:= false) of
+                true -> is_map_key(':tls-gate', _XarT18Tmp703);
+                false -> true
+            end;
+        false -> nil
+    end,
+    case al_truthy(_XarT18Tmp719) of
+        true ->
+            Ok = _XarT18Tmp705,
+            NoBody = _XarT18Tmp708,
+            Fd = _XarT18Tmp711,
+            Tmo = _XarT18Tmp714,
+            Raw = _XarT18Tmp717,
+            Gate = _XarT18Tmp720,
             case (not al_truthy(Ok)) of
                 true -> nil;
                 false -> case (al_truthy(NoBody) orelse (al_len(Data) =:= 0)) of
@@ -911,14 +926,14 @@ acr_http_stream_chunk(St, Data) ->
                         true -> Data;
                         false -> (int_to_hex(al_len(Data)) ++ "\r\n" ++ Data ++ "\r\n")
                     end,
-                    _XarT18Tmp700_1 = Gate,
-                    case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+                    _XarT18Tmp703_1 = Gate,
+                    case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
                         true ->
-                            _XarT18Tmp700_2 = acr_net:acr_tcp_write_opt(Fd, Frame, Tmo),
-                            case (_XarT18Tmp700_2 =:= nil orelse _XarT18Tmp700_2 =:= false) of
+                            _XarT18Tmp703_2 = acr_net:acr_tcp_write_opt(Fd, Frame, Tmo),
+                            case (_XarT18Tmp703_2 =:= nil orelse _XarT18Tmp703_2 =:= false) of
                                 true -> nil;
                                 false ->
-                                    Nw = _XarT18Tmp700_2,
+                                    Nw = _XarT18Tmp703_2,
                                     (Nw =:= al_len(Frame))
                             end;
                         false -> tls_gate_call(St, Frame, nil)
@@ -933,107 +948,107 @@ acr_http_stream_chunk(St, Data) ->
 % !caps: (!io !actors)
 % -spec acr_http_stream_end(httpstreamhandle()) -> httpstreamdone().
 acr_http_stream_end(St) ->
-    _XarT18Tmp700 = St,
-    _XarT18Tmp701 = is_map(_XarT18Tmp700),
-    _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-        true -> maps:get(':ok', _XarT18Tmp700, nil);
-        false -> nil
-    end,
-    _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-        true ->
-            case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                true -> is_map_key(':ok', _XarT18Tmp700);
-                false -> true
-            end;
-        false -> nil
-    end,
-    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+    _XarT18Tmp703 = St,
+    _XarT18Tmp704 = is_map(_XarT18Tmp703),
     _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-        true -> maps:get(':keep-alive', _XarT18Tmp700, nil);
+        true -> maps:get(':ok', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
         true ->
             case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                true -> is_map_key(':keep-alive', _XarT18Tmp700);
+                true -> is_map_key(':ok', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
     _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-        true -> maps:get(':no-body', _XarT18Tmp700, nil);
+        true -> maps:get(':keep-alive', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
         true ->
             case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                true -> is_map_key(':no-body', _XarT18Tmp700);
+                true -> is_map_key(':keep-alive', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
     _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
-        true -> maps:get(':raw', _XarT18Tmp700, nil);
+        true -> maps:get(':no-body', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
         true ->
             case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
-                true -> is_map_key(':raw', _XarT18Tmp700);
+                true -> is_map_key(':no-body', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp713 = case al_truthy(_XarT18Tmp710) of true -> _XarT18Tmp712; false -> nil end,
     _XarT18Tmp714 = case al_truthy(_XarT18Tmp713) of
-        true -> maps:get(':fd', _XarT18Tmp700, nil);
+        true -> maps:get(':raw', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp715 = case al_truthy(_XarT18Tmp713) of
         true ->
             case (_XarT18Tmp714 =:= nil orelse _XarT18Tmp714 =:= false) of
-                true -> is_map_key(':fd', _XarT18Tmp700);
+                true -> is_map_key(':raw', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp716 = case al_truthy(_XarT18Tmp713) of true -> _XarT18Tmp715; false -> nil end,
     _XarT18Tmp717 = case al_truthy(_XarT18Tmp716) of
-        true -> maps:get(':timeout-ms', _XarT18Tmp700, nil);
+        true -> maps:get(':fd', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp718 = case al_truthy(_XarT18Tmp716) of
         true ->
             case (_XarT18Tmp717 =:= nil orelse _XarT18Tmp717 =:= false) of
-                true -> is_map_key(':timeout-ms', _XarT18Tmp700);
+                true -> is_map_key(':fd', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
     _XarT18Tmp719 = case al_truthy(_XarT18Tmp716) of true -> _XarT18Tmp718; false -> nil end,
     _XarT18Tmp720 = case al_truthy(_XarT18Tmp719) of
-        true -> maps:get(':tls-gate', _XarT18Tmp700, nil);
+        true -> maps:get(':timeout-ms', _XarT18Tmp703, nil);
         false -> nil
     end,
     _XarT18Tmp721 = case al_truthy(_XarT18Tmp719) of
         true ->
             case (_XarT18Tmp720 =:= nil orelse _XarT18Tmp720 =:= false) of
-                true -> is_map_key(':tls-gate', _XarT18Tmp700);
+                true -> is_map_key(':timeout-ms', _XarT18Tmp703);
                 false -> true
             end;
         false -> nil
     end,
-    case al_truthy(_XarT18Tmp719) of
+    _XarT18Tmp722 = case al_truthy(_XarT18Tmp719) of true -> _XarT18Tmp721; false -> nil end,
+    _XarT18Tmp723 = case al_truthy(_XarT18Tmp722) of
+        true -> maps:get(':tls-gate', _XarT18Tmp703, nil);
+        false -> nil
+    end,
+    _XarT18Tmp724 = case al_truthy(_XarT18Tmp722) of
         true ->
-            Ok = _XarT18Tmp702,
-            Ka = _XarT18Tmp705,
-            NoBody = _XarT18Tmp708,
-            Raw = _XarT18Tmp711,
-            Fd = _XarT18Tmp714,
-            Tmo = _XarT18Tmp717,
-            Gate = _XarT18Tmp720,
+            case (_XarT18Tmp723 =:= nil orelse _XarT18Tmp723 =:= false) of
+                true -> is_map_key(':tls-gate', _XarT18Tmp703);
+                false -> true
+            end;
+        false -> nil
+    end,
+    case al_truthy(_XarT18Tmp722) of
+        true ->
+            Ok = _XarT18Tmp705,
+            Ka = _XarT18Tmp708,
+            NoBody = _XarT18Tmp711,
+            Raw = _XarT18Tmp714,
+            Fd = _XarT18Tmp717,
+            Tmo = _XarT18Tmp720,
+            Gate = _XarT18Tmp723,
             case (not al_truthy(Ok)) of
                 true -> #{':streamed' => true, ':keep-alive' => nil, ':ok' => nil};
                 false -> case (not (Gate =:= nil orelse Gate =:= [])) of
@@ -1049,11 +1064,11 @@ acr_http_stream_end(St) ->
                     false -> case (al_truthy(NoBody) orelse al_truthy(Raw)) of
                         true -> #{':streamed' => true, ':keep-alive' => Ka, ':ok' => true};
                         false -> WroteOk_1 = begin
-                            _XarT18Tmp700_1 = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo),
-                            case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+                            _XarT18Tmp703_1 = acr_net:acr_tcp_write_opt(Fd, "0\r\n\r\n", Tmo),
+                            case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
                                 true -> nil;
                                 false ->
-                                    Nw = _XarT18Tmp700_1,
+                                    Nw = _XarT18Tmp703_1,
                                     (Nw =:= 5)
                             end
                         end,
@@ -1128,11 +1143,11 @@ end, H2),
     case ((BodyCnt + al_len(Wire)) > 1152921504606846975) of
         true -> acr_http_text(500, "Internal Server Error");
         false ->
-            _XarT18Tmp700 = acr_net:acr_net_sendfile_status(Fd, Wire, Path, 0, BodyCnt, Tmo),
-            case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+            _XarT18Tmp703 = acr_net:acr_net_sendfile_status(Fd, Wire, Path, 0, BodyCnt, Tmo),
+            case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                 true -> #{':streamed' => true, ':keep-alive' => nil, ':ok' => nil};
                 false ->
-                    Nw = _XarT18Tmp700,
+                    Nw = _XarT18Tmp703,
                     case (Nw < 0) of
                         true -> acr_http_text(404, "Not Found");
                         false ->
@@ -1163,88 +1178,88 @@ acr_http_send_file(Rq, Status0, Headers, Path) ->
         true -> acr_http_text(404, "Not Found");
         false -> case (al_car(St) > 1152921504606846975) of
             true -> acr_http_text(500, "Internal Server Error");
-            false -> _XarT18Tmp700 = Rq,
-            _XarT18Tmp701 = is_map(_XarT18Tmp700),
-            _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':tls-conn', _XarT18Tmp700, nil);
+            false -> _XarT18Tmp703 = Rq,
+            _XarT18Tmp704 = is_map(_XarT18Tmp703),
+            _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':tls-conn', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                        true -> is_map_key(':tls-conn', _XarT18Tmp700);
+                    case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
+                        true -> is_map_key(':tls-conn', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            case (al_truthy(_XarT18Tmp701) andalso al_truthy(_XarT18Tmp703)) of
+            case (al_truthy(_XarT18Tmp704) andalso al_truthy(_XarT18Tmp706)) of
                 true -> send_file_read_fallback(Status, Hdrs, Closes, Path);
                 false ->
-                    _XarT18Tmp701_1 = is_map(_XarT18Tmp700),
-                    _XarT18Tmp702_1 = case al_truthy(_XarT18Tmp701_1) of
-                        true -> maps:get(':fd', _XarT18Tmp700, nil);
+                    _XarT18Tmp704_1 = is_map(_XarT18Tmp703),
+                    _XarT18Tmp705_1 = case al_truthy(_XarT18Tmp704_1) of
+                        true -> maps:get(':fd', _XarT18Tmp703, nil);
                         false -> nil
                     end,
-                    _XarT18Tmp703_1 = case al_truthy(_XarT18Tmp701_1) of
+                    _XarT18Tmp706_1 = case al_truthy(_XarT18Tmp704_1) of
                         true ->
-                            case (_XarT18Tmp702_1 =:= nil orelse _XarT18Tmp702_1 =:= false) of
-                                true -> is_map_key(':fd', _XarT18Tmp700);
+                            case (_XarT18Tmp705_1 =:= nil orelse _XarT18Tmp705_1 =:= false) of
+                                true -> is_map_key(':fd', _XarT18Tmp703);
                                 false -> true
                             end;
                         false -> nil
                     end,
-                    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701_1) of true -> _XarT18Tmp703_1; false -> nil end,
-                    _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-                        true -> maps:get(':method', _XarT18Tmp700, nil);
-                        false -> nil
-                    end,
-                    _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
-                        true ->
-                            case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                                true -> is_map_key(':method', _XarT18Tmp700);
-                                false -> true
-                            end;
-                        false -> nil
-                    end,
-                    _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
+                    _XarT18Tmp707 = case al_truthy(_XarT18Tmp704_1) of true -> _XarT18Tmp706_1; false -> nil end,
                     _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-                        true -> maps:get(':keep-alive', _XarT18Tmp700, nil);
+                        true -> maps:get(':method', _XarT18Tmp703, nil);
                         false -> nil
                     end,
                     _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
                         true ->
                             case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                                true -> is_map_key(':keep-alive', _XarT18Tmp700);
+                                true -> is_map_key(':method', _XarT18Tmp703);
                                 false -> true
                             end;
                         false -> nil
                     end,
-                    _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of
-                        true -> maps:get(':write-timeout-ms', _XarT18Tmp700, nil);
+                    _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
+                    _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
+                        true -> maps:get(':keep-alive', _XarT18Tmp703, nil);
                         false -> nil
                     end,
-                    _XarT18Tmp711 = case al_truthy(_XarT18Tmp707) of
+                    _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
                         true ->
-                            case (_XarT18Tmp710 =:= nil orelse _XarT18Tmp710 =:= false) of
-                                true -> is_map_key(':write-timeout-ms', _XarT18Tmp700);
+                            case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
+                                true -> is_map_key(':keep-alive', _XarT18Tmp703);
                                 false -> true
                             end;
                         false -> nil
                     end,
-                    case al_truthy(_XarT18Tmp707) of
+                    _XarT18Tmp713 = case al_truthy(_XarT18Tmp710) of
+                        true -> maps:get(':write-timeout-ms', _XarT18Tmp703, nil);
+                        false -> nil
+                    end,
+                    _XarT18Tmp714 = case al_truthy(_XarT18Tmp710) of
                         true ->
-                            _XarT18Tmp712 = case al_truthy(_XarT18Tmp709) of
-                                true -> _XarT18Tmp708;
+                            case (_XarT18Tmp713 =:= nil orelse _XarT18Tmp713 =:= false) of
+                                true -> is_map_key(':write-timeout-ms', _XarT18Tmp703);
+                                false -> true
+                            end;
+                        false -> nil
+                    end,
+                    case al_truthy(_XarT18Tmp710) of
+                        true ->
+                            _XarT18Tmp715 = case al_truthy(_XarT18Tmp712) of
+                                true -> _XarT18Tmp711;
                                 false -> nil
                             end,
-                            _XarT18Tmp713 = case al_truthy(_XarT18Tmp711) of
-                                true -> _XarT18Tmp710;
+                            _XarT18Tmp716 = case al_truthy(_XarT18Tmp714) of
+                                true -> _XarT18Tmp713;
                                 false -> 15000
                             end,
-                            Fd = _XarT18Tmp702_1,
-                            Method = _XarT18Tmp705,
-                            ReqKa = _XarT18Tmp712,
-                            Tmo = _XarT18Tmp713,
+                            Fd = _XarT18Tmp705_1,
+                            Method = _XarT18Tmp708,
+                            ReqKa = _XarT18Tmp715,
+                            Tmo = _XarT18Tmp716,
                             send_file_zero_copy(Fd, Method, ReqKa, Tmo, Status, Hdrs, Closes, Path, al_car(St));
                         false -> send_file_read_fallback(Status, Hdrs, Closes, Path)
                     end
@@ -1297,11 +1312,11 @@ index_routes(Routes, Rank, Exact, Dynamic) ->
                 true -> index_routes(al_cdr(Routes), al_wrap((Rank + 1)), Exact, al_cons(Rank, Dynamic));
                 false ->
                     Paths = begin
-                        _XarT18Tmp700 = maps:get(Method, Exact, nil),
-                        case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+                        _XarT18Tmp703 = maps:get(Method, Exact, nil),
+                        case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                             true -> #{};
                             false ->
-                                Old = _XarT18Tmp700,
+                                Old = _XarT18Tmp703,
                                 Old
                         end
                     end,
@@ -1381,43 +1396,43 @@ end);
             Exact = al_car(Table),
             Dynamic = al_cdr(Table),
             Entries = al_apply(vec, Routes),
-            fun(Req_1) -> _XarT18Tmp700 = Req_1,
-                _XarT18Tmp701 = is_map(_XarT18Tmp700),
-                _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                    true -> maps:get(':method', _XarT18Tmp700, nil);
-                    false -> nil
-                end,
-                _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-                    true ->
-                        case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                            true -> is_map_key(':method', _XarT18Tmp700);
-                            false -> true
-                        end;
-                    false -> nil
-                end,
-                _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+            fun(Req_1) -> _XarT18Tmp703 = Req_1,
+                _XarT18Tmp704 = is_map(_XarT18Tmp703),
                 _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-                    true -> maps:get(':path', _XarT18Tmp700, nil);
+                    true -> maps:get(':method', _XarT18Tmp703, nil);
                     false -> nil
                 end,
                 _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                     true ->
                         case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                            true -> is_map_key(':path', _XarT18Tmp700);
+                            true -> is_map_key(':method', _XarT18Tmp703);
                             false -> true
                         end;
                     false -> nil
                 end,
-                case (al_truthy(_XarT18Tmp704) andalso al_truthy(_XarT18Tmp706)) of
+                _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
+                _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
+                    true -> maps:get(':path', _XarT18Tmp703, nil);
+                    false -> nil
+                end,
+                _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
                     true ->
-                        Method_1 = _XarT18Tmp702,
-                        Path_1 = _XarT18Tmp705,
+                        case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
+                            true -> is_map_key(':path', _XarT18Tmp703);
+                            false -> true
+                        end;
+                    false -> nil
+                end,
+                case (al_truthy(_XarT18Tmp707) andalso al_truthy(_XarT18Tmp709)) of
+                    true ->
+                        Method_1 = _XarT18Tmp705,
+                        Path_1 = _XarT18Tmp708,
                         Hit = begin
-                            _XarT18Tmp700_1 = maps:get(Method_1, Exact, nil),
-                            case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+                            _XarT18Tmp703_1 = maps:get(Method_1, Exact, nil),
+                            case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
                                 true -> nil;
                                 false ->
-                                    ByPath = _XarT18Tmp700_1,
+                                    ByPath = _XarT18Tmp703_1,
                                     maps:get(Path_1, ByPath, nil)
                             end
                         end,
@@ -1848,11 +1863,11 @@ serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache) ->
         (not (Resp =:= nil orelse Resp =:= [])) andalso
         (HeadP =:= al_at(Cache, 5))) of
         true ->
-            _XarT18Tmp700 = a___acr_rt_tcp_write(Fd, al_at(Cache, 3), WrTmo),
-            case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+            _XarT18Tmp703 = a___acr_rt_tcp_write(Fd, al_at(Cache, 3), WrTmo),
+            case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                 true -> nil;
                 false ->
-                    Nw = _XarT18Tmp700,
+                    Nw = _XarT18Tmp703,
                     case (Nw =:= al_at(Cache, 4)) of
                         true -> Cache;
                         false -> nil
@@ -1884,11 +1899,11 @@ serve_fresh_keep_alive(Fd, Resp, HeadP, WrTmo, Cache) ->
         (Ct =:= al_at(Cache, 2)) andalso
         (HeadP =:= al_at(Cache, 5))) of
         true ->
-            _XarT18Tmp700 = a___acr_rt_tcp_write(Fd, al_at(Cache, 3), WrTmo),
-            case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+            _XarT18Tmp703 = a___acr_rt_tcp_write(Fd, al_at(Cache, 3), WrTmo),
+            case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                 true -> nil;
                 false ->
-                    Nw = _XarT18Tmp700,
+                    Nw = _XarT18Tmp703,
                     case (Nw =:= al_at(Cache, 4)) of
                         true -> Cache;
                         false -> nil
@@ -1992,11 +2007,11 @@ end),
     end,
     case ((not (Cresp =:= nil orelse Cresp =:= [])) andalso (Resp =:= Cresp)) of
         true ->
-            _XarT18Tmp700 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
-            case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+            _XarT18Tmp703 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
+            case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                 true -> done;
                 false ->
-                    Nw = _XarT18Tmp700,
+                    Nw = _XarT18Tmp703,
                     case (Nw =:= Cwlen) of
                         true ->
                             conn_serve_memo(
@@ -2027,11 +2042,11 @@ end),
                     end
             end;
         false ->
-            _XarT18Tmp700_1 = serve_keep_alive_miss(Fd, Resp, HeadP, WrTmo, Cache),
-            case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+            _XarT18Tmp703_1 = serve_keep_alive_miss(Fd, Resp, HeadP, WrTmo, Cache),
+            case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
                 true -> done;
                 false ->
-                    Nc = _XarT18Tmp700_1,
+                    Nc = _XarT18Tmp703_1,
                     conn_serve_memo(
                         Fd,
                         Handler,
@@ -2207,11 +2222,11 @@ conn_serve_memo(Fd, Handler, Cfg, RemReqs, Wire, Wlen, Wtail7, Req, Hdrs, Pre, S
 end),
                                 case ((not (Cresp =:= nil orelse Cresp =:= [])) andalso (Resp =:= Cresp)) of
                                     true ->
-                                        _XarT18Tmp700 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
-                                        case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+                                        _XarT18Tmp703 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
+                                        case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                                             true -> done;
                                             false ->
-                                                Nw = _XarT18Tmp700,
+                                                Nw = _XarT18Tmp703,
                                                 case (Nw =:= Cwlen) of
                                                     true ->
                                                         conn_serve_memo(
@@ -2242,11 +2257,11 @@ end),
                                                 end
                                         end;
                                     false ->
-                                        _XarT18Tmp700_1 = serve_keep_alive_miss(Fd, Resp, HeadP, WrTmo, Cache),
-                                        case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+                                        _XarT18Tmp703_1 = serve_keep_alive_miss(Fd, Resp, HeadP, WrTmo, Cache),
+                                        case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
                                             true -> done;
                                             false ->
-                                                Nc = _XarT18Tmp700_1,
+                                                Nc = _XarT18Tmp703_1,
                                                 conn_serve_memo(
                                                     Fd,
                                                     Handler,
@@ -2342,11 +2357,11 @@ end, Req),
 end),
                                         case ((not (Cresp =:= nil orelse Cresp =:= [])) andalso (Resp_1 =:= Cresp)) of
                                             true ->
-                                                _XarT18Tmp700_2 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
-                                                case (_XarT18Tmp700_2 =:= nil orelse _XarT18Tmp700_2 =:= false) of
+                                                _XarT18Tmp703_2 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
+                                                case (_XarT18Tmp703_2 =:= nil orelse _XarT18Tmp703_2 =:= false) of
                                                     true -> done;
                                                     false ->
-                                                        Nw_1 = _XarT18Tmp700_2,
+                                                        Nw_1 = _XarT18Tmp703_2,
                                                         case (Nw_1 =:= Cwlen) of
                                                             true ->
                                                                 conn_serve_memo(
@@ -2377,11 +2392,11 @@ end),
                                                         end
                                                 end;
                                             false ->
-                                                _XarT18Tmp700_3 = serve_keep_alive_miss(Fd, Resp_1, HeadP, WrTmo, Cache),
-                                                case (_XarT18Tmp700_3 =:= nil orelse _XarT18Tmp700_3 =:= false) of
+                                                _XarT18Tmp703_3 = serve_keep_alive_miss(Fd, Resp_1, HeadP, WrTmo, Cache),
+                                                case (_XarT18Tmp703_3 =:= nil orelse _XarT18Tmp703_3 =:= false) of
                                                     true -> done;
                                                     false ->
-                                                        Nc_1 = _XarT18Tmp700_3,
+                                                        Nc_1 = _XarT18Tmp703_3,
                                                         conn_serve_memo(
                                                             Fd,
                                                             Handler,
@@ -2494,11 +2509,11 @@ conn_serve_exact(Fd, Handler, Cfg, RemReqs, Wire, Wlen, Req, Hdrs, HeadP, Want, 
 end),
                         case ((not (Cresp =:= nil orelse Cresp =:= [])) andalso (Resp =:= Cresp)) of
                             true ->
-                                _XarT18Tmp700 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
-                                case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+                                _XarT18Tmp703 = a___acr_rt_tcp_write(Fd, Cwire, WrTmo),
+                                case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                                     true -> done;
                                     false ->
-                                        Nw = _XarT18Tmp700,
+                                        Nw = _XarT18Tmp703,
                                         case (Nw =:= Cwlen) of
                                             true ->
                                                 conn_serve_exact(
@@ -2523,11 +2538,11 @@ end),
                                         end
                                 end;
                             false ->
-                                _XarT18Tmp700_1 = serve_keep_alive_miss(Fd, Resp, HeadP, WrTmo, Cache),
-                                case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+                                _XarT18Tmp703_1 = serve_keep_alive_miss(Fd, Resp, HeadP, WrTmo, Cache),
+                                case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
                                     true -> done;
                                     false ->
-                                        Nc = _XarT18Tmp700_1,
+                                        Nc = _XarT18Tmp703_1,
                                         conn_serve_exact(
                                             Fd,
                                             Handler,
@@ -2565,65 +2580,65 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache, Prev) ->
     case (RemReqs =< 0) of
         true -> 'max-requests';
         false ->
-            _XarT18Tmp700 = Cfg,
-            _XarT18Tmp701 = is_map(_XarT18Tmp700),
-            _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':read-timeout-ms', _XarT18Tmp700, nil);
-                false -> nil
-            end,
-            _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-                true ->
-                    case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                        true -> is_map_key(':read-timeout-ms', _XarT18Tmp700);
-                        false -> true
-                    end;
-                false -> nil
-            end,
-            _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+            _XarT18Tmp703 = Cfg,
+            _XarT18Tmp704 = is_map(_XarT18Tmp703),
             _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-                true -> maps:get(':write-timeout-ms', _XarT18Tmp700, nil);
+                true -> maps:get(':read-timeout-ms', _XarT18Tmp703, nil);
                 false -> nil
             end,
             _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                 true ->
                     case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                        true -> is_map_key(':write-timeout-ms', _XarT18Tmp700);
+                        true -> is_map_key(':read-timeout-ms', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
             _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
             _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-                true -> maps:get(':max-header-bytes', _XarT18Tmp700, nil);
+                true -> maps:get(':write-timeout-ms', _XarT18Tmp703, nil);
                 false -> nil
             end,
             _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
                 true ->
                     case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                        true -> is_map_key(':max-header-bytes', _XarT18Tmp700);
+                        true -> is_map_key(':write-timeout-ms', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
             _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
             _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
-                true -> maps:get(':max-body-bytes', _XarT18Tmp700, nil);
+                true -> maps:get(':max-header-bytes', _XarT18Tmp703, nil);
                 false -> nil
             end,
             _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
                 true ->
                     case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
-                        true -> is_map_key(':max-body-bytes', _XarT18Tmp700);
+                        true -> is_map_key(':max-header-bytes', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            case (al_truthy(_XarT18Tmp710) andalso al_truthy(_XarT18Tmp712)) of
+            _XarT18Tmp713 = case al_truthy(_XarT18Tmp710) of true -> _XarT18Tmp712; false -> nil end,
+            _XarT18Tmp714 = case al_truthy(_XarT18Tmp713) of
+                true -> maps:get(':max-body-bytes', _XarT18Tmp703, nil);
+                false -> nil
+            end,
+            _XarT18Tmp715 = case al_truthy(_XarT18Tmp713) of
                 true ->
-                    RdTmo = _XarT18Tmp702,
-                    WrTmo = _XarT18Tmp705,
-                    MaxHdr = _XarT18Tmp708,
-                    MaxBody = _XarT18Tmp711,
+                    case (_XarT18Tmp714 =:= nil orelse _XarT18Tmp714 =:= false) of
+                        true -> is_map_key(':max-body-bytes', _XarT18Tmp703);
+                        false -> true
+                    end;
+                false -> nil
+            end,
+            case (al_truthy(_XarT18Tmp713) andalso al_truthy(_XarT18Tmp715)) of
+                true ->
+                    RdTmo = _XarT18Tmp705,
+                    WrTmo = _XarT18Tmp708,
+                    MaxHdr = _XarT18Tmp711,
+                    MaxBody = _XarT18Tmp714,
                     Rr = read_http_request_from(Fd, Buf, Start, RdTmo, MaxHdr, MaxBody, WrTmo, Prev),
                     Req0 = al_at(Rr, 2),
                     case ((not (al_at(Rr, 0) =:= ok)) orelse (Req0 =:= nil orelse Req0 =:= [])) of
@@ -2641,51 +2656,51 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache, Prev) ->
                             end,
                             Tag;
                         false ->
-                            _XarT18Tmp700_1 = Req0,
-                            _XarT18Tmp701_1 = is_map(_XarT18Tmp700_1),
-                            _XarT18Tmp702_1 = case al_truthy(_XarT18Tmp701_1) of
-                                true -> maps:get(':keep-alive', _XarT18Tmp700_1, nil);
-                                false -> nil
-                            end,
-                            _XarT18Tmp703_1 = case al_truthy(_XarT18Tmp701_1) of
-                                true ->
-                                    case (_XarT18Tmp702_1 =:= nil orelse _XarT18Tmp702_1 =:= false) of
-                                        true -> is_map_key(':keep-alive', _XarT18Tmp700_1);
-                                        false -> true
-                                    end;
-                                false -> nil
-                            end,
-                            _XarT18Tmp704_1 = case al_truthy(_XarT18Tmp701_1) of true -> _XarT18Tmp703_1; false -> nil end,
+                            _XarT18Tmp703_1 = Req0,
+                            _XarT18Tmp704_1 = is_map(_XarT18Tmp703_1),
                             _XarT18Tmp705_1 = case al_truthy(_XarT18Tmp704_1) of
-                                true -> maps:get(':method', _XarT18Tmp700_1, nil);
+                                true -> maps:get(':keep-alive', _XarT18Tmp703_1, nil);
                                 false -> nil
                             end,
                             _XarT18Tmp706_1 = case al_truthy(_XarT18Tmp704_1) of
                                 true ->
                                     case (_XarT18Tmp705_1 =:= nil orelse _XarT18Tmp705_1 =:= false) of
-                                        true -> is_map_key(':method', _XarT18Tmp700_1);
+                                        true -> is_map_key(':keep-alive', _XarT18Tmp703_1);
                                         false -> true
                                     end;
                                 false -> nil
                             end,
                             _XarT18Tmp707_1 = case al_truthy(_XarT18Tmp704_1) of true -> _XarT18Tmp706_1; false -> nil end,
                             _XarT18Tmp708_1 = case al_truthy(_XarT18Tmp707_1) of
-                                true -> maps:get(':headers', _XarT18Tmp700_1, nil);
+                                true -> maps:get(':method', _XarT18Tmp703_1, nil);
                                 false -> nil
                             end,
                             _XarT18Tmp709_1 = case al_truthy(_XarT18Tmp707_1) of
                                 true ->
                                     case (_XarT18Tmp708_1 =:= nil orelse _XarT18Tmp708_1 =:= false) of
-                                        true -> is_map_key(':headers', _XarT18Tmp700_1);
+                                        true -> is_map_key(':method', _XarT18Tmp703_1);
                                         false -> true
                                     end;
                                 false -> nil
                             end,
-                            case (al_truthy(_XarT18Tmp707_1) andalso al_truthy(_XarT18Tmp709_1)) of
+                            _XarT18Tmp710_1 = case al_truthy(_XarT18Tmp707_1) of true -> _XarT18Tmp709_1; false -> nil end,
+                            _XarT18Tmp711_1 = case al_truthy(_XarT18Tmp710_1) of
+                                true -> maps:get(':headers', _XarT18Tmp703_1, nil);
+                                false -> nil
+                            end,
+                            _XarT18Tmp712_1 = case al_truthy(_XarT18Tmp710_1) of
                                 true ->
-                                    ReqKa = _XarT18Tmp702_1,
-                                    Method = _XarT18Tmp705_1,
-                                    Hdrs = _XarT18Tmp708_1,
+                                    case (_XarT18Tmp711_1 =:= nil orelse _XarT18Tmp711_1 =:= false) of
+                                        true -> is_map_key(':headers', _XarT18Tmp703_1);
+                                        false -> true
+                                    end;
+                                false -> nil
+                            end,
+                            case (al_truthy(_XarT18Tmp710_1) andalso al_truthy(_XarT18Tmp712_1)) of
+                                true ->
+                                    ReqKa = _XarT18Tmp705_1,
+                                    Method = _XarT18Tmp708_1,
+                                    Hdrs = _XarT18Tmp711_1,
                                     NextBuf = al_at(Rr, 3),
                                     NextStart = al_at(Rr, 4),
                                     Ka = case al_truthy(ReqKa) of true -> (RemReqs > 1); false -> nil end,
@@ -2699,11 +2714,11 @@ conn_serve_loop(Fd, Buf, Start, Handler, Cfg, RemReqs, Cache, Prev) ->
                                             serve_tcp_request(Fd, Handler, Req, nil, HeadP, WrTmo),
                                             done;
                                         false ->
-                                            _XarT18Tmp700_2 = serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache),
-                                            case (_XarT18Tmp700_2 =:= nil orelse _XarT18Tmp700_2 =:= false) of
+                                            _XarT18Tmp703_2 = serve_keep_alive(Fd, Handler, Req, HeadP, WrTmo, Cache),
+                                            case (_XarT18Tmp703_2 =:= nil orelse _XarT18Tmp703_2 =:= false) of
                                                 true -> done;
                                                 false ->
-                                                    Next = _XarT18Tmp700_2,
+                                                    Next = _XarT18Tmp703_2,
                                                     case al_truthy(al_at(Rr, 5)) of
                                                         true ->
                                                             Lim = al_wrap((MaxHdr + 4)),
@@ -2839,11 +2854,11 @@ reaper_await_downs(Active, DeadlineNs) ->
             case (RemMs =< 0) of
                 true -> nil;
                 false ->
-                    _XarT18Tmp700 = receive AlMsg_1 -> AlMsg_1 after RemMs -> nil end,
-                    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+                    _XarT18Tmp703 = receive AlMsg_1 -> AlMsg_1 after RemMs -> nil end,
+                    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                         true -> nil;
                         false ->
-                            Got = _XarT18Tmp700,
+                            Got = _XarT18Tmp703,
                             Msg = al_cdr(Got),
                             case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
                                 true -> Cpid = al_nth(1, Msg),
@@ -3045,8 +3060,8 @@ acceptor_park() ->
 % !caps: (!io !actors)
 % -spec accept_loop_actor(integer(), pid(), integer()) -> atom().
 accept_loop_actor(Lfd, Reaper, PollMs) ->
-    _XarT18Tmp700 = acr_net:acr_tcp_accept_opt(Lfd, PollMs),
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = acr_net:acr_tcp_accept_opt(Lfd, PollMs),
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true ->
             case al_truthy(listener_closed_p(Lfd)) of
                 true ->
@@ -3055,7 +3070,7 @@ accept_loop_actor(Lfd, Reaper, PollMs) ->
                 false -> accept_loop_actor(Lfd, Reaper, PollMs)
             end;
         false ->
-            Cfd = _XarT18Tmp700,
+            Cfd = _XarT18Tmp703,
             (Reaper ! Cfd),
             accept_loop_actor(Lfd, Reaper, PollMs)
     end.
@@ -3080,13 +3095,13 @@ bind_http_listeners(Port, Remaining, Listeners) ->
     case (Remaining =< 0) of
         true -> lists:reverse(Listeners);
         false ->
-            _XarT18Tmp700 = acr_net:acr_tcp_listen_reuseport_opt(Port),
-            case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+            _XarT18Tmp703 = acr_net:acr_tcp_listen_reuseport_opt(Port),
+            case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                 true ->
                     close_http_listeners(Listeners),
                     nil;
                 false ->
-                    Lp = _XarT18Tmp700,
+                    Lp = _XarT18Tmp703,
                     bind_http_listeners(Port, al_wrap((Remaining - 1)), al_cons(al_car(Lp), Listeners))
             end
     end.
@@ -3122,98 +3137,98 @@ http_listener_specs(Listeners, Reaper, PollMs, Idx) ->
 % local
 % -spec build_http_cfg(httpstartopts() | nil) -> httpcfg().
 build_http_cfg(Opts) ->
-    _XarT18Tmp700 = Opts,
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = Opts,
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true -> #{':read-timeout-ms' => 15000, ':write-timeout-ms' => 15000, ':max-header-bytes' => 65536, ':max-body-bytes' => 16777216, ':max-keep-alive-requests' => 1000};
         false ->
-            _XarT18Tmp701 = is_map(_XarT18Tmp700),
-            _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':read-timeout-ms', _XarT18Tmp700, nil);
+            _XarT18Tmp704 = is_map(_XarT18Tmp703),
+            _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':read-timeout-ms', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                        true -> is_map_key(':read-timeout-ms', _XarT18Tmp700);
+                    case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
+                        true -> is_map_key(':read-timeout-ms', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':write-timeout-ms', _XarT18Tmp700, nil);
+            _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':write-timeout-ms', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp705 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp708 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp704 =:= nil orelse _XarT18Tmp704 =:= false) of
-                        true -> is_map_key(':write-timeout-ms', _XarT18Tmp700);
+                    case (_XarT18Tmp707 =:= nil orelse _XarT18Tmp707 =:= false) of
+                        true -> is_map_key(':write-timeout-ms', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            _XarT18Tmp706 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':max-header-bytes', _XarT18Tmp700, nil);
+            _XarT18Tmp709 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':max-header-bytes', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp707 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp710 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp706 =:= nil orelse _XarT18Tmp706 =:= false) of
-                        true -> is_map_key(':max-header-bytes', _XarT18Tmp700);
+                    case (_XarT18Tmp709 =:= nil orelse _XarT18Tmp709 =:= false) of
+                        true -> is_map_key(':max-header-bytes', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            _XarT18Tmp708 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':max-body-bytes', _XarT18Tmp700, nil);
+            _XarT18Tmp711 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':max-body-bytes', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp709 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp712 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                        true -> is_map_key(':max-body-bytes', _XarT18Tmp700);
+                    case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
+                        true -> is_map_key(':max-body-bytes', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            _XarT18Tmp710 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':max-keep-alive-requests', _XarT18Tmp700, nil);
+            _XarT18Tmp713 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':max-keep-alive-requests', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp711 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp714 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp710 =:= nil orelse _XarT18Tmp710 =:= false) of
-                        true -> is_map_key(':max-keep-alive-requests', _XarT18Tmp700);
+                    case (_XarT18Tmp713 =:= nil orelse _XarT18Tmp713 =:= false) of
+                        true -> is_map_key(':max-keep-alive-requests', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            case al_truthy(_XarT18Tmp701) of
+            case al_truthy(_XarT18Tmp704) of
                 true ->
-                    _XarT18Tmp712 = case al_truthy(_XarT18Tmp703) of
-                        true -> _XarT18Tmp702;
+                    _XarT18Tmp715 = case al_truthy(_XarT18Tmp706) of
+                        true -> _XarT18Tmp705;
                         false -> 15000
                     end,
-                    _XarT18Tmp713 = case al_truthy(_XarT18Tmp705) of
-                        true -> _XarT18Tmp704;
+                    _XarT18Tmp716 = case al_truthy(_XarT18Tmp708) of
+                        true -> _XarT18Tmp707;
                         false -> 15000
                     end,
-                    _XarT18Tmp714 = case al_truthy(_XarT18Tmp707) of
-                        true -> _XarT18Tmp706;
+                    _XarT18Tmp717 = case al_truthy(_XarT18Tmp710) of
+                        true -> _XarT18Tmp709;
                         false -> 65536
                     end,
-                    _XarT18Tmp715 = case al_truthy(_XarT18Tmp709) of
-                        true -> _XarT18Tmp708;
+                    _XarT18Tmp718 = case al_truthy(_XarT18Tmp712) of
+                        true -> _XarT18Tmp711;
                         false -> 16777216
                     end,
-                    _XarT18Tmp716 = case al_truthy(_XarT18Tmp711) of
-                        true -> _XarT18Tmp710;
+                    _XarT18Tmp719 = case al_truthy(_XarT18Tmp714) of
+                        true -> _XarT18Tmp713;
                         false -> 1000
                     end,
-                    Rd = _XarT18Tmp712,
-                    Wr = _XarT18Tmp713,
-                    Mh = _XarT18Tmp714,
-                    Mb = _XarT18Tmp715,
-                    Mk = _XarT18Tmp716,
+                    Rd = _XarT18Tmp715,
+                    Wr = _XarT18Tmp716,
+                    Mh = _XarT18Tmp717,
+                    Mb = _XarT18Tmp718,
+                    Mk = _XarT18Tmp719,
                     #{':read-timeout-ms' => Rd, ':write-timeout-ms' => Wr, ':max-header-bytes' => Mh, ':max-body-bytes' => Mb, ':max-keep-alive-requests' => Mk};
                 false -> erlang:error(match_failure)
             end
@@ -3224,14 +3239,14 @@ build_http_cfg(Opts) ->
 % !caps: (!io !actors !e)
 % -spec http_start_impl(integer(), fun((httpreq()) -> #{atom() => V}), httpstartopts() | nil, integer(), boolean()) -> httpserverhandle() | nil.
 http_start_impl(Port, Handler, Opts, N, Reuseport) ->
-    _XarT18Tmp700 = case al_truthy(Reuseport) of
+    _XarT18Tmp703 = case al_truthy(Reuseport) of
         true -> acr_net:acr_tcp_listen_reuseport_opt(Port);
         false -> acr_net:acr_tcp_listen_opt(Port)
     end,
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true -> nil;
         false ->
-            Lp = _XarT18Tmp700,
+            Lp = _XarT18Tmp703,
             Lfd = al_car(Lp),
             BoundPort = al_cdr(Lp),
             Listeners = case al_truthy(Reuseport) of
@@ -3255,27 +3270,27 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
                 false ->
                     Cfg = build_http_cfg(Opts),
                     PollMs = begin
-                        _XarT18Tmp700_1 = Opts,
-                        _XarT18Tmp701 = is_map(_XarT18Tmp700_1),
-                        _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                            true -> maps:get(':accept-poll-ms', _XarT18Tmp700_1, nil);
+                        _XarT18Tmp703_1 = Opts,
+                        _XarT18Tmp704 = is_map(_XarT18Tmp703_1),
+                        _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
+                            true -> maps:get(':accept-poll-ms', _XarT18Tmp703_1, nil);
                             false -> nil
                         end,
-                        _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
+                        _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                             true ->
-                                case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                                    true -> is_map_key(':accept-poll-ms', _XarT18Tmp700_1);
+                                case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
+                                    true -> is_map_key(':accept-poll-ms', _XarT18Tmp703_1);
                                     false -> true
                                 end;
                             false -> nil
                         end,
-                        case al_truthy(_XarT18Tmp701) of
+                        case al_truthy(_XarT18Tmp704) of
                             true ->
-                                _XarT18Tmp704 = case al_truthy(_XarT18Tmp703) of
-                                    true -> _XarT18Tmp702;
+                                _XarT18Tmp707 = case al_truthy(_XarT18Tmp706) of
+                                    true -> _XarT18Tmp705;
                                     false -> 200
                                 end,
-                                P = _XarT18Tmp704,
+                                P = _XarT18Tmp707,
                                 P;
                             false -> 200
                         end
@@ -3302,47 +3317,47 @@ acr_http_start(Port, Handler, Opts) ->
         true -> 1;
         false -> 4
     end,
-    _XarT18Tmp700 = Opts,
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = Opts,
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true -> http_start_impl(Port, Handler, Opts, DefN, nil);
         false ->
-            _XarT18Tmp701 = is_map(_XarT18Tmp700),
-            _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':acceptors', _XarT18Tmp700, nil);
+            _XarT18Tmp704 = is_map(_XarT18Tmp703),
+            _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':acceptors', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                        true -> is_map_key(':acceptors', _XarT18Tmp700);
+                    case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
+                        true -> is_map_key(':acceptors', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':reuseport', _XarT18Tmp700, nil);
+            _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':reuseport', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp705 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp708 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp704 =:= nil orelse _XarT18Tmp704 =:= false) of
-                        true -> is_map_key(':reuseport', _XarT18Tmp700);
+                    case (_XarT18Tmp707 =:= nil orelse _XarT18Tmp707 =:= false) of
+                        true -> is_map_key(':reuseport', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            case al_truthy(_XarT18Tmp701) of
+            case al_truthy(_XarT18Tmp704) of
                 true ->
-                    _XarT18Tmp706 = case al_truthy(_XarT18Tmp703) of
-                        true -> _XarT18Tmp702;
+                    _XarT18Tmp709 = case al_truthy(_XarT18Tmp706) of
+                        true -> _XarT18Tmp705;
                         false -> DefN
                     end,
-                    _XarT18Tmp707 = case al_truthy(_XarT18Tmp705) of
-                        true -> _XarT18Tmp704;
+                    _XarT18Tmp710 = case al_truthy(_XarT18Tmp708) of
+                        true -> _XarT18Tmp707;
                         false -> nil
                     end,
-                    N = _XarT18Tmp706,
-                    Reuseport = _XarT18Tmp707,
+                    N = _XarT18Tmp709,
+                    Reuseport = _XarT18Tmp710,
                     http_start_impl(
                         Port,
                         Handler,
@@ -3376,26 +3391,26 @@ acr_http_serve(Port, Handler) ->
 %% Returns the bound TCP port number of a running HTTP server handle.
 % -spec acr_http_port(httpserverhandle() | nil) -> integer().
 acr_http_port(Handle) ->
-    _XarT18Tmp700 = Handle,
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = Handle,
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true -> error("acr-http-port: nil server handle");
         false ->
-            _XarT18Tmp701 = is_map(_XarT18Tmp700),
-            _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':port', _XarT18Tmp700, nil);
+            _XarT18Tmp704 = is_map(_XarT18Tmp703),
+            _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
+                true -> maps:get(':port', _XarT18Tmp703, nil);
                 false -> nil
             end,
-            _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
+            _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                 true ->
-                    case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                        true -> is_map_key(':port', _XarT18Tmp700);
+                    case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
+                        true -> is_map_key(':port', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            case (al_truthy(_XarT18Tmp701) andalso al_truthy(_XarT18Tmp703)) of
+            case (al_truthy(_XarT18Tmp704) andalso al_truthy(_XarT18Tmp706)) of
                 true ->
-                    Port = _XarT18Tmp702,
+                    Port = _XarT18Tmp705,
                     Port;
                 false -> erlang:error(match_failure)
             end
@@ -3427,93 +3442,93 @@ stop_await_down(Child) ->
 % !caps: (!io !actors)
 % -spec acr_http_stop(httpserverhandle() | nil) -> boolean().
 acr_http_stop(Handle) ->
-    _XarT18Tmp700 = Handle,
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = Handle,
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true -> nil;
         false ->
-            _XarT18Tmp701 = is_map(_XarT18Tmp700),
-            _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                true -> maps:get(':sup', _XarT18Tmp700, nil);
-                false -> nil
-            end,
-            _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-                true ->
-                    case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                        true -> is_map_key(':sup', _XarT18Tmp700);
-                        false -> true
-                    end;
-                false -> nil
-            end,
-            _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+            _XarT18Tmp704 = is_map(_XarT18Tmp703),
             _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-                true -> maps:get(':lfd', _XarT18Tmp700, nil);
+                true -> maps:get(':sup', _XarT18Tmp703, nil);
                 false -> nil
             end,
             _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                 true ->
                     case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                        true -> is_map_key(':lfd', _XarT18Tmp700);
+                        true -> is_map_key(':sup', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
             _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
             _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
-                true -> maps:get(':reaper', _XarT18Tmp700, nil);
+                true -> maps:get(':lfd', _XarT18Tmp703, nil);
                 false -> nil
             end,
             _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
                 true ->
                     case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
-                        true -> is_map_key(':reaper', _XarT18Tmp700);
+                        true -> is_map_key(':lfd', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
             _XarT18Tmp710 = case al_truthy(_XarT18Tmp707) of true -> _XarT18Tmp709; false -> nil end,
             _XarT18Tmp711 = case al_truthy(_XarT18Tmp710) of
-                true -> maps:get(':acceptors', _XarT18Tmp700, nil);
+                true -> maps:get(':reaper', _XarT18Tmp703, nil);
                 false -> nil
             end,
             _XarT18Tmp712 = case al_truthy(_XarT18Tmp710) of
                 true ->
                     case (_XarT18Tmp711 =:= nil orelse _XarT18Tmp711 =:= false) of
-                        true -> is_map_key(':acceptors', _XarT18Tmp700);
+                        true -> is_map_key(':reaper', _XarT18Tmp703);
                         false -> true
                     end;
                 false -> nil
             end,
-            case al_truthy(_XarT18Tmp710) of
+            _XarT18Tmp713 = case al_truthy(_XarT18Tmp710) of true -> _XarT18Tmp712; false -> nil end,
+            _XarT18Tmp714 = case al_truthy(_XarT18Tmp713) of
+                true -> maps:get(':acceptors', _XarT18Tmp703, nil);
+                false -> nil
+            end,
+            _XarT18Tmp715 = case al_truthy(_XarT18Tmp713) of
                 true ->
-                    _XarT18Tmp713 = case al_truthy(_XarT18Tmp712) of
-                        true -> _XarT18Tmp711;
+                    case (_XarT18Tmp714 =:= nil orelse _XarT18Tmp714 =:= false) of
+                        true -> is_map_key(':acceptors', _XarT18Tmp703);
+                        false -> true
+                    end;
+                false -> nil
+            end,
+            case al_truthy(_XarT18Tmp713) of
+                true ->
+                    _XarT18Tmp716 = case al_truthy(_XarT18Tmp715) of
+                        true -> _XarT18Tmp714;
                         false -> 1
                     end,
-                    SupPid = _XarT18Tmp702,
-                    Lfd = _XarT18Tmp705,
-                    Reaper = _XarT18Tmp708,
-                    Acceptors = _XarT18Tmp713,
+                    SupPid = _XarT18Tmp705,
+                    Lfd = _XarT18Tmp708,
+                    Reaper = _XarT18Tmp711,
+                    Acceptors = _XarT18Tmp716,
                     Me = self(),
                     erlang:monitor(process, Reaper),
                     (Reaper ! [drain | [Acceptors | [Me]]]),
                     begin
-                        _XarT18Tmp700_1 = Handle,
-                        _XarT18Tmp701_1 = is_map(_XarT18Tmp700_1),
-                        _XarT18Tmp702_1 = case al_truthy(_XarT18Tmp701_1) of
-                            true -> maps:get(':listeners', _XarT18Tmp700_1, nil);
+                        _XarT18Tmp703_1 = Handle,
+                        _XarT18Tmp704_1 = is_map(_XarT18Tmp703_1),
+                        _XarT18Tmp705_1 = case al_truthy(_XarT18Tmp704_1) of
+                            true -> maps:get(':listeners', _XarT18Tmp703_1, nil);
                             false -> nil
                         end,
-                        _XarT18Tmp703_1 = case al_truthy(_XarT18Tmp701_1) of
+                        _XarT18Tmp706_1 = case al_truthy(_XarT18Tmp704_1) of
                             true ->
-                                case (_XarT18Tmp702_1 =:= nil orelse _XarT18Tmp702_1 =:= false) of
-                                    true -> is_map_key(':listeners', _XarT18Tmp700_1);
+                                case (_XarT18Tmp705_1 =:= nil orelse _XarT18Tmp705_1 =:= false) of
+                                    true -> is_map_key(':listeners', _XarT18Tmp703_1);
                                     false -> true
                                 end;
                             false -> nil
                         end,
-                        case (al_truthy(_XarT18Tmp701_1) andalso al_truthy(_XarT18Tmp703_1)) of
+                        case (al_truthy(_XarT18Tmp704_1) andalso al_truthy(_XarT18Tmp706_1)) of
                             true ->
-                                Ls = _XarT18Tmp702_1,
+                                Ls = _XarT18Tmp705_1,
                                 close_http_listeners(Ls);
                             false -> acr_net:acr_tcp_close(Lfd)
                         end
@@ -3575,8 +3590,8 @@ https_close_gate(Me, Gate, Epoch, Cfg, C1) ->
 %% if a stream claimed it, settling the gate on failure). Returns the TLSConnection for close_notify, or nil.
 % local
 % !caps: (!io !actors !e)
-% -spec https_conn_serve_loop(acr_tls:tlsconnection(), string(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), pid() | nil, integer()) -> acr_tls:tlsconnection() | nil.
-https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
+% -spec https_conn_serve_loop(integer(), acr_tls:tlsconnection(), string(), fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), pid() | nil, integer()) -> acr_tls:tlsconnection() | nil.
+https_conn_serve_loop(Cfd, Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
     case (RemReqs =< 0) of
         true -> Conn;
         false ->
@@ -3597,44 +3612,44 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
                         end
                     end;
                 false ->
-                    _XarT18Tmp700 = Req0,
-                    _XarT18Tmp701 = is_map(_XarT18Tmp700),
-                    _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                        true -> maps:get(':keep-alive', _XarT18Tmp700, nil);
-                        false -> nil
-                    end,
-                    _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
-                        true ->
-                            case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                                true -> is_map_key(':keep-alive', _XarT18Tmp700);
-                                false -> true
-                            end;
-                        false -> nil
-                    end,
-                    _XarT18Tmp704 = case al_truthy(_XarT18Tmp701) of true -> _XarT18Tmp703; false -> nil end,
+                    _XarT18Tmp703 = Req0,
+                    _XarT18Tmp704 = is_map(_XarT18Tmp703),
                     _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
-                        true -> maps:get(':method', _XarT18Tmp700, nil);
+                        true -> maps:get(':keep-alive', _XarT18Tmp703, nil);
                         false -> nil
                     end,
                     _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                         true ->
                             case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
-                                true -> is_map_key(':method', _XarT18Tmp700);
+                                true -> is_map_key(':keep-alive', _XarT18Tmp703);
                                 false -> true
                             end;
                         false -> nil
                     end,
-                    case (al_truthy(_XarT18Tmp704) andalso al_truthy(_XarT18Tmp706)) of
+                    _XarT18Tmp707 = case al_truthy(_XarT18Tmp704) of true -> _XarT18Tmp706; false -> nil end,
+                    _XarT18Tmp708 = case al_truthy(_XarT18Tmp707) of
+                        true -> maps:get(':method', _XarT18Tmp703, nil);
+                        false -> nil
+                    end,
+                    _XarT18Tmp709 = case al_truthy(_XarT18Tmp707) of
                         true ->
-                            ReqKa = _XarT18Tmp702,
-                            Method = _XarT18Tmp705,
+                            case (_XarT18Tmp708 =:= nil orelse _XarT18Tmp708 =:= false) of
+                                true -> is_map_key(':method', _XarT18Tmp703);
+                                false -> true
+                            end;
+                        false -> nil
+                    end,
+                    case (al_truthy(_XarT18Tmp707) andalso al_truthy(_XarT18Tmp709)) of
+                        true ->
+                            ReqKa = _XarT18Tmp705,
+                            Method = _XarT18Tmp708,
                             Me = self(),
                             Gate = begin
-                                _XarT18Tmp700_1 = Gate0,
-                                case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+                                _XarT18Tmp703_1 = Gate0,
+                                case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
                                     true -> tls_gate_spawn(Me);
                                     false ->
-                                        G = _XarT18Tmp700_1,
+                                        G = _XarT18Tmp703_1,
                                         G
                                 end
                             end,
@@ -3651,16 +3666,26 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
                                     Closed = https_close_gate(Me, Gate, Epoch, Cfg, C1),
                                     case (al_at(Closed, 0) =:= done) of
                                         true ->
-                                            _XarT18Tmp700_2 = al_at(Closed, 1),
-                                            case (_XarT18Tmp700_2 =:= nil orelse _XarT18Tmp700_2 =:= false) of
+                                            _XarT18Tmp703_2 = al_at(Closed, 1),
+                                            case (_XarT18Tmp703_2 =:= nil orelse _XarT18Tmp703_2 =:= false) of
                                                 true -> nil;
                                                 false ->
-                                                    Cf = _XarT18Tmp700_2,
+                                                    Cf = _XarT18Tmp703_2,
                                                     case (al_truthy(Ka) andalso
                                                         al_truthy(al_at(Closed, 2)) andalso
                                                         maps:is_key(':keep-alive', Resp) andalso
                                                         (not al_null(maps:get(':keep-alive', Resp, nil)))) of
-                                                        true -> https_conn_serve_loop(Cf, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Gate, al_wrap((Epoch + 1)));
+                                                        true ->
+                                                            https_conn_serve_loop(
+                                                                Cfd,
+                                                                Cf,
+                                                                NextBuf,
+                                                                Handler,
+                                                                Cfg,
+                                                                al_wrap((RemReqs - 1)),
+                                                                Gate,
+                                                                al_wrap((Epoch + 1))
+                                                            );
                                                         false -> Cf
                                                     end
                                             end;
@@ -3710,28 +3735,42 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
                                             end;
                                         false -> nil
                                     end,
-                                    C2 = tls_write_http_response_parts(
-                                        C1,
-                                        Status,
-                                        Hdrs,
-                                        Body,
-                                        Ka2,
-                                        case al_truthy(Valid) of true -> HeadP; false -> nil end
-                                    ),
-                                    _XarT18Tmp700_3 = C2,
-                                    case (_XarT18Tmp700_3 =:= nil orelse _XarT18Tmp700_3 =:= false) of
-                                        true ->
-                                            Closed_1 = https_close_gate(Me, Gate, Epoch, Cfg, C1),
-                                            case (al_at(Closed_1, 0) =:= done) of
-                                                true -> al_at(Closed_1, 1);
+                                    case al_truthy(Ka2) of
+                                        true -> C2 = tls_write_http_response_parts(
+                                            C1,
+                                            Status,
+                                            Hdrs,
+                                            Body,
+                                            true,
+                                            case al_truthy(Valid) of true -> HeadP; false -> nil end
+                                        ),
+                                        _XarT18Tmp703_3 = C2,
+                                        case (_XarT18Tmp703_3 =:= nil orelse _XarT18Tmp703_3 =:= false) of
+                                            true ->
+                                                Closed_1 = https_close_gate(Me, Gate, Epoch, Cfg, C1),
+                                                case (al_at(Closed_1, 0) =:= done) of
+                                                    true -> al_at(Closed_1, 1);
+                                                    false -> nil
+                                                end;
+                                            false ->
+                                                Cf_1 = _XarT18Tmp703_3,
+                                                https_conn_serve_loop(Cfd, Cf_1, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Gate, Epoch)
+                                        end;
+                                        false -> case al_truthy(tls_write_http_response_parts_close(
+                                            C1,
+                                            Status,
+                                            Hdrs,
+                                            Body,
+                                            case al_truthy(Valid) of true -> HeadP; false -> nil end
+                                        )) of
+                                            true -> linger_drain(Cfd, 20),
+                                            nil;
+                                            false -> Closed_2 = https_close_gate(Me, Gate, Epoch, Cfg, C1),
+                                            case (al_at(Closed_2, 0) =:= done) of
+                                                true -> al_at(Closed_2, 1);
                                                 false -> nil
-                                            end;
-                                        false ->
-                                            Cf_1 = _XarT18Tmp700_3,
-                                            case al_truthy(Ka2) of
-                                                true -> https_conn_serve_loop(Cf_1, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)), Gate, Epoch);
-                                                false -> Cf_1
                                             end
+                                        end
                                     end
                             end;
                         false -> erlang:error(match_failure)
@@ -3746,24 +3785,25 @@ https_conn_serve_loop(Conn, Buf, Handler, Cfg, RemReqs, Gate0, Epoch) ->
 % !caps: (!io !fs-ro !actors !e)
 % -spec https_conn_actor(integer(), acr_tls:tlsservercfg() | nil, fun((httpreq()) -> #{atom() => V}), httpcfg(), integer(), pid()) -> atom().
 https_conn_actor(Cfd, Tcfg, Handler, Cfg, HsTmo, Reaper) ->
-    _XarT18Tmp700_1 = begin
-        _XarT18Tmp700 = Tcfg,
-        case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703_1 = begin
+        _XarT18Tmp703 = Tcfg,
+        case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
             true -> nil;
             false ->
-                Tc = _XarT18Tmp700,
+                Tc = _XarT18Tmp703,
                 acr_tls:acr_tls_accept_fd_opts(Cfd, Tc, HsTmo)
         end
     end,
-    case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+    case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
         true ->
             acr_net:acr_tcp_close(Cfd),
             (Reaper ! [closed | [self()]]),
             'bad-handshake';
         false ->
-            Conn = _XarT18Tmp700_1,
+            Conn = _XarT18Tmp703_1,
             begin
-                _XarT18Tmp700_2 = https_conn_serve_loop(
+                _XarT18Tmp703_2 = https_conn_serve_loop(
+                    Cfd,
                     Conn,
                     "",
                     Handler,
@@ -3772,10 +3812,10 @@ https_conn_actor(Cfd, Tcfg, Handler, Cfg, HsTmo, Reaper) ->
                     nil,
                     1
                 ),
-                case (_XarT18Tmp700_2 =:= nil orelse _XarT18Tmp700_2 =:= false) of
+                case (_XarT18Tmp703_2 =:= nil orelse _XarT18Tmp703_2 =:= false) of
                     true -> nil;
                     false ->
-                        FinalConn = _XarT18Tmp700_2,
+                        FinalConn = _XarT18Tmp703_2,
                         acr_tls:acr_tls_close_notify(FinalConn),
                         linger_drain(Cfd, 20)
                 end
@@ -3797,11 +3837,11 @@ https_reaper_await_downs(Active, DeadlineNs) ->
             case (RemMs =< 0) of
                 true -> nil;
                 false ->
-                    _XarT18Tmp700 = receive AlMsg_1 -> AlMsg_1 after RemMs -> nil end,
-                    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+                    _XarT18Tmp703 = receive AlMsg_1 -> AlMsg_1 after RemMs -> nil end,
+                    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                         true -> nil;
                         false ->
-                            Got = _XarT18Tmp700,
+                            Got = _XarT18Tmp703,
                             Msg = al_cdr(Got),
                             case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= down)) of
                                 true -> Cpid = al_nth(1, Msg),
@@ -3882,8 +3922,8 @@ https_reaper_loop(Tcfg, Handler, Cfg, HsTmo, ReaperSelf, Active, Drained) ->
 % !caps: (!io !actors)
 % -spec https_accept_loop_actor(integer(), pid(), integer()) -> atom().
 https_accept_loop_actor(Lfd, Reaper, PollMs) ->
-    _XarT18Tmp700 = acr_net:acr_tcp_accept_opt(Lfd, PollMs),
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = acr_net:acr_tcp_accept_opt(Lfd, PollMs),
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true ->
             case al_truthy(listener_closed_p(Lfd)) of
                 true ->
@@ -3892,7 +3932,7 @@ https_accept_loop_actor(Lfd, Reaper, PollMs) ->
                 false -> https_accept_loop_actor(Lfd, Reaper, PollMs)
             end;
         false ->
-            Cfd = _XarT18Tmp700,
+            Cfd = _XarT18Tmp703,
             (Reaper ! ['accept-fd' | [Cfd]]),
             https_accept_loop_actor(Lfd, Reaper, PollMs)
     end.
@@ -3902,63 +3942,63 @@ https_accept_loop_actor(Lfd, Reaper, PollMs) ->
 % !caps: (!io !fs-ro !actors !e)
 % -spec https_start_impl(integer(), fun((httpreq()) -> #{atom() => V}), acr_tls:tlsservercfg(), httpstartopts() | nil) -> httpserverhandle() | nil.
 https_start_impl(Port, Handler, Tcfg, Opts) ->
-    _XarT18Tmp700 = acr_net:acr_tcp_listen_opt(Port),
-    case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+    _XarT18Tmp703 = acr_net:acr_tcp_listen_opt(Port),
+    case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
         true -> nil;
         false ->
-            Lp = _XarT18Tmp700,
+            Lp = _XarT18Tmp703,
             Lfd = al_car(Lp),
             BoundPort = al_cdr(Lp),
             Cfg = build_http_cfg(Opts),
             RdTmo = maps:get(':read-timeout-ms', Cfg, nil),
             HsTmo = begin
-                _XarT18Tmp700_1 = Opts,
-                _XarT18Tmp701 = is_map(_XarT18Tmp700_1),
-                _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-                    true -> maps:get(':handshake-timeout-ms', _XarT18Tmp700_1, nil);
+                _XarT18Tmp703_1 = Opts,
+                _XarT18Tmp704 = is_map(_XarT18Tmp703_1),
+                _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
+                    true -> maps:get(':handshake-timeout-ms', _XarT18Tmp703_1, nil);
                     false -> nil
                 end,
-                _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
+                _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
                     true ->
-                        case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                            true -> is_map_key(':handshake-timeout-ms', _XarT18Tmp700_1);
+                        case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
+                            true -> is_map_key(':handshake-timeout-ms', _XarT18Tmp703_1);
                             false -> true
                         end;
                     false -> nil
                 end,
-                case al_truthy(_XarT18Tmp701) of
+                case al_truthy(_XarT18Tmp704) of
                     true ->
-                        _XarT18Tmp704 = case al_truthy(_XarT18Tmp703) of
-                            true -> _XarT18Tmp702;
+                        _XarT18Tmp707 = case al_truthy(_XarT18Tmp706) of
+                            true -> _XarT18Tmp705;
                             false -> RdTmo
                         end,
-                        H = _XarT18Tmp704,
+                        H = _XarT18Tmp707,
                         H;
                     false -> RdTmo
                 end
             end,
             PollMs = begin
-                _XarT18Tmp700_2 = Opts,
-                _XarT18Tmp701_1 = is_map(_XarT18Tmp700_2),
-                _XarT18Tmp702_1 = case al_truthy(_XarT18Tmp701_1) of
-                    true -> maps:get(':accept-poll-ms', _XarT18Tmp700_2, nil);
+                _XarT18Tmp703_2 = Opts,
+                _XarT18Tmp704_1 = is_map(_XarT18Tmp703_2),
+                _XarT18Tmp705_1 = case al_truthy(_XarT18Tmp704_1) of
+                    true -> maps:get(':accept-poll-ms', _XarT18Tmp703_2, nil);
                     false -> nil
                 end,
-                _XarT18Tmp703_1 = case al_truthy(_XarT18Tmp701_1) of
+                _XarT18Tmp706_1 = case al_truthy(_XarT18Tmp704_1) of
                     true ->
-                        case (_XarT18Tmp702_1 =:= nil orelse _XarT18Tmp702_1 =:= false) of
-                            true -> is_map_key(':accept-poll-ms', _XarT18Tmp700_2);
+                        case (_XarT18Tmp705_1 =:= nil orelse _XarT18Tmp705_1 =:= false) of
+                            true -> is_map_key(':accept-poll-ms', _XarT18Tmp703_2);
                             false -> true
                         end;
                     false -> nil
                 end,
-                case al_truthy(_XarT18Tmp701_1) of
+                case al_truthy(_XarT18Tmp704_1) of
                     true ->
-                        _XarT18Tmp704_1 = case al_truthy(_XarT18Tmp703_1) of
-                            true -> _XarT18Tmp702_1;
+                        _XarT18Tmp707_1 = case al_truthy(_XarT18Tmp706_1) of
+                            true -> _XarT18Tmp705_1;
                             false -> 200
                         end,
-                        P = _XarT18Tmp704_1,
+                        P = _XarT18Tmp707_1,
                         P;
                     false -> 200
                 end
@@ -3985,27 +4025,27 @@ https_start_impl(Port, Handler, Tcfg, Opts) ->
 % -spec acr_https_serve_opts(integer(), fun((httpreq()) -> #{atom() => V}), string(), string(), httpstartopts() | nil) -> httpserverhandle() | nil.
 acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
     Tickets = begin
-        _XarT18Tmp700 = Opts,
-        _XarT18Tmp701 = is_map(_XarT18Tmp700),
-        _XarT18Tmp702 = case al_truthy(_XarT18Tmp701) of
-            true -> maps:get(':tls-session-tickets', _XarT18Tmp700, nil);
+        _XarT18Tmp703 = Opts,
+        _XarT18Tmp704 = is_map(_XarT18Tmp703),
+        _XarT18Tmp705 = case al_truthy(_XarT18Tmp704) of
+            true -> maps:get(':tls-session-tickets', _XarT18Tmp703, nil);
             false -> nil
         end,
-        _XarT18Tmp703 = case al_truthy(_XarT18Tmp701) of
+        _XarT18Tmp706 = case al_truthy(_XarT18Tmp704) of
             true ->
-                case (_XarT18Tmp702 =:= nil orelse _XarT18Tmp702 =:= false) of
-                    true -> is_map_key(':tls-session-tickets', _XarT18Tmp700);
+                case (_XarT18Tmp705 =:= nil orelse _XarT18Tmp705 =:= false) of
+                    true -> is_map_key(':tls-session-tickets', _XarT18Tmp703);
                     false -> true
                 end;
             false -> nil
         end,
-        case al_truthy(_XarT18Tmp701) of
+        case al_truthy(_XarT18Tmp704) of
             true ->
-                _XarT18Tmp704 = case al_truthy(_XarT18Tmp703) of
-                    true -> _XarT18Tmp702;
+                _XarT18Tmp707 = case al_truthy(_XarT18Tmp706) of
+                    true -> _XarT18Tmp705;
                     false -> nil
                 end,
-                Enabled = _XarT18Tmp704,
+                Enabled = _XarT18Tmp707,
                 Enabled;
             false -> nil
         end
@@ -4014,11 +4054,11 @@ acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
         true -> #{'session-tickets' => "true"};
         false -> #{}
     end,
-    _XarT18Tmp700_1 = acr_tls:acr_tls_server_cfg_opts(CertDer, PrivSeed, Topts),
-    case (_XarT18Tmp700_1 =:= nil orelse _XarT18Tmp700_1 =:= false) of
+    _XarT18Tmp703_1 = acr_tls:acr_tls_server_cfg_opts(CertDer, PrivSeed, Topts),
+    case (_XarT18Tmp703_1 =:= nil orelse _XarT18Tmp703_1 =:= false) of
         true -> nil;
         false ->
-            Tcfg = _XarT18Tmp700_1,
+            Tcfg = _XarT18Tmp703_1,
             https_start_impl(Port, Handler, Tcfg, Opts)
     end.
 
@@ -4084,11 +4124,11 @@ acr_https_connect_pinned(Host, Port, ExpectedPub, TimeoutMs) ->
     case (not (al_truthy(wire_atom_p(Host)) andalso (al_len(ExpectedPub) =:= 32))) of
         true -> nil;
         false ->
-            _XarT18Tmp700 = acr_tls:acr_tls_connect_pinned(Host, Port, ExpectedPub, TimeoutMs),
-            case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+            _XarT18Tmp703 = acr_tls:acr_tls_connect_pinned(Host, Port, ExpectedPub, TimeoutMs),
+            case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                 true -> nil;
                 false ->
-                    Conn = _XarT18Tmp700,
+                    Conn = _XarT18Tmp703,
                     make_httpssession(Conn, Host, Port, "")
             end
     end.
@@ -4115,11 +4155,11 @@ https_session_request_impl(Sess, Method, Path, Headers, Body, TimeoutMs) ->
             Port = httpssession_port(Sess),
             Buf = httpssession_buf(Sess),
             Wire = acr_http_client:format_http_request_wire(Host, Port, Method, ReqPath, Headers, Body, true),
-            _XarT18Tmp700 = acr_tls:acr_tls_write(Conn, Wire),
-            case (_XarT18Tmp700 =:= nil orelse _XarT18Tmp700 =:= false) of
+            _XarT18Tmp703 = acr_tls:acr_tls_write(Conn, Wire),
+            case (_XarT18Tmp703 =:= nil orelse _XarT18Tmp703 =:= false) of
                 true -> nil;
                 false ->
-                    C2 = _XarT18Tmp700,
+                    C2 = _XarT18Tmp703,
                     Rr = acr_http_client:tls_read_http_response_loop(C2, Buf, Method, TimeoutMs, 16),
                     Resp = al_at(Rr, 1),
                     case ((al_at(Rr, 0) =:= ok) andalso (not (Resp =:= nil orelse Resp =:= []))) of

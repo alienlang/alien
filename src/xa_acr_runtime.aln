@@ -345,6 +345,10 @@
     (label "acr_mlane_ovf") (quad-data 0)
     (label "acr_mlane_pfirst") (quad-data 0)
     (label "acr_mlane_pcur") (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    ;; Native-main adaptive spin tracker on its own cache line away from acr_mlane_ovf.
+    (label "acr_main_spin_ns") (quad-data 0)
+    (label "acr_main_spin_streak") (quad-data 0)
     (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
 
 ;; Emit forward x86-64 .data IR, ending with the apply-list and actor builtin closures.
@@ -368,7 +372,8 @@
 ;; Return the exact list of static .data labels defined by xa-acr-rt-data-ir.
 (def xa-acr-rt-data-labels ()
   (xa-append-fast (xa-acr-links-data-labels)
-    (list "acr_inited" "acr_sched_lock" "acr_nworkers" "acr_allowed_cpus" "acr_w_asleep" "acr_slice_budget"
+    (list "acr_inited" "acr_sched_lock" "acr_nworkers" "acr_allowed_cpus" "acr_w_asleep"
+    "acr_main_spin_ns" "acr_main_spin_streak" "acr_slice_budget"
     "acr_stack_bytes" "acr_max_frame" "acr_guard_bytes" "acr_max_live" "acr_max_mbox"
     "acr_workers_ptr" "acr_tbl_lock"
     "acr_tbl_ptr" "acr_desc_lock" "acr_desc_ptr" "acr_desc_end" "acr_desc_free"
@@ -1202,42 +1207,58 @@
             ;; The deterministic simulator batches initial main-thread spawns. Its first blocking
             ;; wait releases the sole scheduler worker after the whole ready set exists.
             (call-void "rt_acr_sim_release")
-            ;; Native main spins up to 4096 probes when spare CPUs exist (nw < allowed CPUs, or unknown/non-Linux).
-            ;; When nw >= allowed CPUs: park immediately (0) while awake workers already fill all allowed CPUs
-            ;; (avoiding wake-affine starvation on main's core), or spin briefly (128 probes, ~3-5 us) while
-            ;; some workers are asleep so main<->actor RPC stays lock-free without long stalls.
+            ;; Native main spins up to 4096 probes when spare CPUs exist (nw < allowed CPUs or unknown/non-Linux).
+            ;; Under oversubscription (nw >= allowed CPUs): park immediately if awake workers already fill all
+            ;; allowed CPUs; while at least one worker is asleep, spin briefly (128 probes) by default so
+            ;; long parallel barriers never starve co-located shards, and adaptively widen to 4096 probes (with
+            ;; periodic awake-worker rechecks) after 8 consecutive rapid (<50 us) main-thread RPCs.
             (let* ((sp i64 0)
                    (acpu i64 (load-acq i64 (i64->ptr (sym-addr "acr_allowed_cpus")) 0))
                    (nw_m i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
-                   (awk i64 (if (and (> acpu 0) (>= nw_m acpu))
-                              (- nw_m (load-acq i64 (i64->ptr (sym-addr "acr_w_asleep")) 0))
-                              0))
-                   (spin_lim i64 (if (or (<= acpu 0) (< nw_m acpu)) 4096 (if (>= awk acpu) 0 128))))
-              (while (and (< sp spin_lim) (== (load-acq i64 (i64->ptr act) 168) 0)
-                          (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
-                          (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
-                (spin-hint)
-                (set! sp (+ sp 1)))
-              (if (>= sp spin_lim)
-                (progn
-                  (if (or (< dl_ns 0) (>= (- dl_ns now) 50000000))
-                    (progn
-                      (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1)
-                      (call-void "rt_acr_old_pool_trim_idle" 0 0 0 -1)))
-                  (xchg i64 (i64->ptr act) 120 1)
-                  ;; A lane push before the flag was visible did not wake us: recheck the lane after the xchg.
-                  (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
-                           (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
-                    (if (> dl_ns 0)
-                      (let* ((rem i64 (- dl_ns now))
-                             (sec i64 (udiv rem 1000000000))
-                             (nsec i64 (- rem (* sec 1000000000)))
-                             (tsp ptr (i64->ptr ts_i)))
-                        (store i64 tsp 0 sec)
-                        (store i64 tsp 8 nsec)
-                        (sys-void futex (+ act 152) 128 mseq ts_i 0 0))
-                      (sys-void futex (+ act 152) 128 mseq 0 0 0)))
-                  (store-rel i64 (i64->ptr act) 120 0)))))))
+                   (chk_os i64 (if (and (> acpu 0) (>= nw_m acpu)) 1 0))
+                   (streak i64 0))
+              (if (!= chk_os 0)
+                (let* ((t_now i64 (if (> now 0) now (call "rt_acr_now_ns")))
+                       (prev_ns i64 (load i64 (i64->ptr (sym-addr "acr_main_spin_ns")) 0))
+                       (cur_st i64 (load i64 (i64->ptr (sym-addr "acr_main_spin_streak")) 0)))
+                  (if (and (> prev_ns 0) (> t_now prev_ns) (< (- t_now prev_ns) 50000))
+                    (set! streak (if (< cur_st 16) (+ cur_st 1) 16))
+                    (set! streak 0))
+                  (store i64 (i64->ptr (sym-addr "acr_main_spin_ns")) 0 t_now)
+                  (store i64 (i64->ptr (sym-addr "acr_main_spin_streak")) 0 streak)))
+              (let ((spin_lim i64
+                      (if (== chk_os 0) 4096
+                        (if (>= (- nw_m (load-acq i64 (i64->ptr (sym-addr "acr_w_asleep")) 0)) acpu)
+                          0
+                          (if (>= streak 8) 4096 128)))))
+                (while (and (< sp spin_lim) (== (load-acq i64 (i64->ptr act) 168) 0)
+                            (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                            (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
+                  (if (and (!= chk_os 0) (== (and sp 255) 255)
+                           (>= (- nw_m (load-acq i64 (i64->ptr (sym-addr "acr_w_asleep")) 0)) acpu))
+                    (progn (set! sp spin_lim) (break)))
+                  (spin-hint)
+                  (set! sp (+ sp 1)))
+                (if (>= sp spin_lim)
+                  (progn
+                    (if (or (< dl_ns 0) (>= (- dl_ns now) 50000000))
+                      (progn
+                        (call-void "rt_acr_msg_pool_trim_idle" 0 0 0 -1)
+                        (call-void "rt_acr_old_pool_trim_idle" 0 0 0 -1)))
+                    (xchg i64 (i64->ptr act) 120 1)
+                    ;; A lane push before the flag was visible did not wake us: recheck the lane after the xchg.
+                    (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                             (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
+                      (if (> dl_ns 0)
+                        (let* ((rem i64 (- dl_ns now))
+                               (sec i64 (udiv rem 1000000000))
+                               (nsec i64 (- rem (* sec 1000000000)))
+                               (tsp ptr (i64->ptr ts_i)))
+                          (store i64 tsp 0 sec)
+                          (store i64 tsp 8 nsec)
+                          (sys-void futex (+ act 152) 128 mseq ts_i 0 0))
+                        (sys-void futex (+ act 152) 128 mseq 0 0 0)))
+                    (store-rel i64 (i64->ptr act) 120 0))))))))
       (continue))))
 
 ;; Build the lock-free private mailbox batch pop (4 KiB immediate page or odd-tagged glane chain).

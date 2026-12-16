@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 115 fns, 17 structs | 70 effectful]
+// [Alien pure view (go) | 120 fns, 17 structs | 71 effectful]
 // effects: spawn=4
 package acr_http_pool
 
@@ -62,6 +62,7 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -221,6 +222,8 @@ func alNarrow[T any](x any) T {
 
 // import result as res
 
+// import acr_ref as ref
+
 // import acr_net as net
 
 // import acr_tls as tls
@@ -326,15 +329,17 @@ type TokStop struct{}
 
 func (TokStop) isTokCmd() {}
 
-// Opaque handle to an actor-supervised connection pool.
+// Opaque handle to an actor-supervised connection pool (base-h1/h2-tail precompute sorted TLS option hashes when 'sni is fixed).
 type HttpPool struct {
 	Coord AlPid[PoolCmd]
-	TokGen AlPid[TokCmd]
+	TokGen *AlPid[TokCmd]
 	Opts HttpPoolOpts
+	BaseH1Tail string
+	BaseH2Tail string
 }
 
-func makeHttppool(coord AlPid[PoolCmd], tokGen AlPid[TokCmd], opts HttpPoolOpts) HttpPool {
-	return HttpPool{Coord: coord, TokGen: tokGen, Opts: opts}
+func makeHttppool(coord AlPid[PoolCmd], tokGen *AlPid[TokCmd], opts HttpPoolOpts, baseH1Tail string, baseH2Tail string) HttpPool {
+	return HttpPool{Coord: coord, TokGen: tokGen, Opts: opts, BaseH1Tail: baseH1Tail, BaseH2Tail: baseH2Tail}
 }
 
 // Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn.
@@ -395,22 +400,37 @@ func tokGenLoop(seq int64, coord AlPid[PoolCmd]) AlSym {
 }
 
 // Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped.
+// Uses ACR's lock-free process-wide reference generator when available, falling back to tok-gen on stock.
 // local
 // !caps: !actors
 func nextTok(pool HttpPool) int64 {
-	var me AlPid[TokReply] = self()
-	send(httppoolTokGen(pool), TokNext{ReplyTo: me})
-	__xar_msg := alRecvTimeout(2000) // recv-match
-	if __xar_msg == nil {
+	if (!alTruthy(__acr_rt_pid_alive(httppoolCoord(pool)))) {
 		return -1
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(TokVal); ok {
-			t0 := __xar_v.Tok
-			_ = t0
-			return t0
+		r := ref.acrMakeRef()
+		if (!(r == nil)) {
+			return r
+		} else {
+			tg := httppoolTokGen(pool)
+			if (tg == nil) {
+				return -1
+			} else {
+				var me AlPid[TokReply] = self()
+				send(tg, TokNext{ReplyTo: me})
+				__xar_msg := alRecvTimeout(2000) // recv-match
+				if __xar_msg == nil {
+					return -1
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if __xar_v, ok := __xar_m.(TokVal); ok {
+						t0 := __xar_v.Tok
+						_ = t0
+						return t0
+					}
+					panic("non-exhaustive")
+				}
+			}
 		}
-		panic("non-exhaustive")
 	}
 }
 
@@ -497,6 +517,20 @@ func hashTlsOptsLoop(m map[AlSym]string, ks []struct{ Head string; Tail AlSym },
 	}
 }
 
+// Precompute the sorted hashed TLS-option tail when 'sni is already present in topts, else "" (fallback).
+// local
+func tlsScopeTail(topts map[AlSym]string, alpn string) string {
+	if (!(alHas(topts, alSym("sni")))) {
+		return ""
+	} else {
+		insec := func() any { if alEqual(alMapGetOr(topts, alSym("insecure-skip-verify"), "false"), "true") { return "true" }; return "false" }()
+		m0 := alDel(alDel(alDel(topts, alSym("session-ticket")), alSym("timeout-ms")), alSym("ephemeral-seed"))
+		m1 := alPut(alPut(m0, alSym("alpn"), alpn), alSym("insecure-skip-verify"), insec)
+		sorted := sortSymKeys(mapKeys(m1), nil)
+		return bytesConcat(hashTlsOptsLoop(m1, sorted, nil))
+	}
+}
+
 // Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
 // options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
 // local
@@ -511,13 +545,15 @@ func tlsScopeDigest(scheme string, host string, port int64, topts map[AlSym]stri
 	return sha256(bytesConcat(parts))
 }
 
-// Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest.
+// Canonical origin + security scope key using precomputed TLS option tail when available (byte-identical digest).
 // local
-func originKeyFor(scheme string, host string, port int64, topts map[AlSym]string) string {
+func originKeyForFast(scheme string, host string, port int64, topts map[AlSym]string, tail string) string {
 	if alEqual(scheme, "https") {
-		return alCat("https://", host, ":", alStr(port), "#", tlsScopeDigest("https", host, port, topts, "http/1.1"))
+		d := func() any { if (alLen(tail) > 0) { return sha256(alCat("alien-http-pool-tls-scope-v1", sha256("https"), sha256(host), sha256(alStr(port)), tail)) }; return tlsScopeDigest("https", host, port, topts, "http/1.1") }()
+		return alCat("https://", host, ":", alStr(port), "#", d)
 	} else if alEqual(scheme, "h2") {
-		return alCat("h2://", host, ":", alStr(port), "#", tlsScopeDigest("h2", host, port, topts, "h2"))
+		d := func() any { if (alLen(tail) > 0) { return sha256(alCat("alien-http-pool-tls-scope-v1", sha256("h2"), sha256(host), sha256(alStr(port)), tail)) }; return tlsScopeDigest("h2", host, port, topts, "h2") }()
+		return alCat("h2://", host, ":", alStr(port), "#", d)
 	} else {
 		return alCat(scheme, "://", host, ":", alStr(port))
 	}
@@ -809,7 +845,7 @@ type PoolClose struct {
 
 func (PoolClose) isPoolCmd() {}
 
-// Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters.
+// Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket (plus cached wall-clock bounds), and waiters.
 type OriginSt struct {
 	Idle []IdleConn
 	Active int64
@@ -818,13 +854,15 @@ type OriginSt struct {
 	H2Connecting int64
 	H2Waiters []struct{ Head AlPid[PoolReply]; Tail int64 }
 	Ticket string
+	TicketRecv int64
+	TicketExp int64
 }
 
-func makeOriginst(idle []IdleConn, active int64, waiters []struct{ Head AlPid[PoolReply]; Tail int64 }, h2Slots []H2Slot, h2Connecting int64, h2Waiters []struct{ Head AlPid[PoolReply]; Tail int64 }, ticket string) OriginSt {
-	return OriginSt{Idle: idle, Active: active, Waiters: waiters, H2Slots: h2Slots, H2Connecting: h2Connecting, H2Waiters: h2Waiters, Ticket: ticket}
+func makeOriginst(idle []IdleConn, active int64, waiters []struct{ Head AlPid[PoolReply]; Tail int64 }, h2Slots []H2Slot, h2Connecting int64, h2Waiters []struct{ Head AlPid[PoolReply]; Tail int64 }, ticket string, ticketRecv int64, ticketExp int64) OriginSt {
+	return OriginSt{Idle: idle, Active: active, Waiters: waiters, H2Slots: h2Slots, H2Connecting: h2Connecting, H2Waiters: h2Waiters, Ticket: ticket, TicketRecv: ticketRecv, TicketExp: ticketExp}
 }
 
-// Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state.
+// Complete pool coordinator state including active holder leases, monitored PIDs, next idle eviction, and drain state.
 type PoolSt struct {
 	Opts HttpPoolOpts
 	Origins map[string]OriginSt
@@ -833,6 +871,7 @@ type PoolSt struct {
 	Closing bool
 	CloseWaiters []struct{ Head AlPid[PoolReply]; Tail int64 }
 	NextH2Id int64
+	NextEvict int64
 	Requests int64
 	Connects int64
 	Reuses int64
@@ -843,14 +882,61 @@ type PoolSt struct {
 	H2StreamsMuxed int64
 }
 
-func makePoolst(opts HttpPoolOpts, origins map[string]OriginSt, leases map[AlPid[PoolReply]]map[int64]PoolLease, monitored map[AlPid[PoolReply]]bool, closing bool, closeWaiters []struct{ Head AlPid[PoolReply]; Tail int64 }, nextH2Id int64, requests int64, connects int64, reuses int64, staleRetries int64, idleEvictions int64, pskResumptions int64, h2ConnsOpened int64, h2StreamsMuxed int64) PoolSt {
-	return PoolSt{Opts: opts, Origins: origins, Leases: leases, Monitored: monitored, Closing: closing, CloseWaiters: closeWaiters, NextH2Id: nextH2Id, Requests: requests, Connects: connects, Reuses: reuses, StaleRetries: staleRetries, IdleEvictions: idleEvictions, PskResumptions: pskResumptions, H2ConnsOpened: h2ConnsOpened, H2StreamsMuxed: h2StreamsMuxed}
+func makePoolst(opts HttpPoolOpts, origins map[string]OriginSt, leases map[AlPid[PoolReply]]map[int64]PoolLease, monitored map[AlPid[PoolReply]]bool, closing bool, closeWaiters []struct{ Head AlPid[PoolReply]; Tail int64 }, nextH2Id int64, nextEvict int64, requests int64, connects int64, reuses int64, staleRetries int64, idleEvictions int64, pskResumptions int64, h2ConnsOpened int64, h2StreamsMuxed int64) PoolSt {
+	return PoolSt{Opts: opts, Origins: origins, Leases: leases, Monitored: monitored, Closing: closing, CloseWaiters: closeWaiters, NextH2Id: nextH2Id, NextEvict: nextEvict, Requests: requests, Connects: connects, Reuses: reuses, StaleRetries: staleRetries, IdleEvictions: idleEvictions, PskResumptions: pskResumptions, H2ConnsOpened: h2ConnsOpened, H2StreamsMuxed: h2StreamsMuxed}
 }
 
 // Empty per-origin state record.
 // local
 func emptyOrigin() OriginSt {
-	return makeOriginst(nil, 0, nil, nil, 0, nil, "")
+	return makeOriginst(nil, 0, nil, nil, 0, nil, "", 0, 0)
+}
+
+// Parse (received-at . expires-at) unix seconds from a scoped ACT1 ticket header in O(1), or (0 . 0) when invalid.
+// local
+func ticketBounds(ticket string) struct{ Head int64; Tail int64 } {
+	if ((alLen(ticket) < 94) ||
+		(!(alAt(ticket, 32) == 65)) ||
+		(!(alAt(ticket, 33) == 67)) ||
+		(!(alAt(ticket, 34) == 84)) ||
+		(!(alAt(ticket, 35) == 49))) {
+		return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+	} else {
+		rhi := bytesU32beAt(ticket, 38)
+		rlo := bytesU32beAt(ticket, 42)
+		recv := (alWrap(alShl(rhi, 32)) | rlo)
+		life := bytesU32beAt(ticket, 46)
+		if ((rhi < 0) || (rhi >= 268435456) || (recv < 0) || (life <= 0) || (life > 604800)) {
+			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
+		} else {
+			return struct{ Head int64; Tail int64 }{Head: recv, Tail: alWrap((recv + life))}
+		}
+	}
+}
+
+// Store a validated ticket and its O(1) wall-clock bounds on o.
+// local
+func originSetTicket(o OriginSt, ticket string) OriginSt {
+	b := ticketBounds(ticket)
+	if (alTail(b) <= 0) {
+		return o
+	} else {
+		return originstWithTicketExp(
+			originstWithTicketRecv(originstWithTicket(o, ticket), alHead(b)),
+			alTail(b),
+		)
+	}
+}
+
+// Record an earlier idle-connection eviction timestamp on st when exp is positive.
+// local
+func noteEvict(st PoolSt, exp int64) PoolSt {
+	cur := poolstNextEvict(st)
+	if ((exp <= 0) || ((cur > 0) && (cur <= exp))) {
+		return st
+	} else {
+		return poolstWithNextEvict(st, exp)
+	}
 }
 
 // True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset.
@@ -1045,17 +1131,33 @@ func h2SlotsIdleP(xs []H2Slot) bool {
 // Evict expired connections and tickets, then drop origins with no remaining state.
 // local
 // !caps: (!io !actors !try)
-func pruneAllOrigins(st PoolSt, ks []string, now int64) PoolSt {
+func pruneAllOrigins(st PoolSt, ks []string, now int64, nowSec int64) PoolSt {
 	if (ks == nil) {
 		return st
 	} else {
 		k := alHead(ks)
 		o := alGet(poolstOrigins(st), k)
 		idleNs := alWrap((httppooloptsMaxIdleMs(poolstOpts(st)) * 1000000))
-		pr1 := pruneIdleList(originstIdle(o), now, nil, 0)
-		pr2 := pruneH2Slots(originstH2Slots(o), now, idleNs, nil, 0)
-		ticket := freshTicketOrEmpty(originstTicket(o))
-		o1 := originstWithTicket(originstWithH2Slots(originstWithIdle(o, alHead(pr1)), alHead(pr2)), ticket)
+		pr1 := func() any { if (originstIdle(o) == nil) { return alCons(nil, 0) }; return pruneIdleList(originstIdle(o), now, nil, 0) }()
+		pr2 := func() any { if (originstH2Slots(o) == nil) { return alCons(nil, 0) }; return pruneH2Slots(originstH2Slots(o), now, idleNs, nil, 0) }()
+		tkt0 := originstTicket(o)
+		tOk := ((alLen(tkt0) > 0) &&
+			(nowSec >= 0) &&
+			(alWrap((nowSec + 1)) >= originstTicketRecv(o)) &&
+			(nowSec < originstTicketExp(o)))
+		o1 := func() any {
+			if alTruthy(tOk) {
+				return originstWithH2Slots(originstWithIdle(o, alHead(pr1)), alHead(pr2))
+			} else {
+				return originstWithTicketExp(
+					originstWithTicketRecv(
+						originstWithTicket(originstWithH2Slots(originstWithIdle(o, alHead(pr1)), alHead(pr2)), ""),
+						0,
+					),
+					0,
+				)
+			}
+		}()
 		ev := alWrap((alTail(pr1) + alTail(pr2)))
 		empty := alAnd(
 			(alHead(pr1) == nil),
@@ -1063,7 +1165,7 @@ func pruneAllOrigins(st PoolSt, ks []string, now int64) PoolSt {
 				return alAnd(
 					(alHead(pr2) == nil),
 					func() any {
-						return alAnd(alEqual(ticket, ""), func() any { return originQuiescentP(o1) })
+						return alAnd((!alTruthy(tOk)), func() any { return originQuiescentP(o1) })
 					},
 				)
 			},
@@ -1076,7 +1178,21 @@ func pruneAllOrigins(st PoolSt, ks []string, now int64) PoolSt {
 			),
 			alWrap((poolstIdleEvictions(st) + ev)),
 		)
-		return pruneAllOrigins(st1, alTail(ks), now)
+		return pruneAllOrigins(st1, alTail(ks), now, nowSec)
+	}
+}
+
+// Run one full prune sweep and refresh PoolSt's cached next-evict deadline.
+// local
+// !caps: (!io !actors !try)
+func pruneAndRefresh(st PoolSt, now int64) PoolSt {
+	if alTruthy(poolstClosing(st)) {
+		return st
+	} else {
+		st1 := pruneAllOrigins(st, mapKeys(poolstOrigins(st)), now, asn1.x509NowSeconds())
+		idleNs := alWrap((httppooloptsMaxIdleMs(poolstOpts(st1)) * 1000000))
+		nxt := nextEvictNs(poolstOrigins(st1), mapKeys(poolstOrigins(st1)), idleNs, 0)
+		return poolstWithNextEvict(st1, nxt)
 	}
 }
 
@@ -1413,18 +1529,25 @@ func abandonH1(st PoolSt, origin string, holder AlPid[PoolReply], tok int64, han
 // Handle an HTTP/1.1 or HTTPS checkout request for origin.
 // local
 // !caps: (!io !actors !try)
-func coordCheckoutH1(st PoolSt, origin string, replyTo AlPid[PoolReply], tok int64, now int64) PoolSt {
+func coordCheckoutH1(st PoolSt, origin string, replyTo AlPid[PoolReply], tok int64) PoolSt {
 	if alTruthy(poolstClosing(st)) {
 		safeSend(replyTo, CheckoutDenied{Tok: tok, Reason: "pool closed"})
 		return st
 	} else {
 		o0 := alMapGetOr(poolstOrigins(st), origin, emptyOrigin())
-		pr := pruneIdleList(originstIdle(o0), now, nil, 0)
-		o := originstWithIdle(o0, alHead(pr))
-		st0 := poolstWithIdleEvictions(
-			poolstWithRequests(st, alWrap((poolstRequests(st) + 1))),
-			alWrap((poolstIdleEvictions(st) + alTail(pr))),
-		)
+		idle0 := originstIdle(o0)
+		pr := func() any { if (idle0 == nil) { return alCons(nil, 0) }; return pruneIdleList(idle0, net.acrMonotonicNs(), nil, 0) }()
+		o := func() any { if (idle0 == nil) { return o0 }; return originstWithIdle(o0, alHead(pr)) }()
+		st0 := func() any {
+			if (alTail(pr) == 0) {
+				return poolstWithRequests(st, alWrap((poolstRequests(st) + 1)))
+			} else {
+				return poolstWithIdleEvictions(
+					poolstWithRequests(st, alWrap((poolstRequests(st) + 1))),
+					alWrap((poolstIdleEvictions(st) + alTail(pr))),
+				)
+			}
+		}()
 		idle := originstIdle(o)
 		maxC := httppooloptsMaxConnsPerOrigin(poolstOpts(st0))
 		if (!(idle == nil)) {
@@ -1603,7 +1726,12 @@ func releaseH1Core(st PoolSt, origin string, conn *IdleConn) PoolSt {
 		act := func() any { if (originstActive(o1) > 0) { return alWrap((originstActive(o1) - 1)) }; return 0 }()
 		idle1 := func() any { if (conn == nil) { return originstIdle(o1) }; return alCons(conn, originstIdle(o1)) }()
 		o2 := originstWithActive(originstWithIdle(o1, idle1), act)
-		return poolstWithOrigins(st, alPut(poolstOrigins(st), origin, o2))
+		st1 := poolstWithOrigins(st, alPut(poolstOrigins(st), origin, o2))
+		if (conn == nil) {
+			return st1
+		} else {
+			return noteEvict(st1, idleExpires(conn))
+		}
 	}
 }
 
@@ -1620,7 +1748,7 @@ func coordReleaseH1(st PoolSt, origin string, conn *IdleConn, connected bool, re
 		return st0
 	} else {
 		o0 := alMapGetOr(poolstOrigins(st0), origin, emptyOrigin())
-		o1 := func() any { if (alLen(ticket) > 0) { return originstWithTicket(o0, ticket) }; return o0 }()
+		o1 := func() any { if (alLen(ticket) > 0) { return originSetTicket(o0, ticket) }; return o0 }()
 		st1 := poolstWithPskResumptions(
 			poolstWithStaleRetries(
 				poolstWithConnects(
@@ -1710,7 +1838,7 @@ func coordH2Register(st PoolSt, origin string, client *h2.H2client, resumed bool
 	} else {
 		o0 := alMapGetOr(poolstOrigins(st0), origin, emptyOrigin())
 		o1 := originstWithH2Connecting(
-			func() any { if (alLen(ticket) > 0) { return originstWithTicket(o0, ticket) }; return o0 }(),
+			func() any { if (alLen(ticket) > 0) { return originSetTicket(o0, ticket) }; return o0 }(),
 			func() any { if (originstH2Connecting(o0) > 0) { return alWrap((originstH2Connecting(o0) - 1)) }; return 0 }(),
 		)
 		if (client == nil) {
@@ -1742,6 +1870,7 @@ func coordH2Register(st PoolSt, origin string, client *h2.H2client, resumed bool
 				),
 				alWrap((poolstH2ConnsOpened(st0) + 1)),
 			)
+			idleNs := alWrap((httppooloptsMaxIdleMs(poolstOpts(stBase)) * 1000000))
 			st1 := func() any {
 				if alTruthy(delivered) {
 					return trackLease(
@@ -1751,7 +1880,7 @@ func coordH2Register(st PoolSt, origin string, client *h2.H2client, resumed bool
 						LeaseH2Stream{Origin: origin, SlotId: sid},
 					)
 				} else {
-					return stBase
+					return noteEvict(stBase, alWrap((now + idleNs)))
 				}
 			}()
 			return h2WakeWaiters(st1, origin, o2, now)
@@ -1797,10 +1926,16 @@ func releaseH2Core(st PoolSt, origin string, slotId int64, health AlSym, now int
 	res_2 := h2ReleaseSlot(originstH2Slots(o), slotId, health, poolstClosing(st), now, nil)
 	deadCli := alHead(res_2)
 	o1 := originstWithH2Slots(o, alTail(res_2))
+	idleNs := alWrap((httppooloptsMaxIdleMs(poolstOpts(st)) * 1000000))
+	st1 := h2WakeWaiters(st, origin, o1, now)
 	if (!(deadCli == nil)) {
 		closeH2Async(deadCli)
 	}
-	return h2WakeWaiters(st, origin, o1, now)
+	if (alTail(res_2) == nil) {
+		return st1
+	} else {
+		return noteEvict(st1, alWrap((now + idleNs)))
+	}
 }
 
 // Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction.
@@ -1935,7 +2070,18 @@ func coordBeginClose(st PoolSt, replyTo AlPid[PoolReply], tok int64) PoolSt {
 func coordCheckout(st PoolSt, origin string, h2P bool, holder AlPid[PoolReply], tok int64) PoolSt {
 	os := poolstOrigins(st)
 	full := ((!(alHas(os, origin))) && (alLen(os) >= maxOrigins()))
-	s := func() any { if (alTruthy(full) && (!alTruthy(poolstClosing(st)))) { return evictOrigin(st, mapKeys(os)) }; return st }()
+	s := func() any {
+		if (alTruthy(full) && (!alTruthy(poolstClosing(st)))) {
+			sp := pruneAndRefresh(st, net.acrMonotonicNs())
+			if (alLen(poolstOrigins(sp)) >= maxOrigins()) {
+				return evictOrigin(sp, mapKeys(poolstOrigins(sp)))
+			} else {
+				return sp
+			}
+		} else {
+			return st
+		}
+	}()
 	if alTruthy(poolstClosing(s)) {
 		safeSend(holder, CheckoutDenied{Tok: tok, Reason: "pool closed"})
 		return s
@@ -1945,11 +2091,11 @@ func coordCheckout(st PoolSt, origin string, h2P bool, holder AlPid[PoolReply], 
 	} else if alTruthy(h2P) {
 		return coordCheckoutH2(s, origin, holder, tok, net.acrMonotonicNs())
 	} else {
-		return coordCheckoutH1(s, origin, holder, tok, net.acrMonotonicNs())
+		return coordCheckoutH1(s, origin, holder, tok)
 	}
 }
 
-// Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
+// Pool coordinator actor loop with lazy idle TTL eviction, holder crash reclamation, and drain-on-close.
 // local
 // !caps: (!io !actors !try)
 func poolCoordLoop(st PoolSt) AlSym {
@@ -1958,21 +2104,21 @@ func poolCoordLoop(st PoolSt) AlSym {
 		ackCloseWaiters(poolstCloseWaiters(st), true)
 		return alSym("closed")
 	} else {
-		now := net.acrMonotonicNs()
-		idleNs := alWrap((httppooloptsMaxIdleMs(poolstOpts(st)) * 1000000))
-		st0 := func() any { if alTruthy(poolstClosing(st)) { return st }; return pruneAllOrigins(st, mapKeys(poolstOrigins(st)), now) }()
-		nxt := func() any { if alTruthy(poolstClosing(st0)) { return 0 }; return nextEvictNs(poolstOrigins(st0), mapKeys(poolstOrigins(st0)), idleNs, 0) }()
+		nxt0 := func() any { if alTruthy(poolstClosing(st)) { return 0 }; return poolstNextEvict(st) }()
+		now0 := func() any { if (nxt0 > 0) { return net.acrMonotonicNs() }; return 0 }()
+		st0 := func() any { if ((nxt0 > 0) && (now0 >= nxt0)) { return pruneAndRefresh(st, now0) }; return st }()
+		nxt := func() any { if alTruthy(poolstClosing(st0)) { return 0 }; return poolstNextEvict(st0) }()
 		waitMs := func() any {
 			if (nxt == 0) {
 				return 60000
 			} else {
-				diff := alWrap((nxt - now))
+				diff := alWrap((nxt - now0))
 				return clampPos(alWrap((alWrap(alDiv(diff, 1000000)) + 1)), 1, 1, 60000)
 			}
 		}()
 		__xar_msg := alRecvTimeout(waitMs) // recv-match
 		if __xar_msg == nil {
-			return poolCoordLoop(st0)
+			return poolCoordLoop(pruneAndRefresh(st0, net.acrMonotonicNs()))
 		} else {
 			__xar_m := alAt(__xar_msg, 1)
 			if __xar_v, ok := __xar_m.(PoolCheckout); ok {
@@ -2074,7 +2220,7 @@ func poolCoordLoop(st PoolSt) AlSym {
 				_ = replyTo
 				tok := __xar_v.Tok
 				_ = tok
-				st1 := func() any { if alTruthy(poolstClosing(st0)) { return st0 }; return pruneAllOrigins(st0, mapKeys(poolstOrigins(st0)), net.acrMonotonicNs()) }()
+				st1 := pruneAndRefresh(st0, net.acrMonotonicNs())
 				safeSend(replyTo, PoolStatsRes{Tok: tok, Stats: buildStats(st1)})
 				return poolCoordLoop(st1)
 			}
@@ -2110,37 +2256,46 @@ func exJoinRev(vs []string, sb Strbuf, first bool) string {
 	}
 }
 
-// Collect duplicate response header values per lowercase name in reverse order.
+// Finalize only keys that had duplicate response headers, joining wire-order values via !strbuf in O(D).
 // local
-func exHeadersCollect(hl []struct{ Head string; Tail string }, acc map[string][]string) map[string][]string {
-	if (hl == nil) {
-		return acc
-	} else {
-		k := hp.httpAsciiLower(alHead(alHead(hl)))
-		v := alTail(alHead(hl))
-		prev := func() any { if alHas(acc, k) { return acc[k] }; return nil }()
-		return exHeadersCollect(alTail(hl), alPut(acc, k, alCons(v, prev)))
-	}
-}
-
-// Finalize collected header lists into comma-joined values in wire order.
-// local
-func exHeadersFinalize(ks []string, raw map[string][]string, out map[string]string) map[string]string {
+func exHeadersMergeDups(ks []string, dups map[string][]string, out map[string]string) map[string]string {
 	if (ks == nil) {
 		return out
 	} else {
 		k := alHead(ks)
-		vs := raw[k]
-		joined := func() any { if (alTail(vs) == nil) { return alHead(vs) }; return exJoinRev(reverse(vs), strbufNew(64), true) }()
-		return exHeadersFinalize(alTail(ks), raw, alPut(out, k, joined))
+		return exHeadersMergeDups(
+			alTail(ks),
+			dups,
+			alPut(out, k, exJoinRev(reverse(dups[k]), strbufNew(64), true)),
+		)
+	}
+}
+
+// Single-pass header map builder: inserts unique headers directly into acc, spilling duplicates into dups in O(1).
+// local
+func exHeadersPass(hl []struct{ Head string; Tail string }, acc map[string]string, dups map[string][]string) map[string]string {
+	if (hl == nil) {
+		if (alLen(dups) == 0) {
+			return acc
+		} else {
+			return exHeadersMergeDups(mapKeys(dups), dups, acc)
+		}
+	} else {
+		k := hp.httpAsciiLower(alHead(alHead(hl)))
+		v := alTail(alHead(hl))
+		if alHas(acc, k) {
+			prev := func() any { if alHas(dups, k) { return dups[k] }; return []any{acc[k]} }()
+			return exHeadersPass(alTail(hl), acc, alPut(dups, k, alCons(v, prev)))
+		} else {
+			return exHeadersPass(alTail(hl), alPut(acc, k, v), dups)
+		}
 	}
 }
 
 // Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
 // local
 func exHeadersToMap(hl []struct{ Head string; Tail string }, acc map[string]string) map[string]string {
-	raw := exHeadersCollect(hl, map[any]any{})
-	return exHeadersFinalize(mapKeys(raw), raw, acc)
+	return exHeadersPass(hl, acc, map[any]any{})
 }
 
 // Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
@@ -2156,22 +2311,16 @@ func respExToStruct(rp hc.Httprespex, reused bool, resumed bool) HttpPoolResp {
 	)
 }
 
-// Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
+// Return ticket when its scoped ACT1 header shows a valid unexpired lifetime (full decode still runs in acr-tls-connect-opts), else "".
 // local
 // !caps: !io
 func freshTicketOrEmpty(ticket string) string {
-	if (alLen(ticket) <= 36) {
+	b := ticketBounds(ticket)
+	if (alTail(b) <= 0) {
 		return ""
 	} else {
 		now0 := asn1.x509NowSeconds()
-		body := alSub(ticket, 32, alLen(ticket))
-		d0 := func() any { if (now0 < 0) { return nil }; return psk.tlsPskDecodeClientTicket(body, now0) }()
-		d1 := func() any { if ((d0 == nil) && (now0 >= 0)) { return psk.tlsPskDecodeClientTicket(body, alWrap((now0 + 1))) }; return d0 }()
-		if ((!(d1 == nil)) &&
-			alTruthy(psk.tlsPskClientFreshP(
-				d1,
-				func() any { if (d0 == nil) { return alWrap((now0 + 1)) }; return now0 }(),
-			))) {
+		if ((now0 >= 0) && (alWrap((now0 + 1)) >= alHead(b)) && (now0 < alTail(b))) {
 			return ticket
 		} else {
 			return ""
@@ -3185,16 +3334,40 @@ func runH2OnSlot(pool HttpPool, origin string, tlsP bool, host string, auth stri
 // !caps: (!io !actors !try)
 func httpPoolNew(opts HttpPoolOpts) HttpPool {
 	o := normOpts(opts)
-	st := makePoolst(o, map[any]any{}, map[any]any{}, map[any]any{}, nil, nil, 1, 0, 0, 0, 0, 0, 0, 0, 0)
-	coord := spawn(poolCoordLoop, []any{st})
-	tgen := spawn(
-		func() any {
-			monitor(coord)
-			return tokGenLoop(1, coord)
-		},
+	base := httppooloptsTlsOpts(o)
+	st := makePoolst(
+		o,
+		map[any]any{},
+		map[any]any{},
+		map[any]any{},
 		nil,
+		nil,
+		1,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
 	)
-	return makeHttppool(coord, tgen, o)
+	coord := spawn(poolCoordLoop, []any{st})
+	tgen := func() any {
+		if (!(ref.acrMakeRef() == nil)) {
+			return nil
+		} else {
+			return spawn(
+				func() any {
+					monitor(coord)
+					return tokGenLoop(1, coord)
+				},
+				nil,
+			)
+		}
+	}()
+	return makeHttppool(coord, tgen, o, tlsScopeTail(base, "http/1.1"), tlsScopeTail(base, "h2"))
 }
 
 // Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
@@ -3271,11 +3444,22 @@ func httpPoolRequestOpts(pool HttpPool, scheme string, host string, port int64, 
 	if (alTruthy(hasSeed) && (alEqual(scheme, "https") || alEqual(scheme, "h2"))) {
 		return nil
 	} else {
-		topts := buildTlsOpts(base, tlsOverride, "", "")
+		topts := func() any { if (tlsOverride == nil) { return alDel(base, alSym("ephemeral-seed")) }; return buildTlsOpts(base, tlsOverride, "", "") }()
+		tail := func() any {
+			if (!(tlsOverride == nil)) {
+				return ""
+			} else if alEqual(scheme, "https") {
+				return httppoolBaseH1Tail(pool)
+			} else if alEqual(scheme, "h2") {
+				return httppoolBaseH2Tail(pool)
+			} else {
+				return ""
+			}
+		}()
 		return poolDispatch(
 			pool,
 			scheme,
-			originKeyFor(scheme, host, port, topts),
+			originKeyForFast(scheme, host, port, topts, tail),
 			host,
 			"",
 			port,
@@ -3469,7 +3653,12 @@ func httpPoolClose(pool HttpPool) bool {
 				return nil
 			}
 		}()
-		send(httppoolTokGen(pool), TokStop{})
+		{
+			tg := httppoolTokGen(pool)
+			if (!(tg == nil)) {
+				send(tg, TokStop{})
+			}
+		}
 		return ok
 	}
 }
@@ -3829,7 +4018,13 @@ func reusedEx(coord AlPid[PoolCmd], origin string, httpsP bool, ip string, port 
 func pinnedExRun(pool HttpPool, origin string, httpsP bool, ip string, port int64, topts map[AlSym]string, wire string, method string, o HttpPoolReqOpts, mb int64) res.Result[HttpPoolRespEx, HttpPoolErr] {
 	coord := httppoolCoord(pool)
 	idleNs := alWrap((httppooloptsMaxIdleMs(httppoolOpts(pool)) * 1000000))
-	live := alAnd(__acr_rt_pid_alive(httppoolTokGen(pool)), func() any { return __acr_rt_pid_alive(coord) })
+	tg := httppoolTokGen(pool)
+	live := alAnd(
+		alOr((tg == nil), func() any { return __acr_rt_pid_alive(tg) }),
+		func() any {
+			return __acr_rt_pid_alive(coord)
+		},
+	)
 	tok := func() any { if alTruthy(live) { return nextTok(pool) }; return -1 }()
 	wMs := msLeft(httppoolreqoptsDeadlineNs(o))
 	var me AlPid[PoolReply] = self()
