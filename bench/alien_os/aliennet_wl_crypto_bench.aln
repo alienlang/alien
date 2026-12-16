@@ -72,12 +72,12 @@
          (n (len s)))
     (nth (fxshr n 1) s)))
 
-;; Benchmark AES-128-CMAC (64 B message) for iters iterations.
-(def- run-cmac ((i i64) (k str) (m str) (acc i64)) -> i64
+;; Benchmark AES-128-CMAC (64 B message) for iters iterations using a pre-bound Aes128CmacKey (matches hoisted OpenSSL CMAC).
+(def- run-cmac ((i i64) (ck cwl/Aes128CmacKey) (m str) (acc i64)) -> i64
   (if (fx<= i 0)
     acc
-    (let ((r (res/ok-val (cwl/aes128-cmac k m))))
-      (run-cmac (fx- i 1) k m (fx+ acc (str-chk r))))))
+    (let ((r (res/ok-val (cwl/aes128-cmac-mac ck m))))
+      (run-cmac (fx- i 1) ck m (fx+ acc (str-chk r))))))
 
 ;; Benchmark AES-128-CCM* seal+open (128 B payload, 13 B nonce, 8 B tag).
 (def- run-ccm ((i i64) (k str) (nc str) (aad str) (pt str) (acc i64)) -> i64
@@ -95,11 +95,11 @@
            (u (res/ok-val (cwl/aes256-kw-unwrap kek w))))
       (run-kw (fx- i 1) kek pl (fx+ acc (fx+ (str-chk w) (str-chk u)))))))
 
-;; Benchmark RFC 2104 HMAC-SHA-384 (64 B key, 64 B msg).
-(def- run-hmac384 ((i i64) (k str) (m str) (acc i64)) -> i64
+;; Benchmark RFC 2104 HMAC-SHA-384 (64 B key, 64 B msg) using a pre-bound HmacSha384Key (matches hoisted OpenSSL HMAC).
+(def- run-hmac384 ((i i64) (hk cwl/HmacSha384Key) (m str) (acc i64)) -> i64
   (if (fx<= i 0)
     acc
-    (run-hmac384 (fx- i 1) k m (fx+ acc (str-chk (cwl/hmac-sha384 k m))))))
+    (run-hmac384 (fx- i 1) hk m (fx+ acc (str-chk (res/ok-val (cwl/hmac-sha384-mac hk m)))))))
 
 ;; Benchmark NIST P-256 ECDH.
 (def- run-p256 ((i i64) (sk str) (pk str) (acc i64)) -> i64
@@ -170,13 +170,18 @@
          (p256-pk (unhex "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"))
          (p384-sk (unhex "099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194"))
          (p384-pk (unhex "04e558dbef53eecde3d3fccfc1aea08a89a987475d12fd950d83cfa41732bc509d0d1ac43a0336def96fda41d0774a3571dcfbec7aacf3196472169e838430367f66eebe3c6e70c416dd5f0c68759dd1fff83fa40142209dff5eaad96db9e6386c"))
+         ;; Hoisted MAC key contexts (matching aliennet_wl_crypto_c_ref.c EVP_MAC_init key bind once outside timed loop)
+         (cmac-ctx (res/ok-val (cwl/aes128-cmac-init k16)))
+         (hmac-ctx (cwl/hmac-sha384-init k64))
          ;; Single-call reference checksums + cryptographic SHA-256 output digests for OpenSSL 3 parity
          (out-cmac (res/ok-val (cwl/aes128-cmac k16 m64)))
+         (_ (if (not (equal out-cmac (res/ok-val (cwl/aes128-cmac-mac cmac-ctx m64)))) (error "cmac keyed/oneshot drift")))
          (out-ccm-ct (res/ok-val (cwl/aes128-ccm-star-seal k16 nc13 aad16 pt128 8)))
          (out-ccm-dec (res/ok-val (cwl/aes128-ccm-star-open k16 nc13 aad16 out-ccm-ct 8)))
          (out-kw-w (res/ok-val (cwl/aes256-kw-wrap k32 pl32)))
          (out-kw-u (res/ok-val (cwl/aes256-kw-unwrap k32 out-kw-w)))
          (out-hmac (cwl/hmac-sha384 k64 m64))
+         (_ (if (not (equal out-hmac (res/ok-val (cwl/hmac-sha384-mac hmac-ctx m64)))) (error "hmac384 keyed/oneshot drift")))
          (out-p256 (res/ok-val (cecc/p256-ecdh p256-sk p256-pk)))
          (out-p384 (res/ok-val (cecc/p384-ecdh p384-sk p384-pk)))
          (out-g19 (res/ok-val (cecc/sae-h2e-derive-pt-p256 "thisisreallysecret" "byteme" "")))
@@ -198,19 +203,19 @@
          (h-g19 (sha256-hex out-g19))
          (h-g20 (sha256-hex out-g20))
          ;; Warmups (exact match with aliennet_wl_crypto_c_ref.c)
-         (_ (run-cmac 100 k16 m64 0))
+         (_ (run-cmac 100 cmac-ctx m64 0))
          (_ (run-ccm 50 k16 nc13 aad16 pt128 0))
          (_ (run-kw 50 k32 pl32 0))
-         (_ (run-hmac384 100 k64 m64 0))
+         (_ (run-hmac384 100 hmac-ctx m64 0))
          (_ (run-p256 10 p256-sk p256-pk 0))
          (_ (run-p384 5 p384-sk p384-pk 0))
          (_ (run-g19-pt 10 "thisisreallysecret" "byteme" 0))
          (_ (run-g20-pt 5 "thisisreallysecret" "byteme" 0))
          ;; Timed batches (median ns/op; exact match with aliennet_wl_crypto_c_ref.c, verifying every batch accumulator!)
-         (ns-cmac (median-ns (bench-batches 11 500 chk-cmac (lambda ((n i64)) -> i64 (run-cmac n k16 m64 0)) nil)))
+         (ns-cmac (median-ns (bench-batches 11 500 chk-cmac (lambda ((n i64)) -> i64 (run-cmac n cmac-ctx m64 0)) nil)))
          (ns-ccm (median-ns (bench-batches 11 200 chk-ccm (lambda ((n i64)) -> i64 (run-ccm n k16 nc13 aad16 pt128 0)) nil)))
          (ns-kw (median-ns (bench-batches 11 100 chk-kw (lambda ((n i64)) -> i64 (run-kw n k32 pl32 0)) nil)))
-         (ns-hmac (median-ns (bench-batches 11 500 chk-hmac (lambda ((n i64)) -> i64 (run-hmac384 n k64 m64 0)) nil)))
+         (ns-hmac (median-ns (bench-batches 11 500 chk-hmac (lambda ((n i64)) -> i64 (run-hmac384 n hmac-ctx m64 0)) nil)))
          (ns-p256 (median-ns (bench-batches 11 20 chk-p256 (lambda ((n i64)) -> i64 (run-p256 n p256-sk p256-pk 0)) nil)))
          (ns-p384 (median-ns (bench-batches 11 10 chk-p384 (lambda ((n i64)) -> i64 (run-p384 n p384-sk p384-pk 0)) nil)))
          (ns-g19 (median-ns (bench-batches 11 20 chk-g19 (lambda ((n i64)) -> i64 (run-g19-pt n "thisisreallysecret" "byteme" 0)) nil)))
