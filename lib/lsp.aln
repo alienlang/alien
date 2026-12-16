@@ -100,8 +100,8 @@
   ;; Server state: lifecycle (0 before initialize, 1 running, 2 after shutdown), position encoding (8, 16 or 32),
   ;; open documents and loaded modules, modules known missing, builtin docs, workspace root, libDir option,
   ;; resolved library dir, check options (strict types, caps list, check on change).
-  (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (uri-mods (map str Lmod))
-    (missing (map str bool)) (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool))
+  (struct Server (st i64) (enc i64) (docs (map str Doc)) (mods (map str Lmod)) (missing (map str bool))
+    (bdocs (map str BDoc)) (root str) (lib-opt str) (lib str) (strict bool) (caps str) (on-change bool))
 
   ;; Command for the imperative shell: run a compiler check, run alien-fmt for a pending formatting request, load an
   ;; imported module (relative path, importing document directory) or exit with a status.
@@ -118,9 +118,10 @@
   ;; bare pattern atom naming an imported constructor is never mistaken for a binder.
   (struct PatCtx (names (map str Def)) (srv Server) (imps (list Imp)))
 
-  ;; Resolution of a symbol: a definition (with its owner key and file URI), a local binder, a builtin, a module.
-  (data Res (RDef (d Def) (owner str) (uri str)) (RLocal (lb LB) (name str)) (RBuiltin (b BDoc))
-    (RModule (m str) (uri str)) (RNone))
+  ;; Resolution of a symbol: a definition (with its owner key, file URI, and source snapshot), a local binder,
+  ;; a builtin, or a module.
+  (data Res (RDef (d Def) (owner str) (uri str) (text str) (ls (vec i64))) (RLocal (lb LB) (name str))
+    (RBuiltin (b BDoc)) (RModule (m str) (uri str)) (RNone))
 
   ;; ---------------------------------------------------------------------------
   ;; Byte and string helpers
@@ -959,7 +960,7 @@
 
   ;; Fresh server: uninitialized, UTF-16 positions, embedded docs, compiler checks on change.
   (def server-new () -> Server
-    (make-server 0 16 (map) (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t))
+    (make-server 0 16 (map) (map) (map) (bdocs-put (map) (core-bdocs)) "" "" "" nil "" t))
 
   ;; Lifecycle state: 0 before initialize, 1 running, 2 after shutdown.
   (def server-state ((srv Server)) -> i64
@@ -979,24 +980,11 @@
   (def server-with-api-docs ((srv Server) (text str)) -> Server
     (server-with-bdocs srv (bdocs-put (server-bdocs srv) (parse-api-docs text))))
 
-  ;; Server with an imported module indexed from its file text (path is absolute) and O(1) URI index updated.
+  ;; Server with an imported module indexed from its file text (path is absolute) in O(1).
   (def server-add-module ((srv Server) (m str) (p str) (text str)) -> Server
-    (let* ((ls (line-starts text))
-           (uri (path-to-uri p))
-           (lm (make-lmod m uri text ls (index-text-ls text ls)))
-           (um0 (server-uri-mods srv))
-           (um1 (match (r/map-get-opt (server-mods srv) m)
-                  ((r/Some old)
-                   (if (and (not (equal (lmod-uri old) uri))
-                            (match (r/map-get-opt um0 (lmod-uri old))
-                              ((r/Some cur) (equal (lmod-name cur) m))
-                              (_ nil)))
-                     (del um0 (lmod-uri old))
-                     um0))
-                  (_ um0))))
-      (server-with-uri-mods
-        (server-with-missing (server-with-mods srv (put (server-mods srv) m lm)) (del (server-missing srv) m))
-        (put um1 uri lm))))
+    (let ((ls (line-starts text)))
+      (server-with-missing (server-with-mods srv (put (server-mods srv) m (make-lmod m (path-to-uri p) text ls (index-text-ls text ls))))
+                           (del (server-missing srv) m))))
 
   ;; Server remembering that a module could not be found (no further load commands for it).
   (def server-missing-module ((srv Server) (m str)) -> Server
@@ -1030,14 +1018,6 @@
   ;; Document view of a loaded module (for reference scans).
   (def- lmod-doc ((m Lmod)) -> Doc
     (make-doc (lmod-uri m) "" 0 (lmod-text m) (lmod-ls m) (lmod-idx m) nil nil))
-
-  ;; Text and line starts of a known file by URI in O(1): an open document, else the URI->module index.
-  (def- text-of ((srv Server) (uri str)) -> (r/Option (pair str (vec i64)))
-    (match (doc-get srv uri)
-      ((r/Some d) (r/Some (cons (doc-text d) (doc-ls d))))
-      (_ (match (r/map-get-opt (server-uri-mods srv) uri)
-           ((r/Some m) (r/Some (cons (lmod-text m) (lmod-ls m))))
-           (_ (r/None))))))
 
   ;; ---------------------------------------------------------------------------
   ;; JSON-RPC and LSP message builders
@@ -1074,11 +1054,9 @@
   (def- range-json ((text str) (ls (vec i64)) (a i64) (b i64) (enc i64)) -> Json
     (json-obj "start" (pos-json (offset-to-pos text ls a enc)) "end" (pos-json (offset-to-pos text ls b enc))))
 
-  ;; LSP Location of bytes [a, b) in a known file, or null.
-  (def- loc-json ((srv Server) (uri str) (a i64) (b i64)) -> Json
-    (match (text-of srv uri)
-      ((r/Some tl) (json-obj "uri" (JStr uri) "range" (range-json (car tl) (cdr tl) a b (server-enc srv))))
-      (_ (JNull))))
+  ;; LSP Location of bytes [a, b) in the exact source snapshot (uri, text, ls) in O(1).
+  (def- loc-json ((enc i64) (uri str) (text str) (ls (vec i64)) (a i64) (b i64)) -> Json
+    (json-obj "uri" (JStr uri) "range" (range-json text ls a b enc)))
 
   ;; Markdown content object.
   (def- markdown ((md str)) -> Json
@@ -1110,7 +1088,7 @@
     (match (r/map-get-opt (patctx-names cx) nm)
       ((r/Some d) (equal (def-kind d) "ctor"))
       (_ (match (unqualified-def (patctx-srv cx) (patctx-imps cx) nm)
-           ((RDef d _ _) (equal (def-kind d) "ctor"))
+           ((RDef d _ _ _ _) (equal (def-kind d) "ctor"))
            (_ nil)))))
 
   ;; Constructor-name predicate of a scope-walk context, as the closure the reader-tree scope walk takes.
@@ -1131,12 +1109,12 @@
       ((equal (imp-mod (car imps)) m) (r/Some (car imps)))
       (t (imp-by-mod (cdr imps) m))))
 
-  ;; Definition name in module m (loaded or open), as a resolution.
+  ;; Definition name in module m (loaded or open), as a resolution carrying m's exact source snapshot.
   (def- module-def ((srv Server) (m str) (name str)) -> Res
     (match (find-module srv m)
       ((r/Some lm)
        (match (index-lookup (lmod-idx lm) name)
-         ((r/Some d) (RDef d m (lmod-uri lm)))
+         ((r/Some d) (RDef d m (lmod-uri lm) (lmod-text lm) (lmod-ls lm)))
          (_ (RNone))))
       (_ (RNone))))
 
@@ -1170,7 +1148,7 @@
           (if (lb-found lb)
             (RLocal lb name)
             (match (index-lookup idx name)
-              ((r/Some df) (RDef df (doc-owner d) (doc-uri d)))
+              ((r/Some df) (RDef df (doc-owner d) (doc-uri d) (doc-text d) (doc-ls d)))
               (_
                (match (unqualified-def srv (index-imps idx) name)
                  ((RNone)
@@ -1184,7 +1162,7 @@
   ;; Identity of a resolution for reference matching.
   (def- res-key ((x Res)) -> str
     (match x
-      ((RDef d owner _) (cat "def:" owner "#" (def-name d)))
+      ((RDef d owner _ _ _) (cat "def:" owner "#" (def-name d)))
       ((RLocal lb nm) (cat "local:" (str (lb-s lb)) ":" nm))
       ((RBuiltin b) (cat "builtin:" (bdoc-name b)))
       ((RModule m _) (cat "module:" m))
@@ -1193,7 +1171,7 @@
   ;; Hover markdown of a resolution (empty when there is nothing to show).
   (def- hover-md ((d Doc) (x Res)) -> str
     (match x
-      ((RDef df owner uri)
+      ((RDef df owner uri _ _)
        (cat "```alien\n" (def-sig df) "\n```"
             (if (fx> (len (def-doc df)) 0) (cat "\n\n" (def-doc df)) "")
             (cond
@@ -1406,7 +1384,7 @@
     (let* ((enc (choose-enc (jmember (jmember (jmember p "capabilities") "general") "positionEncodings")))
            (opts (jmember p "initializationOptions"))
            (lib-opt (jget-str opts "libDir" ""))
-           (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-uri-mods srv) (server-missing srv) (server-bdocs srv) (init-root p)
+           (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p)
                               (if (safe-abs-dir-p lib-opt) lib-opt "")
                               (server-lib srv) (jget-bool opts "strictTypes" nil) (safe-caps (jget-str opts "caps" ""))
                               (jget-bool opts "checkOnChange" t))))
@@ -1543,13 +1521,17 @@
              (_ (st-resp srv id (JNull))))))
         (_ (st-resp srv id (JNull))))))
 
-  ;; Location of a resolution's definition site, or null.
+  ;; Location of a resolution's definition site using its exact source snapshot in O(1), or null.
   (def- res-location ((srv Server) (d Doc) (x Res)) -> Json
-    (match x
-      ((RDef df _ uri) (loc-json srv uri (def-ns df) (def-ne df)))
-      ((RLocal lb _) (loc-json srv (doc-uri d) (lb-s lb) (lb-e lb)))
-      ((RModule _ uri) (if (fx> (len uri) 0) (loc-json srv uri 0 0) (JNull)))
-      (_ (JNull))))
+    (let ((enc (server-enc srv)))
+      (match x
+        ((RDef df _ uri text ls) (loc-json enc uri text ls (def-ns df) (def-ne df)))
+        ((RLocal lb _) (loc-json enc (doc-uri d) (doc-text d) (doc-ls d) (lb-s lb) (lb-e lb)))
+        ((RModule _ uri)
+         (if (fx> (len uri) 0)
+           (json-obj "uri" (JStr uri) "range" (json-obj "start" (pos-json (cons 0 0)) "end" (pos-json (cons 0 0))))
+           (JNull)))
+        (_ (JNull)))))
 
   ;; textDocument/definition: current document, local binders and imported modules.
   (def- on-definition ((srv Server) (id Json) (p Json)) -> Step
@@ -1638,7 +1620,7 @@
                      (incl (jget-bool (jmember p "context") "includeDeclaration" t))
                      (locs (match x
                              ((RLocal lb nm) (reverse (refs-all srv (list d) key nm (lb-ss lb) (lb-se lb) nil)))
-                             ((RDef df _ _) (reverse (refs-all srv (search-docs srv) key (def-name df) 0 -1 nil)))
+                             ((RDef df _ _ _ _) (reverse (refs-all srv (search-docs srv) key (def-name df) 0 -1 nil)))
                              ((RBuiltin b) (reverse (refs-all srv (doc-list srv (map-keys (server-docs srv)) nil) key (bdoc-name b) 0 -1 nil)))
                              (_ nil)))
                      (decl (res-location srv d x)))
