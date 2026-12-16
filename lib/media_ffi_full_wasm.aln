@@ -287,7 +287,7 @@
                                            emout (wirelimits-mfr wl) 524288)))
                 (wenc0/encode-preset0-opts im t t emout 0 clim)))
              ((fx= dst-fmt 3)
-              (vp8e/webp-encode-vp8-opts im (vp8e/vp8-enc-opts quality -1 0 emout 268435456)))
+              (vp8e/webp-encode-vp8-opts im (vp8e/vp8-enc-opts quality -1 -1 emout 268435456)))
              (t
               (jenc/jpeg-encode-opts im (jenc/jpeg-enc-opts (if (fx< quality 1) 1 quality) 'auto t 0 emout))))))))))
 
