@@ -690,6 +690,7 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
         } else if ((al_equal(rtName, "rt_b_bytes_u32") ||
           al_equal(rtName, "rt_b_bytes_u64") ||
           al_equal(rtName, "rt_b_char_code") ||
+          al_equal(rtName, "rt_b_error_str") ||
           al_equal(rtName, "rt_b_functionp") ||
           al_equal(rtName, "rt_b_mmap_file") ||
           al_equal(rtName, "rt_b_print_str") ||

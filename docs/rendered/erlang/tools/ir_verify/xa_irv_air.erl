@@ -4470,6 +4470,7 @@ xav_air_rt_returns_val_p(Cn, Sigm) ->
 xav_air_rt_tagged_val_name_p(Cn) ->
     (is_list(Cn) andalso
         (not (Cn =:= "rt_b_error")) andalso
+        (not (Cn =:= "rt_b_error_str")) andalso
         ((Cn =:= "rt_call_clo") orelse
             (Cn =:= "rt_call_clo_vec") orelse
             ((al_len(Cn) >= 5) andalso (al_sub(Cn, 0, 5) =:= "rt_b_")))).

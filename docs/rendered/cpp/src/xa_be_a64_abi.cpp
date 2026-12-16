@@ -996,6 +996,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           } else if (al_equal(rt_name, "rt_b_bytes_u32") ||
             al_equal(rt_name, "rt_b_bytes_u64") ||
             al_equal(rt_name, "rt_b_char_code") ||
+            al_equal(rt_name, "rt_b_error_str") ||
             al_equal(rt_name, "rt_b_functionp") ||
             al_equal(rt_name, "rt_b_mmap_file") ||
             al_equal(rt_name, "rt_b_print_str") ||

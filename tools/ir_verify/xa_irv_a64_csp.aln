@@ -178,7 +178,7 @@
        (or (xav-str-starts-with-p lbl "rt_err_")
            (equal lbl "rt_prim_oob") (equal lbl "rt_prim_oob_val") (equal lbl "rt_div_zero")
            (equal lbl "rt_sb_stack_err") (equal lbl "rt_sandbox_fuel_err") (equal lbl "rt_sb_cap_err")
-           (equal lbl "rt_gc_oom") (equal lbl "rt_fatal_str"))))
+           (equal lbl "rt_gc_oom") (equal lbl "rt_fatal_str") (equal lbl "rt_b_error_str"))))
 
 ;; GPR read mask of `ins`: value sources plus the base (and index) register of every memory access.
 (def- xav-a64-csp-gpr-reads ((ins list)) -> i64
@@ -554,7 +554,7 @@
 ;; reaching equality/map helpers that read `x27`, and the fixnum helpers), the verifier's copy of `xa-be-a64-rt-nhr-p`'s exclusions.
 (def- xav-a64-csp-rt-nhr-excl-p ((c str)) -> bool
   (or (xav-str-starts-with-p c "rt_arena_")
-      (member c '("rt_b_vec" "rt_b_add" "rt_b_sub" "rt_b_mul" "rt_b_list" "rt_b_print" "rt_b_apply" "rt_b_error"
+      (member c '("rt_b_vec" "rt_b_add" "rt_b_sub" "rt_b_mul" "rt_b_list" "rt_b_print" "rt_b_apply" "rt_b_error" "rt_b_error_str"
                   "rt_b_append" "rt_b_funcall" "rt_b_map_new" "rt_b_fx_sub_v" "rt_b_print_err" "rt_b_string_append"
                   "rt_b_xa_jit_sandbox" "rt_b_xa_jit_sandbox_stats" "rt_b_xa_jit_sandbox_isolated" "rt_rem_slot"
                   "rt_b_recv_stash_put" "rt_ffi_memset" "rt_fatal_str" "rt_w1d_in_nursery" "rt_w1d_vec_writable"

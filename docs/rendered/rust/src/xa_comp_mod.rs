@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2957,14 +2957,9 @@ fn xa_m4b_filter_ord(ord: Val, pfx: Val, cmod: Val, live_m: Val, q_m: Val, acc: 
     }
 }
 
-/// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
-/// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
-pub fn xa_air_m4b_shake_cmod_lits(cmod: Val, sst: Val, top_cres: Val) -> Val {
-    let m0 = xa_air_m4b_collect_udata_lbls(
-        xa_cmod_xcmdata(cmod),
-        xa_air_m4b_collect_codeacc_lbls(nth(2, sst), HashMap::new())
-    );
-    let live_m = (if top_cres.is_none() { m0 } else { xa_m4b_lit_rels(nth(3, top_cres), m0) });
+/// Shake unreferenced pre-interned `xq_*` quotes and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced in
+/// `live-m` (or by surviving quotes) from `cmod` before compiling `xa_init_program` and user data.
+pub fn xa_obj_shake_cmod_lits_from_refs(cmod: Val, live_m: Val) -> Val {
     let quos0 = xa_cmod_xcmquos(cmod);
     let quos1 = xa_m4b_filter_quos(quos0, cmod, live_m, None);
     let qs = xa_m4b_scan_qvals(xa_m4b_quos_vals(quos1, None), HashMap::new(), HashMap::new(), HashMap::new());
@@ -2980,5 +2975,16 @@ pub fn xa_air_m4b_shake_cmod_lits(cmod: Val, sst: Val, top_cres: Val) -> Val {
         let bigs1 = xa_m4b_filter_ord(xa_cmod_xcmbigord(cmod), "xbig_", cmod, live_m, nth(2, qs), None);
         xa_cmod_upd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1)
     }
+}
+
+/// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+/// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+pub fn xa_air_m4b_shake_cmod_lits(cmod: Val, sst: Val, top_cres: Val) -> Val {
+    let m0 = xa_air_m4b_collect_udata_lbls(
+        xa_cmod_xcmdata(cmod),
+        xa_air_m4b_collect_codeacc_lbls(nth(2, sst), HashMap::new())
+    );
+    let live_m = (if top_cres.is_none() { m0 } else { xa_m4b_lit_rels(nth(3, top_cres), m0) });
+    xa_obj_shake_cmod_lits_from_refs(cmod, live_m)
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 120 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -694,8 +694,9 @@ def xa_air_rt_shake_alloc_refs(args, acc):
             )
         )
 
-# Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
-def xa_air_rt_shake_fn_refs_inst(ins, acc):
+# Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction (`fpx-soft-p` = nil on AArch64).
+# local
+def xa_air_rt_shake_fn_refs_inst_opts(ins, fpx_soft_p, acc):
     op0 = xa_air_inst_op(ins)
     op = (op0 if stringp(op0) else str(op0))
     args = xa_air_inst_args(ins)
@@ -767,20 +768,27 @@ def xa_air_rt_shake_fn_refs_inst(ins, acc):
         al_equal(op, "l.ffloor") or
         al_equal(op, "l.fceil") or
         al_equal(op, "l.ftrunc")):
-        ty = nth(1, head(xa_air_inst_dsts(ins)))
-        lane = (str(nth(1, ty)) if pairp(ty) else ty)
-        lanes = (nth(2, ty) if pairp(ty) else 1)
-        rt = xa_air_fpx_soft_helper(op, lane, lanes)
-        if al_equal(op, "v.f16.widen"):
-            return cons(rt, cons("rt_f16_to_f32", acc))
-        elif al_equal(op, "v.f16.narrow"):
-            return cons(rt, cons("rt_f32_to_f16", acc))
-        elif al_truthy(rt):
-            return cons(rt, acc)
-        else:
+        if (not al_truthy(fpx_soft_p)):
             return acc
+        else:
+            ty = nth(1, head(xa_air_inst_dsts(ins)))
+            lane = (str(nth(1, ty)) if pairp(ty) else ty)
+            lanes = (nth(2, ty) if pairp(ty) else 1)
+            rt = xa_air_fpx_soft_helper(op, lane, lanes)
+            if al_equal(op, "v.f16.widen"):
+                return cons(rt, cons("rt_f16_to_f32", acc))
+            elif al_equal(op, "v.f16.narrow"):
+                return cons(rt, cons("rt_f32_to_f16", acc))
+            elif al_truthy(rt):
+                return cons(rt, acc)
+            else:
+                return acc
     else:
         return acc
+
+# Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
+def xa_air_rt_shake_fn_refs_inst(ins, acc):
+    return xa_air_rt_shake_fn_refs_inst_opts(ins, True, acc)
 
 # Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
 def xa_air_rt_shake_fn_refs_term(tm, acc):
@@ -816,32 +824,51 @@ def xa_air_rt_shake_fn_refs_term(tm, acc):
         else:
             return acc
 
-# Collects runtime routine references across all instructions in a basic block.
-def xa_air_rt_shake_scan_insts(insts, i, n, acc):
+# Collects runtime routine references across all instructions in a basic block (`fpx-soft-p` = nil on AArch64).
+# local
+def xa_air_rt_shake_scan_insts_opts(insts, i, n, fpx_soft_p, acc):
     if (i >= n):
         return acc
     else:
-        return xa_air_rt_shake_scan_insts(insts, al_wrap((i + 1)), n, xa_air_rt_shake_fn_refs_inst(xa_air_v_inst_at(insts, i), acc))
+        return xa_air_rt_shake_scan_insts_opts(insts, al_wrap((i + 1)), n, fpx_soft_p, xa_air_rt_shake_fn_refs_inst_opts(xa_air_v_inst_at(insts, i), fpx_soft_p, acc))
 
-# Collects runtime routine references across all blocks and terminators of an AIR function.
-def xa_air_rt_shake_scan_blks(blks, i, n, acc):
+# Collects runtime routine references across all instructions in a basic block.
+def xa_air_rt_shake_scan_insts(insts, i, n, acc):
+    return xa_air_rt_shake_scan_insts_opts(insts, i, n, True, acc)
+
+# Collects runtime routine references across all blocks and terminators of an AIR function with explicit `fpx-soft-p`.
+# local
+def xa_air_rt_shake_scan_blks_opts(blks, i, n, fpx_soft_p, acc):
     if (i >= n):
         return acc
     else:
         blk = xa_air_v_blk_at(blks, i)
         insts = xa_air_blk_insts(blk)
         __th_1 = acc
-        __th_2 = xa_air_rt_shake_scan_insts(insts, 0, xa_air_v_ninsts(insts), __th_1)
+        __th_2 = xa_air_rt_shake_scan_insts_opts(insts, 0, xa_air_v_ninsts(insts), fpx_soft_p, __th_1)
         __th_3 = xa_air_rt_shake_fn_refs_term(xa_air_blk_term(blk), __th_2)
-        return xa_air_rt_shake_scan_blks(blks, al_wrap((i + 1)), n, __th_3)
+        return xa_air_rt_shake_scan_blks_opts(blks, al_wrap((i + 1)), n, fpx_soft_p, __th_3)
 
-# Scans every function in a user AIR module to seed the runtime tree-shaker root set.
-def xa_air_rt_shake_scan_mod_fns(fns, acc):
+# Collects runtime routine references across all blocks and terminators of an AIR function.
+def xa_air_rt_shake_scan_blks(blks, i, n, acc):
+    return xa_air_rt_shake_scan_blks_opts(blks, i, n, True, acc)
+
+# Scans every function in a user AIR module to seed the runtime tree-shaker root set (`fpx-soft-p` = nil on AArch64).
+# local
+def xa_air_rt_shake_scan_mod_fns_opts(fns, fpx_soft_p, acc):
     if (fns is None):
         return acc
     else:
         blks = xa_air_fn_blocks(head(fns))
-        return xa_air_rt_shake_scan_mod_fns(tail(fns), xa_air_rt_shake_scan_blks(blks, 0, xa_air_v_nblks(blks), acc))
+        return xa_air_rt_shake_scan_mod_fns_opts(tail(fns), fpx_soft_p, xa_air_rt_shake_scan_blks_opts(blks, 0, xa_air_v_nblks(blks), fpx_soft_p, acc))
+
+# Scans every function in a user AIR module to seed the runtime tree-shaker root set.
+def xa_air_rt_shake_scan_mod_fns(fns, acc):
+    return xa_air_rt_shake_scan_mod_fns_opts(fns, True, acc)
+
+# Scans every function in a user AIR module for AArch64 (omitting x86-64/Wasm32 soft-FMA/floor/f16 fallback roots).
+def xa_air_rt_shake_scan_mod_fns_nofpx(fns, acc):
+    return xa_air_rt_shake_scan_mod_fns_opts(fns, None, acc)
 
 # True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
 # local
@@ -1568,7 +1595,6 @@ def xa_air_rt_diet_ref_bits_lo(nm, bits):
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "f16")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "ryu")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "parse_lisp")) or
-            al_truthy(xa_air_rt_diet_has_sub_p(nm, "ffi_")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "json")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "raws")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "adc_")) or

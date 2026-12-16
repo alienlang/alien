@@ -2889,3 +2889,28 @@
                  (def-m (nth 0 (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map))))
                  (r (xa-air-r2u-scan-fn fn 1 nb preds-m idom inst-tgts def-m vt)))
             (if (null r) fn (xa-air-r2u-rounds r (fx- rem 1)))))))))
+
+;; Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,
+;; avoiding argv stack staging, GC-slot scrubbing, and pulling `rt_b_error` / `rt_b_format_sexp`.
+(def xa-air-h2l-maybe-error-str-term (orig-term nterm valtbl blocks st2)
+  (let* ((op0 (if (null nterm) nil (xa-air-term-op nterm)))
+         (top (if (null op0) "" (str op0)))
+         (targs (if (null nterm) nil (xa-air-term-args nterm))))
+    (if (and (or (xa-air-h2l-st-sz-p st2) (xa-air-h2l-st-o2-p st2))
+             (not (xa-air-h2l-st-wasm-p st2))
+             (equal top "trap") (pairp targs) (pairp (cdr targs)) (null (cddr targs))
+             (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+             (equal (str (xa-air-v-op-arg1 (car targs))) "user")
+             (let* ((kmap (xa-air-h2l-st-kmap st2))
+                    (otargs (if (null orig-term) nil (xa-air-term-args orig-term)))
+                    (k0 (if (and (pairp otargs) (pairp (cdr otargs)))
+                          (xa-air-h2l-op-known-kind (nth 1 otargs) kmap valtbl blocks) nil))
+                    (k1 (xa-air-h2l-op-known-kind (nth 1 targs) kmap valtbl blocks)))
+               (or (and (stringp k0) (equal (xa-air-h2l-norm-kind k0) "string"))
+                   (and (stringp k1) (equal (xa-air-h2l-norm-kind k1) "string")))))
+      (let* ((src (xa-air-term-src nterm))
+             (st3 (xa-air-h2l-emit-inst
+                    (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_error_str") (nth 1 targs)) nil src nil)
+                    st2)))
+        (cons (xa-air-mk-term "unreachable" nil src nil) st3))
+      (cons nterm st2))))

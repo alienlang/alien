@@ -1441,29 +1441,46 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
             true -> Op0;
             false -> al_str(Op0)
         end,
-        C0 = case (al_len(Op) > 2) of
+        Olen = al_len(Op),
+        C0 = case (Olen >= 4) of
             true -> al_at(Op, 0);
             false -> 0
         end,
-        C2 = case (al_len(Op) > 2) of
-            true -> al_at(Op, 2);
-            false -> 0
-        end,
-        case (not (((C0 =:= 104) andalso (C2 =:= 99)) orelse
-            ((C0 =:= 108) andalso
-                ((C2 =:= 118) orelse
-                    (C2 =:= 97) orelse
-                    (C2 =:= 101) orelse
-                    (C2 =:= 110) orelse
-                    (C2 =:= 103) orelse
-                    (C2 =:= 108) orelse
-                    (C2 =:= 116))))) of
-            true ->
-                xa_air_opt_l_sbpos_prescan_u(
+        I1 = al_wrap((I + 1)),
+        case ((C0 =:= 104) andalso (Olen =:= 7) andalso (Op =:= "h.const")) of
+            true -> Dsts = xa_air_inst_dsts(Ins),
+            Args = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))) of
+                true -> xa_air_inst_args(Ins);
+                false -> nil
+            end,
+            Zh = ((is_list(Args) andalso Args =/= []) andalso
+                al_null(al_cdr(Args)) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') andalso
+                (xa_air_v_op_arg1(al_car(Args)) =:= 0)),
+            xa_air_opt_l_sbpos_prescan_u(
+                Rpo,
+                Blocks,
+                Insts,
+                I1,
+                Ni,
+                HasCand,
+                HasSb,
+                case al_truthy(Zh) of
+                    true -> al_put(ZeroM, xa_air_v_dst_name(al_car(Dsts)), true);
+                    false -> ZeroM
+                end,
+                VbM,
+                A7M,
+                FixM,
+                NfixM,
+                Gt0M
+            );
+            false -> case (not (C0 =:= 108)) of
+                true -> xa_air_opt_l_sbpos_prescan_u(
                     Rpo,
                     Blocks,
                     Insts,
-                    al_wrap((I + 1)),
+                    I1,
                     Ni,
                     HasCand,
                     HasSb,
@@ -1474,104 +1491,201 @@ xa_air_opt_l_sbpos_prescan_u(Rpo, Blocks, Insts, I, Ni, HasCand, HasSb, ZeroM, V
                     NfixM,
                     Gt0M
                 );
-            false ->
-                Dsts = xa_air_inst_dsts(Ins),
-                D0 = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))) of
-                    true -> xa_air_v_dst_name(al_car(Dsts));
-                    false -> nil
-                end,
-                Args = xa_air_inst_args(Ins),
-                ZHit = ((not (D0 =:= nil orelse D0 =:= [])) andalso
-                    (C0 =:= 104) andalso
-                    (Op =:= "h.const") andalso
-                    (is_list(Args) andalso Args =/= []) andalso
-                    al_null(al_cdr(Args)) andalso
-                    (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i') andalso
-                    (xa_air_v_op_arg1(al_car(Args)) =:= 0)),
-                VbHit = ((not (D0 =:= nil orelse D0 =:= [])) andalso
-                    (C2 =:= 118) andalso
-                    (Op =:= "l.val.bits") andalso
-                    (is_list(Args) andalso Args =/= []) andalso
-                    al_null(al_cdr(Args)) andalso
-                    (xa_air_v_op_tag(al_car(Args)) =:= var)),
-                Vb1 = case al_truthy(VbHit) of
-                    true -> al_put(VbM, D0, xa_air_v_op_arg1(al_car(Args)));
-                    false -> VbM
-                end,
-                A7v = case ((not (D0 =:= nil orelse D0 =:= [])) andalso (C2 =:= 97) andalso (Op =:= "l.and")) of
-                    true -> xa_air_opt_l_sbpos_var_imm(Args, 7);
-                    false -> nil
-                end,
-                A71 = case ((not (A7v =:= nil orelse A7v =:= [])) andalso maps:is_key(A7v, Vb1)) of
-                    true -> al_put(A7M, D0, maps:get(A7v, Vb1, nil));
-                    false -> A7M
-                end,
-                Eq0v = case ((not (D0 =:= nil orelse D0 =:= [])) andalso (C2 =:= 101) andalso (Op =:= "l.eq")) of
-                    true -> xa_air_opt_l_sbpos_var_imm(Args, 0);
-                    false -> nil
-                end,
-                FixVal = case (not (Eq0v =:= nil orelse Eq0v =:= [])) of
-                    true -> maps:get(Eq0v, A71, nil);
-                    false -> nil
-                end,
-                FixHit = (not (FixVal =:= nil orelse FixVal =:= [])),
-                Ne0v = case ((not (D0 =:= nil orelse D0 =:= [])) andalso (C2 =:= 110) andalso (Op =:= "l.ne")) of
-                    true -> xa_air_opt_l_sbpos_var_imm(Args, 0);
-                    false -> nil
-                end,
-                NfixVal = case (not (Ne0v =:= nil orelse Ne0v =:= [])) of
-                    true -> maps:get(Ne0v, A71, nil);
-                    false -> nil
-                end,
-                NfixHit = (not (NfixVal =:= nil orelse NfixVal =:= [])),
-                Gtv = case (((C2 =:= 103) orelse (C2 =:= 108)) andalso (not (D0 =:= nil orelse D0 =:= []))) of
-                    true -> xa_air_opt_l_sbpos_gt0_var(Op, Args);
-                    false -> nil
-                end,
-                SbHit = case (C2 =:= 116) of
-                    true ->
-                        xa_air_opt_l_sbpos_tc_sb_p(Op, Args, xa_air_inst_attrs(Ins));
-                    false -> nil
-                end,
-                xa_air_opt_l_sbpos_prescan_u(
-                    Rpo,
-                    Blocks,
-                    Insts,
-                    al_wrap((I + 1)),
-                    Ni,
-                    case HasCand of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case SbHit of
-                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                _ ->
-                                    case (not (Gtv =:= nil orelse Gtv =:= [])) of
-                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                        _ ->
-                                            case FixHit of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> NfixHit end
-                                    end
-                            end
+                false -> case al_at(Op, 2) of
+                    118 -> Dsts_1 = case ((Olen =:= 10) andalso (Op =:= "l.val.bits")) of
+                        true -> xa_air_inst_dsts(Ins);
+                        false -> nil
                     end,
-                    case HasSb of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> SbHit end,
-                    case al_truthy(ZHit) of
-                        true -> al_put(ZeroM, D0, true);
-                        false -> ZeroM
+                    Args_1 = case ((is_list(Dsts_1) andalso Dsts_1 =/= []) andalso al_null(al_cdr(Dsts_1))) of
+                        true -> xa_air_inst_args(Ins);
+                        false -> nil
                     end,
-                    Vb1,
-                    A71,
-                    case al_truthy(FixHit) of
-                        true -> al_put(FixM, D0, FixVal);
-                        false -> FixM
+                    Vh = ((is_list(Args_1) andalso Args_1 =/= []) andalso
+                        al_null(al_cdr(Args_1)) andalso
+                        (xa_air_v_op_tag(al_car(Args_1)) =:= var)),
+                    xa_air_opt_l_sbpos_prescan_u(
+                        Rpo,
+                        Blocks,
+                        Insts,
+                        I1,
+                        Ni,
+                        HasCand,
+                        HasSb,
+                        ZeroM,
+                        case al_truthy(Vh) of
+                            true -> al_put(VbM, xa_air_v_dst_name(al_car(Dsts_1)), xa_air_v_op_arg1(al_car(Args_1)));
+                            false -> VbM
+                        end,
+                        A7M,
+                        FixM,
+                        NfixM,
+                        Gt0M
+                    );
+                    97 -> Dsts_2 = case ((Olen =:= 5) andalso (al_len(VbM) > 0) andalso (Op =:= "l.and")) of
+                        true -> xa_air_inst_dsts(Ins);
+                        false -> nil
                     end,
-                    case al_truthy(NfixHit) of
-                        true -> al_put(NfixM, D0, NfixVal);
-                        false -> NfixM
+                    A7v = case ((is_list(Dsts_2) andalso Dsts_2 =/= []) andalso al_null(al_cdr(Dsts_2))) of
+                        true -> xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(Ins), 7);
+                        false -> nil
                     end,
-                    case (not (Gtv =:= nil orelse Gtv =:= [])) of
-                        true -> al_put(Gt0M, D0, Gtv);
-                        false -> Gt0M
-                    end
-                )
+                    Vbv = case (A7v =:= nil orelse A7v =:= []) of
+                        true -> nil;
+                        false -> maps:get(A7v, VbM, nil)
+                    end,
+                    xa_air_opt_l_sbpos_prescan_u(
+                        Rpo,
+                        Blocks,
+                        Insts,
+                        I1,
+                        Ni,
+                        HasCand,
+                        HasSb,
+                        ZeroM,
+                        VbM,
+                        case (Vbv =:= nil orelse Vbv =:= []) of
+                            true -> A7M;
+                            false -> al_put(A7M, xa_air_v_dst_name(al_car(Dsts_2)), Vbv)
+                        end,
+                        FixM,
+                        NfixM,
+                        Gt0M
+                    );
+                    101 -> Dsts_3 = case ((Olen =:= 4) andalso (al_len(A7M) > 0) andalso (Op =:= "l.eq")) of
+                        true -> xa_air_inst_dsts(Ins);
+                        false -> nil
+                    end,
+                    Ev = case ((is_list(Dsts_3) andalso Dsts_3 =/= []) andalso al_null(al_cdr(Dsts_3))) of
+                        true -> xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(Ins), 0);
+                        false -> nil
+                    end,
+                    Fv = case (Ev =:= nil orelse Ev =:= []) of
+                        true -> nil;
+                        false -> maps:get(Ev, A7M, nil)
+                    end,
+                    xa_air_opt_l_sbpos_prescan_u(
+                        Rpo,
+                        Blocks,
+                        Insts,
+                        I1,
+                        Ni,
+                        case HasCand of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (not (Fv =:= nil orelse Fv =:= []))
+                        end,
+                        HasSb,
+                        ZeroM,
+                        VbM,
+                        A7M,
+                        case (Fv =:= nil orelse Fv =:= []) of
+                            true -> FixM;
+                            false -> al_put(FixM, xa_air_v_dst_name(al_car(Dsts_3)), Fv)
+                        end,
+                        NfixM,
+                        Gt0M
+                    );
+                    110 -> Dsts_4 = case ((Olen =:= 4) andalso (al_len(A7M) > 0) andalso (Op =:= "l.ne")) of
+                        true -> xa_air_inst_dsts(Ins);
+                        false -> nil
+                    end,
+                    Nv = case ((is_list(Dsts_4) andalso Dsts_4 =/= []) andalso al_null(al_cdr(Dsts_4))) of
+                        true -> xa_air_opt_l_sbpos_var_imm(xa_air_inst_args(Ins), 0);
+                        false -> nil
+                    end,
+                    Nfv = case (Nv =:= nil orelse Nv =:= []) of
+                        true -> nil;
+                        false -> maps:get(Nv, A7M, nil)
+                    end,
+                    xa_air_opt_l_sbpos_prescan_u(
+                        Rpo,
+                        Blocks,
+                        Insts,
+                        I1,
+                        Ni,
+                        case HasCand of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                (not (Nfv =:= nil orelse Nfv =:= []))
+                        end,
+                        HasSb,
+                        ZeroM,
+                        VbM,
+                        A7M,
+                        FixM,
+                        case (Nfv =:= nil orelse Nfv =:= []) of
+                            true -> NfixM;
+                            false -> al_put(NfixM, xa_air_v_dst_name(al_car(Dsts_4)), Nfv)
+                        end,
+                        Gt0M
+                    );
+                    AlCase_1 when AlCase_1 =:= 103; AlCase_1 =:= 108 -> Dsts_5 = case (Olen =:= 4) of
+                        true -> xa_air_inst_dsts(Ins);
+                        false -> nil
+                    end,
+                    Gv = case ((is_list(Dsts_5) andalso Dsts_5 =/= []) andalso al_null(al_cdr(Dsts_5))) of
+                        true -> xa_air_opt_l_sbpos_gt0_var(Op, xa_air_inst_args(Ins));
+                        false -> nil
+                    end,
+                    xa_air_opt_l_sbpos_prescan_u(
+                        Rpo,
+                        Blocks,
+                        Insts,
+                        I1,
+                        Ni,
+                        case HasCand of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                (not (Gv =:= nil orelse Gv =:= []))
+                        end,
+                        HasSb,
+                        ZeroM,
+                        VbM,
+                        A7M,
+                        FixM,
+                        NfixM,
+                        case (Gv =:= nil orelse Gv =:= []) of
+                            true -> Gt0M;
+                            false -> al_put(Gt0M, xa_air_v_dst_name(al_car(Dsts_5)), Gv)
+                        end
+                    );
+                    116 -> Sh = case (Olen =:= 9) of
+                        true ->
+                            xa_air_opt_l_sbpos_tc_sb_p(Op, xa_air_inst_args(Ins), xa_air_inst_attrs(Ins));
+                        false -> nil
+                    end,
+                    xa_air_opt_l_sbpos_prescan_u(
+                        Rpo,
+                        Blocks,
+                        Insts,
+                        I1,
+                        Ni,
+                        case HasCand of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> Sh end,
+                        case HasSb of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> Sh end,
+                        ZeroM,
+                        VbM,
+                        A7M,
+                        FixM,
+                        NfixM,
+                        Gt0M
+                    );
+                    _ -> xa_air_opt_l_sbpos_prescan_u(
+                        Rpo,
+                        Blocks,
+                        Insts,
+                        I1,
+                        Ni,
+                        HasCand,
+                        HasSb,
+                        ZeroM,
+                        VbM,
+                        A7M,
+                        FixM,
+                        NfixM,
+                        Gt0M
+                    )
+                end
+            end
         end;
         false -> case (Rpo =:= nil orelse Rpo =:= []) of
             true -> [HasCand, ZeroM, VbM, FixM, NfixM, Gt0M, HasSb];
@@ -3137,7 +3251,7 @@ xa_air_opt_l_sb_pos_core(Blocks, Blkidx, RrOpt, HasHnd, HasHcase) ->
                 false -> RrOpt
             end,
             Rpo = al_car(Rr),
-            Info = xa_air_opt_l_sbpos_prescan_rpo(Rpo, Blocks, nil, #{}, #{}, #{}, #{}, #{}, #{}),
+            Info = xa_air_opt_l_sbpos_prescan_rpo(Rpo, Blocks, nil, nil, nil, nil, nil, nil, nil),
             case (not al_truthy(al_nth(0, Info))) of
                 true -> [Blocks];
                 false ->
@@ -7162,7 +7276,7 @@ xa_air_ipa_svnm_rt_set_flat(S, I, N, M) ->
     end.
 
 xa_air_ipa_svnm_x64_rt_map() ->
-    S = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string ",
+    S = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string ",
     xa_air_ipa_svnm_rt_set_flat(S, 0, al_len(S), #{}).
 
 %% Strict O(1) allowlist check for runtime entries proven single-value and `gs:[224]`-neutral.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4027,14 +4027,9 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
-/// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
-/// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
-[[nodiscard]] AlVal xa_air_m4b_shake_cmod_lits(auto cmod, auto sst, auto top_cres) {
-  const auto m0 = xa_air_m4b_collect_udata_lbls(
-    xa_cmod_xcmdata(cmod),
-    xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, sst), AlMap{})
-  );
-  const auto live_m = al_if(al_is_null(top_cres), [&]() { return m0; }, [&]() { return xa_m4b_lit_rels(al_nth(int64_t{3}, top_cres), m0); });
+/// Shake unreferenced pre-interned `xq_*` quotes and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced in
+/// `live-m` (or by surviving quotes) from `cmod` before compiling `xa_init_program` and user data.
+[[nodiscard]] AlVal xa_obj_shake_cmod_lits_from_refs(auto cmod, auto live_m) {
   const auto quos0 = xa_cmod_xcmquos(cmod);
   const auto quos1 = xa_m4b_filter_quos(quos0, cmod, live_m, nullptr);
   const auto qs = xa_m4b_scan_qvals(xa_m4b_quos_vals(quos1, nullptr), AlMap{}, AlMap{}, AlMap{});
@@ -4081,5 +4076,16 @@ using XaCompPred = std::function<bool(A)>;
       bigs1
     );
   }
+}
+
+/// Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+/// compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+[[nodiscard]] AlVal xa_air_m4b_shake_cmod_lits(auto cmod, auto sst, auto top_cres) {
+  const auto m0 = xa_air_m4b_collect_udata_lbls(
+    xa_cmod_xcmdata(cmod),
+    xa_air_m4b_collect_codeacc_lbls(al_nth(int64_t{2}, sst), AlMap{})
+  );
+  const auto live_m = al_if(al_is_null(top_cres), [&]() { return m0; }, [&]() { return xa_m4b_lit_rels(al_nth(int64_t{3}, top_cres), m0); });
+  return xa_obj_shake_cmod_lits_from_refs(cmod, live_m);
 }
 

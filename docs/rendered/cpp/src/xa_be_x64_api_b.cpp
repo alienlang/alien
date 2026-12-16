@@ -827,6 +827,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         (!(al_equal(callee, "rt_b_recv_stash_put"))) &&
         (!(al_equal(callee, "rt_ffi_memset"))) &&
         (!(al_equal(callee, "rt_fatal_str"))) &&
+        (!(al_equal(callee, "rt_b_error_str"))) &&
         (!(al_equal(callee, "rt_w1d_in_nursery"))) &&
         (!(al_equal(callee, "rt_w1d_vec_writable"))) &&
         (!(al_equal(callee, "rt_w1d_hash_seed"))) &&

@@ -476,7 +476,10 @@ function xavA64CspNoreturnP(lbl) {
                       al_equal(lbl, "rt_sandbox_fuel_err") ||
                       (
                         al_equal(lbl, "rt_sb_cap_err") ||
-                        (al_equal(lbl, "rt_gc_oom") || al_equal(lbl, "rt_fatal_str"))
+                        (
+                          al_equal(lbl, "rt_gc_oom") ||
+                          (al_equal(lbl, "rt_fatal_str") || al_equal(lbl, "rt_b_error_str"))
+                        )
                       )
                     )
                   )
@@ -1595,6 +1598,7 @@ function xavA64CspRtNhrExclP(c) {
         "rt_b_print",
         "rt_b_apply",
         "rt_b_error",
+        "rt_b_error_str",
         "rt_b_append",
         "rt_b_funcall",
         "rt_b_map_new",

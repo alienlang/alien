@@ -939,7 +939,13 @@ def xa_obj_shake_user_lmod_pair(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps, cbs
     ufn_set = tail(idx)
     lbl_rev = xa_be_wasm_ufn_lbl_rev(fn_lbl_map, map_keys(fn_lbl_map), {})
     r0 = xa_air_ipa_fwd_names(cbs, xa_be_wasm_exp_targets(exps, None))
-    r1 = (cons(top_fn, r0) if (stringp(top_fn) and (not (ufn_set.get(top_fn) is None))) else r0)
+    r1 = (
+        cons(top_fn, r0)
+        if ((not (xa_cmod_xcmtops(cmod) is None)) and
+            stringp(top_fn) and
+            (not (ufn_set.get(top_fn) is None)))
+        else r0
+    )
     r2 = (
         r1
         if al_truthy(lib_p)

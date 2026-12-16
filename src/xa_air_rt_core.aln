@@ -221,6 +221,7 @@
       (sys-void exit_group 1)
       (ret))
     (routine "rt_freeze_noop" () -> () (attrs noguard) (ret))
+    (routine "rt_ret_neg1" () -> (i64) (attrs noguard no-tc) (ret -1))
     (routine "rt_cli_noop_id" ((x val)) val (ret x))
     (routine "rt_apply_list_zero" ((clo val) (args val))
       ->

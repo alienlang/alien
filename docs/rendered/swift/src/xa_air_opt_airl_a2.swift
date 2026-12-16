@@ -1135,16 +1135,34 @@ private func xaAirOptLSbposPrescanU(_ rpo: Any?, _ blocks: [Any], _ insts: Any?,
         let ins = insts[Int(i)]
         let op0 = xaAirInstOp(ins)
         let op = (stringp(op0) ? op0 : String(op0))
-        let c0 = (Int64(op.count) > 2 ? charCodeAt(op, 0) : 0)
-        let c2 = (Int64(op.count) > 2 ? charCodeAt(op, 2) : 0)
-        if !((c0 == 104 && c2 == 99) ||
-            (c0 == 108 &&
-                (c2 == 118 || c2 == 97 || c2 == 101 || c2 == 110 || c2 == 103 || c2 == 108 || c2 == 116))) {
+        let olen = Int64(op.count)
+        let c0 = (olen >= 4 ? charCodeAt(op, 0) : 0)
+        let i1 = i + 1
+        if (c0 == 104 && olen == 7 && op == "h.const") {
+            let dsts = xaAirInstDsts(ins)
+            let args = ((pairp(dsts) && dsts.1 == nil) ? xaAirInstArgs(ins) : nil)
+            let zh = (pairp(args) && args.1 == nil && xaAirVOpTag(args.0) == "imm-i" && xaAirVOpArg1(args.0) == 0)
             return xaAirOptLSbposPrescanU(
                 rpo,
                 blocks,
                 insts,
-                i + 1,
+                i1,
+                ni,
+                hasCand,
+                hasSb,
+                (zh != nil ? zeroM.merging([xaAirVDstName(dsts.0): true]) { _, new in new } : zeroM),
+                vbM,
+                a7M,
+                fixM,
+                nfixM,
+                gt0M
+            )
+        } else if !(c0 == 108) {
+            return xaAirOptLSbposPrescanU(
+                rpo,
+                blocks,
+                insts,
+                i1,
                 ni,
                 hasCand,
                 hasSb,
@@ -1156,48 +1174,135 @@ private func xaAirOptLSbposPrescanU(_ rpo: Any?, _ blocks: [Any], _ insts: Any?,
                 gt0M
             )
         } else {
-            let dsts = xaAirInstDsts(ins)
-            let d0 = ((pairp(dsts) && dsts.1 == nil) ? xaAirVDstName(dsts.0) : nil)
-            let args = xaAirInstArgs(ins)
-            let zHit = (d0 != nil &&
-                c0 == 104 &&
-                op == "h.const" &&
-                pairp(args) &&
-                args.1 == nil &&
-                xaAirVOpTag(args.0) == "imm-i" &&
-                xaAirVOpArg1(args.0) == 0)
-            let vbHit = (d0 != nil &&
-                c2 == 118 &&
-                op == "l.val.bits" &&
-                pairp(args) &&
-                args.1 == nil &&
-                xaAirVOpTag(args.0) == "var")
-            let vb1: [AnyHashable: Any] = (vbHit != nil ? vbM.merging([d0: xaAirVOpArg1(args.0)]) { _, new in new } : vbM) // !unique
-            let a7v = ((d0 != nil && c2 == 97 && op == "l.and") ? xaAirOptLSbposVarImm(args, 7) : nil)
-            let a71: [AnyHashable: Any] = ((a7v != nil && (vb1.index(forKey: a7v) != nil)) ? a7M.merging([d0: vb1[a7v]]) { _, new in new } : a7M) // !unique
-            let eq0v = ((d0 != nil && c2 == 101 && op == "l.eq") ? xaAirOptLSbposVarImm(args, 0) : nil)
-            let fixVal = (eq0v != nil ? a71[eq0v] : nil)
-            let fixHit = fixVal != nil
-            let ne0v = ((d0 != nil && c2 == 110 && op == "l.ne") ? xaAirOptLSbposVarImm(args, 0) : nil)
-            let nfixVal = (ne0v != nil ? a71[ne0v] : nil)
-            let nfixHit = nfixVal != nil
-            let gtv = (((c2 == 103 || c2 == 108) && d0 != nil) ? xaAirOptLSbposGt0Var(op, args) : nil)
-            let sbHit = (c2 == 116 && (xaAirOptLSbposTcSbP(op, args, xaAirInstAttrs(ins))) != nil)
-            return xaAirOptLSbposPrescanU(
-                rpo,
-                blocks,
-                insts,
-                i + 1,
-                ni,
-                (hasCand != nil || sbHit != nil || gtv != nil || fixHit != nil || nfixHit != nil),
-                (hasSb != nil || sbHit != nil),
-                (zHit != nil ? zeroM.merging([d0: true]) { _, new in new } : zeroM),
-                vb1,
-                a71,
-                (fixHit != nil ? fixM.merging([d0: fixVal]) { _, new in new } : fixM),
-                (nfixHit != nil ? nfixM.merging([d0: nfixVal]) { _, new in new } : nfixM),
-                (gtv != nil ? gt0M.merging([d0: gtv]) { _, new in new } : gt0M)
-            )
+            switch charCodeAt(op, 2) {
+            case 118:
+                let dsts = ((olen == 10 && op == "l.val.bits") ? xaAirInstDsts(ins) : nil)
+                let args = ((pairp(dsts) && dsts.1 == nil) ? xaAirInstArgs(ins) : nil)
+                let vh = (pairp(args) && args.1 == nil && xaAirVOpTag(args.0) == "var")
+                return xaAirOptLSbposPrescanU(
+                    rpo,
+                    blocks,
+                    insts,
+                    i1,
+                    ni,
+                    hasCand,
+                    hasSb,
+                    zeroM,
+                    (vh != nil ? vbM.merging([xaAirVDstName(dsts.0): xaAirVOpArg1(args.0)]) { _, new in new } : vbM),
+                    a7M,
+                    fixM,
+                    nfixM,
+                    gt0M
+                )
+            case 97:
+                let dsts = ((olen == 5 && Int64(vbM.count) > 0 && op == "l.and") ? xaAirInstDsts(ins) : nil)
+                let a7v = ((pairp(dsts) && dsts.1 == nil) ? xaAirOptLSbposVarImm(xaAirInstArgs(ins), 7) : nil)
+                let vbv = (a7v == nil ? nil : vbM[a7v])
+                return xaAirOptLSbposPrescanU(
+                    rpo,
+                    blocks,
+                    insts,
+                    i1,
+                    ni,
+                    hasCand,
+                    hasSb,
+                    zeroM,
+                    vbM,
+                    (vbv == nil ? a7M : a7M.merging([xaAirVDstName(dsts.0): vbv]) { _, new in new }),
+                    fixM,
+                    nfixM,
+                    gt0M
+                )
+            case 101:
+                let dsts = ((olen == 4 && Int64(a7M.count) > 0 && op == "l.eq") ? xaAirInstDsts(ins) : nil)
+                let ev = ((pairp(dsts) && dsts.1 == nil) ? xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0) : nil)
+                let fv = (ev == nil ? nil : a7M[ev])
+                return xaAirOptLSbposPrescanU(
+                    rpo,
+                    blocks,
+                    insts,
+                    i1,
+                    ni,
+                    (hasCand != nil || fv != nil),
+                    hasSb,
+                    zeroM,
+                    vbM,
+                    a7M,
+                    (fv == nil ? fixM : fixM.merging([xaAirVDstName(dsts.0): fv]) { _, new in new }),
+                    nfixM,
+                    gt0M
+                )
+            case 110:
+                let dsts = ((olen == 4 && Int64(a7M.count) > 0 && op == "l.ne") ? xaAirInstDsts(ins) : nil)
+                let nv = ((pairp(dsts) && dsts.1 == nil) ? xaAirOptLSbposVarImm(xaAirInstArgs(ins), 0) : nil)
+                let nfv = (nv == nil ? nil : a7M[nv])
+                return xaAirOptLSbposPrescanU(
+                    rpo,
+                    blocks,
+                    insts,
+                    i1,
+                    ni,
+                    (hasCand != nil || nfv != nil),
+                    hasSb,
+                    zeroM,
+                    vbM,
+                    a7M,
+                    fixM,
+                    (nfv == nil ? nfixM : nfixM.merging([xaAirVDstName(dsts.0): nfv]) { _, new in new }),
+                    gt0M
+                )
+            case 103, 108:
+                let dsts = (olen == 4 ? xaAirInstDsts(ins) : nil)
+                let gv = ((pairp(dsts) && dsts.1 == nil) ? xaAirOptLSbposGt0Var(op, xaAirInstArgs(ins)) : nil)
+                return xaAirOptLSbposPrescanU(
+                    rpo,
+                    blocks,
+                    insts,
+                    i1,
+                    ni,
+                    (hasCand != nil || gv != nil),
+                    hasSb,
+                    zeroM,
+                    vbM,
+                    a7M,
+                    fixM,
+                    nfixM,
+                    (gv == nil ? gt0M : gt0M.merging([xaAirVDstName(dsts.0): gv]) { _, new in new })
+                )
+            case 116:
+                let sh = (olen == 9 && (xaAirOptLSbposTcSbP(op, xaAirInstArgs(ins), xaAirInstAttrs(ins))) != nil)
+                return xaAirOptLSbposPrescanU(
+                    rpo,
+                    blocks,
+                    insts,
+                    i1,
+                    ni,
+                    (hasCand != nil || sh != nil),
+                    (hasSb != nil || sh != nil),
+                    zeroM,
+                    vbM,
+                    a7M,
+                    fixM,
+                    nfixM,
+                    gt0M
+                )
+            default:
+                return xaAirOptLSbposPrescanU(
+                    rpo,
+                    blocks,
+                    insts,
+                    i1,
+                    ni,
+                    hasCand,
+                    hasSb,
+                    zeroM,
+                    vbM,
+                    a7M,
+                    fixM,
+                    nfixM,
+                    gt0M
+                )
+            }
         }
     } else if rpo == nil {
         return [hasCand, zeroM, vbM, fixM, nfixM, gt0M, hasSb]
@@ -2459,7 +2564,7 @@ func xaAirOptLSbPosCore(_ blocks: Any?, _ blkidx: Any?, _ rrOpt: Any?, _ hasHnd:
     } else {
         let rr = (rrOpt == nil ? xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) : rrOpt)
         let rpo = rr.0
-        let info = xaAirOptLSbposPrescanRpo(rpo, blocks, nil, [:], [:], [:], [:], [:], [:])
+        let info = xaAirOptLSbposPrescanRpo(rpo, blocks, nil, nil, nil, nil, nil, nil, nil)
         if !((nth(0, info)) != nil) {
             return (blocks, nil)
         } else {
@@ -5735,7 +5840,7 @@ private func xaAirIpaSvnmRtSetFlat(_ s: Any?, _ i: Int64, _ n: Int64, _ m: Any?)
 }
 
 func xaAirIpaSvnmX64RtMap() -> Any? {
-    let s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "
+    let s = "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "
     return xaAirIpaSvnmRtSetFlat(s, 0, Int64(s.count), [:])
 }
 

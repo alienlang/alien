@@ -393,6 +393,7 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
             } else if (rtName == "rt_b_bytes_u32" ||
                 rtName == "rt_b_bytes_u64" ||
                 rtName == "rt_b_char_code" ||
+                rtName == "rt_b_error_str" ||
                 rtName == "rt_b_functionp" ||
                 rtName == "rt_b_mmap_file" ||
                 rtName == "rt_b_print_str" ||

@@ -729,7 +729,7 @@
            (equal lbl "rt_prim_oob") (equal lbl "rt_prim_oob_val") (equal lbl "rt_div_zero")
            (equal lbl "rt_fx_ovf") (equal lbl "rt_sb_cap_err") (equal lbl "rt_sb_stack_err")
            (equal lbl "rt_sandbox_fuel_err") (equal lbl "rt_gc_oom") (equal lbl "rt_fatal_str")
-           (equal lbl "rt_b_error"))))
+           (equal lbl "rt_b_error") (equal lbl "rt_b_error_str"))))
 
 ;; True when `ins` touches `x28` (reg 28) outside safe `[x28 + off]` loads, `[x28 + off<512]` stores, or noreturn `bl`.
 (def- xa-be-a64-tc-ovf-bad-x28-p (op ins)

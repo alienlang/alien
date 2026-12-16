@@ -1406,15 +1406,18 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 end
             end
         end;
-        101 -> case ((Nm =:= "rt_b_eq") orelse (Nm =:= "rt_b_equal") orelse (Nm =:= "rt_b_elt")) of
-            true -> 2;
-            false -> case (Nm =:= "rt_b_ext_bytes_f32_beam_search") of
-                true -> 4;
-                false -> case (Nm =:= "rt_b_ext_bytes_f32_certify_slab") of
-                    true -> 5;
-                    false -> case (Nm =:= "rt_b_ext_bytes_f32_dot_batch") of
-                        true -> 6;
-                        false -> -1
+        101 -> case (Nm =:= "rt_b_error_str") of
+            true -> 1;
+            false -> case ((Nm =:= "rt_b_eq") orelse (Nm =:= "rt_b_equal") orelse (Nm =:= "rt_b_elt")) of
+                true -> 2;
+                false -> case (Nm =:= "rt_b_ext_bytes_f32_beam_search") of
+                    true -> 4;
+                    false -> case (Nm =:= "rt_b_ext_bytes_f32_certify_slab") of
+                        true -> 5;
+                        false -> case (Nm =:= "rt_b_ext_bytes_f32_dot_batch") of
+                            true -> 6;
+                            false -> -1
+                        end
                     end
                 end
             end

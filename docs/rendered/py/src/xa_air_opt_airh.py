@@ -583,7 +583,6 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
         op = xa_air_inst_op(ins0)
         args = xa_air_inst_args(ins0)
         facts0 = xa_air_inst_facts(ins0)
-        isrc = xa_air_inst_src(ins0)
         attrs = xa_air_inst_attrs(ins0)
         opstr = (op if stringp(op) else str(op))
         d0 = (xa_air_v_dst_name(head(dsts)) if pairp(dsts) else None)
@@ -608,14 +607,18 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
                 else:
                     kf = xa_air_opt_h_kind_to_fact(kind)
                     nfacts = (facts0 if (kf is None) else xa_air_opt_facts_add(facts0, kf))
-                    nins = xa_air_mk_inst(dsts, "h.const", [x_op], nfacts, isrc, attrs)
+                    nins = xa_air_mk_inst(dsts, "h.const", [x_op], nfacts, xa_air_inst_src(ins0), attrs)
                     nfm = xa_air_opt_fmap_add_list(fm, d0, nfacts)
-                    return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True, mv_m)
+                    return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, chk_m, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, (cons(nins, acc) if al_truthy(chg) else cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None))), True, mv_m)
             else:
                 kf = xa_air_opt_h_kind_to_fact(kind)
                 nfacts = (facts0 if (kf is None) else xa_air_opt_facts_add(facts0, kf))
                 fchg = al_bool((not al_equal(nfacts, facts0)))
-                nins = (xa_air_mk_inst(dsts, op, args, nfacts, isrc, attrs) if al_truthy(fchg) else ins0)
+                nins = (
+                    xa_air_mk_inst(dsts, op, args, nfacts, xa_air_inst_src(ins0), attrs)
+                    if al_truthy(fchg)
+                    else ins0
+                )
                 fm1 = xa_air_opt_fmap_add_list(fm, d0, nfacts)
                 xvar = (xa_air_v_op_arg1(x_op) if al_eq(xa_air_v_op_tag(x_op), sym("var")) else None)
                 fm2 = xa_air_opt_h_facts_check_source(xvar, kf, carcdr_m, fm1)
@@ -624,7 +627,7 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
                     if stringp(xvar)
                     else chk_m
                 )
-                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm2, nchk, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, (sub_chg if al_truthy(sub_chg) else fchg)), (chg if al_truthy(chg) else (sub_chg if al_truthy(sub_chg) else fchg)), mv_m)
+                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm2, nchk, cond_m, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, (cons(nins, acc) if al_truthy(chg) else (cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if (al_truthy(sub_chg) or al_truthy(fchg)) else None)), (chg if al_truthy(chg) else (sub_chg if al_truthy(sub_chg) else fchg)), mv_m)
         elif al_truthy(class_):
             spec = xa_air_opt_h_facts_test_spec(class_, opstr, args, cond_m)
             kind = tail(spec)
@@ -633,10 +636,10 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
             truth = xa_air_opt_h_facts_test_truth(class_, xf, kind)
             if al_eq(truth, sym("unknown")):
                 ncond = xa_air_opt_h_facts_test_source(class_, cond_m, d0, x_op, kind)
-                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, ncond, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, ins0, acc, chg, sub_chg), (chg if al_truthy(chg) else sub_chg), mv_m)
+                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, ncond, carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, (cons(ins0, acc) if al_truthy(chg) else (cons(ins0, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None)), (chg if al_truthy(chg) else sub_chg), mv_m)
             else:
-                nins = xa_air_opt_h_b1_fold_inst(dsts, isrc, attrs, truth)
-                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, [sym("k"), truth]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True, mv_m)
+                nins = xa_air_opt_h_b1_fold_inst(dsts, xa_air_inst_src(ins0), attrs, truth)
+                return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, [sym("k"), truth]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, (cons(nins, acc) if al_truthy(chg) else cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None))), True, mv_m)
         else:
             single_dst = (pairp(dsts) and al_bool((tail(dsts) is None)))
             pf = xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m)
@@ -645,22 +648,32 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
             nattrs = (attrs if (er is None) else head(er))
             post_fact = tail(er)
             fchg = (al_bool((not al_equal(nfacts, facts0))) or al_bool((not al_equal(nattrs, attrs))))
-            nins = (xa_air_mk_inst(dsts, op, args, nfacts, isrc, nattrs) if al_truthy(fchg) else ins0)
-            nfm = xa_air_opt_h_mv_seed_fm(
-                opstr,
-                dsts,
-                args,
-                nattrs,
-                mv_m,
-                xa_air_opt_h_facts_def_map(opstr, d0, args, nfacts, post_fact, carcdr_m, fm)
+            nins = (
+                xa_air_mk_inst(dsts, op, args, nfacts, xa_air_inst_src(ins0), nattrs)
+                if al_truthy(fchg)
+                else ins0
+            )
+            fm0 = xa_air_opt_h_facts_def_map(opstr, d0, args, nfacts, post_fact, carcdr_m, fm)
+            nfm = (
+                xa_air_opt_h_mv_seed_fm(opstr, dsts, args, nattrs, mv_m, fm0)
+                if ((not (mv_m is None)) and (not al_truthy(single_dst)) and pairp(dsts))
+                else fm0
             )
             is_aexit = al_equal(opstr, "h.arena.exit")
             nchk = (xa_air_opt_fmap_empty() if al_truthy(is_aexit) else chk_m)
             npre_chk2 = (xa_air_opt_fmap_empty() if (al_truthy(is_aexit) and al_truthy(nhas_ce)) else npre_chk)
             ncarcdr = xa_air_opt_h_facts_carcdr_map(is_aexit, single_dst, opstr, d0, args, carcdr_m)
-            ncint = xa_air_opt_h_facts_cint_map(opstr, d0, args, cint_m)
-            nshr1 = xa_air_opt_h_facts_shr1_map(opstr, d0, args, cint_m, shr1_m)
-            return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, nchk, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk2, nhas_ce, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, (sub_chg if al_truthy(sub_chg) else fchg)), (chg if al_truthy(chg) else (sub_chg if al_truthy(sub_chg) else fchg)), mv_m)
+            ncint = (
+                xa_air_opt_h_facts_cint_map(opstr, d0, args, cint_m)
+                if (stringp(d0) and al_equal(opstr, "h.const"))
+                else cint_m
+            )
+            nshr1 = (
+                xa_air_opt_h_facts_shr1_map(opstr, d0, args, cint_m, shr1_m)
+                if (stringp(d0) and (al_equal(opstr, "h.fx.shr") or al_equal(opstr, "h.refine")))
+                else shr1_m
+            )
+            return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, nfm, nchk, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, ncint, nshr1, subst, npre_fm, npre_chk2, nhas_ce, (cons(nins, acc) if al_truthy(chg) else (cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if (al_truthy(sub_chg) or al_truthy(fchg)) else None)), (chg if al_truthy(chg) else (sub_chg if al_truthy(sub_chg) else fchg)), mv_m)
 
 # Checks whether an AIR-H opcode consumes two fixnum-fast-path operands (for k0/k1 fixnum attribute hints).
 def xa_air_opt_h_fix2_op_p(opstr):

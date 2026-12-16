@@ -1523,7 +1523,9 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			return -1
 		}
 	case 101:
-		if (alEqual(nm, "rt_b_eq") || alEqual(nm, "rt_b_equal") || alEqual(nm, "rt_b_elt")) {
+		if alEqual(nm, "rt_b_error_str") {
+			return 1
+		} else if (alEqual(nm, "rt_b_eq") || alEqual(nm, "rt_b_equal") || alEqual(nm, "rt_b_elt")) {
 			return 2
 		} else if alEqual(nm, "rt_b_ext_bytes_f32_beam_search") {
 			return 4

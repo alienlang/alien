@@ -1022,7 +1022,11 @@ pub fn xa_obj_shake_user_lmod_pair(lmod: Val, cmod: Val, top_fn: Val, fn_lbl_map
     let ufn_set = tail(idx);
     let lbl_rev = xa_be_wasm_ufn_lbl_rev(fn_lbl_map, map_keys(fn_lbl_map), HashMap::new());
     let r0 = xa_air_ipa_fwd_names(cbs, xa_be_wasm_exp_targets(exps, None));
-    let r1 = (if (stringp(top_fn) && (!ufn_set.get(top_fn).is_none())) { cons(top_fn, r0) } else { r0 });
+    let r1 = if ((!xa_cmod_xcmtops(cmod).is_none()) && stringp(top_fn) && (!ufn_set.get(top_fn).is_none())) {
+        cons(top_fn, r0)
+    } else {
+        r0
+    };
     let r2 = if al_truthy(&(lib_p)) {
         r1
     } else {
