@@ -5565,8 +5565,7 @@ func xavA64GcStepStkStore(ins []any, st []any, base int64, lo int64, hi int64, f
 	}
 }
 
-// Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
-// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`).
+// Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`).
 // local
 func xavA64GcOrrmKillAllStk(ks []any, om XaiIntIntMap) XaiIntIntMap {
 	if (ks == nil) {
@@ -5575,12 +5574,21 @@ func xavA64GcOrrmKillAllStk(ks []any, om XaiIntIntMap) XaiIntIntMap {
 		k := alHead(ks)
 		return xavA64GcOrrmKillAllStk(
 			alTail(ks),
-			func() any { if (((k >= 512) && (k < 543)) || ((k >= 800) && (k < 831)) || (k == 850)) { return alDel(om, k) }; return om }(),
+			func() any {
+				if (((k >= 512) && (k < 543)) ||
+					((k >= 800) && (k < 831)) ||
+					(k == 850) ||
+					((k >= 900) && (k < 931))) {
+					return alDel(om, k)
+				} else {
+					return om
+				}
+			}(),
 		)
 	}
 }
 
-// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`) overlapping `[lo, hi)`.
+// Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`.
 // local
 func xavA64GcOrrmKillStk(ks []any, om XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
 	if (ks == nil) {
@@ -5588,7 +5596,10 @@ func xavA64GcOrrmKillStk(ks []any, om XaiIntIntMap, lo int64, hi int64) XaiIntIn
 	} else {
 		k := alHead(ks)
 		w := alGet(om, k)
-		hit := ((((k >= 512) && (k < 543)) || ((k >= 800) && (k < 831)) || (k == 850)) &&
+		hit := ((((k >= 512) && (k < 543)) ||
+				((k >= 800) && (k < 831)) ||
+				(k == 850) ||
+				((k >= 900) && (k < 931))) &&
 			(w < hi) &&
 			(alWrap((w + 8)) > lo))
 		return xavA64GcOrrmKillStk(
@@ -6043,7 +6054,7 @@ func xavA64GcStepGprAlu(ins []any, st0 []any) []any {
 					0,
 					-2,
 					pfix,
-					om,
+					alDel(om, 850),
 				)
 			} else {
 				return st0
@@ -6663,7 +6674,7 @@ func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 			0,
 			-2,
 			pf,
-			om,
+			xavA64GcOrrmKillAllStk(mapKeys(om), om),
 		), ""
 	} else if (alEq(op, alSym("mov-rr")) && alEqual(xavI1(ins), 31) && alEqual(xavI2(ins), 29)) {
 		return true, xavA64GcMk(
@@ -6789,7 +6800,7 @@ func xavA64GcStepInst(ins []any, st []any, metaNgc int64, sn XaiStrSet, ln XaiSt
 		alEqual(xavI3(ins), 2)) {
 		rn := xavI1(ins)
 		fm := func() any { if ((rn >= 0) && (rn < 31)) { return (xavBit(rn) | alMapGetOr(om, rn, 0)) }; return 0 }()
-		om1 := alDel(alDel(alDel(om, 131), 640), 850)
+		om1 := xavA64GcTstbmSlotOm(alDel(alDel(om, 131), 640), rn)
 		return true, xavA64GcMk(
 			alAt(st0, 0),
 			alAt(st0, 1),
@@ -7399,6 +7410,8 @@ func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrInt
 				),
 				top,
 				eqP,
+				xavI1(lastIns),
+				true,
 			)
 			stF := xavA64GcBcondSlotPfix(
 				xavA64GcFxvBcond(
@@ -7424,6 +7437,8 @@ func xavA64GcWl(wl []any, inM map[any]any, bmap []any, imap []any, l2b XaiStrInt
 				),
 				top,
 				neP,
+				xavI1(lastIns),
+				nil,
 			)
 			w1, m1 := func() any { if (ti >= 0) { return xavA64GcPush(ti, stT, rest, inM) }; return alValues(rest, inM) }()
 			w2, m2 := func() any { if (alWrap((bi + 1)) < alLen(bmap)) { return xavA64GcPush(alWrap((bi + 1)), stF, w1, m1) }; return alValues(w1, m1) }()

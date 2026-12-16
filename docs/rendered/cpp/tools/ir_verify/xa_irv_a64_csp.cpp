@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 215 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5995,6 +5995,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return (!((wm & xav_bit(al_fx_sub(k, int64_t{512}))) == int64_t{0}));
         } else if ((k >= int64_t{800}) && (k < int64_t{831})) {
           return (!((wm & xav_bit(al_fx_sub(k, int64_t{800}))) == int64_t{0}));
+        } else if ((k >= int64_t{900}) && (k < int64_t{931})) {
+          return (!((wm & xav_bit(al_fx_sub(k, int64_t{900}))) == int64_t{0}));
         } else if ((k >= int64_t{256}) && (k < int64_t{287})) {
           return ((!((wm & xav_bit(al_fx_sub(k, int64_t{256}))) == int64_t{0})) ||
             (!((wm & xav_bit(v)) == int64_t{0})));
@@ -6066,28 +6068,46 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]` (`eq`) or `om[700+rd]` (`ne`) when `st0` holds
-/// an active NZCV fixnum test (`cinv == -1`, `cfxm != 0`), clearing `rd`'s own bit from the proven register mask.
+/// Record `cset rd eq/ne` tag-test boolean provenance in `om[750+rd]`/`om[700+rd]` (GPRs from `st0[12]`) and
+/// `om[900+rd]`/`om[800+rd]` (stack slot from `om[850]`).
 [[nodiscard]] std::vector<AlVal> xav_a64_gc_cset_om(std::vector<AlVal> st0, std::vector<AlVal> s1, int64_t rd, AlVal cc) {
-  const auto cfxm = al_at_c<12>(st0);
-  const auto cinv = al_at_c<13>(st0);
-  if ((cinv == int64_t{-1}) &&
-    (!(cfxm == int64_t{0})) &&
-    (rd >= int64_t{0}) &&
-    (rd < int64_t{31}) &&
-    al_is_str(cc)) {
-    const auto fm = (cfxm & (xav_bit(rd) ^ int64_t{-1}));
-    if (fm == int64_t{0}) {
-      return s1;
-    } else if (al_equal(cc, "eq") || al_equal(cc, "e")) {
-      return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(int64_t{750}, rd), fm));
-    } else if (al_equal(cc, "ne")) {
-      return al_put(s1, int64_t{15}, al_put(al_at_c<15>(s1), al_fx_add(int64_t{700}, rd), fm));
-    } else {
-      return s1;
-    }
-  } else {
+  if (!((rd >= int64_t{0}) && (rd < int64_t{31}) && al_is_str(cc))) {
     return s1;
+  } else {
+    const auto eq_p = (al_equal(cc, "eq") || al_equal(cc, "e"));
+    const auto ne_p = al_equal(cc, "ne");
+    const auto cfxm = al_at_c<12>(st0);
+    const auto cinv = al_at_c<13>(st0);
+    const auto fm = al_if(((cinv == int64_t{-1}) && (!(cfxm == int64_t{0}))), [&]() { return (cfxm & (xav_bit(rd) ^ int64_t{-1})); }, [&]() { return int64_t{0}; });
+    const auto m0 = al_at_c<15>(s1);
+    const auto m1 = [&]() -> AlVal {
+      if (fm == int64_t{0}) {
+        return m0;
+      } else if (al_truthy(eq_p)) {
+        return al_put(m0, al_fx_add(int64_t{750}, rd), fm);
+      } else if (al_truthy(ne_p)) {
+        return al_put(m0, al_fx_add(int64_t{700}, rd), fm);
+      } else {
+        return m0;
+      }
+    }();
+    const auto sw = al_if(al_has(al_at_c<15>(st0), int64_t{850}), [&]() { return al_get(al_at_c<15>(st0), int64_t{850}); }, [&]() { return int64_t{0}; });
+    const auto m2 = [&]() -> AlVal {
+      if (!((sw <= int64_t{-16}) && ((sw & int64_t{7}) == int64_t{0}))) {
+        return m1;
+      } else if (al_truthy(eq_p)) {
+        return al_put(m1, al_fx_add(int64_t{900}, rd), sw);
+      } else if (al_truthy(ne_p)) {
+        return al_put(m1, al_fx_add(int64_t{800}, rd), sw);
+      } else {
+        return m1;
+      }
+    }();
+    if (al_eq(m2, m0)) {
+      return s1;
+    } else {
+      return al_put(s1, int64_t{15}, m2);
+    }
   }
 }
 
@@ -6102,15 +6122,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Refine an NZCV stack-slot tag-test (`om[850] == w`) to `pfix` on a matching `bcond` edge (`eq` taken / `ne` fallthrough).
-[[nodiscard]] std::vector<AlVal> xav_a64_gc_bcond_slot_pfix(std::vector<AlVal> st, AlSym top, bool ok_p) {
-  if (al_eq(top, al_sym("bcond")) && ok_p && al_has(al_at_c<15>(st), int64_t{850})) {
+/// Refine an NZCV (`om[850]`) or `cset eq` (`om[900+br]`) stack-slot tag-test to `pfix` on a matching `bcond`/`cbz`/`cbnz` edge.
+[[nodiscard]] std::vector<AlVal> xav_a64_gc_bcond_slot_pfix(std::vector<AlVal> st, AlSym top, bool ok_p, auto br, bool taken_p) {
+  const auto s1 = [&]() -> AlVal {
+    if (al_eq(top, al_sym("bcond")) && ok_p && al_has(al_at_c<15>(st), int64_t{850})) {
+      return xav_a64_gc_refine_slot_pfix(
+        st,
+        al_narrow<int64_t>(al_get(al_at_c<15>(st), int64_t{850}))
+      );
+    } else {
+      return st;
+    }
+  }();
+  if (al_truthy((taken_p ? al_eq(top, al_sym("cbnz")) : al_eq(top, al_sym("cbz")))) &&
+    al_truthy(fixnump(br)) &&
+    (br >= int64_t{0}) &&
+    (br < int64_t{31}) &&
+    al_has(al_at_c<15>(s1), al_fx_add(int64_t{900}, br))) {
     return xav_a64_gc_refine_slot_pfix(
-      st,
-      al_narrow<int64_t>(al_get(al_at_c<15>(st), int64_t{850}))
+      s1,
+      al_narrow<int64_t>(al_get(al_at_c<15>(s1), al_fx_add(int64_t{900}, br)))
     );
   } else {
-    return st;
+    return s1;
   }
 }
 
@@ -6149,6 +6183,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (r < int64_t{31}) &&
     al_has(om, al_fx_add(int64_t{800}, r))) {
     return al_put(om, int64_t{850}, al_get(om, al_fx_add(int64_t{800}, r)));
+  } else if (al_has(om, int64_t{850})) {
+    return al_del(om, int64_t{850});
+  } else {
+    return om;
+  }
+}
+
+/// Update NZCV stack-slot tag-test `om[850]` on `(tst-bm rn 0 2)`: bind `om[512+rn]` when aligned `<= -16`, else clear.
+[[nodiscard]] XaiIntIntMap xav_a64_gc_tstbm_slot_om(XaiIntIntMap om, int64_t rn) {
+  const auto sw = al_if(((rn >= int64_t{0}) && (rn < int64_t{31}) && al_has(om, al_fx_add(int64_t{512}, rn))), [&]() { return al_get(om, al_fx_add(int64_t{512}, rn)); }, [&]() { return int64_t{0}; });
+  if ((sw <= int64_t{-16}) && ((sw & int64_t{7}) == int64_t{0})) {
+    return al_put(om, int64_t{850}, sw);
   } else if (al_has(om, int64_t{850})) {
     return al_del(om, int64_t{850});
   } else {
