@@ -1915,7 +1915,7 @@
 
 ;; Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
 ;; scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
-(def- xav-fx-slot-skip-p ((ins list) (tr i64)) -> bool
+(def xav-fx-slot-skip-p ((ins list) (tr i64)) -> bool
   (case (car ins)
     ((1 2 4 14 15 16 38 40 42 44 56 120 135 143 148 163 187 245 246 247 261)
      (let ((d (nth 1 ins)))
@@ -1994,12 +1994,12 @@
                  (tr (if (and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7)) (nth 1 ins1) -1)))
             (if (or (fx< tr 0) (fx= tr 5) (not (fx= (fxand kill-m (xav-bitm tr)) 0)))
               nil
-              (let ((prev (at imap (fx- k 1))))
-                (if (and (fx= (car prev) 25) (fx= (nth 1 prev) tr) (fx>= (fx- k 2) s))
-                  (let* ((r2 (nth 2 prev))
-                         (s1 (xav-fx-guard-slot-scan imap s (fx- k 2) tr nil))
+              (bind (oi _ekm killed) (xav-fx-guard-find-or imap s (fx- k 1) tr 0 nil)
+                (if (and (fx>= oi s) (fx>= (fx- oi 1) s))
+                  (let* ((r2 (nth 2 (at imap oi)))
+                         (s1 (xav-fx-guard-slot-scan imap s (fx- oi 1) tr killed))
                          (s2 (if (and (numberp r2) (not (fx= r2 5)) (not (fx= r2 tr)))
-                               (xav-fx-guard-slot-scan imap s (fx- k 2) r2 nil)
+                               (xav-fx-guard-slot-scan imap s (fx- oi 1) r2 killed)
                                nil)))
                     (cond
                       ((and (not (null s1)) (not (null s2)) (not (fx= s1 s2))) (list s1 s2))
@@ -2075,19 +2075,15 @@
 ;; Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
 ;; `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
 (def- xav-fx-guard-mask ((imap xai-inst-vec) (s i64) (k i64) (reg i64) (kill-m i64) eq0) -> i64
-  (let ((km (fxand (fxxor 65535 kill-m) 65535)))
-    (if (and (fx>= (fx- k 1) s)
-             (let ((p (at imap (fx- k 1))))
-               (and (fx= (car p) 25) (fx= (nth 1 p) reg))))
-      (let* ((p (at imap (fx- k 1)))
-             (r2 (nth 2 p))
-             (vids (xav-vid-sim-loop imap s (fx- k 1) (xav-eq-to-vids eq0 0 (map)) 16))
-             (v1 (get-or vids reg reg))
-             (v2 (get-or vids r2 r2)))
-        (fxand (xav-vid-match-mask-loop vids v1 v2 0 0) km))
-      (let* ((vids (xav-vid-sim-loop imap s k (xav-eq-to-vids eq0 0 (map)) 16))
-             (v1 (get-or vids reg reg)))
-        (fxand (xav-vid-match-mask-loop vids v1 v1 0 0) km)))))
+  (let* ((vk (xav-vid-sim-loop imap s k (xav-eq-to-vids eq0 0 (map)) 16))
+         (m0 (xav-vid-match-mask-loop vk (get-or vk reg reg) (get-or vk reg reg) 0 0)))
+    (bind (oi ekm _killed) (xav-fx-guard-find-or imap s (fx- k 1) reg 0 nil)
+      (let ((m1 (if (fx< oi s) 0
+                  (let ((vids (xav-vid-sim-loop imap s oi (xav-eq-to-vids eq0 0 (map)) 16))
+                        (r2 (nth 2 (at imap oi))))
+                    (fxand (xav-vid-match-mask-loop vids (get-or vids reg reg) (get-or vids r2 r2) 0 0)
+                      (fxand (fxxor 65535 ekm) 65535))))))
+        (fxand (fxor m0 m1) (fxand (fxxor 65535 kill-m) 65535))))))
 
 ;; Scan backward in `[s, j]` from `(28 tmp tmp)` / `(10 tmp 0)` for `(31 tmp 7)` defining `tmp`, accumulating every
 ;; intervening GPR write into `kill-m` (stopping on any call/syscall or any other write to `tmp`), returning `(values idx kill-m)`.
