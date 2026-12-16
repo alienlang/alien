@@ -1754,10 +1754,14 @@ pub fn xa_be_wasm_slot_mult(ks: Val, slots: Val, m: Val) -> Val {
     }
 }
 
-/// Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
+/// Assign compacted shadow slots starting at `k`, returning `(slot-map . K)`.
+/// Uses exact interference-graph coloring when `sum |across[sp]|^2 <= 2^20` (zero binary-size growth on real apps)
+/// and dispatches to the O(M + S log S + V log V) safepoint-interval linear-scan allocator above `2^20`.
 pub fn xa_be_wasm_assign_slots(keys: Val, across: Val, m: Val, k: Val) -> Val {
     if keys.is_none() {
         cons(m, k)
+    } else if al_truthy(&(xa_be_wasm_slot_work_over_p(keys, across, 0, 1048576))) {
+        xa_be_wasm_slot_scan_assign(keys, across, m, k)
     } else {
         let adj = xa_be_wasm_build_adj(keys, across, HashMap::new());
         xa_be_wasm_color_loop(map_keys(adj), adj, m, k, k)
