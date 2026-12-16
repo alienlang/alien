@@ -5738,6 +5738,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         int64_t{0}
       ),
       sexp(al_sym("$x48"), sexp(al_sym("sym-addr"), "acr_nworkers"), int64_t{0}, int64_t{0}),
+      sexp(
+        al_sym("$x48"),
+        sexp(al_sym("sym-addr"), "acr_allowed_cpus"),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(al_sym("$x48"), sexp(al_sym("sym-addr"), "acr_w_asleep"), int64_t{0}, int64_t{0}),
       sexp(al_sym("$x48"), sexp(al_sym("sym-addr"), "acr_tbl_ptr"), int64_t{0}, int64_t{0}),
       sexp(al_sym("$x48"), sexp(al_sym("sym-addr"), "acr_desc_ptr"), int64_t{0}, int64_t{0}),
       sexp(al_sym("$x48"), sexp(al_sym("sym-addr"), "acr_desc_end"), int64_t{0}, int64_t{0}),

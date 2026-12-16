@@ -4751,7 +4751,13 @@ def xa_acr_rt_core_io_wake():
                         sym("let-mv"),
                         [[sym("_old"), sym("i64")], [sym("claimed"), sym("b1")]],
                         [sym("cas"), sym("i64"), sym("wp"), 176, 1, 0],
-                        [sym("$x11"), sym("claimed"), [sym("xadd"), sym("i64"), sym("wp"), 32, 1], [sym("ret"), 1]]
+                        [
+                            sym("$x11"),
+                            sym("claimed"),
+                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_w_asleep"]], 0, -1],
+                            [sym("xadd"), sym("i64"), sym("wp"), 32, 1],
+                            [sym("ret"), 1]
+                        ]
                     ]
                 ],
                 [
@@ -4766,7 +4772,13 @@ def xa_acr_rt_core_io_wake():
                                 sym("let-mv"),
                                 [[sym("_old2"), sym("i64")], [sym("claimed2"), sym("b1")]],
                                 [sym("cas"), sym("i64"), sym("wp"), 176, 2, 0],
-                                [sym("$x11"), sym("claimed2"), [sym("xadd"), sym("i64"), sym("wp"), 32, 1], [sym("ret"), 2]]
+                                [
+                                    sym("$x11"),
+                                    sym("claimed2"),
+                                    [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_w_asleep"]], 0, -1],
+                                    [sym("xadd"), sym("i64"), sym("wp"), 32, 1],
+                                    [sym("ret"), 2]
+                                ]
                             ]
                         ]
                     ]
@@ -6072,7 +6084,7 @@ def xa_acr_rt_core_old_pool():
                                 sym("mslot"),
                                 [sym("call"), "rt_acr_mag_slot", [sym("+"), 127792, [sym("shl"), sym("b"), 4]]],
                                 sym("wcap"),
-                                [sym("if"), [sym(">"), sym("b"), 3], 1, [sym("shr"), 8, sym("b")]]
+                                [sym("if"), [sym("=="), sym("b"), 0], 2, 1]
                             ],
                             [
                                 sym("$x12"),

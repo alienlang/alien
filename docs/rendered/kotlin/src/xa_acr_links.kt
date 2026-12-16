@@ -4794,7 +4794,7 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                             "mslot",
                             listOf("call", "rt_acr_mag_slot", listOf("+", 130176L, listOf("shl", "b", 4L))),
                             "wcap",
-                            listOf("shr", 8L, "b")
+                            listOf("if", listOf("==", "b", 0L), 2L, 1L)
                         ),
                         listOf(
                             "if",
@@ -4837,6 +4837,23 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                                     listOf("+", listOf("sym-addr", "acr_nur_pool_free"), listOf("shl", "b", 3L)),
                                     "cp",
                                     listOf("+", listOf("sym-addr", "acr_nur_pool_cnt"), listOf("shl", "b", 3L))
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "u>",
+                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nur_pool_bytes")), 0L),
+                                        1048576L
+                                    ),
+                                    listOf(
+                                        "let",
+                                        listOf(listOf("pg", "i64", listOf("call", "rt_acr_pagesz"))),
+                                        listOf(
+                                            "if",
+                                            listOf("and", listOf(">=", "pg", 4096L), listOf("u<", "pg", "sz")),
+                                            listOf("call-void", "rt_acr_madvise_inward", listOf("+", "p", "pg"), listOf("+", "p", "sz"))
+                                        )
+                                    )
                                 ),
                                 listOf(
                                     "if",
@@ -6674,6 +6691,66 @@ fun xaAcrLinksWorkerSpin(): Any? {
                             listOf("!=", listOf("load", "i64", listOf("i64->ptr", "pdl_i"), 0L), 0L)
                         ),
                         listOf("set!", "spin_ok", 0L)
+                    )
+                )
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf(
+                        "ac",
+                        "i64",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_allowed_cpus")), 0L)
+                    ),
+                    listOf(
+                        "nw_a",
+                        "i64",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L)
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf(">", "ac", 0L),
+                        listOf(">=", "nw_a", "ac"),
+                        listOf(
+                            ">=",
+                            listOf(
+                                "-",
+                                "nw_a",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L)
+                            ),
+                            "ac"
+                        )
+                    ),
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf(
+                                "ma",
+                                "i64",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_main_act")), 0L)
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf("!=", "ma", 0L),
+                                listOf(
+                                    "or",
+                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "ma"), 120L), 0L),
+                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "ma"), 168L), 0L),
+                                    listOf(
+                                        "!=",
+                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_mlane_head")), 0L),
+                                        0L
+                                    )
+                                )
+                            ),
+                            listOf("set!", "spin_ok", 0L)
+                        )
                     )
                 )
             ),

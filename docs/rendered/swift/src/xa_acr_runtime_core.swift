@@ -4560,7 +4560,13 @@ private func xaAcrRtCoreIoWake() -> Any? {
                         "let-mv",
                         [["_old", "i64"], ["claimed", "b1"]],
                         ["cas", "i64", "wp", 176, 1, 0],
-                        ["$x11", "claimed", ["xadd", "i64", "wp", 32, 1], ["ret", 1]]
+                        [
+                            "$x11",
+                            "claimed",
+                            ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, -1],
+                            ["xadd", "i64", "wp", 32, 1],
+                            ["ret", 1]
+                        ]
                     ]
                 ],
                 [
@@ -4575,7 +4581,13 @@ private func xaAcrRtCoreIoWake() -> Any? {
                                 "let-mv",
                                 [["_old2", "i64"], ["claimed2", "b1"]],
                                 ["cas", "i64", "wp", 176, 2, 0],
-                                ["$x11", "claimed2", ["xadd", "i64", "wp", 32, 1], ["ret", 2]]
+                                [
+                                    "$x11",
+                                    "claimed2",
+                                    ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_w_asleep"]], 0, -1],
+                                    ["xadd", "i64", "wp", 32, 1],
+                                    ["ret", 2]
+                                ]
                             ]
                         ]
                     ]
@@ -5875,7 +5887,7 @@ private func xaAcrRtCoreOldPool() -> Any? {
                                 "mslot",
                                 ["call", "rt_acr_mag_slot", ["+", 127792, ["shl", "b", 4]]],
                                 "wcap",
-                                ["if", [">", "b", 3], 1, ["shr", 8, "b"]]
+                                ["if", ["==", "b", 0], 2, 1]
                             ],
                             [
                                 "$x12",

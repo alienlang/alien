@@ -5518,7 +5518,13 @@ private fun xaAcrRtCoreIoWake(): Any? {
                         "let-mv",
                         listOf(listOf("_old", "i64"), listOf("claimed", "b1")),
                         listOf("cas", "i64", "wp", 176L, 1L, 0L),
-                        listOf("\$x11", "claimed", listOf("xadd", "i64", "wp", 32L, 1L), listOf("ret", 1L))
+                        listOf(
+                            "\$x11",
+                            "claimed",
+                            listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, -1L),
+                            listOf("xadd", "i64", "wp", 32L, 1L),
+                            listOf("ret", 1L)
+                        )
                     )
                 ),
                 listOf(
@@ -5533,7 +5539,13 @@ private fun xaAcrRtCoreIoWake(): Any? {
                                 "let-mv",
                                 listOf(listOf("_old2", "i64"), listOf("claimed2", "b1")),
                                 listOf("cas", "i64", "wp", 176L, 2L, 0L),
-                                listOf("\$x11", "claimed2", listOf("xadd", "i64", "wp", 32L, 1L), listOf("ret", 2L))
+                                listOf(
+                                    "\$x11",
+                                    "claimed2",
+                                    listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_w_asleep")), 0L, -1L),
+                                    listOf("xadd", "i64", "wp", 32L, 1L),
+                                    listOf("ret", 2L)
+                                )
                             )
                         )
                     )
@@ -7133,7 +7145,7 @@ private fun xaAcrRtCoreOldPool(): Any? {
                                 "mslot",
                                 listOf("call", "rt_acr_mag_slot", listOf("+", 127792L, listOf("shl", "b", 4L))),
                                 "wcap",
-                                listOf("if", listOf(">", "b", 3L), 1L, listOf("shr", 8L, "b"))
+                                listOf("if", listOf("==", "b", 0L), 2L, 1L)
                             ),
                             listOf(
                                 "\$x12",

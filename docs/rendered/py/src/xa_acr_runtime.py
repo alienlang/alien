@@ -42,6 +42,8 @@ def xa_acr_rt_data_config_ir(acc):
         quad_data(0),
         label("acr_nworkers"),
         quad_data(0),
+        label("acr_allowed_cpus"),
+        quad_data(0),
         label("acr_slice_budget"),
         quad_data(2000),
         label("acr_stack_bytes"),
@@ -291,6 +293,15 @@ def xa_acr_rt_data_shared_ir(acc):
         quad_data(0),
         quad_data(0),
         label("acr_live_actors"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        label("acr_w_asleep"),
         quad_data(0),
         quad_data(0),
         quad_data(0),
@@ -570,6 +581,8 @@ def xa_acr_rt_data_labels():
             "acr_inited",
             "acr_sched_lock",
             "acr_nworkers",
+            "acr_allowed_cpus",
+            "acr_w_asleep",
             "acr_slice_budget",
             "acr_stack_bytes",
             "acr_max_frame",
@@ -1132,7 +1145,11 @@ def xa_acr_rt_nursery_routines():
                 ],
                 sym("target")
             ],
-            [sym("if"), [sym("u<"), [sym("shl"), sym("surv"), 4], sym("size")], [sym("ret"), 65536]],
+            [
+                sym("if"),
+                [sym("u<"), [sym("+"), [sym("shl"), sym("surv"), 2], [sym("shl"), sym("surv"), 1]], sym("size")],
+                [sym("ret"), 65536]
+            ],
             [
                 sym("$x9"),
                 [
@@ -1558,8 +1575,8 @@ def xa_acr_rt_old_pool_maint():
                 [
                     sym("if"),
                     [sym("<"), sym("nw"), 4],
-                    33554432,
-                    [sym("if"), [sym(">"), sym("nw"), 64], 536870912, [sym("shl"), sym("nw"), 23]]
+                    1048576,
+                    [sym("if"), [sym(">"), sym("nw"), 128], 33554432, [sym("shl"), sym("nw"), 18]]
                 ]
             ]
         ]
@@ -2690,13 +2707,49 @@ def xa_acr_rt_abi_mailbox_empty():
                 sym("progn"),
                 [sym("call-void"), "rt_acr_sim_release"],
                 [
-                    sym("let"),
-                    [[sym("sp"), sym("i64"), 0]],
+                    sym("let*"),
+                    [
+                        [sym("sp"), sym("i64"), 0],
+                        [
+                            sym("acpu"),
+                            sym("i64"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_allowed_cpus"]], 0]
+                        ],
+                        [
+                            sym("nw_m"),
+                            sym("i64"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0]
+                        ],
+                        [
+                            sym("awk"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("and"), [sym(">"), sym("acpu"), 0], [sym(">="), sym("nw_m"), sym("acpu")]],
+                                [
+                                    sym("-"),
+                                    sym("nw_m"),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_w_asleep"]], 0]
+                                ],
+                                0
+                            ]
+                        ],
+                        [
+                            sym("spin_lim"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("or"), [sym("<="), sym("acpu"), 0], [sym("<"), sym("nw_m"), sym("acpu")]],
+                                4096,
+                                [sym("if"), [sym(">="), sym("awk"), sym("acpu")], 0, 128]
+                            ]
+                        ]
+                    ],
                     [
                         sym("while"),
                         [
                             sym("and"),
-                            [sym("<"), sym("sp"), 4096],
+                            [sym("<"), sym("sp"), sym("spin_lim")],
                             [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 168], 0],
                             [
                                 sym("=="),
@@ -2714,7 +2767,7 @@ def xa_acr_rt_abi_mailbox_empty():
                     ],
                     [
                         sym("if"),
-                        [sym(">="), sym("sp"), 4096],
+                        [sym(">="), sym("sp"), sym("spin_lim")],
                         [
                             sym("progn"),
                             [
@@ -3994,7 +4047,16 @@ def xa_acr_rt_abi_send():
                                 [sym("set!"), sym("dres"), [sym("call"), "rt_acr_deliver_msg", sym("act"), sym("enc"), sym("imm")]]
                             ]
                         ],
-                        [sym("set!"), sym("dres"), [sym("call"), "rt_acr_deliver_msg", sym("act"), sym("enc"), sym("imm")]]
+                        [
+                            sym("set!"),
+                            sym("dres"),
+                            [
+                                sym("if"),
+                                [sym("and"), [sym("=="), sym("imm"), 1], [sym("!="), sym("cur_w"), 0]],
+                                [sym("call"), "rt_acr_deliver_imm_fast", sym("act"), sym("enc"), sym("cur_w")],
+                                [sym("call"), "rt_acr_deliver_msg", sym("act"), sym("enc"), sym("imm")]
+                            ]
+                        ]
                     ],
                     [
                         sym("if"),
