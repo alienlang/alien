@@ -101,7 +101,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-WIRELESS-GUIDE.md">Wireless Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-metal-boot-showcase.gif">Metal Boot GIF</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a> · <a href="docs/assets/alien-os-wireless-showcase.gif">Wireless GIF</a> · <a href="docs/assets/alien-os-bpk-showcase.gif">Boot/Pkg GIF</a>)<br>
       • A three-layer capability OS spanning microkernels, mobile, and desktop, built for speed and formal security.<br>
-      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.21x</strong> C11 NVMe HAL leaf, <strong>3,235</strong> public Lean proofs.
+      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.21x</strong> C11 NVMe HAL leaf, <strong>3,239</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -1030,9 +1030,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Leads matched C11 `-O3` and Rust `-O3` across every decision kernel (**1.02-1.65 ns**) and zero-alloc packet codec (WPA3, BLE **1.83x** C / **2.65x** Rust, 6LoWPAN, WWAN), plus **1.20x-4.14x** faster constant-time wireless crypto than OpenSSL `3.5.9`
     - **47.6 KiB** gz9 zero-import Wasm32 wireless lab and **203** public (**294** total) Lean 4 proofs
 - **Formally verified & hardened:**
-  - **3,235 public (4,002 total)** machine-checked Lean 4.36.0 AlienOS proofs with zero unproven gaps (plus **201** public / **387** total composed Whole-OS proofs)
+  - **3,239 public (4,006 total)** machine-checked Lean 4.36.0 AlienOS proofs with zero unproven gaps (plus **201** public / **387** total composed Whole-OS proofs)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md))
-  - **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
+  - **231** public (**262** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **100** public (**120** total) Capstone bridge proofs
   - **573** public (**750** total) end-to-end Desktop proofs
   - **106** extracted Layer-0 declarations
