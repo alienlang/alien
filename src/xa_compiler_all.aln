@@ -404036,11 +404036,10 @@ gI U2 ^ !gI0 xA8w
                    (symbolp (car (car bs))) (symbolp (nth 2 (car bs))) (equal (str (nth 2 (car bs))) c) (equal d 0))
               (let ((r (xa-air-rt-s-sum3-stmts (cddr s) a b c bnd (cons 0 (cons (str (car (car bs))) cs)))))
                 (cond
-                  ((and (pairp r) (numberp (car r))) (cons (car r) (cons sn (cdr (cdr r)))))
+                  ((and (pairp r) (numberp (car r))) (cons (car r) (cons nil (cdr (cdr r)))))
                   ((eq r 'exit) 'exit)
                   (t 'bad))))
-             (t (let ((r (xa-air-rt-s-sum3-stmts (cddr s) a b c bnd st)))
-                  (if (and (pairp r) (numberp (car r))) (cons (car r) (cons sn (cdr (cdr r)))) r))))))
+             (t (xa-air-rt-s-sum3-stmts (cddr s) a b c bnd st)))))
         ((and (eq op 'while) (fx>= n 3))
          (if (and (not (null sn)) (or (equal d 0) (eq d 'snap))
                   (equal (xa-air-rt-s-sum3-lt-bound (nth 1 s) c) bnd)

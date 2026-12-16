@@ -5989,17 +5989,13 @@ end)];
                                             [0 | al_cons(al_str(al_car(al_car(Bs))), Cs)]
                                         ),
                                         case ((is_list(R) andalso R =/= []) andalso is_number(al_car(R))) of
-                                            true -> [al_car(R) | al_cons(Sn, al_cdr(al_cdr(R)))];
+                                            true -> [al_car(R) | al_cons(nil, al_cdr(al_cdr(R)))];
                                             false -> case (R =:= exit) of
                                                 true -> exit;
                                                 false -> bad
                                             end
                                         end;
-                                        false -> R_1 = xa_air_rt_s_sum3_stmts(al_cdr(al_cdr(S)), A, B, C, Bnd, St),
-                                        case ((is_list(R_1) andalso R_1 =/= []) andalso is_number(al_car(R_1))) of
-                                            true -> [al_car(R_1) | al_cons(Sn, al_cdr(al_cdr(R_1)))];
-                                            false -> R_1
-                                        end
+                                        false -> xa_air_rt_s_sum3_stmts(al_cdr(al_cdr(S)), A, B, C, Bnd, St)
                                     end
                                 end;
                                 false -> case ((Op =:= while) andalso (N >= 3)) of

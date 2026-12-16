@@ -5940,7 +5940,7 @@ private fun xaAirRtSSum3Stmt(s: Any?, a: Any?, b: Any?, c: Any?, bnd: Any?, st: 
                         val r = xaAirRtSSum3Stmts(cddr(s), a, b, c, bnd, Pair(0L, Pair(bs.first.first.toString(), cs)))
                         when {
                             (pairp(r) && numberp(r.first)) -> {
-                                return Pair(r.first, Pair(sn, r.second.second))
+                                return Pair(r.first, Pair(null, r.second.second))
                             }
                             r == "exit" -> {
                                 return "exit"
@@ -5951,12 +5951,7 @@ private fun xaAirRtSSum3Stmt(s: Any?, a: Any?, b: Any?, c: Any?, bnd: Any?, st: 
                         }
                     }
                     else -> {
-                        val r = xaAirRtSSum3Stmts(cddr(s), a, b, c, bnd, st)
-                        if (pairp(r) && numberp(r.first)) {
-                            return Pair(r.first, Pair(sn, r.second.second))
-                        } else {
-                            return r
-                        }
+                        return xaAirRtSSum3Stmts(cddr(s), a, b, c, bnd, st)
                     }
                 }
             }
