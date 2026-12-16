@@ -1355,6 +1355,59 @@
           (fullbyte-lens-ok "0123456789abcdefghijklmnopqrstuvwxyz" (list 22 24 27 28))))))
 
 ;; Runs every group and returns ALL_TESTS_PASSED with the check count, or raises with the failures.
+;; Builds k encoders and encodes one small block with each; returns the total wire octets.
+(def- enc-alloc-loop ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (bind ((_e hp/HpackEncoder) (b str)) (hp/hpack-encode (hp/hpack-encoder-new) (list (hp/hpack-field ":method" "GET") (hp/hpack-field ":path" "/x")))
+      (enc-alloc-loop (fx- k 1) (fx+ acc (len b))))))
+
+;; Allocation reproducer, run alone under --gc-stats: 256 encoder constructions (one per HTTP/2 connection) must stay
+;; within a few KiB each (a 33,539-lane per-encoder Huffman table allocated about 134 KiB per encoder, 37 MB in all).
+(def enc-alloc () -> str
+  (if (fx= (enc-alloc-loop 256 0) 1280) "H2WS_ENC_ALLOC_OK" (error "enc-alloc: unexpected wire size")))
+
+;; Encodes the blocks with one encoder and decodes them with one decoder; returns each block's wire bytes, or nil
+;; when a block does not decode to exactly its input names, values and never-indexed flags.
+(def- eqc-run ((enc hp/HpackEncoder) (dec hp/HpackDecoder) (bs (list (list hp/HpackField))) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc)
+    (bind ((e2 hp/HpackEncoder) (w str)) (hp/hpack-encode enc (car bs))
+      (match (hp/hpack-decode dec w)
+        ((res/Err _e) nil)
+        ((res/Ok p) (if (eqc-same (car bs) (cdr p)) (eqc-run e2 (car p) (cdr bs) (cons w acc)) nil))))))
+
+;; True when decoded fields match the inputs and never-indexed inputs (rep 3) arrive as never-indexed literals.
+(def- eqc-same ((a (list hp/HpackField)) (b (list hp/HpackField))) -> bool
+  (cond ((null a) (null b)) ((null b) nil)
+        ((and (equal (hp/hpackfield-name (car a)) (hp/hpackfield-name (car b)))
+              (equal (hp/hpackfield-value (car a)) (hp/hpackfield-value (car b)))
+              (eq (fx= (hp/hpackfield-rep (car a)) 3) (fx= (hp/hpackfield-rep (car b)) 3)))
+         (eqc-same (cdr a) (cdr b)))
+        (t nil)))
+
+;; Regressions for the encoder's per-position field-object cache (fvals + sids[62..78]): a cached dynamic id must
+;; die with its evicted entry, cached static ids must name their exact static entry, slot 16 serves the second
+;; object alternating at position 0, and reused never-indexed objects are never emitted as indexed fields.
+(def- t-hpack-eqcache ((tl Tally)) -> Tally
+  (let* ((fa (hp/hpack-field "x-a" (rep "a" 100))) (fb (hp/hpack-field "x-b" (rep "b" 100)))
+         (fg (hp/hpack-field ":path" "/x")) (fp (hp/hpack-field ":method" "POST"))
+         (get0 (hp/hpack-field ":method" "GET")) (post0 (hp/hpack-field ":method" "POST"))
+         (fs (hp/hpack-field-never "authorization" "Bearer secret-token"))
+         (small (eqc-run (hp/hpack-encoder-new-opts 4096 256 2) (hp/hpack-decoder-new)
+                         (list (list fa) (list fa) (list fb) (list fa) (list fa)) nil))
+         (stat (eqc-run (hp/hpack-encoder-new) (hp/hpack-decoder-new) (list (list fg fp) (list fg fp) (list fg fp)) nil))
+         (alt (eqc-run (hp/hpack-encoder-new) (hp/hpack-decoder-new)
+                       (list (list get0) (list post0) (list post0) (list get0) (list post0)) nil))
+         (nev (eqc-run (hp/hpack-encoder-new) (hp/hpack-decoder-new) (list (list fs) (list fs) (list fs)) nil)))
+    (->> tl
+      (ck "repro: cached dynamic id of a reused field object outlives its evicted entry (4 KiB->256 B table, 5 blocks)"
+          (and (fx= (len small) 5) (equal (nth 1 small) (bytes-byte 190)) (equal (nth 4 small) (bytes-byte 190))))
+      (ck "repro: cached static exact id of a reused :method POST at position 1 names its exact static entry 3"
+          (and (fx= (len stat) 3) (equal (sub (nth 2 stat) 1 2) (bytes-byte 131))))
+      (ck "repro: slot 16 (second object alternating at position 0) serves POST, never slot 0's GET"
+          (and (fx= (len alt) 5) (equal (nth 2 alt) (bytes-byte 131)) (equal (nth 3 alt) (bytes-byte 130)) (equal (nth 4 alt) (bytes-byte 131))))
+      (ck "control: a reused never-indexed field object stays a never-indexed literal in every block"
+          (fx= (len nev) 3)))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-presettings)
@@ -1381,7 +1434,8 @@
               (t-forged-limits-hardening)
               (t-h2-recv-window-ceiling)
               (t-ws-output-ceiling)
-              (t-hpack-resp-and-long-huff))))
+              (t-hpack-resp-and-long-huff)
+              (t-hpack-eqcache))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
