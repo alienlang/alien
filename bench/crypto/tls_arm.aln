@@ -227,7 +227,7 @@
          (pair-sl (secret-slot-from-bytes (cat sec sec)))
          (sid (if (fx= cipher (tls/SANSIO-CS-CHACHA20)) (tls/SANSIO-SUITE-CHACHA) (tls/SANSIO-SUITE-GCM)))
          (lim (if (fx= cipher (tls/SANSIO-CS-CHACHA20)) (tls/SANSIO-LIMIT-CHACHA) (tls/SANSIO-LIMIT-GCM)))
-         (ctx0 (tls/make-sansiocorectx 1 1 0 0 lim sid nil pair-sl ""))
+         (ctx0 (tls/make-sansiocorectx 1 1 0 0 lim sid nil pair-sl "" nil 0))
          (pt (gen plen 131 17)))
     (tls-rec-loop 0 n ctx0 pt "")))
 

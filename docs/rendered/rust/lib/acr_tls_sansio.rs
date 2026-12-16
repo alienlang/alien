@@ -63,7 +63,9 @@ pub mod acr_tls_sansio {
             tls::tlscryptoctx_cipher_suite_id(ctx),
             tls::tlscryptoctx_wiped(ctx),
             tls::tlscryptoctx_slot_handle(ctx),
-            tls::tlscryptoctx_hs_state(ctx)
+            tls::tlscryptoctx_hs_state(ctx),
+            tls::tlscryptoctx_hs_frag_pieces(ctx),
+            tls::tlscryptoctx_hs_frag_len(ctx)
         )
     }
 
@@ -79,7 +81,9 @@ pub mod acr_tls_sansio {
             core::sansiocorectx_suite_id(c),
             core::sansiocorectx_wiped(c),
             core::sansiocorectx_slot_handle(c),
-            core::sansiocorectx_hs_state(c)
+            core::sansiocorectx_hs_state(c),
+            core::sansiocorectx_hs_frag_pieces(c),
+            core::sansiocorectx_hs_frag_len(c)
         )
     }
 
