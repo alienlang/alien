@@ -1,0 +1,37 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for AArch64 FP parallel-copy cycle lowering under `[A-CSP]`: swapping scalar `f64` loop
+;; parameters (2-way, 3-way, and 12-way spilled raw-slot rotation) across calls and cold safepoints must
+;; preserve scalar value tokens (and sNaN / -0.0 bit patterns) without 128-bit `stur-q`/`ldur-q` temps.
+
+;; Two-way scalar `f64` loop-parameter swap live across a call and trailing cold `f64->bits` safepoints.
+(def- swap2-f64 ((i i64) (n i64) (a f64) (b f64))
+  (if (fx>= i n)
+    (list (f64->bits a) (f64->bits b))
+    (let ((_ (number-to-string i)))
+      (swap2-f64 (fx+ i 1) n b a))))
+
+;; Three-way scalar `f64` loop-parameter rotation across calls and cold safepoints.
+(def- rot3-f64 ((i i64) (n i64) (a f64) (b f64) (c f64))
+  (if (fx>= i n)
+    (list (f64->bits a) (f64->bits b) (f64->bits c))
+    (let ((_ (number-to-string i)))
+      (rot3-f64 (fx+ i 1) n b c a))))
+
+;; Twelve-way scalar `f64` rotation overflowing callee-saved `d8..d15` into spilled `raw-slot`s across a call.
+(def- rot12-f64 ((i i64) (n i64)
+                 (f0 f64) (f1 f64) (f2 f64) (f3 f64)
+                 (f4 f64) (f5 f64) (f6 f64) (f7 f64)
+                 (f8 f64) (f9 f64) (f10 f64) (f11 f64))
+  (if (fx>= i n)
+    (list (f64->bits f0) (f64->bits f1) (f64->bits f5) (f64->bits f8) (f64->bits f10) (f64->bits f11))
+    (let ((_ (number-to-string i)))
+      (rot12-f64 (fx+ i 1) n f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f0))))
+
+;; Entry point verifying bit-exact preservation of sNaN, -0.0, subnormals, and infinities across all cycles.
+(def main ()
+  (list
+    (swap2-f64 0 11 (bits->f64 9218868437227405313) (bits->f64 9223372036854775808))
+    (rot3-f64 0 10 1.5 -0.0 -2.25)
+    (rot12-f64 0 13 0.0 -0.0 1.0 -1.0 2.5 -3.5 4.25 -5.75
+      (bits->f64 9218868437227405313) (bits->f64 18442240474082181121)
+      (bits->f64 1) (bits->f64 9218868437227405312))))

@@ -5286,15 +5286,15 @@ xa_be_a64_emit_mul_ovf_core(DRes, DFlag, MatFlagP, Dg, Fg, Lhs, Rhs, Ag, Bg, Loc
                             _Th5 = xa_be_a64_emit([smulh, 16, 17, 16], _Th4_2),
                             xa_be_a64_emit(['cmp-r-asr63', 16, Dg], _Th5);
                             false -> T0 = xa_be_a64_pick_gpr_temp(nil),
-                            Tmp0 = xa_be_a64_fr_tmp0(Fr),
+                            Tmp0 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(Fr), Fr),
                             _Th1_4 = St,
-                            _Th2_4 = xa_be_a64_emit_store_off(x, T0, 29, Tmp0, 17, _Th1_4),
+                            _Th2_4 = xa_be_a64_store_gpr(Tmp0, T0, _Th1_4),
                             _Th3_4 = xa_be_a64_load_op_gpr(Lhs, T0, LocMap, Vmap, Fr, nil, DataMap, _Th2_4),
                             _Th4_3 = xa_be_a64_load_op_gpr(Rhs, 17, LocMap, Vmap, Fr, nil, DataMap, _Th3_4),
                             _Th5_1 = xa_be_a64_emit([smulh, 16, T0, 17], _Th4_3),
                             _Th6 = xa_be_a64_emit([mul, 17, T0, 17], _Th5_1),
                             _Th7 = xa_be_a64_emit(['cmp-r-asr63', 16, 17], _Th6),
-                            xa_be_a64_emit_load_off(x, T0, 29, Tmp0, 17, _Th7)
+                            xa_be_a64_load_gpr(Tmp0, T0, _Th7)
                         end
                     end
                 end

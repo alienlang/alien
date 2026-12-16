@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 188 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -588,69 +588,6 @@ function xaAirOptLDemandedMaskFn(fn) {
       return fn;
     } else {
       return xaAirOptDceFn(xaAirOptRebuildFnBi(fn, head(t0r), bi));
-    }
-  }
-}
-
-/**
- * Check if block `blk` is a pure 3-inst fixnum type-guard (`l.val.bits p; l.and 7; l.eq 0; br c next trap`).
- * Returns `(list pnm next-id bits-inst m1-nm c2-nm)` or nil.
- */
-function xaAirOptLSlFixGuard(blk, blks, blkidx) {
-  const insts = xaAirBlkInsts(blk);
-  const tm = xaAirBlkTerm(blk);
-  if (((!(al_len(insts) === 3n)) ||
-    (tm === null) ||
-    al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")) ||
-    (!(al_equal(al_str(xaAirTermOp(tm)), "br"))))) {
-    return null;
-  } else {
-    const i0 = al_vec_ref(insts, 0n);
-    const i1 = al_vec_ref(insts, 1n);
-    const i2 = al_vec_ref(insts, 2n);
-    const targs = xaAirTermArgs(tm);
-    if ((al_equal(al_str(xaAirInstOp(i0)), "l.val.bits") &&
-      al_equal(al_str(xaAirInstOp(i1)), "l.and") &&
-      al_equal(al_str(xaAirInstOp(i2)), "l.eq") &&
-      (xaListLen(targs) === 3n) &&
-      al_eq(xaAirVOpTag(nth(1n, targs)), sym("blk-ref")) &&
-      (nth(2n, nth(1n, targs)) === null) &&
-      al_eq(xaAirVOpTag(nth(2n, targs)), sym("blk-ref")) &&
-      (nth(2n, nth(2n, targs)) === null) &&
-      pairp(xaAirInstArgs(i0)) &&
-      al_eq(xaAirVOpTag(head(xaAirInstArgs(i0))), sym("var")))) {
-      const b0 = xaAirVDstName(head(xaAirInstDsts(i0)));
-      const a1 = xaAirInstArgs(i1);
-      const m1 = xaAirVDstName(head(xaAirInstDsts(i1)));
-      const a2 = xaAirInstArgs(i2);
-      const c2 = xaAirVDstName(head(xaAirInstDsts(i2)));
-      const tid = (blkidx.get(nth(1n, nth(1n, targs))) ?? null);
-      const fid = (blkidx.get(nth(1n, nth(2n, targs))) ?? null);
-      if ((pairp(a1) &&
-        pairp(tail(a1)) &&
-        al_equal(nth(0n, a1), [sym("var"), b0]) &&
-        al_equal(nth(1n, a1), [sym("imm-i"), 7n]) &&
-        pairp(a2) &&
-        pairp(tail(a2)) &&
-        al_equal(nth(0n, a2), [sym("var"), m1]) &&
-        al_equal(nth(1n, a2), [sym("imm-i"), 0n]) &&
-        al_equal(nth(0n, targs), [sym("var"), c2]) &&
-        numberp(tid) &&
-        numberp(fid) &&
-        al_truthy((() => {
-          const fb = al_vec_ref(blks, fid);
-          const ft = xaAirBlkTerm(fb);
-          return (
-            al_bool((al_len(xaAirBlkInsts(fb)) === 0n)) &&
-            (al_bool((!(ft === null))) && al_equal(al_str(xaAirTermOp(ft)), "trap"))
-          );
-        })()))) {
-        return [xaAirVOpArg1(head(xaAirInstArgs(i0))), tid, i0, m1, c2];
-      } else {
-        return null;
-      }
-    } else {
-      return null;
     }
   }
 }
@@ -4351,29 +4288,23 @@ function xaAirOptLAfSbnd(cn, fdef, valtbl) {
     const v1 = al_eq(xaAirVOpTag(a1), sym("var"));
     const x = ((al_truthy(v0) && al_truthy(i1)) ? xaAirVOpArg1(a0) : ((al_truthy(i0) && al_truthy(v1)) ? xaAirVOpArg1(a1) : null));
     const k = ((al_truthy(v0) && al_truthy(i1)) ? xaAirVOpArg1(a1) : ((al_truthy(i0) && al_truthy(v1)) ? xaAirVOpArg1(a0) : null));
-    const nop = (
-      al_truthy(v0)
-        ? op
-        : (al_equal(op, "l.ge") ? "l.le" : (al_equal(op, "l.gt") ? "l.lt" : (al_equal(op, "l.le") ? "l.ge" : (al_equal(op, "l.lt") ? "l.gt" : ""))))
-    );
+    const nop = (al_truthy(v0) ? op : (al_equal(op, "l.ge") ? "l.le" : (al_equal(op, "l.gt") ? "l.lt" : (al_equal(op, "l.le") ? "l.ge" : (al_equal(op, "l.lt") ? "l.gt" : "")))));
     if (((x === null) ||
       (!numberp(k)) ||
       f64p(k) ||
       (!al_truthy(xaAirOptKbImm32P(k))) ||
       (!(al_equal(al_str(xaAirVOpType([sym("var"), x], valtbl)), "i64"))))) {
       return null;
+    } else if (al_equal(nop, "l.ge")) {
+      return [x, sym("lo"), k];
+    } else if ((al_equal(nop, "l.gt") && (k < 2147483647n))) {
+      return [x, sym("lo"), (k + 1n)];
+    } else if (al_equal(nop, "l.le")) {
+      return [x, sym("hi"), k];
+    } else if ((al_equal(nop, "l.lt") && (k > -2147483648n))) {
+      return [x, sym("hi"), (k - 1n)];
     } else {
-      if (al_equal(nop, "l.ge")) {
-        return [x, sym("lo"), k];
-      } else if ((al_equal(nop, "l.gt") && (k < 2147483647n))) {
-        return [x, sym("lo"), (k + 1n)];
-      } else if (al_equal(nop, "l.le")) {
-        return [x, sym("hi"), k];
-      } else if ((al_equal(nop, "l.lt") && (k > -2147483648n))) {
-        return [x, sym("hi"), (k - 1n)];
-      } else {
-        return null;
-      }
+      return null;
     }
   }
 }

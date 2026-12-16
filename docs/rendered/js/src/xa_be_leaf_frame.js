@@ -332,6 +332,11 @@ function xaBeLeafOpTagLoc(op, xloc) {
     al_truthy(xaBeX64LeafInP(head(xloc), [sym("gpr"), sym("mem")])) &&
     numberp(tail(xloc)))) {
     return cons(head(xloc), tail(xloc));
+  } else if ((pairp(xloc) &&
+    al_eq(head(xloc), sym("mem-sp")) &&
+    pairp(tail(xloc)) &&
+    numberp(head(tail(xloc))))) {
+    return cons(sym("mem"), head(tail(xloc)));
   } else {
     return [sym("unk")];
   }
@@ -1965,6 +1970,8 @@ function xaBeLeafPromoStep(ins, isa, scratch) {
         case sym("fcsel-d"):
         case sym("fmov-dx"):
         case sym("scvtf-dx"):
+        case sym("v-movi0"):
+        case sym("fmov-di"):
         {
           return sym("keep");
         }

@@ -1116,8 +1116,8 @@ func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?
     let loadA = !(ra == ag)
     let loadB = !(rb == bg)
     let rD = (dg >= 0 ? dg : 16)
-    let s0 = (saveT0 != nil ? xaBeA64EmitStoreOff("x", ra, 29, tmp0, 17, st) : st)
-    let s1 = (saveT1 != nil ? xaBeA64EmitStoreOff("x", rb, 29, tmp1, 17, s0) : s0)
+    let s0 = (saveT0 != nil ? xaBeA64StoreGpr(xaBeA64MemXloc(tmp0, fr), ra, st) : st)
+    let s1 = (saveT1 != nil ? xaBeA64StoreGpr(xaBeA64MemXloc(tmp1, fr), rb, s0) : s0)
     let s2 = ({
         if loadA != nil {
             let __th_1 = s1
@@ -1167,8 +1167,8 @@ func xaBeA64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?
         }
     }())
     let s6 = xaBeA64WrapRegWidth(rD, wty, true, s5)
-    let s7 = ((saveT1 != nil && !(rb == rD)) ? xaBeA64EmitLoadOff("x", rb, 29, tmp1, 17, s6) : s6)
-    let s8 = ((saveT0 != nil && !(ra == rD)) ? xaBeA64EmitLoadOff("x", ra, 29, tmp0, 17, s7) : s7)
+    let s7 = ((saveT1 != nil && !(rb == rD)) ? xaBeA64LoadGpr(xaBeA64MemXloc(tmp1, fr), rb, s6) : s6)
+    let s8 = ((saveT0 != nil && !(ra == rD)) ? xaBeA64LoadGpr(xaBeA64MemXloc(tmp0, fr), ra, s7) : s7)
     return xaBeA64StoreGpr(dstXloc, rD, s8)
 }
 
@@ -1199,13 +1199,13 @@ func xaBeA64EmitAddrAdd(_ addrReg: Any?, _ opBase: Any?, _ opOff: Any?, _ locMap
             return xaBeA64Emit(["add-r", addrReg, addrReg, 17], __th_3)
         } else {
             let t0 = xaBeA64PickGprTemp((bg >= 0 ? [addrReg, bg] : [addrReg]))
-            let tmp2 = xaBeA64FrTmp2(fr)
+            let tmp2 = xaBeA64MemXloc(xaBeA64FrTmp2(fr), fr)
             let __th_1 = st
-            let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp2, 17, __th_1)
+            let __th_2 = xaBeA64StoreGpr(tmp2, t0, __th_1)
             let __th_3 = xaBeA64LoadOpGpr(opOff, t0, locMap, vmap, fr, nil, dataMap, __th_2)
             let __th_4 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, nil, dataMap, __th_3)
             let __th_5 = xaBeA64Emit(["add-r", addrReg, addrReg, t0], __th_4)
-            return xaBeA64EmitLoadOff("x", t0, 29, tmp2, 17, __th_5)
+            return xaBeA64LoadGpr(tmp2, t0, __th_5)
         }
     }
 }
@@ -1563,14 +1563,14 @@ func xaBeA64StoreToMem(_ ty: Any?, _ baseReg: Any?, _ disp: Any?, _ opVal: Any?,
             return xaBeA64EmitStoreOff("b", 17, baseReg, disp, 17, __th_4)
         } else {
             let t0 = xaBeA64PickGprTemp([baseReg])
-            let tmp1 = xaBeA64FrTmp1(fr)
+            let tmp1 = xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr)
             let __th_1 = st
-            let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp1, 17, __th_1)
+            let __th_2 = xaBeA64StoreGpr(tmp1, t0, __th_1)
             let __th_3 = xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, nil, dataMap, __th_2)
             let __th_4 = xaBeA64Emit(["cmp-i", t0, 0], __th_3)
             let __th_5 = xaBeA64Emit(["cset", t0, "ne"], __th_4)
             let __th_6 = xaBeA64EmitStoreOff("b", t0, baseReg, disp, th, __th_5)
-            return xaBeA64EmitLoadOff("x", t0, 29, tmp1, 17, __th_6)
+            return xaBeA64LoadGpr(tmp1, t0, __th_6)
         }
     } else {
         let wk = ({
@@ -1599,12 +1599,12 @@ func xaBeA64StoreToMem(_ ty: Any?, _ baseReg: Any?, _ disp: Any?, _ opVal: Any?,
             return xaBeA64EmitStoreOff(wk, 17, baseReg, disp, 17, __th_2)
         } else {
             let t0 = xaBeA64PickGprTemp([baseReg])
-            let tmp1 = xaBeA64FrTmp1(fr)
+            let tmp1 = xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr)
             let __th_1 = st
-            let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp1, 17, __th_1)
+            let __th_2 = xaBeA64StoreGpr(tmp1, t0, __th_1)
             let __th_3 = xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, nil, dataMap, __th_2)
             let __th_4 = xaBeA64EmitStoreOff(wk, t0, baseReg, disp, th, __th_3)
-            return xaBeA64EmitLoadOff("x", t0, 29, tmp1, 17, __th_4)
+            return xaBeA64LoadGpr(tmp1, t0, __th_4)
         }
     }
 }
@@ -1740,8 +1740,8 @@ func xaBeA64EmitIdxAddr(_ areg: Any?, _ opBase: Any?, _ opIdx: Any?, _ opSc: Any
         let forb1 = (sg >= 0 ? (sg, forb0) : forb0)
         let forb = (dg >= 0 ? (dg, forb1) : forb1)
         let t0 = xaBeA64PickGprTemp(forb)
-        let tmp1 = xaBeA64FrTmp1(fr)
-        let s0 = xaBeA64EmitStoreOff("x", t0, 29, tmp1, 17, st)
+        let tmp1 = xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr)
+        let s0 = xaBeA64StoreGpr(tmp1, t0, st)
         let s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, s0)
         let s2 = ({
             if scVal == 1 {
@@ -1777,7 +1777,7 @@ func xaBeA64EmitIdxAddr(_ areg: Any?, _ opBase: Any?, _ opIdx: Any?, _ opSc: Any
             return xaBeA64Emit(["add-r", areg, areg, t0], __th_2)
         }())
         let s5 = ((dispImmP != nil && !(dispVal == 0)) ? xaBeA64EmitAddOff(areg, areg, dispVal, 17, s4) : s4)
-        return xaBeA64EmitLoadOff("x", t0, 29, tmp1, 17, s5)
+        return xaBeA64LoadGpr(tmp1, t0, s5)
     }
 }
 

@@ -699,8 +699,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_cons(al_list(sel0), al_tail(r1));
     }
   } else if (al_truthy(xa_be_x64_peep_local_lbl_p(tgt)) &&
+    (al_is_null(back_m) || (!(al_has(back_m, tgt)))) &&
+    (!al_is_null(ref_m)) &&
     al_equal(al_get(ref_m, tgt), int64_t{1}) &&
-    (!(al_has(back_m, tgt))) &&
     al_is_pair(al_tail(r1)) &&
     al_eq(al_head(al_head(al_tail(r1))), al_sym("b")) &&
     al_is_pair(al_tail(al_tail(r1))) &&
@@ -1409,7 +1410,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto r1 = al_tail(xs);
     if (al_eq(al_head(ins), al_sym("lbl")) &&
       al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(int64_t{1}, ins))) &&
-      (!(al_has(back_m, al_nth(int64_t{1}, ins))))) {
+      (al_is_null(back_m) || (!(al_has(back_m, al_nth(int64_t{1}, ins)))))) {
       const auto lbl = al_nth(int64_t{1}, ins);
       const auto body = xa_be_a64_peep_skip_lbls(r1);
       const auto i1 = al_if(al_is_pair(body), [&]() { return al_head(body); }, [&]() { return nullptr; });
@@ -1544,14 +1545,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (!(al_equal(btgt, tgt))) &&
       ((!(al_eq(kind, al_sym("cmp")))) ||
         (!al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) ||
-        al_has(flag_m, btgt))) {
+        ((!al_is_null(flag_m)) && al_has(flag_m, btgt)))) {
       return btgt;
     } else if (al_eq(stat, al_sym("f")) &&
       (!al_is_null(fl)) &&
       (!(al_equal(fl, tgt))) &&
       ((!(al_eq(kind, al_sym("cmp")))) ||
         (!al_truthy(xa_be_x64_peep_local_lbl_p(fl))) ||
-        al_has(flag_m, fl))) {
+        ((!al_is_null(flag_m)) && al_has(flag_m, fl)))) {
       return fl;
     } else {
       return nullptr;
@@ -1564,19 +1565,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_cfg_retarget(auto cfg, auto old_tgt, auto new_tgt) {
   const auto rm0 = al_at_c<0>(cfg);
-  const auto rc = al_get(rm0, old_tgt);
-  const auto rm1 = al_if(al_equal(rc, int64_t{1}), [&]() { return al_del(rm0, old_tgt); }, [&]() { return rm0; });
-  const auto rm2 = al_if(al_truthy(xa_be_x64_peep_local_lbl_p(new_tgt)), [&]() { return al_put(rm1, new_tgt, (al_has(rm1, new_tgt) ? int64_t{2} : int64_t{1})); }, [&]() { return rm1; });
-  return std::vector<AlVal>{
-    rm2,
-    al_at_c<1>(cfg),
-    al_at_c<2>(cfg),
-    al_at_c<3>(cfg),
-    al_at_c<4>(cfg),
-    al_at_c<5>(cfg),
-    al_at_c<6>(cfg),
-    al_at_c<7>(cfg),
-  };
+  if (al_is_null(rm0)) {
+    return cfg;
+  } else {
+    const auto rc = al_get(rm0, old_tgt);
+    const auto rm1 = al_if(al_equal(rc, int64_t{1}), [&]() { return al_del(rm0, old_tgt); }, [&]() { return rm0; });
+    const auto rm2 = al_if(al_truthy(xa_be_x64_peep_local_lbl_p(new_tgt)), [&]() { return al_put(rm1, new_tgt, (al_has(rm1, new_tgt) ? int64_t{2} : int64_t{1})); }, [&]() { return rm1; });
+    return std::vector<AlVal>{
+      rm2,
+      al_at_c<1>(cfg),
+      al_at_c<2>(cfg),
+      al_at_c<3>(cfg),
+      al_at_c<4>(cfg),
+      al_at_c<5>(cfg),
+      al_at_c<6>(cfg),
+      al_at_c<7>(cfg),
+    };
+  }
 }
 
 /// Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
@@ -2281,7 +2286,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 /// Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 [[nodiscard]] AlVal xa_be_a64_peep_record_edge(auto tgt, auto copy_m, auto and_m, auto slot_m, auto ext_m, auto kt, auto cmp_sig, auto mvclr_p, auto back_m, auto edge_m) {
-  if ((!al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) || al_has(back_m, tgt)) {
+  if ((!al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) ||
+    ((!al_is_null(back_m)) && al_has(back_m, tgt)) ||
+    al_is_null(edge_m)) {
     return edge_m;
   } else {
     const auto cm0 = [&]() -> AlVal {
@@ -2510,7 +2517,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
           }
         }()))));
       const auto acc1 = xa_be_a64_peep_trim_acc_lbl(acc, lbl);
-      if (al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) && (!(al_has(ref_m, lbl)))) {
+      if (al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) &&
+        (!al_is_null(ref_m)) &&
+        (!(al_has(ref_m, lbl)))) {
         return xa_be_a64_peep_run_r6(
           r1,
           cfg,
@@ -2529,7 +2538,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           acc1
         );
       } else if (al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) &&
-        (!(al_has(back_m, lbl))) &&
+        (al_is_null(back_m) || (!(al_has(back_m, lbl)))) &&
+        (!al_is_null(edge_m)) &&
         al_has(edge_m, lbl)) {
         const auto ec = al_get(edge_m, lbl);
         const auto cm_in = al_if(al_truthy(fall_p), [&]() { return xa_be_x64_peep_al_isect(copy_m, al_nth(int64_t{0}, ec), nullptr); }, [&]() { return al_nth(int64_t{0}, ec); });
@@ -3339,7 +3349,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           } else if (al_eq(raw, true) &&
             al_truthy([&]() -> AlVal {
               const auto btgt = al_nth(int64_t{2}, al_head(r1));
-              return ((!al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) || al_has(flag_m, btgt));
+              return ((!al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) ||
+                ((!al_is_null(flag_m)) && al_has(flag_m, btgt)));
             }())) {
             return true;
           } else {
@@ -3544,7 +3555,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           );
         }
       } else if (al_equal(cc1, "cs") || al_equal(cc1, "hs") || al_equal(cc1, "ae")) {
-        if ((!al_truthy(xa_be_x64_peep_local_lbl_p(tgt1))) || al_has(flag_m, tgt1)) {
+        if ((!al_truthy(xa_be_x64_peep_local_lbl_p(tgt1))) ||
+          ((!al_is_null(flag_m)) && al_has(flag_m, tgt1))) {
           return xa_be_a64_peep_run_r6(
             al_cons(al_list(al_sym("b"), tgt1), al_tail(r1)),
             cfg,
@@ -3686,7 +3698,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           const auto taken = (al_equal(al_nth(int64_t{1}, al_head(r1)), "ne") ? (!(tv == int64_t{0})) : (tv == int64_t{0}));
           const auto btgt = al_nth(int64_t{2}, al_head(r1));
           if (al_truthy(taken) &&
-            ((!al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) || al_has(flag_m, btgt))) {
+            ((!al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) ||
+              ((!al_is_null(flag_m)) && al_has(flag_m, btgt)))) {
             return true;
           } else if ((!al_truthy(taken)) &&
             al_truthy(xa_be_a64_peep_flags_dead_next_p(al_tail(r1), flag_m, int64_t{16}))) {

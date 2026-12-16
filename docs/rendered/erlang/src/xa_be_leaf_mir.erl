@@ -223,7 +223,22 @@ xa_be_a64_leaf_pre_ins_ex_p(Ins, FrameLo, FrameHi) ->
                         true ->
                             case (al_nth(2, Ins) =:= 29) of
                                 true ->
-                                    xa_be_leaf_priv_slot_p(al_nth(3, Ins), FrameLo, FrameHi);
+                                    case is_number(al_nth(3, Ins)) of
+                                        true ->
+                                            case (al_nth(3, Ins) >= -256) of
+                                                true ->
+                                                    case al_truthy(xa_be_leaf_priv_slot_p(al_nth(3, Ins), FrameLo, FrameHi)) of
+                                                        true ->
+                                                            case (al_car(Ins) =:= 'ldur-x') of
+                                                                true -> (not al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(1, Ins))));
+                                                                false -> (not al_truthy(xa_be_leaf_a64_fp_p(al_nth(1, Ins))))
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil
@@ -977,8 +992,8 @@ xa_be_leaf_x64_stk_at(Code, I, StkDesc, Flo, Fhi, Win64P, Tails) ->
                         al_truthy(xa_be_leaf_priv_slot_p(al_cdr(Rm), Flo, Fhi)) andalso
                         (((Op =:= 2) andalso (not al_truthy(xa_be_leaf_x64_fp_sp_p(al_nth(1, Ins))))) orelse
                             ((Op =:= 3) andalso (not al_truthy(xa_be_leaf_x64_fp_sp_p(al_nth(3, Ins))))) orelse
-                            (Op =:= 95) orelse
-                            (Op =:= 96) orelse
+                            ((Op =:= 95) andalso al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), "x86-64", Win64P))) orelse
+                            ((Op =:= 96) andalso al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(3, Ins), "x86-64", Win64P))) orelse
                             (Op =:= 142))) of
                         true -> 0;
                         false -> bad
@@ -1119,11 +1134,12 @@ xa_be_leaf_a64_stk_at(Code, I, StkDesc, Flo, Fhi, Lbls, Bail) ->
                 false -> case ((not is_number(al_cdr(Rm))) orelse (al_cdr(Rm) < 0)) of
                     true -> Op_1 = al_car(Ins),
                     case (is_number(al_cdr(Rm)) andalso
+                        (al_cdr(Rm) >= -256) andalso
                         al_truthy(xa_be_leaf_priv_slot_p(al_cdr(Rm), Flo, Fhi)) andalso
                         (((Op_1 =:= 'ldur-x') andalso (not al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(1, Ins))))) orelse
                             ((Op_1 =:= 'stur-x') andalso (not al_truthy(xa_be_leaf_a64_fp_p(al_nth(1, Ins))))) orelse
-                            (Op_1 =:= 'ldur-d') orelse
-                            (Op_1 =:= 'stur-d'))) of
+                            (al_truthy(xa_be_x64_leaf_in_p(Op_1, ['ldur-d', 'stur-d'])) andalso
+                                al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), "aarch64", nil))))) of
                         true -> 0;
                         false -> bad
                     end;
@@ -1498,9 +1514,17 @@ xa_be_leaf_entry_fpr_copy_p(Ins, Isa, Win64P, Flo, Fhi) ->
                                         true ->
                                             case (al_nth(2, Ins) =:= 29) of
                                                 true ->
-                                                    case al_truthy(xa_be_leaf_priv_slot_p(al_nth(3, Ins), Flo, Fhi)) of
+                                                    case is_number(al_nth(3, Ins)) of
                                                         true ->
-                                                            xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), Isa, nil);
+                                                            case (al_nth(3, Ins) >= -256) of
+                                                                true ->
+                                                                    case al_truthy(xa_be_leaf_priv_slot_p(al_nth(3, Ins), Flo, Fhi)) of
+                                                                        true ->
+                                                                            xa_be_leaf_stk_fpr_ok_p(al_nth(1, Ins), Isa, nil);
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
                                                         false -> nil
                                                     end;
                                                 false -> nil

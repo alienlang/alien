@@ -1450,8 +1450,8 @@ func xaBeA64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, attrs
 	loadA := (!(ra == ag))
 	loadB := (!(rb == bg))
 	rD := func() any { if (dg >= 0) { return dg }; return 16 }()
-	s0 := func() any { if alTruthy(saveT0) { return xaBeA64EmitStoreOff(alSym("x"), ra, 29, tmp0, 17, st) }; return st }()
-	s1 := func() any { if alTruthy(saveT1) { return xaBeA64EmitStoreOff(alSym("x"), rb, 29, tmp1, 17, s0) }; return s0 }()
+	s0 := func() any { if alTruthy(saveT0) { return xaBeA64StoreGpr(xaBeA64MemXloc(tmp0, fr), ra, st) }; return st }()
+	s1 := func() any { if alTruthy(saveT1) { return xaBeA64StoreGpr(xaBeA64MemXloc(tmp1, fr), rb, s0) }; return s0 }()
 	s2 := func() any {
 		if alTruthy(loadA) {
 			__th_1 := s1
@@ -1501,8 +1501,8 @@ func xaBeA64EmitDivrem(opstr any, d0Ty any, dstXloc any, opA any, opB any, attrs
 		}
 	}()
 	s6 := xaBeA64WrapRegWidth(rD, wty, true, s5)
-	s7 := func() any { if (alTruthy(saveT1) && (!(rb == rD))) { return xaBeA64EmitLoadOff(alSym("x"), rb, 29, tmp1, 17, s6) }; return s6 }()
-	s8 := func() any { if (alTruthy(saveT0) && (!(ra == rD))) { return xaBeA64EmitLoadOff(alSym("x"), ra, 29, tmp0, 17, s7) }; return s7 }()
+	s7 := func() any { if (alTruthy(saveT1) && (!(rb == rD))) { return xaBeA64LoadGpr(xaBeA64MemXloc(tmp1, fr), rb, s6) }; return s6 }()
+	s8 := func() any { if (alTruthy(saveT0) && (!(ra == rD))) { return xaBeA64LoadGpr(xaBeA64MemXloc(tmp0, fr), ra, s7) }; return s7 }()
 	return xaBeA64StoreGpr(dstXloc, rD, s8)
 }
 
@@ -1545,13 +1545,13 @@ func xaBeA64EmitAddrAdd(addrReg any, opBase any, opOff any, locMap any, vmap any
 			return xaBeA64Emit([]any{alSym("add-r"), addrReg, addrReg, 17}, __th_3)
 		} else {
 			t0 := xaBeA64PickGprTemp(func() any { if (bg >= 0) { return []any{addrReg, bg} }; return []any{addrReg} }())
-			tmp2 := xaBeA64FrTmp2(fr)
+			tmp2 := xaBeA64MemXloc(xaBeA64FrTmp2(fr), fr)
 			__th_1 := st
-			__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp2, 17, __th_1)
+			__th_2 := xaBeA64StoreGpr(tmp2, t0, __th_1)
 			__th_3 := xaBeA64LoadOpGpr(opOff, t0, locMap, vmap, fr, nil, dataMap, __th_2)
 			__th_4 := xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, nil, dataMap, __th_3)
 			__th_5 := xaBeA64Emit([]any{alSym("add-r"), addrReg, addrReg, t0}, __th_4)
-			return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp2, 17, __th_5)
+			return xaBeA64LoadGpr(tmp2, t0, __th_5)
 		}
 	}
 }
@@ -1958,14 +1958,14 @@ func xaBeA64StoreToMem(ty any, baseReg any, disp any, opVal any, atomP any, locM
 			return xaBeA64EmitStoreOff(alSym("b"), 17, baseReg, disp, 17, __th_4)
 		} else {
 			t0 := xaBeA64PickGprTemp([]any{baseReg})
-			tmp1 := xaBeA64FrTmp1(fr)
+			tmp1 := xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr)
 			__th_1 := st
-			__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp1, 17, __th_1)
+			__th_2 := xaBeA64StoreGpr(tmp1, t0, __th_1)
 			__th_3 := xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, nil, dataMap, __th_2)
 			__th_4 := xaBeA64Emit([]any{alSym("cmp-i"), t0, 0}, __th_3)
 			__th_5 := xaBeA64Emit([]any{alSym("cset"), t0, "ne"}, __th_4)
 			__th_6 := xaBeA64EmitStoreOff(alSym("b"), t0, baseReg, disp, th, __th_5)
-			return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp1, 17, __th_6)
+			return xaBeA64LoadGpr(tmp1, t0, __th_6)
 		}
 	} else {
 		wk := func() any {
@@ -1994,12 +1994,12 @@ func xaBeA64StoreToMem(ty any, baseReg any, disp any, opVal any, atomP any, locM
 			return xaBeA64EmitStoreOff(wk, 17, baseReg, disp, 17, __th_2)
 		} else {
 			t0 := xaBeA64PickGprTemp([]any{baseReg})
-			tmp1 := xaBeA64FrTmp1(fr)
+			tmp1 := xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr)
 			__th_1 := st
-			__th_2 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp1, 17, __th_1)
+			__th_2 := xaBeA64StoreGpr(tmp1, t0, __th_1)
 			__th_3 := xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, nil, dataMap, __th_2)
 			__th_4 := xaBeA64EmitStoreOff(wk, t0, baseReg, disp, th, __th_3)
-			return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp1, 17, __th_4)
+			return xaBeA64LoadGpr(tmp1, t0, __th_4)
 		}
 	}
 }
@@ -2141,8 +2141,8 @@ func xaBeA64EmitIdxAddr(areg any, opBase any, opIdx any, opSc any, opDisp any, l
 		forb1 := func() any { if (sg >= 0) { return alCons(sg, forb0) }; return forb0 }()
 		forb := func() any { if (dg >= 0) { return alCons(dg, forb1) }; return forb1 }()
 		t0 := xaBeA64PickGprTemp(forb)
-		tmp1 := xaBeA64FrTmp1(fr)
-		s0 := xaBeA64EmitStoreOff(alSym("x"), t0, 29, tmp1, 17, st)
+		tmp1 := xaBeA64MemXloc(xaBeA64FrTmp1(fr), fr)
+		s0 := xaBeA64StoreGpr(tmp1, t0, st)
 		s1 := xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, s0)
 		s2 := func() any {
 			if (scVal == 1) {
@@ -2178,7 +2178,7 @@ func xaBeA64EmitIdxAddr(areg any, opBase any, opIdx any, opSc any, opDisp any, l
 			return xaBeA64Emit([]any{alSym("add-r"), areg, areg, t0}, __th_2)
 		}()
 		s5 := func() any { if (alTruthy(dispImmP) && (!(alEqual(dispVal, 0)))) { return xaBeA64EmitAddOff(areg, areg, dispVal, 17, s4) }; return s4 }()
-		return xaBeA64EmitLoadOff(alSym("x"), t0, 29, tmp1, 17, s5)
+		return xaBeA64LoadGpr(tmp1, t0, s5)
 	}
 }
 

@@ -1092,8 +1092,8 @@ def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, attrs, loc_map, vm
     load_a = al_bool((not al_num_eq(ra, ag)))
     load_b = al_bool((not al_num_eq(rb, bg)))
     r_d = (dg if (dg >= 0) else 16)
-    s0 = (xa_be_a64_emit_store_off(sym("x"), ra, 29, tmp0, 17, st) if al_truthy(save_t0) else st)
-    s1 = (xa_be_a64_emit_store_off(sym("x"), rb, 29, tmp1, 17, s0) if al_truthy(save_t1) else s0)
+    s0 = (xa_be_a64_store_gpr(xa_be_a64_mem_xloc(tmp0, fr), ra, st) if al_truthy(save_t0) else st)
+    s1 = (xa_be_a64_store_gpr(xa_be_a64_mem_xloc(tmp1, fr), rb, s0) if al_truthy(save_t1) else s0)
     s2 = (
         (
             lambda __th_1:
@@ -1150,12 +1150,12 @@ def xa_be_a64_emit_divrem(opstr, d0_ty, dst_xloc, op_a, op_b, attrs, loc_map, vm
     )
     s6 = xa_be_a64_wrap_reg_width(r_d, wty, True, s5)
     s7 = (
-        xa_be_a64_emit_load_off(sym("x"), rb, 29, tmp1, 17, s6)
+        xa_be_a64_load_gpr(xa_be_a64_mem_xloc(tmp1, fr), rb, s6)
         if (al_truthy(save_t1) and (not al_num_eq(rb, r_d)))
         else s6
     )
     s8 = (
-        xa_be_a64_emit_load_off(sym("x"), ra, 29, tmp0, 17, s7)
+        xa_be_a64_load_gpr(xa_be_a64_mem_xloc(tmp0, fr), ra, s7)
         if (al_truthy(save_t0) and (not al_num_eq(ra, r_d)))
         else s7
     )
@@ -1196,13 +1196,13 @@ def xa_be_a64_emit_addr_add(addr_reg, op_base, op_off, loc_map, vmap, fr, data_m
             return xa_be_a64_emit([sym("add-r"), addr_reg, addr_reg, 17], __th_3)
         else:
             t0 = xa_be_a64_pick_gpr_temp(([addr_reg, bg] if (bg >= 0) else [addr_reg]))
-            tmp2 = xa_be_a64_fr_tmp2(fr)
+            tmp2 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp2(fr), fr)
             __th_1 = st
-            __th_2 = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp2, 17, __th_1)
+            __th_2 = xa_be_a64_store_gpr(tmp2, t0, __th_1)
             __th_3 = xa_be_a64_load_op_gpr(op_off, t0, loc_map, vmap, fr, None, data_map, __th_2)
             __th_4 = xa_be_a64_load_op_gpr(op_base, addr_reg, loc_map, vmap, fr, None, data_map, __th_3)
             __th_5 = xa_be_a64_emit([sym("add-r"), addr_reg, addr_reg, t0], __th_4)
-            return xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp2, 17, __th_5)
+            return xa_be_a64_load_gpr(tmp2, t0, __th_5)
 
 # Load a typed value (f64/f32/b1/i8/i16/i32/i64/val) from `[base + disp]` with sign extension or b1 normalization.
 def xa_be_a64_load_from_mem(dst_xloc, ty, base_reg, disp, fr, st):
@@ -1503,14 +1503,14 @@ def xa_be_a64_store_to_mem(ty, base_reg, disp, op_val, atom_p, loc_map, vmap, fr
             return xa_be_a64_emit_store_off(sym("b"), 17, base_reg, disp, 17, __th_4)
         else:
             t0 = xa_be_a64_pick_gpr_temp([base_reg])
-            tmp1 = xa_be_a64_fr_tmp1(fr)
+            tmp1 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(fr), fr)
             __th_1 = st
-            __th_2 = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp1, 17, __th_1)
+            __th_2 = xa_be_a64_store_gpr(tmp1, t0, __th_1)
             __th_3 = xa_be_a64_load_op_gpr(op_val, t0, loc_map, vmap, fr, None, data_map, __th_2)
             __th_4 = xa_be_a64_emit([sym("cmp-i"), t0, 0], __th_3)
             __th_5 = xa_be_a64_emit([sym("cset"), t0, "ne"], __th_4)
             __th_6 = xa_be_a64_emit_store_off(sym("b"), t0, base_reg, disp, th, __th_5)
-            return xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp1, 17, __th_6)
+            return xa_be_a64_load_gpr(tmp1, t0, __th_6)
     else:
         wk = (sym("b") if al_equal(ty, "i8") else (sym("h") if al_equal(ty, "i16") else (sym("w") if al_equal(ty, "i32") else sym("x"))))
         th = (16 if al_num_eq(base_reg, 17) else 17)
@@ -1528,12 +1528,12 @@ def xa_be_a64_store_to_mem(ty, base_reg, disp, op_val, atom_p, loc_map, vmap, fr
             return xa_be_a64_emit_store_off(wk, 17, base_reg, disp, 17, __th_2)
         else:
             t0 = xa_be_a64_pick_gpr_temp([base_reg])
-            tmp1 = xa_be_a64_fr_tmp1(fr)
+            tmp1 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(fr), fr)
             __th_1 = st
-            __th_2 = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp1, 17, __th_1)
+            __th_2 = xa_be_a64_store_gpr(tmp1, t0, __th_1)
             __th_3 = xa_be_a64_load_op_gpr(op_val, t0, loc_map, vmap, fr, None, data_map, __th_2)
             __th_4 = xa_be_a64_emit_store_off(wk, t0, base_reg, disp, th, __th_3)
-            return xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp1, 17, __th_4)
+            return xa_be_a64_load_gpr(tmp1, t0, __th_4)
 
 # Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 def xa_be_a64_emit_store(args, atom_p, loc_map, vmap, fr, data_map, st):
@@ -1659,8 +1659,8 @@ def xa_be_a64_emit_idx_addr(areg, op_base, op_idx, op_sc, op_disp, loc_map, vmap
         forb1 = (cons(sg, forb0) if (sg >= 0) else forb0)
         forb = (cons(dg, forb1) if (dg >= 0) else forb1)
         t0 = xa_be_a64_pick_gpr_temp(forb)
-        tmp1 = xa_be_a64_fr_tmp1(fr)
-        s0 = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp1, 17, st)
+        tmp1 = xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(fr), fr)
+        s0 = xa_be_a64_store_gpr(tmp1, t0, st)
         s1 = xa_be_a64_load_op_gpr(op_idx, t0, loc_map, vmap, fr, None, data_map, s0)
         s2 = (s1 if al_num_eq(sc_val, 1) else (xa_be_a64_emit([sym("ubfm"), t0, t0, 63, 62], s1) if al_num_eq(sc_val, 2) else (xa_be_a64_emit([sym("ubfm"), t0, t0, 62, 61], s1) if al_num_eq(sc_val, 4) else (xa_be_a64_emit([sym("ubfm"), t0, t0, 61, 60], s1) if al_num_eq(sc_val, 8) else ((
             lambda __th_1:
@@ -1698,7 +1698,7 @@ def xa_be_a64_emit_idx_addr(areg, op_base, op_idx, op_sc, op_disp, loc_map, vmap
             if (al_truthy(disp_imm_p) and (not al_equal(disp_val, 0)))
             else s4
         )
-        return xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp1, 17, s5)
+        return xa_be_a64_load_gpr(tmp1, t0, s5)
 
 # Extract an i32-bounded immediate displacement for indexed addressing, or nil if dynamic.
 def xa_be_a64_disp_imm(op_disp):

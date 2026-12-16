@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 182 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 188 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2004,6 +2004,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when block instruction vector `insts` contains any op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP.
+// local
+[[nodiscard]] AlVal xa_be_a64_blk_has_atomic_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto op = xa_be_a64_op_str(xa_air_inst_op(xa_air_v_inst_at(insts, i)));
+    if (al_equal(op, "l.cas") ||
+      al_equal(op, "l.xchg") ||
+      al_equal(op, "l.xadd") ||
+      al_equal(op, "l.icache.flush")) {
+      return true;
+    } else {
+      return xa_be_a64_blk_has_atomic_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// True when any block in `blks` contains an op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP in body code.
+// local
+[[nodiscard]] AlVal xa_be_a64_fn_has_atomic_p(auto blks, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
+    if (al_truthy(xa_be_a64_blk_has_atomic_p(insts, int64_t{0}, xa_air_v_ninsts(insts)))) {
+      return true;
+    } else {
+      return xa_be_a64_fn_has_atomic_p(blks, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
 /// Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan.
 [[nodiscard]] AlVal xa_be_a64_build_frame_with_scan(auto air_fn, auto mfn, auto ra_res, auto vrep_m, auto fscan, auto force_frame_p) {
   const auto blks = xa_air_fn_blocks(air_fn);
@@ -2171,7 +2204,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_is_null(prof_fid) &&
         (t2_out == int64_t{0}) &&
         (total_below > int64_t{256}) &&
-        (total_below <= int64_t{4080}));
+        (total_below <= int64_t{4080}) &&
+        (!(al_truthy(xa_be_a64_fn_has_atomic_p(blks, int64_t{0}, nb)))));
     }
   );
   const auto fr = std::vector<AlVal>{
@@ -2263,9 +2297,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if (al_eq(tag, al_sym("scratch-slot"))) {
       return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr);
     } else if (al_eq(tag, al_sym("fp-tmp"))) {
-      return al_cons(al_sym("mem-16tmp"), xa_be_a64_fr_tmp0(fr));
+      if (al_truthy(xa_be_a64_fr_has_simd(fr))) {
+        return al_cons(al_sym("mem-16tmp"), xa_be_a64_fr_tmp0(fr));
+      } else {
+        return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr);
+      }
     } else if (al_eq(tag, al_sym("fp-tmp2"))) {
-      return al_cons(al_sym("mem-16tmp"), xa_be_a64_fr_tmp1(fr));
+      if (al_truthy(xa_be_a64_fr_has_simd(fr))) {
+        return al_cons(al_sym("mem-16tmp"), xa_be_a64_fr_tmp1(fr));
+      } else {
+        return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(fr), fr);
+      }
     } else if (al_eq(tag, al_sym("simd-tmp"))) {
       return al_cons(al_sym("mem-simd"), xa_be_a64_fr_tmp0(fr));
     } else if (al_eq(tag, al_sym("simd-tmp2"))) {
@@ -2658,16 +2700,84 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
-[[nodiscard]] AlVal xa_be_a64_emit_parcopy_movs(auto movs, auto fr, auto st) {
+/// True when RA location `loc` is an FP parcopy scratch marker (`fp-tmp` or `fp-tmp2`).
+// local
+[[nodiscard]] AlVal xa_be_a64_fp_tmp_loc_p(auto loc) {
+  return (al_is_pair(loc) &&
+    (al_eq(al_head(loc), al_sym("fp-tmp")) || al_eq(al_head(loc), al_sym("fp-tmp2"))));
+}
+
+/// True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2` (mixed GPR/FP cycle that must use memory temps).
+// local
+[[nodiscard]] AlVal xa_be_a64_movs_gpr_fptmp_p(auto movs) {
+  if (al_is_null(movs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto m = al_head(movs);
+    const auto d = al_nth(int64_t{1}, m);
+    const auto s = al_nth(int64_t{2}, m);
+    return al_or(
+      al_and(
+        xa_be_a64_fp_tmp_loc_p(d),
+        [&]() -> AlVal {
+          return (al_is_str(s) && (xa_be_a64_gpr_id(s) >= int64_t{0}));
+        }
+      ),
+      [&]() -> AlVal {
+        return al_and(
+          xa_be_a64_fp_tmp_loc_p(s),
+          [&]() -> AlVal {
+            return (al_is_str(d) && (xa_be_a64_gpr_id(d) >= int64_t{0}));
+          }
+        );
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_be_a64_movs_gpr_fptmp_p(al_tail(movs));
+  }
+}
+
+/// Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`fp-tmp2` to reserved scratch FPRs `d31`/`d30`
+/// so FPR cycles and scalar FP slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
+// local
+[[nodiscard]] AlVal xa_be_a64_resolve_parcopy_loc(auto loc, auto reg_fp_p, auto fr) {
+  if (al_truthy(reg_fp_p) && al_is_pair(loc) && al_eq(al_head(loc), al_sym("fp-tmp"))) {
+    return al_cons(al_sym("fpr"), int64_t{31});
+  } else if (al_truthy(reg_fp_p) && al_is_pair(loc) && al_eq(al_head(loc), al_sym("fp-tmp2"))) {
+    return al_cons(al_sym("fpr"), int64_t{30});
+  } else {
+    return xa_be_a64_resolve_loc(loc, fr);
+  }
+}
+
+/// Tail loop lowering resolved parcopy `movs` with `reg-fp-p` controlling `d31`/`d30` vs memory temps.
+// local
+[[nodiscard]] AlVal xa_be_a64_emit_parcopy_movs_loop(auto movs, auto reg_fp_p, auto fr, auto st) {
   if (al_is_null(movs)) {
     return st;
   } else {
     const auto m = al_head(movs);
-    const auto dloc = xa_be_a64_resolve_loc(al_nth(int64_t{1}, m), fr);
-    const auto sloc = xa_be_a64_resolve_loc(al_nth(int64_t{2}, m), fr);
-    return xa_be_a64_emit_parcopy_movs(al_tail(movs), fr, xa_be_a64_mov_xloc(dloc, sloc, fr, st));
+    const auto dloc = xa_be_a64_resolve_parcopy_loc(al_nth(int64_t{1}, m), reg_fp_p, fr);
+    const auto sloc = xa_be_a64_resolve_parcopy_loc(al_nth(int64_t{2}, m), reg_fp_p, fr);
+    return xa_be_a64_emit_parcopy_movs_loop(
+      al_tail(movs),
+      reg_fp_p,
+      fr,
+      xa_be_a64_mov_xloc(dloc, sloc, fr, st)
+    );
   }
+}
+
+/// Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
+[[nodiscard]] AlVal xa_be_a64_emit_parcopy_movs(auto movs, auto fr, auto st) {
+  return xa_be_a64_emit_parcopy_movs_loop(
+    movs,
+    (!al_truthy(xa_be_a64_movs_gpr_fptmp_p(movs))),
+    fr,
+    st
+  );
 }
 
 /// Emit an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer.

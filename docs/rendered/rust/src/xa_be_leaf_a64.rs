@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1383,46 +1383,83 @@ pub fn xa_be_a64_leaf_nz_bcond_p(test_ins: Val, cc: Val, taken_p: Val, cur: Val)
 /// `movz`/`movn` + `movk` chain or an `orr` bitmask with xzr; copy links only), never a zero test. W2: every path must
 /// reach a zero or ordered nonzero test whose nonzero edge leads to the division (`cbz`/`cbnz`, `tbz`/`tbnz` bit 63,
 /// or reaching `cmp-i`/`cmn-i`/`cmp-r xzr`/`ccmp-i` chain + `bcond`, with straight-line copy alias), never a constant.
-/// True when AArch64 instruction ins writes private frame slot `[x29 + off]` (under optional SP-relative frame size
-/// `ra-s`) or an unknown x29/sp store.
-pub fn xa_be_a64_leaf_slot_written_s_p(ins: Val, off: Val, ra_s: Val) -> Val {
-    let op = head(ins);
-    if al_truthy(&(xa_be_x64_leaf_in_p(
-            op,
-            vec![
-                sym("stur-x"),
-                sym("stur-w"),
-                sym("stur-h"),
-                sym("stur-b"),
-                sym("stur-d"),
-                sym("stur-s"),
-                sym("str-x"),
-                sym("str-w"),
-                sym("str-h"),
-                sym("str-b"),
-                sym("str-d"),
-                sym("str-s"),
-                sym("stp-off")
-            ]
-        ))) {
-        (if al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("stur-x"), sym("stur-d")]))) { (
-            (nth(2, ins) == 29) &&
-            (
-                numberp(nth(3, ins)) &&
-                ((nth(3, ins) < al_wrap((off + 8))) && (off < al_wrap((nth(3, ins) + 8))))
-            )
-        ) } else { (if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("str-x"), sym("str-d")]))) &&
-            (nth(2, ins) == 31) &&
-            (ra_s > 256)) { if (!(numberp(nth(3, ins)))) {
-            true
-        } else {
-            {
-                let so = al_wrap((nth(3, ins) - ra_s));
-                ((so < al_wrap((off + 8))) && (off < al_wrap((so + 8))))
-            }
-        } } else { true }) })
+/// Negative x29 offset of a private AArch64 8-byte spill load or store (`op-fp` via x29 in `[-256, 0)`, or `op-sp`
+/// via sp in `[0, ra-s)` mapping to `< -256` when `256 < ra-s <= 4080`), else nil.
+pub fn xa_be_a64_leaf_priv_off(ins: Val, op_fp: Val, op_sp: Val, ra_s: Val) -> Val {
+    let op = (if pairp(ins) { head(ins) } else { None });
+    if (al_eq(op, op_fp) &&
+        (xa_list_len(ins) == 4) &&
+        (nth(2, ins) == 29) &&
+        numberp(nth(3, ins)) &&
+        (nth(3, ins) < 0) &&
+        (nth(3, ins) >= -256) &&
+        ((nth(3, ins) & 7) == 0)) {
+        nth(3, ins)
+    } else if (al_eq(op, op_sp) &&
+        (xa_list_len(ins) == 4) &&
+        (nth(2, ins) == 31) &&
+        (ra_s > 256) &&
+        (ra_s <= 4080) &&
+        numberp(nth(3, ins)) &&
+        (nth(3, ins) >= 0) &&
+        (nth(3, ins) < ra_s) &&
+        ((nth(3, ins) & 7) == 0) &&
+        (al_wrap((nth(3, ins) - ra_s)) < -256)) {
+        al_wrap((nth(3, ins) - ra_s))
     } else {
         None
+    }
+}
+
+/// True when AArch64 MIR opcode `op` is a known pure register/control/load instruction that never writes memory.
+// local
+fn xa_be_a64_leaf_non_store_op_p(op: Val) -> Val {
+    if symbolp(op) {
+        {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("lbl") || __xar_case_k == sym("nop") || __xar_case_k == sym("ret") || __xar_case_k == sym("b") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("movk") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("frintm-d") || __xar_case_k == sym("frintp-d") || __xar_case_k == sym("frintz-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("fmov-di") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldp-off") {
+                true
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// True when AArch64 instruction `ins` may write private frame slot `[x29 + off]` (under optional SP-relative frame
+/// size `ra-s`); strictly fail-closed on any store or unknown opcode not proven disjoint.
+pub fn xa_be_a64_leaf_slot_written_s_p(ins: Val, off: Val, ra_s: Val) -> Val {
+    if (!pairp(ins)) {
+        true
+    } else {
+        let op = head(ins);
+        if al_truthy(&(xa_be_a64_leaf_non_store_op_p(op))) {
+            None
+        } else if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("stur-x"), sym("stur-d")]))) &&
+            (xa_list_len(ins) == 4) &&
+            (nth(2, ins) == 29)) {
+            (
+                (!(numberp(nth(3, ins)))) ||
+                ((nth(3, ins) < al_wrap((off + 8))) && (off < al_wrap((nth(3, ins) + 8))))
+            )
+        } else if (al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("str-x"), sym("str-d")]))) &&
+            (xa_list_len(ins) == 4) &&
+            (nth(2, ins) == 31) &&
+            (ra_s > 256) &&
+            (ra_s <= 4080)) {
+            if (!(numberp(nth(3, ins)))) {
+                true
+            } else {
+                {
+                    let so = al_wrap((nth(3, ins) - ra_s));
+                    ((so < al_wrap((off + 8))) && (off < al_wrap((so + 8))))
+                }
+            }
+        } else {
+            true
+        }
     }
 }
 
@@ -1431,6 +1468,7 @@ pub fn xa_be_a64_leaf_slot_written_p(ins: Val, off: Val) -> Val {
     xa_be_a64_leaf_slot_written_s_p(ins, off, 0)
 }
 
+/// W1/W2 backward divisor walk on the swept AArch64 MIR stream, following register and private-slot copies.
 pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val, w: Val, zin: Val, ra_s: Val, seen: Val, fuel: Val) -> Val {
     if ((p < 0) || (fuel <= 0)) {
         None
@@ -1450,12 +1488,7 @@ pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val,
             }
         } else if (cur < 0) {
             if (al_truthy(&(xa_be_a64_leaf_gpr_p(nth(1, ins)))) &&
-                ((al_eq(op, sym("stur-x")) && (nth(2, ins) == 29) && (nth(3, ins) == cur)) ||
-                    (al_eq(op, sym("str-x")) &&
-                        (nth(2, ins) == 31) &&
-                        (ra_s > 256) &&
-                        numberp(nth(3, ins)) &&
-                        (al_wrap((nth(3, ins) - ra_s)) == cur)))) {
+                (xa_be_a64_leaf_priv_off(ins, sym("stur-x"), sym("str-x"), ra_s) == cur)) {
                 xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(1, ins), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
             } else if al_truthy(&(xa_be_a64_leaf_slot_written_s_p(ins, cur, ra_s))) {
                 None
@@ -1481,14 +1514,8 @@ pub fn xa_be_a64_leaf_wwalk(code: Val, preds: Val, p: Val, cur: Val, sar_p: Val,
             xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), cur, sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
         } else if (al_eq(op, sym("mov-rr")) && al_truthy(&(xa_be_a64_leaf_gpr_p(nth(2, ins))))) {
             xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(2, ins), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
-        } else if (al_eq(op, sym("ldur-x")) && (nth(2, ins) == 29) && numberp(nth(3, ins)) && (nth(3, ins) < 0)) {
-            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), nth(3, ins), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
-        } else if (al_eq(op, sym("ldr-x")) &&
-            (nth(2, ins) == 31) &&
-            (ra_s > 256) &&
-            numberp(nth(3, ins)) &&
-            (al_wrap((nth(3, ins) - ra_s)) < 0)) {
-            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), al_wrap((nth(3, ins) - ra_s)), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
+        } else if (!((xa_be_a64_leaf_priv_off(ins, sym("ldur-x"), sym("ldr-x"), ra_s)).is_none())) {
+            xa_be_a64_leaf_wwalk(code, preds, al_wrap((p - 1)), xa_be_a64_leaf_priv_off(ins, sym("ldur-x"), sym("ldr-x"), ra_s), sar_p, w, zin, ra_s, seen, al_wrap((fuel - 1)))
         } else if (al_eq(op, sym("sbfm")) &&
             (nth(3, ins) == 3) &&
             (nth(4, ins) == 63) &&
@@ -1683,17 +1710,78 @@ pub fn xa_be_a64_leaf_zdef(code: Val, preds: Val, p: Val, ins: Val, op: Val, r: 
     }
 }
 
+/// True when AArch64 instruction ins may write bound operand location loc (`(gpr . r)` or `(mem . off)`).
+pub fn xa_be_a64_leaf_loc_written_p(ins: Val, loc: Val, ra_s: Val) -> Val {
+    if al_eq(head(loc), sym("gpr")) {
+        xa_be_a64_leaf_writes_p(ins, tail(loc))
+    } else {
+        xa_be_a64_leaf_slot_written_s_p(ins, tail(loc), ra_s)
+    }
+}
+
+/// True when ins copies chain location cur into bound location loc (register move, private spill, or private reload).
+pub fn xa_be_a64_leaf_copy_into_loc_p(ins: Val, cur: Val, loc: Val, ra_s: Val) -> Val {
+    if pairp(ins) {
+        (if (al_eq(head(loc), sym("gpr")) && al_eq(head(cur), sym("gpr"))) { (ins == vec![sym("mov-rr"), tail(loc), tail(cur)]) } else { (if (al_eq(head(loc), sym("mem")) && al_eq(head(cur), sym("gpr"))) { (
+            (nth(1, ins) == tail(cur)) &&
+            (xa_be_a64_leaf_priv_off(ins, sym("stur-x"), sym("str-x"), ra_s) == tail(loc))
+        ) } else { (if (al_eq(head(loc), sym("gpr")) && al_eq(head(cur), sym("mem"))) { (
+            (nth(1, ins) == tail(loc)) &&
+            (xa_be_a64_leaf_priv_off(ins, sym("ldur-x"), sym("ldr-x"), ra_s) == tail(cur))
+        ) } else { None }) }) })
+    } else {
+        None
+    }
+}
+
+/// Chain location just before AArch64 ins for cur (`(gpr . r)` or `(mem . off)`): cur if untouched, the copy/spill/reload
+/// source, `'done` for an exact `(imm . u)` materialization, else `'fail`.
+pub fn xa_be_a64_leaf_chain_src(code: Val, p: Val, ins: Val, cur: Val, loc: Val, ra_s: Val) -> Val {
+    let op = (if pairp(ins) { head(ins) } else { None });
+    if al_eq(head(cur), sym("gpr")) {
+        let r = tail(cur);
+        if (!(al_truthy(&(xa_be_a64_leaf_writes_p(ins, r))))) {
+            cur
+        } else if (!(nth(1, ins) == r)) {
+            sym("fail")
+        } else if (al_eq(op, sym("mov-rr")) && al_truthy(&(xa_be_a64_leaf_gpr_p(nth(2, ins))))) {
+            cons(sym("gpr"), nth(2, ins))
+        } else if (!((xa_be_a64_leaf_priv_off(ins, sym("ldur-x"), sym("ldr-x"), ra_s)).is_none())) {
+            cons(sym("mem"), xa_be_a64_leaf_priv_off(ins, sym("ldur-x"), sym("ldr-x"), ra_s))
+        } else if (al_eq(head(loc), sym("imm")) &&
+            al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("movz"), sym("movn"), sym("movk"), sym("orr-bm"), sym("orr-bm0")])))) {
+            let v = xa_be_a64_leaf_imm_word(code, p, r, None);
+            if (numberp(v) && (v == tail(loc))) {
+                sym("done")
+            } else {
+                sym("fail")
+            }
+        } else {
+            sym("fail")
+        }
+    } else if (al_truthy(&(xa_be_a64_leaf_gpr_p(nth(1, ins)))) &&
+        (xa_be_a64_leaf_priv_off(ins, sym("stur-x"), sym("str-x"), ra_s) == tail(cur))) {
+        cons(sym("gpr"), nth(1, ins))
+    } else if al_truthy(&(xa_be_a64_leaf_slot_written_s_p(ins, tail(cur), ra_s))) {
+        sym("fail")
+    } else {
+        cur
+    }
+}
+
 /// Operand binding (Section 3.4 (a); Sol R2-H1): true when register r holds, just after index p on EVERY path, the value
-/// of the AIR operand location loc recorded in the division's identity tag: `(imm . u)` a materialization of the exact
-/// word u reached through `mov-rr` copies; `(gpr . g)` a `mov-rr` copy chain that reads g, or copies its value into g, at a
-/// point after which g is never rewritten on the way to the division. Any other write of the chain, a revisited label, or
-/// the entry fails.
-pub fn xa_be_a64_leaf_bind_p(code: Val, preds: Val, p: Val, r: Val, loc: Val) -> Val {
+/// of the AIR operand location loc recorded in the division's identity tag (`(imm . u)`, `(gpr . g)`, or private
+/// `(mem . off)` reached through `mov-rr`, `ldur-x`/`stur-x`, and SP-relative `ldr-x`/`str-x` under frame size `ra-s`).
+pub fn xa_be_a64_leaf_bind_s_p(code: Val, preds: Val, p: Val, r: Val, loc: Val, ra_s: Val) -> Val {
     if pairp(loc) {
-        if al_truthy(&(xa_be_x64_leaf_in_p(head(loc), vec![sym("imm"), sym("gpr")]))) {
+        if al_truthy(&(xa_be_x64_leaf_in_p(head(loc), vec![sym("imm"), sym("gpr"), sym("mem")]))) {
             if numberp(tail(loc)) {
-                if al_truthy(&(xa_be_a64_leaf_gpr_p(r))) {
-                    xa_be_a64_leaf_bwalk(code, preds, p, r, loc, None, HashMap::new(), 512)
+                if ((!(al_eq(head(loc), sym("mem")))) || (tail(loc) < 0)) {
+                    if al_truthy(&(xa_be_a64_leaf_gpr_p(r))) {
+                        xa_be_a64_leaf_bwalk(code, preds, p, cons(sym("gpr"), r), loc, ra_s, None, HashMap::new(), 512)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1708,8 +1796,14 @@ pub fn xa_be_a64_leaf_bind_p(code: Val, preds: Val, p: Val, r: Val, loc: Val) ->
     }
 }
 
-pub fn xa_be_a64_leaf_bwalk(code: Val, preds: Val, p: Val, cur: Val, loc: Val, dirty: Val, seen: Val, fuel: Val) -> Val {
-    if (al_eq(head(loc), sym("gpr")) && (cur == tail(loc)) && (!al_truthy(&(dirty)))) {
+/// Backward-compatible 5-argument wrapper for `xa-be-a64-leaf-bind-s-p`.
+pub fn xa_be_a64_leaf_bind_p(code: Val, preds: Val, p: Val, r: Val, loc: Val) -> Val {
+    xa_be_a64_leaf_bind_s_p(code, preds, p, r, loc, 0)
+}
+
+/// Backward CFG walk verifying that chain location cur holds bound location loc without intervening clobber.
+pub fn xa_be_a64_leaf_bwalk(code: Val, preds: Val, p: Val, cur: Val, loc: Val, ra_s: Val, dirty: Val, seen: Val, fuel: Val) -> Val {
+    if ((cur == loc) && (!al_truthy(&(dirty)))) {
         true
     } else if ((p < 0) || (fuel <= 0)) {
         None
@@ -1722,40 +1816,42 @@ pub fn xa_be_a64_leaf_bwalk(code: Val, preds: Val, p: Val, cur: Val, loc: Val, d
             if (seen.contains_key(l) || (p == 0) || ((!preds.contains_key(l)) && (fp < 0))) {
                 None
             } else {
-                xa_be_a64_leaf_bpreds(code, preds, (if preds.contains_key(l) { preds.get(l) } else { None }), fp, cur, loc, dirty, map_put(seen, l, true), al_wrap((fuel - 1)))
+                xa_be_a64_leaf_bpreds(code, preds, (if preds.contains_key(l) { preds.get(l) } else { None }), fp, cur, loc, ra_s, dirty, map_put(seen, l, true), al_wrap((fuel - 1)))
             }
-        } else if ((!al_truthy(&(dirty))) &&
-            al_eq(head(loc), sym("gpr")) &&
-            (ins == vec![sym("mov-rr"), tail(loc), cur])) {
-            true
-        } else if (!(al_truthy(&(xa_be_a64_leaf_writes_p(ins, cur))))) {
-            xa_be_a64_leaf_bwalk(code, preds, al_wrap((p - 1)), cur, loc, if al_truthy(&(dirty)) {
-                dirty
-            } else {
-                (if al_eq(head(loc), sym("gpr")) { xa_be_a64_leaf_writes_p(ins, tail(loc)) } else { None })
-            }, seen, al_wrap((fuel - 1)))
-        } else if (al_eq(op, sym("mov-rr")) && al_truthy(&(xa_be_a64_leaf_gpr_p(nth(2, ins))))) {
-            xa_be_a64_leaf_bwalk(code, preds, al_wrap((p - 1)), nth(2, ins), loc, dirty, seen, al_wrap((fuel - 1)))
-        } else if (al_eq(head(loc), sym("imm")) &&
-            al_truthy(&(xa_be_x64_leaf_in_p(op, vec![sym("movz"), sym("movn"), sym("movk"), sym("orr-bm"), sym("orr-bm0")])))) {
-            let v = xa_be_a64_leaf_imm_word(code, p, cur, None);
-            (numberp(v) && (v == tail(loc)))
         } else {
-            None
+            let c1 = xa_be_a64_leaf_chain_src(code, p, ins, cur, loc, ra_s);
+            if ((!al_truthy(&(dirty))) && al_truthy(&(xa_be_a64_leaf_copy_into_loc_p(ins, cur, loc, ra_s)))) {
+                true
+            } else if al_eq(c1, sym("done")) {
+                true
+            } else if al_eq(c1, sym("fail")) {
+                None
+            } else {
+                xa_be_a64_leaf_bwalk(code, preds, al_wrap((p - 1)), c1, loc, ra_s, if al_truthy(&(dirty)) {
+                    dirty
+                } else {
+                    if (!(al_eq(head(loc), sym("imm")))) {
+                        xa_be_a64_leaf_loc_written_p(ins, loc, ra_s)
+                    } else {
+                        None
+                    }
+                }, seen, al_wrap((fuel - 1)))
+            }
         }
     }
 }
 
-pub fn xa_be_a64_leaf_bpreds(code: Val, preds: Val, js: Val, fp: Val, cur: Val, loc: Val, dirty: Val, seen: Val, fuel: Val) -> Val {
+/// Continue operand-binding walk across all branch predecessors and fallthrough predecessor of a label.
+pub fn xa_be_a64_leaf_bpreds(code: Val, preds: Val, js: Val, fp: Val, cur: Val, loc: Val, ra_s: Val, dirty: Val, seen: Val, fuel: Val) -> Val {
     if js.is_none() {
         if (fp < 0) {
             true
         } else {
-            xa_be_a64_leaf_bwalk(code, preds, fp, cur, loc, dirty, seen, fuel)
+            xa_be_a64_leaf_bwalk(code, preds, fp, cur, loc, ra_s, dirty, seen, fuel)
         }
     } else {
-        if al_truthy(&(xa_be_a64_leaf_bwalk(code, preds, head(js), cur, loc, dirty, seen, fuel))) {
-            xa_be_a64_leaf_bpreds(code, preds, tail(js), fp, cur, loc, dirty, seen, fuel)
+        if al_truthy(&(xa_be_a64_leaf_bwalk(code, preds, head(js), cur, loc, ra_s, dirty, seen, fuel))) {
+            xa_be_a64_leaf_bpreds(code, preds, tail(js), fp, cur, loc, ra_s, dirty, seen, fuel)
         } else {
             None
         }
@@ -1794,8 +1890,8 @@ pub fn xa_be_a64_leaf_div_scan(code: Val, preds: Val, i: Val, wits: Val, zin: Va
             if al_truthy(&(w)) {
                 if al_truthy(&(xa_be_a64_leaf_gpr_p(nth(2, ins)))) {
                     if al_truthy(&(xa_be_a64_leaf_gpr_p(nth(3, ins)))) {
-                        if al_truthy(&(xa_be_a64_leaf_bind_p(code, preds, al_wrap((i - 1)), nth(2, ins), nth(2, tag)))) {
-                            if al_truthy(&(xa_be_a64_leaf_bind_p(code, preds, al_wrap((i - 1)), nth(3, ins), nth(3, tag)))) {
+                        if al_truthy(&(xa_be_a64_leaf_bind_s_p(code, preds, al_wrap((i - 1)), nth(2, ins), nth(2, tag), ra_s))) {
+                            if al_truthy(&(xa_be_a64_leaf_bind_s_p(code, preds, al_wrap((i - 1)), nth(3, ins), nth(3, tag), ra_s))) {
                                 if al_truthy(&(xa_be_a64_leaf_wwalk(code, preds, al_wrap((i - 1)), nth(3, ins), None, w, zin, ra_s, HashMap::new(), 512))) {
                                     xa_be_a64_leaf_div_scan(code, preds, al_wrap((i + 1)), wits, zin, ra_s, map_put(done, nm, true))
                                 } else {
@@ -2621,7 +2717,7 @@ pub fn xa_be_a64_leaf_u_assemble(c_sym: Val, ps: Val, r: Val, tags: Val, stk_cls
             None
         }
     } else {
-        if (!(al_truthy(&(raw_p)) && (n > 256))) {
+        if (!(al_truthy(&(raw_p)) && ((n > 256) || (ra_s > 256)))) {
             true
         } else {
             xa_be_leaf_prefix_ok_ex3_p(

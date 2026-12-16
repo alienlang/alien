@@ -580,7 +580,27 @@ function xaBeA64LeafPreInsExP(ins, frameLo, frameHi) {
         () => al_or(
           (
             (al_eq(head(ins), sym("ldur-x")) || al_eq(head(ins), sym("stur-x")))
-              ? (al_equal(nth(2n, ins), 29n) ? xaBeLeafPrivSlotP(nth(3n, ins), frameLo, frameHi) : null)
+              ? (
+                al_equal(nth(2n, ins), 29n)
+                  ? (
+                    numberp(nth(3n, ins))
+                      ? (
+                        (nth(3n, ins) >= -256n)
+                          ? (
+                            al_truthy(xaBeLeafPrivSlotP(nth(3n, ins), frameLo, frameHi))
+                              ? (
+                                al_eq(head(ins), sym("ldur-x"))
+                                  ? al_bool((!(al_truthy(xaBeLeafA64FpSpP(nth(1n, ins))))))
+                                  : al_bool((!(al_truthy(xaBeLeafA64FpP(nth(1n, ins))))))
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
               : null
           ),
           () => (
@@ -1869,8 +1889,8 @@ function xaBeLeafX64StkAt(code, i, stkDesc, flo, fhi, win64P, tails) {
       al_truthy(xaBeLeafPrivSlotP(tail(rm), flo, fhi)) &&
       (((op === 2n) && (!(al_truthy(xaBeLeafX64FpSpP(nth(1n, ins)))))) ||
         ((op === 3n) && (!(al_truthy(xaBeLeafX64FpSpP(nth(3n, ins)))))) ||
-        (op === 95n) ||
-        (op === 96n) ||
+        ((op === 95n) && al_truthy(xaBeLeafStkFprOkP(nth(1n, ins), "x86-64", win64P))) ||
+        ((op === 96n) && al_truthy(xaBeLeafStkFprOkP(nth(3n, ins), "x86-64", win64P))) ||
         (op === 142n)))) {
       return 0n;
     } else {
@@ -1990,11 +2010,12 @@ function xaBeLeafA64StkAt(code, i, stkDesc, flo, fhi, lbls, bail) {
   } else if (((!numberp(tail(rm))) || (tail(rm) < 0n))) {
     const op = head(ins);
     if ((numberp(tail(rm)) &&
+      (tail(rm) >= -256n) &&
       al_truthy(xaBeLeafPrivSlotP(tail(rm), flo, fhi)) &&
       ((al_eq(op, sym("ldur-x")) && (!(al_truthy(xaBeLeafA64FpSpP(nth(1n, ins)))))) ||
         (al_eq(op, sym("stur-x")) && (!(al_truthy(xaBeLeafA64FpP(nth(1n, ins)))))) ||
-        al_eq(op, sym("ldur-d")) ||
-        al_eq(op, sym("stur-d"))))) {
+        (al_truthy(xaBeX64LeafInP(op, [sym("ldur-d"), sym("stur-d")])) &&
+          al_truthy(xaBeLeafStkFprOkP(nth(1n, ins), "aarch64", null)))))) {
       return 0n;
     } else {
       return sym("bad");
@@ -2475,8 +2496,16 @@ function xaBeLeafEntryFprCopyP(ins, isa, win64P, flo, fhi) {
                       ? (
                         al_equal(nth(2n, ins), 29n)
                           ? (
-                            al_truthy(xaBeLeafPrivSlotP(nth(3n, ins), flo, fhi))
-                              ? xaBeLeafStkFprOkP(nth(1n, ins), isa, null)
+                            numberp(nth(3n, ins))
+                              ? (
+                                (nth(3n, ins) >= -256n)
+                                  ? (
+                                    al_truthy(xaBeLeafPrivSlotP(nth(3n, ins), flo, fhi))
+                                      ? xaBeLeafStkFprOkP(nth(1n, ins), isa, null)
+                                      : null
+                                  )
+                                  : null
+                              )
                               : null
                           )
                           : null

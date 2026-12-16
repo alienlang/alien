@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1918,48 +1918,239 @@ export function xaBeA64LeafNzBcondP(testIns: unknown, cc: unknown, takenP: unkno
  * `movz`/`movn` + `movk` chain or an `orr` bitmask with xzr; copy links only), never a zero test. W2: every path must
  * reach a zero or ordered nonzero test whose nonzero edge leads to the division (`cbz`/`cbnz`, `tbz`/`tbnz` bit 63,
  * or reaching `cmp-i`/`cmn-i`/`cmp-r xzr`/`ccmp-i` chain + `bcond`, with straight-line copy alias), never a constant.
- * True when AArch64 instruction ins writes private frame slot `[x29 + off]` (under optional SP-relative frame size
- * `ra-s`) or an unknown x29/sp store.
+ * Negative x29 offset of a private AArch64 8-byte spill load or store (`op-fp` via x29 in `[-256, 0)`, or `op-sp`
+ * via sp in `[0, ra-s)` mapping to `< -256` when `256 < ra-s <= 4080`), else nil.
+ */
+export function xaBeA64LeafPrivOff(ins: unknown, opFp: unknown, opSp: unknown, raS: unknown): unknown {
+  const op = (pairp(ins) ? head(ins) : null);
+  if ((al_eq(op, opFp) &&
+    (xaListLen(ins) === 4n) &&
+    al_equal(nth(2n, ins), 29n) &&
+    numberp(nth(3n, ins)) &&
+    (nth(3n, ins) < 0n) &&
+    (nth(3n, ins) >= -256n) &&
+    ((nth(3n, ins) & 7n) === 0n))) {
+    return nth(3n, ins);
+  } else if ((al_eq(op, opSp) &&
+    (xaListLen(ins) === 4n) &&
+    al_equal(nth(2n, ins), 31n) &&
+    (raS > 256n) &&
+    (raS <= 4080n) &&
+    numberp(nth(3n, ins)) &&
+    (nth(3n, ins) >= 0n) &&
+    (nth(3n, ins) < raS) &&
+    ((nth(3n, ins) & 7n) === 0n) &&
+    (al_wrap((nth(3n, ins) - raS)) < -256n))) {
+    return al_wrap((nth(3n, ins) - raS));
+  } else {
+    return null;
+  }
+}
+
+/** True when AArch64 MIR opcode `op` is a known pure register/control/load instruction that never writes memory. */
+// local
+function xaBeA64LeafNonStoreOpP(op: unknown): unknown {
+  return (
+    symbolp(op)
+      ? (() => {
+        switch (op) {
+          case sym("lbl"):
+          case sym("nop"):
+          case sym("ret"):
+          case sym("b"):
+          case sym("bcond"):
+          case sym("bcond-far"):
+          case sym("cbz"):
+          case sym("cbnz"):
+          case sym("cbz-far"):
+          case sym("cbnz-far"):
+          case sym("tbz"):
+          case sym("tbnz"):
+          case sym("tbz-far"):
+          case sym("tbnz-far"):
+          case sym("movz"):
+          case sym("movn"):
+          case sym("movk"):
+          case sym("mov-rr"):
+          case sym("neg-r"):
+          case sym("mvn-r"):
+          case sym("clz"):
+          case sym("rbit"):
+          case sym("rev"):
+          case sym("rev32"):
+          case sym("add-i"):
+          case sym("sub-i"):
+          case sym("add-i12"):
+          case sym("sub-i12"):
+          case sym("ror-i32"):
+          case sym("ror-i64"):
+          case sym("ubfm"):
+          case sym("sbfm"):
+          case sym("and-bm"):
+          case sym("orr-bm"):
+          case sym("eor-bm"):
+          case sym("and-bm0"):
+          case sym("orr-bm0"):
+          case sym("eor-bm0"):
+          case sym("add-r"):
+          case sym("sub-r"):
+          case sym("and-r"):
+          case sym("bic-r"):
+          case sym("orr-r"):
+          case sym("orn-r"):
+          case sym("eor-r"):
+          case sym("mul"):
+          case sym("smulh"):
+          case sym("umulh"):
+          case sym("lslv"):
+          case sym("lsrv"):
+          case sym("asrv"):
+          case sym("rorv"):
+          case sym("rorv32"):
+          case sym("sdiv"):
+          case sym("udiv"):
+          case sym("madd"):
+          case sym("msub"):
+          case sym("add-r-lsl"):
+          case sym("add-r-lsr"):
+          case sym("add-r-asr"):
+          case sym("sub-r-lsl"):
+          case sym("sub-r-lsr"):
+          case sym("sub-r-asr"):
+          case sym("and-r-lsl"):
+          case sym("and-r-lsr"):
+          case sym("and-r-asr"):
+          case sym("orr-r-lsl"):
+          case sym("orr-r-lsr"):
+          case sym("orr-r-asr"):
+          case sym("eor-r-lsl"):
+          case sym("eor-r-lsr"):
+          case sym("eor-r-asr"):
+          case sym("adds-r"):
+          case sym("subs-r"):
+          case sym("adds-i"):
+          case sym("subs-i"):
+          case sym("adds-i12"):
+          case sym("subs-i12"):
+          case sym("cmp-i"):
+          case sym("cmn-i"):
+          case sym("cmp-i12"):
+          case sym("cmn-i12"):
+          case sym("tst-bm"):
+          case sym("tst-bm0"):
+          case sym("cmp-r"):
+          case sym("cmp-r-asr63"):
+          case sym("tst-r"):
+          case sym("cmp-r-lsl"):
+          case sym("cmp-r-lsr"):
+          case sym("cmp-r-asr"):
+          case sym("tst-r-lsl"):
+          case sym("tst-r-lsr"):
+          case sym("tst-r-asr"):
+          case sym("ccmp-i"):
+          case sym("csel"):
+          case sym("csinc"):
+          case sym("csinv"):
+          case sym("csneg"):
+          case sym("cset"):
+          case sym("adr-ldr-x"):
+          case sym("adr-lbl-add"):
+          case sym("fadd-d"):
+          case sym("fsub-d"):
+          case sym("fmul-d"):
+          case sym("fdiv-d"):
+          case sym("fsqrt-d"):
+          case sym("frintm-d"):
+          case sym("frintp-d"):
+          case sym("frintz-d"):
+          case sym("fmov-dd"):
+          case sym("fcvt-ds"):
+          case sym("fcvt-sd"):
+          case sym("fmadd-d"):
+          case sym("fmsub-d"):
+          case sym("fmov-dx"):
+          case sym("scvtf-dx"):
+          case sym("fmov-xd"):
+          case sym("v-movi0"):
+          case sym("fmov-di"):
+          case sym("fcmp-d"):
+          case sym("fcsel-d"):
+          case sym("ldr-x"):
+          case sym("ldr-w"):
+          case sym("ldrsw-x"):
+          case sym("ldr-h"):
+          case sym("ldrsh-x"):
+          case sym("ldr-b"):
+          case sym("ldrsb-x"):
+          case sym("ldur-x"):
+          case sym("ldur-w"):
+          case sym("ldursw-x"):
+          case sym("ldur-h"):
+          case sym("ldursh-x"):
+          case sym("ldur-b"):
+          case sym("ldursb-x"):
+          case sym("ldr-d"):
+          case sym("ldr-s"):
+          case sym("ldur-d"):
+          case sym("ldur-s"):
+          case sym("ldr-rx"):
+          case sym("ldr-rw"):
+          case sym("ldr-rh"):
+          case sym("ldr-rb"):
+          case sym("ldrsw-rx"):
+          case sym("ldrsh-rx"):
+          case sym("ldrsb-rx"):
+          case sym("ldr-rd"):
+          case sym("ldr-rs"):
+          case sym("ldp-off"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()
+      : null
+  );
+}
+
+/**
+ * True when AArch64 instruction `ins` may write private frame slot `[x29 + off]` (under optional SP-relative frame
+ * size `ra-s`); strictly fail-closed on any store or unknown opcode not proven disjoint.
  */
 export function xaBeA64LeafSlotWrittenSP(ins: unknown, off: unknown, raS: unknown): unknown {
-  const op = head(ins);
-  return (
-    al_truthy(xaBeX64LeafInP(
-      op,
-      [
-        sym("stur-x"),
-        sym("stur-w"),
-        sym("stur-h"),
-        sym("stur-b"),
-        sym("stur-d"),
-        sym("stur-s"),
-        sym("str-x"),
-        sym("str-w"),
-        sym("str-h"),
-        sym("str-b"),
-        sym("str-d"),
-        sym("str-s"),
-        sym("stp-off")
-      ]
-    ))
-      ? (al_truthy(xaBeX64LeafInP(op, [sym("stur-x"), sym("stur-d")])) ? (
-        al_equal(nth(2n, ins), 29n) &&
-        (
-          numberp(nth(3n, ins)) &&
-          (al_bool((nth(3n, ins) < al_wrap((off + 8n)))) && al_bool((off < al_wrap((nth(3n, ins) + 8n)))))
-        )
-      ) : ((al_truthy(xaBeX64LeafInP(op, [sym("str-x"), sym("str-d")])) &&
-        al_equal(nth(2n, ins), 31n) &&
-        (raS > 256n)) ? (
+  if ((!pairp(ins))) {
+    return true;
+  } else {
+    const op = head(ins);
+    if (al_truthy(xaBeA64LeafNonStoreOpP(op))) {
+      return null;
+    } else if ((al_truthy(xaBeX64LeafInP(op, [sym("stur-x"), sym("stur-d")])) &&
+      (xaListLen(ins) === 4n) &&
+      al_equal(nth(2n, ins), 29n))) {
+      return (
+        al_bool((!(numberp(nth(3n, ins))))) ||
+        (al_bool((nth(3n, ins) < al_wrap((off + 8n)))) && al_bool((off < al_wrap((nth(3n, ins) + 8n)))))
+      );
+    } else if ((al_truthy(xaBeX64LeafInP(op, [sym("str-x"), sym("str-d")])) &&
+      (xaListLen(ins) === 4n) &&
+      al_equal(nth(2n, ins), 31n) &&
+      (raS > 256n) &&
+      (raS <= 4080n))) {
+      return (
         (!(numberp(nth(3n, ins))))
           ? true
           : (() => {
             const so = al_wrap((nth(3n, ins) - raS));
             return (al_bool((so < al_wrap((off + 8n)))) && al_bool((off < al_wrap((so + 8n)))));
           })()
-      ) : true))
-      : null
-  );
+      );
+    } else {
+      return true;
+    }
+  }
 }
 
 /** Backward-compatible 2-argument wrapper for `xa-be-a64-leaf-slot-written-s-p`. */
@@ -1967,6 +2158,7 @@ export function xaBeA64LeafSlotWrittenP(ins: unknown, off: unknown): unknown {
   return xaBeA64LeafSlotWrittenSP(ins, off, 0n);
 }
 
+/** W1/W2 backward divisor walk on the swept AArch64 MIR stream, following register and private-slot copies. */
 export function xaBeA64LeafWwalk(code: unknown, preds: unknown, p: unknown, cur: unknown, sarP: unknown, w: unknown, zin: unknown, raS: unknown, seen: unknown, fuel: unknown): unknown {
   if (((p < 0n) || (fuel <= 0n))) {
     return null;
@@ -1986,12 +2178,7 @@ export function xaBeA64LeafWwalk(code: unknown, preds: unknown, p: unknown, cur:
       }
     } else if ((cur < 0n)) {
       if ((al_truthy(xaBeA64LeafGprP(nth(1n, ins))) &&
-        ((al_eq(op, sym("stur-x")) && al_equal(nth(2n, ins), 29n) && al_equal(nth(3n, ins), cur)) ||
-          (al_eq(op, sym("str-x")) &&
-            al_equal(nth(2n, ins), 31n) &&
-            (raS > 256n) &&
-            numberp(nth(3n, ins)) &&
-            al_equal(al_wrap((nth(3n, ins) - raS)), cur))))) {
+        al_equal(xaBeA64LeafPrivOff(ins, sym("stur-x"), sym("str-x"), raS), cur))) {
         return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(1n, ins), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
       } else if (al_truthy(xaBeA64LeafSlotWrittenSP(ins, cur, raS))) {
         return null;
@@ -2017,17 +2204,8 @@ export function xaBeA64LeafWwalk(code: unknown, preds: unknown, p: unknown, cur:
       return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), cur, sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
     } else if ((al_eq(op, sym("mov-rr")) && al_truthy(xaBeA64LeafGprP(nth(2n, ins))))) {
       return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(2n, ins), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
-    } else if ((al_eq(op, sym("ldur-x")) &&
-      al_equal(nth(2n, ins), 29n) &&
-      numberp(nth(3n, ins)) &&
-      (nth(3n, ins) < 0n))) {
-      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), nth(3n, ins), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
-    } else if ((al_eq(op, sym("ldr-x")) &&
-      al_equal(nth(2n, ins), 31n) &&
-      (raS > 256n) &&
-      numberp(nth(3n, ins)) &&
-      (al_wrap((nth(3n, ins) - raS)) < 0n))) {
-      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), al_wrap((nth(3n, ins) - raS)), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
+    } else if ((!(xaBeA64LeafPrivOff(ins, sym("ldur-x"), sym("ldr-x"), raS) === null))) {
+      return xaBeA64LeafWwalk(code, preds, al_wrap((p - 1n)), xaBeA64LeafPrivOff(ins, sym("ldur-x"), sym("ldr-x"), raS), sarP, w, zin, raS, seen, al_wrap((fuel - 1n)));
     } else if ((al_eq(op, sym("sbfm")) &&
       al_equal(nth(3n, ins), 3n) &&
       al_equal(nth(4n, ins), 63n) &&
@@ -2217,23 +2395,86 @@ export function xaBeA64LeafZdef(code: unknown, preds: unknown, p: unknown, ins: 
   }
 }
 
+/** True when AArch64 instruction ins may write bound operand location loc (`(gpr . r)` or `(mem . off)`). */
+export function xaBeA64LeafLocWrittenP(ins: unknown, loc: unknown, raS: unknown): unknown {
+  if (al_eq(head(loc), sym("gpr"))) {
+    return xaBeA64LeafWritesP(ins, tail(loc));
+  } else {
+    return xaBeA64LeafSlotWrittenSP(ins, tail(loc), raS);
+  }
+}
+
+/** True when ins copies chain location cur into bound location loc (register move, private spill, or private reload). */
+export function xaBeA64LeafCopyIntoLocP(ins: unknown, cur: unknown, loc: unknown, raS: unknown): unknown {
+  return (
+    pairp(ins)
+      ? ((al_eq(head(loc), sym("gpr")) && al_eq(head(cur), sym("gpr"))) ? al_equal(ins, [sym("mov-rr"), tail(loc), tail(cur)]) : ((al_eq(head(loc), sym("mem")) && al_eq(head(cur), sym("gpr"))) ? (
+        al_equal(nth(1n, ins), tail(cur)) &&
+        al_equal(xaBeA64LeafPrivOff(ins, sym("stur-x"), sym("str-x"), raS), tail(loc))
+      ) : ((al_eq(head(loc), sym("gpr")) && al_eq(head(cur), sym("mem"))) ? (
+        al_equal(nth(1n, ins), tail(loc)) &&
+        al_equal(xaBeA64LeafPrivOff(ins, sym("ldur-x"), sym("ldr-x"), raS), tail(cur))
+      ) : null)))
+      : null
+  );
+}
+
+/**
+ * Chain location just before AArch64 ins for cur (`(gpr . r)` or `(mem . off)`): cur if untouched, the copy/spill/reload
+ * source, `'done` for an exact `(imm . u)` materialization, else `'fail`.
+ */
+export function xaBeA64LeafChainSrc(code: unknown, p: unknown, ins: unknown, cur: unknown, loc: unknown, raS: unknown): unknown {
+  const op = (pairp(ins) ? head(ins) : null);
+  if (al_eq(head(cur), sym("gpr"))) {
+    const r = tail(cur);
+    if ((!(al_truthy(xaBeA64LeafWritesP(ins, r))))) {
+      return cur;
+    } else if ((!(al_equal(nth(1n, ins), r)))) {
+      return sym("fail");
+    } else if ((al_eq(op, sym("mov-rr")) && al_truthy(xaBeA64LeafGprP(nth(2n, ins))))) {
+      return cons(sym("gpr"), nth(2n, ins));
+    } else if ((!(xaBeA64LeafPrivOff(ins, sym("ldur-x"), sym("ldr-x"), raS) === null))) {
+      return cons(sym("mem"), xaBeA64LeafPrivOff(ins, sym("ldur-x"), sym("ldr-x"), raS));
+    } else if ((al_eq(head(loc), sym("imm")) &&
+      al_truthy(xaBeX64LeafInP(op, [sym("movz"), sym("movn"), sym("movk"), sym("orr-bm"), sym("orr-bm0")])))) {
+      const v = xaBeA64LeafImmWord(code, p, r, null);
+      if ((numberp(v) && (v === tail(loc)))) {
+        return sym("done");
+      } else {
+        return sym("fail");
+      }
+    } else {
+      return sym("fail");
+    }
+  } else if ((al_truthy(xaBeA64LeafGprP(nth(1n, ins))) &&
+    al_equal(xaBeA64LeafPrivOff(ins, sym("stur-x"), sym("str-x"), raS), tail(cur)))) {
+    return cons(sym("gpr"), nth(1n, ins));
+  } else if (al_truthy(xaBeA64LeafSlotWrittenSP(ins, tail(cur), raS))) {
+    return sym("fail");
+  } else {
+    return cur;
+  }
+}
+
 /**
  * Operand binding (Section 3.4 (a); Sol R2-H1): true when register r holds, just after index p on EVERY path, the value
- * of the AIR operand location loc recorded in the division's identity tag: `(imm . u)` a materialization of the exact
- * word u reached through `mov-rr` copies; `(gpr . g)` a `mov-rr` copy chain that reads g, or copies its value into g, at a
- * point after which g is never rewritten on the way to the division. Any other write of the chain, a revisited label, or
- * the entry fails.
+ * of the AIR operand location loc recorded in the division's identity tag (`(imm . u)`, `(gpr . g)`, or private
+ * `(mem . off)` reached through `mov-rr`, `ldur-x`/`stur-x`, and SP-relative `ldr-x`/`str-x` under frame size `ra-s`).
  */
-export function xaBeA64LeafBindP(code: unknown, preds: unknown, p: unknown, r: unknown, loc: unknown): unknown {
+export function xaBeA64LeafBindSP(code: unknown, preds: unknown, p: unknown, r: unknown, loc: unknown, raS: unknown): unknown {
   return (
     pairp(loc)
       ? (
-        al_truthy(xaBeX64LeafInP(head(loc), [sym("imm"), sym("gpr")]))
+        al_truthy(xaBeX64LeafInP(head(loc), [sym("imm"), sym("gpr"), sym("mem")]))
           ? (
             numberp(tail(loc))
               ? (
-                al_truthy(xaBeA64LeafGprP(r))
-                  ? xaBeA64LeafBwalk(code, preds, p, r, loc, null, new Map(), 512n)
+                ((!(al_eq(head(loc), sym("mem")))) || (tail(loc) < 0n))
+                  ? (
+                    al_truthy(xaBeA64LeafGprP(r))
+                      ? xaBeA64LeafBwalk(code, preds, p, cons(sym("gpr"), r), loc, raS, null, new Map(), 512n)
+                      : null
+                  )
                   : null
               )
               : null
@@ -2244,8 +2485,14 @@ export function xaBeA64LeafBindP(code: unknown, preds: unknown, p: unknown, r: u
   );
 }
 
-export function xaBeA64LeafBwalk(code: unknown, preds: unknown, p: unknown, cur: unknown, loc: unknown, dirty: unknown, seen: unknown, fuel: unknown): unknown {
-  if ((al_eq(head(loc), sym("gpr")) && al_equal(cur, tail(loc)) && (!al_truthy(dirty)))) {
+/** Backward-compatible 5-argument wrapper for `xa-be-a64-leaf-bind-s-p`. */
+export function xaBeA64LeafBindP(code: unknown, preds: unknown, p: unknown, r: unknown, loc: unknown): unknown {
+  return xaBeA64LeafBindSP(code, preds, p, r, loc, 0n);
+}
+
+/** Backward CFG walk verifying that chain location cur holds bound location loc without intervening clobber. */
+export function xaBeA64LeafBwalk(code: unknown, preds: unknown, p: unknown, cur: unknown, loc: unknown, raS: unknown, dirty: unknown, seen: unknown, fuel: unknown): unknown {
+  if ((al_equal(cur, loc) && (!al_truthy(dirty)))) {
     return true;
   } else if (((p < 0n) || (fuel <= 0n))) {
     return null;
@@ -2258,37 +2505,35 @@ export function xaBeA64LeafBwalk(code: unknown, preds: unknown, p: unknown, cur:
       if ((seen.has(l) || (p === 0n) || ((!preds.has(l)) && (fp < 0n)))) {
         return null;
       } else {
-        return xaBeA64LeafBpreds(code, preds, (preds.has(l) ? (preds.get(l) ?? null) : null), fp, cur, loc, dirty, mapPut(seen, l, true), al_wrap((fuel - 1n)));
+        return xaBeA64LeafBpreds(code, preds, (preds.has(l) ? (preds.get(l) ?? null) : null), fp, cur, loc, raS, dirty, mapPut(seen, l, true), al_wrap((fuel - 1n)));
       }
-    } else if (((!al_truthy(dirty)) &&
-      al_eq(head(loc), sym("gpr")) &&
-      al_equal(ins, [sym("mov-rr"), tail(loc), cur]))) {
-      return true;
-    } else if ((!(al_truthy(xaBeA64LeafWritesP(ins, cur))))) {
-      return xaBeA64LeafBwalk(code, preds, al_wrap((p - 1n)), cur, loc, (
-        al_truthy(dirty)
-          ? dirty
-          : (al_eq(head(loc), sym("gpr")) ? xaBeA64LeafWritesP(ins, tail(loc)) : null)
-      ), seen, al_wrap((fuel - 1n)));
-    } else if ((al_eq(op, sym("mov-rr")) && al_truthy(xaBeA64LeafGprP(nth(2n, ins))))) {
-      return xaBeA64LeafBwalk(code, preds, al_wrap((p - 1n)), nth(2n, ins), loc, dirty, seen, al_wrap((fuel - 1n)));
-    } else if ((al_eq(head(loc), sym("imm")) &&
-      al_truthy(xaBeX64LeafInP(op, [sym("movz"), sym("movn"), sym("movk"), sym("orr-bm"), sym("orr-bm0")])))) {
-      const v = xaBeA64LeafImmWord(code, p, cur, null);
-      return (numberp(v) && al_bool((v === tail(loc))));
     } else {
-      return null;
+      const c1 = xaBeA64LeafChainSrc(code, p, ins, cur, loc, raS);
+      if (((!al_truthy(dirty)) && al_truthy(xaBeA64LeafCopyIntoLocP(ins, cur, loc, raS)))) {
+        return true;
+      } else if (al_eq(c1, sym("done"))) {
+        return true;
+      } else if (al_eq(c1, sym("fail"))) {
+        return null;
+      } else {
+        return xaBeA64LeafBwalk(code, preds, al_wrap((p - 1n)), c1, loc, raS, (
+          al_truthy(dirty)
+            ? dirty
+            : ((!(al_eq(head(loc), sym("imm")))) ? xaBeA64LeafLocWrittenP(ins, loc, raS) : null)
+        ), seen, al_wrap((fuel - 1n)));
+      }
     }
   }
 }
 
-export function xaBeA64LeafBpreds(code: unknown, preds: unknown, js: unknown, fp: unknown, cur: unknown, loc: unknown, dirty: unknown, seen: unknown, fuel: unknown): unknown {
+/** Continue operand-binding walk across all branch predecessors and fallthrough predecessor of a label. */
+export function xaBeA64LeafBpreds(code: unknown, preds: unknown, js: unknown, fp: unknown, cur: unknown, loc: unknown, raS: unknown, dirty: unknown, seen: unknown, fuel: unknown): unknown {
   if ((js === null)) {
-    return ((fp < 0n) ? true : xaBeA64LeafBwalk(code, preds, fp, cur, loc, dirty, seen, fuel));
+    return ((fp < 0n) ? true : xaBeA64LeafBwalk(code, preds, fp, cur, loc, raS, dirty, seen, fuel));
   } else {
     return (
-      al_truthy(xaBeA64LeafBwalk(code, preds, head(js), cur, loc, dirty, seen, fuel))
-        ? xaBeA64LeafBpreds(code, preds, tail(js), fp, cur, loc, dirty, seen, fuel)
+      al_truthy(xaBeA64LeafBwalk(code, preds, head(js), cur, loc, raS, dirty, seen, fuel))
+        ? xaBeA64LeafBpreds(code, preds, tail(js), fp, cur, loc, raS, dirty, seen, fuel)
         : null
     );
   }
@@ -2328,9 +2573,9 @@ export function xaBeA64LeafDivScan(code: unknown, preds: unknown, i: unknown, wi
               ? (
                 al_truthy(xaBeA64LeafGprP(nth(3n, ins)))
                   ? (
-                    al_truthy(xaBeA64LeafBindP(code, preds, al_wrap((i - 1n)), nth(2n, ins), nth(2n, tag)))
+                    al_truthy(xaBeA64LeafBindSP(code, preds, al_wrap((i - 1n)), nth(2n, ins), nth(2n, tag), raS))
                       ? (
-                        al_truthy(xaBeA64LeafBindP(code, preds, al_wrap((i - 1n)), nth(3n, ins), nth(3n, tag)))
+                        al_truthy(xaBeA64LeafBindSP(code, preds, al_wrap((i - 1n)), nth(3n, ins), nth(3n, tag), raS))
                           ? (
                             al_truthy(xaBeA64LeafWwalk(code, preds, al_wrap((i - 1n)), nth(3n, ins), null, w, zin, raS, new Map(), 512n))
                               ? xaBeA64LeafDivScan(code, preds, al_wrap((i + 1n)), wits, zin, raS, mapPut(done, nm, true))
@@ -3139,7 +3384,7 @@ export function xaBeA64LeafUAssemble(cSym: unknown, ps: unknown, r: unknown, tag
           : null
       )
       : (
-        (!(al_truthy(rawP) && (n > 256n)))
+        (!(al_truthy(rawP) && ((n > 256n) || (raS > 256n))))
           ? true
           : xaBeLeafPrefixOkEx3P(
             xaAirListToVec(body1),

@@ -237,8 +237,9 @@ def xa_be_a64_peep_fold_select_ex(br, r1, tgt, ref_m, back_m, flag_m, x16_ok_p):
         else:
             return cons([sel0], tail(r1))
     elif (al_truthy(xa_be_x64_peep_local_lbl_p(tgt)) and
+        ((back_m is None) or (not (tgt in back_m))) and
+        (not (ref_m is None)) and
         al_equal(ref_m.get(tgt), 1) and
-        (not (tgt in back_m)) and
         pairp(tail(r1)) and
         al_eq(head(head(tail(r1))), sym("b")) and
         pairp(tail(tail(r1))) and
@@ -795,7 +796,7 @@ def xa_be_a64_peep_build_cmpbr(xs, back_m, m):
         r1 = tail(xs)
         if (al_eq(head(ins), sym("lbl")) and
             al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))) and
-            (not (nth(1, ins) in back_m))):
+            ((back_m is None) or (not (nth(1, ins) in back_m)))):
             lbl = nth(1, ins)
             body = xa_be_a64_peep_skip_lbls(r1)
             i1 = (head(body) if pairp(body) else None)
@@ -862,14 +863,14 @@ def xa_be_a64_peep_thread_cmpbr(tgt, kt, cmpbr_m, flag_m):
             (not al_equal(btgt, tgt)) and
             ((not al_eq(kind, sym("cmp"))) or
                 (not al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) or
-                (btgt in flag_m))):
+                ((not (flag_m is None)) and (btgt in flag_m)))):
             return btgt
         elif (al_eq(stat, sym("f")) and
             (not (fl is None)) and
             (not al_equal(fl, tgt)) and
             ((not al_eq(kind, sym("cmp"))) or
                 (not al_truthy(xa_be_x64_peep_local_lbl_p(fl))) or
-                (fl in flag_m))):
+                ((not (flag_m is None)) and (fl in flag_m)))):
             return fl
         else:
             return None
@@ -879,14 +880,17 @@ def xa_be_a64_peep_thread_cmpbr(tgt, kt, cmpbr_m, flag_m):
 # local
 def xa_be_a64_peep_cfg_retarget(cfg, old_tgt, new_tgt):
     rm0 = cfg[0]
-    rc = rm0.get(old_tgt)
-    rm1 = (map_del(rm0, old_tgt) if al_equal(rc, 1) else rm0)
-    rm2 = (
-        map_put(rm1, new_tgt, (2 if (new_tgt in rm1) else 1))
-        if al_truthy(xa_be_x64_peep_local_lbl_p(new_tgt))
-        else rm1
-    )
-    return [rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+    if (rm0 is None):
+        return cfg
+    else:
+        rc = rm0.get(old_tgt)
+        rm1 = (map_del(rm0, old_tgt) if al_equal(rc, 1) else rm0)
+        rm2 = (
+            map_put(rm1, new_tgt, (2 if (new_tgt in rm1) else 1))
+            if al_truthy(xa_be_x64_peep_local_lbl_p(new_tgt))
+            else rm1
+        )
+        return [rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
 
 # Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
 # local
@@ -1436,7 +1440,9 @@ def xa_be_a64_peep_dedup_traps(xs):
 # Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 # Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 def xa_be_a64_peep_record_edge(tgt, copy_m, and_m, slot_m, ext_m, kt, cmp_sig, mvclr_p, back_m, edge_m):
-    if ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or (tgt in back_m)):
+    if ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt))) or
+        ((not (back_m is None)) and (tgt in back_m)) or
+        (edge_m is None)):
         return edge_m
     else:
         cm0 = (
@@ -1591,9 +1597,12 @@ def xa_be_a64_peep_run_r6(xs, cfg, safe_slot_min, fpd_env, fpd, copy_m, and_m, s
                 al_bool((not al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("brk")) or al_equal(__xar_k, sym("br")) else None))(head(head(acc))))))
             )
             acc1 = xa_be_a64_peep_trim_acc_lbl(acc, lbl)
-            if (al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) and (not (lbl in ref_m))):
+            if (al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) and (not (ref_m is None)) and (not (lbl in ref_m))):
                 return xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc1)
-            elif (al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) and (not (lbl in back_m)) and (lbl in edge_m)):
+            elif (al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) and
+                ((back_m is None) or (not (lbl in back_m))) and
+                (not (edge_m is None)) and
+                (lbl in edge_m)):
                 ec = edge_m.get(lbl)
                 cm_in = (xa_be_x64_peep_al_isect(copy_m, nth(0, ec), None) if al_truthy(fall_p) else nth(0, ec))
                 am_in = (xa_be_x64_peep_al_isect(and_m, nth(1, ec), None) if al_truthy(fall_p) else nth(1, ec))
@@ -1843,7 +1852,10 @@ def xa_be_a64_peep_run_r6_g3(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
                                         (sym("f") if (al_eq(raw, sym("f")) and al_truthy(xa_be_a64_peep_flags_dead_next_p(tail(r1), flag_m, 16))) else (True if (al_eq(raw, True) and
                                             al_truthy((
                                                 lambda btgt:
-                                                    (al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(btgt)))) or al_bool((btgt in flag_m)))
+                                                    (
+                                                        al_bool((not al_truthy(xa_be_x64_peep_local_lbl_p(btgt)))) or
+                                                        (al_bool((not (flag_m is None))) and al_bool((btgt in flag_m)))
+                                                    )
                                             )(nth(2, head(r1))))) else sym("unk")))
                                 )((xa_be_a64_peep_eval_cmp_cc(cc1, cv, imm) if numberp(cv) else (sym("f") if (al_eq(cv, sym("nz")) and al_num_eq(imm, 0) and (al_equal(cc1, "eq") or al_equal(cc1, "e"))) else (True if (al_eq(cv, sym("nz")) and al_num_eq(imm, 0) and al_equal(cc1, "ne")) else (sym("f") if ((not (tv is None)) and
                                         (not al_num_eq((imm & 7), tv)) and
@@ -1944,7 +1956,8 @@ def xa_be_a64_peep_run_r6_g3(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
                 else:
                     return xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, [ins, r, -1], mvclr_p, edge_m, cons(ins, acc))
             elif (al_equal(cc1, "cs") or al_equal(cc1, "hs") or al_equal(cc1, "ae")):
-                if ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt1))) or (tgt1 in flag_m)):
+                if ((not al_truthy(xa_be_x64_peep_local_lbl_p(tgt1))) or
+                    ((not (flag_m is None)) and (tgt1 in flag_m))):
                     return xa_be_a64_peep_run_r6(cons([sym("b"), tgt1], tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
                 else:
                     return xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, [ins, r, -1], mvclr_p, edge_m, cons(ins, acc))
@@ -1970,7 +1983,9 @@ def xa_be_a64_peep_run_r6_g3(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
                             lambda taken:
                                 (
                                     lambda btgt:
-                                        (True if (al_truthy(taken) and ((not al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) or (btgt in flag_m))) else (sym("f") if ((not al_truthy(taken)) and al_truthy(xa_be_a64_peep_flags_dead_next_p(tail(r1), flag_m, 16))) else sym("unk")))
+                                        (True if (al_truthy(taken) and
+                                            ((not al_truthy(xa_be_x64_peep_local_lbl_p(btgt))) or
+                                                ((not (flag_m is None)) and (btgt in flag_m)))) else (sym("f") if ((not al_truthy(taken)) and al_truthy(xa_be_a64_peep_flags_dead_next_p(tail(r1), flag_m, 16))) else sym("unk")))
                                 )(nth(2, head(r1)))
                         )((
                                 al_bool((not al_num_eq(tv, 0)))
