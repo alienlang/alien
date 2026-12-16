@@ -6230,8 +6230,7 @@ xav_a64_gc_step_stk_store(Ins, St, Base, Lo, Hi, FnName, Idx) ->
         end
     end.
 
-%% Invalidate ALL stack-slot copy aliases (`om[512..542]`) on any non-FP-tracked memory store (defense-in-depth).
-%% Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`).
+%% Invalidate all stack-slot copy aliases (`om[512+r]`) and slot tag-tests (`om[800+r]`, `om[850]`, `om[900+r]`).
 % local
 % -spec xav_a64_gc_orrm_kill_all_stk(list(), xai_int_int_map()) -> xai_int_int_map().
 xav_a64_gc_orrm_kill_all_stk(Ks, Om) ->
@@ -6241,14 +6240,17 @@ xav_a64_gc_orrm_kill_all_stk(Ks, Om) ->
             K = al_car(Ks),
             xav_a64_gc_orrm_kill_all_stk(
                 al_cdr(Ks),
-                case (((K >= 512) andalso (K < 543)) orelse ((K >= 800) andalso (K < 831)) orelse (K =:= 850)) of
+                case (((K >= 512) andalso (K < 543)) orelse
+                    ((K >= 800) andalso (K < 831)) orelse
+                    (K =:= 850) orelse
+                    ((K >= 900) andalso (K < 931))) of
                     true -> maps:remove(K, Om);
                     false -> Om
                 end
             )
     end.
 
-%% Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`) overlapping `[lo, hi)`.
+%% Invalidate any stack-slot copy alias (`om[512+r]`) or slot tag-test (`om[800+r]`, `om[850]`, `om[900+r]`) overlapping `[lo, hi)`.
 % local
 % -spec xav_a64_gc_orrm_kill_stk(list(), xai_int_int_map(), integer(), integer()) -> xai_int_int_map().
 xav_a64_gc_orrm_kill_stk(Ks, Om, Lo, Hi) ->
@@ -6257,7 +6259,10 @@ xav_a64_gc_orrm_kill_stk(Ks, Om, Lo, Hi) ->
         false ->
             K = al_car(Ks),
             W = maps:get(K, Om, nil),
-            Hit = ((((K >= 512) andalso (K < 543)) orelse ((K >= 800) andalso (K < 831)) orelse (K =:= 850)) andalso
+            Hit = ((((K >= 512) andalso (K < 543)) orelse
+                    ((K >= 800) andalso (K < 831)) orelse
+                    (K =:= 850) orelse
+                    ((K >= 900) andalso (K < 931))) andalso
                 (W < Hi) andalso
                 (al_wrap((W + 8)) > Lo)),
             xav_a64_gc_orrm_kill_stk(
@@ -6809,7 +6814,7 @@ end),
                                                                         0,
                                                                         -2,
                                                                         Pfix,
-                                                                        Om
+                                                                        maps:remove(850, Om)
                                                                     );
                                                                 false -> St0
                                                             end;
@@ -7532,7 +7537,7 @@ xav_a64_gc_step_inst(Ins, St, MetaNgc, Sn, Ln, Lf, FnName, Idx) ->
     0,
     -2,
     Pf,
-    Om
+    xav_a64_gc_orrm_kill_all_stk(maps:keys(Om), Om)
 ), ""};
                         false -> case ((Op =:= 'mov-rr') andalso (xav_i1(Ins) =:= 31) andalso (xav_i2(Ins) =:= 29)) of
                             true -> {values, true, xav_a64_gc_mk(
@@ -7661,7 +7666,7 @@ xav_a64_gc_step_inst(Ins, St, MetaNgc, Sn, Ln, Lf, FnName, Idx) ->
                                                         true -> (xav_bit(Rn) bor al_map_get_or(Om, Rn, 0));
                                                         false -> 0
                                                     end,
-                                                    Om1 = maps:remove(850, maps:remove(640, maps:remove(131, Om))),
+                                                    Om1 = xav_a64_gc_tstbm_slot_om(maps:remove(640, maps:remove(131, Om)), Rn),
                                                     {values, true, xav_a64_gc_mk(
     al_at(St0, 0),
     al_at(St0, 1),
@@ -8335,7 +8340,9 @@ xav_a64_gc_wl(Wl, InM, Bmap, Imap, L2b, Jtbls, MetaNgc, Sn, Ln, Lf, FnName, Step
                                             true
                                         ),
                                         Top,
-                                        EqP
+                                        EqP,
+                                        xav_i1(LastIns),
+                                        true
                                     ),
                                     StF = xav_a64_gc_bcond_slot_pfix(
                                         xav_a64_gc_fxv_bcond(
@@ -8360,7 +8367,9 @@ xav_a64_gc_wl(Wl, InM, Bmap, Imap, L2b, Jtbls, MetaNgc, Sn, Ln, Lf, FnName, Step
                                             nil
                                         ),
                                         Top,
-                                        NeP
+                                        NeP,
+                                        xav_i1(LastIns),
+                                        nil
                                     ),
                                     {values, W1_3, M1_3} = case (Ti_1 >= 0) of
                                         true -> xav_a64_gc_push(Ti_1, StT, Rest, InM);
