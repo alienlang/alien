@@ -43,7 +43,7 @@ fun xaAirParseType(form: Any?): Any? {
 
 // Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
 // `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
-fun xaAirParseFact(form: Any?): Any? {
+private fun xaAirParseFact(form: Any?): Any? {
     when {
         symbolp(form) -> {
             val s = symbolToString(form)
@@ -120,7 +120,7 @@ fun xaAirParseFact(form: Any?): Any? {
 }
 
 // Tail-recursively parses a list of refinement facts, short-circuiting on the first error.
-fun xaAirParseFactsLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseFactsLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -134,7 +134,7 @@ fun xaAirParseFactsLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Parses a function or block parameter (bare name defaulting to val, or typed with optional facts).
-fun xaAirParseParam(form: Any?): Any? {
+private fun xaAirParseParam(form: Any?): Any? {
     when {
         symbolp(form) -> {
             val nm = xaAirValIdentStr(form)
@@ -201,7 +201,7 @@ fun xaAirParseParam(form: Any?): Any? {
 }
 
 // Tail-recursively parses a parameter list into canonical (name type facts) entries.
-fun xaAirParseParamsLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseParamsLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -215,7 +215,7 @@ fun xaAirParseParamsLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Rejects duplicate SSA value names within a parameter list using a balanced string map.
-fun xaAirCheckDupParamsLoop(ps: Any?, seen: Any?): Any? {
+private fun xaAirCheckDupParamsLoop(ps: Any?, seen: Any?): Any? {
     if (ps == null) {
         return xaAirOk(true)
     } else {
@@ -229,7 +229,7 @@ fun xaAirCheckDupParamsLoop(ps: Any?, seen: Any?): Any? {
 }
 
 // Tail-recursively parses a function's return type signature list.
-fun xaAirParseRetsLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseRetsLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -243,7 +243,7 @@ fun xaAirParseRetsLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Folds a list of effect names or integer masks into a validated 9-bit effect bitmask.
-fun xaAirParseEffsLoop(xs: Any?, mask: Any?): Any? {
+private fun xaAirParseEffsLoop(xs: Any?, mask: Any?): Any? {
     if (xs == null) {
         return xaAirOk(mask)
     } else {
@@ -271,7 +271,7 @@ fun xaAirParseEffsLoop(xs: Any?, mask: Any?): Any? {
 }
 
 // Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
-fun xaAirParseCapsLoop(xs: Any?, mask: Any?): Any? {
+private fun xaAirParseCapsLoop(xs: Any?, mask: Any?): Any? {
     if (xs == null) {
         return xaAirOk(mask)
     } else {
@@ -299,7 +299,7 @@ fun xaAirParseCapsLoop(xs: Any?, mask: Any?): Any? {
 }
 
 // Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
-fun xaAirSpecialFloatStr(s: Any?): Any? {
+private fun xaAirSpecialFloatStr(s: Any?): Any? {
     val low = stringDowncase(s)
     when {
         (low == "inf" || low == "+inf") -> {
@@ -364,7 +364,7 @@ fun xaAirParseOperandF(v: Any?): Any? {
 }
 
 // Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms).
-fun xaAirParseSimpleOperand(form: Any?): Any? {
+private fun xaAirParseSimpleOperand(form: Any?): Any? {
     when {
         form == null -> {
             return xaAirOk(listOf("imm-nil"))
@@ -471,7 +471,7 @@ fun xaAirParseSimpleOperand(form: Any?): Any? {
 }
 
 // Tail-recursively parses the argument operands passed to a block target reference.
-fun xaAirParseBlkRefArgs(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseBlkRefArgs(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -485,7 +485,7 @@ fun xaAirParseBlkRefArgs(xs: Any?, acc: Any?): Any? {
 }
 
 // Parses a block jump target as either a bare label or (label arg...) carrying block arguments.
-fun xaAirParseBlkRef(form: Any?): Any? {
+private fun xaAirParseBlkRef(form: Any?): Any? {
     when {
         (symbolp(form) || stringp(form)) -> {
             val bn = xaAirIdentStr(form)
@@ -515,7 +515,7 @@ fun xaAirParseBlkRef(form: Any?): Any? {
 }
 
 // Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
-fun xaAirParseOperand(form: Any?): Any? {
+private fun xaAirParseOperand(form: Any?): Any? {
     if (pairp(form) &&
         xaAirProperListP(form) != null &&
         xaListLen(form) >= 2L &&
@@ -527,7 +527,7 @@ fun xaAirParseOperand(form: Any?): Any? {
 }
 
 // Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr).
-fun xaAirClauseHeadP(x: Any?): Any? {
+private fun xaAirClauseHeadP(x: Any?): Any? {
     if (pairp(x) && xaAirProperListP(x) != null) {
         val hd = xaAirIdentStr(x.first)
         return (hd == "facts" ||
@@ -544,7 +544,7 @@ fun xaAirClauseHeadP(x: Any?): Any? {
 }
 
 // Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
-fun xaAirReservedClauseP(hd: Any?): Boolean {
+private fun xaAirReservedClauseP(hd: Any?): Boolean {
     return (hd == "wproof" ||
         hd == "wproof-body" ||
         hd == "wproof-calls" ||
@@ -560,7 +560,7 @@ fun xaAirReservedClauseP(hd: Any?): Boolean {
 // Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
 // `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
 // `xa-air-v-has-tag-p` matches both shapes.
-fun xaAirReservedFnAttrP(x: Any?): Boolean {
+private fun xaAirReservedFnAttrP(x: Any?): Boolean {
     val k = run {
         when {
             (pairp(x) && xaAirProperListP(x) != null) -> {
@@ -586,7 +586,7 @@ fun xaAirReservedFnAttrP(x: Any?): Boolean {
 }
 
 // Rejects (attr k v) keys that have dedicated first-class clause syntax.
-fun xaAirReservedAttrKeyP(k: Any?): Any? {
+private fun xaAirReservedAttrKeyP(k: Any?): Any? {
     return (k == "ord" ||
         k == "reuse" ||
         k == "cap" ||
@@ -612,7 +612,7 @@ fun xaAirAttrHasKeyP(attrs: Any?, k: Any?): Any? {
 }
 
 // Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses.
-fun xaAirSplitTailClausesLoop(revXs: Any?, clauses: Any?): Any? {
+private fun xaAirSplitTailClausesLoop(revXs: Any?, clauses: Any?): Any? {
     if (pairp(revXs) && xaAirClauseHeadP(revXs.first) != null) {
         return xaAirSplitTailClausesLoop(revXs.second, Pair(revXs.first, clauses))
     } else {
@@ -733,7 +733,7 @@ fun xaAirParseClausesLoop(xs: Any?, facts: Any?, src: Any?, attrs: Any?): Any? {
 }
 
 // Tail-recursively parses a homogeneous list of general AIR operands.
-fun xaAirParseOpListLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseOpListLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -767,7 +767,7 @@ fun xaAirOpTakesType0P(op: Any?): Any? {
 }
 
 // Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
-fun xaAirOpTakesSym0P(op: Any?): Any? {
+private fun xaAirOpTakesSym0P(op: Any?): Any? {
     return (op == "call" ||
         op == "call.u" ||
         op == "call.rt" ||
@@ -784,18 +784,18 @@ fun xaAirOpTakesSym0P(op: Any?): Any? {
 }
 
 // Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
-fun xaAirOpTakesKind0P(op: Any?): Any? {
+private fun xaAirOpTakesKind0P(op: Any?): Any? {
     return (op == "h.is" || op == "h.check")
 }
 
 // Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
-fun xaAirTypeFormP(x: Any?): Any? {
+private fun xaAirTypeFormP(x: Any?): Any? {
     return ((pairp(x) && xaAirProperListP(x) != null && xaAirIdentStr(x.first) == "type") ||
         !(xaAirErrP(xaAirParseType(x)) != null))
 }
 
 // Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
-fun xaAirParseTypeArg0(a0: Any?): Any? {
+private fun xaAirParseTypeArg0(a0: Any?): Any? {
     if (pairp(a0) && xaAirProperListP(a0) != null && xaAirIdentStr(a0.first) == "type") {
         return xaAirParseSimpleOperand(a0)
     } else {
@@ -809,7 +809,7 @@ fun xaAirParseTypeArg0(a0: Any?): Any? {
 }
 
 // Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
-fun xaAirParseSymArg0(a0: Any?): Any? {
+private fun xaAirParseSymArg0(a0: Any?): Any? {
     when {
         (symbolp(a0) && !(a0 == true)) -> {
             val s = symbolToString(a0)
@@ -833,14 +833,14 @@ fun xaAirParseSymArg0(a0: Any?): Any? {
 }
 
 // Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
-fun xaAirGuardKindP(k: Any?): Any? {
+private fun xaAirGuardKindP(k: Any?): Any? {
     return (stringp(k) &&
         !(k == "t") &&
         (k == "fix" || k == "nil" || k == "number" || k == "list" || xaAirKindInfo(k) != null))
 }
 
 // Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
-fun xaAirParseKindArg0(a0: Any?): Any? {
+private fun xaAirParseKindArg0(a0: Any?): Any? {
     if (pairp(a0) && xaAirProperListP(a0) != null && xaAirIdentStr(a0.first) == "kind") {
         return xaAirParseSimpleOperand(a0)
     } else {
@@ -854,7 +854,7 @@ fun xaAirParseKindArg0(a0: Any?): Any? {
 }
 
 // Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
-fun xaAirParseFactArg(a1: Any?): Any? {
+private fun xaAirParseFactArg(a1: Any?): Any? {
     if (pairp(a1) && xaAirProperListP(a1) != null && xaAirIdentStr(a1.first) == "fact") {
         return xaAirParseSimpleOperand(a1)
     } else {
@@ -868,7 +868,7 @@ fun xaAirParseFactArg(a1: Any?): Any? {
 }
 
 // Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
-fun xaAirParseSwKey(k: Any?): Any? {
+private fun xaAirParseSwKey(k: Any?): Any? {
     when {
         numberp(k) -> {
             return xaAirOk(k)
@@ -913,7 +913,7 @@ fun xaAirParseSwKey(k: Any?): Any? {
 }
 
 // Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
-fun xaAirParseSwArm(arm: Any?): Any? {
+private fun xaAirParseSwArm(arm: Any?): Any? {
     if (!(pairp(arm) && xaAirProperListP(arm) != null && xaListLen(arm) == 2L)) {
         return xaAirErr("air-parse: malformed switch arm")
     } else {
@@ -932,7 +932,7 @@ fun xaAirParseSwArm(arm: Any?): Any? {
 }
 
 // Tail-recursively parses a list of switch arms into sw-arm records.
-fun xaAirParseSwArmsLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseSwArmsLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -946,12 +946,12 @@ fun xaAirParseSwArmsLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
-fun xaAirGroupedSwArmElemP(a: Any?): Any? {
+private fun xaAirGroupedSwArmElemP(a: Any?): Any? {
     return (pairp(a) && xaAirProperListP(a) != null && xaListLen(a) == 2L)
 }
 
 // Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
-fun xaAirAllSwArmsP(xs: Any?): Any? {
+private fun xaAirAllSwArmsP(xs: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -966,7 +966,7 @@ fun xaAirAllSwArmsP(xs: Any?): Any? {
 }
 
 // Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands.
-fun xaAirGroupedSwArmsP(r1: Any?): Any? {
+private fun xaAirGroupedSwArmsP(r1: Any?): Any? {
     when {
         r1 == null -> {
             return true
@@ -983,7 +983,7 @@ fun xaAirGroupedSwArmsP(r1: Any?): Any? {
 }
 
 // Recognizes a (default target) clause in switch and h.case forms.
-fun xaAirDefaultClauseP(x: Any?): Any? {
+private fun xaAirDefaultClauseP(x: Any?): Any? {
     return (pairp(x) &&
         xaAirProperListP(x) != null &&
         xaListLen(x) == 2L &&
@@ -991,7 +991,7 @@ fun xaAirDefaultClauseP(x: Any?): Any? {
 }
 
 // Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
-fun xaAirOperandTagHdP(hd: Any?): Any? {
+private fun xaAirOperandTagHdP(hd: Any?): Any? {
     return (hd == "i" ||
         hd == "f" ||
         hd == "sym" ||
@@ -1004,7 +1004,7 @@ fun xaAirOperandTagHdP(hd: Any?): Any? {
 }
 
 // Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
-fun xaAirParseHcaseFlatLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseHcaseFlatLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -1050,7 +1050,7 @@ fun xaAirParseHcaseFlatLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Parses h.case arms and optional default target in either grouped or flat textual syntax.
-fun xaAirParseHcaseTail(rest: Any?): Any? {
+private fun xaAirParseHcaseTail(rest: Any?): Any? {
     if (rest == null) {
         return xaAirOk(null)
     } else {
@@ -1088,7 +1088,7 @@ fun xaAirParseHcaseTail(rest: Any?): Any? {
 }
 
 // Parses a leading type argument followed by standard operands for typed memory and cast ops.
-fun xaAirParseTyped0AndRest(a0: Any?, rest: Any?): Any? {
+private fun xaAirParseTyped0AndRest(a0: Any?, rest: Any?): Any? {
     val r0 = xaAirParseTypeArg0(a0)
     if (xaAirErrP(r0) != null) {
         return r0
@@ -1103,7 +1103,7 @@ fun xaAirParseTyped0AndRest(a0: Any?, rest: Any?): Any? {
 }
 
 // Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics.
-fun xaAirParseSym0AndRest(a0: Any?, rest: Any?): Any? {
+private fun xaAirParseSym0AndRest(a0: Any?, rest: Any?): Any? {
     val r0 = xaAirParseSymArg0(a0)
     if (xaAirErrP(r0) != null) {
         return r0
@@ -1118,7 +1118,7 @@ fun xaAirParseSym0AndRest(a0: Any?, rest: Any?): Any? {
 }
 
 // Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
-fun xaAirParseTcArgs(op: Any?, a0: Any?, rest: Any?, n: Any?): Any? {
+private fun xaAirParseTcArgs(op: Any?, a0: Any?, rest: Any?, n: Any?): Any? {
     if ((op == "l.tc.load" && (n == 2L || n == 3L)) || (op == "l.tc.store" && (n == 3L || n == 4L))) {
         if (xaAirTypeFormP(a0) != null) {
             val r0 = xaAirParseTypeArg0(a0)
@@ -1147,7 +1147,7 @@ fun xaAirParseTcArgs(op: Any?, a0: Any?, rest: Any?, n: Any?): Any? {
 }
 
 // Identifies conversion and broadcast ops that accept an optional leading target-type argument.
-fun xaAirParseOptWidthOpP(op: Any?): Any? {
+private fun xaAirParseOptWidthOpP(op: Any?): Any? {
     return (op == "l.zext" ||
         op == "l.sext" ||
         op == "l.trunc" ||
@@ -1161,7 +1161,7 @@ fun xaAirParseOptWidthOpP(op: Any?): Any? {
 }
 
 // Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
-fun xaAirParseOpArgs(op: Any?, rawArgs: Any?): Any? {
+private fun xaAirParseOpArgs(op: Any?, rawArgs: Any?): Any? {
     if (rawArgs == null) {
         return xaAirOk(null)
     } else {
@@ -1287,7 +1287,7 @@ fun xaAirParseOpArgs(op: Any?, rawArgs: Any?): Any? {
 }
 
 // Parses a single SSA destination as either a bare name (defaulting to val) or (name type).
-fun xaAirParseDstSpec(spec: Any?): Any? {
+private fun xaAirParseDstSpec(spec: Any?): Any? {
     when {
         symbolp(spec) -> {
             val nm = xaAirValIdentStr(spec)
@@ -1325,7 +1325,7 @@ fun xaAirParseDstSpec(spec: Any?): Any? {
 }
 
 // Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
-fun xaAirParseDstsLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseDstsLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -1339,7 +1339,7 @@ fun xaAirParseDstsLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
-fun xaAirSingleTypedDstP(dstForm: Any?): Any? {
+private fun xaAirSingleTypedDstP(dstForm: Any?): Any? {
     if (pairp(dstForm) && xaAirProperListP(dstForm) != null && xaListLen(dstForm) == 2L) {
         val nm = dstForm.first
         val ty = nth(1L, dstForm)
@@ -1350,7 +1350,7 @@ fun xaAirSingleTypedDstP(dstForm: Any?): Any? {
 }
 
 // Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings.
-fun xaAirParseDsts(dstForm: Any?): Any? {
+private fun xaAirParseDsts(dstForm: Any?): Any? {
     when {
         dstForm == null -> {
             return xaAirOk(null)
@@ -1377,7 +1377,7 @@ fun xaAirParseDsts(dstForm: Any?): Any? {
 }
 
 // Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses.
-fun xaAirParseInst(form: Any?): Any? {
+private fun xaAirParseInst(form: Any?): Any? {
     if (!(pairp(form) && xaAirProperListP(form) != null)) {
         return xaAirErr("air-parse: malformed instruction")
     } else {
@@ -1449,7 +1449,7 @@ fun xaAirParseInst(form: Any?): Any? {
 }
 
 // Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...).
-fun xaAirParseJumpTerm(rawArgs: Any?): Any? {
+private fun xaAirParseJumpTerm(rawArgs: Any?): Any? {
     when {
         rawArgs == null -> {
             return xaAirErr("air-parse: jump requires target block")
@@ -1479,7 +1479,7 @@ fun xaAirParseJumpTerm(rawArgs: Any?): Any? {
 }
 
 // Parses a conditional br terminator's condition operand and true/false block references.
-fun xaAirParseBrTerm(rawArgs: Any?): Any? {
+private fun xaAirParseBrTerm(rawArgs: Any?): Any? {
     if (!(xaListLen(rawArgs) == 3L)) {
         return xaAirErr("air-parse: br requires cond and 2 branch targets")
     } else {
@@ -1504,7 +1504,7 @@ fun xaAirParseBrTerm(rawArgs: Any?): Any? {
 }
 
 // Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
-fun xaAirSplitSwitchFlat(xs: Any?, acc: Any?): Any? {
+private fun xaAirSplitSwitchFlat(xs: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return xaAirErr("air-parse: switch missing (default ...) clause")
@@ -1519,7 +1519,7 @@ fun xaAirSplitSwitchFlat(xs: Any?, acc: Any?): Any? {
 }
 
 // Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
-fun xaAirParseSwitchTerm(rawArgs: Any?): Any? {
+private fun xaAirParseSwitchTerm(rawArgs: Any?): Any? {
     if (xaListLen(rawArgs) < 2L) {
         return xaAirErr("air-parse: switch requires value, arms, and default")
     } else {
@@ -1579,7 +1579,7 @@ fun xaAirParseSwitchTerm(rawArgs: Any?): Any? {
 }
 
 // Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
-fun xaAirFinishTerm(op: Any?, args: Any?, ci: Any?): Any? {
+private fun xaAirFinishTerm(op: Any?, args: Any?, ci: Any?): Any? {
     if ((nth(0L, ci)) != null) {
         return xaAirErr("air-parse: terminators cannot have (facts ...) clause")
     } else {
@@ -1588,7 +1588,7 @@ fun xaAirFinishTerm(op: Any?, args: Any?, ci: Any?): Any? {
 }
 
 // Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret).
-fun xaAirParseTerm(form: Any?): Any? {
+private fun xaAirParseTerm(form: Any?): Any? {
     if (!(pairp(form) && xaAirProperListP(form) != null)) {
         return xaAirErr("air-parse: malformed terminator")
     } else {
@@ -1677,13 +1677,13 @@ fun xaAirParseTerm(form: Any?): Any? {
 }
 
 // Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
-fun xaAirTermOpP(op: Any?): Any? {
+private fun xaAirTermOpP(op: Any?): Any? {
     val info = xaAirOpInfoTerm(op)
     return info != null
 }
 
 // Tail-recursively parses a list of non-empty symbol or string attribute tags.
-fun xaAirParseStrAttrsLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseStrAttrsLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaAirOk(reverse(acc))
     } else {
@@ -1697,7 +1697,7 @@ fun xaAirParseStrAttrsLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Parses a block's body forms into sequential instructions and requires the final form to be a terminator.
-fun xaAirParseBlkInstsLoop(xs: Any?, acc: Any?): Any? {
+private fun xaAirParseBlkInstsLoop(xs: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return xaAirErr("air-parse: block missing terminator")
@@ -1738,7 +1738,7 @@ fun xaAirParseBlkInstsLoop(xs: Any?, acc: Any?): Any? {
 }
 
 // Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record.
-fun xaAirParseBlock(form: Any?, blkId: Any?): Any? {
+private fun xaAirParseBlock(form: Any?, blkId: Any?): Any? {
     if (!(pairp(form) && xaAirProperListP(form) != null && xaListLen(form) >= 4L)) {
         return xaAirErr("air-parse: malformed block form")
     } else {
@@ -1786,7 +1786,7 @@ fun xaAirParseBlock(form: Any?, blkId: Any?): Any? {
 }
 
 // Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
-fun xaAirRegParamsValtbl(params: Any?, blkId: Any?, valtbl: Any?, valordRev: Any?, vid: Any?): Any? {
+private fun xaAirRegParamsValtbl(params: Any?, blkId: Any?, valtbl: Any?, valordRev: Any?, vid: Any?): Any? {
     if (params == null) {
         return xaAirOk(listOf(valtbl, valordRev, vid))
     } else {
@@ -1809,7 +1809,7 @@ fun xaAirRegParamsValtbl(params: Any?, blkId: Any?, valtbl: Any?, valordRev: Any
 }
 
 // Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
-fun xaAirRegDstsValtbl(dsts: Any?, op: Any?, facts: Any?, blkId: Any?, idx: Any?, valtbl: Any?, valordRev: Any?, vid: Any?): Any? {
+private fun xaAirRegDstsValtbl(dsts: Any?, op: Any?, facts: Any?, blkId: Any?, idx: Any?, valtbl: Any?, valordRev: Any?, vid: Any?): Any? {
     if (dsts == null) {
         return xaAirOk(listOf(valtbl, valordRev, vid))
     } else {
@@ -1834,7 +1834,7 @@ fun xaAirRegDstsValtbl(dsts: Any?, op: Any?, facts: Any?, blkId: Any?, idx: Any?
 }
 
 // Walks all instructions in a block to populate the function's SSA value table and definition order.
-fun xaAirRegInstsValtbl(insts: Any?, i: Any?, n: Any?, blkId: Any?, valtbl: Any?, valordRev: Any?, vid: Any?): Any? {
+private fun xaAirRegInstsValtbl(insts: Any?, i: Any?, n: Any?, blkId: Any?, valtbl: Any?, valordRev: Any?, vid: Any?): Any? {
     if (i >= n) {
         return xaAirOk(listOf(valtbl, valordRev, vid))
     } else {
@@ -1853,7 +1853,7 @@ fun xaAirRegInstsValtbl(insts: Any?, i: Any?, n: Any?, blkId: Any?, valtbl: Any?
 }
 
 // Parses all blocks in a function while building its value table, definition order, and block-name index.
-fun xaAirParseBlocksLoop(bforms: Any?, blkId: Any?, blkAcc: Any?, valtbl: Any?, valordRev: Any?, vid: Any?, blkidx: Any?): Any? {
+private fun xaAirParseBlocksLoop(bforms: Any?, blkId: Any?, blkAcc: Any?, valtbl: Any?, valordRev: Any?, vid: Any?, blkidx: Any?): Any? {
     if (bforms == null) {
         return xaAirOk(listOf(reverse(blkAcc), valtbl, reverse(valordRev), blkidx))
     } else {
@@ -1891,12 +1891,12 @@ fun xaAirParseBlocksLoop(bforms: Any?, blkId: Any?, blkAcc: Any?, valtbl: Any?, 
 }
 
 // Validates that an (entry ...) function attribute lists at least one valid exported alias.
-fun xaAirEntryAttrValidP(xs: Any?): Any? {
+private fun xaAirEntryAttrValidP(xs: Any?): Any? {
     return (pairp(xs) && xaAirEntryAliasesOkP(xs) != null)
 }
 
 // Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol.
-fun xaAirEntryAliasesOkP(xs: Any?): Any? {
+private fun xaAirEntryAliasesOkP(xs: Any?): Any? {
     if (xs == null) {
         return true
     } else {
@@ -2040,12 +2040,12 @@ fun xaAirParseFunc(form: Any?): Any? {
 }
 
 // Tests whether a value is a non-float integer in the unsigned byte range 0..255.
-fun xaAirVByteIntP(x: Any?): Any? {
+private fun xaAirVByteIntP(x: Any?): Any? {
     return (numberp(x) && !f64p(x) && x >= 0L && x <= 255L)
 }
 
 // Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
-fun xaAirVByteListOkP(xs: Any?): Any? {
+private fun xaAirVByteListOkP(xs: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -2064,7 +2064,7 @@ fun xaAirVByteListOkP(xs: Any?): Any? {
 }
 
 // Tail-recursively verifies that every element of a vector is an unsigned byte (0..255).
-fun xaAirVByteVecOkLoop(v: Any?, i: Any?, n: Any?): Any? {
+private fun xaAirVByteVecOkLoop(v: Any?, i: Any?, n: Any?): Any? {
     when {
         i >= n -> {
             return true
@@ -2079,7 +2079,7 @@ fun xaAirVByteVecOkLoop(v: Any?, i: Any?, n: Any?): Any? {
 }
 
 // Tests whether a value is a vector of valid unsigned bytes (0..255).
-fun xaAirVByteVecOkP(v: Any?): Any? {
+private fun xaAirVByteVecOkP(v: Any?): Any? {
     return (vecp(v) && (xaAirVByteVecOkLoop(v, 0L, v.size)) != null)
 }
 
@@ -2132,7 +2132,7 @@ fun xaAirParseData(form: Any?): Any? {
 }
 
 // Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
-fun xaAirParseModItems(items: Any?, dataAcc: Any?, fnAcc: Any?, attrAcc: Any?): Any? {
+private fun xaAirParseModItems(items: Any?, dataAcc: Any?, fnAcc: Any?, attrAcc: Any?): Any? {
     if (items == null) {
         return xaAirOk(listOf(reverse(dataAcc), reverse(fnAcc), reverse(attrAcc)))
     } else {
@@ -2240,7 +2240,7 @@ fun xaAirFmtType(ty: Any?): String {
 }
 
 // Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
-fun xaAirFmtFact(f: Any?): String {
+private fun xaAirFmtFact(f: Any?): String {
     when {
         stringp(f) -> {
             return xaAirSymRepr(f)
@@ -2281,12 +2281,12 @@ fun xaAirFmtFact(f: Any?): String {
 }
 
 // Tail-recursively formats a list of refinement facts into printable strings.
-fun xaAirFmtFactsLoop(fs: List<Any?>, acc: XaAirStrList): XaAirStrList {
+private fun xaAirFmtFactsLoop(fs: List<Any?>, acc: XaAirStrList): XaAirStrList {
     return xaAirMapListLoop(xaAirFmtFact, fs, acc)
 }
 
 // Formats a function or block parameter as (name type) or (name type (facts...)).
-fun xaAirFmtParam(p: List<Any?>): String {
+private fun xaAirFmtParam(p: List<Any?>): String {
     val nm = xaAirSymRepr(nth(0L, p))
     val ty = xaAirFmtType(nth(1L, p))
     val fs = nth(2L, p)
@@ -2298,7 +2298,7 @@ fun xaAirFmtParam(p: List<Any?>): String {
 }
 
 // Formats a parameter list as a parenthesized, space-separated sequence.
-fun xaAirFmtParamsLoop(ps: List<Any?>, acc: XaAirStrList): String {
+private fun xaAirFmtParamsLoop(ps: List<Any?>, acc: XaAirStrList): String {
     if (ps == null) {
         return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
     } else {
@@ -2307,7 +2307,7 @@ fun xaAirFmtParamsLoop(ps: List<Any?>, acc: XaAirStrList): String {
 }
 
 // Formats a function's return type list as a parenthesized, space-separated sequence.
-fun xaAirFmtRetsLoop(rs: List<Any?>, acc: XaAirStrList): String {
+private fun xaAirFmtRetsLoop(rs: List<Any?>, acc: XaAirStrList): String {
     if (rs == null) {
         return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
     } else {
@@ -2316,7 +2316,7 @@ fun xaAirFmtRetsLoop(rs: List<Any?>, acc: XaAirStrList): String {
 }
 
 // Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
-fun xaAirFmtImmF(s: String): String {
+private fun xaAirFmtImmF(s: String): String {
     when {
         (xaAirHexImmP(s) != null || xaStdFlLitP(s) != null) -> {
             return xaCat3("(f ", s, ")")
@@ -2328,7 +2328,7 @@ fun xaAirFmtImmF(s: String): String {
 }
 
 // Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
-fun xaAirFmtSimpleOperand(opnd: Any?): String {
+private fun xaAirFmtSimpleOperand(opnd: Any?): String {
     if (!pairp(opnd)) {
         return xaStdFormatSexp(opnd)
     } else {
@@ -2378,12 +2378,12 @@ fun xaAirFmtSimpleOperand(opnd: Any?): String {
 }
 
 // Tail-recursively formats a list of simple operands into canonical text fragments.
-fun xaAirFmtSimpleOpListLoop(xs: List<Any?>, acc: XaAirStrList): XaAirStrList {
+private fun xaAirFmtSimpleOpListLoop(xs: List<Any?>, acc: XaAirStrList): XaAirStrList {
     return xaAirMapListLoop(xaAirFmtSimpleOperand, xs, acc)
 }
 
 // Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
-fun xaAirFmtBlkRefList(br1: List<Any?>): String {
+private fun xaAirFmtBlkRefList(br1: List<Any?>): String {
     val bn = xaAirSymRepr(nth(1L, br1))
     val args = nth(2L, br1)
     if (args == null) {
@@ -2394,7 +2394,7 @@ fun xaAirFmtBlkRefList(br1: List<Any?>): String {
 }
 
 // Renders a br target as bare label when nullary or (label args...) when passing block arguments.
-fun xaAirFmtBlkRefBr(br1: List<Any?>): String {
+private fun xaAirFmtBlkRefBr(br1: List<Any?>): String {
     val bn = xaAirSymRepr(nth(1L, br1))
     val args = nth(2L, br1)
     if (args == null) {
@@ -2405,7 +2405,7 @@ fun xaAirFmtBlkRefBr(br1: List<Any?>): String {
 }
 
 // Renders a switch arm key as a decimal integer or canonical AIR symbol.
-fun xaAirFmtSwKey(k: Any?): String {
+private fun xaAirFmtSwKey(k: Any?): String {
     if (numberp(k)) {
         return k.toString()
     } else {
@@ -2414,14 +2414,14 @@ fun xaAirFmtSwKey(k: Any?): String {
 }
 
 // Renders a (sw-arm key blk-ref) entry as (key (label args...)).
-fun xaAirFmtSwArm(arm: List<Any?>): String {
+private fun xaAirFmtSwArm(arm: List<Any?>): String {
     val k = xaAirFmtSwKey(nth(1L, arm))
     val br1 = xaAirFmtBlkRefList(nth(2L, arm))
     return xaCat5("(", k, " ", br1, ")")
 }
 
 // Renders any instruction operand, including (blk label args...) references and sw-arm entries.
-fun xaAirFmtOperand(opnd: Any?): String {
+private fun xaAirFmtOperand(opnd: Any?): String {
     if (!pairp(opnd)) {
         return xaStdFormatSexp(opnd)
     } else {
@@ -2447,12 +2447,12 @@ fun xaAirFmtOperand(opnd: Any?): String {
 }
 
 // Tail-recursively formats a list of general AIR operands into canonical strings.
-fun xaAirFmtOpListLoop(xs: List<Any?>, acc: XaAirStrList): XaAirStrList {
+private fun xaAirFmtOpListLoop(xs: List<Any?>, acc: XaAirStrList): XaAirStrList {
     return xaAirMapListLoop(xaAirFmtOperand, xs, acc)
 }
 
 // Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
-fun xaAirFmtAttr(kv: Any?): Any? {
+private fun xaAirFmtAttr(kv: Any?): Any? {
     if (!(pairp(kv) && pairp(kv.second))) {
         return xaCat3("(attr unknown ", xaStdFormatSexp(kv), ")")
     } else {
@@ -2501,7 +2501,7 @@ fun xaAirFmtAttr(kv: Any?): Any? {
 }
 
 // Tail-recursively formats an instruction or terminator attribute list into trailing clause strings.
-fun xaAirFmtAttrsClauses(attrs: Any?, acc: Any?): Any? {
+private fun xaAirFmtAttrsClauses(attrs: Any?, acc: Any?): Any? {
     if (attrs == null) {
         return reverse(acc)
     } else {
@@ -2510,7 +2510,7 @@ fun xaAirFmtAttrsClauses(attrs: Any?, acc: Any?): Any? {
 }
 
 // Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
-fun xaAirFmtSrcPos(src: Any?): Any? {
+private fun xaAirFmtSrcPos(src: Any?): Any? {
     when {
         numberp(src) -> {
             return src
@@ -2525,7 +2525,7 @@ fun xaAirFmtSrcPos(src: Any?): Any? {
 }
 
 // Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
-fun xaAirFmtTailClauses(facts: Any?, src: Any?, attrs: Any?): Any? {
+private fun xaAirFmtTailClauses(facts: Any?, src: Any?, attrs: Any?): Any? {
     val c1 = if (facts == null) null else listOf(xaCat3("(facts ", xaAirJoinSp(xaAirFmtFactsLoop(facts, null)), ")"))
     val spos = xaAirFmtSrcPos(src)
     val c2 = if (spos == null) c1 else xaAppendFast(c1, listOf(xaCat3("(src ", spos.toString(), ")")))
@@ -2534,12 +2534,12 @@ fun xaAirFmtTailClauses(facts: Any?, src: Any?, attrs: Any?): Any? {
 }
 
 // Formats a single SSA destination binding as (name type).
-fun xaAirFmtDst(d: Any?): Any? {
+private fun xaAirFmtDst(d: Any?): Any? {
     return xaCat5("(", xaAirSymRepr(nth(0L, d)), " ", xaAirFmtType(nth(1L, d)), ")")
 }
 
 // Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...).
-fun xaAirFmtDstsLoop(ds: Any?, acc: Any?): Any? {
+private fun xaAirFmtDstsLoop(ds: Any?, acc: Any?): Any? {
     if (ds == null) {
         return xaCat3("(", xaAirJoinSp(reverse(acc)), ")")
     } else {
@@ -2548,7 +2548,7 @@ fun xaAirFmtDstsLoop(ds: Any?, acc: Any?): Any? {
 }
 
 // Formats an instruction's destination list, omitting outer parens for single-result bindings.
-fun xaAirFmtDsts(ds: Any?): Any? {
+private fun xaAirFmtDsts(ds: Any?): Any? {
     if (ds.second == null) {
         return xaAirFmtDst(ds.first)
     } else {
@@ -2557,7 +2557,7 @@ fun xaAirFmtDsts(ds: Any?): Any? {
 }
 
 // Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands.
-fun xaAirSplitHcaseArgs(xs: Any?, armsAcc: Any?, defBlk: Any?, extraAcc: Any?): Any? {
+private fun xaAirSplitHcaseArgs(xs: Any?, armsAcc: Any?, defBlk: Any?, extraAcc: Any?): Any? {
     if (xs == null) {
         return listOf(reverse(armsAcc), defBlk, reverse(extraAcc))
     } else {
@@ -2577,7 +2577,7 @@ fun xaAirSplitHcaseArgs(xs: Any?, armsAcc: Any?, defBlk: Any?, extraAcc: Any?): 
 }
 
 // Formats h.case into its canonical grouped-arms and (default ...) token sequence.
-fun xaAirFmtHcaseParts(args: Any?): Any? {
+private fun xaAirFmtHcaseParts(args: Any?): Any? {
     if (args == null) {
         return listOf("h.case")
     } else {
@@ -2594,7 +2594,7 @@ fun xaAirFmtHcaseParts(args: Any?): Any? {
 }
 
 // Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
-fun xaAirFmtCallStr(op: Any?, args: Any?): Any? {
+private fun xaAirFmtCallStr(op: Any?, args: Any?): Any? {
     if (op == "h.case") {
         return xaCat3("(", xaAirJoinSp(xaAirFmtHcaseParts(args)), ")")
     } else {
@@ -2608,7 +2608,7 @@ fun xaAirFmtCallStr(op: Any?, args: Any?): Any? {
 }
 
 // Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses.
-fun xaAirFmtInst(ins: Any?): Any? {
+private fun xaAirFmtInst(ins: Any?): Any? {
     val dsts = xaAirInstDsts(ins)
     val op = xaAirInstOp(ins)
     val args = xaAirInstArgs(ins)
@@ -2632,7 +2632,7 @@ fun xaAirFmtInst(ins: Any?): Any? {
 }
 
 // Splits a switch terminator's argument tail into formatted arms and the final default block ref.
-fun xaAirFmtSwitchArms(xs: Any?, armsAcc: Any?): Any? {
+private fun xaAirFmtSwitchArms(xs: Any?, armsAcc: Any?): Any? {
     when {
         xs == null -> {
             return Pair(reverse(armsAcc), null)
@@ -2647,7 +2647,7 @@ fun xaAirFmtSwitchArms(xs: Any?, armsAcc: Any?): Any? {
 }
 
 // Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators.
-fun xaAirFmtTerm(tm: Any?): Any? {
+private fun xaAirFmtTerm(tm: Any?): Any? {
     val op = xaAirTermOp(tm)
     val args = xaAirTermArgs(tm)
     val src = xaAirTermSrc(tm)
@@ -2685,7 +2685,7 @@ fun xaAirFmtTerm(tm: Any?): Any? {
 }
 
 // Tail-recursively formats a list of attribute symbol names using canonical escaping.
-fun xaAirFmtSymList(xs: Any?, acc: Any?): Any? {
+private fun xaAirFmtSymList(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -2694,7 +2694,7 @@ fun xaAirFmtSymList(xs: Any?, acc: Any?): Any? {
 }
 
 // Appends all formatted instructions of a basic block onto a reversed string accumulator.
-fun xaAirFmtBlkInsts(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaAirFmtBlkInsts(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -2703,7 +2703,7 @@ fun xaAirFmtBlkInsts(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator.
-fun xaAirFmtBlock(blk: Any?, acc: Any?): Any? {
+private fun xaAirFmtBlock(blk: Any?, acc: Any?): Any? {
     val bname = xaAirSymRepr(xaAirBlkName(blk))
     val pstr = xaAirFmtParamsLoop(xaAirBlkParams(blk), null)
     val attrs = xaAirBlkAttrs(blk)
@@ -2717,7 +2717,7 @@ fun xaAirFmtBlock(blk: Any?, acc: Any?): Any? {
 }
 
 // Appends all formatted basic blocks of a function onto a reversed string accumulator.
-fun xaAirFmtFnBlocks(blocks: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaAirFmtFnBlocks(blocks: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -2726,7 +2726,7 @@ fun xaAirFmtFnBlocks(blocks: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
-fun xaAirFmtFnExtraAttrs(xs: Any?, acc: Any?): Any? {
+private fun xaAirFmtFnExtraAttrs(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -2755,7 +2755,7 @@ fun xaAirFmtFnExtraAttrs(xs: Any?, acc: Any?): Any? {
 }
 
 // Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
-fun xaAirFmtFnAttrs(fn: Any?): Any? {
+private fun xaAirFmtFnAttrs(fn: Any?): Any? {
     val effs = xaAirFnEffects(fn)
     val caps = xaAirFnCaps(fn)
     val extra = xaAirFnAttrs(fn)
@@ -2766,7 +2766,7 @@ fun xaAirFmtFnAttrs(fn: Any?): Any? {
 }
 
 // Appends a complete formatted (func ...) definition onto a reversed string accumulator.
-fun xaAirFmtFnInto(fn: Any?, acc: Any?): Any? {
+private fun xaAirFmtFnInto(fn: Any?, acc: Any?): Any? {
     val fname = xaAirSymRepr(xaAirFnName(fn))
     val pstr = xaAirFmtParamsLoop(xaAirFnParams(fn), null)
     val rstr = xaAirFmtRetsLoop(xaAirFnRets(fn), null)
@@ -2785,7 +2785,7 @@ fun xaAirPrintFn(fn: Any?): Any? {
 }
 
 // Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
-fun xaAirFmtModData(ds: Any?, acc: Any?): Any? {
+private fun xaAirFmtModData(ds: Any?, acc: Any?): Any? {
     if (ds == null) {
         return acc
     } else {
@@ -2802,7 +2802,7 @@ fun xaAirFmtModData(ds: Any?, acc: Any?): Any? {
 }
 
 // Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
-fun xaAirFmtModFuncs(fns: Any?, acc: Any?): Any? {
+private fun xaAirFmtModFuncs(fns: Any?, acc: Any?): Any? {
     if (fns == null) {
         return acc
     } else {
@@ -2837,7 +2837,7 @@ fun xaAirWproofFactErrs(fn: Any?, fname: Any?, acc: Any?): Any? {
 }
 
 // True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
-fun xaAirWproofHOpsP(blocks: Any?, b: Any?): Any? {
+private fun xaAirWproofHOpsP(blocks: Any?, b: Any?): Any? {
     when {
         b >= blocks.size -> {
             return null
@@ -2852,7 +2852,7 @@ fun xaAirWproofHOpsP(blocks: Any?, b: Any?): Any? {
 }
 
 // Scan of instructions `i..` for xa-air-wproof-h-ops-p.
-fun xaAirWproofHInstsP(insts: Any?, i: Any?): Any? {
+private fun xaAirWproofHInstsP(insts: Any?, i: Any?): Any? {
     when {
         i >= insts.size -> {
             return null
@@ -2870,7 +2870,7 @@ fun xaAirWproofHInstsP(insts: Any?, i: Any?): Any? {
 }
 
 // Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
-fun xaAirWproofBlkErrs(blocks: Any?, b: Any?, lP: Any?, fname: Any?, acc: Any?): Any? {
+private fun xaAirWproofBlkErrs(blocks: Any?, b: Any?, lP: Any?, fname: Any?, acc: Any?): Any? {
     if (b >= blocks.size) {
         return acc
     } else {
@@ -2888,7 +2888,7 @@ fun xaAirWproofBlkErrs(blocks: Any?, b: Any?, lP: Any?, fname: Any?, acc: Any?):
 }
 
 // Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
-fun xaAirWproofPsErrs(ps: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?, acc: Any?): Any? {
+private fun xaAirWproofPsErrs(ps: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?, acc: Any?): Any? {
     if (ps == null) {
         return acc
     } else {
@@ -2904,7 +2904,7 @@ fun xaAirWproofPsErrs(ps: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?,
 }
 
 // Errors of the fact list `fs` of one parameter.
-fun xaAirWproofFsErrs(fs: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?, acc: Any?): Any? {
+private fun xaAirWproofFsErrs(fs: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?, acc: Any?): Any? {
     if (fs == null) {
         return acc
     } else {
@@ -2950,7 +2950,7 @@ fun xaAirWproofFsErrs(fs: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?,
 }
 
 // True when every `(C P)` term of `ts` names a parameter of `ps`.
-fun xaAirWproofPeersInP(ts: Any?, ps: Any?): Any? {
+private fun xaAirWproofPeersInP(ts: Any?, ps: Any?): Any? {
     when {
         ts == null -> {
             return true
@@ -2965,7 +2965,7 @@ fun xaAirWproofPeersInP(ts: Any?, ps: Any?): Any? {
 }
 
 // True when a parameter of `ps` is named `n`.
-fun xaAirWproofParamNamedP(ps: Any?, n: Any?): Any? {
+private fun xaAirWproofParamNamedP(ps: Any?, n: Any?): Any? {
     when {
         ps == null -> {
             return null
@@ -2980,7 +2980,7 @@ fun xaAirWproofParamNamedP(ps: Any?, n: Any?): Any? {
 }
 
 // Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
-fun xaAirWproofInstErrs(insts: Any?, i: Any?, fname: Any?, acc: Any?): Any? {
+private fun xaAirWproofInstErrs(insts: Any?, i: Any?, fname: Any?, acc: Any?): Any? {
     if (i >= insts.size) {
         return acc
     } else {
@@ -3012,12 +3012,12 @@ fun xaAirWproofInstErrs(insts: Any?, i: Any?, fname: Any?, acc: Any?): Any? {
 }
 
 // True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
-fun xaAirWproofNtP(x: Any?, k: Any?): Any? {
+private fun xaAirWproofNtP(x: Any?, k: Any?): Any? {
     return xaAirWproofNtLoop(listOf(x), k)
 }
 
 // Worklist loop of xa-air-wproof-nt-p.
-fun xaAirWproofNtLoop(stk: Any?, k: Any?): Any? {
+private fun xaAirWproofNtLoop(stk: Any?, k: Any?): Any? {
     when {
         (stk == null || k <= 0L) -> {
             return null
@@ -3060,7 +3060,7 @@ fun xaAirWproofPeerDrop(fn: Any?): Any? {
 }
 
 // True for a parameter fact the peer drop removes.
-fun xaAirWproofPdFactP(f: Any?, vt: Any?): Any? {
+private fun xaAirWproofPdFactP(f: Any?, vt: Any?): Any? {
     if (!pairp(f)) {
         return null
     } else {
@@ -3079,7 +3079,7 @@ fun xaAirWproofPdFactP(f: Any?, vt: Any?): Any? {
 }
 
 // True when a parameter of `ps` carries a fact the peer drop removes.
-fun xaAirWproofPdPsP(ps: Any?, vt: Any?): Any? {
+private fun xaAirWproofPdPsP(ps: Any?, vt: Any?): Any? {
     when {
         ps == null -> {
             return null
@@ -3094,7 +3094,7 @@ fun xaAirWproofPdPsP(ps: Any?, vt: Any?): Any? {
 }
 
 // True when the fact list `fs` holds a fact the peer drop removes.
-fun xaAirWproofPdFsP(fs: Any?, vt: Any?): Any? {
+private fun xaAirWproofPdFsP(fs: Any?, vt: Any?): Any? {
     when {
         fs == null -> {
             return null
@@ -3109,7 +3109,7 @@ fun xaAirWproofPdFsP(fs: Any?, vt: Any?): Any? {
 }
 
 // True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
-fun xaAirWproofPdBlksP(blocks: Any?, b: Any?, vt: Any?): Any? {
+private fun xaAirWproofPdBlksP(blocks: Any?, b: Any?, vt: Any?): Any? {
     when {
         b >= blocks.size -> {
             return null
@@ -3124,7 +3124,7 @@ fun xaAirWproofPdBlksP(blocks: Any?, b: Any?, vt: Any?): Any? {
 }
 
 // Parameters `ps` with the dropped facts removed.
-fun xaAirWproofPdPs(ps: Any?, vt: Any?, acc: Any?): Any? {
+private fun xaAirWproofPdPs(ps: Any?, vt: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -3139,7 +3139,7 @@ fun xaAirWproofPdPs(ps: Any?, vt: Any?, acc: Any?): Any? {
 }
 
 // Fact list `fs` without the dropped facts.
-fun xaAirWproofPdFs(fs: Any?, vt: Any?, acc: Any?): Any? {
+private fun xaAirWproofPdFs(fs: Any?, vt: Any?, acc: Any?): Any? {
     when {
         fs == null -> {
             return reverse(acc)
@@ -3154,7 +3154,7 @@ fun xaAirWproofPdFs(fs: Any?, vt: Any?, acc: Any?): Any? {
 }
 
 // Blocks `b..` with the dropped parameter facts removed.
-fun xaAirWproofPdBlks(blocks: Any?, b: Any?, vt: Any?, acc: Any?): Any? {
+private fun xaAirWproofPdBlks(blocks: Any?, b: Any?, vt: Any?, acc: Any?): Any? {
     if (b >= blocks.size) {
         return reverse(acc)
     } else {
@@ -3183,7 +3183,7 @@ fun xaAirWproofPdBlks(blocks: Any?, b: Any?, vt: Any?, acc: Any?): Any? {
 
 // Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
 // internal `(cert ...)` wrapper is never accepted from input.
-fun xaAirWproofParseFact(hd: Any?, form: Any?): Any? {
+private fun xaAirWproofParseFact(hd: Any?, form: Any?): Any? {
     when {
         hd == "cert" -> {
             return xaAirErr("air-parse: reserved (cert ...) fact")
@@ -3209,7 +3209,7 @@ fun xaAirWproofParseFact(hd: Any?, form: Any?): Any? {
 }
 
 // `(C "P")` terms of a parsed `len-lin` form, or 'bad.
-fun xaAirWproofParseTerms(xs: Any?, acc: Any?): Any? {
+private fun xaAirWproofParseTerms(xs: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return reverse(acc)
@@ -3232,7 +3232,7 @@ fun xaAirWproofParseTerms(xs: Any?, acc: Any?): Any? {
 }
 
 // Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
-fun xaAirWproofFmtFact(f: Any?): Any? {
+private fun xaAirWproofFmtFact(f: Any?): Any? {
     if (f.first == "cert") {
         return "(cert " + xaAirWproofFmtClaim(nth(1L, f)) + ")"
     } else {
@@ -3241,7 +3241,7 @@ fun xaAirWproofFmtFact(f: Any?): Any? {
 }
 
 // Canonical text of a `len-lin` or `shape` claim.
-fun xaAirWproofFmtClaim(f: Any?): Any? {
+private fun xaAirWproofFmtClaim(f: Any?): Any? {
     when {
         !pairp(f) -> {
             return xaStdFormatSexp(f)
@@ -3256,7 +3256,7 @@ fun xaAirWproofFmtClaim(f: Any?): Any? {
 }
 
 // ` (C P)` texts of named `len-lin` terms.
-fun xaAirWproofFmtNamed(ts: Any?, acc: Any?): Any? {
+private fun xaAirWproofFmtNamed(ts: Any?, acc: Any?): Any? {
     if (ts == null) {
         return xaJoinRev(acc)
     } else {
@@ -3269,7 +3269,7 @@ fun xaAirWproofFmtNamed(ts: Any?, acc: Any?): Any? {
 
 // Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
 // `(shape S)` of a `shape` fact.
-fun xaAirWproofFmtCanon(cn: Any?): Any? {
+private fun xaAirWproofFmtCanon(cn: Any?): Any? {
     if (xaAirWproofShapeP(cn) != null) {
         return "(shape " + xaAirSymRepr((nth(1L, cn)).toString()) + ")"
     } else {
@@ -3278,7 +3278,7 @@ fun xaAirWproofFmtCanon(cn: Any?): Any? {
 }
 
 // ` (C J)` texts of canonical terms.
-fun xaAirWproofFmtIdx(ts: Any?, acc: Any?): Any? {
+private fun xaAirWproofFmtIdx(ts: Any?, acc: Any?): Any? {
     if (ts == null) {
         return xaJoinRev(acc)
     } else {
@@ -3292,7 +3292,7 @@ fun xaAirWproofFmtIdx(ts: Any?, acc: Any?): Any? {
 // Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
 // FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
 // generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
-fun xaAirWproofFmtClause(v: Any?): Any? {
+private fun xaAirWproofFmtClause(v: Any?): Any? {
     if (!(pairp(v) && pairp(v.second) && pairp(v.second.second))) {
         return "(attr wproof ?)"
     } else {
@@ -3301,7 +3301,7 @@ fun xaAirWproofFmtClause(v: Any?): Any? {
 }
 
 // ` V` texts of clause operands (`_` for a non-variable operand).
-fun xaAirWproofFmtOps(xs: Any?, acc: Any?): Any? {
+private fun xaAirWproofFmtOps(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return xaJoinRev(acc)
     } else {
@@ -3313,7 +3313,7 @@ fun xaAirWproofFmtOps(xs: Any?, acc: Any?): Any? {
 }
 
 // ` (I KIND FACT)` texts of clause witnesses.
-fun xaAirWproofFmtWits(ws: Any?, acc: Any?): Any? {
+private fun xaAirWproofFmtWits(ws: Any?, acc: Any?): Any? {
     if (ws == null) {
         return xaJoinRev(acc)
     } else {
@@ -3326,7 +3326,7 @@ fun xaAirWproofFmtWits(ws: Any?, acc: Any?): Any? {
 }
 
 // Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
-fun xaAirWproofFmtBody(x: Any?): Any? {
+private fun xaAirWproofFmtBody(x: Any?): Any? {
     val b = if (pairp(x.second)) nth(1L, x) else null
     val k = if (pairp(b)) b.first.toString() else "checked"
     val es = if (pairp(b) && pairp(b.second)) (nth(1L, b)).second else null
@@ -3338,7 +3338,7 @@ fun xaAirWproofFmtBody(x: Any?): Any? {
 }
 
 // ` (I FACT)` texts of a twin's entry facts.
-fun xaAirWproofFmtEntry(es: Any?, acc: Any?): Any? {
+private fun xaAirWproofFmtEntry(es: Any?, acc: Any?): Any? {
     if (es == null) {
         return xaJoinRev(acc)
     } else {
@@ -3350,7 +3350,7 @@ fun xaAirWproofFmtEntry(es: Any?, acc: Any?): Any? {
 }
 
 // True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
-fun xaAirVFcmpPredOkP(pred: Any?): Boolean {
+private fun xaAirVFcmpPredOkP(pred: Any?): Boolean {
     val p = stringDowncase(pred.toString())
     return (p == "eq" ||
         p == "ne" ||
@@ -3634,7 +3634,7 @@ private fun xaAirR2uCloneCopy(lbids: Any?, hbid: Long, blocks: Any?, hname: Any?
     }
 }
 
-fun xaAirR2uCloneAll(k: Long, trip: Long, lbids: Any?, hbid: Long, blocks: Any?, hname: Any?, lsetN: Any?, defkeys: Any?, pfx: Any?, exitOnTrue: Any?, ivbNm: Any?, start: Long, stp: Long, pinP: Any?, acc: Any?): Any? {
+private fun xaAirR2uCloneAll(k: Long, trip: Long, lbids: Any?, hbid: Long, blocks: Any?, hname: Any?, lsetN: Any?, defkeys: Any?, pfx: Any?, exitOnTrue: Any?, ivbNm: Any?, start: Long, stp: Long, pinP: Any?, acc: Any?): Any? {
     if (k >= trip) {
         return acc
     } else {
@@ -4452,7 +4452,7 @@ private fun xaAirR2jApply(fn: Any?, blocks: List<Any?>, nb: Long, hit: Any?): An
     return xaAirOptRebuildFn(fn, blks2)
 }
 
-fun xaAirR2jLoopEx(fn: Any?, rem: Long, maxBi: Long): Any? {
+private fun xaAirR2jLoopEx(fn: Any?, rem: Long, maxBi: Long): Any? {
     if (rem <= 0L) {
         return fn
     } else {

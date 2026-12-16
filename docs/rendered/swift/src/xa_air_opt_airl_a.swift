@@ -900,10 +900,11 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
         let orig = insts[Int(i)]
         let ins = (Int64(subst.count) == 0 ? orig : xaAirOptSubstInst(orig, subst))
         let subChg = !(ins == orig)
-        let dsts = xaAirInstDsts(ins)
-        let iop = xaAirInstOp(ins)
-        let iargs = xaAirInstArgs(ins)
-        let d0 = (pairp(dsts) ? xaAirVDstName(dsts.0) : nil)
+        let iv = vecp(ins)
+        let dsts = (iv != nil ? ins[1] : nth(1, ins))
+        let iop = (iv != nil ? ins[2] : nth(2, ins))
+        let iargs = (iv != nil ? ins[3] : nth(3, ins))
+        let d0 = (pairp(dsts) ? dsts.0.0 : nil)
         let fit61M = nth(0, ext)
         let allocM = nth(1, ext)
         let fstoreM = nth(2, ext)
@@ -926,9 +927,9 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                 chg,
                 iop,
                 iargs,
-                xaAirInstFacts(ins),
-                xaAirInstSrc(ins),
-                xaAirInstAttrs(ins),
+                (iv != nil ? ins[4] : nth(4, ins)),
+                (iv != nil ? ins[5] : nth(5, ins)),
+                (iv != nil ? ins[6] : nth(6, ins)),
                 ins,
                 subChg,
                 fit61M,

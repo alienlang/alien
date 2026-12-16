@@ -47,7 +47,8 @@ pub fn xa_air_rt_s_name(x: Val) -> Val {
 }
 
 /// Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
-pub fn xa_air_rt_s_binding(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_binding(x: Val, env: Val) -> Val {
     let nm = xa_air_rt_s_name(x);
     let entry = xa_sb_get(nm, env);
     if entry.is_none() {
@@ -58,7 +59,8 @@ pub fn xa_air_rt_s_binding(x: Val, env: Val) -> Val {
 }
 
 /// Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
-pub fn xa_air_rt_s_slice(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_slice(x: Val, env: Val) -> Val {
     let b = xa_air_rt_s_binding(x, env);
     if pairp(b) {
         b
@@ -68,7 +70,8 @@ pub fn xa_air_rt_s_slice(x: Val, env: Val) -> Val {
 }
 
 /// Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
-pub fn xa_air_rt_s_mut_slice(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_mut_slice(x: Val, env: Val) -> Val {
     let b = xa_air_rt_s_binding(x, env);
     if (pairp(b) && al_truthy(&(nth(2, b)))) {
         b
@@ -78,7 +81,8 @@ pub fn xa_air_rt_s_mut_slice(x: Val, env: Val) -> Val {
 }
 
 /// Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
-pub fn xa_air_rt_s_params(ps: Val, env: Val, abi_rev: Val, ptr_rev: Val) -> Val {
+// local
+fn xa_air_rt_s_params(ps: Val, env: Val, abi_rev: Val, ptr_rev: Val) -> Val {
     if ps.is_none() {
         vec![env, reverse(abi_rev), reverse(ptr_rev)]
     } else {
@@ -131,7 +135,8 @@ pub fn xa_air_rt_s_fact_add(fs: Val, a: Val, b: Val, c: Val) -> Val {
 }
 
 /// Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends.
-pub fn xa_air_rt_s_fact_add_loop(fs: Val, xs: Val, a: Val, b: Val, c: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_fact_add_loop(fs: Val, xs: Val, a: Val, b: Val, c: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(vec![a, b, c], fs)
     } else if ((nth(0, head(xs)) == a) && (nth(1, head(xs)) == b)) {
@@ -155,7 +160,8 @@ pub fn xa_air_rt_s_fact_add_all(fs: Val, xs: Val) -> Val {
 }
 
 /// One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist).
-pub fn xa_air_rt_s_relax(cs: Val, dist: Val, changed: Val) -> Val {
+// local
+fn xa_air_rt_s_relax(cs: Val, dist: Val, changed: Val) -> Val {
     if cs.is_none() {
         cons(changed, dist)
     } else {
@@ -176,7 +182,8 @@ pub fn xa_air_rt_s_relax(cs: Val, dist: Val, changed: Val) -> Val {
 }
 
 /// Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts).
-pub fn xa_air_rt_s_dists_loop(fs: Val, dist: Val, rounds: Val) -> Val {
+// local
+fn xa_air_rt_s_dists_loop(fs: Val, dist: Val, rounds: Val) -> Val {
     let r = xa_air_rt_s_relax(fs, dist, None);
     if head(r).is_none() {
         tail(r)
@@ -188,7 +195,8 @@ pub fn xa_air_rt_s_dists_loop(fs: Val, dist: Val, rounds: Val) -> Val {
 }
 
 /// Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict.
-pub fn xa_air_rt_s_dists(fs: Val, src: Val) -> Val {
+// local
+fn xa_air_rt_s_dists(fs: Val, src: Val) -> Val {
     xa_air_rt_s_dists_loop(fs, xa_sb_put(src, 0, HashMap::new()), xa_list_len(fs))
 }
 
@@ -207,7 +215,8 @@ pub fn xa_air_rt_s_bound(fs: Val, a: Val, b: Val) -> Val {
 }
 
 /// Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search).
-pub fn xa_air_rt_s_direct_p(fs: Val, a: Val, b: Val, c: Val) -> Val {
+// local
+fn xa_air_rt_s_direct_p(fs: Val, a: Val, b: Val, c: Val) -> Val {
     if fs.is_none() {
         None
     } else if ((nth(0, head(fs)) == a) && (nth(1, head(fs)) == b) && (nth(2, head(fs)) <= c)) {
@@ -228,7 +237,8 @@ pub fn xa_air_rt_s_prove(fs: Val, a: Val, b: Val, c: Val) -> Val {
 }
 
 /// Reverses every fact edge, so distances from x give bounds of x - y instead of y - x.
-pub fn xa_air_rt_s_rev(fs: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_rev(fs: Val, acc: Val) -> Val {
     if fs.is_none() {
         acc
     } else {
@@ -258,14 +268,16 @@ pub fn xa_air_rt_s_src_edges(atoms: Val, src: Val, acc: Val) -> Val {
 }
 
 /// Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
-pub fn xa_air_rt_s_feasible_p(fs: Val) -> Val {
+// local
+fn xa_air_rt_s_feasible_p(fs: Val) -> Val {
     (!((xa_air_rt_s_dists(xa_air_rt_s_src_edges(xa_air_rt_s_atoms(fs, None), "xa-s-src", fs), "xa-s-src")).is_none()))
 }
 
 /// Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
 /// (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
 /// contradiction without mentioning x.
-pub fn xa_air_rt_s_split(fs: Val, x: Val, ins: Val, outs: Val, rest: Val) -> Val {
+// local
+fn xa_air_rt_s_split(fs: Val, x: Val, ins: Val, outs: Val, rest: Val) -> Val {
     if fs.is_none() {
         vec![ins, outs, rest]
     } else if ((nth(0, head(fs)) == x) && (nth(1, head(fs)) == x)) {
@@ -280,7 +292,8 @@ pub fn xa_air_rt_s_split(fs: Val, x: Val, ins: Val, outs: Val, rest: Val) -> Val
 }
 
 /// Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2.
-pub fn xa_air_rt_s_elim_pair(in_: Val, outs: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_elim_pair(in_: Val, outs: Val, fs: Val) -> Val {
     if outs.is_none() {
         fs
     } else {
@@ -289,7 +302,8 @@ pub fn xa_air_rt_s_elim_pair(in_: Val, outs: Val, fs: Val) -> Val {
 }
 
 /// Combines every (u x c1) fact with every (x v c2) fact.
-pub fn xa_air_rt_s_elim_ins(ins: Val, outs: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_elim_ins(ins: Val, outs: Val, fs: Val) -> Val {
     if ins.is_none() {
         fs
     } else {
@@ -331,7 +345,8 @@ pub fn xa_air_rt_s_sar_of_len_p(a: Val, len_nm: Val) -> Val {
 }
 
 /// Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
-pub fn xa_air_rt_s_sar_atoms_for(atoms: Val, len_nm: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_sar_atoms_for(atoms: Val, len_nm: Val, acc: Val) -> Val {
     if atoms.is_none() {
         acc
     } else {
@@ -341,7 +356,8 @@ pub fn xa_air_rt_s_sar_atoms_for(atoms: Val, len_nm: Val, acc: Val) -> Val {
 }
 
 /// Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination).
-pub fn xa_air_rt_s_elim_one(fs: Val, x: Val) -> Val {
+// local
+fn xa_air_rt_s_elim_one(fs: Val, x: Val) -> Val {
     let sp = xa_air_rt_s_split(fs, x, None, None, None);
     xa_air_rt_s_elim_ins(nth(0, sp), nth(1, sp), nth(2, sp))
 }
@@ -356,7 +372,8 @@ pub fn xa_air_rt_s_elim_ones(fs: Val, xs: Val) -> Val {
 }
 
 /// Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`.
-pub fn xa_air_rt_s_elim_mmio_align(fs: Val, len_nm: Val) -> Val {
+// local
+fn xa_air_rt_s_elim_mmio_align(fs: Val, len_nm: Val) -> Val {
     xa_air_rt_s_elim_ones(fs, vec![concat("xa-s-al4-", len_nm), concat("xa-s-al8-", len_nm)])
 }
 
@@ -372,7 +389,8 @@ pub fn xa_air_rt_s_elim(fs: Val, x: Val) -> Val {
 }
 
 /// Eliminates every atom named in xs.
-pub fn xa_air_rt_s_elim_all(fs: Val, xs: Val) -> Val {
+// local
+fn xa_air_rt_s_elim_all(fs: Val, xs: Val) -> Val {
     if xs.is_none() {
         fs
     } else {
@@ -382,7 +400,8 @@ pub fn xa_air_rt_s_elim_all(fs: Val, xs: Val) -> Val {
 
 /// Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
 /// (x x c) is unchanged by the shift.
-pub fn xa_air_rt_s_shift(fs: Val, x: Val, k: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_shift(fs: Val, x: Val, k: Val, acc: Val) -> Val {
     if fs.is_none() {
         acc
     } else {
@@ -395,7 +414,8 @@ pub fn xa_air_rt_s_shift(fs: Val, x: Val, k: Val, acc: Val) -> Val {
 }
 
 /// Returns the larger of two bounds.
-pub fn xa_air_rt_s_max(a: Val, b: Val) -> Val {
+// local
+fn xa_air_rt_s_max(a: Val, b: Val) -> Val {
     if (a > b) {
         a
     } else {
@@ -404,7 +424,8 @@ pub fn xa_air_rt_s_max(a: Val, b: Val) -> Val {
 }
 
 /// Adds the join of both paths' bounds of each a - src (a in atoms) to acc.
-pub fn xa_air_rt_s_join_dst(atoms: Val, src: Val, d1: Val, d2: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_join_dst(atoms: Val, src: Val, d1: Val, d2: Val, acc: Val) -> Val {
     if atoms.is_none() {
         acc
     } else {
@@ -420,7 +441,8 @@ pub fn xa_air_rt_s_join_dst(atoms: Val, src: Val, d1: Val, d2: Val, acc: Val) ->
 }
 
 /// Adds joined bounds for every source atom in srcs.
-pub fn xa_air_rt_s_join_src(srcs: Val, atoms: Val, f1: Val, f2: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_join_src(srcs: Val, atoms: Val, f1: Val, f2: Val, acc: Val) -> Val {
     if srcs.is_none() {
         acc
     } else {
@@ -430,7 +452,8 @@ pub fn xa_air_rt_s_join_src(srcs: Val, atoms: Val, f1: Val, f2: Val, acc: Val) -
 }
 
 /// Keeps the atoms of xs that also occur in ys.
-pub fn xa_air_rt_s_common(xs: Val, ys: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_common(xs: Val, ys: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else if al_truthy(&(xa_air_rt_in_list_p(head(xs), ys))) {
@@ -442,7 +465,8 @@ pub fn xa_air_rt_s_common(xs: Val, ys: Val, acc: Val) -> Val {
 
 /// Facts holding after either of two paths: every bound derivable on both, at the weaker constant
 /// (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
-pub fn xa_air_rt_s_join(f1: Val, f2: Val) -> Val {
+// local
+fn xa_air_rt_s_join(f1: Val, f2: Val) -> Val {
     if (f1 == f2) {
         f1
     } else if (!al_truthy(&(xa_air_rt_s_feasible_p(f1)))) {
@@ -465,7 +489,8 @@ pub fn xa_air_rt_s_join_all(fss: Val, fs: Val) -> Val {
 }
 
 /// Returns true if the source expression x mentions any symbol in names.
-pub fn xa_air_rt_s_mentions_p(stk: Val, names: Val) -> Val {
+// local
+fn xa_air_rt_s_mentions_p(stk: Val, names: Val) -> Val {
     if stk.is_none() {
         None
     } else if symbolp(head(stk)) {
@@ -498,7 +523,8 @@ pub fn xa_air_rt_s_assigned(stk: Val, acc: Val) -> Val {
 /// Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
 /// Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
 /// e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
-pub fn xa_air_rt_s_room_p(fs: Val, p: Val, k: Val) -> Val {
+// local
+fn xa_air_rt_s_room_p(fs: Val, p: Val, k: Val) -> Val {
     if ((p == xa_air_rt_s_zero()) || (k == 0)) {
         true
     } else if ((p.len() >= 9) &&
@@ -513,7 +539,8 @@ pub fn xa_air_rt_s_room_p(fs: Val, p: Val, k: Val) -> Val {
 }
 
 /// Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim.
-pub fn xa_air_rt_s_room_keys(ks: Val, d: Val, p: Val, lim: Val, zcap: Val) -> Val {
+// local
+fn xa_air_rt_s_room_keys(ks: Val, d: Val, p: Val, lim: Val, zcap: Val) -> Val {
     if (ks.is_none() || d.is_none()) {
         None
     } else {
@@ -535,7 +562,8 @@ pub fn xa_air_rt_s_room_keys(ks: Val, d: Val, p: Val, lim: Val, zcap: Val) -> Va
 }
 
 /// Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
-pub fn xa_air_rt_s_syms(stk: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_syms(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else if symbolp(head(stk)) {
@@ -583,7 +611,8 @@ pub fn xa_air_rt_s_flow_syms(stk: Val, acc: Val) -> Val {
 }
 
 /// Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
-pub fn xa_air_rt_s_value_syms(stk: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_value_syms(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -607,7 +636,8 @@ pub fn xa_air_rt_s_value_syms(stk: Val, acc: Val) -> Val {
 }
 
 /// Adds the symbols of xs missing from rel; returns (changed . rel).
-pub fn xa_air_rt_s_rel_add(xs: Val, rel: Val, changed: Val) -> Val {
+// local
+fn xa_air_rt_s_rel_add(xs: Val, rel: Val, changed: Val) -> Val {
     if xs.is_none() {
         cons(changed, rel)
     } else if al_truthy(&(xa_air_rt_in_list_p(head(xs), rel))) {
@@ -618,7 +648,8 @@ pub fn xa_air_rt_s_rel_add(xs: Val, rel: Val, changed: Val) -> Val {
 }
 
 /// Returns true if any symbol of xs is in rel.
-pub fn xa_air_rt_s_rel_any_p(xs: Val, rel: Val) -> Val {
+// local
+fn xa_air_rt_s_rel_any_p(xs: Val, rel: Val) -> Val {
     if xs.is_none() {
         None
     } else if al_truthy(&(xa_air_rt_in_list_p(head(xs), rel))) {
@@ -630,7 +661,8 @@ pub fn xa_air_rt_s_rel_any_p(xs: Val, rel: Val) -> Val {
 
 /// Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
 /// e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
-pub fn xa_air_rt_s_rel_flow(x: Val, e: Val, rel: Val, changed: Val) -> Val {
+// local
+fn xa_air_rt_s_rel_flow(x: Val, e: Val, rel: Val, changed: Val) -> Val {
     let xs = xa_air_rt_s_value_syms(vec![e], None);
     if al_truthy(&(xa_air_rt_in_list_p(x, rel))) {
         xa_air_rt_s_rel_add(xs, rel, changed)
@@ -642,7 +674,8 @@ pub fn xa_air_rt_s_rel_flow(x: Val, e: Val, rel: Val, changed: Val) -> Val {
 }
 
 /// Applies the relevance flow rule to every (name i64 init) binding of a let/let* list.
-pub fn xa_air_rt_s_rel_binds(bs: Val, rel: Val, changed: Val) -> Val {
+// local
+fn xa_air_rt_s_rel_binds(bs: Val, rel: Val, changed: Val) -> Val {
     if (!pairp(bs)) {
         cons(changed, rel)
     } else if (al_truthy(&(xa_air_rt_s_form_p(head(bs), 3))) && symbolp(head(head(bs)))) {
@@ -764,7 +797,8 @@ pub fn xa_air_rt_s_rel_pass(stk: Val, rel: Val, changed: Val) -> Val {
 }
 
 /// Repeats relevance passes over the body until no symbol is added.
-pub fn xa_air_rt_s_rel_fix(body: Val, rel: Val) -> Val {
+// local
+fn xa_air_rt_s_rel_fix(body: Val, rel: Val) -> Val {
     let r = xa_air_rt_s_rel_pass(body, rel, None);
     if al_truthy(&(head(r))) {
         xa_air_rt_s_rel_fix(body, tail(r))
@@ -776,12 +810,14 @@ pub fn xa_air_rt_s_rel_fix(body: Val, rel: Val) -> Val {
 /// Map of locals that can matter to a bounds proof (by name, flow-insensitively), seeded with the slice
 /// parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
 /// the fact graph small and only ever loses precision.
-pub fn xa_air_rt_s_relevant(body: Val, seeds: Val) -> Val {
+// local
+fn xa_air_rt_s_relevant(body: Val, seeds: Val) -> Val {
     xa_air_rt_s_rel_map(xa_air_rt_s_rel_fix(body, seeds), HashMap::new())
 }
 
 /// Symbols of the slice parameters in a typed parameter list (the relevance seeds).
-pub fn xa_air_rt_s_slice_syms(ps: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_slice_syms(ps: Val, acc: Val) -> Val {
     if (!pairp(ps)) {
         acc
     } else if (al_truthy(&(xa_air_rt_s_form_p(head(ps), 2))) &&
@@ -794,7 +830,8 @@ pub fn xa_air_rt_s_slice_syms(ps: Val, acc: Val) -> Val {
 }
 
 /// Converts a symbol list into a name-string set.
-pub fn xa_air_rt_s_rel_map(syms: Val, m: Val) -> Val {
+// local
+fn xa_air_rt_s_rel_map(syms: Val, m: Val) -> Val {
     if syms.is_none() {
         m
     } else {
@@ -824,7 +861,8 @@ pub fn xa_air_rt_s_rel_p(a: Val, env: Val) -> Val {
 }
 
 /// Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
-pub fn xa_air_rt_s_small_lit(x: Val) -> Val {
+// local
+fn xa_air_rt_s_small_lit(x: Val) -> Val {
     if (numberp(x) && (!f64p(x)) && al_truthy(&(xa_air_rt_s_small_p(x)))) {
         x
     } else {
@@ -833,7 +871,8 @@ pub fn xa_air_rt_s_small_lit(x: Val) -> Val {
 }
 
 /// Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil.
-pub fn xa_air_rt_s_const_form(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_const_form(x: Val, env: Val) -> Val {
     let stbl = xa_sb_get_val("xa-s-structs", env);
     if (stbl.is_none() || (!pairp(x))) {
         None
@@ -865,7 +904,8 @@ pub fn xa_air_rt_s_const_form(x: Val, env: Val) -> Val {
 }
 
 /// Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil.
-pub fn xa_air_rt_s_small_lit_env(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_small_lit_env(x: Val, env: Val) -> Val {
     let k = xa_air_rt_s_small_lit(x);
     if (!k.is_none()) {
         k
@@ -880,12 +920,14 @@ pub fn xa_air_rt_s_small_lit_env(x: Val, env: Val) -> Val {
 }
 
 /// Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`.
-pub fn xa_air_rt_s_sar_atom(k: Val, len_nm: Val) -> Val {
+// local
+fn xa_air_rt_s_sar_atom(k: Val, len_nm: Val) -> Val {
     concat("xa-s-sar-", concat(number_to_string(k), concat("-", len_nm)))
 }
 
 /// Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const.
-pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
     let k = xa_air_rt_s_small_lit_env(x, env);
     if (!k.is_none()) {
         cons(xa_air_rt_s_zero(), k)
@@ -926,7 +968,8 @@ pub fn xa_air_rt_s_lin_atom(x: Val, env: Val) -> Val {
 
 /// Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 /// Returns (innermost-term . constants innermost-first).
-pub fn xa_air_rt_s_lin_peel(x: Val, env: Val, ks: Val) -> Val {
+// local
+fn xa_air_rt_s_lin_peel(x: Val, env: Val, ks: Val) -> Val {
     if (al_truthy(&(xa_air_rt_s_form_p(x, 3))) &&
         (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-")))) {
         let kr = xa_air_rt_s_small_lit_env(nth(2, x), env);
@@ -944,7 +987,8 @@ pub fn xa_air_rt_s_lin_peel(x: Val, env: Val, ks: Val) -> Val {
 }
 
 /// Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range.
-pub fn xa_air_rt_s_lin_sum(fs: Val, p: Val, k: Val, ks: Val) -> Val {
+// local
+fn xa_air_rt_s_lin_sum(fs: Val, p: Val, k: Val, ks: Val) -> Val {
     if ks.is_none() {
         cons(p, k)
     } else {
@@ -958,7 +1002,8 @@ pub fn xa_air_rt_s_lin_sum(fs: Val, p: Val, k: Val, ks: Val) -> Val {
 }
 
 /// Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
-pub fn xa_air_rt_s_lin(x: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_lin(x: Val, env: Val, fs: Val) -> Val {
     let pk = xa_air_rt_s_lin_peel(x, env, None);
     let base = xa_air_rt_s_lin_atom(head(pk), env);
     if base.is_none() {
@@ -969,7 +1014,8 @@ pub fn xa_air_rt_s_lin(x: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Records lin(a) - lin(b) <= c when both sides are linear terms.
-pub fn xa_air_rt_s_fact_lin(fs: Val, la: Val, lb: Val, c: Val) -> Val {
+// local
+fn xa_air_rt_s_fact_lin(fs: Val, la: Val, lb: Val, c: Val) -> Val {
     if (la.is_none() || lb.is_none()) {
         fs
     } else {
@@ -978,7 +1024,8 @@ pub fn xa_air_rt_s_fact_lin(fs: Val, la: Val, lb: Val, c: Val) -> Val {
 }
 
 /// Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
-pub fn xa_air_rt_s_rel_lin(x: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_rel_lin(x: Val, env: Val, fs: Val) -> Val {
     let l = xa_air_rt_s_lin(x, env, fs);
     if ((!l.is_none()) && al_truthy(&(xa_air_rt_s_rel_p(head(l), env)))) {
         l
@@ -988,7 +1035,8 @@ pub fn xa_air_rt_s_rel_lin(x: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Returns true if linear term l is provably >= 0.
-pub fn xa_air_rt_s_nonneg_p(fs: Val, l: Val) -> Val {
+// local
+fn xa_air_rt_s_nonneg_p(fs: Val, l: Val) -> Val {
     if (!l.is_none()) {
         xa_air_rt_s_prove(fs, xa_air_rt_s_zero(), head(l), tail(l))
     } else {
@@ -997,7 +1045,8 @@ pub fn xa_air_rt_s_nonneg_p(fs: Val, l: Val) -> Val {
 }
 
 /// Adds the facts implied by comparison `(op a b)` evaluating to pol.
-pub fn xa_air_rt_s_cmp_facts(op: Val, a: Val, b: Val, pol: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_cmp_facts(op: Val, a: Val, b: Val, pol: Val, env: Val, fs: Val) -> Val {
     if al_eq(op, sym(">")) {
         xa_air_rt_s_cmp_facts_lin(sym("<"), b, a, pol, env, fs)
     } else if al_eq(op, sym(">=")) {
@@ -1012,7 +1061,8 @@ pub fn xa_air_rt_s_cmp_facts(op: Val, a: Val, b: Val, pol: Val, env: Val, fs: Va
 }
 
 /// Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
-pub fn xa_air_rt_s_cmp_facts_lin(op: Val, a: Val, b: Val, pol: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_cmp_facts_lin(op: Val, a: Val, b: Val, pol: Val, env: Val, fs: Val) -> Val {
     let fa = xa_air_rt_s_after_read(a, env, fs, fs);
     let fs_2 = xa_air_rt_s_after_read(b, env, fs, fa);
     let la = xa_air_rt_s_rel_lin(a, env, fs_2);
@@ -1087,7 +1137,8 @@ pub fn xa_air_rt_s_cond_facts(c: Val, pol: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order.
-pub fn xa_air_rt_s_conj_facts(cs: Val, pol: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_conj_facts(cs: Val, pol: Val, env: Val, fs: Val) -> Val {
     if cs.is_none() {
         fs
     } else {
@@ -1096,12 +1147,14 @@ pub fn xa_air_rt_s_conj_facts(cs: Val, pol: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Facts after local x takes the value of an if-expression: the join of both arms under their conditions.
-pub fn xa_air_rt_s_assign_if(fs: Val, x: Val, e: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_assign_if(fs: Val, x: Val, e: Val, env: Val) -> Val {
     xa_air_rt_s_join(xa_air_rt_s_assign(xa_air_rt_s_cond_facts(nth(1, e), true, env, fs), x, nth(2, e), env), xa_air_rt_s_assign(xa_air_rt_s_cond_facts(nth(1, e), None, env, fs), x, nth(3, e), env))
 }
 
 /// Returns the absolute upper bound of a linear expression, if known against zero.
-pub fn xa_air_rt_s_upper(e: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_upper(e: Val, env: Val, fs: Val) -> Val {
     let l = xa_air_rt_s_lin(e, env, fs);
     let hi = (if l.is_none() { None } else { xa_air_rt_s_bound(fs, head(l), xa_air_rt_s_zero()) });
     if hi.is_none() {
@@ -1112,7 +1165,8 @@ pub fn xa_air_rt_s_upper(e: Val, env: Val, fs: Val) -> Val {
 }
 
 /// A nonnegative AND operand bounds the result above and clears its sign bit.
-pub fn xa_air_rt_s_mask_upper(e: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_mask_upper(e: Val, env: Val, fs: Val) -> Val {
     let c = xa_air_rt_s_const_form(e, env);
     let k = (if numberp(e) { e } else { c });
     let hi = (if k.is_none() { xa_air_rt_s_upper(e, env, fs) } else { k });
@@ -1126,7 +1180,8 @@ pub fn xa_air_rt_s_mask_upper(e: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Bounds directly recognizable unsigned loads, logical shifts, and nonnegative linear expressions.
-pub fn xa_air_rt_s_upper_atom(e: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_upper_atom(e: Val, env: Val, fs: Val) -> Val {
     let span = xa_air_rt_s_read_span(e, env);
     if (!span.is_none()) {
         let w = nth(3, span);
@@ -1149,7 +1204,8 @@ pub fn xa_air_rt_s_upper_atom(e: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Combines two bounds, rejecting additions and multiplications that can wrap into the signed range.
-pub fn xa_air_rt_s_upper_merge(op: Val, a: Val, b: Val) -> Val {
+// local
+fn xa_air_rt_s_upper_merge(op: Val, a: Val, b: Val) -> Val {
     if al_eq(op, sym("bit-and")) {
         if a.is_none() {
             b
@@ -1173,7 +1229,8 @@ pub fn xa_air_rt_s_upper_merge(op: Val, a: Val, b: Val) -> Val {
 }
 
 /// Evaluates bounds in postorder using an explicit stack, keeping Stage-0 recursion tail-only.
-pub fn xa_air_rt_s_upper_loop(work: Val, vals: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_upper_loop(work: Val, vals: Val, env: Val, fs: Val) -> Val {
     if work.is_none() {
         head(vals)
     } else {
@@ -1208,12 +1265,14 @@ pub fn xa_air_rt_s_upper_loop(work: Val, vals: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Returns an absolute upper bound for a nonnegative expression, or nil when it cannot be proved.
-pub fn xa_air_rt_s_unsigned_upper(e: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_unsigned_upper(e: Val, env: Val, fs: Val) -> Val {
     xa_air_rt_s_upper_loop(vec![vec![sym("expr"), e]], None, env, fs)
 }
 
 /// Returns exponent k (1..30) when c == 2^k, or nil otherwise.
-pub fn xa_air_rt_s_pow2_shift(c: Val) -> Val {
+// local
+fn xa_air_rt_s_pow2_shift(c: Val) -> Val {
     if (numberp(c) && (!f64p(c)) && (c >= 2) && (c <= 1073741824)) {
         let k = xa_air_opt_u64_pow2_exp(c);
         if ((k >= 1) && (k <= 30)) {
@@ -1227,7 +1286,8 @@ pub fn xa_air_rt_s_pow2_shift(c: Val) -> Val {
 }
 
 /// Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
-pub fn xa_air_rt_s_scale_expr(e: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_scale_expr(e: Val, env: Val) -> Val {
     if (!(al_truthy(&(xa_air_rt_s_form_p(e, 3))))) {
         None
     } else {
@@ -1257,7 +1317,8 @@ pub fn xa_air_rt_s_scale_expr(e: Val, env: Val) -> Val {
 
 /// Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
 /// Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
-pub fn xa_air_rt_s_sar_margin(fs: Val, lb: Val, sar_atom: Val, k: Val) -> Val {
+// local
+fn xa_air_rt_s_sar_margin(fs: Val, lb: Val, sar_atom: Val, k: Val) -> Val {
     if (!(al_truthy(&(xa_air_rt_s_nonneg_p(fs, lb))))) {
         None
     } else {
@@ -1283,7 +1344,8 @@ pub fn xa_air_rt_s_sar_margin(fs: Val, lb: Val, sar_atom: Val, k: Val) -> Val {
 }
 
 /// Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs.
-pub fn xa_air_rt_s_sar_bounds_loop(atoms: Val, pfx: Val, plen: Val, fs: Val, lb: Val, k: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_sar_bounds_loop(atoms: Val, pfx: Val, plen: Val, fs: Val, lb: Val, k: Val, acc: Val) -> Val {
     if atoms.is_none() {
         acc
     } else {
@@ -1306,7 +1368,8 @@ pub fn xa_air_rt_s_sar_bounds_loop(atoms: Val, pfx: Val, plen: Val, fs: Val, lb:
 }
 
 /// Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs.
-pub fn xa_air_rt_s_sar_add_bounds(fs: Val, x: Val, bs: Val) -> Val {
+// local
+fn xa_air_rt_s_sar_add_bounds(fs: Val, x: Val, bs: Val) -> Val {
     if bs.is_none() {
         fs
     } else {
@@ -1320,7 +1383,8 @@ pub fn xa_air_rt_s_sar_add_bounds(fs: Val, x: Val, bs: Val) -> Val {
 }
 
 /// Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index.
-pub fn xa_air_rt_s_sar_bounds(fs: Val, e: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_sar_bounds(fs: Val, e: Val, env: Val) -> Val {
     let sc = xa_air_rt_s_scale_expr(e, env);
     if sc.is_none() {
         None
@@ -1337,7 +1401,8 @@ pub fn xa_air_rt_s_sar_bounds(fs: Val, e: Val, env: Val) -> Val {
 }
 
 /// Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound.
-pub fn xa_air_rt_s_disp_safe_p(ks: Val, cur: Val, max_disp: Val) -> Val {
+// local
+fn xa_air_rt_s_disp_safe_p(ks: Val, cur: Val, max_disp: Val) -> Val {
     if ks.is_none() {
         true
     } else {
@@ -1351,7 +1416,8 @@ pub fn xa_air_rt_s_disp_safe_p(ks: Val, cur: Val, max_disp: Val) -> Val {
 }
 
 /// Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts.
-pub fn xa_air_rt_s_scaled_inbounds_p(idx: Val, n: Val, w: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_scaled_inbounds_p(idx: Val, n: Val, w: Val, env: Val, fs: Val) -> Val {
     let pk = xa_air_rt_s_lin_peel(idx, env, None);
     let sc = xa_air_rt_s_scale_expr(head(pk), env);
     if sc.is_none() {
@@ -1370,7 +1436,8 @@ pub fn xa_air_rt_s_scaled_inbounds_p(idx: Val, n: Val, w: Val, env: Val, fs: Val
 }
 
 /// Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
-pub fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
     if (!(al_truthy(&(xa_air_rt_s_rel_p(x, env))))) {
         xa_air_rt_s_elim(fs, x)
     } else if (al_truthy(&(xa_air_rt_s_form_p(e, 4))) && al_eq(head(e), sym("if"))) {
@@ -1393,7 +1460,8 @@ pub fn xa_air_rt_s_assign(fs: Val, x: Val, e: Val, env: Val) -> Val {
 }
 
 /// Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
-pub fn xa_air_rt_s_assign_lin(fs: Val, x: Val, l: Val) -> Val {
+// local
+fn xa_air_rt_s_assign_lin(fs: Val, x: Val, l: Val) -> Val {
     if (l.is_none() || al_truthy(&(xa_air_rt_s_sum_has_p(head(l), x)))) {
         xa_air_rt_s_elim(fs, x)
     } else if (head(l) == x) {
@@ -1429,7 +1497,8 @@ pub fn xa_air_rt_s_check_mode(idx: Val, sl: Val, w: Val, env: Val, fs: Val) -> V
 
 /// True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
 /// guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
-pub fn xa_air_rt_s_small_top_p(fs: Val, l: Val, w: Val) -> Val {
+// local
+fn xa_air_rt_s_small_top_p(fs: Val, l: Val, w: Val) -> Val {
     let u = xa_air_rt_s_bound(fs, head(l), xa_air_rt_s_zero());
     ((!u.is_none()) && ((u + (tail(l) + w)) <= 4611686018427387904))
 }
@@ -1448,7 +1517,8 @@ pub fn xa_air_rt_s_provable(fs: Val, cands: Val, acc: Val) -> Val {
 }
 
 /// Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
-pub fn xa_air_rt_s_cands_ys(ys: Val, x: Val, dfw: Val, dbw: Val, assigned: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_cands_ys(ys: Val, x: Val, dfw: Val, dbw: Val, assigned: Val, acc: Val) -> Val {
     if ys.is_none() {
         acc
     } else {
@@ -1469,7 +1539,8 @@ pub fn xa_air_rt_s_cands_ys(ys: Val, x: Val, dfw: Val, dbw: Val, assigned: Val, 
 }
 
 /// Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
-pub fn xa_air_rt_s_loop_cands(xs: Val, fs: Val, assigned: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_loop_cands(xs: Val, fs: Val, assigned: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else {
@@ -1479,7 +1550,8 @@ pub fn xa_air_rt_s_loop_cands(xs: Val, fs: Val, assigned: Val, acc: Val) -> Val 
 }
 
 /// Drops facts about names from the break-point fact sets recorded since old (they leave a let scope).
-pub fn xa_air_rt_s_brk_elim(brk: Val, old: Val, names: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_brk_elim(brk: Val, old: Val, names: Val, acc: Val) -> Val {
     if (al_eq(brk, old) || (!pairp(brk))) {
         xa_rev_prepend(acc, brk)
     } else {
@@ -1499,7 +1571,8 @@ pub fn xa_air_rt_s_expr(x: Val, want: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
-pub fn xa_air_rt_s_bool_args(xs: Val, pol: Val, env: Val, fs: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_bool_args(xs: Val, pol: Val, env: Val, fs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -1673,7 +1746,8 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Returns true if op is a whitelisted total 64-bit unary ALU operator.
-pub fn xa_air_rt_s_unop_p(op: Val) -> Val {
+// local
+fn xa_air_rt_s_unop_p(op: Val) -> Val {
     xa_air_rt_in_list_p(
         op,
         vec![
@@ -1689,7 +1763,8 @@ pub fn xa_air_rt_s_unop_p(op: Val) -> Val {
 }
 
 /// Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
-pub fn xa_air_rt_s_binop_p(op: Val) -> Val {
+// local
+fn xa_air_rt_s_binop_p(op: Val) -> Val {
     xa_air_rt_in_list_p(
         op,
         vec![
@@ -1716,7 +1791,8 @@ pub fn xa_air_rt_s_binop_p(op: Val) -> Val {
 }
 
 /// Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
-pub fn xa_air_rt_s_binop_target(op: Val) -> Val {
+// local
+fn xa_air_rt_s_binop_target(op: Val) -> Val {
     if al_eq(op, sym("bit-and")) {
         sym("and")
     } else if al_eq(op, sym("bit-or")) {
@@ -1731,12 +1807,14 @@ pub fn xa_air_rt_s_binop_target(op: Val) -> Val {
 }
 
 /// Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
-pub fn xa_air_rt_s_shift_p(op: Val) -> Val {
+// local
+fn xa_air_rt_s_shift_p(op: Val) -> Val {
     xa_air_rt_in_list_p(op, vec![sym("shl"), sym("shr"), sym("sar")])
 }
 
 /// Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics.
-pub fn xa_air_rt_s_shift_expr(op: Val, a: Val, b: Val) -> Val {
+// local
+fn xa_air_rt_s_shift_expr(op: Val, a: Val, b: Val) -> Val {
     let n = (if numberp(b) { al_mod((al_mod(b, 64) + 64), 64) } else { b });
     if (al_eq(op, sym("shl")) && numberp(a) && numberp(n)) {
         let u = al_mod((al_mod((a * xa_air_h2l_pow2_val_loop(n, 1)), 18446744073709551616i128) + 18446744073709551616i128), 18446744073709551616i128);
@@ -1747,7 +1825,8 @@ pub fn xa_air_rt_s_shift_expr(op: Val, a: Val, b: Val) -> Val {
 }
 
 /// Materialize a single-bit mask from a boolean without branching. All other conditional arms stay lazy.
-pub fn xa_air_rt_s_if_value(c: Val, a: Val, b: Val) -> Val {
+// local
+fn xa_air_rt_s_if_value(c: Val, a: Val, b: Val) -> Val {
     if (numberp(a) && numberp(b)) {
         let flip = (a == 0);
         let bit = (if al_truthy(&(flip)) { b } else { a });
@@ -1771,7 +1850,8 @@ pub fn xa_air_rt_s_if_value(c: Val, a: Val, b: Val) -> Val {
 
 /// Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
 /// such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
-pub fn xa_air_rt_s_eq_root(fs: Val, cur: Val, atom: Val, base_k: Val, max_off: Val, env: Val, best_r: Val, best_d: Val) -> Val {
+// local
+fn xa_air_rt_s_eq_root(fs: Val, cur: Val, atom: Val, base_k: Val, max_off: Val, env: Val, best_r: Val, best_d: Val) -> Val {
     if cur.is_none() {
         if best_r.is_none() {
             cons(atom, base_k)
@@ -1799,7 +1879,8 @@ pub fn xa_air_rt_s_eq_root(fs: Val, cur: Val, atom: Val, base_k: Val, max_off: V
 
 /// Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
 /// canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
-pub fn xa_air_rt_s_split_base_off(idx_src: Val, extra_off: Val, w: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_split_base_off(idx_src: Val, extra_off: Val, w: Val, env: Val, fs: Val) -> Val {
     let l = xa_air_rt_s_lin(idx_src, env, fs);
     if l.is_none() {
         None
@@ -1827,7 +1908,8 @@ pub fn xa_air_rt_s_split_base_off(idx_src: Val, extra_off: Val, w: Val, env: Val
 }
 
 /// Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`).
-pub fn xa_air_rt_s_mem_sym(w: Val) -> Val {
+// local
+fn xa_air_rt_s_mem_sym(w: Val) -> Val {
     if (w == 1) {
         sym("i8")
     } else if (w == 2) {
@@ -1840,7 +1922,8 @@ pub fn xa_air_rt_s_mem_sym(w: Val) -> Val {
 }
 
 /// Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64.
-pub fn xa_air_rt_s_vmax(w: Val) -> Val {
+// local
+fn xa_air_rt_s_vmax(w: Val) -> Val {
     if (w == 1) {
         255
     } else if (w == 2) {
@@ -1853,7 +1936,8 @@ pub fn xa_air_rt_s_vmax(w: Val) -> Val {
 }
 
 /// Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds).
-pub fn xa_air_rt_s_val_atom_in_range_p(e: Val, vmax: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_val_atom_in_range_p(e: Val, vmax: Val, env: Val, fs: Val) -> Val {
     if (numberp(e) && (!f64p(e))) {
         ((e >= 0) && (e <= vmax))
     } else if (!((xa_air_rt_s_read_span(e, env)).is_none())) {
@@ -1867,7 +1951,8 @@ pub fn xa_air_rt_s_val_atom_in_range_p(e: Val, vmax: Val, env: Val, fs: Val) -> 
 }
 
 /// Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`).
-pub fn xa_air_rt_s_val_range_loop(stk: Val, env: Val, fuel: Val) -> Val {
+// local
+fn xa_air_rt_s_val_range_loop(stk: Val, env: Val, fuel: Val) -> Val {
     if stk.is_none() {
         true
     } else if (fuel <= 0) {
@@ -1917,12 +2002,14 @@ pub fn xa_air_rt_s_val_range_loop(stk: Val, env: Val, fuel: Val) -> Val {
 }
 
 /// True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`.
-pub fn xa_air_rt_s_val_in_range_p(e: Val, vmax: Val, env: Val, fs: Val, fuel: Val) -> Val {
+// local
+fn xa_air_rt_s_val_in_range_p(e: Val, vmax: Val, env: Val, fs: Val, fuel: Val) -> Val {
     xa_air_rt_s_val_range_loop(vec![vec![e, vmax, fs]], env, al_wrap((fuel * 4)))
 }
 
 /// Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants.
-pub fn xa_air_rt_s_emit_elided_load(w: Val, extra_off: Val, sl: Val, idx_src: Val, idx: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_emit_elided_load(w: Val, extra_off: Val, sl: Val, idx_src: Val, idx: Val, env: Val, fs: Val) -> Val {
     let ptr = head(sl);
     let slen = nth(1, sl);
     let ms = xa_air_rt_s_mem_sym(w);
@@ -1954,7 +2041,8 @@ pub fn xa_air_rt_s_emit_elided_load(w: Val, extra_off: Val, sl: Val, idx_src: Va
 }
 
 /// Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven.
-pub fn xa_air_rt_s_emit_elided_store(w: Val, extra_off: Val, sl: Val, idx_src: Val, idx: Val, val_src: Val, val: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_emit_elided_store(w: Val, extra_off: Val, sl: Val, idx_src: Val, idx: Val, val_src: Val, val: Val, env: Val, fs: Val) -> Val {
     let ptr = head(sl);
     let slen = nth(1, sl);
     let ms = xa_air_rt_s_mem_sym(w);
@@ -2034,7 +2122,8 @@ pub fn xa_air_rt_s_mmio_aligned_p(sl: Val, idx: Val, w: Val, fs: Val) -> Val {
 }
 
 /// Describes a checked read as (slice index span width), or nil for a different expression.
-pub fn xa_air_rt_s_read_span(e: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_read_span(e: Val, env: Val) -> Val {
     if (!pairp(e)) {
         None
     } else if al_truthy(&(xa_air_rt_s_form_p(e, 3))) {
@@ -2074,7 +2163,8 @@ pub fn xa_air_rt_s_read_span(e: Val, env: Val) -> Val {
 
 /// Learns the minimum length and index bounds on the continuation of a checked access.
 /// Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
-pub fn xa_air_rt_s_after_access(sl: Val, index: Val, span: Val, env: Val, entry: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_after_access(sl: Val, index: Val, span: Val, env: Val, entry: Val, fs: Val) -> Val {
     let n = symbol_to_string(nth(1, sl));
     let z = xa_air_rt_s_zero();
     let idx = xa_air_rt_s_rel_lin(index, env, entry);
@@ -2087,7 +2177,8 @@ pub fn xa_air_rt_s_after_access(sl: Val, index: Val, span: Val, env: Val, entry:
 }
 
 /// Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or).
-pub fn xa_air_rt_s_after_read_loop(stk: Val, env: Val, entry: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_after_read_loop(stk: Val, env: Val, entry: Val, fs: Val) -> Val {
     if stk.is_none() {
         fs
     } else {
@@ -2120,12 +2211,14 @@ pub fn xa_air_rt_s_after_read_loop(stk: Val, env: Val, entry: Val, fs: Val) -> V
 }
 
 /// Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
-pub fn xa_air_rt_s_after_read(e: Val, env: Val, entry: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_after_read(e: Val, env: Val, entry: Val, fs: Val) -> Val {
     xa_air_rt_s_after_read_loop(vec![e], env, entry, fs)
 }
 
 /// Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
-pub fn xa_air_rt_s_bindings(bs: Val, env: Val, fs: Val, acc: Val, names: Val) -> Val {
+// local
+fn xa_air_rt_s_bindings(bs: Val, env: Val, fs: Val, acc: Val, names: Val) -> Val {
     if bs.is_none() {
         vec![reverse(acc), env, fs, names]
     } else {
@@ -2145,7 +2238,8 @@ pub fn xa_air_rt_s_bindings(bs: Val, env: Val, fs: Val, acc: Val, names: Val) ->
 /// Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
 /// Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
 /// Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
-pub fn xa_air_rt_s_let_bindings(bs: Val, outer_env: Val, body_env: Val, fs0: Val, fs: Val, seen: Val, acc: Val, syms: Val) -> Val {
+// local
+fn xa_air_rt_s_let_bindings(bs: Val, outer_env: Val, body_env: Val, fs0: Val, fs: Val, seen: Val, acc: Val, syms: Val) -> Val {
     if bs.is_none() {
         vec![reverse(acc), body_env, fs, xa_air_rt_s_sym_names(syms, None)]
     } else {
@@ -2173,7 +2267,8 @@ pub fn xa_air_rt_s_let_bindings(bs: Val, outer_env: Val, body_env: Val, fs0: Val
 }
 
 /// Converts bound symbols to their name strings.
-pub fn xa_air_rt_s_sym_names(syms: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_sym_names(syms: Val, acc: Val) -> Val {
     if syms.is_none() {
         acc
     } else {
@@ -2209,7 +2304,8 @@ pub fn xa_air_rt_s_stmts(xs: Val, env: Val, fs: Val, brk: Val, acc: Val, exits: 
 }
 
 /// Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
-pub fn xa_air_rt_s_scope(head_2: Val, b: Val, body: Val, brk: Val) -> Val {
+// local
+fn xa_air_rt_s_scope(head_2: Val, b: Val, body: Val, brk: Val) -> Val {
     let r = xa_air_rt_s_stmts(body, nth(1, b), nth(2, b), brk, None, None);
     let names = nth(3, b);
     vec![
@@ -2221,7 +2317,8 @@ pub fn xa_air_rt_s_scope(head_2: Val, b: Val, body: Val, brk: Val) -> Val {
 }
 
 /// Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt.
-pub fn xa_air_rt_s_arm(x: Val, env: Val, fs: Val, brk: Val) -> Val {
+// local
+fn xa_air_rt_s_arm(x: Val, env: Val, fs: Val, brk: Val) -> Val {
     let r = xa_air_rt_s_stmts(vec![x], env, fs, brk, None, None);
     vec![head(nth(0, r)), nth(1, r), nth(2, r), nth(3, r)]
 }
@@ -2289,7 +2386,8 @@ pub fn xa_air_rt_s_rewrite_add_cmp(c: Val, env: Val, fs: Val, assigned: Val) -> 
 
 /// Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
 /// `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
-pub fn xa_air_rt_s_atomic_form(x: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_atomic_form(x: Val, env: Val, fs: Val) -> Val {
     let op = head(x);
     let is_ld = al_eq(op, sym("atomic-load-acq-u64"));
     let sl = if al_truthy(&(is_ld)) {
@@ -2331,7 +2429,8 @@ pub fn xa_air_rt_s_atomic_form(x: Val, env: Val, fs: Val) -> Val {
 
 /// Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 /// Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
-pub fn xa_air_rt_s_mmio_form(x: Val, env: Val, fs: Val, write_p: Val) -> Val {
+// local
+fn xa_air_rt_s_mmio_form(x: Val, env: Val, fs: Val, write_p: Val) -> Val {
     let op = head(x);
     let w = (if (al_eq(op, sym("mmio-load-u8")) || al_eq(op, sym("mmio-put-u8!"))) { 1 } else { (if (al_eq(op, sym("mmio-load-u16")) || al_eq(op, sym("mmio-put-u16!"))) { 2 } else { (if (al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) { 4 } else { 8 }) }) });
     let sl = if al_truthy(&(write_p)) {
@@ -2357,7 +2456,8 @@ pub fn xa_air_rt_s_mmio_form(x: Val, env: Val, fs: Val, write_p: Val) -> Val {
 
 /// Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 /// of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
-pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
+// local
+fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
     if (!(pairp(x) && al_truthy(&(xa_air_proper_list_p(x))))) {
         panic!("{}", "Alien-S: expected a statement");
     } else {
@@ -2509,12 +2609,14 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
 }
 
 /// True when x is an integer literal in the i64 range (the only literals xa-air-rt-s-expr-type accepts).
-pub fn xa_air_rt_s_i64_lit_p(x: Val) -> Val {
+// local
+fn xa_air_rt_s_i64_lit_p(x: Val) -> Val {
     (numberp(x) && ((!f64p(x)) && ((x >= -9223372036854775808) && (x <= 9223372036854775807))))
 }
 
 /// True when x is an integer literal or an i64 local: an operand that costs nothing to evaluate and cannot trap.
-pub fn xa_air_rt_s_bl_atom_p(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_atom_p(x: Val, env: Val) -> Val {
     if numberp(x) {
         xa_air_rt_s_i64_lit_p(x)
     } else if (symbolp(x) && (!x.is_none()) && (!(al_eq(x, true)))) {
@@ -2526,7 +2628,8 @@ pub fn xa_air_rt_s_bl_atom_p(x: Val, env: Val) -> Val {
 }
 
 /// True when x is an atom or one total ALU operation over atoms (no slice access or call, so evaluating it never traps).
-pub fn xa_air_rt_s_bl_term_p(x: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_term_p(x: Val, env: Val) -> Val {
     if al_truthy(&(xa_air_rt_s_bl_atom_p(x, env))) {
         true
     } else if (al_truthy(&(xa_air_rt_s_form_p(x, 2))) && al_truthy(&(xa_air_rt_s_unop_p(head(x))))) {
@@ -2548,7 +2651,8 @@ pub fn xa_air_rt_s_bl_term_p(x: Val, env: Val) -> Val {
 }
 
 /// Worklist check for xa-air-rt-s-bl-cond-p: k counts the comparisons seen so far (at most 4 are eager).
-pub fn xa_air_rt_s_bl_cond_loop(stk: Val, env: Val, k: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_cond_loop(stk: Val, env: Val, k: Val) -> Val {
     if (k > 4) {
         None
     } else if stk.is_none() {
@@ -2594,12 +2698,14 @@ pub fn xa_air_rt_s_bl_cond_loop(stk: Val, env: Val, k: Val) -> Val {
 
 /// True when condition c is at most 4 comparisons of trap-free terms joined by and/or/not, so evaluating all of it
 /// eagerly (no short circuit) has the same result and no effect.
-pub fn xa_air_rt_s_bl_cond_p(c: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_cond_p(c: Val, env: Val) -> Val {
     xa_air_rt_s_bl_cond_loop(vec![c], env, 0)
 }
 
 /// The comparison that holds exactly when `(op a b)` does not.
-pub fn xa_air_rt_s_neg_cmp(op: Val) -> Val {
+// local
+fn xa_air_rt_s_neg_cmp(op: Val) -> Val {
     if al_eq(op, sym("<")) {
         sym(">=")
     } else if al_eq(op, sym(">=")) {
@@ -2625,7 +2731,8 @@ pub fn xa_air_rt_s_neg_cmp(op: Val) -> Val {
 
 /// Expands an eager condition (xa-air-rt-s-bl-cond-p) to an i64 that is 1 when c evaluates to pol and 0 otherwise:
 /// each comparison (negated for pol false) becomes a zext bit and and/or become bitwise and/or (De Morgan).
-pub fn xa_air_rt_s_bl_bits(c: Val, pol: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_bits(c: Val, pol: Val, env: Val, fs: Val) -> Val {
     let op = head(c);
     if al_eq(op, sym("not")) {
         xa_air_rt_s_bl_bits(nth(1, c), (!al_truthy(&(pol))), env, fs)
@@ -2651,7 +2758,8 @@ pub fn xa_air_rt_s_bl_fold(op: Val, acc: Val, xs: Val) -> Val {
 }
 
 /// Expands each operand of an eager and/or with xa-air-rt-s-bl-bits.
-pub fn xa_air_rt_s_bl_bits_args(xs: Val, pol: Val, env: Val, fs: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_bits_args(xs: Val, pol: Val, env: Val, fs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -2660,7 +2768,8 @@ pub fn xa_air_rt_s_bl_bits_args(xs: Val, pol: Val, env: Val, fs: Val, acc: Val) 
 }
 
 /// Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
-pub fn xa_air_rt_s_bl_if(c: Val, a: Val, b: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_if(c: Val, a: Val, b: Val, env: Val, fs: Val) -> Val {
     if (!(al_truthy(&(xa_air_rt_s_bl_cond_p(c, env))))) {
         None
     } else if ((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
@@ -2701,7 +2810,8 @@ pub fn xa_air_rt_s_bl_if(c: Val, a: Val, b: Val, env: Val, fs: Val) -> Val {
 
 /// Rewrites `(if c (return a))` followed by `(return b)`, for integer literals a/b, into `(return (if c a b))`, which
 /// xa-air-rt-s-bl-if can then expand branch-free; other statement lists are returned unchanged.
-pub fn xa_air_rt_s_bl_ret_pair(xs: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_bl_ret_pair(xs: Val, env: Val) -> Val {
     let s1 = head(xs);
     let s2 = (if pairp(tail(xs)) { head(tail(xs)) } else { None });
     if (al_truthy(&(xa_air_rt_s_form_p(s1, 3))) &&
@@ -2723,7 +2833,8 @@ pub fn xa_air_rt_s_bl_ret_pair(xs: Val, env: Val) -> Val {
 }
 
 /// True when facts fs prove that eager condition c holds: assuming its negation leaves the facts contradictory.
-pub fn xa_air_rt_s_proven_p(c: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_proven_p(c: Val, env: Val, fs: Val) -> Val {
     if al_truthy(&(xa_air_rt_s_bl_cond_p(c, env))) {
         (!(al_truthy(&(xa_air_rt_s_feasible_p(xa_air_rt_s_cond_facts(c, None, env, fs))))))
     } else {
@@ -2752,7 +2863,8 @@ pub fn xa_air_rt_s_fold_and(c: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Keeps each operand of xs not proven by fs, threading every operand's facts left to right.
-pub fn xa_air_rt_s_fold_and_loop(xs: Val, env: Val, fs: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_fold_and_loop(xs: Val, env: Val, fs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -2761,7 +2873,8 @@ pub fn xa_air_rt_s_fold_and_loop(xs: Val, env: Val, fs: Val, acc: Val) -> Val {
 }
 
 /// Counts the residual bounds guards (accesses with a mode other than none) in an expanded statement worklist.
-pub fn xa_air_rt_s_guard_count(stk: Val, k: Val) -> Val {
+// local
+fn xa_air_rt_s_guard_count(stk: Val, k: Val) -> Val {
     if stk.is_none() {
         k
     } else if (!pairp(head(stk))) {
@@ -2811,7 +2924,8 @@ fn xa_air_rt_s_len_in_range_p(fs: Val, nm: Val) -> Val {
 }
 
 /// Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
-pub fn xa_air_rt_s_loop_lens(syms: Val, env: Val, fs: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_loop_lens(syms: Val, env: Val, fs: Val, acc: Val) -> Val {
     if syms.is_none() {
         acc
     } else {
@@ -2842,7 +2956,8 @@ fn xa_air_rt_s_add_cond_bound(c: Val, env: Val, fs: Val, assigned: Val, lens: Va
 }
 
 /// Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`.
-pub fn xa_air_rt_s_nonneg_lens(lens: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_nonneg_lens(lens: Val, fs: Val) -> Val {
     if lens.is_none() {
         fs
     } else {
@@ -2963,7 +3078,8 @@ fn xa_air_rt_s_ivs_test(ivs: Val) -> Val {
 }
 
 /// True when x is an integer literal or a symbol the loop never assigns (names in assigned).
-pub fn xa_air_rt_s_inv_atom_p(x: Val, assigned: Val) -> Val {
+// local
+fn xa_air_rt_s_inv_atom_p(x: Val, assigned: Val) -> Val {
     if numberp(x) {
         (!f64p(x))
     } else if (symbolp(x) && (!x.is_none()) && (!(al_eq(x, true)))) {
@@ -2975,7 +3091,8 @@ pub fn xa_air_rt_s_inv_atom_p(x: Val, assigned: Val) -> Val {
 
 /// True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
 /// are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
-pub fn xa_air_rt_s_inv_p(x: Val, assigned: Val) -> Val {
+// local
+fn xa_air_rt_s_inv_p(x: Val, assigned: Val) -> Val {
     if al_truthy(&(xa_air_rt_s_form_p(x, 3))) {
         if al_truthy(&(xa_air_rt_in_list_p(
                 head(x),
@@ -3000,7 +3117,8 @@ pub fn xa_air_rt_s_inv_p(x: Val, assigned: Val) -> Val {
 
 /// Replaces each loop-invariant term (xa-air-rt-s-inv-p) of routine-DSL form x by a fresh local named pfx + K;
 /// st is (next-K . reversed let bindings). Returns (x' . st').
-pub fn xa_air_rt_s_inv_term(x: Val, assigned: Val, pfx: Val, st: Val) -> Val {
+// local
+fn xa_air_rt_s_inv_term(x: Val, assigned: Val, pfx: Val, st: Val) -> Val {
     if al_truthy(&(xa_air_rt_s_inv_p(x, assigned))) {
         let nm = string_to_symbol(concat(pfx, head(st).to_string()));
         cons(nm, cons(al_wrap((head(st) + 1)), cons(vec![nm, sym("i64"), x], tail(st))))
@@ -3013,7 +3131,8 @@ pub fn xa_air_rt_s_inv_term(x: Val, assigned: Val, pfx: Val, st: Val) -> Val {
 }
 
 /// Applies xa-air-rt-s-inv-term to each operand of a routine-DSL form.
-pub fn xa_air_rt_s_inv_args(xs: Val, assigned: Val, pfx: Val, st: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_inv_args(xs: Val, assigned: Val, pfx: Val, st: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(reverse(acc), st)
     } else {
@@ -4208,7 +4327,8 @@ fn xa_air_rt_s_try_unroll_2x_g0(x: Val, env: Val, env2: Val, fs: Val, assigned: 
 }
 
 /// Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
-pub fn xa_air_rt_s_while(x: Val, env: Val, fs: Val, brk: Val) -> Val {
+// local
+fn xa_air_rt_s_while(x: Val, env: Val, fs: Val, brk: Val) -> Val {
     let ur = xa_air_rt_s_try_unroll_const(x, env, fs, brk);
     if (!ur.is_none()) {
         ur
@@ -4271,7 +4391,8 @@ pub fn xa_air_rt_s_while(x: Val, env: Val, fs: Val, brk: Val) -> Val {
 }
 
 /// Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
-pub fn xa_air_rt_s_lookup_struct(sname: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_lookup_struct(sname: Val, env: Val) -> Val {
     let nm = xa_air_rt_s_name(sname);
     let stbl = xa_sb_get_val("xa-s-structs", env);
     let e = (if stbl.is_none() { None } else { xa_sb_get(nm, stbl) });
@@ -4283,7 +4404,8 @@ pub fn xa_air_rt_s_lookup_struct(sname: Val, env: Val) -> Val {
 }
 
 /// Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error.
-pub fn xa_air_rt_s_lookup_field(sname: Val, fname: Val, env: Val) -> Val {
+// local
+fn xa_air_rt_s_lookup_field(sname: Val, fname: Val, env: Val) -> Val {
     let sd = xa_air_rt_s_lookup_struct(sname, env);
     let fnm = xa_air_rt_s_name(fname);
     let fe = xa_sb_get(fnm, nth(2, sd));
@@ -4350,7 +4472,8 @@ pub fn xa_air_rt_s_parse_fields(fs: Val, packed_p: Val, off: Val, maxa: Val, fma
 }
 
 /// Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
-pub fn xa_air_rt_s_parse_struct(form: Val, stbl: Val) -> Val {
+// local
+fn xa_air_rt_s_parse_struct(form: Val, stbl: Val) -> Val {
     let rest = tail(form);
     let packed_p = (pairp(rest) && (symbolp(head(rest)) && (symbol_to_string(head(rest)) == ":packed")));
     let after = (if al_truthy(&(packed_p)) { tail(rest) } else { rest });
@@ -4378,7 +4501,8 @@ pub fn xa_air_rt_s_pfx_p(s: Val, pfx: Val) -> Val {
 }
 
 /// Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
-pub fn xa_air_rt_s_mod_fn_name(x: Val) -> Val {
+// local
+fn xa_air_rt_s_mod_fn_name(x: Val) -> Val {
     let nm = xa_air_rt_s_name(x);
     if (al_truthy(&(xa_air_rt_s_pfx_p(nm, "rt_"))) ||
         al_truthy(&(xa_air_rt_s_pfx_p(nm, "_"))) ||
@@ -4395,7 +4519,8 @@ pub fn xa_air_rt_s_mod_fn_name(x: Val) -> Val {
 }
 
 /// Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature.
-pub fn xa_air_rt_s_param_kinds(ps: Val, kinds_rev: Val, nwords: Val) -> Val {
+// local
+fn xa_air_rt_s_param_kinds(ps: Val, kinds_rev: Val, nwords: Val) -> Val {
     if ps.is_none() {
         if (nwords > 6) {
             panic!("{}", "Alien-S: leaf exceeds 6 flattened ABI parameter words");
@@ -4423,7 +4548,8 @@ pub fn xa_air_rt_s_param_kinds(ps: Val, kinds_rev: Val, nwords: Val) -> Val {
 }
 
 /// Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint.
-pub fn xa_air_rt_s_call_args(args: Val, kinds: Val, env: Val, fs: Val, seen_sl: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_call_args(args: Val, kinds: Val, env: Val, fs: Val, seen_sl: Val, acc: Val) -> Val {
     if (args.is_none() && kinds.is_none()) {
         reverse(acc)
     } else if (args.is_none() || kinds.is_none()) {
@@ -4483,7 +4609,8 @@ pub fn xa_air_rt_s_parse_def_attrs(tail_2: Val) -> Val {
 }
 
 /// Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present.
-pub fn xa_air_rt_s_check_def_attrs(as_: Val, isr_p: Val) -> Val {
+// local
+fn xa_air_rt_s_check_def_attrs(as_: Val, isr_p: Val) -> Val {
     if as_.is_none() {
         isr_p
     } else {
@@ -4498,7 +4625,8 @@ pub fn xa_air_rt_s_check_def_attrs(as_: Val, isr_p: Val) -> Val {
 
 /// Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 /// Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
-pub fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -> Val {
     let cnm = xa_air_rt_s_name(callee);
     let ftbl = xa_sb_get_val("xa-s-fns", env);
     let e = (if ftbl.is_none() { None } else { xa_sb_get(cnm, ftbl) });
@@ -4524,7 +4652,8 @@ pub fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -
 }
 
 /// Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization.
-pub fn xa_air_rt_s_io_op_p(op: Val) -> Val {
+// local
+fn xa_air_rt_s_io_op_p(op: Val) -> Val {
     if al_eq(op, sym("fence-acq")) {
         true
     } else {
@@ -4592,7 +4721,8 @@ pub fn xa_air_rt_s_io_op_p(op: Val) -> Val {
 }
 
 /// Pushes let initializers, not bindings themselves: a variable name is not an operator.
-pub fn xa_air_rt_s_push_inits(bindings: Val, stk: Val) -> Val {
+// local
+fn xa_air_rt_s_push_inits(bindings: Val, stk: Val) -> Val {
     if (!pairp(bindings)) {
         stk
     } else {
@@ -4635,7 +4765,8 @@ pub fn xa_air_rt_s_collect_deps(stk: Val, callees: Val, sync: Val) -> Val {
 }
 
 /// Queries already-completed callees in dependency order to propagate synchronization transitively.
-pub fn xa_air_rt_s_sync_callee_p(callees: Val, state: Val) -> Val {
+// local
+fn xa_air_rt_s_sync_callee_p(callees: Val, state: Val) -> Val {
     if callees.is_none() {
         None
     } else if al_eq(xa_sb_get_val(head(callees), state), sym("sync")) {
@@ -4646,7 +4777,8 @@ pub fn xa_air_rt_s_sync_callee_p(callees: Val, state: Val) -> Val {
 }
 
 /// Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
-pub fn xa_air_rt_s_dag_dfs(stk: Val, edges: Val, state: Val) -> Val {
+// local
+fn xa_air_rt_s_dag_dfs(stk: Val, edges: Val, state: Val) -> Val {
     if stk.is_none() {
         state
     } else {
@@ -4674,7 +4806,8 @@ pub fn xa_air_rt_s_dag_dfs(stk: Val, edges: Val, state: Val) -> Val {
 }
 
 /// Pushes `(visit . callee)` entries onto the DFS worklist.
-pub fn xa_air_rt_s_push_visits(cs: Val, stk: Val) -> Val {
+// local
+fn xa_air_rt_s_push_visits(cs: Val, stk: Val) -> Val {
     if cs.is_none() {
         stk
     } else {
@@ -4683,7 +4816,8 @@ pub fn xa_air_rt_s_push_visits(cs: Val, stk: Val) -> Val {
 }
 
 /// Checks every leaf and returns the finalized name-to-sync-mark map.
-pub fn xa_air_rt_s_check_dag(names: Val, edges: Val, state: Val) -> Val {
+// local
+fn xa_air_rt_s_check_dag(names: Val, edges: Val, state: Val) -> Val {
     if names.is_none() {
         state
     } else {
@@ -4692,7 +4826,8 @@ pub fn xa_air_rt_s_check_dag(names: Val, edges: Val, state: Val) -> Val {
 }
 
 /// Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
-pub fn xa_air_rt_s_scan_mod(forms: Val, stbl: Val, ftbl: Val, edges: Val, defs: Val, names: Val) -> Val {
+// local
+fn xa_air_rt_s_scan_mod(forms: Val, stbl: Val, ftbl: Val, edges: Val, defs: Val, names: Val) -> Val {
     if forms.is_none() {
         vec![stbl, ftbl, edges, reverse(defs), reverse(names)]
     } else {
@@ -4725,7 +4860,8 @@ pub fn xa_air_rt_s_scan_mod(forms: Val, stbl: Val, ftbl: Val, edges: Val, defs: 
 }
 
 /// Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
-pub fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val, syncs: Val) -> Val {
+// local
+fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val, syncs: Val) -> Val {
     if (!(pairp(form) &&
         al_truthy(&(xa_air_proper_list_p(form))) &&
         (xa_list_len(form) >= 6) &&
@@ -4766,7 +4902,8 @@ pub fn xa_air_rt_s_expand(form: Val) -> Val {
 }
 
 /// Expands all def forms in a scanned module into routine ASTs in declaration order.
-pub fn xa_air_rt_s_expand_defs(defs: Val, stbl: Val, ftbl: Val, syncs: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_expand_defs(defs: Val, stbl: Val, ftbl: Val, syncs: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
@@ -4899,7 +5036,8 @@ fn xa_air_rt_s_fuse_urange(cs: Val, env: Val, or_p: Val, acc: Val) -> Val {
 
 /// Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
 /// `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
-pub fn xa_air_rt_s_fold_cond(c: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_fold_cond(c: Val, env: Val, fs: Val) -> Val {
     if (pairp(c) && al_eq(head(c), sym("and")) && pairp(tail(c))) {
         let c1 = xa_air_rt_s_fold_and(c, env, fs);
         if (pairp(c1) && al_eq(head(c1), sym("and")) && pairp(tail(c1))) {
@@ -4928,7 +5066,8 @@ pub fn xa_air_rt_s_fold_cond(c: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
-pub fn xa_air_rt_s_fold_or_loop(cs: Val, env: Val, fs: Val, acc: Val) -> Val {
+// local
+fn xa_air_rt_s_fold_or_loop(cs: Val, env: Val, fs: Val, acc: Val) -> Val {
     if cs.is_none() {
         if tail(acc).is_none() {
             head(acc)
@@ -4947,7 +5086,8 @@ pub fn xa_air_rt_s_fold_or_loop(cs: Val, env: Val, fs: Val, acc: Val) -> Val {
 /// Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
 /// `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
 /// Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
-pub fn xa_air_rt_s_emit_if_fused(c: Val, then_s: Val, else_s: Val, has_else: Val) -> Val {
+// local
+fn xa_air_rt_s_emit_if_fused(c: Val, then_s: Val, else_s: Val, has_else: Val) -> Val {
     if (pairp(c) && al_eq(head(c), sym("or")) && pairp(tail(c)) && pairp(tail(tail(c)))) {
         let c1 = nth(1, c);
         let c2 = nth(2, c);
@@ -5008,7 +5148,8 @@ pub fn xa_air_rt_s_emit_if_fused(c: Val, then_s: Val, else_s: Val, has_else: Val
 }
 
 /// True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
-pub fn xa_air_rt_s_has_continue_p(wl: Val) -> Val {
+// local
+fn xa_air_rt_s_has_continue_p(wl: Val) -> Val {
     if (!pairp(wl)) {
         None
     } else {
@@ -5026,7 +5167,8 @@ pub fn xa_air_rt_s_has_continue_p(wl: Val) -> Val {
 }
 
 /// True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
-pub fn xa_air_rt_s_sym_eq_p(a: Val, b: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_sym_eq_p(a: Val, b: Val, fs: Val) -> Val {
     if al_eq(a, b) {
         true
     } else {
@@ -5127,7 +5269,8 @@ pub fn xa_air_rt_s_try_invert_versioned(lens: Val, slow_hoisted: Val, fast_stmt:
 }
 
 /// Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
-pub fn xa_air_rt_s_emit_versioned(lens: Val, slow: Val, fast: Val, fs: Val, depth: Val, assigned: Val) -> Val {
+// local
+fn xa_air_rt_s_emit_versioned(lens: Val, slow: Val, fast: Val, fs: Val, depth: Val, assigned: Val) -> Val {
     let slow_h = xa_air_rt_s_hoist_while(slow, assigned, depth);
     let inv = xa_air_rt_s_try_invert_versioned(lens, slow_h, fast, fs, depth, assigned);
     if (!inv.is_none()) {
@@ -5138,7 +5281,8 @@ pub fn xa_air_rt_s_emit_versioned(lens: Val, slow: Val, fast: Val, fs: Val, dept
 }
 
 /// True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
-pub fn xa_air_rt_s_isa_expr_p(op: Val) -> Val {
+// local
+fn xa_air_rt_s_isa_expr_p(op: Val) -> Val {
     xa_air_rt_in_list_p(
         op,
         vec![
@@ -5153,7 +5297,8 @@ pub fn xa_air_rt_s_isa_expr_p(op: Val) -> Val {
 }
 
 /// True when `op` is a void Typed Alien-S ISA statement intrinsic.
-pub fn xa_air_rt_s_isa_stmt_p(op: Val) -> Val {
+// local
+fn xa_air_rt_s_isa_stmt_p(op: Val) -> Val {
     xa_air_rt_in_list_p(
         op,
         vec![
@@ -5177,7 +5322,8 @@ pub fn xa_air_rt_s_isa_stmt_p(op: Val) -> Val {
 }
 
 /// True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
-pub fn xa_air_rt_s_isa_mv_p(op: Val) -> Val {
+// local
+fn xa_air_rt_s_isa_mv_p(op: Val) -> Val {
     xa_air_rt_in_list_p(
         op,
         vec![
@@ -5224,7 +5370,8 @@ fn xa_air_rt_s_isa_args(xs: Val, env: Val, fs: Val, acc: Val) -> Val {
 }
 
 /// Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
-pub fn xa_air_rt_s_expand_isa_expr(x: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_expand_isa_expr(x: Val, env: Val, fs: Val) -> Val {
     let op = head(x);
     let n = xa_list_len(x);
     if (al_eq(op, sym("a64-mrs")) && (n == 2)) {
@@ -5240,7 +5387,8 @@ pub fn xa_air_rt_s_expand_isa_expr(x: Val, env: Val, fs: Val) -> Val {
 }
 
 /// Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
-pub fn xa_air_rt_s_expand_isa_stmt(x: Val, env: Val, fs: Val) -> Val {
+// local
+fn xa_air_rt_s_expand_isa_stmt(x: Val, env: Val, fs: Val) -> Val {
     let op = head(x);
     let n = xa_list_len(x);
     if (al_eq(op, sym("a64-msr!")) && (n == 3)) {
@@ -5309,7 +5457,8 @@ fn xa_air_rt_s_mv_binds(bs: Val, env: Val, fs: Val, seen: Val, acc: Val, names: 
 }
 
 /// Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
-pub fn xa_air_rt_s_expand_let_mv(x: Val, env: Val, fs: Val, brk: Val) -> Val {
+// local
+fn xa_air_rt_s_expand_let_mv(x: Val, env: Val, fs: Val, brk: Val) -> Val {
     let bs_raw = nth(1, x);
     let mve = nth(2, x);
     let body = tail(tail(tail(x)));

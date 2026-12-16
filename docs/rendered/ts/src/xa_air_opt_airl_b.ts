@@ -119,7 +119,8 @@ export function xaAirOptGvnSpecialAttrsP(attrs: unknown): unknown {
 }
 
 /** Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse. */
-export function xaAirOptGvnSpecialKeyP(it: unknown): unknown {
+// local
+function xaAirOptGvnSpecialKeyP(it: unknown): unknown {
   const k = al_str((pairp(it) ? head(it) : it));
   return (
     al_equal(k, "eff") ||
@@ -146,7 +147,8 @@ export function xaAirOptTagsHasP(items: unknown, key: unknown): unknown {
 }
 
 /** True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts. */
-export function xaAirOptHFix2CmpP(op: unknown): unknown {
+// local
+function xaAirOptHFix2CmpP(op: unknown): unknown {
   if (((al_len(op) < 4n) || (!(al_at(op, 0n) === 104n)))) {
     return null;
   } else {
@@ -172,7 +174,8 @@ export function xaAirOptHFix2CmpP(op: unknown): unknown {
 }
 
 /** Scans `attrs` once to confirm both `(k0 "fix")` and `(k1 "fix")` are present (`bits`: 1=k0, 2=k1). */
-export function xaAirOptHBothFixAttrsLoop(attrs: unknown, bits: unknown): unknown {
+// local
+function xaAirOptHBothFixAttrsLoop(attrs: unknown, bits: unknown): unknown {
   if ((bits === 3n)) {
     return true;
   } else if ((!pairp(attrs))) {
@@ -195,12 +198,14 @@ export function xaAirOptHBothFixAttrsLoop(attrs: unknown, bits: unknown): unknow
 }
 
 /** True when `attrs` carries both `(k0 "fix")` and `(k1 "fix")` from AIR-H fact narrowing. */
-export function xaAirOptHBothFixAttrsP(attrs: unknown): unknown {
+// local
+function xaAirOptHBothFixAttrsP(attrs: unknown): unknown {
   return (pairp(attrs) ? xaAirOptHBothFixAttrsLoop(attrs, 0n) : null);
 }
 
 /** Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil. */
-export function xaAirOptGvnNegKey(key: unknown): unknown {
+// local
+function xaAirOptGvnNegKey(key: unknown): unknown {
   if (((!stringp(key)) || (al_len(key) < 5n))) {
     return null;
   } else if (((al_at(key, 0n) === 104n) && (al_len(key) >= 11n) && (al_at(key, 2n) === 102n))) {
@@ -227,7 +232,8 @@ export function xaAirOptGvnNegKey(key: unknown): unknown {
  * Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
  * dispatching by prefix character to avoid scanning all op names on every instruction.
  */
-export function xaAirOptGvnOpP(op: unknown, hi: unknown): unknown {
+// local
+function xaAirOptGvnOpP(op: unknown, hi: unknown): unknown {
   if ((al_len(op) < 3n)) {
     return null;
   } else {
@@ -269,7 +275,8 @@ export function xaAirOptGvnOpP(op: unknown, hi: unknown): unknown {
  * GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
  * computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
  */
-export function xaAirOptGvnArithOpP(op: unknown): unknown {
+// local
+function xaAirOptGvnArithOpP(op: unknown): unknown {
   const c2 = ((al_len(op) < 4n) ? 0n : al_at(op, 2n));
   if ((c2 === 97n)) {
     return (al_equal(op, "l.add") || al_equal(op, "l.and"));
@@ -337,7 +344,8 @@ export function xaAirOptGvnArithOpP(op: unknown): unknown {
  * Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
  * `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
  */
-export function xaAirOptGvnArithOpndKey(a: unknown): unknown {
+// local
+function xaAirOptGvnArithOpndKey(a: unknown): unknown {
   const tag = xaAirVOpTag(a);
   const x = xaAirVOpArg1(a);
   if ((al_eq(tag, sym("var")) && stringp(x))) {
@@ -372,7 +380,8 @@ export function xaAirOptGvnArithKey(args: unknown, acc: unknown): unknown {
 }
 
 /** Keys a proven-fixnum AIR-H comparison under canonical `h.fxcmp.<op>:` prefixes. */
-export function xaAirOptGvnFxcmpKey(op: unknown, a: unknown, b: unknown): unknown {
+// local
+function xaAirOptGvnFxcmpKey(op: unknown, a: unknown, b: unknown): unknown {
   const atag = xaAirVOpTag(a);
   const btag = xaAirVOpTag(b);
   const ck = ((al_equal(op, "h.lt") || al_equal(op, "h.fx.lt")) ? "h.fxcmp.lt" : ((al_equal(op, "h.ge") || al_equal(op, "h.fx.ge")) ? "h.fxcmp.ge" : ((al_equal(op, "h.le") || al_equal(op, "h.fx.le")) ? "h.fxcmp.le" : ((al_equal(op, "h.gt") || al_equal(op, "h.fx.gt")) ? "h.fxcmp.gt" : ((al_equal(op, "h.num.eq") || al_equal(op, "h.fx.eq")) ? "h.fxcmp.eq" : null)))));
@@ -391,7 +400,8 @@ export function xaAirOptGvnFxcmpKey(op: unknown, a: unknown, b: unknown): unknow
 }
 
 /** Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`). */
-export function xaAirOptGvnTestKey(op: unknown, a: unknown, b: unknown): unknown {
+// local
+function xaAirOptGvnTestKey(op: unknown, a: unknown, b: unknown): unknown {
   if ((al_eq(xaAirVOpTag(a), sym("var")) && al_eq(xaAirVOpTag(b), sym("imm-i")))) {
     return (op + ":i" + al_str(xaAirVOpArg1(b)) + ":" + xaAirVOpArg1(a));
   } else if ((al_eq(xaAirVOpTag(b), sym("var")) && al_eq(xaAirVOpTag(a), sym("imm-i")))) {
@@ -480,7 +490,8 @@ export function xaAirOptGvnKey(op: unknown, args: unknown, attrs: unknown, hi: u
 }
 
 /** Scans for at least two potentially reusable expressions before building predecessor maps. */
-export function xaAirOptGvnCandsInsts(insts: unknown, i: unknown, n: unknown, seen: unknown, hi: unknown): unknown {
+// local
+function xaAirOptGvnCandsInsts(insts: unknown, i: unknown, n: unknown, seen: unknown, hi: unknown): unknown {
   if (((i >= n) || (seen >= 2n))) {
     return seen;
   } else {
@@ -491,7 +502,8 @@ export function xaAirOptGvnCandsInsts(insts: unknown, i: unknown, n: unknown, se
 }
 
 /** Avoids a dataflow pass on functions too small to have a redundant expression. */
-export function xaAirOptGvnCandsBlksP(blocks: unknown, b: unknown, nb: unknown, seen: unknown, hi: unknown): unknown {
+// local
+function xaAirOptGvnCandsBlksP(blocks: unknown, b: unknown, nb: unknown, seen: unknown, hi: unknown): unknown {
   if ((seen >= 2n)) {
     return true;
   } else if ((b >= nb)) {
@@ -504,7 +516,8 @@ export function xaAirOptGvnCandsBlksP(blocks: unknown, b: unknown, nb: unknown, 
 }
 
 /** Records a value and its guaranteed facts so reuse cannot discard a stronger SSA fact. */
-export function xaAirOptGvnDef(dst: unknown, facts: unknown): unknown {
+// local
+function xaAirOptGvnDef(dst: unknown, facts: unknown): unknown {
   return [xaAirVDstName(dst), xaAirVParamType(dst), facts];
 }
 
@@ -602,7 +615,8 @@ export function xaAirOptGvnKeyMemP(key: string): unknown {
  * are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
  * dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
  */
-export function xaAirOptGvnEntrySafeAcrossCallP(ent: unknown): unknown {
+// local
+function xaAirOptGvnEntrySafeAcrossCallP(ent: unknown): unknown {
   return (
     pairp(ent)
       ? (
@@ -623,7 +637,8 @@ export function xaAirOptGvnEntrySafeAcrossCallP(ent: unknown): unknown {
  * are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
  * Filters a GVN map to barrier-safe entries via unordered `map-fold` (zero `map-keys` sort).
  */
-export function xaAirOptGvnFilterMap(src: unknown): unknown {
+// local
+function xaAirOptGvnFilterMap(src: unknown): unknown {
   return al_map_fold(((acc, k, ent) => {
     if (((!(ent === null)) &&
       al_truthy(xaAirOptGvnBarrierSafeKeyP(k)) &&
@@ -648,7 +663,8 @@ export function xaAirOptGvnFilterPure(pm: unknown): unknown {
  * GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
  * (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
  */
-export function xaAirOptGvnAvOf(spm: unknown): unknown {
+// local
+function xaAirOptGvnAvOf(spm: unknown): unknown {
   return [al_vec_ref(spm, 0n), al_vec_ref(spm, 1n), al_vec_ref(spm, 2n), spm];
 }
 
@@ -670,7 +686,8 @@ export function xaAirOptGvnSafeP(key: unknown, ent: unknown): unknown {
  * True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
  * key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
  */
-export function xaAirOptGvnBarrierSafeKeyP(key: unknown): unknown {
+// local
+function xaAirOptGvnBarrierSafeKeyP(key: unknown): unknown {
   return (
     al_bool((!al_truthy(xaAirOptGvnKeyMemP(key)))) &&
     al_bool((!al_truthy(xaAirOptGvnArithKeyP(key))))
@@ -678,7 +695,8 @@ export function xaAirOptGvnBarrierSafeKeyP(key: unknown): unknown {
 }
 
 /** True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks. */
-export function xaAirOptGvnArithKeyP(key: unknown): unknown {
+// local
+function xaAirOptGvnArithKeyP(key: unknown): unknown {
   return (stringp(key) && (al_bool((al_len(key) > 0n)) && al_bool((al_at(key, 0n) === 35n))));
 }
 
@@ -695,7 +713,8 @@ export function xaAirOptGvnAvSafe(av: unknown): unknown {
 }
 
 /** Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers. */
-export function xaAirOptGvnAvAdd(av: unknown, key: unknown, ent: unknown): unknown {
+// local
+function xaAirOptGvnAvAdd(av: unknown, key: unknown, ent: unknown): unknown {
   const f = xaAirOptPmapAdd(av, key, ent);
   const s = xaAirOptGvnAvSafe(av);
   return [
@@ -775,11 +794,12 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
   } else {
     const orig = al_vec_ref(insts, i);
     const ins = ((al_len(subst) === 0n) ? orig : xaAirOptSubstInst(orig, subst));
-    const op0 = xaAirInstOp(ins);
+    const iv = vecp(ins);
+    const op0 = (al_truthy(iv) ? al_vec_ref(ins, 2n) : nth(2n, ins));
     const op = (stringp(op0) ? op0 : al_str(op0));
     const sbLoad = (al_bool((!al_truthy(hi))) && al_equal(op, "l.tc.load"));
     const eligible = (al_truthy(sbLoad) ? sbLoad : xaAirOptGvnOpP(op, hi));
-    const dsts = (al_truthy(eligible) ? xaAirInstDsts(ins) : null);
+    const dsts = (al_truthy(eligible) ? (al_truthy(iv) ? al_vec_ref(ins, 1n) : nth(1n, ins)) : null);
     const one = (pairp(dsts) && al_bool((tail(dsts) === null)));
     const vctx1 = (
       ((!(vctx === null)) &&
@@ -800,13 +820,13 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
           );
         })()))
         ? (() => {
-          const ds = (al_truthy(eligible) ? dsts : xaAirInstDsts(ins));
+          const ds = (al_truthy(eligible) ? dsts : (al_truthy(iv) ? al_vec_ref(ins, 1n) : nth(1n, ins)));
           if ((pairp(ds) && (tail(ds) === null))) {
             return xaAirOptGvnTrackVdef(
               op,
-              xaAirInstArgs(ins),
-              xaAirVDstName(head(ds)),
-              xaAirInstFacts(ins),
+              (al_truthy(iv) ? al_vec_ref(ins, 3n) : nth(3n, ins)),
+              head(head(ds)),
+              (al_truthy(iv) ? al_vec_ref(ins, 4n) : nth(4n, ins)),
               valtbl,
               vctx
             );
@@ -818,9 +838,13 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
     );
     const avM = al_vec_ref(av, 0n);
     const avNonempty = al_bool((al_len(avM) > 0n));
-    const facts = (al_truthy(one) ? xaAirInstFacts(ins) : null);
-    const attrs = ((al_truthy(one) || al_truthy(avNonempty)) ? xaAirInstAttrs(ins) : null);
-    const iargs = (al_truthy(one) ? xaAirInstArgs(ins) : null);
+    const facts = (al_truthy(one) ? (al_truthy(iv) ? al_vec_ref(ins, 4n) : nth(4n, ins)) : null);
+    const attrs = (
+      (al_truthy(one) || al_truthy(avNonempty))
+        ? (al_truthy(iv) ? al_vec_ref(ins, 6n) : nth(6n, ins))
+        : null
+    );
+    const iargs = (al_truthy(one) ? (al_truthy(iv) ? al_vec_ref(ins, 3n) : nth(3n, ins)) : null);
     const key0 = (
       (al_truthy(one) &&
         ((facts === null) ||
@@ -1028,12 +1052,14 @@ export function xaAirOptGvnTerm(term: unknown, av: unknown, tests: unknown): unk
 }
 
 /** True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read. */
-export function xaAirOptGvnNoSuccP(term: unknown): unknown {
+// local
+function xaAirOptGvnNoSuccP(term: unknown): unknown {
   return ((term === null) ? true : xaAirOptGvnNoBlkrefP(xaAirTermArgs(term)));
 }
 
 /** True when no operand is a `blk-ref` or `sw-arm` CFG edge. */
-export function xaAirOptGvnNoBlkrefP(args: unknown): unknown {
+// local
+function xaAirOptGvnNoBlkrefP(args: unknown): unknown {
   if ((args === null)) {
     return true;
   } else if ((pairp(head(args)) &&
@@ -1249,7 +1275,8 @@ export function xaAirOptGvnOptAux(blocks: unknown, blkidx: unknown, rrOpt: unkno
  * A join instruction can be bypassed only when it is pure and non-trapping: zero effects, zero op flags (rejecting
  * loads, stores, volatiles, fences, calls, traps, and divs), not `l.load.imm`, not protected, no explicit effects.
  */
-export function xaAirOptJtPureInstsP(insts: unknown, i: unknown, n: unknown, hi: unknown): unknown {
+// local
+function xaAirOptJtPureInstsP(insts: unknown, i: unknown, n: unknown, hi: unknown): unknown {
   if ((i >= n)) {
     return true;
   } else {
@@ -1276,7 +1303,8 @@ export function xaAirOptJtPureInstsP(insts: unknown, i: unknown, n: unknown, hi:
  * Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
  * `lim` pure non-trapping instructions, and a `br` on a var between two distinct blk-refs not naming the block itself.
  */
-export function xaAirOptJtCand(blk: unknown, lim: bigint, hi: unknown): unknown {
+// local
+function xaAirOptJtCand(blk: unknown, lim: bigint, hi: unknown): unknown {
   const term = xaAirBlkTerm(blk);
   const insts = xaAirBlkInsts(blk);
   const battrs = xaAirBlkAttrs(blk);
@@ -1311,7 +1339,8 @@ export function xaAirOptJtCand(blk: unknown, lim: bigint, hi: unknown): unknown 
  * Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
  * execution of the join, but the edge evaluator keys both executions by the same SSA names.
  */
-export function xaAirOptJtFindCands(blocks: unknown, b: unknown, nb: unknown, predM: unknown, rpoNum: unknown, hi: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtFindCands(blocks: unknown, b: unknown, nb: unknown, predM: unknown, rpoNum: unknown, hi: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -1371,7 +1400,8 @@ export function xaAirOptJtImmInfo(o: unknown, raw: unknown): unknown {
 }
 
 /** Derives value info from a fact list (fix, tag or kind facts); a tag-7 value is exactly nil. */
-export function xaAirOptJtFactsInfo(flist: unknown): unknown {
+// local
+function xaAirOptJtFactsInfo(flist: unknown): unknown {
   const tg = xaAirOptHFactsKnownTag(flist);
   if ((tg === 7n)) {
     return cons(sym("b"), 7n);
@@ -1383,7 +1413,8 @@ export function xaAirOptJtFactsInfo(flist: unknown): unknown {
 }
 
 /** Value info proven by a val-producing definition: constants, pointer tagging, fixnum words, or its facts. */
-export function xaAirOptJtDefInfo(ins: unknown): unknown {
+// local
+function xaAirOptJtDefInfo(ins: unknown): unknown {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
   const args = xaAirInstArgs(ins);
@@ -1412,7 +1443,8 @@ export function xaAirOptJtDefInfo(ins: unknown): unknown {
 }
 
 /** Records value info for val block parameters carrying fix/tag/kind facts. */
-export function xaAirOptJtParamInfo(params: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtParamInfo(params: unknown, cst: unknown): unknown {
   if ((params === null)) {
     return cst;
   } else {
@@ -1423,7 +1455,8 @@ export function xaAirOptJtParamInfo(params: unknown, cst: unknown): unknown {
 }
 
 /** Records value info for every single-destination val or constant i64 definition in a block's instructions. */
-export function xaAirOptJtInstInfo(insts: unknown, i: unknown, n: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtInstInfo(insts: unknown, i: unknown, n: unknown, cst: unknown): unknown {
   if ((i >= n)) {
     return cst;
   } else {
@@ -1440,7 +1473,8 @@ export function xaAirOptJtInstInfo(insts: unknown, i: unknown, n: unknown, cst: 
 }
 
 /** Records value info for one block's parameters and instructions unless the block was already scanned. */
-export function xaAirOptJtScanBlk(blocks: unknown, b: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtScanBlk(blocks: unknown, b: unknown, cst: unknown): unknown {
   if ((!((cst.get(b) ?? null) === null))) {
     return cst;
   } else {
@@ -1452,7 +1486,8 @@ export function xaAirOptJtScanBlk(blocks: unknown, b: unknown, cst: unknown): un
 }
 
 /** Records value info for a list of block ids. */
-export function xaAirOptJtScanBlks(blocks: unknown, bs: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtScanBlks(blocks: unknown, bs: unknown, cst: unknown): unknown {
   if ((!pairp(bs))) {
     return cst;
   } else {
@@ -1464,7 +1499,8 @@ export function xaAirOptJtScanBlks(blocks: unknown, bs: unknown, cst: unknown): 
  * Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
  * defined), keeping the threader linear in the size of the candidate neighbourhoods for both AIR-H and AIR-L.
  */
-export function xaAirOptJtConstScan(cands: unknown, blocks: unknown, predM: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtConstScan(cands: unknown, blocks: unknown, predM: unknown, cst: unknown): unknown {
   if ((cands === null)) {
     return cst;
   } else {
@@ -1477,7 +1513,8 @@ export function xaAirOptJtConstScan(cands: unknown, blocks: unknown, predM: unkn
  * Resolves an operand to value info: evaluated join results first, then scanned definitions, declared facts, and
  * immediates. `cst` is (info-map . valtbl).
  */
-export function xaAirOptJtInfo(o: unknown, raw: unknown, kap: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtInfo(o: unknown, raw: unknown, kap: unknown, cst: unknown): unknown {
   if (al_eq(xaAirVOpTag(o), sym("var"))) {
     const nm = xaAirVOpArg1(o);
     const k = xaAirOptJtAget(kap, nm);
@@ -1497,7 +1534,8 @@ export function xaAirOptJtInfo(o: unknown, raw: unknown, kap: unknown, cst: unkn
 }
 
 /** Value info from the declared facts of a val-typed SSA name, or nil for any other type. */
-export function xaAirOptJtValFactsInfo(nm: unknown, valtbl: unknown): unknown {
+// local
+function xaAirOptJtValFactsInfo(nm: unknown, valtbl: unknown): unknown {
   const e = xaAirVValEntry(nm, valtbl);
   if ((pairp(e) && al_truthy(xaAirVTypeIsP(nth(1n, e), "val")))) {
     return xaAirOptJtFactsInfo(nth(2n, e));
@@ -1507,12 +1545,14 @@ export function xaAirOptJtValFactsInfo(nm: unknown, valtbl: unknown): unknown {
 }
 
 /** Wraps a boolean as exact b1 value info. */
-export function xaAirOptJtB1(v: unknown): unknown {
+// local
+function xaAirOptJtB1(v: unknown): unknown {
   return cons(sym("b"), (al_truthy(v) ? 1n : 0n));
 }
 
 /** Equality (`eqp`) or inequality of two operands: same var, two exact words, or a word whose tag rules out the other. */
-export function xaAirOptJtEqInfo(eqp: unknown, a0: unknown, a1: unknown, a: unknown, b: unknown): unknown {
+// local
+function xaAirOptJtEqInfo(eqp: unknown, a0: unknown, a1: unknown, a: unknown, b: unknown): unknown {
   const same = ((al_eq(xaAirVOpTag(a0), sym("var")) &&
     al_eq(xaAirVOpTag(a1), sym("var")) &&
     al_equal(xaAirVOpArg1(a0), xaAirVOpArg1(a1))) ? sym("yes") : (((a === null) || (b === null)) ? null : ((al_eq(head(a), sym("b")) && al_eq(head(b), sym("b"))) ? ((tail(a) === tail(b)) ? sym("yes") : sym("no")) : ((al_eq(head(a), sym("b")) && al_eq(head(b), true)) ? ((xaAirOptJtLow3(tail(a)) === tail(b)) ? null : sym("no")) : ((al_eq(head(a), true) && al_eq(head(b), sym("b"))) ? ((xaAirOptJtLow3(tail(b)) === tail(a)) ? null : sym("no")) : ((!(tail(a) === tail(b))) ? sym("no") : null))))));
@@ -1545,7 +1585,8 @@ export function xaAirOptJtAndInfo(a: unknown, b: unknown): unknown {
 }
 
 /** Folds `h.is kind x` from x's value info through the AIR-H fact satisfaction and disjointness rules. */
-export function xaAirOptJtIsInfo(kind: unknown, x: unknown): unknown {
+// local
+function xaAirOptJtIsInfo(kind: unknown, x: unknown): unknown {
   if ((x === null)) {
     return null;
   } else {
@@ -1642,7 +1683,8 @@ export function xaAirOptJtEvalOp(op: unknown, args: unknown, kap: unknown, cst: 
 }
 
 /** Type of the first SSA var among an instruction's operands, or nil when it has none. */
-export function xaAirOptJtOpndTy(args: unknown, valtbl: unknown): unknown {
+// local
+function xaAirOptJtOpndTy(args: unknown, valtbl: unknown): unknown {
   if ((args === null)) {
     return null;
   } else if (al_eq(xaAirVOpTag(head(args)), sym("var"))) {
@@ -1653,7 +1695,8 @@ export function xaAirOptJtOpndTy(args: unknown, valtbl: unknown): unknown {
 }
 
 /** Looks up a name in a small association list of (name . value) bindings, or nil. */
-export function xaAirOptJtAget(al: unknown, nm: unknown): unknown {
+// local
+function xaAirOptJtAget(al: unknown, nm: unknown): unknown {
   if ((al === null)) {
     return null;
   } else if (al_equal(head(head(al)), nm)) {
@@ -1664,7 +1707,8 @@ export function xaAirOptJtAget(al: unknown, nm: unknown): unknown {
 }
 
 /** Tests whether an operand list mentions a var bound in `sig`. */
-export function xaAirOptJtArgsBoundP(args: unknown, sig: unknown): unknown {
+// local
+function xaAirOptJtArgsBoundP(args: unknown, sig: unknown): unknown {
   if ((args === null)) {
     return null;
   } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) &&
@@ -1676,7 +1720,8 @@ export function xaAirOptJtArgsBoundP(args: unknown, sig: unknown): unknown {
 }
 
 /** Substitutes join parameters (and earlier reused join results) in an operand list, keeping it when none applies. */
-export function xaAirOptJtSubstArgs(args: unknown, sig: unknown): unknown {
+// local
+function xaAirOptJtSubstArgs(args: unknown, sig: unknown): unknown {
   if (((sig === null) || (!(al_truthy(xaAirOptJtArgsBoundP(args, sig)))))) {
     return args;
   } else {
@@ -1685,7 +1730,8 @@ export function xaAirOptJtSubstArgs(args: unknown, sig: unknown): unknown {
 }
 
 /** Rebuilds an operand list with `sig` bindings applied. */
-export function xaAirOptJtSubstArgsLoop(args: unknown, sig: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtSubstArgsLoop(args: unknown, sig: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
@@ -1696,7 +1742,8 @@ export function xaAirOptJtSubstArgsLoop(args: unknown, sig: unknown, acc: unknow
 }
 
 /** Truth of GVN predicate `key` (or its logical complement) on the edge from a predecessor with exit state `st` into `bname`. */
-export function xaAirOptJtKeyTruth(st: unknown, bname: unknown, key: unknown): unknown {
+// local
+function xaAirOptJtKeyTruth(st: unknown, bname: unknown, key: unknown): unknown {
   const e = ((al_vec_ref(head(st), 0n)).get(("?" + key)) ?? null);
   const tr = (pairp(e) ? nth(3n, e) : null);
   const br = tail(st);
@@ -1733,7 +1780,8 @@ export function xaAirOptJtKeyTruth(st: unknown, bname: unknown, key: unknown): u
  * available equivalent values from the predecessor's exit state `st`. `sig` and `kap` are association lists.
  * Returns (sig . kap).
  */
-export function xaAirOptJtEvalInsts(insts: unknown, i: unknown, n: unknown, sig: unknown, kap: unknown, st: unknown, bname: unknown, hi: unknown, valtbl: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtEvalInsts(insts: unknown, i: unknown, n: unknown, sig: unknown, kap: unknown, st: unknown, bname: unknown, hi: unknown, valtbl: unknown, cst: unknown): unknown {
   if ((i >= n)) {
     return cons(sig, kap);
   } else {
@@ -1765,7 +1813,8 @@ export function xaAirOptJtEvalInsts(insts: unknown, i: unknown, n: unknown, sig:
  * Decides a join's branch condition on one edge: exact evaluated info, else the GVN predicate truth of the
  * (substituted) condition on the edge. Returns 'true, 'false or nil.
  */
-export function xaAirOptJtCondTruth(c: unknown, sig: unknown, kap: unknown, tests: unknown, st: unknown, bname: unknown, cst: unknown): unknown {
+// local
+function xaAirOptJtCondTruth(c: unknown, sig: unknown, kap: unknown, tests: unknown, st: unknown, bname: unknown, cst: unknown): unknown {
   const r = xaAirOptJtAget(sig, c);
   const cop = ((r === null) ? [sym("var"), c] : r);
   const inf = xaAirOptJtInfo(cop, true, kap, cst);
@@ -1788,7 +1837,8 @@ export function xaAirOptJtCondTruth(c: unknown, sig: unknown, kap: unknown, test
 }
 
 /** Returns a predecessor terminator's single blk-ref to block `bname` (jump or br only), or nil. */
-export function xaAirOptJtEdgeRef(pblk: unknown, bname: unknown): unknown {
+// local
+function xaAirOptJtEdgeRef(pblk: unknown, bname: unknown): unknown {
   const term = xaAirBlkTerm(pblk);
   if ((term === null)) {
     return null;
@@ -1803,7 +1853,8 @@ export function xaAirOptJtEdgeRef(pblk: unknown, bname: unknown): unknown {
 }
 
 /** Scans terminator operands for blk-refs to `bname`, returning the ref only when there is exactly one. */
-export function xaAirOptJtEdgeRefLoop(args: unknown, bname: unknown, found: unknown, cnt: bigint): unknown {
+// local
+function xaAirOptJtEdgeRefLoop(args: unknown, bname: unknown, found: unknown, cnt: bigint): unknown {
   if ((args === null)) {
     if ((cnt === 1n)) {
       return found;
@@ -1818,7 +1869,8 @@ export function xaAirOptJtEdgeRefLoop(args: unknown, bname: unknown, found: unkn
 }
 
 /** Binds join parameter names to a predecessor's edge arguments as an association list. */
-export function xaAirOptJtBindParams(params: unknown, args: unknown, sig: unknown): unknown {
+// local
+function xaAirOptJtBindParams(params: unknown, args: unknown, sig: unknown): unknown {
   if (((params === null) || (args === null))) {
     return sig;
   } else {
@@ -1830,7 +1882,8 @@ export function xaAirOptJtBindParams(params: unknown, args: unknown, sig: unknow
  * Decides one predecessor edge into candidate `cand` = (b c t-ref f-ref): returns (p b s-ref o-name sig0) when the
  * branch outcome is known on that edge, else nil.
  */
-export function xaAirOptJtDecideEdge(p: unknown, pref: unknown, cand: unknown, blk: unknown, st: unknown, tests: unknown, cst: unknown, hi: unknown, valtbl: unknown): unknown {
+// local
+function xaAirOptJtDecideEdge(p: unknown, pref: unknown, cand: unknown, blk: unknown, st: unknown, tests: unknown, cst: unknown, hi: unknown, valtbl: unknown): unknown {
   const bparams = xaAirBlkParams(blk);
   const pargs = xaAirVOpArg2(pref);
   if ((!(xaListLen(bparams) === xaListLen(pargs)))) {
@@ -1854,7 +1907,8 @@ export function xaAirOptJtDecideEdge(p: unknown, pref: unknown, cand: unknown, b
 }
 
 /** Collects the decided predecessor edges of one candidate join. */
-export function xaAirOptJtDecidePreds(preds: unknown, cand: unknown, blk: unknown, blocks: unknown, exitM: unknown, tests: unknown, cst: unknown, hi: unknown, valtbl: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtDecidePreds(preds: unknown, cand: unknown, blk: unknown, blocks: unknown, exitM: unknown, tests: unknown, cst: unknown, hi: unknown, valtbl: unknown, acc: unknown): unknown {
   if ((preds === null)) {
     return acc;
   } else {
@@ -1875,7 +1929,8 @@ export function xaAirOptJtDecidePreds(preds: unknown, cand: unknown, blk: unknow
 }
 
 /** Collects decided edges across all candidate joins. */
-export function xaAirOptJtDecideCands(cands: unknown, blocks: unknown, exitM: unknown, tests: unknown, predM: unknown, cst: unknown, hi: unknown, valtbl: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtDecideCands(cands: unknown, blocks: unknown, exitM: unknown, tests: unknown, predM: unknown, cst: unknown, hi: unknown, valtbl: unknown, acc: unknown): unknown {
   if ((cands === null)) {
     return acc;
   } else {
@@ -1885,7 +1940,8 @@ export function xaAirOptJtDecideCands(cands: unknown, blocks: unknown, exitM: un
 }
 
 /** Maps a block's parameter and destination names to its id. */
-export function xaAirOptJtBlkDefs(insts: unknown, i: unknown, n: unknown, b: unknown, m: unknown): unknown {
+// local
+function xaAirOptJtBlkDefs(insts: unknown, i: unknown, n: unknown, b: unknown, m: unknown): unknown {
   if ((i >= n)) {
     return m;
   } else {
@@ -1894,7 +1950,8 @@ export function xaAirOptJtBlkDefs(insts: unknown, i: unknown, n: unknown, b: unk
 }
 
 /** Maps each destination name to block id `b`. */
-export function xaAirOptJtDstsPut(dsts: unknown, b: unknown, m: unknown): unknown {
+// local
+function xaAirOptJtDstsPut(dsts: unknown, b: unknown, m: unknown): unknown {
   if ((dsts === null)) {
     return m;
   } else {
@@ -1912,7 +1969,8 @@ export function xaAirOptJtParamsPut(params: unknown, b: unknown, m: unknown): un
 }
 
 /** Maps every name defined by a decided join (parameters and instruction results) to the join's id. */
-export function xaAirOptJtDefsMap(decs: unknown, blocks: unknown, m: unknown): unknown {
+// local
+function xaAirOptJtDefsMap(decs: unknown, blocks: unknown, m: unknown): unknown {
   if ((decs === null)) {
     return m;
   } else {
@@ -1924,7 +1982,8 @@ export function xaAirOptJtDefsMap(decs: unknown, blocks: unknown, m: unknown): u
 }
 
 /** Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself). */
-export function xaAirOptJtUseName(nm: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtUseName(nm: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
   const d = (defsM.get(nm) ?? null);
   if (((d === null) || (d === b))) {
     return acc;
@@ -1939,7 +1998,8 @@ export function xaAirOptJtUseName(nm: unknown, b: unknown, defsM: unknown, acc: 
 }
 
 /** Records use sites for the SSA names among a blk-ref's edge arguments. */
-export function xaAirOptJtUseArgs(args: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtUseArgs(args: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return acc;
   } else if (al_eq(xaAirVOpTag(head(args)), sym("var"))) {
@@ -1950,7 +2010,8 @@ export function xaAirOptJtUseArgs(args: unknown, b: unknown, defsM: unknown, acc
 }
 
 /** Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments. */
-export function xaAirOptJtUseOps(ops: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtUseOps(ops: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return acc;
   } else {
@@ -1961,7 +2022,8 @@ export function xaAirOptJtUseOps(ops: unknown, b: unknown, defsM: unknown, acc: 
 }
 
 /** Records the use sites in one block's instructions. */
-export function xaAirOptJtUseInsts(insts: unknown, i: unknown, n: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtUseInsts(insts: unknown, i: unknown, n: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -1970,7 +2032,8 @@ export function xaAirOptJtUseInsts(insts: unknown, i: unknown, n: unknown, b: un
 }
 
 /** Records the use sites in one block's instructions and terminator. */
-export function xaAirOptJtUseBlk(blocks: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtUseBlk(blocks: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
   const blk = al_vec_ref(blocks, b);
   const insts = xaAirBlkInsts(blk);
   const a1 = xaAirOptJtUseInsts(insts, 0n, al_len(insts), b, defsM, acc);
@@ -1983,7 +2046,8 @@ export function xaAirOptJtUseBlk(blocks: unknown, b: unknown, defsM: unknown, ac
 }
 
 /** Maps each decided join id to the other blocks that use one of its names, scanning every block. */
-export function xaAirOptJtUseBlocks(blocks: unknown, b: unknown, nb: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtUseBlocks(blocks: unknown, b: unknown, nb: unknown, defsM: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -1995,7 +2059,8 @@ export function xaAirOptJtUseBlocks(blocks: unknown, b: unknown, nb: unknown, de
  * Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
  * is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
  */
-export function xaAirOptJtUseRpo(rpo: unknown, skip: bigint, blocks: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtUseRpo(rpo: unknown, skip: bigint, blocks: unknown, defsM: unknown, acc: unknown): unknown {
   if ((rpo === null)) {
     return acc;
   } else if ((skip > 0n)) {
@@ -2006,7 +2071,8 @@ export function xaAirOptJtUseRpo(rpo: unknown, skip: bigint, blocks: unknown, de
 }
 
 /** Smallest RPO position among the decided joins. */
-export function xaAirOptJtMinRpo(decs: unknown, rpoNum: unknown, m: bigint): unknown {
+// local
+function xaAirOptJtMinRpo(decs: unknown, rpoNum: unknown, m: bigint): unknown {
   if ((decs === null)) {
     return m;
   } else {
@@ -2016,7 +2082,8 @@ export function xaAirOptJtMinRpo(decs: unknown, rpoNum: unknown, m: bigint): unk
 }
 
 /** Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed). */
-export function xaAirOptJtNeedDomP(decs: unknown, usesM: unknown): unknown {
+// local
+function xaAirOptJtNeedDomP(decs: unknown, usesM: unknown): unknown {
   if ((decs === null)) {
     return null;
   } else if (pairp((usesM.get(nth(1n, head(decs))) ?? null))) {
@@ -2030,7 +2097,8 @@ export function xaAirOptJtNeedDomP(decs: unknown, usesM: unknown): unknown {
  * Substitutes the bypassed join's parameters in the chosen successor's edge arguments; 'bad if an argument names
  * one of the join's instruction results, which the predecessor cannot supply.
  */
-export function xaAirOptJtSubstSargs(args: unknown, sig0: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtSubstSargs(args: unknown, sig0: unknown, b: unknown, defsM: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
@@ -2074,7 +2142,8 @@ export function xaAirOptJtIsect(a: bigint, b: bigint, idom: unknown, rpoNum: unk
 }
 
 /** Folds the processed predecessors of a block into its immediate-dominator candidate. */
-export function xaAirOptJtIdomPreds(ps: unknown, cur: unknown, idom: unknown, rpoNum: unknown, fuel: bigint): unknown {
+// local
+function xaAirOptJtIdomPreds(ps: unknown, cur: unknown, idom: unknown, rpoNum: unknown, fuel: bigint): unknown {
   if ((!pairp(ps))) {
     return cur;
   } else if (((idom.get(head(ps)) ?? null) === null)) {
@@ -2090,7 +2159,8 @@ export function xaAirOptJtIdomPreds(ps: unknown, cur: unknown, idom: unknown, rp
  * One RPO pass of the iterative dominator computation; returns (idom . changed). Roots (entry, handler targets)
  * are their own immediate dominators.
  */
-export function xaAirOptJtIdomPass(rpo: unknown, predM: unknown, idom: unknown, rpoNum: unknown, fuel: bigint, chg: unknown): unknown {
+// local
+function xaAirOptJtIdomPass(rpo: unknown, predM: unknown, idom: unknown, rpoNum: unknown, fuel: bigint, chg: unknown): unknown {
   if ((rpo === null)) {
     return cons(idom, chg);
   } else {
@@ -2138,7 +2208,8 @@ export function xaAirOptJtDomP(o: bigint, x: bigint, idom: unknown, fuel: bigint
 }
 
 /** Tests whether every block in `us` is dominated by `o`. */
-export function xaAirOptJtAllDomP(us: unknown, o: unknown, idom: unknown, fuel: bigint): unknown {
+// local
+function xaAirOptJtAllDomP(us: unknown, o: unknown, idom: unknown, fuel: bigint): unknown {
   if ((us === null)) {
     return true;
   } else if (al_truthy(xaAirOptJtDomP(o, head(us), idom, fuel))) {
@@ -2185,7 +2256,8 @@ export function xaAirOptJtDomOkP(b: unknown, o: unknown, s: unknown, us: unknown
 }
 
 /** Maps only instruction-defined names (excluding block parameters) of decided joins to their join id. */
-export function xaAirOptJtInstDefsMap(decs: unknown, blocks: unknown, m: unknown): unknown {
+// local
+function xaAirOptJtInstDefsMap(decs: unknown, blocks: unknown, m: unknown): unknown {
   if ((decs === null)) {
     return m;
   } else {
@@ -2199,7 +2271,8 @@ export function xaAirOptJtInstDefsMap(decs: unknown, blocks: unknown, m: unknown
  * Renames a join's block parameters with a fresh `__jt<bid>` suffix; returns `(renamed-params subst-map var-args)`
  * or nil if any renamed name collides with `valtbl`.
  */
-export function xaAirOptJtRenameParams(params: unknown, sfx: unknown, valtbl: unknown, pacc: unknown, sm: unknown, vacc: unknown): unknown {
+// local
+function xaAirOptJtRenameParams(params: unknown, sfx: unknown, valtbl: unknown, pacc: unknown, sm: unknown, vacc: unknown): unknown {
   if ((params === null)) {
     return [reverse(pacc), sm, reverse(vacc)];
   } else {
@@ -2220,7 +2293,8 @@ export function xaAirOptJtRenameParams(params: unknown, sfx: unknown, valtbl: un
 }
 
 /** Reconstructs the predecessor's edge argument list in the exact order of `bparams` from `sig0`. */
-export function xaAirOptJtSigArgs(bparams: unknown, sig0: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtSigArgs(bparams: unknown, sig0: unknown, acc: unknown): unknown {
   if ((bparams === null)) {
     return reverse(acc);
   } else {
@@ -2238,7 +2312,8 @@ export function xaAirOptJtSigArgs(bparams: unknown, sig0: unknown, acc: unknown)
  * `b` has parameters, zero instruction defs of `b` escape `b`, `s` is a non-handler/non-loop parameter-less
  * block whose sole predecessor is `b`, `s` dominates all outside uses of `b` and does not dominate `p`.
  */
-export function xaAirOptJtLiftOkP(p: unknown, b: unknown, s: unknown, sref: unknown, blocks: unknown, us: unknown, instUsesM: unknown, cr: unknown, liftsM: unknown, liftTgtsM: unknown, valtbl: unknown): unknown {
+// local
+function xaAirOptJtLiftOkP(p: unknown, b: unknown, s: unknown, sref: unknown, blocks: unknown, us: unknown, instUsesM: unknown, cr: unknown, liftsM: unknown, liftTgtsM: unknown, valtbl: unknown): unknown {
   const blk = al_vec_ref(blocks, b);
   const bparams = xaAirBlkParams(blk);
   const idom = head(cr);
@@ -2298,7 +2373,8 @@ export function xaAirOptJtLiftOkP(p: unknown, b: unknown, s: unknown, sref: unkn
  * Validates decided edges, returning `(oks . lifts-m)` where `oks` are `(p join-name new-ref)` rewrites and
  * `lifts-m` maps lifted join ids `b -> (list s renamed-params subst-m var-args sname orig-params)`.
  */
-export function xaAirOptJtValidLoop(decs: unknown, blocks: unknown, blkidx: unknown, defsM: unknown, usesM: unknown, instUsesM: unknown, cr: unknown, hi: unknown, valtbl: unknown, oks: unknown, liftsM: unknown, liftTgtsM: unknown): unknown {
+// local
+function xaAirOptJtValidLoop(decs: unknown, blocks: unknown, blkidx: unknown, defsM: unknown, usesM: unknown, instUsesM: unknown, cr: unknown, hi: unknown, valtbl: unknown, oks: unknown, liftsM: unknown, liftTgtsM: unknown): unknown {
   if ((decs === null)) {
     return cons(oks, liftsM);
   } else {
@@ -2342,7 +2418,8 @@ export function xaAirOptJtValidLoop(decs: unknown, blocks: unknown, blkidx: unkn
 }
 
 /** Builds `target-id -> orig-params` from `lifts-m` so `xa-air-opt-jt-apply` installs lifted parameters in O(1). */
-export function xaAirOptJtLiftTgtsMap(ks: unknown, liftsM: unknown, m: unknown): unknown {
+// local
+function xaAirOptJtLiftTgtsMap(ks: unknown, liftsM: unknown, m: unknown): unknown {
   if ((ks === null)) {
     return m;
   } else {
@@ -2352,7 +2429,8 @@ export function xaAirOptJtLiftTgtsMap(ks: unknown, liftsM: unknown, m: unknown):
 }
 
 /** Replaces terminator blk-refs to bypassed joins (assoc list name -> new ref) in one operand list. */
-export function xaAirOptJtRewriteArgs(args: unknown, reps: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtRewriteArgs(args: unknown, reps: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
@@ -2363,7 +2441,8 @@ export function xaAirOptJtRewriteArgs(args: unknown, reps: unknown, acc: unknown
 }
 
 /** Groups threading rewrites by predecessor id: p -> assoc list (join-name . new-ref). */
-export function xaAirOptJtGroup(oks: unknown, m: unknown): unknown {
+// local
+function xaAirOptJtGroup(oks: unknown, m: unknown): unknown {
   if ((oks === null)) {
     return m;
   } else {
@@ -2377,7 +2456,8 @@ export function xaAirOptJtGroup(oks: unknown, m: unknown): unknown {
  * Applies grouped terminator rewrites and any single-pred lifted parameters to the block vector,
  * rewriting terminator blk-refs before applying `sm` so threaded edges out of a lifted join rename cleanly.
  */
-export function xaAirOptJtApply(blocks: unknown, b: unknown, nb: unknown, grp: unknown, liftsM: unknown, ltgtM: unknown, acc: unknown): unknown {
+// local
+function xaAirOptJtApply(blocks: unknown, b: unknown, nb: unknown, grp: unknown, liftsM: unknown, ltgtM: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -2438,7 +2518,8 @@ export function xaAirOptJtApply(blocks: unknown, b: unknown, nb: unknown, grp: u
  * later are dominance-checked on GVN's unchanged CFG (and AIR-H also lifts parameters onto a single-pred target
  * when all outside uses lie under that target).
  */
-export function xaAirOptJt(blocks: unknown, blkidx: unknown, aux: unknown, hi: unknown, valtbl: unknown): unknown {
+// local
+function xaAirOptJt(blocks: unknown, blkidx: unknown, aux: unknown, hi: unknown, valtbl: unknown): unknown {
   const exitM = nth(0n, aux);
   const tests = nth(1n, aux);
   const predM = nth(2n, aux);
@@ -2481,7 +2562,8 @@ export function xaAirOptJt(blocks: unknown, blkidx: unknown, aux: unknown, hi: u
 }
 
 /** Pure read-only AIR-H opcodes eligible for first-instruction Partial Redundancy Elimination across a join. */
-export function xaAirOptHPreOpP(op: unknown): unknown {
+// local
+function xaAirOptHPreOpP(op: unknown): unknown {
   return (
     al_equal(op, "h.str.byte") ||
     (
@@ -2495,7 +2577,8 @@ export function xaAirOptHPreOpP(op: unknown): unknown {
  * Classifies every predecessor of candidate join `s` into HIT `(p . (pref . vhit))` or MISS `(p . (pref . iargs))`.
  * Returns `(hits . misses)` or nil if any predecessor cannot be safely rewritten.
  */
-export function xaAirOptHPreClassify(preds: unknown, sname: unknown, sparams: unknown, npar: unknown, op: unknown, iargs0: unknown, dty: unknown, f0: unknown, attrs: unknown, blocks: unknown, exitM: unknown, valtbl: unknown, hits: unknown, misses: unknown): unknown {
+// local
+function xaAirOptHPreClassify(preds: unknown, sname: unknown, sparams: unknown, npar: unknown, op: unknown, iargs0: unknown, dty: unknown, f0: unknown, attrs: unknown, blocks: unknown, exitM: unknown, valtbl: unknown, hits: unknown, misses: unknown): unknown {
   if ((preds === null)) {
     return cons(hits, misses);
   } else {
@@ -2533,7 +2616,8 @@ export function xaAirOptHPreClassify(preds: unknown, sname: unknown, sparams: un
  * Checks that no predecessor in `preds` is the PRE split block `s` itself or was already touched by an
  * earlier insertion, which is what makes inserting into every missing predecessor safe.
  */
-export function xaAirOptHPrePredsOkP(preds: unknown, s: unknown, touched: unknown): unknown {
+// local
+function xaAirOptHPrePredsOkP(preds: unknown, s: unknown, touched: unknown): unknown {
   if ((preds === null)) {
     return true;
   } else if (((head(preds) === s) || touched.has(head(preds)))) {
@@ -2544,7 +2628,8 @@ export function xaAirOptHPrePredsOkP(preds: unknown, s: unknown, touched: unknow
 }
 
 /** Records terminator rewrites for every HIT predecessor of a PRE join (appending `(var vhit)` to the edge args). */
-export function xaAirOptHPreHitReps(hits: unknown, sname: unknown, grp: unknown): unknown {
+// local
+function xaAirOptHPreHitReps(hits: unknown, sname: unknown, grp: unknown): unknown {
   if ((hits === null)) {
     return grp;
   } else {
@@ -2557,7 +2642,8 @@ export function xaAirOptHPreHitReps(hits: unknown, sname: unknown, grp: unknown)
 }
 
 /** Scans joins `b..nb` for first-instruction read-only PRE candidates with >= 1 HIT pred and exactly 1 MISS pred. */
-export function xaAirOptHPreScan(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, valtbl: unknown, predM: unknown, exitM: unknown, touched: unknown, grp: unknown, modS: unknown, newBlks: unknown, nextId: unknown): unknown {
+// local
+function xaAirOptHPreScan(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, valtbl: unknown, predM: unknown, exitM: unknown, touched: unknown, grp: unknown, modS: unknown, newBlks: unknown, nextId: unknown): unknown {
   if ((b >= nb)) {
     return [grp, modS, reverse(newBlks)];
   } else {
@@ -2641,7 +2727,8 @@ export function xaAirOptHPreScan(blocks: unknown, b: unknown, nb: unknown, blkid
 }
 
 /** Rebuilds the block vector with PRE terminator rewrites, updated joins, and appended edge-split blocks. */
-export function xaAirOptHPreApply(blocks: unknown, b: unknown, nb: unknown, grp: unknown, modS: unknown, newBlks: unknown, acc: unknown): unknown {
+// local
+function xaAirOptHPreApply(blocks: unknown, b: unknown, nb: unknown, grp: unknown, modS: unknown, newBlks: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return xaAirListToVec(xaAppendFast(reverse(acc), newBlks));
   } else {
@@ -2763,7 +2850,8 @@ function xaAirOptLScScanU(rpo: unknown, blocks: readonly unknown[], blkidx: unkn
 }
 
 /** Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`. */
-export function xaAirOptLScScanRpo(rpo: unknown, blocks: unknown, blkidx: unknown, scanBodyP: unknown, inEdgesM: unknown, inCntM: unknown, abnormalM: unknown, hasCeM: unknown): unknown {
+// local
+function xaAirOptLScScanRpo(rpo: unknown, blocks: unknown, blkidx: unknown, scanBodyP: unknown, inEdgesM: unknown, inCntM: unknown, abnormalM: unknown, hasCeM: unknown): unknown {
   return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, 0n, null, null, 0n, 0n, null, (
     (al_len(inEdgesM) === 0n)
       ? new Map()
@@ -2780,7 +2868,8 @@ export function xaAirOptLScScanRpo(rpo: unknown, blocks: unknown, blkidx: unknow
  * `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic
  * and offset-checked ops); all other facts (ownership, immutability, range, len-of, noescape, unknown) stay protected.
  */
-export function xaAirOptLScFactCompatP(f: unknown, repFacts: unknown): unknown {
+// local
+function xaAirOptLScFactCompatP(f: unknown, repFacts: unknown): unknown {
   if (al_equal(f, "fix")) {
     return true;
   } else if ((pairp(f) && (al_equal(head(f), "kind") || al_equal(head(f), "tag")))) {
@@ -2802,7 +2891,8 @@ export function xaAirOptLScFactsCompatP(facts: unknown, repFacts: unknown): unkn
 }
 
 /** Checks whether a single fact is an AIR-L candidate (safe to inspect against `rep-facts`). */
-export function xaAirOptLScDroppableFactP(f: unknown): unknown {
+// local
+function xaAirOptLScDroppableFactP(f: unknown): unknown {
   return (al_equal(f, "fix") || (pairp(f) && (al_equal(head(f), "kind") || al_equal(head(f), "tag"))));
 }
 
@@ -2847,7 +2937,8 @@ export function xaAirOptLScCheckParam(edges: unknown, j: unknown, pname: unknown
  * Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
  * Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
  */
-export function xaAirOptLScParamsLoop(bparams: unknown, j: unknown, edges: unknown, bpSet: unknown, bRpo: unknown, rpoNum: unknown, valtbl: unknown, origBlocks: unknown, mutM: unknown, keptAcc: unknown, maskAcc: unknown, subst: unknown, anyDrop: unknown): unknown {
+// local
+function xaAirOptLScParamsLoop(bparams: unknown, j: unknown, edges: unknown, bpSet: unknown, bRpo: unknown, rpoNum: unknown, valtbl: unknown, origBlocks: unknown, mutM: unknown, keptAcc: unknown, maskAcc: unknown, subst: unknown, anyDrop: unknown): unknown {
   if ((bparams === null)) {
     return [reverse(keptAcc), reverse(maskAcc), subst, anyDrop];
   } else {
@@ -2880,7 +2971,8 @@ export function xaAirOptLScParamsLoop(bparams: unknown, j: unknown, edges: unkno
 }
 
 /** Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks. */
-export function xaAirOptLScFindElim(rpo: unknown, blocks: unknown, origBlocks: unknown, inEdgesM: unknown, abnormalM: unknown, rpoNum: unknown, valtbl: unknown, mutM: unknown, dropM: unknown, newBpM: unknown, subst: unknown): unknown {
+// local
+function xaAirOptLScFindElim(rpo: unknown, blocks: unknown, origBlocks: unknown, inEdgesM: unknown, abnormalM: unknown, rpoNum: unknown, valtbl: unknown, mutM: unknown, dropM: unknown, newBpM: unknown, subst: unknown): unknown {
   if ((rpo === null)) {
     return [dropM, newBpM, subst];
   } else {
@@ -2910,7 +3002,8 @@ export function xaAirOptLScFindElim(rpo: unknown, blocks: unknown, origBlocks: u
 }
 
 /** Strips eliminated parameter slots from a single 'blk-ref operand without self-recursion. */
-export function xaAirOptLScStripBlkref(opnd: unknown, dropM: unknown): unknown {
+// local
+function xaAirOptLScStripBlkref(opnd: unknown, dropM: unknown): unknown {
   if ((pairp(opnd) && al_eq(head(opnd), sym("blk-ref")))) {
     const mask = (dropM.get(nth(1n, opnd)) ?? null);
     if ((mask === null)) {
@@ -2924,7 +3017,8 @@ export function xaAirOptLScStripBlkref(opnd: unknown, dropM: unknown): unknown {
 }
 
 /** Strips eliminated parameter slots from a single 'blk-ref or 'sw-arm operand. */
-export function xaAirOptLScStripOp(opnd: unknown, dropM: unknown): unknown {
+// local
+function xaAirOptLScStripOp(opnd: unknown, dropM: unknown): unknown {
   if ((!pairp(opnd))) {
     return opnd;
   } else {
@@ -2946,7 +3040,8 @@ export function xaAirOptLScStripOp(opnd: unknown, dropM: unknown): unknown {
 }
 
 /** Strips eliminated parameter slots across a terminator's operand list, preserving identity when unchanged. */
-export function xaAirOptLScStripOps(ops: unknown, dropM: unknown, acc: unknown, chg: unknown): unknown {
+// local
+function xaAirOptLScStripOps(ops: unknown, dropM: unknown, acc: unknown, chg: unknown): unknown {
   if ((ops === null)) {
     if (al_truthy(chg)) {
       return reverse(acc);
@@ -2961,7 +3056,8 @@ export function xaAirOptLScStripOps(ops: unknown, dropM: unknown, acc: unknown, 
 }
 
 /** Rewrites a terminator's blk-ref argument lists to match stripped target block parameters. */
-export function xaAirOptLScStripTerm(term: unknown, dropM: unknown): unknown {
+// local
+function xaAirOptLScStripTerm(term: unknown, dropM: unknown): unknown {
   if (((term === null) || (al_len(dropM) === 0n))) {
     return term;
   } else {
@@ -2979,7 +3075,8 @@ export function xaAirOptLScStripTerm(term: unknown, dropM: unknown): unknown {
  * Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
  * across reachable blocks.
  */
-export function xaAirOptLScApplyRpo(rpo: unknown, blocks: unknown, dropM: unknown, newBpM: unknown, subst: unknown, blksM: unknown): unknown {
+// local
+function xaAirOptLScApplyRpo(rpo: unknown, blocks: unknown, dropM: unknown, newBpM: unknown, subst: unknown, blksM: unknown): unknown {
   if ((rpo === null)) {
     return blksM;
   } else {
@@ -3003,7 +3100,8 @@ export function xaAirOptLScApplyRpo(rpo: unknown, blocks: unknown, dropM: unknow
 }
 
 /** Looks up a block's latest version from an edit overlay map or falls back to the original block vector. */
-export function xaAirOptLScBlkAt(b: unknown, blocks: unknown, blksM: unknown): unknown {
+// local
+function xaAirOptLScBlkAt(b: unknown, blocks: unknown, blksM: unknown): unknown {
   const eb = (blksM.get(b) ?? null);
   if ((eb === null)) {
     return al_vec_ref(blocks, b);
@@ -3013,7 +3111,8 @@ export function xaAirOptLScBlkAt(b: unknown, blocks: unknown, blksM: unknown): u
 }
 
 /** Checks whether target block tblk has compatible attributes for merging into a predecessor with cold flag cur-cold. */
-export function xaAirOptLScMergeAttrsOkP(tattrs: unknown, curCold: unknown): unknown {
+// local
+function xaAirOptLScMergeAttrsOkP(tattrs: unknown, curCold: unknown): unknown {
   return (
     (tattrs === null)
       ? true
@@ -3038,7 +3137,8 @@ export function xaAirOptLScStartsPinnedP(insts: unknown): unknown {
 }
 
 /** Checks if a terminator is a parameterless unconditional jump and returns its target block ID, or nil. */
-export function xaAirOptLScJumpTargetId(term: unknown, blkidx: unknown): unknown {
+// local
+function xaAirOptLScJumpTargetId(term: unknown, blkidx: unknown): unknown {
   if (((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "jump"))) {
     const targs = xaAirTermArgs(term);
     if ((pairp(targs) &&
@@ -3055,7 +3155,8 @@ export function xaAirOptLScJumpTargetId(term: unknown, blkidx: unknown): unknown
 }
 
 /** Follows a chain of single-predecessor parameterless unconditional jumps from head block b, absorbing each target. */
-export function xaAirOptLScMergeChain(b: unknown, curTerm: unknown, curCold: unknown, curHasCe: unknown, revAcc: unknown, blocks: unknown, blksM: unknown, blkidx: unknown, inCntM: unknown, abnormalM: unknown, hasCeM: unknown, absorbed: unknown, mergedAny: unknown): unknown {
+// local
+function xaAirOptLScMergeChain(b: unknown, curTerm: unknown, curCold: unknown, curHasCe: unknown, revAcc: unknown, blocks: unknown, blksM: unknown, blkidx: unknown, inCntM: unknown, abnormalM: unknown, hasCeM: unknown, absorbed: unknown, mergedAny: unknown): unknown {
   const tid = (al_truthy(curHasCe) ? null : xaAirOptLScJumpTargetId(curTerm, blkidx));
   if (((tid === null) ||
     (tid === 0n) ||
@@ -3094,7 +3195,8 @@ export function xaAirOptLScMergeChain(b: unknown, curTerm: unknown, curCold: unk
 }
 
 /** Merges single-predecessor unconditional-jump blocks in forward RPO order (always starting at chain heads). */
-export function xaAirOptLScMergeRpo(rpo: unknown, blocks: unknown, blksM: unknown, blkidx: unknown, inCntM: unknown, abnormalM: unknown, hasCeM: unknown, mergedM: unknown, absorbed: unknown): unknown {
+// local
+function xaAirOptLScMergeRpo(rpo: unknown, blocks: unknown, blksM: unknown, blkidx: unknown, inCntM: unknown, abnormalM: unknown, hasCeM: unknown, mergedM: unknown, absorbed: unknown): unknown {
   if ((rpo === null)) {
     return cons(mergedM, absorbed);
   } else {
@@ -3123,7 +3225,8 @@ export function xaAirOptLScMergeRpo(rpo: unknown, blocks: unknown, blksM: unknow
 }
 
 /** Compacts surviving reachable, non-absorbed blocks contiguously from 0 while recording old-to-new IDs and blkidx. */
-export function xaAirOptLScCompactLoop(blocks: unknown, b: unknown, nb: unknown, rpoNum: unknown, blksM: unknown, mergedM: unknown, absorbed: unknown, nextId: unknown, acc: unknown, blkidx: unknown, idMap: unknown): unknown {
+// local
+function xaAirOptLScCompactLoop(blocks: unknown, b: unknown, nb: unknown, rpoNum: unknown, blksM: unknown, mergedM: unknown, absorbed: unknown, nextId: unknown, acc: unknown, blkidx: unknown, idMap: unknown): unknown {
   if ((b >= nb)) {
     return [xaAirListToVec(reverse(acc)), blkidx, idMap];
   } else if ((((b === 0n) || al_truthy(xaAirOptRnHas(rpoNum, b))) && (!absorbed.has(b)))) {
@@ -3233,7 +3336,8 @@ export function xaAirOptLSimpCfgCore(blocks: unknown, origBlocks: unknown, blkid
 }
 
 /** Extracts `(cond-var h-id c-id)` from a 0-arg `br` terminator between two distinct non-self blocks, else nil. */
-export function xaAirOptLFdBr(blk: unknown, b: unknown, blkidx: unknown): unknown {
+// local
+function xaAirOptLFdBr(blk: unknown, b: unknown, blkidx: unknown): unknown {
   const term = xaAirBlkTerm(blk);
   if (((term === null) ||
     (!(al_equal((() => {
@@ -3306,7 +3410,8 @@ export function xaAirOptLFdJump(blk: unknown, blkidx: unknown): unknown {
  * Fast zero-map probe checking whether any block in `blocks` starts two consecutive diamond shapes
  * `P->(h1,c1)->j1->(h2,c2)->j2` whose join `j1` has at most 3 instructions.
  */
-export function xaAirOptLFdHasCandP(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown): unknown {
+// local
+function xaAirOptLFdHasCandP(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown): unknown {
   if ((b >= nb)) {
     return null;
   } else {
@@ -3341,7 +3446,8 @@ export function xaAirOptLFdHasCandP(blocks: unknown, b: unknown, nb: unknown, bl
  * Tail-recursive counting worklist: `ops` is the operand list being scanned and `rest` the stack of operand lists
  * suspended at a nested blk-ref or sw-arm, keeping the nested walk free of non-tail direct self-recursion.
  */
-export function xaAirOptLFdUseOpsWl(ops: unknown, rest: unknown, want: unknown, um: unknown): unknown {
+// local
+function xaAirOptLFdUseOpsWl(ops: unknown, rest: unknown, want: unknown, um: unknown): unknown {
   if ((ops === null)) {
     if ((rest === null)) {
       return um;
@@ -3370,12 +3476,14 @@ export function xaAirOptLFdUseOpsWl(ops: unknown, rest: unknown, want: unknown, 
 }
 
 /** Increments SSA var use counts in `um` for an operand list (only for vars in `want` when `want` is non-nil). */
-export function xaAirOptLFdUseOps(ops: unknown, want: unknown, um: unknown): unknown {
+// local
+function xaAirOptLFdUseOps(ops: unknown, want: unknown, um: unknown): unknown {
   return xaAirOptLFdUseOpsWl(ops, null, want, um);
 }
 
 /** Records canonical unattributed `l.eq`/`l.ne` definitions in `eq-m` across one block's instructions. */
-export function xaAirOptLFdScanEq(insts: unknown, i: unknown, n: unknown, eqM: unknown): unknown {
+// local
+function xaAirOptLFdScanEq(insts: unknown, i: unknown, n: unknown, eqM: unknown): unknown {
   if ((i >= n)) {
     return eqM;
   } else {
@@ -3406,7 +3514,8 @@ export function xaAirOptLFdScanEq(insts: unknown, i: unknown, n: unknown, eqM: u
 }
 
 /** Adds single-dst names of `insts` to `want` so global use counting ignores unrelated SSA variables. */
-export function xaAirOptLFdAddWant(insts: unknown, i: unknown, n: unknown, want: unknown): unknown {
+// local
+function xaAirOptLFdAddWant(insts: unknown, i: unknown, n: unknown, want: unknown): unknown {
   if ((i >= n)) {
     return want;
   } else {
@@ -3436,7 +3545,8 @@ export function xaAirOptLFdIncntOps(ops: unknown, blkidx: unknown, ic: unknown):
 }
 
 /** Pass 1: builds `in-cnt-m` and `eq-def-m` across all blocks without counting unrelated SSA variable uses. */
-export function xaAirOptLFdAnalyze1(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, ic: unknown, eqM: unknown): unknown {
+// local
+function xaAirOptLFdAnalyze1(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, ic: unknown, eqM: unknown): unknown {
   if ((b >= nb)) {
     return cons(ic, eqM);
   } else {
@@ -3452,7 +3562,8 @@ export function xaAirOptLFdAnalyze1(blocks: unknown, b: unknown, nb: unknown, bl
  * Collects dst names of candidate diamond joins `j1` whose branch condition matches their predecessor diamond's,
  * returning `(want . any-candidate)` so a 0-instruction `j1` still reports a candidate and fusion stays local.
  */
-export function xaAirOptLFdCollectWant(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, ic: unknown, eqM: unknown, want: unknown, cand: unknown): unknown {
+// local
+function xaAirOptLFdCollectWant(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, ic: unknown, eqM: unknown, want: unknown, cand: unknown): unknown {
   if ((b >= nb)) {
     return cons(want, cand);
   } else {
@@ -3489,7 +3600,8 @@ export function xaAirOptLFdCollectWant(blocks: unknown, b: unknown, nb: unknown,
  * Counts uses inside one block's instruction range `i..n`, restricted to the tiny `want` set of
  * candidate join-block SSA values so unrelated variables never enter the count map.
  */
-export function xaAirOptLFdCountWantInsts(insts: unknown, i: unknown, n: unknown, want: unknown, um: unknown): unknown {
+// local
+function xaAirOptLFdCountWantInsts(insts: unknown, i: unknown, n: unknown, want: unknown, um: unknown): unknown {
   if ((i >= n)) {
     return um;
   } else {
@@ -3511,7 +3623,8 @@ export function xaAirOptLFdCountWant(blocks: unknown, b: unknown, nb: unknown, w
 }
 
 /** Counts only candidate join definitions used by an arm; unrelated SSA values need no counts. */
-export function xaAirOptLFdBlkUses(blk: unknown, want: unknown): unknown {
+// local
+function xaAirOptLFdBlkUses(blk: unknown, want: unknown): unknown {
   const insts = xaAirBlkInsts(blk);
   const u1 = xaAirOptLFdCountWantInsts(insts, 0n, al_len(insts), want, new Map());
   const term = xaAirBlkTerm(blk);
@@ -3526,7 +3639,8 @@ export function xaAirOptLFdBlkUses(blk: unknown, want: unknown): unknown {
  * Partitions `j1`'s instructions into `(h-insts . c-insts)` (dropping the redundant `br` condition `c2`),
  * returning nil if any instruction has effects or escapes beyond a single successor arm (`h2` or `c2b`).
  */
-export function xaAirOptLFdSplitJ1(insts: unknown, i: unknown, n: unknown, c2: unknown, um: unknown, uh2: unknown, uc2: unknown, hAcc: unknown, cAcc: unknown): unknown {
+// local
+function xaAirOptLFdSplitJ1(insts: unknown, i: unknown, n: unknown, c2: unknown, um: unknown, uh2: unknown, uc2: unknown, hAcc: unknown, cAcc: unknown): unknown {
   if ((i >= n)) {
     return cons(reverse(hAcc), reverse(cAcc));
   } else {
@@ -3557,7 +3671,8 @@ export function xaAirOptLFdSplitJ1(insts: unknown, i: unknown, n: unknown, c2: u
 }
 
 /** Appends vector `v` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`). */
-export function xaAirOptLFdAppendVec(v: unknown, i: unknown, n: unknown, sm: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLFdAppendVec(v: unknown, i: unknown, n: unknown, sm: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -3567,7 +3682,8 @@ export function xaAirOptLFdAppendVec(v: unknown, i: unknown, n: unknown, sm: unk
 }
 
 /** Appends list `ls` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`). */
-export function xaAirOptLFdAppendList(ls: unknown, sm: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLFdAppendList(ls: unknown, sm: unknown, acc: unknown): unknown {
   if ((ls === null)) {
     return acc;
   } else {
@@ -3588,7 +3704,8 @@ export function xaAirOptLFdSubstOps(args: unknown, sm: unknown, acc: unknown): u
 }
 
 /** True when two branch condition vars `c1` and `c2` are provably identical (`eq` or same pure `l.eq`/`l.ne` key). */
-export function xaAirOptLFdSameCondP(c1: unknown, c2: unknown, eqM: unknown): unknown {
+// local
+function xaAirOptLFdSameCondP(c1: unknown, c2: unknown, eqM: unknown): unknown {
   return (
     al_equal(c1, c2)
       ? true
@@ -3613,7 +3730,8 @@ export function xaAirOptLFdPlainBlkP(blk: unknown): unknown {
  * a `ptr` param would be re-read after an intervening safepoint (Rule P1) and any non-droppable fact
  * (`unique`, `young`, arena/immutable ownership) stops holding once the incoming value outlives the join.
  */
-export function xaAirOptLFdParamFusableP(p: unknown): unknown {
+// local
+function xaAirOptLFdParamFusableP(p: unknown): unknown {
   return (
     al_bool((!(al_truthy(xaAirVTypeIsP(xaAirVParamType(p), "ptr"))))) &&
     al_bool((!al_truthy(xaAirOptLScProtectedFactP(xaAirVParamFacts(p)))))
@@ -3621,7 +3739,8 @@ export function xaAirOptLFdParamFusableP(p: unknown): unknown {
 }
 
 /** Gates a join's whole parameter list for fusion, symmetric with `xa-air-opt-l-sc-params-loop`'s rejections. */
-export function xaAirOptLFdParamsFusableP(ps: unknown): unknown {
+// local
+function xaAirOptLFdParamsFusableP(ps: unknown): unknown {
   if ((ps === null)) {
     return true;
   } else if (al_truthy(xaAirOptLFdParamFusableP(head(ps)))) {
@@ -3635,7 +3754,8 @@ export function xaAirOptLFdParamsFusableP(ps: unknown): unknown {
  * True when an instruction ends the lifetime of a value a fused arm would carry past it: `h.arena.exit`
  * kills every val of the closing arena region and a consuming reuse op invalidates its unique operand.
  */
-export function xaAirOptLFdKillsCarriedP(ins: unknown): unknown {
+// local
+function xaAirOptLFdKillsCarriedP(ins: unknown): unknown {
   const op0 = xaAirInstOp(ins);
   const opstr = (stringp(op0) ? op0 : al_str(op0));
   return (
@@ -3646,7 +3766,8 @@ export function xaAirOptLFdKillsCarriedP(ins: unknown): unknown {
 }
 
 /** Scans `insts[i..n)` for any instruction that would kill a join-parameter value carried into the fused terminator. */
-export function xaAirOptLFdKillsCarriedInstsP(insts: unknown, i: unknown, n: unknown): unknown {
+// local
+function xaAirOptLFdKillsCarriedInstsP(insts: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else if (al_truthy(xaAirOptLFdKillsCarriedP(al_vec_ref(insts, i)))) {
@@ -3657,7 +3778,8 @@ export function xaAirOptLFdKillsCarriedInstsP(insts: unknown, i: unknown, n: unk
 }
 
 /** True when either second-diamond arm kills a value that the join parameters would carry to the new terminator. */
-export function xaAirOptLFdArmsKillP(h2i: unknown, c2i: unknown): unknown {
+// local
+function xaAirOptLFdArmsKillP(h2i: unknown, c2i: unknown): unknown {
   return al_or(
     xaAirOptLFdKillsCarriedInstsP(h2i, 0n, al_len(h2i)),
     () => xaAirOptLFdKillsCarriedInstsP(c2i, 0n, al_len(c2i))
@@ -3668,7 +3790,8 @@ export function xaAirOptLFdArmsKillP(h2i: unknown, c2i: unknown): unknown {
  * Attempts to fuse consecutive same-condition diamonds starting at header `p` (`c1`, `h1`, `c1b` -> `j1` -> ...).
  * Returns `(list blks-m dead-m fused-p)`.
  */
-export function xaAirOptLFdFuseFrom(p: unknown, c1: unknown, h1: unknown, c1b: unknown, blocks: unknown, blkidx: unknown, ic: unknown, um: unknown, eqM: unknown, blksM: unknown, deadM: unknown, fused: unknown): unknown {
+// local
+function xaAirOptLFdFuseFrom(p: unknown, c1: unknown, h1: unknown, c1b: unknown, blocks: unknown, blkidx: unknown, ic: unknown, um: unknown, eqM: unknown, blksM: unknown, deadM: unknown, fused: unknown): unknown {
   const bh1 = xaAirOptLScBlkAt(h1, blocks, blksM);
   const bc1 = xaAirOptLScBlkAt(c1b, blocks, blksM);
   const j1a = xaAirOptLFdJump(bh1, blkidx);
@@ -3803,7 +3926,8 @@ export function xaAirOptLFdFuseFrom(p: unknown, c1: unknown, h1: unknown, c1b: u
 }
 
 /** Drives consecutive same-condition diamond fusion across all blocks `b..nb`. */
-export function xaAirOptLFdLoop(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, ic: unknown, um: unknown, eqM: unknown, blksM: unknown, deadM: unknown, chg: unknown): unknown {
+// local
+function xaAirOptLFdLoop(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, ic: unknown, um: unknown, eqM: unknown, blksM: unknown, deadM: unknown, chg: unknown): unknown {
   if ((b >= nb)) {
     return cons(blksM, chg);
   } else if (deadM.has(b)) {
@@ -3922,7 +4046,8 @@ export function xaAirOptLKgfVarImm(args: unknown): unknown {
 }
 
 /** Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load. */
-export function xaAirOptLKgfHdrBase(args: unknown): unknown {
+// local
+function xaAirOptLKgfHdrBase(args: unknown): unknown {
   if ((pairp(args) &&
     pairp(tail(args)) &&
     pairp(tail(tail(args))) &&
@@ -3944,7 +4069,8 @@ export function xaAirOptLKgfHdrBase(args: unknown): unknown {
  * kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
  * and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
  */
-export function xaAirOptLKgfContraP(spec: unknown, mask: unknown, want: unknown): unknown {
+// local
+function xaAirOptLKgfContraP(spec: unknown, mask: unknown, want: unknown): unknown {
   if ((!pairp(spec))) {
     return null;
   } else if (al_equal(mask, 7n)) {
@@ -3970,7 +4096,8 @@ export function xaAirOptLKgfContraP(spec: unknown, mask: unknown, want: unknown)
  * fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
  * `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
  */
-export function xaAirOptLKgfCond(cname: unknown, valtbl: unknown, blocks: unknown): unknown {
+// local
+function xaAirOptLKgfCond(cname: unknown, valtbl: unknown, blocks: unknown): unknown {
   const ci = xaAirOptLKgfDef(cname, valtbl, blocks);
   const cop = xaAirOptLKgfOp(ci);
   const isEq = al_equal(cop, "l.eq");
@@ -4011,7 +4138,8 @@ export function xaAirOptLKgfCond(cname: unknown, valtbl: unknown, blocks: unknow
 }
 
 /** Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds). */
-export function xaAirOptLKgfScan(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLKgfScan(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -4032,7 +4160,8 @@ export function xaAirOptLKgfScan(blocks: unknown, b: unknown, nb: unknown, valtb
 }
 
 /** Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map). */
-export function xaAirOptLKgfRebuild(blocks: unknown, b: unknown, nb: unknown, fm: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLKgfRebuild(blocks: unknown, b: unknown, nb: unknown, fm: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -4065,7 +4194,8 @@ export function xaAirOptLKgfRebuild(blocks: unknown, b: unknown, nb: unknown, fm
  * pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
  * threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
  */
-export function xaAirOptLKindGuardFold(fn: unknown): unknown {
+// local
+function xaAirOptLKindGuardFold(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   if ((nb <= 1n)) {
@@ -4392,7 +4522,8 @@ export function xaAirOptLFoldLoadxInst(dsts: unknown, args: unknown, facts: unkn
 }
 
 /** Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`. */
-export function xaAirOptLFoldStorexInst(args: unknown, facts: unknown, isrc: unknown, attrs: unknown, ci64M: unknown): unknown {
+// local
+function xaAirOptLFoldStorexInst(args: unknown, facts: unknown, isrc: unknown, attrs: unknown, ci64M: unknown): unknown {
   const n = xaListLen(args);
   if (((n < 5n) || (n > 6n) || (!(al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-type")))))) {
     return null;

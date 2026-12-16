@@ -1022,11 +1022,21 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                 false -> xa_air_opt_subst_inst(Orig, Subst)
             end,
             SubChg = (not (Ins =:= Orig)),
-            Dsts = xa_air_inst_dsts(Ins),
-            Iop = xa_air_inst_op(Ins),
-            Iargs = xa_air_inst_args(Ins),
+            Iv = (is_tuple(Ins) andalso element(1, Ins) =:= al_vec),
+            Dsts = case al_truthy(Iv) of
+                true -> al_at(Ins, 1);
+                false -> al_nth(1, Ins)
+            end,
+            Iop = case al_truthy(Iv) of
+                true -> al_at(Ins, 2);
+                false -> al_nth(2, Ins)
+            end,
+            Iargs = case al_truthy(Iv) of
+                true -> al_at(Ins, 3);
+                false -> al_nth(3, Ins)
+            end,
             D0 = case (is_list(Dsts) andalso Dsts =/= []) of
-                true -> xa_air_v_dst_name(al_car(Dsts));
+                true -> al_car(al_car(Dsts));
                 false -> nil
             end,
             Fit61M = al_nth(0, Ext),
@@ -1052,9 +1062,18 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                         Chg,
                         Iop,
                         Iargs,
-                        xa_air_inst_facts(Ins),
-                        xa_air_inst_src(Ins),
-                        xa_air_inst_attrs(Ins),
+                        case al_truthy(Iv) of
+                            true -> al_at(Ins, 4);
+                            false -> al_nth(4, Ins)
+                        end,
+                        case al_truthy(Iv) of
+                            true -> al_at(Ins, 5);
+                            false -> al_nth(5, Ins)
+                        end,
+                        case al_truthy(Iv) of
+                            true -> al_at(Ins, 6);
+                            false -> al_nth(6, Ins)
+                        end,
                         Ins,
                         SubChg,
                         Fit61M,

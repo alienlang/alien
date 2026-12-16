@@ -1280,6 +1280,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Name of the raw worker of dual-entry function `nm`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_wname(auto nm) {
   return al_cat("__air_lam_", al_cat(nm, "_f64"));
 }
@@ -1309,6 +1310,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// a worker name free both as a definition and as a parameter (the wrapper's call of the worker would reach the
 /// parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
 /// accessor (7c inlines those instead).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_cand_p(auto d, auto locals, auto exports, auto fn_sigs, auto cmod, auto tfn) {
   const auto nm = al_nth(int64_t{0}, d);
   const auto rg = al_nth(int64_t{7}, d);
@@ -1377,6 +1379,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when `d` binds the name of an f64 builtin the unboxed convention reads as an unboxed use
 /// (xa-air-l-rcc-f64-op-class) as a parameter, a `let`/`let*`/`bind`/`mv-let`/`lambda` binder or a `match` pattern
 /// variable: a call of that local would get a raw parameter re-boxed, a new object in place of the caller's.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_shadow_p(auto d) {
   return al_or(
     xa_air_l_dual_binders_op_p(al_nth(int64_t{9}, d)),
@@ -1392,6 +1395,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a symbol or string anywhere in the worklist `stk` (a `match` pattern, deep) names an f64 builtin.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_op_names_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -1405,6 +1409,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when binder `b` (a string or symbol) names an f64 builtin the unboxed convention reads as an unboxed use.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_op_name_p(auto b) {
   const auto h = [&]() -> AlVal {
     if (al_is_str(b)) {
@@ -1424,6 +1429,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_shadow_scan(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -1450,6 +1456,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a binder list `bs` (names, `(name init)` or `((name type) init)` forms) names an f64 builtin.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_binders_op_p(auto bs) {
   if (!al_is_pair(bs)) {
     return xa_air_l_dual_op_name_p(bs);
@@ -1471,6 +1478,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the pattern of a `match` clause of `cls` holds an f64 builtin name (a pattern variable).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_patterns_op_p(auto cls) {
   if (!al_is_pair(cls)) {
     return nullptr;
@@ -1483,6 +1491,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a guard list holds an `f64` scalar guard.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_f64_p(auto gs) {
   if (!al_is_pair(gs)) {
     return nullptr;
@@ -1494,6 +1503,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `names` is a list of exactly `n` strings.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_names_p(auto names, auto n) {
   if (al_is_null(names)) {
     return (n == int64_t{0});
@@ -1554,6 +1564,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set `acc` plus each key of `ks` that set `b` holds (`in-p` true) or lacks (`in-p` nil).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_filter(auto ks, auto b, auto in_p, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -1569,6 +1580,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
 /// `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_ctx(auto ctx, auto esc, auto noraw, auto skip) {
   return std::vector<AlVal>{
     al_at_c<0>(ctx),
@@ -1609,12 +1621,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Closed-world W13-B worker name for non-escaped `def-` function `nm` (`_rmv`, `_rmv6` on Win64, or `_cwv2`).
+// local
 [[nodiscard]] AlVal xa_air_w13b_cw_wname(auto nm, auto sfx) {
   return al_cat("__air_lam_", al_cat(nm, sfx));
 }
 
 /// Collect closed-world `def-` functions in `cands0` (not in `esc`, not in `duals`, free worker name) eligible for
 /// W13-B `raw-mv` (`2 <= retcnt <= 8`) or `raw-f64-v2` (`> 8` raw f64 params on non-Win64), returning `nm -> wname`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_cw_workers(auto defs, auto cands0, auto esc, auto duals, auto fs, auto win64_p, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -1676,6 +1690,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tag a worker function's `fn-sigs` entry with internal `'w13b-worker` marker and `kind` (never set on user fns).
+// local
 [[nodiscard]] AlVal xa_air_w13b_mark_worker_sig(auto sig, auto kind) {
   return al_list(
     al_nth(int64_t{0}, sig),
@@ -1703,6 +1718,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Redirect `fn-sigs` entries for closed-world `def-` workers `ks` (`nm -> wn`) via `'dual wn` (no boxed wrapper).
+// local
 [[nodiscard]] AlVal xa_air_w13b_cw_sigs(auto ks, auto cwm, auto fs) {
   if (al_is_null(ks)) {
     return fs;
@@ -1751,6 +1767,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Tiny unreachable stub for a closed-world `def-` redirected to its worker `wn` (keeps `xfn_<fid>` defined for
 /// static `fnclos` entries without calling `wn`).
+// local
 [[nodiscard]] AlVal xa_air_w13b_cw_stub(auto d) {
   const auto rc = al_nth(int64_t{2}, d);
   const auto body = al_if((al_is_int(rc) && (rc >= int64_t{2})), [&]() { return al_list(al_cons(al_sym("values"), xa_air_w13b_n_nils(rc, nullptr))); }, [&]() { return al_list(nullptr); });
@@ -1774,6 +1791,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emit the unreachable stub + closed-world worker `wn` for every definition in `rdefs` whose name is in `cwm`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_cw_rename_defs(auto rdefs, auto cwm, auto acc) {
   if (al_is_null(rdefs)) {
     return al_reverse(acc);
@@ -1861,6 +1879,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map of each string definition name of `defs` to the set of definitions its body tail-calls (xa-air-l-rcc-tails).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_tail_callees(auto defs, auto fn_sigs, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -1890,6 +1909,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Set `seen` plus the names of worklist `ks` and, transitively, the definitions they tail-call (`tm`,
 /// xa-air-l-dual-tail-callees).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_tail_reach(auto ks, auto tm, auto seen) {
   if (al_is_null(ks)) {
     return seen;
@@ -1906,6 +1926,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_chosen(auto ks, auto fs, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -1920,6 +1941,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
 /// to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_sigs_opts(auto ks, auto fs, auto w13b_p) {
   if (al_is_null(ks)) {
     return fs;
@@ -1954,6 +1976,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
 /// its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_split(auto defs, auto rdefs, auto duals, auto cmod, auto acc) {
   if (al_is_null(defs)) {
     return al_reverse(acc);
@@ -2012,6 +2035,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Symbols of parameter names, in order.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_syms(auto names, auto acc) {
   if (al_is_null(names)) {
     return al_reverse(acc);
@@ -2022,6 +2046,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
 /// classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_shared_set(auto defs) {
   const auto dn = xa_air_l_dual_def_set(defs, AlMap{});
   const auto lk = xa_air_l_dual_leak_map(defs, dn, AlMap{});
@@ -2037,12 +2062,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
 /// every definition whose name occurs in their bodies.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_relevant(auto defs, auto ks) {
   const auto dm = xa_air_l_dual_body_map(defs, AlMap{});
   return xa_air_l_dual_keep_defs(defs, xa_air_l_dual_reach(ks, dm, AlMap{}), nullptr);
 }
 
 /// Map of each string definition name of `defs` to the list of its bodies (a name may be defined twice).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_body_map(auto defs, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -2061,6 +2088,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set `seen` plus the names of worklist `ks` and, transitively, every definition name of `dm` in their bodies.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_reach(auto ks, auto dm, auto seen) {
   if (al_is_null(ks)) {
     return seen;
@@ -2076,6 +2104,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist `ks` plus each definition name of `dm` not yet `seen` that occurs anywhere in the forms of worklist `stk`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_names_in(auto stk, auto dm, auto seen, auto ks) {
   if (al_is_null(stk)) {
     return ks;
@@ -2095,6 +2124,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The definitions of `defs` named in set `keep`, in order.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_keep_defs(auto defs, auto keep, auto acc) {
   if (al_is_null(defs)) {
     return al_reverse(acc);
@@ -2107,6 +2137,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of the string names of `defs`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_def_set(auto defs, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -2122,6 +2153,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Iterate xa-air-l-dual-class-round over `defs` (names `dn`, leaky parameters `lk`) until no class `cls` (name ->
 /// non-empty index list or `'all`) grows.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_class_fix(auto defs, auto dn, auto lk, auto cls, auto fuel) {
   const auto r = xa_air_l_dual_class_round(defs, dn, lk, cls, nullptr);
   if (al_is_null(al_tail(r))) {
@@ -2134,6 +2166,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map of every name of `ks` to `'all`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_all_map(auto ks, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -2144,6 +2177,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One round: reclass each definition of `defs` from the classes `cls` (`'all` for one that binds an f64 builtin name,
 /// which the use counts of xa-air-l-dual-clear-p would misread). Returns `(cls . changed)`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_class_round(auto defs, auto dn, auto lk, auto cls, auto changed) {
   if (al_is_null(defs)) {
     return al_cons(cls, changed);
@@ -2175,6 +2209,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Class `c`, or `'all` when it may hand back a parameter of `leaky` (indices, xa-air-l-dual-leak-map).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_unleaked(auto c, auto leaky) {
   if (al_is_pair(c) && al_truthy(xa_air_l_dual_any_ix_p(c, leaky))) {
     return al_sym("all");
@@ -2184,6 +2219,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when an index of list `xs` is in list `ys`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_any_ix_p(auto xs, auto ys) {
   if (al_is_null(xs)) {
     return nullptr;
@@ -2196,6 +2232,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Map of each string definition name of `defs` to the indices of the parameters its body may keep or pass on (a use
 /// that is neither a tail result, an unboxed f64 operand nor an argument of a tail call of a definition of `dn`).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_leak_map(auto defs, auto dn, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -2227,6 +2264,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_leaky(auto names, auto body, auto dn, auto i, auto acc) {
   if (!al_is_pair(names)) {
     return acc;
@@ -2256,6 +2294,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
 /// that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
 /// the argument back only as its callee's class says.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_tailargs(auto stk, auto n, auto dn, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -2319,6 +2358,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_body_lasts(auto cls, auto stk) {
   if (!al_is_pair(cls)) {
     return stk;
@@ -2330,6 +2370,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist `((form . bound))` of definition `d`: its last body form, with each parameter bound to `(index . guard)`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_tail_items(auto d) {
   if (al_is_pair(al_nth(int64_t{4}, d))) {
     return al_list(
@@ -2346,6 +2387,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map `acc` plus each parameter name of `names` (from index `i`) bound to `(i . guard)` (guard `t` when it has none).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_param_guards(auto names, auto gs, auto i, auto acc) {
   if (!al_is_pair(names)) {
     return acc;
@@ -2379,6 +2421,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map `acc` plus the name binder `b` introduces.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_bind_one(auto b, auto acc) {
   if (al_is_str(b)) {
     return xa_sb_put(b, true, acc);
@@ -2395,6 +2438,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `'all`), given the definition names `dn` and the classes `cls`; `bound` maps the names in scope (a parameter to
 /// `(index . guard)`, a clear `let` local to `('let init . bound)` (xa-air-l-dual-let-binds), any other binder to `t`),
 /// which also shadow call heads.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_class_p(auto stk, auto dn, auto cls, auto acc) {
   if (al_is_null(stk) || al_eq(acc, al_sym("all"))) {
     return acc;
@@ -2449,6 +2493,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index list `acc` with `i` added.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_add_ix(auto i, auto acc) {
   if (al_truthy(xa_air_l_dual_has_ix_p(i, acc))) {
     return acc;
@@ -2469,6 +2514,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist `stk` plus an item for each argument of `args` at an index of `ix` (a callee may hand those back).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_arg_items(auto ix, auto args, auto bd, auto stk) {
   if (al_is_null(ix)) {
     return stk;
@@ -2483,6 +2529,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_fresh_op_p(auto bn) {
   return (al_is_str(bn) &&
     (al_equal(bn, "f64+") ||
@@ -2513,6 +2560,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
 /// parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_int_p(auto x, auto bd, auto dn) {
   if (al_is_int(x)) {
     return true;
@@ -2541,6 +2589,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Worklist items for the values form `e` (builtin head name `bn`, bound names `bd`, definition names `dn`) may return,
 /// or `'bad` for a form this walk does not follow.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_tails(auto e, auto bn, auto bd, auto dn) {
   if (al_equal(bn, "if")) {
     if (xa_list_len(e) == int64_t{4}) {
@@ -2592,6 +2641,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Items for the last forms of `cond` (`test-p`: a clause without a body yields its test) or `case` clauses `cls`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_clause_tails(auto cls, auto bd, auto test_p, auto acc) {
   if (al_is_null(cls)) {
     return acc;
@@ -2609,6 +2659,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One item for the last form of body `forms`, or `'bad` when it is empty.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_last(auto forms, auto bd) {
   if (al_is_pair(forms)) {
     return al_list(al_cons(al_head(al_reverse(forms)), bd));
@@ -2620,6 +2671,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Bound map for the body `body` of a `let` (or, with `star`, a `let*`) with binders `bs`, extending `bd` (`bd0` is the
 /// map outside the form): a binder clear in its scope (xa-air-l-dual-clear-p) maps to `('let init . bound)`, so a
 /// result through it is its initial form's, any other to `t`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_let_binds(auto bs, auto body, auto star, auto bd0, auto bd, auto dn) {
   if (!al_is_pair(bs)) {
     return bd;
@@ -2664,11 +2716,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
 /// tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
 /// other use, a rebinding included, counts against it.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_clear_p(auto n, auto scope, auto body, auto dn) {
   return (xa_air_l_dual_occ(scope, n, int64_t{0}) == al_fx_add(xa_air_l_dual_safe(scope, n, dn, int64_t{0}), xa_air_l_dual_tailc(xa_air_l_dual_push_last(body, nullptr), n, int64_t{0})));
 }
 
 /// Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_occ(auto stk, auto n, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -2683,6 +2737,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
 /// unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_safe(auto stk, auto n, auto dn, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -2705,6 +2760,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Elements of `xs` that are the symbol named `n`, onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_occ_args(auto xs, auto n, auto acc) {
   if (!al_is_pair(xs)) {
     return acc;
@@ -2718,12 +2774,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `x` is the symbol named `n`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_sym_is_p(auto x, auto n) {
   return (al_is_sym(x) && (!al_is_null(x)) && al_equal(al_str(x), n));
 }
 
 /// Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
 /// xa-air-l-dual-tails).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_tailc(auto stk, auto n, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -2789,6 +2847,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body).
+// local
 [[nodiscard]] AlVal xa_air_l_dual_clause_lasts(auto cls, auto stk) {
   if (!al_is_pair(cls)) {
     return stk;
@@ -2803,6 +2862,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worklist `stk` plus the last form of `forms`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_push_last(auto forms, auto stk) {
   if (al_is_pair(forms)) {
     return al_cons(al_head(al_reverse(forms)), stk);
@@ -2823,6 +2883,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_t1_cap(auto cmod) {
   const auto td = xa_cmod_target_desc(cmod);
   if (al_truthy(xa_tgt_win64_abi_p(td))) {
@@ -2900,6 +2961,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_demote_t2_tails(auto defs, auto fs, auto t1_cap) {
   const auto cands = xa_air_l_dual_t2_cands(defs, fs, al_narrow<int64_t>(t1_cap), {});
   if (al_len(cands) == int64_t{0}) {
@@ -2912,6 +2974,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_demote_t2_loop(auto ks, auto tmap, auto t1_cap, auto fs) {
   if (al_is_null(ks)) {
     return fs;
@@ -2947,6 +3010,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when list `ks` contains a name other than `self`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_has_other_key_p(auto ks, auto self) {
   if (al_is_null(ks)) {
     return nullptr;
@@ -2958,6 +3022,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Count `"f64"` entries in representation list `ptys`.
+// local
 [[nodiscard]] AlVal xa_air_l_dual_count_f64(auto ptys, auto acc) {
   if (al_is_null(ptys)) {
     return acc;
@@ -3002,6 +3067,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when single convention atom `x` (symbol or string) equals `tag`.
+// local
 [[nodiscard]] AlVal xa_air_int_conv_atom_p(auto x, auto tag) {
   if (al_is_sym(x)) {
     return al_equal(al_str(x), tag);
@@ -3013,6 +3079,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when convention descriptor `conv` (symbol, string, or list of them) includes `tag`.
+// local
 [[nodiscard]] AlVal xa_air_int_conv_has_p(auto conv, auto tag) {
   if (al_is_null(conv)) {
     return nullptr;
@@ -3028,6 +3095,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when RA target `target` is AArch64.
+// local
 [[nodiscard]] AlVal xa_air_int_a64_p(auto target) {
   return (al_is_vec(target) && al_equal(xa_air_ra_tgt_name(target), "aarch64"));
 }
@@ -3040,6 +3108,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout).
+// local
 [[nodiscard]] AlVal xa_air_int_has_simd_p(auto reps) {
   if (al_is_null(reps)) {
     return nullptr;
@@ -3051,6 +3120,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
+// local
 [[nodiscard]] AlVal xa_air_int_gpr_arg_count(auto target) {
   if (al_truthy(xa_air_int_a64_p(target))) {
     return int64_t{8};
@@ -3061,6 +3131,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// FP argument registers the legacy conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
 /// all of them when it has fewer (6 on Win64).
+// local
 [[nodiscard]] AlVal xa_air_int_fp_arg_count(auto target) {
   const auto n = xa_list_len(xa_air_ra_tgt_fp(target));
   if (n < int64_t{8}) {
@@ -3072,6 +3143,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// FP argument register count under `raw-f64-v2`: 16 on AArch64 (`d0..d7, d16..d23`), 15 on x86-64 SysV
 /// (`xmm0..xmm14`), 6 on Win64.
+// local
 [[nodiscard]] AlVal xa_air_int_fp_v2_count(auto target) {
   if (al_truthy(xa_air_int_win64_p(target))) {
     return int64_t{6};
@@ -3088,6 +3160,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps` under legacy conventions.
+// local
 [[nodiscard]] AlVal xa_air_int_arg_entries(auto reps, auto target, auto gidx, auto fidx, auto eidx, auto acc) {
   if (al_is_null(reps)) {
     return acc;
@@ -3135,6 +3208,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Argument entries under `raw-f64-v2`: Tier-1 FP regs up to `fcap`, Tier-2 `(tier2 J)` for `fcap..31`, `(boxed)` >= 32.
+// local
 [[nodiscard]] AlVal xa_air_int_arg_entries_v2(auto reps, auto target, auto fcap, auto gcap, auto gidx, auto fidx, auto t2idx, auto eidx, auto acc) {
   if (al_is_null(reps)) {
     return al_cons(acc, t2idx);
@@ -3206,6 +3280,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Result entries `(gpr R)`, `(fp REG)`, `(mv-root K)` or overflow markers of ordered result reps `reps`.
+// local
 [[nodiscard]] AlVal xa_air_int_ret_entries_ex(auto reps, auto target, auto raw_mv_p, auto fret_cap, auto gidx, auto fidx, auto acc) {
   if (al_is_null(reps)) {
     return acc;
@@ -3451,6 +3526,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_int_mfn_param_reps(auto vregs, auto params, auto acc) {
   if (al_is_null(params)) {
     return acc;
@@ -3512,6 +3588,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Format ordered `(POS REP CLASS LOC)` rows for parameter or result vector `svec` and rep list `reps`.
+// local
 [[nodiscard]] AlVal xa_air_dual_desc_rows(auto reps, auto svec, auto pos, auto acc) {
   if (al_is_null(reps) || (pos >= al_len(svec))) {
     return al_reverse(acc);
@@ -3537,6 +3614,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Stage-0 32-bit FNV-1a hash of string `s` starting from seed `h` (used for deterministic 16-hex worker-sym aliases).
+// local
 [[nodiscard]] AlVal xa_air_dual_fnv32(auto s, auto i, auto n, auto h) {
   if (i >= n) {
     return h;
@@ -3551,6 +3629,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Format unsigned 32-bit integer `v` as 8 lowercase hex characters.
+// local
 [[nodiscard]] AlVal xa_air_dual_hex8(auto v, auto i, auto acc) {
   if (i >= int64_t{8}) {
     return acc;
@@ -3562,6 +3641,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Extract `(dropped-guards ...)` list recorded by `xa-air-l-worker-drop-guards` on `attrs`, or nil if none.
+// local
 [[nodiscard]] AlVal xa_air_dual_dropped_guards(auto attrs) {
   if (!al_is_pair(attrs)) {
     return nullptr;
@@ -3573,6 +3653,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Extract explicit `(worker-sym "...")` attribute from `attrs`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_dual_attr_wsym(auto attrs) {
   if (!al_is_pair(attrs)) {
     return nullptr;
@@ -3588,6 +3669,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Derive hidden global worker alias `__air_w_<h16>_<name>` from worker function `fn`, target `tgt`, reps and dropped
 /// guard set (uses explicit `(worker-sym ...)` attr when already attached).
+// local
 [[nodiscard]] AlVal xa_air_dual_worker_sym(auto fn, auto target, auto preps, auto rreps, auto dropped) {
   const auto ex = xa_air_dual_attr_wsym(xa_air_fn_attrs(fn));
   if (al_is_str(ex)) {
@@ -3615,6 +3697,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Build exact Section 7.4 emitter-produced `(abi-desc "<worker-sym>" (params (POS REP CLASS LOC) ...) (rets ...)
 /// (dropped-guards (I FACT) ...))` records for finalized internal `"closed-world"` workers of verified `lmod`.
+// local
 [[nodiscard]] AlVal xa_air_dual_abi_desc_records(auto fns, auto target, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
@@ -3686,6 +3769,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Safe map lookup returning nil when key `k` is absent from map `m`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_mget(auto m, auto k) {
   if ((!al_is_null(m)) && al_has(m, k)) {
     return al_get(m, k);
@@ -3695,6 +3779,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when function `fn` has an attribute that disqualifies closed-world `raw-mv` / `raw-f64-v2` promotion.
+// local
 [[nodiscard]] AlVal xa_air_w13b_fn_esc_attr_p(auto fn) {
   const auto attrs = xa_air_fn_attrs(fn);
   return al_or(
@@ -4041,6 +4126,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).
+// local
 [[nodiscard]] AlVal xa_air_w13b_param_only_unbox_p(auto blks, auto b, auto nb, auto pname, auto seen) {
   if (b >= nb) {
     return seen;
@@ -4059,6 +4145,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Helper for xa-air-w13b-param-only-unbox-p over one block's instructions; returns `'bad`, `t`, or `nil`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_insts_only_unbox_p(auto insts, auto i, auto n, auto pname, auto seen) {
   if (i >= n) {
     return seen;
@@ -4092,6 +4179,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_ops_has_var_p(auto ops, auto vname) {
   if (al_is_null(ops)) {
     return nullptr;
@@ -4114,6 +4202,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
+// local
 [[nodiscard]] AlVal xa_air_w13b_param_f64_fact_p(auto p) {
   const auto kf = xa_air_v_get_fact(xa_air_v_param_facts(p), "kind");
   return (al_is_pair(kf) && al_equal(al_str(al_tail(kf)), "f64"));
@@ -4121,6 +4210,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
 /// `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
+// local
 [[nodiscard]] AlVal xa_air_w13b_pick_f64_promos(auto params, auto idx, auto blks, auto nb, auto budget, auto acc, auto cnt) {
   if (al_is_null(params) || (budget <= int64_t{0})) {
     return al_cons(acc, cnt);
@@ -4155,6 +4245,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Count GPR (`val`/`i64`) and FP (`f64`) return lanes of `rreps`, returning `(ok ng nf)`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_ret_counts(auto rreps, auto ng, auto nf) {
   if (al_is_null(rreps)) {
     return al_list(true, ng, nf);
@@ -4179,6 +4270,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
 /// `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_worker_kind(auto fn) {
   const auto attrs = xa_air_fn_attrs(fn);
   const auto ioa = xa_air_v_get_attr(attrs, "ipa-owner");
@@ -4210,6 +4302,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof.
+// local
 [[nodiscard]] AlVal xa_air_w13b_facts_fix_p(auto facts) {
   if (!al_is_pair(facts)) {
     return nullptr;
@@ -4229,6 +4322,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when AIR op `op` produces a proven fixed-width `i64` representation.
+// local
 [[nodiscard]] AlVal xa_air_w13b_i64_op_p(auto op) {
   return al_or(
     ((al_len(op) >= int64_t{2}) && al_string_eq_at(op, int64_t{0}, "l.")),
@@ -4239,6 +4333,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collect proven `i64` SSA variable names across function `fn` (typed `i64` params, `fix`/`range` facts, or `l.*` ops).
+// local
 [[nodiscard]] AlVal xa_air_w13b_proven_i64_set(auto fn) {
   const auto m0 = xa_air_w13b_proven_i64_params(xa_air_fn_params(fn), AlMap{});
   const auto blks = xa_air_fn_blocks(fn);
@@ -4246,6 +4341,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Seed proven `i64` set from typed `i64` function parameters.
+// local
 [[nodiscard]] AlVal xa_air_w13b_proven_i64_params(auto ps, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -4260,6 +4356,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan blocks of `fn` to record proven `i64` SSA defs.
+// local
 [[nodiscard]] AlVal xa_air_w13b_proven_i64_blks(auto blks, auto b, auto nb, auto acc) {
   if (b >= nb) {
     return acc;
@@ -4277,6 +4374,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan one block's instructions for proven `i64` defs (`fix`/`range` fact or fixed-width `l.*` op).
+// local
 [[nodiscard]] AlVal xa_air_w13b_proven_i64_insts(auto insts, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -4308,6 +4406,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every `ret` in `fn` has proven representations for all `"i64"` lanes (Section 6.1).
+// local
 [[nodiscard]] AlVal xa_air_w13b_ret_lanes_proven_p(auto fn, auto rreps) {
   const auto pi64 = xa_air_w13b_proven_i64_set(fn);
   const auto blks = xa_air_fn_blocks(fn);
@@ -4315,6 +4414,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check every `ret` terminator in `blks` against `rreps` and proven-`i64` set `pi64`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_ret_blks_proven_p(auto blks, auto b, auto nb, auto rreps, auto pi64) {
   if (b >= nb) {
     return true;
@@ -4331,6 +4431,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check that each `"i64"` operand in `ops` is an integer immediate or in `pi64`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_ret_ops_proven_p(auto ops, auto rreps, auto pi64) {
   if (al_is_null(ops) && al_is_null(rreps)) {
     return true;
@@ -4354,6 +4455,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Strictly enforces Section 6.1: only closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and dual-entry `_f64`
 /// workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
 /// `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_classify_fns(auto funcs, auto esc, auto nstail, auto bad_mv, auto v2m, auto rmvm) {
   if (al_is_null(funcs)) {
     return al_cons(v2m, rmvm);
@@ -4451,6 +4553,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
 /// `raw-mv` with the exact same return rep vector.
+// local
 [[nodiscard]] AlVal xa_air_w13b_rmv_fix(auto rmvm, auto tedges, auto fuel) {
   if ((fuel <= int64_t{0}) || (al_len(rmvm) == int64_t{0})) {
     return rmvm;
@@ -4465,6 +4568,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One pass of xa-air-w13b-rmv-fix over tail-edge callers `ks`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_rmv_pass(auto ks, auto rmv0, auto tedges, auto rmvm, auto chg) {
   if (al_is_null(ks)) {
     return al_cons(rmvm, chg);
@@ -4477,6 +4581,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check all tailcall callees of `caller` against `rmvm`, demoting mismatched caller or callee.
+// local
 [[nodiscard]] AlVal xa_air_w13b_rmv_check_edges(auto caller, auto callees, auto rmvm, auto chg) {
   if (al_is_null(callees)) {
     return al_cons(rmvm, chg);
@@ -4508,6 +4613,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Replace promoted `"val"` param types with `"f64"` in param list `params` according to index map `pm`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_rewrite_params(auto params, auto idx, auto pm, auto acc) {
   if (al_is_null(params)) {
     return al_reverse(acc);
@@ -4523,6 +4629,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Substitute SSA var names in a flat operand list `ops` using string map `sub`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_subst_flat_ops(auto ops, auto sub, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -4537,6 +4644,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_subst_ops(auto ops, auto sub, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -4582,6 +4690,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collect `unbox-dst -> param-name` substitution map for promoted parameters in `blks`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_collect_unbox_sub(auto blks, auto b, auto nb, auto pset, auto sub) {
   if (b >= nb) {
     return sub;
@@ -4598,6 +4707,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Helper for xa-air-w13b-collect-unbox-sub over one block's instructions.
+// local
 [[nodiscard]] AlVal xa_air_w13b_collect_unbox_insts(auto insts, auto i, auto n, auto pset, auto sub) {
   if (i >= n) {
     return sub;
@@ -4625,6 +4735,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Update or add an attribute `(k v)` in attribute list `attrs`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_put_attr(auto attrs, auto k, auto v, auto acc) {
   if (al_is_null(attrs)) {
     return al_reverse(al_cons(al_list(k, v), acc));
@@ -4636,6 +4747,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Drop any attribute `(k ...)` from attribute list `attrs`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_drop_attr(auto attrs, auto k, auto acc) {
   if (al_is_null(attrs)) {
     return al_reverse(acc);
@@ -4647,6 +4759,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Drop bare symbol/string flag `flag` from function attributes `attrs`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_drop_flag(auto attrs, auto flag, auto acc) {
   if (al_is_null(attrs)) {
     return al_reverse(acc);
@@ -4658,6 +4771,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
+// local
 [[nodiscard]] AlVal xa_air_w13b_any_tagged_p(auto funcs) {
   if (al_is_null(funcs)) {
     return nullptr;
@@ -4677,6 +4791,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Add bare symbol/string flag `flag` to function attributes `attrs` if not already present.
+// local
 [[nodiscard]] AlVal xa_air_w13b_add_flag(auto attrs, auto flag) {
   if (al_truthy(xa_air_v_has_attr_p(attrs, flag))) {
     return attrs;
@@ -4697,6 +4812,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check every function in `fns` for call-vs-callee `(attr abi ...)` agreement against `fm`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_verify_abi_fns(auto fns, auto fm) {
   if (al_is_null(fns)) {
     return nullptr;
@@ -4722,6 +4838,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check all blocks of one function for `(attr abi ...)` agreement.
+// local
 [[nodiscard]] AlVal xa_air_w13b_verify_abi_blks(auto blks, auto b, auto nb, auto fm) {
   if (b >= nb) {
     return nullptr;
@@ -4754,6 +4871,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Check all instructions of one block for `(attr abi ...)` agreement.
+// local
 [[nodiscard]] AlVal xa_air_w13b_verify_abi_insts(auto insts, auto i, auto n, auto fm) {
   if (i >= n) {
     return nullptr;
@@ -4770,6 +4888,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when string/symbol rep lists `a` and `b` have identical lengths and element names.
+// local
 [[nodiscard]] AlVal xa_air_w13b_reps_eq_p(auto a, auto b) {
   if (al_is_null(a) && al_is_null(b)) {
     return true;
@@ -4783,6 +4902,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_verify_abi_site(auto site, auto args, auto dsts, auto fm) {
   if (!(al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")))) {
     return nullptr;
@@ -4836,6 +4956,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_fresh_unbox(auto vt, auto uid) {
   const auto nm = al_cat("__w13b_u_", al_str(uid));
   if ((!al_is_null(vt)) && al_has(vt, nm)) {
@@ -4847,6 +4968,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
 /// Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+// local
 [[nodiscard]] AlVal xa_air_w13b_unbox_call_args(auto cargs, auto idx, auto pm, auto pset, auto vt, auto uid, auto pre, auto acc) {
   if (al_is_null(cargs)) {
     return al_list(pre, al_reverse(acc), uid);
@@ -4905,6 +5027,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
 /// attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
+// local
 [[nodiscard]] AlVal xa_air_w13b_rw_insts(auto insts, auto i, auto n, auto pset, auto sub, auto promo_m, auto abi_m, auto vt, auto uid, auto acc) {
   if (i >= n) {
     return al_cons(xa_air_list_to_vec(al_reverse(acc)), uid);
@@ -5009,6 +5132,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite all blocks of function `fn` for W13-B promotion and `(attr abi ...)` call tagging.
+// local
 [[nodiscard]] AlVal xa_air_w13b_rw_blks(auto blks, auto b, auto nb, auto pset, auto sub, auto pm_self, auto promo_m, auto abi_m, auto vt, auto uid, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -5113,6 +5237,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`.
+// local
 [[nodiscard]] AlVal xa_air_w13b_build_abi_map(auto funcs, auto v2m, auto rmvm, auto acc) {
   if (al_is_null(funcs)) {
     return acc;
@@ -5136,6 +5261,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses.
+// local
 [[nodiscard]] AlVal xa_air_w13b_rw_fns(auto funcs, auto v2m, auto rmvm, auto abi_m, auto acc) {
   if (al_is_null(funcs)) {
     return al_reverse(acc);

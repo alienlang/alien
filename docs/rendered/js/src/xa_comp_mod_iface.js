@@ -71,6 +71,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
  * Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
  * when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
  */
+// local
 function xaXaoOptHooksAirX64(localSet, force_2) {
   if ((!(al_truthy(force_2) || (!(xaSbGet("xa-std-parse-lisp", localSet) === null))))) {
     return null;
@@ -94,6 +95,7 @@ function xaXaoOptHooksAirX64(localSet, force_2) {
 }
 
 /** Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable). */
+// local
 function xaCliO2Loop(av) {
   if ((av === null)) {
     return null;
@@ -120,6 +122,7 @@ function xaCliO2P() {
 }
 
 /** Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`. */
+// local
 function xaCliAcrLoop(av, mode) {
   if ((av === null)) {
     return mode;
@@ -133,6 +136,7 @@ function xaCliAcrLoop(av, mode) {
 }
 
 /** Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable). */
+// local
 /** @caps (!io !try) */
 function xaCliAcrMode() {
   const r = xaTry(
@@ -148,6 +152,7 @@ function xaCliAcrMode() {
 }
 
 /** Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub. */
+// local
 function xaXaoAcrStubParams(i, n, ps, vt, vo) {
   if ((i >= n)) {
     return [reverse(ps), vt, reverse(vo)];
@@ -158,6 +163,7 @@ function xaXaoAcrStubParams(i, n, ps, vt, vo) {
 }
 
 /** Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub. */
+// local
 function xaXaoAcrStubRets(n, tys, ops) {
   if ((n <= 0n)) {
     return cons(tys, ops);
@@ -170,6 +176,7 @@ function xaXaoAcrStubRets(n, tys, ops) {
  * Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
  * `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
  */
+// local
 function xaXaoAcrStubFn(nm, sig) {
   const ar = nth(0n, sig);
   const rc = nth(1n, sig);
@@ -194,6 +201,7 @@ function xaXaoAcrStubFn(nm, sig) {
 }
 
 /** Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification. */
+// local
 function xaXaoAcrExtStubs(ks, extSigs, acc) {
   if ((ks === null)) {
     return reverse(acc);
@@ -217,6 +225,7 @@ function xaXaoTakeN(xs, n, acc) {
  * module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
  * call effects afterwards.
  */
+// local
 function xaXaoAcrRewriteLmod(lmod, cmod0b, extSigs, preemptP) {
   if (al_truthy(xaAirRtModUsesJitP(lmod))) {
     throw new Error("acr-compile: JIT-host compilation is not supported by the ACR runtime");
@@ -248,6 +257,7 @@ function xaXaoAcrRewriteLmod(lmod, cmod0b, extSigs, preemptP) {
 }
 
 /** Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`). */
+// local
 function xaXaoAcrFrameBytes(irList, acc) {
   if ((irList === null)) {
     return acc;
@@ -281,6 +291,7 @@ function xaXaoAcrFrameBytes(irList, acc) {
 }
 
 /** Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT. */
+// local
 function xaXaoAcrLocLbl(s, objid) {
   if ((!stringp(s))) {
     return s;
@@ -294,6 +305,7 @@ function xaXaoAcrLocLbl(s, objid) {
 }
 
 /** Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names. */
+// local
 function xaXaoAcrLocIr(xs, objid, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -309,6 +321,7 @@ function xaXaoAcrLocIr(xs, objid, acc) {
  * Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
  * Returns `(cons flat-rev-acc max-frame)`.
  */
+// local
 function xaAirXaoX64FlattenIrsAcr(irs, fns, mod, objid, preemptP, jtblMap, acc, mf) {
   if ((irs === null)) {
     return cons(acc, mf);
@@ -336,6 +349,7 @@ function xaAirXaoX64FlattenIrsAcr(irs, fns, mod, objid, preemptP, jtblMap, acc, 
 }
 
 /** Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes. */
+// local
 function xaXaoAcrBumpMfIr(objid, unitMf, buf) {
   if ((unitMf <= 4096n)) {
     return buf;
@@ -354,6 +368,7 @@ function xaXaoAcrBumpMfIr(objid, unitMf, buf) {
 }
 
 /** Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator. */
+// local
 function xaAirXaoX64FlattenIrs(irs, mod, acc) {
   if ((irs === null)) {
     return acc;
@@ -367,6 +382,7 @@ function xaAirXaoX64FlattenIrs(irs, mod, acc) {
  * Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
  * accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
  */
+// local
 function xaAirXaoX64QuotesBuf(wquos, qenv, acc) {
   if ((wquos === null)) {
     return acc;
@@ -382,6 +398,7 @@ function xaAirXaoX64QuotesBuf(wquos, qenv, acc) {
  * Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
  * and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
  */
+// local
 function xaAirXaoX64InitIrAcr(initlbl, allowskip, cmod, topFn, fnLblMap, acrMf) {
   const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
   const pi = xaInitPreinternQuotes(reverse(xaCmodXcmquos(qmod0)), 0n, 0n, 0n, null, qmod0);
@@ -413,6 +430,7 @@ function xaAirXaoX64InitIrAcr(initlbl, allowskip, cmod, topFn, fnLblMap, acrMf) 
 }
 
 /** Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`. */
+// local
 function xaAirXaoX64InitIrAs(initlbl, allowskip, cmod, topFn, fnLblMap) {
   return xaAirXaoX64InitIrAcr(initlbl, allowskip, cmod, topFn, fnLblMap, 0n);
 }
@@ -421,6 +439,7 @@ function xaAirXaoX64InitIrAs(initlbl, allowskip, cmod, topFn, fnLblMap) {
  * Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
  * the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
  */
+// local
 function xaAirXaoX64ParChunk(task) {
   const baseId = nth(0n, task);
   const chunkFuncs = nth(1n, task);
@@ -455,6 +474,7 @@ function xaAirXaoX64ParChunk(task) {
  * Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
  * symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
  */
+// local
 function xaAirXaoX64ParMerge(resVec, idx, nchunks, cmod, newId, irsRev, syms, symord, strs, strord, bigs, bigord, quos, data) {
   if ((idx >= nchunks)) {
     return xaAirOk(
@@ -504,6 +524,7 @@ function xaAirXaoX64ParMerge(resVec, idx, nchunks, cmod, newId, irsRev, syms, sy
 }
 
 /** Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers. */
+// local
 function xaAirXaoX64CompilePar(funcs, modData, fnLblMap, dataMap, cmod, checkP) {
   const nfuncs = xaListLen(funcs);
   if ((al_truthy(checkP) || (nfuncs < 32n))) {
@@ -666,12 +687,14 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
 }
 
 /** Compile one x86-64 AIR module into text-format `XAO1`. */
+// local
 /** @caps (!jit !io !try) */
 function xaCompileXaoAirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null, null);
 }
 
 /** Compile one x86-64 AIR module into binary `XAO7`. */
+// local
 /** @caps (!jit !io !try) */
 function xaCompileXao7AirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
   return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true, null);
@@ -681,6 +704,7 @@ function xaCompileXao7AirX64Core(forms0, objid, extalist, forcehooks, ifitems) {
  * Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
  * a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
  */
+// local
 function xaCompileRtXaoAirX64Fmt(xao7P) {
   const rtPr = xaAirRtFullModAndLblMap("x86-64");
   const rtMod = head(rtPr);
@@ -766,6 +790,7 @@ function xaCompileRtXao7AirX64() {
 }
 
 /** Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par). */
+// local
 function xaXaoAcrRtManifest() {
   const allForms = xaAppendFast(
     xaAcrRtForms(),
@@ -815,6 +840,7 @@ function xaXaoAcrRtManifest() {
 }
 
 /** Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing). */
+// local
 function xaXaoAcrGcGate(ir, seen, acc) {
   if ((ir === null)) {
     if (al_truthy(seen)) {
@@ -830,6 +856,7 @@ function xaXaoAcrGcGate(ir, seen, acc) {
 }
 
 /** Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent). */
+// local
 function xaXaoAcrPatchMaxFrame(xs, mf, acc) {
   if ((xs === null)) {
     throw new Error("acr-xao: acr_max_frame missing from ACR runtime .data");
@@ -847,6 +874,7 @@ function xaXaoAcrPatchMaxFrame(xs, mf, acc) {
 }
 
 /** Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation. */
+// local
 function xaXaoAcrLowerRt() {
   const man = xaXaoAcrRtManifest();
   const manifest = xaAcrPrepareManifest(man);
@@ -881,6 +909,7 @@ function xaXaoAcrLowerRt() {
  * Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
  * handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
  */
+// local
 function xaCompileRtAcrXaoAirX64Fmt(xao7P) {
   const rtPr = xaAirRtFullModAndLblMap("x86-64");
   const rtMod = head(rtPr);
@@ -1006,6 +1035,7 @@ function xaCompileXao7AirX64(forms, objid, extforms) {
  * Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
  * `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
  */
+// local
 function xaTrmHdrTp(p) {
   if ((pairp(p) && symbolp(head(p)) && (!(head(p) === null)))) {
     return head(p);
@@ -1015,6 +1045,7 @@ function xaTrmHdrTp(p) {
 }
 
 /** Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order. */
+// local
 function xaTrmHdrBareTail(ps, acc) {
   if (((pairp(ps) === null) || al_truthy(xaTrmpKwP(head(ps))))) {
     return reverse(acc);
@@ -1044,6 +1075,7 @@ function xaTrmDefHeadP(hn) {
 }
 
 /** Test whether a top-level form is a `(trait ...)` declaration. */
+// local
 function xaTrmTraitFormP(f) {
   return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "trait")));
 }
@@ -1134,6 +1166,7 @@ function xaTrmTraitSuperNames(ms, acc) {
  * `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
  * here either: the trait validator rejects the whole declaration.
  */
+// local
 function xaTrmTraitMemberName(m) {
   if ((pairp(m) === null)) {
     return null;
@@ -1208,6 +1241,7 @@ function xaTrmImplHead(f) {
  * (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
  * body; a malformed method yields nil so the unit's own compile diagnoses it.
  */
+// local
 function xaTrmLowerMethod(m, trait, type) {
   if ((pairp(m) &&
     symbolp(head(m)) &&
@@ -1230,6 +1264,7 @@ function xaTrmLowerMethod(m, trait, type) {
 }
 
 /** Lower every method of one `(impl ...)` block. */
+// local
 function xaTrmLowerImplMethods(ms, trait, type, acc) {
   if ((pairp(ms) === null)) {
     return reverse(acc);
@@ -1260,12 +1295,14 @@ function xaTrmLowerImpls(forms, acc) {
  * Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
  * `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
  */
+// local
 function xaTrmTraitMethodNames(ms, acc) {
   const mems = xaTrmTraitMembers(ms, null);
   return xaTrmTraitMethodNamesLoop(mems, acc);
 }
 
 /** Fold the method names of already `:super`-filtered trait body entries onto `acc`. */
+// local
 function xaTrmTraitMethodNamesLoop(ms, acc) {
   if ((pairp(ms) === null)) {
     return acc;
@@ -1333,6 +1370,7 @@ function xaTrmKeepImpls(mod) {
 }
 
 /** Check whether a form's head symbol (case-insensitively) matches one of the names in `names`. */
+// local
 function xaXifHeadInP(f, names) {
   if ((pairp(f) && symbolp(head(f)))) {
     const hn = stringDowncase(al_str(head(f)));
@@ -1384,6 +1422,7 @@ function xaXifParamCount(ps, n) {
 }
 
 /** Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`. */
+// local
 function xaXifParamsTypedP(ps) {
   if ((pairp(ps) === null)) {
     return null;
@@ -1553,6 +1592,7 @@ function xaXifStripRetRef(rawret, fntpset) {
  * True when the second item of a 2-element return spec is a closed union type argument rather than a
  * refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
  */
+// local
 function xaXifUnionTypeArgP(p0, mentRes) {
   return (
     al_bool((mentRes === null)) &&
@@ -1592,6 +1632,7 @@ function xaXifHdrHasEffvarP(ps) {
 }
 
 /** Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form. */
+// local
 function xaXifRawHasFnEffP(stk) {
   if ((stk === null)) {
     return null;
@@ -1618,6 +1659,7 @@ function xaXifRawHasFnEffP(stk) {
 }
 
 /** Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing. */
+// local
 function xaXifEscLineRep(c) {
   if (al_equal(c, 92n)) {
     return "\\\\";
@@ -1631,6 +1673,7 @@ function xaXifEscLineRep(c) {
 }
 
 /** Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload. */
+// local
 function xaXifEscLineLoop(s, i, n, start, acc) {
   if ((i >= n)) {
     return xaJoinRev(cons(al_sub(s, start, n), acc));
@@ -1645,11 +1688,13 @@ function xaXifEscLineLoop(s, i, n, start, acc) {
 }
 
 /** Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing. */
+// local
 function xaXifEscLine(s) {
   return xaXifEscLineLoop(s, 0n, al_len(s), 0n, null);
 }
 
 /** Return the last element of a non-empty list, or `nil` if empty. */
+// local
 function xaXifLastForm(xs) {
   if ((pairp(xs) === null)) {
     return null;
@@ -1661,6 +1706,7 @@ function xaXifLastForm(xs) {
 }
 
 /** Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub. */
+// local
 function xaXifMkAnys(n, acc) {
   if ((n <= 0n)) {
     return acc;
@@ -1670,6 +1716,7 @@ function xaXifMkAnys(n, acc) {
 }
 
 /** Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1. */
+// local
 function xaXifBodyMvCountStk(stk) {
   if ((stk === null)) {
     return 1n;
@@ -1709,6 +1756,7 @@ function xaXifBodyMvCountStk(stk) {
 }
 
 /** Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown. */
+// local
 function xaXifBodyMvCount(body) {
   const e = xaXifLastForm(body);
   if ((e === null)) {
@@ -1719,6 +1767,7 @@ function xaXifBodyMvCount(body) {
 }
 
 /** Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST. */
+// local
 function xaXifCanonVlinSlot(expr) {
   const slot = xaVlinParse(expr);
   const txt = xaVlinFmtUser(slot);
@@ -1731,6 +1780,7 @@ function xaXifCanonVlinSlot(expr) {
 }
 
 /** Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual. */
+// local
 function xaXifCanonVlinList(xs, acc) {
   if ((pairp(xs) === null)) {
     return reverse(acc);
@@ -1740,6 +1790,7 @@ function xaXifCanonVlinList(xs, acc) {
 }
 
 /** Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9. */
+// local
 function xaXifCanonVlinRec(items, acc) {
   if ((pairp(items) === null)) {
     return reverse(acc);
@@ -1772,6 +1823,7 @@ function xaXifCanonVlinRec(items, acc) {
 }
 
 /** Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec. */
+// local
 function xaXifCanonVlinDyn(items, acc) {
   if ((pairp(items) === null)) {
     return reverse(acc);
@@ -1787,6 +1839,7 @@ function xaXifCanonVlinDyn(items, acc) {
 }
 
 /** Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST. */
+// local
 function xaXifCanonVlinRaw(ty) {
   if (((
     pairp(ty)
@@ -1824,11 +1877,13 @@ function xaXifCanonVlinRaw(ty) {
 }
 
 /** Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion. */
+// local
 function xaXifCanonVlinRaw1(ty) {
   return xaXifCanonVlinRaw(ty);
 }
 
 /** Canonicalizes compound linear lengths in the type annotations of a stub parameter list. */
+// local
 function xaXifCanonVlinParams(ps, acc) {
   if ((pairp(ps) === null)) {
     return reverse(acc);
@@ -1840,6 +1895,7 @@ function xaXifCanonVlinParams(ps, acc) {
 }
 
 /** Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list. */
+// local
 function xaXifCanonVlinRawvars(rvs, acc) {
   if ((pairp(rvs) === null)) {
     return reverse(acc);
@@ -1850,6 +1906,7 @@ function xaXifCanonVlinRawvars(rvs, acc) {
 }
 
 /** Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records. */
+// local
 function xaXifCanonVlinMetas(ms, acc) {
   if ((pairp(ms) === null)) {
     return reverse(acc);
@@ -1903,6 +1960,7 @@ function xaXifCanonVlinMetas(ms, acc) {
 }
 
 /** Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor. */
+// local
 function xaXifMetasNeedT21P(ms) {
   if ((pairp(ms) === null)) {
     return null;
@@ -1917,6 +1975,7 @@ function xaXifMetasNeedT21P(ms) {
  * Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
  * without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
  */
+// local
 function xaXifSigLinePair(f0, stypes, isgen) {
   const f = xaNteUserSpell(f0);
   const hdr = nth(1n, f);
@@ -1986,6 +2045,7 @@ function xaXifSigLinePair(f0, stypes, isgen) {
  * `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
  * instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
  */
+// local
 function xaXifNullBody(isgen, params, body) {
   if ((al_truthy(isgen) &&
     (params === null) &&
@@ -1999,6 +2059,7 @@ function xaXifNullBody(isgen, params, body) {
 }
 
 /** True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`. */
+// local
 function xaXifNullLitP(b) {
   return (
     pairp(b) &&
@@ -2026,6 +2087,7 @@ function xaXifSigLine(f, stypes, isgen) {
 }
 
 /** Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length. */
+// local
 function xaXifSigLinesT21(defs, stypes, isgen, seen, acc, t21p) {
   if ((defs === null)) {
     return [acc, seen, t21p];
@@ -2052,6 +2114,7 @@ function xaXifSigLinesT21(defs, stypes, isgen, seen, acc, t21p) {
  * Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
  * tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
  */
+// local
 function xaXifDefShapeOkP(f) {
   return (
     al_truthy(xaAsmProperListP(f))
@@ -2061,6 +2124,7 @@ function xaXifDefShapeOkP(f) {
 }
 
 /** Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list. */
+// local
 function xaXifVariantNames(vmeta, acc) {
   if ((vmeta === null)) {
     return acc;
@@ -2070,6 +2134,7 @@ function xaXifVariantNames(vmeta, acc) {
 }
 
 /** Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines. */
+// local
 function xaXifMetaTriggers(metas, acc) {
   if ((metas === null)) {
     return acc;
@@ -2086,6 +2151,7 @@ function xaXifMetaTriggers(metas, acc) {
 }
 
 /** Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names. */
+// local
 function xaXifDefTriggers(defs, acc) {
   if ((defs === null)) {
     return acc;
@@ -2120,6 +2186,7 @@ function xaXifModTriggers(forms, seen, acc) {
 }
 
 /** Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened. */
+// local
 function xaXifSlashModTriggers(names, seen, acc) {
   if ((names === null)) {
     return acc;
@@ -2136,6 +2203,7 @@ function xaXifSlashModTriggers(names, seen, acc) {
 }
 
 /** Format expanded struct/data metadata forms as `M <meta>` XIF1 lines. */
+// local
 function xaXifMetaLines(metas, acc) {
   if ((metas === null)) {
     return acc;
@@ -2145,6 +2213,7 @@ function xaXifMetaLines(metas, acc) {
 }
 
 /** Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line. */
+// local
 /** @param {XaCompStrList} ns @param {XaCompStrList} acc @returns {XaCompStrList} */
 function xaXifJoinNames(ns, acc) {
   if ((ns === null)) {
@@ -2158,6 +2227,7 @@ function xaXifJoinNames(ns, acc) {
  * Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
  * a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
  */
+// local
 function xaXifStripForms(forms, acc) {
   if ((forms === null)) {
     return reverse(acc);
@@ -2169,6 +2239,7 @@ function xaXifStripForms(forms, acc) {
 }
 
 /** Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction. */
+// local
 function xaXifStripDef(f) {
   if ((pairp(f) && symbolp(head(f)))) {
     const hn = stringDowncase(al_str(head(f)));
@@ -2231,12 +2302,14 @@ function xaXaoIfaceWith(forms0, extforms) {
  * (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
  * diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
  */
+// local
 function xaXifExpandModForms(forms0, ifm, partial) {
   const _fe = xaFeScanFormsOpts(forms0, null);
   return xaExpandModulesIfOpt(xaXifStripForms(forms0, null), ifm, partial);
 }
 
 /** Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set. */
+// local
 function xaXifCollectTypeSyms(stk, acc) {
   if ((stk === null)) {
     return acc;
@@ -2254,6 +2327,7 @@ function xaXifCollectTypeSyms(stk, acc) {
 }
 
 /** Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable. */
+// local
 function xaXifUdefsSigTypes(defs, acc) {
   if ((defs === null)) {
     return acc;
@@ -2271,6 +2345,7 @@ function xaXifUdefsSigTypes(defs, acc) {
  * Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
  * so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
  */
+// local
 /** @caps !jit */
 function xaXifExpandMacForms(forms0, ifm, partial) {
   if ((partial === null)) {
@@ -2445,6 +2520,7 @@ function xaXifPickDbasePins(items, acc) {
 }
 
 /** Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map. */
+// local
 function xaXifRecordXu(name, pu, mod) {
   const umask = xaXaoPuMask(pu, 0n, 0n);
   if ((umask > 0n)) {
@@ -2508,6 +2584,7 @@ function xaXifRawHasParamP(stk, stypes) {
 }
 
 /** Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed). */
+// local
 function xaXifRecordGfn(fname, rawptypes, rawret, hasret, fntps, needGen, mod) {
   const tt = xaCmodTyptbl(mod);
   const ft = ((tt === null) ? null : head(tt));
@@ -2531,6 +2608,7 @@ function xaXifRecordGfn(fname, rawptypes, rawret, hasret, fntps, needGen, mod) {
  * Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
  * (strictly: an unknown bare name is not assumed to be a struct).
  */
+// local
 function xaXifTypeKnownP(rawt, stypes, fntpset) {
   return xaIsTypeExprLoop([cons(rawt, null)], stypes, true, fntpset, true, true);
 }
@@ -2540,6 +2618,7 @@ function xaXifTypeKnownP(rawt, stypes, fntpset) {
  * struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
  * an alias name as a struct.
  */
+// local
 function xaXifChkKnownType(rawt, stypes, fntpset, name) {
   if (al_truthy(xaXifTypeKnownP(rawt, stypes, fntpset))) {
     return true;
@@ -2552,6 +2631,7 @@ function xaXifChkKnownType(rawt, stypes, fntpset, name) {
  * Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
  * (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
  */
+// local
 function xaXifSanitizeParams(ps, stypes, fntpset, name, acc) {
   if ((ps === null)) {
     return reverse(acc);
@@ -2689,6 +2769,7 @@ function xaXifRecordXnull(name, sname, rawparams, body, mod) {
  * Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
  * the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
  */
+// local
 function xaXifRecordRest(name, ridx, mod) {
   const tt = xaCmodTyptbl(mod);
   const ft = ((tt === null) ? null : head(tt));
@@ -2698,6 +2779,7 @@ function xaXifRecordRest(name, ridx, mod) {
 }
 
 /** Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table. */
+// local
 function xaXifPutExtft(name, ptypes, rtype, hastyp, mod) {
   if ((al_truthy(hastyp) || (!(al_equal(rtype, 0n))))) {
     const tt = xaCmodTyptbl(mod);
@@ -2721,6 +2803,7 @@ function xaXifPutExtft(name, ptypes, rtype, hastyp, mod) {
  * Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
  * `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
  */
+// local
 function xaXifApplySigsLoop(items, ifm, mod) {
   if ((items === null)) {
     return mod;
@@ -2738,6 +2821,7 @@ function xaXifApplySigsLoop(items, ifm, mod) {
 }
 
 /** Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types. */
+// local
 function xaXifStubRawTypes(stub) {
   const ps = (pairp(tail(tail(stub))) ? nth(2n, stub) : null);
   const sig = xaSplitDefunSig((pairp(tail(tail(stub))) ? tail(tail(tail(stub))) : null));
@@ -2764,6 +2848,7 @@ function xaXifParamRawTypes(ps, acc) {
  * Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
  * whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
  */
+// local
 function xaXifSigsNeedGenP(items, ifm, stypes) {
   if ((items === null)) {
     return null;
@@ -2847,12 +2932,14 @@ function xaXifScanUnit(forms, objid, items, ifm, privmap, mod) {
 }
 
 /** Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing. */
+// local
 /** @param {bigint} ch @returns {boolean} */
 function xaUxdWsP(ch) {
   return (al_equal(ch, 32n) || (al_equal(ch, 9n) || al_equal(ch, 13n)));
 }
 
 /** Advance an index past leading horizontal whitespace in a daemon manifest line. */
+// local
 /** @param {string} s @param {bigint} i @param {bigint} end @returns {bigint} */
 function xaUxdSkipWsL(s, i, end) {
   if ((i >= end)) {
@@ -2865,6 +2952,7 @@ function xaUxdSkipWsL(s, i, end) {
 }
 
 /** Trim trailing horizontal whitespace from a daemon manifest line. */
+// local
 /** @param {string} s @param {bigint} l0 @param {bigint} i @returns {bigint} */
 function xaUxdTrimWsR(s, l0, i) {
   if ((i <= l0)) {
@@ -2877,6 +2965,7 @@ function xaUxdTrimWsR(s, l0, i) {
 }
 
 /** Join a base directory and relative file path for daemon manifest resolution. */
+// local
 /** @param {string} dir @param {string} rel @returns {string} */
 function xaUxdJoinPath(dir, rel) {
   if (al_equal(dir, ".")) {
@@ -2889,6 +2978,7 @@ function xaUxdJoinPath(dir, rel) {
 }
 
 /** Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices). */
+// local
 /** @caps !fs-ro */
 function xaUxdRegfileP(p) {
   const st = sysStat(p);
@@ -2896,6 +2986,7 @@ function xaUxdRegfileP(p) {
 }
 
 /** Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files. */
+// local
 /** @caps !fs-ro */
 function xaUxdManLoop(text, pos, n, mdir, acc) {
   if ((pos >= n)) {
@@ -2922,6 +3013,7 @@ function xaUxdManLoop(text, pos, n, mdir, acc) {
 }
 
 /** Load and parse all source files listed in a compiler-daemon manifest file. */
+// local
 /** @caps !fs-ro */
 function xaUxdReadManifest(mpath, cwd) {
   if ((xaUxdRegfileP(mpath) === null)) {
@@ -2933,6 +3025,7 @@ function xaUxdReadManifest(mpath, cwd) {
 }
 
 /** Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed. */
+// local
 /** @param {string} s @param {bigint} i @param {bigint} n @param {XaCompStrList} acc @returns {string} */
 function xaUxdOneLineLoop(s, i, n, acc) {
   if ((i >= n)) {
@@ -2945,12 +3038,14 @@ function xaUxdOneLineLoop(s, i, n, acc) {
 }
 
 /** Sanitize an arbitrary message string into a single-line daemon response. */
+// local
 /** @param {string} s @returns {string} */
 function xaUxdOneLine(s) {
   return xaUxdOneLineLoop(s, 0n, al_len(s), null);
 }
 
 /** Write a bounded-timeout reply to a client Unix socket fd and close it. */
+// local
 /** @caps !net */
 function xaUxdReplyClose(cfd, msg) {
   const _ = unixWriteBounded(cfd, msg, 2000n);
@@ -2958,12 +3053,14 @@ function xaUxdReplyClose(cfd, msg) {
 }
 
 /** Verify a single capability token requested for daemon eval is empty or `none`. */
+// local
 /** @param {string} c @returns {boolean} */
 function xaUxdEvalCapSafeP(c) {
   return (al_equal(c, "") || al_equal(c, "none"));
 }
 
 /** Verify every comma-separated capability token in a daemon eval request is safe (`none`). */
+// local
 /** @param {XaCompStrList} xs @returns {boolean} */
 function xaUxdEvalCapsListOkP(xs) {
   if ((xs === null)) {
@@ -2976,6 +3073,7 @@ function xaUxdEvalCapsListOkP(xs) {
 }
 
 /** Reject any daemon `(eval ...)` request asking for capabilities beyond `none`. */
+// local
 function xaUxdEvalCapsOkP(caps) {
   if ((caps === null)) {
     return true;
@@ -2991,6 +3089,7 @@ function xaUxdEvalCapsOkP(caps) {
 }
 
 /** Check that a daemon compile request path is a non-empty absolute path starting with `/`. */
+// local
 function xaUxdAbsolutePathP(path) {
   return (stringp(path) && (al_bool((al_len(path) > 0n)) && al_equal(al_at(path, 0n), 47n)));
 }
@@ -2999,6 +3098,7 @@ function xaUxdAbsolutePathP(path) {
  * Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
  * read/parse its source or manifest.
  */
+// local
 /** @caps !fs */
 function xaUxdReadCompileReq(req, fingerprint) {
   const rlen = xaListLen(req);
@@ -3033,6 +3133,7 @@ function xaUxdReadCompileReq(req, fingerprint) {
  * x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
  * `alien` build) and write the ELF.
  */
+// local
 /** @caps (!jit !try !fs) */
 function xaUxdHandleCompileAir(fpm, req) {
   const caps = nth(3n, req);
@@ -3059,6 +3160,7 @@ function xaUxdHandleCompileAir(fpm, req) {
 }
 
 /** Error payload of a failed `xa-try` (or an error message) as text. */
+// local
 function xaUxdErrText(v) {
   if (stringp(v)) {
     return v;
@@ -3068,11 +3170,13 @@ function xaUxdErrText(v) {
 }
 
 /** Single-line `ERR <msg>` daemon reply for an error payload. */
+// local
 function xaUxdErrLine(v) {
   return ("ERR " + (xaUxdOneLine(xaUxdErrText(v)) + "\n"));
 }
 
 /** Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line. */
+// local
 /** @caps (!jit !try !fs) */
 function xaUxdCompileAirReply(req, fpm) {
   const res = xaTry(
@@ -3088,6 +3192,7 @@ function xaUxdCompileAirReply(req, fpm) {
 }
 
 /** Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`). */
+// local
 function xaUxdEvalParse(req) {
   const rlen = xaListLen(req);
   if (((!(al_equal(rlen, 7n))) && (!(al_equal(rlen, 8n))))) {
@@ -3131,6 +3236,7 @@ function xaUxdEvalParse(req) {
 }
 
 /** Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`. */
+// local
 /** @caps !jit */
 function xaUxdRunEval(line) {
   const parsed = xaStdParseLisp(line);
@@ -3169,6 +3275,7 @@ function xaUxdEvalWorker() {
 }
 
 /** Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`). */
+// local
 /** @param {string} line */
 function xaUxdEvalTcMode(line) {
   const pres = xaStdParseLispTry(line);
@@ -3192,6 +3299,7 @@ function xaUxdEvalTcMode(line) {
 }
 
 /** Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely. */
+// local
 /** @param {string} line @caps (!exec !net) */
 function xaUxdHandleEval(cfd, line) {
   const tcm = xaUxdEvalTcMode(line);
@@ -3209,6 +3317,7 @@ function xaUxdHandleEval(cfd, line) {
  * Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
  * and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
  */
+// local
 /** @param {string} line @caps (!try !fs !jit) */
 function xaUxdPrepCompile(line, fingerprint) {
   const pres = xaStdParseLispTry(line);
@@ -3245,6 +3354,7 @@ function xaUxdPrepCompile(line, fingerprint) {
  * Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
  * requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
  */
+// local
 /** @caps (!exec !net) */
 function xaUxdDispatchControl(cfd, line, fingerprint) {
   if (al_equal(line, "(ping)")) {
@@ -3271,6 +3381,7 @@ function xaUxdDispatchControl(cfd, line, fingerprint) {
 }
 
 /** Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`. */
+// local
 /** @caps (!exec !net !try !fs !jit) */
 function xaUxdDispatchAir(cfd, line, fingerprint) {
   const ctl = xaUxdDispatchControl(cfd, line, fingerprint);
@@ -3288,6 +3399,7 @@ function xaUxdDispatchAir(cfd, line, fingerprint) {
 }
 
 /** Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0. */
+// local
 /** @caps (!net !fs) */
 function xaUxdShutdown(lfd, sockPath) {
   const _ = unixClose(lfd);
@@ -3296,6 +3408,7 @@ function xaUxdShutdown(lfd, sockPath) {
 }
 
 /** Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`. */
+// local
 /** @caps (!exec !net !try !fs !jit) */
 function xaUxdLoopAir(lfd, sockPath, fingerprint) {
   const cfd = unixAccept(lfd);
@@ -3315,6 +3428,7 @@ function xaUxdLoopAir(lfd, sockPath, fingerprint) {
 }
 
 /** Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`. */
+// local
 /** @caps !exec */
 function xaUxdSelfFingerprint() {
   const identity = sysExec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\""], "");
@@ -3342,6 +3456,7 @@ function xaUnixDaemonServeAir(sockPath) {
 }
 
 /** Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed). */
+// local
 function xaLeanNat(n) {
   if ((numberp(n) && (n >= 0n))) {
     return al_str(n);
@@ -3351,6 +3466,7 @@ function xaLeanNat(n) {
 }
 
 /** Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel). */
+// local
 function xaLeanInt(n) {
   if ((numberp(n) === null)) {
     return "18446744073709551616";
@@ -3367,6 +3483,7 @@ function xaLeanPushInvalid(op, acc) {
 }
 
 /** Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement. */
+// local
 function xaLeanPushBr(op, lbl, nextva, tbl, acc) {
   const dst = xaSbGetVal(lbl, tbl);
   if ((dst === null)) {
@@ -3378,6 +3495,7 @@ function xaLeanPushBr(op, lbl, nextva, tbl, acc) {
 }
 
 /** Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement. */
+// local
 function xaLeanPushBr8(op, lbl, nextva, tbl, acc) {
   const dst = xaSbGetVal(lbl, tbl);
   if ((dst === null)) {
@@ -3389,11 +3507,13 @@ function xaLeanPushBr8(op, lbl, nextva, tbl, acc) {
 }
 
 /** Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices. */
+// local
 function xaLeanPushRegreg(op, dst, src, acc) {
   return cons(xaCat5(".regReg ", xaLeanNat(op), " ", xaLeanNat(dst), (" " + xaLeanNat(src))), acc);
 }
 
 /** Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement. */
+// local
 function xaLeanPushRegmem(op, reg, base, disp, acc) {
   const p1 = xaCat5(".regMem ", xaLeanNat(op), " ", xaLeanNat(reg), " ");
   return cons(xaCat4(p1, xaLeanNat(base), " ", xaLeanInt(disp)), acc);
@@ -3403,12 +3523,14 @@ function xaLeanPushRegmem(op, reg, base, disp, acc) {
  * Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
  * `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
  */
+// local
 function xaLeanPushMemimm(op, base, disp, imm, acc) {
   const p1 = xaCat5(".memImm32 ", xaLeanNat(op), " ", xaLeanNat(base), " ");
   return cons(xaCat4(p1, xaLeanInt(disp), " ", xaLeanInt(imm)), acc);
 }
 
 /** Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement. */
+// local
 function xaLeanPushSib(op, reg, base, idx, scale, disp, acc) {
   const p1 = xaCat5(".sibOp ", xaLeanNat(op), " ", xaLeanNat(reg), " ");
   const p2 = xaCat5(xaLeanNat(base), " ", xaLeanNat(idx), " ", xaLeanNat(scale));
@@ -3416,30 +3538,35 @@ function xaLeanPushSib(op, reg, base, idx, scale, disp, acc) {
 }
 
 /** Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices. */
+// local
 function xaLeanPushVex(op, dst, src1, src2, acc) {
   const p1 = xaCat5(".vexOp ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
   return cons(xaCat4(p1, xaLeanNat(src1), " ", xaLeanNat(src2)), acc);
 }
 
 /** Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate. */
+// local
 function xaLeanPushVeximm(op, dst, src, imm8, acc) {
   const p1 = xaCat5(".vexImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
   return cons(xaCat4(p1, xaLeanNat(src), " ", xaLeanNat(imm8)), acc);
 }
 
 /** Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction. */
+// local
 function xaLeanPushAluimm(op, dst, imm, acc) {
   const p1 = xaCat5(".aluImm32 ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
   return cons((p1 + xaLeanInt(imm)), acc);
 }
 
 /** Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction. */
+// local
 function xaLeanPushShiftimm(op, dst, imm, acc) {
   const p1 = xaCat5(".shiftImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ");
   return cons((p1 + xaLeanInt(imm)), acc);
 }
 
 /** Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move. */
+// local
 function xaLeanPushMovimm(dst, imm, acc) {
   return cons(xaCat4(".movImm64 ", xaLeanNat(dst), " ", xaLeanInt(imm)), acc);
 }
@@ -3810,6 +3937,7 @@ function xaLeanCollectIrRaw(insts, pos, vbase, tbl, acc) {
 }
 
 /** Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal. */
+// local
 function xaLeanFmtItemsLoop(items, first, acc) {
   if ((items === null)) {
     return xaJoinRev(cons("  ]\n", acc));
@@ -3820,6 +3948,7 @@ function xaLeanFmtItemsLoop(items, first, acc) {
 }
 
 /** Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty). */
+// local
 function xaLeanFmtChecks(items) {
   if ((items === null)) {
     return "  []\n";
@@ -3837,6 +3966,7 @@ function xaLeanFormatLiveIr(items) {
 }
 
 /** Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions. */
+// local
 function xaIrSexpEscLoop(s, i, start, n, acc) {
   if ((i >= n)) {
     if ((acc === null)) {
@@ -3891,6 +4021,7 @@ function xaIrSexpEsc(s) {
 }
 
 /** Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text. */
+// local
 function xaIrSexpArg(v) {
   if (numberp(v)) {
     return al_str(v);
@@ -3917,6 +4048,7 @@ function xaIrSexpArgsLoop(args, acc) {
 }
 
 /** Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length). */
+// local
 function xaIrSexpInst(ins) {
   const op = head(ins);
   if ((op === 48n)) {
@@ -3952,6 +4084,7 @@ function xaIrSexpInst(ins) {
 }
 
 /** Serialize a list of IR instructions into an S-expression list body. */
+// local
 function xaIrSexpListLoop(insts, acc) {
   if ((insts === null)) {
     return xaJoinRev(cons(")", acc));
@@ -3983,6 +4116,7 @@ function xaEmitRawIrGasTo(codeinsts, outPath) {
 }
 
 /** Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word). */
+// local
 function xaEncChunkLen(ch) {
   if (stringp(ch)) {
     return al_len(ch);
@@ -4003,6 +4137,7 @@ function xaEncChunksLen(chs, acc) {
 }
 
 /** Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`. */
+// local
 function xaCheckEncSizesLoop(insts, pos, codeend, tbl, idx) {
   if ((insts === null)) {
     if ((!(al_equal(pos, codeend)))) {
@@ -4042,6 +4177,7 @@ function xaCheckEncSizes(codeinsts) {
 }
 
 /** SHA-256 round constants. */
+// local
 function xaXifShaK() {
   return [
     1116352408n,
@@ -4112,11 +4248,13 @@ function xaXifShaK() {
 }
 
 /** 32-bit right rotation of `x` by `n`. */
+// local
 function xaXifRotr(x, n) {
   return ((x >> (n & 63n)) | al_wrap(((x & al_wrap((al_wrap((1n << (n & 63n))) - 1n))) << (al_wrap((32n - n)) & 63n))));
 }
 
 /** Padded message of `s` as a byte vector (a multiple of 64 bytes). */
+// local
 function xaXifShaPad(s) {
   const n = al_len(s);
   const r0 = cons(128n, xaObjUnpackStr(s, 0n, n, null));
@@ -4126,6 +4264,7 @@ function xaXifShaPad(s) {
 }
 
 /** Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`. */
+// local
 function xaXifShaW(m, off, t, ws) {
   if ((t < 16n)) {
     return (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((4n * t))))) << 24n)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 1n))))) << 16n)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 2n))))) << 8n)) | al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4n * t)) + 3n))))))));
@@ -4141,6 +4280,7 @@ function xaXifShaW(m, off, t, ws) {
 }
 
 /** The 64 schedule words of the block at `off`, in reverse order. */
+// local
 function xaXifShaSched(m, off, t, ws) {
   if ((t >= 64n)) {
     return ws;
@@ -4150,6 +4290,7 @@ function xaXifShaSched(m, off, t, ws) {
 }
 
 /** Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`. */
+// local
 function xaXifShaRounds(st, w, t, k) {
   if ((t >= 64n)) {
     return st;
@@ -4173,6 +4314,7 @@ function xaXifShaRounds(st, w, t, k) {
 }
 
 /** Pairwise 32-bit sums of state lists `xs` and `ys`. */
+// local
 function xaXifShaAdd(xs, ys, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -4182,6 +4324,7 @@ function xaXifShaAdd(xs, ys, acc) {
 }
 
 /** Hash state after the blocks of padded message `m` from byte offset `off`. */
+// local
 function xaXifShaBlocks(m, off, hs, k) {
   if ((off >= al_len(m))) {
     return hs;
@@ -4192,6 +4335,7 @@ function xaXifShaBlocks(m, off, hs, k) {
 }
 
 /** Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev. */
+// local
 function xaXifShaHex8(x, i, acc) {
   if ((i < 0n)) {
     return acc;
@@ -4219,6 +4363,7 @@ function xaXifSha256Hex(s) {
 }
 
 /** Hex digits of every state word of `hs`, consed in order for xa-join-rev. */
+// local
 function xaXifShaHexLoop(hs, acc) {
   if ((hs === null)) {
     return acc;
@@ -4233,6 +4378,7 @@ function xaXifAbiFieldP(f, k) {
 }
 
 /** Field `(k ...)` of `abi-entry` record `m`, else nil. */
+// local
 function xaXifAbiField(m, k) {
   if ((!pairp(m))) {
     return null;
@@ -4244,11 +4390,13 @@ function xaXifAbiField(m, k) {
 }
 
 /** True for an `(abi-entry ...)` record form. */
+// local
 function xaXifAbiEntryP(m) {
   return (pairp(m) && (symbolp(head(m)) && al_equal(stringDowncase(al_str(head(m))), "abi-entry")));
 }
 
 /** Record fields of `m` (after the head and the two names) without the `obj` field. */
+// local
 function xaXifAbiNoObj(fs, acc) {
   if ((fs === null)) {
     return reverse(acc);
@@ -4273,6 +4421,7 @@ function xaXifAbiEntryWsym(m) {
 }
 
 /** True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`). */
+// local
 function xaXifAbiRepsP(xs) {
   if ((xs === null)) {
     return true;
@@ -4290,6 +4439,7 @@ function xaXifAbiRepsP(xs) {
 }
 
 /** True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index. */
+// local
 function xaXifAbiGuardsP(xs) {
   if ((xs === null)) {
     return true;
@@ -4303,6 +4453,7 @@ function xaXifAbiGuardsP(xs) {
 }
 
 /** Count `(ngpr . nfp)` representations in rep list `rs`. */
+// local
 function xaXifAbiCntReps(rs, ng, nf) {
   if ((rs === null)) {
     return cons(ng, nf);
@@ -4314,6 +4465,7 @@ function xaXifAbiCntReps(rs, ng, nf) {
 }
 
 /** True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency. */
+// local
 function xaXifAbiWorkerKindOkP(k, tgt, ps, rs) {
   const nrs = xaListLen(rs);
   const nps = xaListLen(ps);
@@ -4487,6 +4639,7 @@ function xaXifAbiEntryValidP(m) {
 }
 
 /** True for an interface item `(xif-meta (abi-entry ...))`. */
+// local
 function xaXifAbiItemP(it) {
   return (
     al_truthy(xaXifItemKindP(it, "xif-meta"))
@@ -4499,6 +4652,7 @@ function xaXifAbiItemP(it) {
  * Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
  * longer matches the record), consed in order onto `acc`.
  */
+// local
 function xaXifAbiEntryStaleLoop(items, acc) {
   if ((items === null)) {
     return reverse(acc);
@@ -4523,6 +4677,7 @@ function xaXifAbiEntryStaleItems(items) {
 }
 
 /** True when some item of `items` is an `abi-entry` record. */
+// local
 function xaXifAbiAnyP(items) {
   if ((items === null)) {
     return null;
@@ -4534,6 +4689,7 @@ function xaXifAbiAnyP(items) {
 }
 
 /** Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input). */
+// local
 function xaXaoParseUidLoop(s, i, n, acc) {
   if ((i >= n)) {
     return acc;
@@ -4548,6 +4704,7 @@ function xaXaoParseUidLoop(s, i, n, acc) {
 }
 
 /** Convert a unit-index string argument into its non-negative integer unit id. */
+// local
 function xaXaoParseUid(s) {
   if ((stringp(s) && (al_len(s) > 0n))) {
     return xaXaoParseUidLoop(s, 0n, al_len(s), 0n);
@@ -4557,6 +4714,7 @@ function xaXaoParseUid(s) {
 }
 
 /** Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears. */
+// local
 function xaXaoUnitHasImportStk(stk) {
   if ((stk === null)) {
     return null;
@@ -4579,11 +4737,13 @@ function xaXaoUnitHasImportStk(stk) {
 }
 
 /** Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration. */
+// local
 function xaXaoUnitHasImportP(forms) {
   return xaXaoUnitHasImportStk([forms]);
 }
 
 /** Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set. */
+// local
 function xaXaoModExportSet(body, acc) {
   if ((pairp(body) === null)) {
     return acc;
@@ -4598,6 +4758,7 @@ function xaXaoModExportSet(body, acc) {
 }
 
 /** Insert each symbol in an `(export ...)` tail into `acc`. */
+// local
 function xaXaoModExportSyms(xs, acc) {
   if ((pairp(xs) === null)) {
     return acc;
@@ -4608,6 +4769,7 @@ function xaXaoModExportSyms(xs, acc) {
 }
 
 /** Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating. */
+// local
 function xaXaoModBodyExpMacP(body, exps) {
   if ((pairp(body) === null)) {
     return null;
@@ -4636,6 +4798,7 @@ function xaXaoModBodyExpMacP(body, exps) {
 }
 
 /** Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`. */
+// local
 function xaXaoUnitHasExpMacP(forms) {
   if ((pairp(forms) === null)) {
     return null;
@@ -4687,6 +4850,7 @@ function xaXaoSpecialFormP(nm) {
  * Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
  * strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
  */
+// local
 function xaXaoCollectPubDefs(forms, acc) {
   if ((pairp(forms) === null)) {
     if ((acc === null)) {
@@ -4737,6 +4901,7 @@ function xaXaoCollectPubDefs(forms, acc) {
 }
 
 /** Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`. */
+// local
 function xaXaoCollectTodoExtRefs(todo, hmap, tmap, mmap, acc) {
   if ((todo === null)) {
     return acc;

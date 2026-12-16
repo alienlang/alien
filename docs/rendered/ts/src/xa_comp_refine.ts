@@ -104,7 +104,8 @@ export function xaRefBinderSymP(x: unknown): unknown {
  * shadows the binder keeps its own meaning, and a predicate that mentions the target name reads the target it
  * always meant, so no rename can turn a predicate into a tautology.
  */
-export function xaRefBindPred(pred: unknown, bsym: unknown, to: unknown): unknown {
+// local
+function xaRefBindPred(pred: unknown, bsym: unknown, to: unknown): unknown {
   if ((pred === null)) {
     return null;
   } else {
@@ -127,7 +128,8 @@ export function xaRefConj(a: unknown, b: unknown): unknown {
  * True when `hd` heads a type expression rather than a predicate call, so `(map k (vec k))` is never read as a
  * refinement of `map` and `(> p 0)` always is.
  */
-export function xaRefTypeHeadP(hd: unknown, tnames: unknown): unknown {
+// local
+function xaRefTypeHeadP(hd: unknown, tnames: unknown): unknown {
   return (
     symbolp(hd)
       ? (() => {
@@ -200,7 +202,8 @@ export function xaRefParamHeadP(s: unknown): unknown {
  * True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
  * or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
  */
-export function xaRefBaseOkP(hd: unknown, tnames: unknown): unknown {
+// local
+function xaRefBaseOkP(hd: unknown, tnames: unknown): unknown {
   return (
     symbolp(hd)
       ? (
@@ -236,7 +239,8 @@ export function xaRefBaseOkP(hd: unknown, tnames: unknown): unknown {
  * binder that merely shares a declared type's name (`(type Port (i64 p ...))`, whose own folded name is the
  * binder, or a binder named after a sibling struct) is still a binder, not a type argument.
  */
-export function xaRefBaseAtomicP(hd: unknown, tnames: unknown): unknown {
+// local
+function xaRefBaseAtomicP(hd: unknown, tnames: unknown): unknown {
   return (
     symbolp(hd)
       ? (() => {
@@ -286,7 +290,8 @@ export function xaRefSpecKind(texpr: unknown, tnames: unknown, tpset: unknown): 
  * Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
  * from silently compiling as an unconstrained type.
  */
-export function xaRefChkSpec(kind: unknown, texpr: unknown, ctx: unknown): unknown {
+// local
+function xaRefChkSpec(kind: unknown, texpr: unknown, ctx: unknown): unknown {
   if (al_equal(kind, 1n)) {
     throw new Error(("Type error: refinement binder must be a variable symbol in " + (ctx + (": " + formatSexp(texpr)))));
   } else {
@@ -319,7 +324,8 @@ export function xaRefCollectTnames(forms: unknown, acc: unknown): unknown {
  * Type parameters of a `(type (Name a) ...)` header as a lookup set, so a generic alias body never reads its own
  * parameter as a refinement binder.
  */
-export function xaRefHdrTpset(hdr: unknown): unknown {
+// local
+function xaRefHdrTpset(hdr: unknown): unknown {
   return xaStrListToAvl(nth(2n, xaParseTypeHdr(hdr, "Type error")), null);
 }
 
@@ -362,7 +368,8 @@ export function xaRefFvBinderHeadP(s: unknown): unknown {
  * binder fails closed as a free name instead of hiding a real free variable (a skipped `case` or `match` arm let
  * `(case p ((0) t) (t (= p y)))` read the use site's `y`).
  */
-export function xaRefFvOpaqueHeadP(s: unknown): unknown {
+// local
+function xaRefFvOpaqueHeadP(s: unknown): unknown {
   return xaStrIn(s, "quote", "__xa_vec_lit");
 }
 
@@ -378,7 +385,8 @@ export function xaRefQqFormP(x: unknown): unknown {
 }
 
 /** True for a well-formed `,` or `,@` hole, `(unquote E)` or `(unquote-splicing E)`, of a quasiquote template. */
-export function xaRefQqHoleP(x: unknown): unknown {
+// local
+function xaRefQqHoleP(x: unknown): unknown {
   return (
     pairp(x)
       ? (
@@ -404,7 +412,8 @@ export function xaRefQqCode(x: unknown): unknown {
 }
 
 /** Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token. */
-export function xaRefFvLiteralSymP(x: unknown): unknown {
+// local
+function xaRefFvLiteralSymP(x: unknown): unknown {
   return (
     (x === null)
       ? true
@@ -429,7 +438,8 @@ export function xaRefFvLiteralSymP(x: unknown): unknown {
 }
 
 /** Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`). */
-export function xaRefFvBndName(b: unknown): unknown {
+// local
+function xaRefFvBndName(b: unknown): unknown {
   if (symbolp(b)) {
     return b;
   } else if ((pairp(b) === null)) {
@@ -454,7 +464,8 @@ export function xaRefFvAddNames(bs: unknown, sc: unknown): unknown {
 }
 
 /** Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`. */
-export function xaRefFvPushInits(bs: unknown, sc: unknown, stk: unknown): unknown {
+// local
+function xaRefFvPushInits(bs: unknown, sc: unknown, stk: unknown): unknown {
   if ((pairp(bs) === null)) {
     return stk;
   } else {
@@ -469,7 +480,8 @@ export function xaRefFvPushInits(bs: unknown, sc: unknown, stk: unknown): unknow
  * later binding back-shadow a free name in an earlier initializer, so `(let* ((a y) (y 1)) (= p a))` read
  * the use site's `y` while the scan called it bound.
  */
-export function xaRefFvPushInitsSeq(bs: unknown, sc: unknown, stk: unknown): unknown {
+// local
+function xaRefFvPushInitsSeq(bs: unknown, sc: unknown, stk: unknown): unknown {
   if ((pairp(bs) === null)) {
     return stk;
   } else {
@@ -484,7 +496,8 @@ export function xaRefFvPushInitsSeq(bs: unknown, sc: unknown, stk: unknown): unk
  * Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
  * tokens are types rather than expressions.
  */
-export function xaRefFvLamBody(e: unknown): unknown {
+// local
+function xaRefFvLamBody(e: unknown): unknown {
   const rest = tail(tail(e));
   if ((pairp(rest) && symbolp(head(rest)) && al_equal(xaRefLow(head(rest)), "->"))) {
     return tail(tail(rest));
@@ -545,7 +558,8 @@ export function xaRefFvScan(stk: unknown, bsym: unknown, ctx: unknown, hs: unkno
  * Records call head `h` in the head set unless it names the binder, a name bound inside the predicate or a core
  * special form, which no local binding can shadow (`(let ((or f)) (or a b))` still means the special form).
  */
-export function xaRefFvAddHead(h: unknown, bsym: unknown, sc: unknown, hs: unknown): unknown {
+// local
+function xaRefFvAddHead(h: unknown, bsym: unknown, sc: unknown, hs: unknown): unknown {
   const s = xaRefLow(h);
   if ((al_equal(s, xaRefLow(bsym)) ||
     (!(xaSbHasP(s, sc) === null)) ||
@@ -562,7 +576,8 @@ export function xaRefFvAddHead(h: unknown, bsym: unknown, sc: unknown, hs: unkno
  * lambda pass checks each where its binder is bound, so a free `y` in `(let (((a (i64 q (= q y))) p)) a)` read the use
  * site's `y` (`xa-ref-fv-push-bnd-specs`).
  */
-export function xaRefFvPushBinder(e: unknown, sc: unknown, tn: unknown, rem: unknown): unknown {
+// local
+function xaRefFvPushBinder(e: unknown, sc: unknown, tn: unknown, rem: unknown): unknown {
   const hs = xaRefLow(head(e));
   const bs = xaNthSafe(1n, e);
   const nsc = xaRefFvAddNames(bs, sc);
@@ -671,7 +686,8 @@ export function xaRefCtrElems(u: unknown, tn: unknown): unknown {
 }
 
 /** `xa-ref-fv-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record. */
-export function xaRefFvPushLeaves(ts: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefFvPushLeaves(ts: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
   if ((ts === null)) {
     return stk;
   } else {
@@ -734,7 +750,8 @@ export function xaRefFvPushVarSpecs(vs: unknown, sc: unknown, tn: unknown, stk: 
  * Pushes the inline refinements of every `lambda` parameter: the third slot of `(x T pred)` and the predicates of an
  * inline spec in the type slot.
  */
-export function xaRefFvPushParamRefs(ps: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefFvPushParamRefs(ps: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(ps) === null)) {
     return stk;
   } else if ((pairp(head(ps)) && pairp(tail(head(ps))))) {
@@ -747,7 +764,8 @@ export function xaRefFvPushParamRefs(ps: unknown, sc: unknown, tn: unknown, stk:
 }
 
 /** Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`. */
-export function xaRefFvPushPatSlots(slots: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefFvPushPatSlots(slots: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
   if ((slots === null)) {
     return stk;
   } else {
@@ -757,7 +775,8 @@ export function xaRefFvPushPatSlots(slots: unknown, sc: unknown, tn: unknown, st
 }
 
 /** Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`. */
-export function xaRefFvPushPatCode(pat: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefFvPushPatCode(pat: unknown, sc: unknown, tn: unknown, stk: unknown): unknown {
   if ((xaMpatPslotsP(pat) === null)) {
     return stk;
   } else {
@@ -797,7 +816,8 @@ export function xaRefFvPushRecItems(its: unknown, stk: unknown): unknown {
  * `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
  * the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
  */
-export function xaRefFvPushClauses(cls: unknown, sc: unknown, mode: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefFvPushClauses(cls: unknown, sc: unknown, mode: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(cls) === null)) {
     return stk;
   } else if ((pairp(head(cls)) === null)) {
@@ -818,7 +838,8 @@ export function xaRefFvPushClauses(cls: unknown, sc: unknown, mode: unknown, tn:
 }
 
 /** True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing. */
-export function xaRefRecvAfterP(c0: unknown): unknown {
+// local
+function xaRefRecvAfterP(c0: unknown): unknown {
   return (pairp(c0) && (symbolp(head(c0)) && al_equal(xaRefLow2(head(c0)), ":after")));
 }
 
@@ -826,7 +847,8 @@ export function xaRefRecvAfterP(c0: unknown): unknown {
  * Scope a `match` / `recv-match` clause guard and body see: `sc` plus the variables the clause pattern binds, and
  * nothing more for the bare catch-all `else` (`xa-mac-norm-top-else`).
  */
-export function xaRefClauseBinds(pat: unknown, tn: unknown, sc: unknown): unknown {
+// local
+function xaRefClauseBinds(pat: unknown, tn: unknown, sc: unknown): unknown {
   if ((symbolp(pat) && al_equal(xaRefLow2(pat), "else"))) {
     return sc;
   } else {
@@ -840,7 +862,8 @@ export function xaRefClauseBinds(pat: unknown, tn: unknown, sc: unknown): unknow
  * `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
  * unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
  */
-export function xaRefFvPatNames(stk: unknown, tn: unknown, sc: unknown): unknown {
+// local
+function xaRefFvPatNames(stk: unknown, tn: unknown, sc: unknown): unknown {
   if ((stk === null)) {
     return sc;
   } else if (pairp(head(stk))) {
@@ -937,7 +960,8 @@ export function xaRefCollectVars(forms: unknown, acc: unknown): unknown {
 }
 
 /** Records each variant name of one `data` declaration, bare (`Non`) or with fields (`(Som v)`). */
-export function xaRefPutVars(vs: unknown, acc: unknown): unknown {
+// local
+function xaRefPutVars(vs: unknown, acc: unknown): unknown {
   if ((pairp(vs) === null)) {
     return acc;
   } else if ((symbolp(head(vs)) && (!(head(vs) === null)))) {
@@ -1004,7 +1028,8 @@ export function xaRefCollectRefs(forms: unknown, tnames: unknown, tab: unknown, 
  * outward; a plain alias is followed through, a chain ending at a foreign refined alias (the `" ?foreign"` table of
  * `tab`) takes its serialized levels first, and a repeated name is a cycle and fails closed.
  */
-export function xaRefChainLoop(nm: unknown, tab: unknown, plains: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaRefChainLoop(nm: unknown, tab: unknown, plains: unknown, seen: unknown, acc: unknown): unknown {
   if ((!(xaSbHasP(nm, seen) === null))) {
     throw new Error(("Type error: cyclic refined type alias " + nm));
   } else {
@@ -1024,7 +1049,8 @@ export function xaRefChainLoop(nm: unknown, tab: unknown, plains: unknown, seen:
  * Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
  * `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
  */
-export function xaRefResolveOne(nm: unknown, tab: unknown, plains: unknown): unknown {
+// local
+function xaRefResolveOne(nm: unknown, tab: unknown, plains: unknown): unknown {
   return xaRefChainLoop(nm, tab, plains, null, null);
 }
 
@@ -1041,12 +1067,14 @@ export function xaRefResolveAll(names: unknown, tab: unknown, plains: unknown, a
 }
 
 /** Conjoins the predicates of one chain level under a `let` binding its own binder to `to`. */
-export function xaRefLevelPred(lv: unknown, to: unknown): unknown {
+// local
+function xaRefLevelPred(lv: unknown, to: unknown): unknown {
   return xaRefBindPred(xaVecnConjList(tail(lv)), head(lv), to);
 }
 
 /** Folds every chain level of a resolved alias into one predicate over `to`. */
-export function xaRefLevelsPred(lvs: unknown, to: unknown, acc: unknown): unknown {
+// local
+function xaRefLevelsPred(lvs: unknown, to: unknown, acc: unknown): unknown {
   if ((lvs === null)) {
     return acc;
   } else {
@@ -1055,7 +1083,8 @@ export function xaRefLevelsPred(lvs: unknown, to: unknown, acc: unknown): unknow
 }
 
 /** Predicate of refined alias `nm` over the value `to`, or nil when `nm` carries no refinement. */
-export function xaRefAliasPred(nm: unknown, to: unknown, rtab: unknown): unknown {
+// local
+function xaRefAliasPred(nm: unknown, to: unknown, rtab: unknown): unknown {
   const lvs = xaSbGetVal(nm, rtab);
   if ((lvs === null)) {
     return null;
@@ -1069,7 +1098,8 @@ export function xaRefAliasPred(nm: unknown, to: unknown, rtab: unknown): unknown
  * shares a refined alias's spelling (`(def (id E) ((x E)) -> E x)` beside `(type E (i64 p (even-p p)))`) names the
  * parameter, never the alias, so it contributes no predicate.
  */
-export function xaRefAliasPredTp(nm: unknown, to: unknown, rtab: unknown, tpset: unknown): unknown {
+// local
+function xaRefAliasPredTp(nm: unknown, to: unknown, rtab: unknown, tpset: unknown): unknown {
   if ((!(xaSbHasP(nm, tpset) === null))) {
     return null;
   } else {
@@ -1139,7 +1169,8 @@ export function xaRefAliasPart(rawt: unknown, to: unknown, rtab: unknown, tn: un
  * declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
  * records and container key and element types (bounded worklist).
  */
-export function xaRefAliasPartsDecl(ts: unknown, to: unknown, rtab: unknown, tn: unknown, acc: unknown, n: unknown): unknown {
+// local
+function xaRefAliasPartsDecl(ts: unknown, to: unknown, rtab: unknown, tn: unknown, acc: unknown, n: unknown): unknown {
   if (((ts === null) || (n > 512n))) {
     return acc;
   } else {
@@ -1196,7 +1227,8 @@ export function xaRefCtrAliasPart(rawt: unknown, to: unknown, rtab: unknown, tn:
  * Conjoined `xa-ref-alias-part` of the field types of an inline record (`xa-ref-rec-leaves`) or of a container's key and
  * element types (a nil key type contributes nothing).
  */
-export function xaRefAliasParts(ts: unknown, to: unknown, rtab: unknown, tn: unknown, tpset: unknown, acc: unknown): unknown {
+// local
+function xaRefAliasParts(ts: unknown, to: unknown, rtab: unknown, tn: unknown, tpset: unknown, acc: unknown): unknown {
   if ((ts === null)) {
     return acc;
   } else {
@@ -1209,7 +1241,8 @@ export function xaRefAliasParts(ts: unknown, to: unknown, rtab: unknown, tn: unk
  * synthesized contract or always-on `lambda` guard would call that local instead (a `len` parameter or enclosing
  * `let` turned `(> (len s) 0)` into a call of an integer, and a local `even-p` lambda waived the check outright).
  */
-export function xaRefHyChk(pred: unknown, locals: unknown, ctx: unknown, tn: unknown): unknown {
+// local
+function xaRefHyChk(pred: unknown, locals: unknown, ctx: unknown, tn: unknown): unknown {
   if (((pred === null) || (locals === null))) {
     return true;
   } else {
@@ -1223,7 +1256,8 @@ export function xaRefHyChk(pred: unknown, locals: unknown, ctx: unknown, tn: unk
 }
 
 /** Hygiene of every refined-alias binder of a parameter or field list against the local set. */
-export function xaRefHyChkBinders(ps: unknown, locals: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefHyChkBinders(ps: unknown, locals: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
   if ((pairp(ps) === null)) {
     return true;
   } else if ((pairp(head(ps)) &&
@@ -1245,7 +1279,8 @@ export function xaRefHyChkBinders(ps: unknown, locals: unknown, rtab: unknown, t
  * `requires` sees, the return predicate against those plus `result`, which its `ensures` binds (a helper named
  * `result` was captured by the return value, waiving the check or trapping "Not callable" on valid data).
  */
-export function xaRefHyChkDef(ps: unknown, sig: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefHyChkDef(ps: unknown, sig: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
   const locals = xaRefFvAddNames(ps, null);
   return (
     al_truthy(xaRefHyChkBinders(ps, locals, rtab, tn, tpset, ctx))
@@ -1262,7 +1297,8 @@ export function xaRefHyChkDef(ps: unknown, sig: unknown, rtab: unknown, tn: unkn
  * Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
  * multi-value `(values T0 T1 ...)` return (`xa-ref-rw-values-slots` checks slot `k` over `result` / `__xa_cr<k>`).
  */
-export function xaRefHyChkRet(rawret: unknown, locals: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefHyChkRet(rawret: unknown, locals: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
   if (al_truthy(xaRefValuesRetP(rawret))) {
     return xaRefHyChkBinders(xaRefSlotSpecs(tail(rawret), 0n, null), locals, rtab, tn, tpset, ctx);
   } else {
@@ -1271,7 +1307,8 @@ export function xaRefHyChkRet(rawret: unknown, locals: unknown, rtab: unknown, t
 }
 
 /** The slots of a `(values T0 T1 ...)` return as `(name T)` specs over the names their `ensures` binds. */
-export function xaRefSlotSpecs(slots: unknown, idx: unknown, acc: unknown): unknown {
+// local
+function xaRefSlotSpecs(slots: unknown, idx: unknown, acc: unknown): unknown {
   if ((pairp(slots) === null)) {
     return reverse(acc);
   } else {
@@ -1286,7 +1323,8 @@ export function xaRefSlotSpecs(slots: unknown, idx: unknown, acc: unknown): unkn
  * Hygiene of a `struct` or ADT variant's refined-alias fields: the generated constructor's `requires` sees every
  * field name, and the generated accessor's `ensures` binds `result`.
  */
-export function xaRefHyChkFields(fs: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefHyChkFields(fs: unknown, rtab: unknown, tn: unknown, tpset: unknown, ctx: unknown): unknown {
   return xaRefHyChkBinders(fs, xaAvlPut("result", true, xaRefFvAddNames(fs, null)), rtab, tn, tpset, ctx);
 }
 
@@ -1294,7 +1332,8 @@ export function xaRefHyChkFields(fs: unknown, rtab: unknown, tn: unknown, tpset:
  * Hygiene of every refined `lambda` of one top-level form, each checked against the binders that actually enclose
  * it plus its own parameters: the locals its always-on guards run under. The form is in declaration position.
  */
-export function xaRefHyChkForm(f: unknown, rtab: unknown, tn: unknown): unknown {
+// local
+function xaRefHyChkForm(f: unknown, rtab: unknown, tn: unknown): unknown {
   return xaRefHyWalk(xaRefHyPushDecl(f, cons(null, null), tn, null), rtab, tn);
 }
 
@@ -1333,7 +1372,8 @@ export function xaRefHyWalk(stk: unknown, rtab: unknown, tn: unknown): unknown {
  * scope where `xa-ref-lam-fix` places it. A function parameter named `even-p` was called by an `Even` binder's check.
  * Under generic type parameters each such binder's and `lambda`'s types take `xa-ref-tp-chk-node` first.
  */
-export function xaRefHyChkNode(x: unknown, hs: unknown, env: unknown, rtab: unknown, tn: unknown): unknown {
+// local
+function xaRefHyChkNode(x: unknown, hs: unknown, env: unknown, rtab: unknown, tn: unknown): unknown {
   const _tp = ((tail(env) === null) ? true : xaRefTpChkNode(x, hs, tail(env), rtab, tn));
   if ((al_equal(hs, "lambda") && al_truthy(xaRefLamFormP(x)))) {
     return xaRefHyChkLam(x, xaRefFvAddNames(xaNthSafe(1n, x), head(env)), rtab, tn, tail(env));
@@ -1362,7 +1402,8 @@ export function xaRefHyChkNode(x: unknown, hs: unknown, env: unknown, rtab: unkn
  * / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
  * (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
  */
-export function xaRefTpChkNode(x: unknown, hs: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
+// local
+function xaRefTpChkNode(x: unknown, hs: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
   if ((al_equal(hs, "lambda") && al_truthy(xaRefLamFormP(x)))) {
     const sig = xaSplitDefunSig(tail(tail(x)));
     return (
@@ -1394,7 +1435,8 @@ export function xaRefTpChkNode(x: unknown, hs: unknown, tps: unknown, rtab: unkn
  * The type a `lambda` return refines: the head of a two-element `(T pred)` return with a predicate-shaped `pred`, else
  * the return itself.
  */
-export function xaRefTpRetHead(rawret: unknown, tn: unknown, tps: unknown): unknown {
+// local
+function xaRefTpRetHead(rawret: unknown, tn: unknown, tps: unknown): unknown {
   if ((pairp(rawret) &&
     al_truthy(xaAsmProperListP(rawret)) &&
     al_equal(xaListLen(rawret), 2n) &&
@@ -1406,7 +1448,8 @@ export function xaRefTpRetHead(rawret: unknown, tn: unknown, tps: unknown): unkn
 }
 
 /** `xa-ref-tp-chk-type` over the type of every `(name T ...)` entry of a parameter or variable list. */
-export function xaRefTpChkSpecs(ps: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
+// local
+function xaRefTpChkSpecs(ps: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
   if ((pairp(ps) === null)) {
     return true;
   } else if ((pairp(head(ps)) && pairp(tail(head(ps))))) {
@@ -1421,7 +1464,8 @@ export function xaRefTpChkSpecs(ps: unknown, tps: unknown, rtab: unknown, tn: un
 }
 
 /** `xa-ref-tp-chk-type` over the type of every typed binding `((name T) init)` of a `let` binding list. */
-export function xaRefTpChkBnds(bs: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
+// local
+function xaRefTpChkBnds(bs: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
   if ((pairp(bs) === null)) {
     return true;
   } else if (al_truthy(xaRefTypedBndP(head(bs)))) {
@@ -1440,7 +1484,8 @@ export function xaRefTpChkBnds(bs: unknown, tps: unknown, rtab: unknown, tn: unk
  * spec `(Base b pred ...)` over a non-parameter base whose binder `b` is in `tps`: "Type error: Type [alias] <base>
  * expects 0 type arguments, got <n>", as the type checks reject it in a generic definition.
  */
-export function xaRefTpChkType(texpr: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
+// local
+function xaRefTpChkType(texpr: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
   const u = head(xaRefUnwrapOpt(texpr, 0n));
   if (al_truthy(xaRecTypeP(u))) {
     return xaRefTpChkLeaves(xaRefRecLeaves([u], null), tps, rtab, tn);
@@ -1468,7 +1513,8 @@ export function xaRefTpChkType(texpr: unknown, tps: unknown, rtab: unknown, tn: 
 }
 
 /** `xa-ref-tp-chk-type` over the field types of a record (`xa-ref-rec-leaves`), none of them a record. */
-export function xaRefTpChkLeaves(ts: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
+// local
+function xaRefTpChkLeaves(ts: unknown, tps: unknown, rtab: unknown, tn: unknown): unknown {
   if ((ts === null)) {
     return true;
   } else {
@@ -1481,7 +1527,8 @@ export function xaRefTpChkLeaves(ts: unknown, tps: unknown, rtab: unknown, tn: u
 }
 
 /** True for a typed binding `((name T) init)`, the shape whose refinement `xa-ref-rw-let-bnds` checks. */
-export function xaRefTypedBndP(b: unknown): unknown {
+// local
+function xaRefTypedBndP(b: unknown): unknown {
   return (
     pairp(b)
       ? (
@@ -1494,7 +1541,8 @@ export function xaRefTypedBndP(b: unknown): unknown {
 }
 
 /** True for a typed binder `(name T)` of a `let` binding or a `bind` / `mv-let` variable list. */
-export function xaRefTypedVarP(v: unknown): unknown {
+// local
+function xaRefTypedVarP(v: unknown): unknown {
   return (
     pairp(v)
       ? (
@@ -1507,7 +1555,8 @@ export function xaRefTypedVarP(v: unknown): unknown {
 }
 
 /** Hygiene of one typed binder `(name T)` of form `hs`: its alias-contributed predicate against `locals`. */
-export function xaRefHyChkBnd(v: unknown, hs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
+// local
+function xaRefHyChkBnd(v: unknown, hs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
   return xaRefHyChk(xaRefAliasPart(nth(1n, v), head(v), rtab, tn, tps, null), locals, (hs + (" binder " + al_str(head(v)))), tn);
 }
 
@@ -1515,7 +1564,8 @@ export function xaRefHyChkBnd(v: unknown, hs: unknown, locals: unknown, rtab: un
  * Hygiene of a parallel `let` / `par-let`: each refined binding is checked inside its own initializer
  * (`xa-ref-rw-let-bnds`), where the outer scope `locals` and the binder itself are bound and no sibling is.
  */
-export function xaRefHyChkLetBnds(bs: unknown, hs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
+// local
+function xaRefHyChkLetBnds(bs: unknown, hs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
   if ((pairp(bs) === null)) {
     return true;
   } else if (al_truthy(xaRefTypedBndP(head(bs)))) {
@@ -1533,7 +1583,8 @@ export function xaRefHyChkLetBnds(bs: unknown, hs: unknown, locals: unknown, rta
  * Hygiene of a `let*`: each refined binding is checked right after it binds (`xa-ref-fold-letstar`), under the outer
  * scope, every earlier binder and itself.
  */
-export function xaRefHyChkSeqBnds(bs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
+// local
+function xaRefHyChkSeqBnds(bs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
   if ((pairp(bs) === null)) {
     return true;
   } else {
@@ -1554,7 +1605,8 @@ export function xaRefHyChkSeqBnds(bs: unknown, locals: unknown, rtab: unknown, t
  * Hygiene of a `bind` / `mv-let` variable list: every refined variable is checked at the head of the body
  * (`xa-ref-rw-bind-vars`), where all of the variables are bound.
  */
-export function xaRefHyChkVars(vs: unknown, hs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
+// local
+function xaRefHyChkVars(vs: unknown, hs: unknown, locals: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
   if ((pairp(vs) === null)) {
     return true;
   } else if (al_truthy(xaRefTypedVarP(head(vs)))) {
@@ -1569,7 +1621,8 @@ export function xaRefHyChkVars(vs: unknown, hs: unknown, locals: unknown, rtab: 
 }
 
 /** Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under. */
-export function xaRefHyChkLam(x: unknown, locs: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
+// local
+function xaRefHyChkLam(x: unknown, locs: unknown, rtab: unknown, tn: unknown, tps: unknown): unknown {
   const sig = xaSplitDefunSig(tail(tail(x)));
   return (
     al_truthy(xaRefHyChkBinders(xaNthSafe(1n, x), locs, rtab, tn, tps, "lambda"))
@@ -1619,12 +1672,14 @@ export function xaRefTpNames(ps: unknown, tps: unknown): unknown {
 }
 
 /** The walker scope `env` with the names a binder or parameter list introduces added to its value binders. */
-export function xaRefHyEnvAdd(bs: unknown, env: unknown): unknown {
+// local
+function xaRefHyEnvAdd(bs: unknown, env: unknown): unknown {
   return cons(xaRefFvAddNames(bs, head(env)), tail(env));
 }
 
 /** The walker scope `env` with the one lowercase name `s` added to its value binders. */
-export function xaRefHyEnvPut(s: unknown, env: unknown): unknown {
+// local
+function xaRefHyEnvPut(s: unknown, env: unknown): unknown {
   return cons(xaAvlPut(s, true, head(env)), tail(env));
 }
 
@@ -1706,7 +1761,8 @@ export function xaRefHyPushDecl(f: unknown, env: unknown, tn: unknown, stk: unkn
 }
 
 /** `xa-ref-hy-push-decl` over every element of an `impl` body after its head; an atom tail holds no form. */
-export function xaRefHyPushDecls(ms: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushDecls(ms: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if (pairp(ms)) {
     return xaRefHyPushDecls(tail(ms), env, tn, xaRefHyPushDecl(head(ms), env, tn, stk));
   } else {
@@ -1721,7 +1777,8 @@ export function xaRefHyPushDecls(ms: unknown, env: unknown, tn: unknown, stk: un
  * nested `(let (((w Even) q)) w)` in such a spec escaped the hygiene check, and its `even-p` call reached a local
  * `even-p`.
  */
-export function xaRefHyPushBndSpecs(bs: unknown, env: unknown, seq: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushBndSpecs(bs: unknown, env: unknown, seq: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(bs) === null)) {
     return stk;
   } else {
@@ -1738,7 +1795,8 @@ export function xaRefHyPushBndSpecs(bs: unknown, env: unknown, seq: unknown, tn:
  * Pushes the inline spec predicates of each typed `(name T)` variable of a `bind` / `mv-let` under `env`, which binds
  * every variable, as the checks at the head of the body see them (`xa-ref-rw-bind-vars`).
  */
-export function xaRefHyPushVarSpecs(vs: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushVarSpecs(vs: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(vs) === null)) {
     return stk;
   } else if (al_truthy(xaRefTypedVarP(head(vs)))) {
@@ -1771,7 +1829,8 @@ export function xaRefHyPushLam(x: unknown, env: unknown, tn: unknown, stk: unkno
  * and `decreases` clauses and the body under the parameters, its `->` return refinement and every leading `ensures`
  * clause under the parameters plus `result`, the return value both are checked against.
  */
-export function xaRefHyPushDef(x: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushDef(x: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   const penv = xaRefHyEnvAdd(xaNthSafe(2n, x), env);
   const sig = xaSplitDefunSig(xaRefTail(3n, x));
   const s1 = xaRefHyPushSpecs(xaNthSafe(2n, x), penv, tn, stk);
@@ -1783,7 +1842,8 @@ export function xaRefHyPushDef(x: unknown, env: unknown, tn: unknown, stk: unkno
  * Pushes a definition body: each leading contract clause (never the last form, as `xa-split-defun-contracts` peels
  * them) under `env`, an `ensures` one under `env` plus `result`, then the remaining forms under `env`.
  */
-export function xaRefHyPushBody(body: unknown, env: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushBody(body: unknown, env: unknown, stk: unknown): unknown {
   if ((pairp(body) &&
     pairp(tail(body)) &&
     pairp(head(body)) &&
@@ -1846,7 +1906,8 @@ export function xaRefSigParts(m: unknown): unknown {
  * `(requires ...)` whose refined lambda's guard calls `len` passed a trait parameter `len` by, which the impl's carried
  * copy then called.
  */
-export function xaRefHyPushTrait(ms: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushTrait(ms: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(ms) === null)) {
     return stk;
   } else if (al_equal(xaRefLow2(head(ms)), ":super")) {
@@ -1875,7 +1936,8 @@ export function xaRefHyPushSig(m: unknown, env: unknown, tn: unknown, stk: unkno
  * Pushes the contract clauses of a required trait method: an `ensures` clause's predicates under `env` plus `result`, a
  * `requires` or `decreases` clause's under `env`, and any other form as one node under `env`.
  */
-export function xaRefHyPushCtrs(cs: unknown, env: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushCtrs(cs: unknown, env: unknown, stk: unknown): unknown {
   if ((pairp(cs) === null)) {
     return stk;
   } else if ((pairp(head(cs)) && al_equal(xaRefLow2(head(head(cs))), "ensures"))) {
@@ -2017,7 +2079,8 @@ export function xaRefHyPushRecal(todo: unknown, seen: unknown, env: unknown, tn:
 }
 
 /** `xa-ref-hy-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record. */
-export function xaRefHyPushLeaves(ts: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushLeaves(ts: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((ts === null)) {
     return stk;
   } else {
@@ -2043,12 +2106,14 @@ export function xaRefHyPushSpecs(ps: unknown, env: unknown, tn: unknown, stk: un
  * Pushes a `struct` or ADT variant's field specs under the scope its generated helpers check them in: every field
  * name (the constructor's parameters) and `result` (the accessor's `ensures`), on top of `env`.
  */
-export function xaRefHyPushFields(fs: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushFields(fs: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   return xaRefHyPushSpecs(fs, xaRefHyEnvPut("result", xaRefHyEnvAdd(fs, env)), tn, stk);
 }
 
 /** Pushes the field specs of every `data` variant, each variant under its own field names (`xa-ref-hy-push-fields`). */
-export function xaRefHyPushVars(vs: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushVars(vs: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(vs) === null)) {
     return stk;
   } else if (pairp(head(vs))) {
@@ -2059,7 +2124,8 @@ export function xaRefHyPushVars(vs: unknown, env: unknown, tn: unknown, stk: unk
 }
 
 /** The list after the first `k` elements of `x`, or nil when `x` is shorter or dotted before that point. */
-export function xaRefTail(k: unknown, x: unknown): unknown {
+// local
+function xaRefTail(k: unknown, x: unknown): unknown {
   if (al_equal(k, 0n)) {
     return x;
   } else if (pairp(x)) {
@@ -2070,7 +2136,8 @@ export function xaRefTail(k: unknown, x: unknown): unknown {
 }
 
 /** Pushes the initializers of a `let` / `par-let` binding list under the outer scope. */
-export function xaRefHyPushInits(bs: unknown, env: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushInits(bs: unknown, env: unknown, stk: unknown): unknown {
   if ((pairp(bs) === null)) {
     return stk;
   } else if (pairp(head(bs))) {
@@ -2081,7 +2148,8 @@ export function xaRefHyPushInits(bs: unknown, env: unknown, stk: unknown): unkno
 }
 
 /** Pushes each `let*` initializer under the binders before it, then the body under all of them. */
-export function xaRefHyPushSeq(bs: unknown, env: unknown, body: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushSeq(bs: unknown, env: unknown, body: unknown, stk: unknown): unknown {
   if ((pairp(bs) === null)) {
     return xaAirLCwTselfSeqAll(body, env, stk);
   } else {
@@ -2090,7 +2158,8 @@ export function xaRefHyPushSeq(bs: unknown, env: unknown, body: unknown, stk: un
 }
 
 /** Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`. */
-export function xaRefHyPushPatSlots(slots: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushPatSlots(slots: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((slots === null)) {
     return stk;
   } else {
@@ -2100,7 +2169,8 @@ export function xaRefHyPushPatSlots(slots: unknown, env: unknown, tn: unknown, s
 }
 
 /** Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`. */
-export function xaRefHyPushPatCode(pat: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushPatCode(pat: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((xaMpatPslotsP(pat) === null)) {
     return stk;
   } else {
@@ -2112,7 +2182,8 @@ export function xaRefHyPushPatCode(pat: unknown, env: unknown, tn: unknown, stk:
  * Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
  * the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
  */
-export function xaRefHyPushCls(cls: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
+// local
+function xaRefHyPushCls(cls: unknown, env: unknown, tn: unknown, stk: unknown): unknown {
   if ((pairp(cls) === null)) {
     return stk;
   } else if ((pairp(head(cls)) === null)) {
@@ -2157,7 +2228,8 @@ export function xaRefRewrapOpt(base: unknown, depth: unknown): unknown {
  * unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
  * alias of the same spelling.
  */
-export function xaRefTypePredBase(rawt: unknown, to: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefTypePredBase(rawt: unknown, to: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
   if ((!(xaRefRecalTgt(rawt, xaSbGetVal(" ?recalias", rtab), tpset) === null))) {
     return xaRecRefinePred(rawt, to, rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab));
   } else if ((symbolp(rawt) && (!(rawt === null)))) {
@@ -2205,7 +2277,8 @@ export function xaRefTypePred(rawt: unknown, to: unknown, rtab: unknown, tnames:
  * Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
  * refinement slot; every other shape is kept verbatim for the existing parameter validation.
  */
-export function xaRefRwBinder(p: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefRwBinder(p: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
   if (((pairp(p) === null) ||
     (xaAsmProperListP(p) === null) ||
     (symbolp(head(p)) === null) ||
@@ -2230,7 +2303,8 @@ export function xaRefRwBinder(p: unknown, rtab: unknown, tnames: unknown, tpset:
 }
 
 /** Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim. */
-export function xaRefRwBinders(ps: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaRefRwBinders(ps: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else if ((pairp(ps) === null)) {
@@ -2310,7 +2384,8 @@ export function xaRefRetPredFormP(p0: unknown, tnames: unknown, tpset: unknown):
 }
 
 /** Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation. */
-export function xaRefRwRetSpec(rawret: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefRwRetSpec(rawret: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
   const r = xaRefTypePred(rawret, sym("result"), rtab, tnames, tpset, ctx);
   if ((r === null)) {
     return rawret;
@@ -2338,7 +2413,8 @@ export function xaRefRwValuesSlots(slots: unknown, idx: unknown, rtab: unknown, 
 }
 
 /** True when `rawret` is a multi-value `(values T0 ...)` return annotation. */
-export function xaRefValuesRetP(rawret: unknown): unknown {
+// local
+function xaRefValuesRetP(rawret: unknown): unknown {
   return (
     pairp(rawret)
       ? (
@@ -2359,7 +2435,8 @@ export function xaRefValuesRetP(rawret: unknown): unknown {
  * writes into refined containers with their element checks (`xa-ref-wr-body`). Its generic type parameters are never
  * aliases.
  */
-export function xaRefRwDef(f: unknown, rtab: unknown, tnames: unknown): unknown {
+// local
+function xaRefRwDef(f: unknown, rtab: unknown, tnames: unknown): unknown {
   const hdr = nth(1n, f);
   const tps = (pairp(hdr) ? nth(2n, xaParseFnHdr(hdr, "Function error")) : null);
   const tpset = xaStrListToAvl(tps, null);
@@ -2387,7 +2464,8 @@ export function xaRefRwDef(f: unknown, rtab: unknown, tnames: unknown): unknown 
  * Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
  * nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
  */
-export function xaRefPromoteFields(fs: unknown, tnames: unknown, tpset: unknown, acc: unknown): unknown {
+// local
+function xaRefPromoteFields(fs: unknown, tnames: unknown, tpset: unknown, acc: unknown): unknown {
   if ((fs === null)) {
     return reverse(acc);
   } else if ((!pairp(fs))) {
@@ -2412,7 +2490,8 @@ export function xaRefPromoteFields(fs: unknown, tnames: unknown, tpset: unknown,
  * `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
  * its refined fields are neither skipped nor left unchecked for hygiene.
  */
-export function xaRefRwStruct(f: unknown, rtab: unknown, tnames: unknown): unknown {
+// local
+function xaRefRwStruct(f: unknown, rtab: unknown, tnames: unknown): unknown {
   const hdr = nth(1n, f);
   const tpset = xaRefHdrTpset(hdr);
   const ctx = ("struct " + nth(0n, xaParseTypeHdr(hdr, "Struct error")));
@@ -2426,7 +2505,8 @@ export function xaRefRwStruct(f: unknown, rtab: unknown, tnames: unknown): unkno
  * True for the grouped field-list syntax, decided exactly as `xa-mac-struct-fields-in-with` unwraps it, with the
  * unit's declared type names standing in for the struct table: one field element that is not itself a field spec.
  */
-export function xaRefStructGroupedP(f: unknown, tnames: unknown, tpset: unknown): unknown {
+// local
+function xaRefStructGroupedP(f: unknown, tnames: unknown, tpset: unknown): unknown {
   const r2 = tail(tail(f));
   return (
     pairp(r2)
@@ -2462,7 +2542,8 @@ export function xaRefStructGroupedP(f: unknown, tnames: unknown, tpset: unknown)
  * `xa-mac-field-texpr-p-in` over the unit's declared type names: a type expression, a symbol-headed list, a
  * qualified name or a declared type name.
  */
-export function xaRefFieldTexprP(texpr: unknown, tnames: unknown, tpset: unknown): unknown {
+// local
+function xaRefFieldTexprP(texpr: unknown, tnames: unknown, tpset: unknown): unknown {
   if (al_truthy(xaIsTypeExprLoop([cons(texpr, null)], null, null, tpset, null, true))) {
     return true;
   } else if ((pairp(texpr) && al_truthy(xaAsmProperListP(texpr)) && symbolp(head(texpr)))) {
@@ -2476,7 +2557,8 @@ export function xaRefFieldTexprP(texpr: unknown, tnames: unknown, tpset: unknown
 }
 
 /** Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through. */
-export function xaRefRwVariant(v: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
+// local
+function xaRefRwVariant(v: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown): unknown {
   if ((pairp(v) === null)) {
     return v;
   } else {
@@ -2487,7 +2569,8 @@ export function xaRefRwVariant(v: unknown, rtab: unknown, tnames: unknown, tpset
 }
 
 /** Rewrites every variant of a `data` declaration. */
-export function xaRefRwVars(vs: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaRefRwVars(vs: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown, acc: unknown): unknown {
   if ((vs === null)) {
     return reverse(acc);
   } else if ((pairp(vs) === null)) {
@@ -2498,7 +2581,8 @@ export function xaRefRwVars(vs: unknown, rtab: unknown, tnames: unknown, tpset: 
 }
 
 /** Rewrites a `data` declaration's variant field specs so ADT constructors inherit their field invariants. */
-export function xaRefRwData(f: unknown, rtab: unknown, tnames: unknown): unknown {
+// local
+function xaRefRwData(f: unknown, rtab: unknown, tnames: unknown): unknown {
   const hdr = nth(1n, f);
   const tpset = xaRefHdrTpset(hdr);
   const ctx = ("data " + nth(0n, xaParseTypeHdr(hdr, "Data error")));
@@ -2510,7 +2594,8 @@ export function xaRefRwData(f: unknown, rtab: unknown, tnames: unknown): unknown
  * existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
  * keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
  */
-export function xaRefRwTypeForm(f: unknown, tnames: unknown): unknown {
+// local
+function xaRefRwTypeForm(f: unknown, tnames: unknown): unknown {
   if (((xaAsmProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
     return f;
   } else {
@@ -2532,7 +2617,8 @@ export function xaRefRwTypeForm(f: unknown, tnames: unknown): unknown {
  * Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
  * declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
  */
-export function xaRefLamGuard(nm: unknown, pred: unknown): unknown {
+// local
+function xaRefLamGuard(nm: unknown, pred: unknown): unknown {
   return [
     sym("if"),
     pred,
@@ -2546,7 +2632,8 @@ export function xaRefLamGuard(nm: unknown, pred: unknown): unknown {
  * returning `(params . guards)`. `tps` are the generic type parameters enclosing the lambda. The reserved element
  * binder of a generated element-check lambda is kept as is: its predicate is the lambda's whole body already.
  */
-export function xaRefLamParams(ps: unknown, rtab: unknown, tnames: unknown, tps: unknown, pacc: unknown, gacc: unknown): unknown {
+// local
+function xaRefLamParams(ps: unknown, rtab: unknown, tnames: unknown, tps: unknown, pacc: unknown, gacc: unknown): unknown {
   if ((ps === null)) {
     return cons(reverse(pacc), reverse(gacc));
   } else if ((pairp(ps) === null)) {
@@ -2568,7 +2655,8 @@ export function xaRefLamParams(ps: unknown, rtab: unknown, tnames: unknown, tps:
  * True for a plausible `lambda` parameter list: every entry is a bare symbol or a `(name T [pred])` spec. It
  * keeps a `case` clause keyed on the bare symbol `lambda` from being rewritten as a lambda form.
  */
-export function xaRefLamPlistP(ps: unknown): unknown {
+// local
+function xaRefLamPlistP(ps: unknown): unknown {
   if ((ps === null)) {
     return true;
   } else if ((pairp(ps) === null)) {
@@ -2616,7 +2704,8 @@ export function xaRefLamFormP(x: unknown): unknown {
  * Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
  * declared return type at run time.
  */
-export function xaRefLamRetGuard(body: unknown, pred: unknown): unknown {
+// local
+function xaRefLamRetGuard(body: unknown, pred: unknown): unknown {
   return [
     sym("let"),
     [[sym("__xa_lrr"), xaMacMkProgn(body)]],
@@ -2689,7 +2778,8 @@ export function xaRefRwLam(x: unknown, rtab: unknown, tnames: unknown, tps: unkn
  * Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
  * check under `--check-contracts` and erased to `nil` otherwise.
  */
-export function xaRefMkAssert(pred: unknown, who: unknown, nm: unknown): unknown {
+// local
+function xaRefMkAssert(pred: unknown, who: unknown, nm: unknown): unknown {
   return [
     sym("__xa_contract_assert"),
     pred,
@@ -2769,7 +2859,8 @@ export function xaRefFoldLetstar(rbnds: unknown, body: unknown, rtab: unknown, t
 }
 
 /** Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim. */
-export function xaRefRwLetForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
+// local
+function xaRefRwLetForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
   if (((xaAsmProperListP(node) === null) ||
     (xaListLen(node) < 3n) ||
     (pairp(nth(1n, node)) === null) ||
@@ -2788,7 +2879,8 @@ export function xaRefRwLetForm(node: unknown, hn: unknown, rtab: unknown, tnames
 }
 
 /** Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`. */
-export function xaRefRwBindVars(vars: unknown, who: unknown, rtab: unknown, tnames: unknown, tps: unknown, vacc: unknown, gacc: unknown): unknown {
+// local
+function xaRefRwBindVars(vars: unknown, who: unknown, rtab: unknown, tnames: unknown, tps: unknown, vacc: unknown, gacc: unknown): unknown {
   if ((pairp(vars) === null)) {
     return cons(reverse(vacc), reverse(gacc));
   } else {
@@ -2812,7 +2904,8 @@ export function xaRefRwBindVars(vars: unknown, who: unknown, rtab: unknown, tnam
 }
 
 /** Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim. */
-export function xaRefRwBindForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
+// local
+function xaRefRwBindForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
   if (((xaAsmProperListP(node) === null) ||
     (xaListLen(node) < 4n) ||
     (pairp(nth(1n, node)) === null) ||
@@ -2832,7 +2925,8 @@ export function xaRefRwBindForm(node: unknown, hn: unknown, rtab: unknown, tname
  * Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
  * still short-circuits to `else` and later initializers never see an unvalidated value.
  */
-export function xaRefRwSomeBnds(bnds: unknown, who: unknown, rtab: unknown, tnames: unknown, tps: unknown, bacc: unknown, chg: unknown): unknown {
+// local
+function xaRefRwSomeBnds(bnds: unknown, who: unknown, rtab: unknown, tnames: unknown, tps: unknown, bacc: unknown, chg: unknown): unknown {
   if ((pairp(bnds) === null)) {
     return cons(reverse(bacc), chg);
   } else {
@@ -2869,7 +2963,8 @@ export function xaRefRwSomeBnds(bnds: unknown, who: unknown, rtab: unknown, tnam
 }
 
 /** Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim. */
-export function xaRefRwSomeForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
+// local
+function xaRefRwSomeForm(node: unknown, hn: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
   if (((xaAsmProperListP(node) === null) ||
     (xaListLen(node) < 3n) ||
     (pairp(nth(1n, node)) === null) ||
@@ -2891,7 +2986,8 @@ export function xaRefRwSomeForm(node: unknown, hn: unknown, rtab: unknown, tname
  * after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
  * parameters in scope, which a binder's type names as the parameter, never as a refined alias.
  */
-export function xaRefLamFix(node: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
+// local
+function xaRefLamFix(node: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
   if (al_truthy(xaRefLamFormP(node))) {
     return xaRefRwLam(node, rtab, tnames, tps);
   } else if ((pairp(node) && symbolp(head(node)))) {
@@ -2920,7 +3016,8 @@ export function xaRefLamFix(node: unknown, rtab: unknown, tnames: unknown, tps: 
  * the tree (`xa-ref-lam-decl`), so `(lambda ((y E)) ...)` in `(def (id E) ...)` reads `E` as the parameter: reading it
  * as a refined alias `E` guarded a type variable with `even-p` in every build. No node of the tree opens any.
  */
-export function xaRefLamEval(x: unknown, rtab: unknown, tnames: unknown, tps: unknown, elem: unknown, kstk: unknown): unknown {
+// local
+function xaRefLamEval(x: unknown, rtab: unknown, tnames: unknown, tps: unknown, elem: unknown, kstk: unknown): unknown {
   if ((pairp(x) === null)) {
     return xaRefLamCont(x, rtab, tnames, kstk);
   } else if ((al_truthy(elem) && al_equal(xaRefLow2(head(x)), "quote"))) {
@@ -2939,7 +3036,8 @@ export function xaRefLamEval(x: unknown, rtab: unknown, tnames: unknown, tps: un
  * generic definition, `trait`, parameterized `impl` or generic `struct` / `data` opens its type parameters for
  * everything inside it (`xa-ref-scope-tps`), and the members of an `impl` / `trait` body are declarations in turn.
  */
-export function xaRefLamDecl(f: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
+// local
+function xaRefLamDecl(f: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
   if ((pairp(f) === null)) {
     return f;
   } else {
@@ -2953,7 +3051,8 @@ export function xaRefLamDecl(f: unknown, rtab: unknown, tnames: unknown, tps: un
 }
 
 /** `xa-ref-lam-decl` over every member of an `impl` / `trait` body, an improper tail kept verbatim. */
-export function xaRefLamDecls(ms: unknown, rtab: unknown, tnames: unknown, tps: unknown, acc: unknown): unknown {
+// local
+function xaRefLamDecls(ms: unknown, rtab: unknown, tnames: unknown, tps: unknown, acc: unknown): unknown {
   if (pairp(ms)) {
     return xaRefLamDecls(tail(ms), rtab, tnames, tps, cons(xaRefLamDecl(head(ms), rtab, tnames, tps), acc));
   } else {
@@ -2968,7 +3067,8 @@ export function xaRefLamDecls(ms: unknown, rtab: unknown, tnames: unknown, tps: 
  * depth only shallows it. `vl` marks the rest of a vector literal's element list, whose elements are each a template
  * but whose tail is never itself a hole or a nested form.
  */
-export function xaRefQqEval(x: unknown, qd: unknown, vl: unknown, rtab: unknown, tnames: unknown, tps: unknown, kstk: unknown): unknown {
+// local
+function xaRefQqEval(x: unknown, qd: unknown, vl: unknown, rtab: unknown, tnames: unknown, tps: unknown, kstk: unknown): unknown {
   if ((pairp(x) === null)) {
     return xaRefLamCont(x, rtab, tnames, kstk);
   } else if (((vl === null) && al_truthy(xaRefQqHoleP(x)))) {
@@ -2992,7 +3092,8 @@ export function xaRefQqEval(x: unknown, qd: unknown, vl: unknown, rtab: unknown,
  * carrying the type parameters in scope at its cell and whether it is an element; frame 2 walks a template cell's tail
  * and frame 3 joins a template cell untouched; frame 4 rewraps a hole or a nested backquote around its rebuilt operand.
  */
-export function xaRefLamCont(val: unknown, rtab: unknown, tnames: unknown, kstk: unknown): unknown {
+// local
+function xaRefLamCont(val: unknown, rtab: unknown, tnames: unknown, kstk: unknown): unknown {
   if ((kstk === null)) {
     return val;
   } else {
@@ -3018,7 +3119,8 @@ export function xaRefLamCont(val: unknown, rtab: unknown, tnames: unknown, kstk:
 }
 
 /** Rewrites refined `lambda` binders across every top-level form of the unit, each in declaration position. */
-export function xaRefRwLams(forms: unknown, rtab: unknown, tnames: unknown, acc: unknown): unknown {
+// local
+function xaRefRwLams(forms: unknown, rtab: unknown, tnames: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -3028,7 +3130,8 @@ export function xaRefRwLams(forms: unknown, rtab: unknown, tnames: unknown, acc:
 }
 
 /** True for the definition heads whose signature carries refinable parameters and return types. */
-export function xaRefDefHeadP(hn: unknown): unknown {
+// local
+function xaRefDefHeadP(hn: unknown): unknown {
   return xaStrIn(hn, "def", "def-", "defun", "defun-local");
 }
 
@@ -3075,7 +3178,8 @@ export function xaRefSpecMaybeP(ty: unknown): unknown {
  * `?`, `or`, a record field or a container element, or as the compound type heading a two-element `(T pred)` return,
  * `-> ((i64 q (> q 0)) (> result 0))`). Conservatively returns `t` if the node budget is exceeded.
  */
-export function xaRefTyRefinedLoop(stk: unknown, n: unknown): unknown {
+// local
+function xaRefTyRefinedLoop(stk: unknown, n: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((n > 4096n)) {
@@ -3100,7 +3204,8 @@ export function xaRefTyRefinedLoop(stk: unknown, n: unknown): unknown {
 }
 
 /** True when raw type `ty` may hold an inline refinement spec at any depth. */
-export function xaRefTyRefinedP(ty: unknown): unknown {
+// local
+function xaRefTyRefinedP(ty: unknown): unknown {
   return (pairp(ty) ? xaRefTyRefinedLoop([ty], 0n) : null);
 }
 
@@ -3108,7 +3213,8 @@ export function xaRefTyRefinedP(ty: unknown): unknown {
  * True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
  * without refined aliases still need the pass.
  */
-export function xaRefBindersRefinedP(ps: unknown): unknown {
+// local
+function xaRefBindersRefinedP(ps: unknown): unknown {
   if ((pairp(ps) === null)) {
     return null;
   } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && al_truthy(xaRefTyRefinedP(nth(1n, head(ps)))))) {
@@ -3147,7 +3253,8 @@ export function xaRefLamStripPreds(ps: unknown): unknown {
 }
 
 /** Worker of `xa-ref-lam-strip-preds`. */
-export function xaRefLamStripLoop(ps: unknown, acc: unknown): unknown {
+// local
+function xaRefLamStripLoop(ps: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else if ((pairp(ps) === null)) {
@@ -3163,7 +3270,8 @@ export function xaRefLamStripLoop(ps: unknown, acc: unknown): unknown {
 }
 
 /** True when any variant of a `data` form nests an inline refined field spec. */
-export function xaRefVarsRefinedP(vs: unknown): unknown {
+// local
+function xaRefVarsRefinedP(vs: unknown): unknown {
   if ((pairp(vs) === null)) {
     return null;
   } else if ((pairp(head(vs)) && al_truthy(xaRefBindersRefinedP(tail(head(vs)))))) {
@@ -3174,7 +3282,8 @@ export function xaRefVarsRefinedP(vs: unknown): unknown {
 }
 
 /** True when a definition's `->` return annotation nests an inline refinement spec (also on a record field). */
-export function xaRefRetRefinedP(rest: unknown): unknown {
+// local
+function xaRefRetRefinedP(rest: unknown): unknown {
   const sig = xaSplitDefunSig(rest);
   return (al_truthy(nth(0n, sig)) ? xaRefTyRefinedP(nth(1n, sig)) : null);
 }
@@ -3215,7 +3324,8 @@ export function xaRefNeedsTopP(forms: unknown): unknown {
 }
 
 /** True when a definition form carries an inline refinement on a parameter or on its `->` return. */
-export function xaRefDefRefinedP(f: unknown): unknown {
+// local
+function xaRefDefRefinedP(f: unknown): unknown {
   return (
     pairp(tail(f))
       ? (
@@ -3233,7 +3343,8 @@ export function xaRefDefRefinedP(f: unknown): unknown {
  * whose unit had no other refinement syntax failed "must return i64" on `-> (i64 r (> r 0))` in every compiled build
  * while alien-eval ran it.
  */
-export function xaRefMembersRefinedP(ms: unknown): unknown {
+// local
+function xaRefMembersRefinedP(ms: unknown): unknown {
   if ((pairp(ms) === null)) {
     return null;
   } else if ((pairp(head(ms)) &&
@@ -3251,7 +3362,8 @@ export function xaRefMembersRefinedP(ms: unknown): unknown {
 }
 
 /** True when string `s` contains an ASCII uppercase letter from index `i` onward. */
-export function xaRefHasUpperP(s: unknown, i: unknown, n: unknown): unknown {
+// local
+function xaRefHasUpperP(s: unknown, i: unknown, n: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else if (al_truthy((() => {
@@ -3268,7 +3380,8 @@ export function xaRefHasUpperP(s: unknown, i: unknown, n: unknown): unknown {
  * Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
  * 1 quote/quasiquote, 2 lambda, 3 let/let* /par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
  */
-export function xaRefLamHeadKind(c: unknown): unknown {
+// local
+function xaRefLamHeadKind(c: unknown): unknown {
   if (((c === null) || (!symbolp(c)))) {
     return 0n;
   } else if ((al_eq(c, sym("quote")) || al_eq(c, sym("quasiquote")))) {
@@ -3309,7 +3422,8 @@ export function xaRefLamHeadKind(c: unknown): unknown {
  * Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
  * as form heads.
  */
-export function xaRefLamPushSpine(xs: unknown, rem: unknown): unknown {
+// local
+function xaRefLamPushSpine(xs: unknown, rem: unknown): unknown {
   if ((xs === null)) {
     return rem;
   } else if ((!pairp(xs))) {
@@ -3330,7 +3444,8 @@ export function xaRefLamPushSpine(xs: unknown, rem: unknown): unknown {
  * quasiquote. Quoted data and vector literals are skipped and a `quasiquote` contributes only its holes' code
  * (`xa-ref-qq-code`); heads are classified without allocating (`xa-ref-lam-head-kind`).
  */
-export function xaRefLamRefinedP(stk: unknown): unknown {
+// local
+function xaRefLamRefinedP(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((pairp(head(stk)) === null)) {
@@ -3357,7 +3472,8 @@ export function xaRefLamRefinedP(stk: unknown): unknown {
  * desugaring reads: a `lambda` parameter or `->` return (over a parameter list `xa-ref-lam-form-p` accepts), or a
  * typed binder of a `let` / `let*` / `par-let` binding list or of a `bind` / `mv-let` variable list.
  */
-export function xaRefNodeRefinedP(x: unknown, hk: unknown): unknown {
+// local
+function xaRefNodeRefinedP(x: unknown, hk: unknown): unknown {
   if ((pairp(tail(x)) === null)) {
     return null;
   } else if ((hk === 2n)) {
@@ -3390,7 +3506,8 @@ export function xaRefNodeRefinedP(x: unknown, hk: unknown): unknown {
 }
 
 /** True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement. */
-export function xaRefBndsRefinedP(bs: unknown): unknown {
+// local
+function xaRefBndsRefinedP(bs: unknown): unknown {
   if ((pairp(bs) === null)) {
     return null;
   } else if ((al_truthy(xaRefTypedBndP(head(bs))) && al_truthy(xaRefTyRefinedP(nth(1n, head(head(bs))))))) {
@@ -3413,7 +3530,8 @@ export function xaRefNeedsP(forms: unknown): unknown {
 }
 
 /** Rewrites all top-level declarations of the unit under the resolved refinement table. */
-export function xaRefRwTop(forms: unknown, rtab: unknown, tnames: unknown, acc: unknown): unknown {
+// local
+function xaRefRwTop(forms: unknown, rtab: unknown, tnames: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -3474,7 +3592,8 @@ export function xaRefNamesAliasLoop(stk: unknown, rtab: unknown, skip: unknown):
  * Scans one resolved alias level by level, so each level's predicates are checked with that level's own
  * binder exempted; returns the offending alias name or nil.
  */
-export function xaRefSelfHitLvs(lvs: unknown, fset: unknown): unknown {
+// local
+function xaRefSelfHitLvs(lvs: unknown, fset: unknown): unknown {
   if ((lvs === null)) {
     return null;
   } else {
@@ -3510,7 +3629,8 @@ export function xaRefChkNoSelf(names: unknown, rtab: unknown, fset: unknown): un
 }
 
 /** True for a record alias declaration `(type Name (record ...))`, generic `(type (Name a) ...)` included. */
-export function xaRefRecAliasFormP(f: unknown): unknown {
+// local
+function xaRefRecAliasFormP(f: unknown): unknown {
   return (
     pairp(f)
       ? (
@@ -3531,7 +3651,8 @@ export function xaRefRecAliasFormP(f: unknown): unknown {
 }
 
 /** Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape. */
-export function xaRefTypeFormName(hdr: unknown): unknown {
+// local
+function xaRefTypeFormName(hdr: unknown): unknown {
   if ((symbolp(hdr) && (!(hdr === null)))) {
     return xaRefLow(hdr);
   } else if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)))) {
@@ -3556,7 +3677,8 @@ export function xaRefRecAliasSet(forms: unknown, extra: unknown): unknown {
 }
 
 /** The names of the record alias declarations among `forms` added to `acc`. */
-export function xaRefRecAliasSeed(forms: unknown, acc: unknown): unknown {
+// local
+function xaRefRecAliasSeed(forms: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return acc;
   } else if (al_truthy(xaRefRecAliasFormP(head(forms)))) {
@@ -3567,7 +3689,8 @@ export function xaRefRecAliasSeed(forms: unknown, acc: unknown): unknown {
 }
 
 /** Adds every alias whose symbol target is in `set` until a pass adds none (at most 64 passes, one per chain link). */
-export function xaRefRecAliasFix(forms: unknown, set_2: unknown, n: unknown): unknown {
+// local
+function xaRefRecAliasFix(forms: unknown, set_2: unknown, n: unknown): unknown {
   const r = xaRefRecAliasStep(forms, set_2, 0n);
   if ((al_equal(tail(r), 0n) || (n > 64n))) {
     return head(r);
@@ -3577,7 +3700,8 @@ export function xaRefRecAliasFix(forms: unknown, set_2: unknown, n: unknown): un
 }
 
 /** One pass of `xa-ref-rec-alias-fix` as `(set . added-count)`. */
-export function xaRefRecAliasStep(forms: unknown, set_2: unknown, added: unknown): unknown {
+// local
+function xaRefRecAliasStep(forms: unknown, set_2: unknown, added: unknown): unknown {
   if ((forms === null)) {
     return cons(set_2, added);
   } else {
@@ -3625,7 +3749,8 @@ export function xaRefChkRecCycles(forms: unknown, ratab: unknown, ctab: unknown,
  * container or parameterized record alias, each alias followed once (`seen`, at most 4096 steps). Predicates are code,
  * never followed (`xa-ref-chk-rec-self` bans a record alias there).
  */
-export function xaRefRecCycWalk(todo: unknown, start: unknown, seen: unknown, ratab: unknown, ctab: unknown, tnames: unknown, n: unknown): unknown {
+// local
+function xaRefRecCycWalk(todo: unknown, start: unknown, seen: unknown, ratab: unknown, ctab: unknown, tnames: unknown, n: unknown): unknown {
   if (((todo === null) || (n > 4096n))) {
     return null;
   } else {
@@ -3654,7 +3779,8 @@ export function xaRefRecCycWalk(todo: unknown, start: unknown, seen: unknown, ra
 }
 
 /** True when the plain alias chain from `nm` (`(type L2 L)`, at most 16 hops) passes through the alias `start`. */
-export function xaRefRecChainHitP(nm: unknown, start: unknown, ratab: unknown, n: unknown): unknown {
+// local
+function xaRefRecChainHitP(nm: unknown, start: unknown, ratab: unknown, n: unknown): unknown {
   const e = xaSbGetVal(nm, ratab);
   if (((n > 16n) || (e === null) || (symbolp(e) === null))) {
     return null;
@@ -3719,7 +3845,8 @@ export function xaRefRecSelfHit(ts: unknown, rset: unknown, tn: unknown, tps: un
  * parameterized impl, which a member's `(x a)` names as surely as its own generic header. Writes into refined
  * containers in the body get their element checks (`xa-ref-wr-body`).
  */
-export function xaRefRwMemberDef(f: unknown, rtab: unknown, tnames: unknown, ctps: unknown): unknown {
+// local
+function xaRefRwMemberDef(f: unknown, rtab: unknown, tnames: unknown, ctps: unknown): unknown {
   const hdr = nth(1n, f);
   const tps = (pairp(hdr) ? nth(2n, xaParseFnHdr(hdr, "Function error")) : null);
   const tpset = xaStrListToAvl(tps, ctps);
@@ -3795,7 +3922,8 @@ export function xaRefRwTrait(f: unknown, rtab: unknown, tnames: unknown, ctps: u
 }
 
 /** Rewrites each member of a trait body (`xa-ref-rw-trait`); a `:super <spec>` clause and any other entry stay verbatim. */
-export function xaRefRwTraitMs(ms: unknown, rtab: unknown, tnames: unknown, ctps: unknown, acc: unknown): unknown {
+// local
+function xaRefRwTraitMs(ms: unknown, rtab: unknown, tnames: unknown, ctps: unknown, acc: unknown): unknown {
   if ((pairp(ms) === null)) {
     return xaRevPrepend(acc, ms);
   } else if ((al_equal(xaRefLow2(head(ms)), ":super") && pairp(tail(ms)))) {
@@ -3817,7 +3945,8 @@ export function xaRefRwTraitMs(ms: unknown, rtab: unknown, tnames: unknown, ctps
  * One default `(def m ((x T) ...) -> R [!cap] body ...)` of a trait with its refinements lowered into leading contract
  * clauses, which the trait parser reads as the method's own contracts (`xa-ref-rw-trait`).
  */
-export function xaRefRwTraitDef(f: unknown, rtab: unknown, tnames: unknown, ctps: unknown): unknown {
+// local
+function xaRefRwTraitDef(f: unknown, rtab: unknown, tnames: unknown, ctps: unknown): unknown {
   const hdr = nth(1n, f);
   const tps = (pairp(hdr) ? nth(2n, xaParseFnHdr(hdr, "Function error")) : null);
   const tpset = xaStrListToAvl(tps, ctps);
@@ -3859,7 +3988,8 @@ export function xaRefRwTraitSig(m: unknown, rtab: unknown, tnames: unknown, ctps
  * The parameters of a trait method with every refined two-element `(x T)` entry at its base type, consed onto one
  * `(requires pred)` clause per refined entry in order; any other entry stays verbatim for the trait parser.
  */
-export function xaRefTraitParams(ps: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown, pacc: unknown, racc: unknown): unknown {
+// local
+function xaRefTraitParams(ps: unknown, rtab: unknown, tnames: unknown, tpset: unknown, ctx: unknown, pacc: unknown, racc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return cons(xaRevPrepend(pacc, ps), reverse(racc));
   } else {
@@ -3919,7 +4049,8 @@ export function xaRefRefinedNames(forms: unknown): unknown {
 }
 
 /** Worker of `xa-ref-refined-names` with the unit's declared type names resolved once. */
-export function xaRefRefinedNamesLoop(forms: unknown, tnames: unknown, acc: unknown): unknown {
+// local
+function xaRefRefinedNamesLoop(forms: unknown, tnames: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -3960,7 +4091,8 @@ export function xaRefLowerLams(names: unknown, src: unknown, tnames: unknown, ac
 }
 
 /** `xa-ref-lower-lams` over the `(binder . predicates)` levels of one resolved alias. */
-export function xaRefLowerLvs(lvs: unknown, tnames: unknown, acc: unknown): unknown {
+// local
+function xaRefLowerLvs(lvs: unknown, tnames: unknown, acc: unknown): unknown {
   if ((lvs === null)) {
     return reverse(acc);
   } else {
@@ -4006,7 +4138,8 @@ export function xaRefLowerRec(typ: unknown, rtab: unknown, tnames: unknown, tps:
  * type arguments are lowered in turn, so a spec inside `(:v (vec (i64 p (let (((z Even) p)) t))))` is lowered too
  * (left as written, a `let` or `lambda` binder typed with such a record alias waived `Even`).
  */
-export function xaRefLowerRecCore(typ: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
+// local
+function xaRefLowerRecCore(typ: unknown, rtab: unknown, tnames: unknown, tps: unknown): unknown {
   if (al_truthy(xaRecTypeP(typ))) {
     return cons(head(typ), xaRefLowerRecItems(tail(typ), rtab, tnames, tps, null));
   } else if ((!(xaRefCtrParts(typ, tnames) === null))) {
@@ -4019,7 +4152,8 @@ export function xaRefLowerRecCore(typ: unknown, rtab: unknown, tnames: unknown, 
 }
 
 /** `xa-ref-lower-rec` over each type argument of a container annotation (a length index is kept as it is). */
-export function xaRefLowerRecList(xs: unknown, rtab: unknown, tnames: unknown, tps: unknown, acc: unknown): unknown {
+// local
+function xaRefLowerRecList(xs: unknown, rtab: unknown, tnames: unknown, tps: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return xaRevPrepend(acc, xs);
   } else {
@@ -4028,7 +4162,8 @@ export function xaRefLowerRecList(xs: unknown, rtab: unknown, tnames: unknown, t
 }
 
 /** Lowers the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row. */
-export function xaRefLowerRecItems(items: unknown, rtab: unknown, tnames: unknown, tps: unknown, acc: unknown): unknown {
+// local
+function xaRefLowerRecItems(items: unknown, rtab: unknown, tnames: unknown, tps: unknown, acc: unknown): unknown {
   if ((pairp(items) === null)) {
     return xaRevPrepend(acc, items);
   } else if (al_truthy(xaRecSymIsP(head(items), "&open"))) {
@@ -4087,7 +4222,8 @@ export function xaRefChkExported(forms: unknown, names: unknown, rtab: unknown, 
 }
 
 /** Worker of `xa-ref-chk-exported` over the unit's alias names; a top-level or private alias is exempt. */
-export function xaRefChkExportedLoop(names: unknown, rtab: unknown, pm: unknown): unknown {
+// local
+function xaRefChkExportedLoop(names: unknown, rtab: unknown, pm: unknown): unknown {
   if ((names === null)) {
     return true;
   } else {
@@ -4107,7 +4243,8 @@ export function xaRefChkExportedLoop(names: unknown, rtab: unknown, pm: unknown)
 }
 
 /** Raises the diagnostic for exported alias `nm` reaching the private `(name . module)` symbol `hit`. */
-export function xaRefExportedErr(nm: unknown, hit: unknown): unknown {
+// local
+function xaRefExportedErr(nm: unknown, hit: unknown): unknown {
   const pn = head(hit);
   const psl = xaModLastSlash(pn, 0n, -1n);
   const mem = ((psl < 0n) ? pn : al_sub(pn, (psl + 1n), al_len(pn)));
@@ -4121,7 +4258,8 @@ export function xaRefExportedErr(nm: unknown, hit: unknown): unknown {
  * exported" in every single-unit build while `--xao-cache` and alien-eval called the private helper from outside the
  * module, and an exported `(type Evens (vec PrivEven))` or `(:v (vec PrivEven))` field went unaudited.
  */
-export function xaRefChkExportedRecs(forms: unknown, rtab: unknown, tn: unknown, pm: unknown): unknown {
+// local
+function xaRefChkExportedRecs(forms: unknown, rtab: unknown, tn: unknown, pm: unknown): unknown {
   if ((forms === null)) {
     return true;
   } else if ((al_truthy(xaRefRecAliasFormP(head(forms))) || al_truthy(xaRefCtrAliasFormP(head(forms), rtab)))) {
@@ -4143,7 +4281,8 @@ export function xaRefChkExportedRecs(forms: unknown, rtab: unknown, tn: unknown,
 }
 
 /** True for a `(type Name T)` declaration of a container alias the table of `rtab` keeps (`xa-ref-collect-ctr-aliases`). */
-export function xaRefCtrAliasFormP(f: unknown, rtab: unknown): unknown {
+// local
+function xaRefCtrAliasFormP(f: unknown, rtab: unknown): unknown {
   return (
     pairp(f)
       ? (
@@ -4209,7 +4348,8 @@ export function xaRefRecReach(todo: unknown, seen: unknown, rtab: unknown, tn: u
 }
 
 /** First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil. */
-export function xaRefPrivHit(stk: unknown, pm: unknown): unknown {
+// local
+function xaRefPrivHit(stk: unknown, pm: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -4309,7 +4449,8 @@ export function xaRefVecsetSeal(hn: unknown, name: unknown): unknown {
 }
 
 /** Declared struct or ADT name of one closed-union member, or nil when the member names no declared type. */
-export function xaRefUnionMemNm(m: unknown, st0: unknown): unknown {
+// local
+function xaRefUnionMemNm(m: unknown, st0: unknown): unknown {
   const nm = ((stringp(m) && al_truthy(xaRefPrefixP(m, "struct:"))) ? al_sub(m, 7n, al_len(m)) : ((pairp(m) && al_equal(head(m), "g") && stringp(nth(1n, m))) ? nth(1n, m) : null));
   if (((nm === null) || (xaSbGetVal((" ?typmeta:" + nm), st0) === null))) {
     return null;
@@ -4319,7 +4460,8 @@ export function xaRefUnionMemNm(m: unknown, st0: unknown): unknown {
 }
 
 /** Node budget of the write-seal type walk, so a pathological type code can never make the seal loop. */
-export function xaRefSealLim(): unknown {
+// local
+function xaRefSealLim(): unknown {
   return 4096n;
 }
 
@@ -4328,7 +4470,8 @@ export function xaRefSealLim(): unknown {
  * sides of the two-sided join `("u" t1 t2)` that `pfold` and friends build, and the inner type of a
  * nullable `("?" t)`. Nil for every other type code, which the struct and ADT paths own.
  */
-export function xaRefUnionParts(t0: unknown): unknown {
+// local
+function xaRefUnionParts(t0: unknown): unknown {
   if ((pairp(t0) === null)) {
     return null;
   } else if ((al_equal(head(t0), "or") && pairp(tail(t0)) && pairp(nth(1n, t0)))) {
@@ -4347,7 +4490,8 @@ export function xaRefUnionParts(t0: unknown): unknown {
  * `("or" ...)`, `("u" t1 t2)` and `("?" ...)` as it goes. A worklist rather than recursion, so a union
  * nested inside a union (a `pfold` accumulator joined with an optional, say) is opened to the same depth.
  */
-export function xaRefVecsetSealStk(stk: unknown, hn: unknown, st0: unknown, n: unknown): unknown {
+// local
+function xaRefVecsetSealStk(stk: unknown, hn: unknown, st0: unknown, n: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else if ((n > xaRefSealLim())) {
@@ -4372,7 +4516,8 @@ export function xaRefVecsetOrSeal(hn: unknown, t0: unknown, st0: unknown): unkno
  * Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
  * instantiation bound to it, or the token unchanged when the alias does not parameterize it.
  */
-export function xaTaSubEffTok(x: unknown, submap: unknown): unknown {
+// local
+function xaTaSubEffTok(x: unknown, submap: unknown): unknown {
   if ((symbolp(x) === null)) {
     return x;
   } else {
@@ -4389,7 +4534,8 @@ export function xaTaSubEffTok(x: unknown, submap: unknown): unknown {
  * Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
  * argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
  */
-export function xaTaSubEffList(xs: unknown, submap: unknown, acc: unknown): unknown {
+// local
+function xaTaSubEffList(xs: unknown, submap: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return reverse(acc);
   } else {
@@ -4437,7 +4583,8 @@ export function xaTaSubEff(eff: unknown, submap: unknown): unknown {
  * marker. The worklist holds element forms only, so a list tail such as the `(quasiquote ...)` of
  * `(list quasiquote (let ...))` is never read as a form and skipped with the marker inside it.
  */
-export function xaRefHasAssertP(stk: unknown): unknown {
+// local
+function xaRefHasAssertP(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((pairp(head(stk)) === null)) {
@@ -4465,7 +4612,8 @@ export function xaRefHasAssertP(stk: unknown): unknown {
  * every `__xa_contract_check` write-check marker through `xa-ref-lower-check`. `elem` marks an element form: only one
  * is a quoted datum or a marker, never a list tail.
  */
-export function xaRefLowerAssertEv(x: unknown, checkP: unknown, elem: unknown, kstk: unknown): unknown {
+// local
+function xaRefLowerAssertEv(x: unknown, checkP: unknown, elem: unknown, kstk: unknown): unknown {
   if ((pairp(x) === null)) {
     return xaRefLowerAssertCont(x, checkP, kstk);
   } else if ((al_truthy(elem) &&
@@ -4481,7 +4629,8 @@ export function xaRefLowerAssertEv(x: unknown, checkP: unknown, elem: unknown, k
  * Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` and
  * `__xa_contract_check` element nodes.
  */
-export function xaRefLowerAssertCont(val: unknown, checkP: unknown, kstk: unknown): unknown {
+// local
+function xaRefLowerAssertCont(val: unknown, checkP: unknown, kstk: unknown): unknown {
   if ((kstk === null)) {
     return val;
   } else {
@@ -4513,7 +4662,8 @@ export function xaRefLowerAssertCont(val: unknown, checkP: unknown, kstk: unknow
  * Lowers one `(__xa_contract_check expr var pred msg)` write-check marker: under `--check-contracts` the value is
  * bound once to `var` and returned only when `pred` holds, otherwise the marker erases to `expr` itself.
  */
-export function xaRefLowerCheck(node: unknown, checkP: unknown): unknown {
+// local
+function xaRefLowerCheck(node: unknown, checkP: unknown): unknown {
   if (al_truthy(checkP)) {
     return [
       sym("let"),

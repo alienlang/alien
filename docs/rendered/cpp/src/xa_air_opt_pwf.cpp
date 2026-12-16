@@ -681,6 +681,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
 /// and any other list form included, so a count is never low).
+// local
 [[nodiscard]] AlVal xa_air_pwf_use_stk(auto stk, auto m) {
   if (al_is_null(stk)) {
     return m;
@@ -697,6 +698,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Use counts of the instructions `i..n-1` of one block into map `m`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_use_insts(auto insts, auto i, auto n, auto m) {
   if (i >= n) {
     return m;
@@ -756,6 +758,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Defining instruction of the SSA name in operand `op` when its opcode is `want`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_pwf_def_of(auto op, auto want, auto defs) {
   const auto n = xa_air_pwf_var(op);
   const auto d = al_if(al_is_null(n), [&]() { return nullptr; }, [&]() { return al_get(defs, n); });
@@ -789,6 +792,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Regular `jump`/`br` edges of block `b` as `(target-index arm args)` (arm 0 = jump, 1/2 = br true/false), or nil.
+// local
 [[nodiscard]] AlVal xa_air_pwf_edges(auto term, [[maybe_unused]] auto b, auto blkidx) {
   const auto top = al_if(al_is_null(term), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(term)); });
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -825,6 +829,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Add the regular in-edges of block `b` (`edges`) to predecessor map `pm` (target -> list of `(pred arm args)`).
+// local
 [[nodiscard]] AlVal xa_air_pwf_add_preds(auto edges, auto b, auto pm) {
   if (al_is_null(edges)) {
     return pm;
@@ -843,6 +848,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
 /// operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
 /// scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+// local
 [[nodiscard]] AlVal xa_air_pwf_sw_edges(auto term, auto blkidx) {
   if ((!al_is_null(term)) &&
     al_equal(al_str(xa_air_term_op(term)), "switch") &&
@@ -854,6 +860,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges).
+// local
 [[nodiscard]] AlVal xa_air_pwf_sw_ops(auto ops, auto k, auto blkidx, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -889,6 +896,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some in-edge of `es` is a switch edge (arm 3 or more).
+// local
 [[nodiscard]] AlVal xa_air_pwf_sw_in_p(auto es) {
   if (al_is_null(es)) {
     return nullptr;
@@ -900,6 +908,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every in-edge of `es` is a switch edge from block `s`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_one_sw_p(auto es, auto s) {
   if (al_is_null(es)) {
     return true;
@@ -913,6 +922,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
 /// in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
 /// every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+// local
 [[nodiscard]] AlVal xa_air_pwf_sw_irr(auto ks, auto pm, auto blocks, auto irr) {
   if (al_is_null(ks)) {
     return irr;
@@ -965,6 +975,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Irregular targets named by the instruction operands `i..n-1` of one block.
+// local
 [[nodiscard]] AlVal xa_air_pwf_irr_insts(auto insts, auto i, auto n, auto blkidx, auto irr) {
   if (i >= n) {
     return irr;
@@ -991,6 +1002,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Condition SSA name of block `blk`'s `br` when its true arm and its false arm (to block `fname`) carry no
 /// arguments, else nil.
+// local
 [[nodiscard]] AlVal xa_air_pwf_br_cond(auto blk, auto fname) {
   const auto term = xa_air_blk_term(blk);
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -1009,6 +1021,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when block `blk` ends in the update's `sandbox != 2` check: `br (l.ne (l.tc.load sandbox) 2) _ FAIL`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_sb_check_p(auto blk, auto fname, auto defs) {
   const auto c = xa_air_pwf_br_cond(blk, fname);
   const auto ne = al_if(al_is_null(c), [&]() { return nullptr; }, [&]() { return xa_air_pwf_def_of(al_list(al_sym("var"), c), "l.ne", defs); });
@@ -1031,6 +1044,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when block `blk` is one of the two subtag guards on `v` of `xa-air-h2l-emit-subtag-guard`, branching to FAIL
 /// otherwise: `which` 'tag is `((l.val.bits v) & 7) == 5`, 'sub is `((l.load i64 v -5) & 248) == want`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_guard_p(auto blk, auto fname, auto v, auto which, auto want, auto defs) {
   const auto c = xa_air_pwf_br_cond(blk, fname);
   const auto eq_ins = al_if(al_is_null(c), [&]() { return nullptr; }, [&]() { return xa_air_pwf_def_of(al_list(al_sym("var"), c), "l.eq", defs); });
@@ -1080,6 +1094,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Container kind of the update whose cold block `blk` calls an inline FBIP routine on `v`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_pwf_fail_kind(auto insts, auto i, auto n, auto v) {
   if (i >= n) {
     return nullptr;
@@ -1098,6 +1113,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
+// local
 [[nodiscard]] AlVal xa_air_pwf_skip_op_p(auto ins) {
   const auto op = xa_air_pwf_op(ins);
   return (al_equal(op, "l.val.bits") ||
@@ -1113,6 +1129,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when every instruction `i..n-1` of a skipped block is a pure guard computation whose value is used only
 /// inside the skipped blocks (`uses` counts the whole function, `lu` the skipped blocks).
+// local
 [[nodiscard]] AlVal xa_air_pwf_skip_insts_ok_p(auto insts, auto i, auto n, auto uses, auto lu) {
   if (i >= n) {
     return true;
@@ -1155,6 +1172,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every block of `bs` passes `xa-air-pwf-skip-insts-ok-p`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_skip_ok_p(auto blocks, auto bs, auto uses, auto lu) {
   if (al_is_null(bs)) {
     return true;
@@ -1171,6 +1189,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Walk back from the probe block W through its subtag guards on `v` (when present) to the block H whose `br` checks
 /// `sandbox != 2`: every hop is a sole in-edge on a guard's true arm and every false arm reaches FAIL. Returns the
 /// site `(h w p f v kind guards)` when the skipped blocks are clean, else nil.
+// local
 [[nodiscard]] AlVal xa_air_pwf_site_h(auto blocks, auto w, auto p, auto f, auto v, auto kind, auto preds, auto defs, auto uses) {
   const auto fname = xa_air_blk_name(al_vec_ref(blocks, f));
   const auto e1 = xa_air_pwf_sole_pred(preds, w);
@@ -1374,6 +1393,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
 /// call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
 /// arena depth, GC state, or any object header/address).
+// local
 [[nodiscard]] AlVal xa_air_pwf_safe_inst_ro_p(auto ins, auto ro_fns) {
   const auto op = xa_air_pwf_op(ins);
   if (al_equal(op, "call") && (!al_is_null(ro_fns))) {
@@ -1394,6 +1414,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 /// ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
+// local
 [[nodiscard]] AlVal xa_air_pwf_xfer(auto insts, auto i, auto n, auto st, auto ro_fns) {
   if (i >= n) {
     return st;
@@ -1421,6 +1442,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Proofs on the in-edge `(pred arm args)`: the predecessor's exit proofs, plus the site container proven of its kind
 /// on the in-place (true) arm of a site's probe block.
+// local
 [[nodiscard]] AlVal xa_air_pwf_edge_st(auto e, auto exits, auto wsite) {
   const auto p = al_nth(int64_t{0}, e);
   const auto st = al_get(exits, p);
@@ -1435,6 +1457,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Edge states of the in-edges `es`, in order.
+// local
 [[nodiscard]] AlVal xa_air_pwf_edge_sts(auto es, auto exits, auto wsite, auto acc) {
   if (al_is_null(es)) {
     return al_reverse(acc);
@@ -1449,6 +1472,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every edge state of `sts` maps key `k` to proof `pv`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_all_same_p(auto sts, auto k, auto pv) {
   if (al_is_null(sts)) {
     return true;
@@ -1460,6 +1484,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_meet_keys(auto ks, auto st0, auto sts, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -1476,6 +1501,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Proof on in-edge `e` (edge state `st`) of the join value `j`: argument `j` of the edge for a parameter index (only
 /// `var` arguments carry one), the value itself for an SSA name that flows into the join unchanged.
+// local
 [[nodiscard]] AlVal xa_air_pwf_arg_proof(auto e, auto j, auto st) {
   if (al_is_str(j)) {
     return al_get(st, j);
@@ -1491,6 +1517,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Mode of a join value (`xa-air-pwf-arg-proof`) from its per-edge proofs: `(yes kind)` when proven of one kind on every edge,
 /// `(flag kind)` when proven or flagged of one kind on some edges, else nil.
+// local
 [[nodiscard]] AlVal xa_air_pwf_param_mode(auto es, auto sts, auto j, auto kind, auto all_yes, auto any) {
   if (al_is_null(es)) {
     if (al_truthy(any) && al_truthy(all_yes)) {
@@ -1521,6 +1548,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Edge arguments `((edge-key . operand) ...)` of a new flag for join value `j` of kind `kind`: 1 when the edge proves
 /// the container, the incoming flag when it flags it, else 0.
+// local
 [[nodiscard]] AlVal xa_air_pwf_flag_args(auto es, auto sts, auto j, auto kind, auto acc) {
   if (al_is_null(es)) {
     return acc;
@@ -1547,6 +1575,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Edge key of arm `arm` (0 jump, 1/2 br true/false) of block `p`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_ekey(auto p, auto arm) {
   return al_cat(al_str(p), al_cat(":", al_str(arm)));
 }
@@ -1566,6 +1595,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Mode `mode` of a join value at a cycle header (`hdr`), where every proof becomes a flag: `(yes kind)` turns into
 /// `(flag kind)`, so xa-air-pwf-uncarry-fn can always revoke it.
+// local
 [[nodiscard]] AlVal xa_air_pwf_hdr_mode(auto mode, auto hdr) {
   if (al_truthy(hdr) && al_is_pair(mode) && al_eq(al_head(mode), al_sym("yes"))) {
     return al_list(al_sym("flag"), al_nth(int64_t{1}, mode));
@@ -1576,6 +1606,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
 /// A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+// local
 [[nodiscard]] AlVal xa_air_pwf_join_params(auto b, auto params, auto j, auto es, auto sts, auto st, auto fl, auto hdr) {
   if (al_is_null(params)) {
     return al_cons(st, fl);
@@ -1622,6 +1653,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
 /// memoized by block and join value, so both walks name the flag of one join alike.
+// local
 [[nodiscard]] AlVal xa_air_pwf_new_flag(auto b, auto j, auto mode, auto es, auto sts, auto fl) {
   const auto key = al_cat(al_str(b), al_if(al_is_str(j), [&]() { return al_cat(" v", j); }, [&]() { return al_cat(" p", al_str(j)); }));
   const auto old = al_get(al_nth(int64_t{4}, fl), key);
@@ -1645,6 +1677,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges (any proof at a
 /// cycle header `hdr`), added to `st`: a value proven or flagged with one kind on some edges gets a fresh flag.
 /// Returns `(st . fl)`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_join_vals(auto b, auto ks, auto es, auto sts, auto st, auto fl, auto hdr) {
   if (al_is_null(ks)) {
     return al_cons(st, fl);
@@ -1671,6 +1704,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+// local
 [[nodiscard]] AlVal xa_air_pwf_cand_keys(auto sts, auto base, auto acc) {
   if (al_is_null(sts)) {
     return acc;
@@ -1689,6 +1723,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
 /// a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
 /// a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
+// local
 [[nodiscard]] AlVal xa_air_pwf_join(auto b, auto params, auto es, auto exits, auto wsite, auto fl, auto hdr) {
   const auto sts = xa_air_pwf_edge_sts(es, exits, wsite, nullptr);
   const auto st0 = al_head(sts);
@@ -1708,6 +1743,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
 /// `acc`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_outer_keys(auto ks, auto b, auto dom, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -1727,6 +1763,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map from every SSA name of the blocks `b..nb-1` (block parameters and instruction destinations) to its block.
+// local
 [[nodiscard]] AlVal xa_air_pwf_def_blks(auto blocks, auto b, auto nb, auto m) {
   if (b >= nb) {
     return m;
@@ -1747,6 +1784,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map `m` with the destination of each instruction of `insts` (from index `i`) mapped to block `b`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_def_insts(auto insts, auto i, auto b, auto m) {
   if (i >= xa_air_v_ninsts(insts)) {
     return m;
@@ -1762,6 +1800,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map from block index to the list of its predecessor blocks, from the in-edge map `preds` over the blocks `ks`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_pred_blks(auto ks, auto preds, auto m) {
   if (al_is_null(ks)) {
     return m;
@@ -1775,6 +1814,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dominance data of the second walk: `(def-blocks . idom)` over the reverse post-order `rr` (`(rpo . ranks)`).
+// local
 [[nodiscard]] AlVal xa_air_pwf_dom_info(auto rr, auto blocks, auto nb, auto preds) {
   return al_cons(xa_air_pwf_def_blks(blocks, int64_t{0}, nb, AlMap{}), xa_air_v_compute_idom_loop(
     al_head(rr),
@@ -1786,6 +1826,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when some in-edge of `es` comes from a block that is unreachable or not strictly earlier in reverse
 /// post-order than the block of rank `rb` (a retreating edge into a cycle header).
+// local
 [[nodiscard]] AlVal xa_air_pwf_retreat_p(auto es, auto rb, auto rn) {
   if (al_is_null(es)) {
     return nullptr;
@@ -1800,6 +1841,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some in-edge of `es` comes from a block with no reverse post-order rank (unreachable from the entry).
+// local
 [[nodiscard]] AlVal xa_air_pwf_unreach_p(auto es, auto rn) {
   if (al_is_null(es)) {
     return nullptr;
@@ -1812,6 +1854,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and blocks
 /// with an unreachable predecessor (cycle headers only in the first walk, see xa-air-pwf-walk).
+// local
 [[nodiscard]] AlVal xa_air_pwf_barrier_p(auto b, auto blk, auto es, auto irr, auto rn) {
   return al_or(
     (b == int64_t{0}),
@@ -1874,6 +1917,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
 /// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
 /// while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
+// local
 [[nodiscard]] AlVal xa_air_pwf_carry_ok_p(auto blk, auto b, auto es, auto blocks, auto ev) {
   const auto ps = xa_air_blk_params(blk);
   const auto np = xa_list_len(ps);
@@ -1895,6 +1939,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_latches(auto es, auto rb, auto rn, auto acc) {
   if (al_is_null(es)) {
     return acc;
@@ -1910,6 +1955,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_succ_map(auto ks, auto preds, auto m) {
   if (al_is_null(ks)) {
     return m;
@@ -1923,6 +1969,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_succ_add(auto es, auto tg, auto m) {
   if (al_is_null(es)) {
     return m;
@@ -1938,6 +1985,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
 /// block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+// local
 [[nodiscard]] AlVal xa_air_pwf_avoid_p(auto wl, auto b, auto hs, auto ls, auto succ, auto seen) {
   if (al_is_null(wl)) {
     return nullptr;
@@ -1963,6 +2011,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`).
+// local
 [[nodiscard]] AlVal xa_air_pwf_disp_in_p(auto es, auto blocks) {
   if (al_is_null(es)) {
     return nullptr;
@@ -1979,6 +2028,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
 /// the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
 /// checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+// local
 [[nodiscard]] AlVal xa_air_pwf_versioned_p(auto blk, auto es, auto blocks) {
   return al_or(
     xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "lv-wfh"),
@@ -1991,6 +2041,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
 /// runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
 /// added to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_every_hdrs(auto rpo, auto blocks, auto preds, auto rn, auto hs, auto succ, auto acc) {
   if (al_is_null(rpo)) {
     return acc;
@@ -2035,6 +2086,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 /// exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 /// a seeded state).
+// local
 [[nodiscard]] AlVal xa_air_pwf_walk(auto rpo, auto blocks, auto preds, auto irr, auto rn, auto wsite, auto exits, auto fl, auto pass2, auto hdrs, auto ev, auto ro_fns) {
   if (al_is_null(rpo)) {
     return al_list(exits, fl, hdrs);
@@ -2086,6 +2138,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 /// check block H: proof t (H's checks are redundant) or the flag that proves it.
+// local
 [[nodiscard]] AlVal xa_air_pwf_decide(auto sites, auto exits, auto acc) {
   if (al_is_null(sites)) {
     return acc;
@@ -2102,6 +2155,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map from probe block index to its site.
+// local
 [[nodiscard]] AlVal xa_air_pwf_wsite(auto sites, auto m) {
   if (al_is_null(sites)) {
     return m;
@@ -2114,6 +2168,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Flag names the decisions test, consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_dec_flags(auto decs, auto acc) {
   if (al_is_null(decs)) {
     return acc;
@@ -2125,6 +2180,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Incoming flags forwarded by the edge arguments `args`, consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_arg_flags(auto args, auto acc) {
   if (al_is_null(args)) {
     return acc;
@@ -2138,6 +2194,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Close the flags of `work` over the incoming flags their edge arguments forward: map name -> t.
+// local
 [[nodiscard]] AlVal xa_air_pwf_need(auto work, auto fm, auto need) {
   if (al_is_null(work)) {
     return need;
@@ -2153,6 +2210,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Needed flag records grouped by their join block: map block -> records (one fixed order for params and arguments).
+// local
 [[nodiscard]] AlVal xa_air_pwf_bflags(auto recs, auto need, auto m) {
   if (al_is_null(recs)) {
     return m;
@@ -2170,6 +2228,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Flag arguments of the records `recs` on the edge `key` (0 when the edge was not recorded).
+// local
 [[nodiscard]] AlVal xa_air_pwf_rec_args(auto recs, auto key, auto acc) {
   if (al_is_null(recs)) {
     return al_reverse(acc);
@@ -2184,6 +2243,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block reference `ref` (arm `arm` of block `p`) with the flag arguments of its target appended.
+// local
 [[nodiscard]] AlVal xa_air_pwf_ref_args(auto ref, auto p, auto arm, auto blkidx, auto bflags) {
   const auto tg = al_get(blkidx, xa_air_v_op_arg1(ref));
   const auto recs = al_if(al_is_null(tg), [&]() { return nullptr; }, [&]() { return al_get(bflags, tg); });
@@ -2204,6 +2264,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. A cycle
 /// header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
 /// xa-air-pwf-uncarry-fn.
+// local
 [[nodiscard]] AlVal xa_air_pwf_rw_block(auto blk, auto p, auto blkidx, auto bflags, auto hdrs) {
   const auto term = xa_air_blk_term(blk);
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -2250,6 +2311,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block attributes `attrs` with a `pwfc-<flag>` entry for each flag record of `recs`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_carry_attrs(auto recs, auto attrs) {
   if (al_is_null(recs)) {
     return attrs;
@@ -2262,6 +2324,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// i64 flag parameters of the records `recs`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_flag_params(auto recs, auto acc) {
   if (al_is_null(recs)) {
     return al_reverse(acc);
@@ -2274,6 +2337,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite the blocks `b..nb-1` (`xa-air-pwf-rw-block`) into a list.
+// local
 [[nodiscard]] AlVal xa_air_pwf_rw_blocks(auto blocks, auto b, auto nb, auto blkidx, auto bflags, auto hdrs, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -2329,6 +2393,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
 /// AIR-L `"cold"` queries in `loop_slp` untouched).
+// local
 [[nodiscard]] AlVal xa_air_pwf_mark_cold(auto blk) {
   const auto at = xa_air_blk_attrs(blk);
   if (al_truthy(xa_air_v_has_attr_p(at, "pwf-cold"))) {
@@ -2364,6 +2429,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
 /// index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
 /// check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_rw_site(auto dec, auto bv, auto uses, auto fl, auto nid) {
   const auto s = al_head(dec);
   const auto h = al_nth(int64_t{0}, s);
@@ -2476,6 +2542,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 /// paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 /// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_walks(auto rr, auto blocks, auto preds, auto irr, auto wsite, auto fl0, auto sites, auto ro_fns) {
   const auto ev = xa_air_pwf_every_hdrs(
     al_head(rr),
@@ -2555,6 +2622,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 /// first-walk flag that the second walk did not recreate; a 0 always runs the checks).
+// local
 [[nodiscard]] AlVal xa_air_pwf_sanitize(auto recs, auto names, auto acc) {
   if (al_is_null(recs)) {
     return al_reverse(acc);
@@ -2574,6 +2642,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Edge arguments `args` of one flag record with undefined incoming flags replaced by 0.
+// local
 [[nodiscard]] AlVal xa_air_pwf_sanitize_args(auto args, auto names, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -2676,6 +2745,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some decision is a proof t (a site whose checks the rewrite bypasses entirely).
+// local
 [[nodiscard]] AlVal xa_air_pwf_any_elim_p(auto decs) {
   if (al_is_null(decs)) {
     return nullptr;
@@ -2723,6 +2793,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
+// local
 [[nodiscard]] AlVal xa_air_pwf_entry_loop_p(auto blocks, auto b, auto nb, auto ename) {
   if (b >= nb) {
     return nullptr;
@@ -2764,6 +2835,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
 /// indices, `dead` is the set of those flag names.
+// local
 [[nodiscard]] AlVal xa_air_pwf_carry_map(auto blocks, auto b, auto nb, auto cm, auto dead) {
   if (b >= nb) {
     return al_cons(cm, dead);
@@ -2785,6 +2857,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of the flag names that the `pwfc-` attributes of `attrs` name.
+// local
 [[nodiscard]] AlVal xa_air_pwf_carry_names(auto attrs, auto acc) {
   if (al_is_null(attrs)) {
     return acc;
@@ -2799,6 +2872,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of the indices (from `j`) of the parameters of `params` named in `names`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_carry_idx(auto params, auto j, auto names, auto acc) {
   if (al_is_null(params)) {
     return acc;
@@ -2813,6 +2887,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The elements of `xs` (from index `j`) whose indices are not in the set `ix`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_drop_idx(auto xs, auto j, auto ix, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -2827,6 +2902,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Terminator operands `targs` with the flag arguments of every edge into a flagged header (`cm`) dropped.
+// local
 [[nodiscard]] AlVal xa_air_pwf_uncarry_targs(auto targs, auto cm, auto acc) {
   if (al_is_null(targs)) {
     return al_reverse(acc);
@@ -2853,6 +2929,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
 /// test's definition dropped when it is `c`'s only use, else unchanged (`(insts . jump-p)`).
+// local
 [[nodiscard]] AlVal xa_air_pwf_uncarry_test(auto insts, auto term, auto uses) {
   const auto n = xa_air_v_ninsts(insts);
   const auto last = al_if((n > int64_t{0}), [&]() { return xa_air_v_inst_at(insts, al_fx_sub(n, int64_t{1})); }, [&]() { return nullptr; });
@@ -2883,6 +2960,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// The blocks `b..nb-1` of `bv` (flag substitution already applied) without the flag parameters of the headers in
 /// `cm`, without their in-edge flag arguments, and with each site test on a revoked flag folded to a jump to its
 /// check block, as a list.
+// local
 [[nodiscard]] AlVal xa_air_pwf_uncarry_blocks(auto bv, auto b, auto nb, auto cm, auto uses, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -2929,6 +3007,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Substitution map that replaces each flag name of `ns` by the immediate 0.
+// local
 [[nodiscard]] AlVal xa_air_pwf_zero_subst(auto ns, auto m) {
   if (al_is_null(ns)) {
     return m;
@@ -2967,6 +3046,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable).
+// local
 [[nodiscard]] AlVal xa_air_sbf_site_p(auto ins) {
   const auto args = xa_air_inst_args(ins);
   return (al_equal(xa_air_pwf_op(ins), "call.rt") &&
@@ -2976,6 +3056,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site.
+// local
 [[nodiscard]] AlVal xa_air_sbf_any_p(auto blocks, auto b, auto nb, auto i) {
   if (b >= nb) {
     return nullptr;
@@ -2991,6 +3072,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Operands whose value instruction `ins` may return: the operand of a check, a refinement or a copy, both arms of a
 /// select, and the builder of a builder routine (an append or clear returns its builder when it reuses it in place;
 /// `strbuf-new` takes a capacity, not a builder, and always returns a fresh one).
+// local
 [[nodiscard]] AlVal xa_air_sbf_alias_ops(auto ins) {
   const auto op = xa_air_pwf_op(ins);
   const auto args = xa_air_inst_args(ins);
@@ -3009,22 +3091,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the SSA name `m` is a variable operand of `ops` (at any depth).
+// local
 [[nodiscard]] AlVal xa_air_sbf_names_p(auto m, auto ops) {
   return xa_air_h2l_bce_mem_p(m, xa_air_sbf_vars(ops, nullptr));
 }
 
 /// Key of parameter `j` of block `b` in the incoming-argument map.
+// local
 [[nodiscard]] AlVal xa_air_sbf_pkey(auto b, auto j) {
   return al_cat(al_str(b), al_cat(" ", al_str(j)));
 }
 
 /// Map `m` with use record `u` added to the list of SSA name `n`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_add(auto m, auto n, auto u) {
   const auto old = al_get(m, n);
   return al_put(m, n, al_cons(u, al_if(al_is_null(old), [&]() { return nullptr; }, [&]() { return old; })));
 }
 
 /// True when operand worklist `stk` contains a block reference at any depth.
+// local
 [[nodiscard]] AlVal xa_air_sbf_blkref_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -3038,6 +3124,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Use records `(b pos kind x)` of every `var` (at any depth) of operand worklist `stk` into map `m`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_use_stk(auto stk, auto b, auto pos, auto kind, auto x, auto m) {
   if (al_is_null(stk)) {
     return m;
@@ -3061,6 +3148,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Variable names (at any depth) of operand worklist `stk`, consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_vars(auto stk, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -3078,6 +3166,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan state `(defs uses pin)` with the arguments `args` (from index `j`) of an edge into block index `tg`: each
 /// variable gets an 'arg use `(tg . j)` and joins the incoming list of that parameter.
+// local
 [[nodiscard]] AlVal xa_air_sbf_arg_uses(auto args, auto j, auto tg, auto b, auto pos, auto sc) {
   if (al_is_null(args)) {
     return sc;
@@ -3110,6 +3199,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan state with the terminator operands `targs` of block `b`: jump and br targets bind arguments, and any other
 /// operand is an opaque use.
+// local
 [[nodiscard]] AlVal xa_air_sbf_term_uses(auto targs, auto b, auto pos, auto blkidx, auto sc) {
   if (al_is_null(targs)) {
     return sc;
@@ -3144,6 +3234,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Definition records `(b -1 nil j)` of the parameters `ps` (from index `j`) of block `b` into map `m`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_param_defs(auto ps, auto j, auto b, auto m) {
   if (al_is_null(ps)) {
     return m;
@@ -3159,6 +3250,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scan state with the instructions `i..n-1` of block `b`: definitions `(b i ins)` and their operand uses ('inst,
 /// or 'opaque for an instruction that names a block).
+// local
 [[nodiscard]] AlVal xa_air_sbf_scan_insts(auto insts, auto i, auto n, auto b, auto sc) {
   if (i >= n) {
     return sc;
@@ -3188,6 +3280,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan state `(defs uses pin)` of the blocks `b..nb-1`; terminator uses sit at position `ninsts`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_scan(auto blocks, auto b, auto nb, auto blkidx, auto sc) {
   if (b >= nb) {
     return sc;
@@ -3219,6 +3312,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Names the definition record `d` aliases: the alias operands of its instruction (xa-air-sbf-alias-ops), or every
 /// argument passed to a block parameter.
+// local
 [[nodiscard]] AlVal xa_air_sbf_def_links(auto d, auto pin) {
   if (al_is_null(d)) {
     return nullptr;
@@ -3231,6 +3325,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Names the use records `us` of the SSA name `m` alias (the destination of an instruction that may return `m`, the
 /// parameter a block argument binds), consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_use_links(auto m, auto us, auto blocks, auto acc) {
   if (al_is_null(us)) {
     return acc;
@@ -3262,6 +3357,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Class `cls` (name -> t) closed over the worklist `wl` (see xa-air-sbf-def-links and xa-air-sbf-use-links).
+// local
 [[nodiscard]] AlVal xa_air_sbf_class(auto wl, auto cls, auto defs, auto uses, auto pin, auto blocks) {
   if (al_is_null(wl)) {
     return cls;
@@ -3285,6 +3381,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
 /// direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+// local
 [[nodiscard]] AlVal xa_air_sbf_borrow_args_ok_p(auto m, auto xs, auto j, auto bm) {
   if (al_is_null(xs)) {
     return true;
@@ -3319,6 +3416,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
 /// operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+// local
 [[nodiscard]] AlVal xa_air_sbf_borrow_call_p(auto m, auto ins) {
   if (!(al_equal(xa_air_pwf_op(ins), "call"))) {
     return nullptr;
@@ -3357,6 +3455,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
 /// operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
 /// verified `&` borrow slot of a direct `call`).
+// local
 [[nodiscard]] AlVal xa_air_sbf_escape_p(auto m, auto u) {
   const auto k = al_nth(int64_t{2}, u);
   if (al_eq(k, al_sym("arg"))) {
@@ -3380,6 +3479,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some use record of `us` (the uses of class member `m`) escapes.
+// local
 [[nodiscard]] AlVal xa_air_sbf_any_escape_p(auto m, auto us) {
   if (al_is_null(us)) {
     return nullptr;
@@ -3391,6 +3491,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some use record of `us` lies in block `x` after position `pos` (-2: anywhere in the block).
+// local
 [[nodiscard]] AlVal xa_air_sbf_use_in_p(auto us, auto x, auto pos) {
   if (al_is_null(us)) {
     return nullptr;
@@ -3402,6 +3503,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block indices of `xs` not in the set `seen`, consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_unseen(auto xs, auto seen, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -3418,6 +3520,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
 /// value's definition block, nil when unknown); `seen` holds the blocks already queued.
+// local
 [[nodiscard]] AlVal xa_air_sbf_reach_p(auto wl, auto db, auto us, auto succ, auto seen) {
   if (al_is_null(wl)) {
     return nullptr;
@@ -3442,6 +3545,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
 /// that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
+// local
 [[nodiscard]] AlVal xa_air_sbf_live_after_p(auto m, auto sb, auto si, auto defs, auto uses, auto succ) {
   const auto d = al_get(defs, m);
   const auto db = al_if(al_is_null(d), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{0}, d); });
@@ -3457,6 +3561,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_members_ok_p(auto ms, auto b, auto i, auto defs, auto uses, auto succ) {
   if (al_is_null(ms)) {
     return true;
@@ -3471,6 +3576,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
 /// plus each handler block of `hl` (an exception may reach a handler from anywhere).
+// local
 [[nodiscard]] AlVal xa_air_sbf_succ(auto blocks, auto b, auto nb, auto blkidx, auto hl, auto m) {
   if (b >= nb) {
     return m;
@@ -3492,6 +3598,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Indices of the handler blocks of `b..nb-1`, consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_sbf_handlers(auto blocks, auto b, auto nb, auto acc) {
   if (b >= nb) {
     return acc;
@@ -3504,6 +3611,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
 /// instruction `i`) that fail xa-air-sbf-members-ok-p.
+// local
 [[nodiscard]] AlVal xa_air_sbf_demote(auto blocks, auto b, auto nb, auto i, auto sc, auto succ, auto dem) {
   if (b >= nb) {
     return dem;
@@ -3546,6 +3654,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// The instructions `i..n-1` of block `b` (list `acc` reversed in front) with every demoted site calling the copying
 /// `rt_b_strbuf_to_str`, as a vector.
+// local
 [[nodiscard]] AlVal xa_air_sbf_rw_insts(auto insts, auto i, auto n, auto b, auto dem, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -3576,6 +3685,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The blocks `b..nb-1` with their demoted sites rewritten (xa-air-sbf-rw-insts), as a list.
+// local
 [[nodiscard]] AlVal xa_air_sbf_rw_blocks(auto blocks, auto b, auto nb, auto dem, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -3631,6 +3741,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Occurrences of the names of want among the edge arguments args of block b into block tgt (from position k),
 /// prepended to acc as `(name b (tgt . position))`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_occ_args(auto args, int64_t b, auto tgt, int64_t k, auto want, auto acc) {
   if (al_is_null(args)) {
     return acc;
@@ -3653,6 +3764,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Occurrences of the names of want among operands ops of block b, prepended to acc as `(name b where)`: where is
 /// the instruction index, `(target . position)` for an edge argument, -1 for another terminator operand and -2 for a
 /// parameter fact.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_occ_ops(auto ops, int64_t b, auto where, auto want, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -3698,6 +3810,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// xa-air-pwf-memo-occ-ops over the operands and `len-of` facts of insts[i..n) of block b.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_occ_insts(std::vector<AlVal> insts, int64_t i, int64_t n, int64_t b, auto want, auto acc) {
   if (i >= n) {
     return acc;
@@ -3721,6 +3834,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Every occurrence (xa-air-pwf-memo-occ-ops) of the names of want in blocks[b..nb), as a name -> list map.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_occ(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto want, auto acc) {
   if (b >= nb) {
     return xa_air_pwf_memo_group(acc, AlMap{});
@@ -3747,6 +3861,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Groups occurrence records by name.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_group(auto os, auto acc) {
   if (al_is_null(os)) {
     return acc;
@@ -3759,6 +3874,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Position of the parameter named v in the parameter list ps (from k), or -1.
+// local
 [[nodiscard]] int64_t xa_air_pwf_memo_ppos(auto ps, auto v, int64_t k) {
   if (al_is_null(ps)) {
     return int64_t{-1};
@@ -3770,6 +3886,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when instruction ins is `(l.val.bits m)`, with m its only operand.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_bits_of_p(auto ins, auto m) {
   const auto args = xa_air_inst_args(ins);
   return al_and(
@@ -3793,6 +3910,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Classifies the occurrences os of memo parameter m (position k of the block named hn): `(x w keeps)` with x the block
 /// of its single nil test `(= (W i64) (l.val.bits m))` (w = its index) and keeps the occurrences outside the test and
 /// the self edges (into hn at k); nil when m has a second test or a parameter-fact read.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_classify(auto os, auto m, auto hn, int64_t k, std::vector<AlVal> blocks, auto st) {
   if (al_is_null(os)) {
     return st;
@@ -3839,6 +3957,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// The memo m is pure when it has no parameter fact (nil must fit it), it is read only by one nil test (see
 /// xa-air-pwf-memo-test-pos) and by the not-nil arm of that test, and every edge passing it back into h passes the raw
 /// parameter unchanged too (xa-air-pwf-memo-pairs-ok-p).
+// local
 [[nodiscard]] int64_t xa_air_pwf_memo_raw_pos(int64_t h, int64_t k, std::vector<AlVal> blocks, auto blkidx, auto unsafe) {
   const auto hb = al_vec_ref(blocks, h);
   const auto ps = xa_air_blk_params(hb);
@@ -3902,6 +4021,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when every edge into the block named hn that passes the memo m at position k also passes the raw parameter
 /// rn at position pr, checked over the terminators of blocks[b..nb): the memo then always boxes the current raw value,
 /// or is nil.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_pairs_ok_p(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto hn, int64_t k, int64_t pr, auto m, auto rn) {
   if (b >= nb) {
     return true;
@@ -3917,6 +4037,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// xa-air-pwf-memo-pairs-ok-p over the terminator operands ops (`blk-ref` targets, alone or in a `sw-arm`).
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_pairs_ops_p(auto ops, auto hn, int64_t k, int64_t pr, auto m, auto rn) {
   if (al_is_null(ops)) {
     return true;
@@ -3956,6 +4077,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// is `(= (W i64) (l.val.bits m))`, `(= (C b1) (l.eq W (i 7)))` and the terminator `br C T F` of x (W and C read
 /// nowhere else), x lies off every cycle (it runs at most once per call), and the arms qualify
 /// (xa-air-pwf-memo-arms); else -1.
+// local
 [[nodiscard]] int64_t xa_air_pwf_memo_test_pos(int64_t x, int64_t w, auto kp, auto m, auto ps, std::vector<AlVal> blocks, auto blkidx, auto unsafe) {
   const auto xb = al_vec_ref(blocks, x);
   const auto insts = xa_air_blk_insts(xb);
@@ -4016,6 +4138,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the only read of wn (occurrences os) is `(= (C b1) (l.eq wn (i 7)))` in block x, C named cn.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_eq7_p(auto os, auto wn, auto cn, std::vector<AlVal> insts, int64_t x) {
   const auto o = al_if((xa_list_len(os) == int64_t{1}), [&]() { return al_head(os); }, [&]() { return nullptr; });
   const auto i = al_if(((!al_is_null(o)) && (al_nth(int64_t{1}, o) == x) && al_is_int(al_nth(int64_t{2}, o))), [&]() { return al_nth(int64_t{2}, o); }, [&]() { return int64_t{-1}; });
@@ -4054,6 +4177,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// holds exactly the box triple of a raw `f64` parameter of the header (ps; its position is the result), runs its
 /// allocation where no raw pointer bits are live (it is not in the set unsafe) and joins the not-nil arm fr like m's
 /// other read kp does (xa-air-pwf-memo-join-p); else -1.
+// local
 [[nodiscard]] int64_t xa_air_pwf_memo_arms(auto tr, auto fr, auto kp, auto m, auto ps, int64_t x, std::vector<AlVal> blocks, auto blkidx, auto unsafe) {
   const auto t0 = al_if((al_eq(xa_air_v_op_tag(tr), al_sym("blk-ref")) && al_is_null(al_nth(int64_t{2}, tr))), [&]() { return al_get(blkidx, al_nth(int64_t{1}, tr)); }, [&]() { return nullptr; });
   const auto ti = al_if((al_is_null(t0) || al_has(unsafe, t0)), [&]() { return nullptr; }, [&]() { return t0; });
@@ -4076,6 +4200,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when the nil arm's terminator tterm joins the not-nil arm fr (block fi) as m's other read kp does: either kp
 /// is m passed at position q of x's edge into fr and tterm jumps to fr with the same arguments but the box r at q, or
 /// kp is `ret m`, the whole of fr (entered from x without arguments), and tterm returns r.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_join_p(auto tterm, auto r, auto fr, int64_t fi, auto kp, auto m, int64_t x, std::vector<AlVal> blocks) {
   const auto where = al_nth(int64_t{2}, kp);
   const auto top = al_if(al_is_null(tterm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tterm)); });
@@ -4127,6 +4252,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the edge argument lists xs (of the test block) and ys (of the nil arm) agree everywhere but at position
 /// q (counting from k), where xs passes m and ys passes r.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_same_args(auto xs, auto ys, int64_t q, int64_t k, auto m, auto r) {
   if (al_is_null(xs) && al_is_null(ys)) {
     return true;
@@ -4155,6 +4281,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every occurrence among os that lies in block b or s is an edge argument into block hn at position k.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_only_p(auto os, int64_t b, int64_t s, auto hn, int64_t k) {
   if (al_is_null(os)) {
     return true;
@@ -4171,6 +4298,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of the blocks of the occurrence records os.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_blks(auto os, auto acc) {
   if (al_is_null(os)) {
     return acc;
@@ -4182,6 +4310,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when a walk over successors from the blocks wl reaches a block of the set us without entering block b: the box
 /// defined in b (read in us) is then still live where the walk starts (the header), so a nil memo there could give
 /// one value two boxes. A path through b meets a fresh definition of the box instead.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_live_p(auto wl, int64_t b, auto us, auto seen, std::vector<AlVal> blocks, auto blkidx) {
   if (al_is_null(wl)) {
     return nullptr;
@@ -4205,6 +4334,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when block b is the only predecessor in the list ps.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_sole_pred_p(auto ps, int64_t b) {
   if (al_is_null(ps)) {
     return true;
@@ -4219,6 +4349,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// argument r of block s at position k into block hn whose parameter there is a pure memo pairing the raw position pr
 /// (cache mc: "h:k" -> pr), when s is r's block or its single successor, r has no other read in either, and r is dead
 /// at hn (xa-air-pwf-memo-live-p). Prepended to acc; returns `(acc . mc)`.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_cand(auto c, auto os, auto oc, std::vector<AlVal> blocks, auto blkidx, auto preds, auto mc, auto unsafe, auto acc) {
   if (al_is_null(os)) {
     return al_cons(acc, mc);
@@ -4297,6 +4428,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Memo-nil plan over the candidates: block -> list of its edges `(s hn k r xr pr)` (xa-air-pwf-memo-cand).
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_plan(auto cands, auto oc, std::vector<AlVal> blocks, auto blkidx, auto preds, auto mc, auto unsafe, auto acc) {
   if (al_is_null(cands)) {
     return acc;
@@ -4344,6 +4476,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Edge arguments args into block hn with each memo-nil edge of es that matches (its box at k, its raw value at pr)
 /// passing the nil constant nv at k.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_rw_args(auto hn, auto args, auto es, auto nv) {
   if (al_is_null(es)) {
     return args;
@@ -4386,6 +4519,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
 /// arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_rw_op(auto op, auto es, auto nv) {
   if (al_eq(xa_air_v_op_tag(op), al_sym("blk-ref"))) {
     return al_list(
@@ -4411,6 +4545,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op).
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_rw_ops(auto ops, auto es, auto nv, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -4426,6 +4561,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Applies the memo-nil plan to blocks[b..nb): each planned block ends with a fresh `(h.const nil)` that its edges pass
 /// (names from id, kept clear of valtbl). Returns the new block vector.
+// local
 [[nodiscard]] AlVal xa_air_pwf_memo_apply(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto plan, auto valtbl, int64_t id, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -4515,12 +4651,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when a value of type ty is raw bits that a moving GC does not update: anything but `val` (rooted), `b1` and
 /// `ptr` (which never crosses a block, rule P1).
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_raw_ty_p(auto ty) {
   const auto s = al_str(ty);
   return (!(al_equal(s, "val") || al_equal(s, "b1") || al_equal(s, "ptr")));
 }
 
 /// True when an operand is an immediate within the low 3 tag bits (0..7).
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_low_imm_p(auto op) {
   return (al_eq(xa_air_v_op_tag(op), al_sym("imm-i")) &&
     al_is_int(xa_air_v_op_arg1(op)) &&
@@ -4532,6 +4670,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// its facts in valtbl or a definition in the set np), `l.ptr.to.i64`, the heap pointer or limit, or any other non-load
 /// instruction with a tainted operand (set tm), except `(l.and w m)` with 0 <= m <= 7: an object moves to another
 /// 8-aligned address, so its tag bits stay.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_taints_p(auto ins, auto opstr, auto tm, auto np, auto valtbl) {
   const auto args = xa_air_inst_args(ins);
   if (al_equal(opstr, "l.val.bits")) {
@@ -4557,6 +4696,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// tm with every raw-typed destination of ds added.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_taint_dsts(auto ds, auto tm) {
   if (al_is_null(ds)) {
     return tm;
@@ -4568,6 +4708,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Taint of the instructions insts[i..n) (see xa-air-pwf-gc-taints-p), added to tm.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_taint_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto tm, auto np, auto valtbl) {
   if (i >= n) {
     return tm;
@@ -4593,6 +4734,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// tm with each raw-typed parameter of ps added whose edge argument (args, in order) is tainted.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_taint_params(auto ps, auto args, auto tm) {
   if (al_is_null(ps) || al_is_null(args)) {
     return tm;
@@ -4609,6 +4751,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Taint of the block parameters fed by the edges among terminator operands ops (`blk-ref` and `sw-arm` targets).
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_taint_edges(auto ops, auto tm, std::vector<AlVal> blocks, auto blkidx) {
   if (al_is_null(ops)) {
     return tm;
@@ -4646,6 +4789,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of the `val`s that non-pointer instructions (xa-air-opt-licm-nonptr-def-p) define in insts[i..n), added to acc.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_np_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto acc) {
   if (i >= n) {
     return acc;
@@ -4687,6 +4831,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One taint round over blocks[b..nb): instructions in order, then the edges into block parameters.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_taint_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto tm, auto np, auto valtbl, auto blkidx) {
   if (b >= nb) {
     return tm;
@@ -4719,6 +4864,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tainted operands among ops (edge arguments included) that the set def does not hold, added to the set acc.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_exposed_ops(auto ops, auto tm, auto def, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -4759,6 +4905,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(ub . db)` of a block from insts[i..n) and its terminator term: ub the tainted values it reads before any
 /// definition in the block (its parameters count as read), db the names its instructions define.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_ubdb(std::vector<AlVal> insts, int64_t i, int64_t n, auto term, auto tm, auto ub, auto db) {
   if (i >= n) {
     return al_cons(al_if(al_is_null(term), [&]() { return ub; }, [&]() { return xa_air_pwf_gc_exposed_ops(xa_air_term_args(term), tm, db, ub); }), db);
@@ -4804,6 +4951,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
 /// not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_top(int64_t b, std::vector<AlVal> blocks, auto blkidx, auto ubdm, auto lin) {
   const auto ud = al_get(ubdm, b);
   const auto out = xa_air_pwf_gc_out(
@@ -4841,6 +4989,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
 /// set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_live_round(auto ord, std::vector<AlVal> blocks, auto blkidx, auto ubdm, auto lin, auto changed) {
   if (al_is_null(ord)) {
     return al_cons(lin, changed);
@@ -4858,6 +5007,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fixpoint of xa-air-pwf-gc-live-round.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_live_fix(auto ord, std::vector<AlVal> blocks, auto blkidx, auto ubdm, auto lin) {
   const auto r = xa_air_pwf_gc_live_round(ord, blocks, blkidx, ubdm, lin, nullptr);
   if (al_truthy(al_tail(r))) {
@@ -4868,6 +5018,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block -> `(ub . db)` map (xa-air-pwf-gc-ubdb) of the blocks of the list ord.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_ubdm(auto ord, std::vector<AlVal> blocks, auto tm, auto acc) {
   if (al_is_null(ord)) {
     return acc;
@@ -4892,6 +5043,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set of the blocks of ord whose top (xa-air-pwf-gc-top) holds a live tainted value, added to acc.
+// local
 [[nodiscard]] AlVal xa_air_pwf_gc_unsafe_set(auto ord, std::vector<AlVal> blocks, auto blkidx, auto ubdm, auto lin, auto acc) {
   if (al_is_null(ord)) {
     return acc;
@@ -6142,6 +6294,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Join two equal-length interval lists elementwise.
+// local
 [[nodiscard]] AlVal xa_air_opt_kd_join_tuples(auto a, auto b, auto acc) {
   if (al_is_null(a) || al_is_null(b)) {
     return al_reverse(acc);
@@ -6154,6 +6307,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
+// local
 [[nodiscard]] AlVal xa_air_opt_kd_add_one(auto tgt, auto tup, auto seed_m) {
   if (!(al_has(seed_m, tgt))) {
     return al_put(seed_m, tgt, tup);
@@ -6220,6 +6374,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan blocks `b..nb-1` of caller `self` for escapes and direct calls/tailcalls into `mod-local` callees.
+// local
 [[nodiscard]] AlVal xa_air_opt_kd_scan_call_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto self, auto cm, auto esc_m, auto seed_m) {
   if (b >= nb) {
     return al_cons(esc_m, seed_m);
@@ -6977,6 +7132,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Re-scan module functions with invariant round-1 caller seeds to capture 2-hop constants (e.g. `cap`).
+// local
 [[nodiscard]] AlVal xa_air_kd_scan_fns_hop2(auto fns, auto esc_m, auto seed0) {
   if (al_truthy(xa_air_kd_hop2_any_p(fns, esc_m, seed0))) {
     return xa_air_kd_hop2_loop(fns, esc_m, seed0, AlMap{});
@@ -6986,6 +7142,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `tup` carries at least one tight interval (upper bound below max tagged fixnum or lower bound > 0).
+// local
 [[nodiscard]] AlVal xa_air_kd_has_tight_seed_p(auto tup) {
   if (al_is_null(tup)) {
     return nullptr;

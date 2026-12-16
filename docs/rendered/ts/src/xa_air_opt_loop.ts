@@ -154,7 +154,8 @@ export function xaAirOptLoopFreshBlk(base: unknown, sfx: unknown, n: bigint, blk
 }
 
 /** Number of code-emitting instructions (free re-tags and constants excluded) of the blocks `bids`. */
-export function xaAirOptLoopNinsts(bids: unknown, blocks: unknown, acc: bigint): unknown {
+// local
+function xaAirOptLoopNinsts(bids: unknown, blocks: unknown, acc: bigint): unknown {
   if ((bids === null)) {
     return acc;
   } else {
@@ -164,7 +165,8 @@ export function xaAirOptLoopNinsts(bids: unknown, blocks: unknown, acc: bigint):
 }
 
 /** Adds the code-emitting instructions of insts[i..n) to a count. */
-export function xaAirOptLoopNcost(insts: unknown, i: bigint, n: bigint, acc: bigint): unknown {
+// local
+function xaAirOptLoopNcost(insts: unknown, i: bigint, n: bigint, acc: bigint): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -177,7 +179,8 @@ export function xaAirOptLoopNcost(insts: unknown, i: bigint, n: bigint, acc: big
 }
 
 /** Facts of a fact list without `len-of` entries (which would name values of another scope). */
-export function xaAirOptLoopLocalFacts(facts: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopLocalFacts(facts: unknown, acc: unknown): unknown {
   if ((facts === null)) {
     return reverse(acc);
   } else if ((pairp(head(facts)) && al_equal(al_str(head(head(facts))), "len-of"))) {
@@ -188,7 +191,8 @@ export function xaAirOptLoopLocalFacts(facts: unknown, acc: unknown): unknown {
 }
 
 /** Block references of a terminator operand list (`blk-ref` operands and `sw-arm` targets), in order. */
-export function xaAirOptLoopRefs(args: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopRefs(args: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
@@ -209,7 +213,8 @@ export function xaAirOptLoopBlkRefs(blk: unknown): unknown {
 }
 
 /** Block references among `refs` that target block `name`. */
-export function xaAirOptLoopRefsTo(refs: unknown, name: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopRefsTo(refs: unknown, name: unknown, acc: unknown): unknown {
   if ((refs === null)) {
     return reverse(acc);
   } else if (al_equal(nth(1n, head(refs)), name)) {
@@ -233,13 +238,15 @@ export function xaAirOptLoopEdgeArgs(blk: unknown, name: unknown): unknown {
  * Rewrites one block reference: its target renamed through `bmap`, and `extra` appended to its arguments when it
  * targets `ext-name`.
  */
-export function xaAirOptLoopRtRef(r: unknown, bmap: unknown, extName: unknown, extra: unknown): unknown {
+// local
+function xaAirOptLoopRtRef(r: unknown, bmap: unknown, extName: unknown, extra: unknown): unknown {
   const args = (al_equal(nth(1n, r), extName) ? append(nth(2n, r), extra) : nth(2n, r));
   return [sym("blk-ref"), (bmap.has(nth(1n, r)) ? (bmap.get(nth(1n, r)) ?? null) : nth(1n, r)), args];
 }
 
 /** Rewrites the block references of a terminator operand list (see xa-air-opt-loop-rt-ref). */
-export function xaAirOptLoopRtArgs(args: unknown, bmap: unknown, extName: unknown, extra: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopRtArgs(args: unknown, bmap: unknown, extName: unknown, extra: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return reverse(acc);
   } else {
@@ -250,7 +257,8 @@ export function xaAirOptLoopRtArgs(args: unknown, bmap: unknown, extName: unknow
 }
 
 /** Terminator with its targets renamed through `bmap` and `extra` arguments appended on the edge to `ext-name`. */
-export function xaAirOptLoopRtTerm(term: unknown, bmap: unknown, extName: unknown, extra: unknown): unknown {
+// local
+function xaAirOptLoopRtTerm(term: unknown, bmap: unknown, extName: unknown, extra: unknown): unknown {
   if ((term === null)) {
     return term;
   } else {
@@ -264,7 +272,8 @@ export function xaAirOptLoopRtTerm(term: unknown, bmap: unknown, extName: unknow
 }
 
 /** Block with a replaced instruction vector and terminator. */
-export function xaAirOptLoopWith(blk: unknown, insts: unknown, term: unknown): unknown {
+// local
+function xaAirOptLoopWith(blk: unknown, insts: unknown, term: unknown): unknown {
   return xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), insts, term, xaAirBlkAttrs(blk));
 }
 
@@ -292,7 +301,8 @@ export function xaAirOptLoopClosedP(bids: unknown, h: unknown, body: unknown, bl
 }
 
 /** True when every block reference targets a body block. */
-export function xaAirOptLoopRefsInP(refs: unknown, body: unknown, blkidx: unknown): unknown {
+// local
+function xaAirOptLoopRefsInP(refs: unknown, body: unknown, blkidx: unknown): unknown {
   if ((refs === null)) {
     return true;
   } else if (body.has((blkidx.get(nth(1n, head(refs))) ?? null))) {
@@ -374,7 +384,8 @@ export function xaAirOptLoopRecN(h: unknown, fx: unknown, lim: bigint): unknown 
 }
 
 /** Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil. */
-export function xaAirOptLoopJoinInArgs(u: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopJoinInArgs(u: unknown, lp: unknown, fx: unknown): unknown {
   const site = (
     al_truthy(xaAirOptLicmVarP(u))
       ? xaAirOptLicmSite(nth(1n, u), al_vec_ref(fx, 2n), al_vec_ref(fx, 0n))
@@ -395,7 +406,8 @@ export function xaAirOptLoopJoinInArgs(u: unknown, lp: unknown, fx: unknown): un
 }
 
 /** True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`. */
-export function xaAirOptLoopInvWl(ws: unknown, want: unknown, lp: unknown, fx: unknown, seen: unknown, n: bigint): unknown {
+// local
+function xaAirOptLoopInvWl(ws: unknown, want: unknown, lp: unknown, fx: unknown, seen: unknown, n: bigint): unknown {
   if ((ws === null)) {
     return true;
   } else if (al_equal(head(ws), want)) {
@@ -418,7 +430,8 @@ export function xaAirOptLoopInvWl(ws: unknown, want: unknown, lp: unknown, fx: u
  * True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
  * non-header body joins, as xa-air-opt-loop-fwd's merged latch).
  */
-export function xaAirOptLoopInvParamP(vn: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopInvParamP(vn: unknown, lp: unknown, fx: unknown): unknown {
   const k = xaAirOptLoopParamIdx(xaAirBlkParams(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 0n))), vn, 0n);
   const la = ((k < 0n) ? null : nth(k, al_vec_ref(lp, 6n)));
   const want = [sym("var"), vn];
@@ -470,7 +483,8 @@ export function xaAirOptLoopEmit2(ms: unknown, b1: unknown, t1: unknown, b2: unk
  * True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
  * (off 6) whose kind V's facts prove.
  */
-export function xaAirOptLoopLenLoadP(op: unknown, args: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopLenLoadP(op: unknown, args: unknown, fx: unknown): unknown {
   return (
     al_equal(op, "l.load")
       ? (
@@ -506,7 +520,8 @@ export function xaAirOptLoopLenLoadP(op: unknown, args: unknown, fx: unknown): u
 }
 
 /** True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant. */
-export function xaAirOptLoopLenFactP(facts: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopLenFactP(facts: unknown, lp: unknown, fx: unknown): unknown {
   if ((facts === null)) {
     return null;
   } else if ((pairp(head(facts)) &&
@@ -530,7 +545,8 @@ export function xaAirOptLoopLenFactP(facts: unknown, lp: unknown, fx: unknown): 
  * (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or carrying a propagated `(len-of V)` fact), or that
  * word shifted left by 3 (the limit a raw tagged index is checked against).
  */
-export function xaAirOptLoopLenOpndP(n: unknown, lp: unknown, fx: unknown, d: bigint): unknown {
+// local
+function xaAirOptLoopLenOpndP(n: unknown, lp: unknown, fx: unknown, d: bigint): unknown {
   const ni = xaAirOptLoopDef(nth(1n, n), fx);
   const nop = ((ni === null) ? "" : xaAirOptLicmOpstr(xaAirInstOp(ni)));
   const nargs = ((ni === null) ? null : xaAirInstArgs(ni));
@@ -591,7 +607,8 @@ export function xaAirOptLoopMat(a: unknown, lp: unknown, fx: unknown, am: unknow
  * Variable case of xa-air-opt-loop-mat: outside values stay, invariant header parameters map through `am`, and pure
  * or length-word instructions of the body are re-emitted over materialized operands.
  */
-export function xaAirOptLoopMatVar(vn: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, d: unknown): unknown {
+// local
+function xaAirOptLoopMatVar(vn: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, d: unknown): unknown {
   const site = xaAirOptLicmSite(vn, al_vec_ref(fx, 2n), al_vec_ref(fx, 0n));
   if ((site === null)) {
     return null;
@@ -613,7 +630,8 @@ export function xaAirOptLoopMatVar(vn: unknown, lp: unknown, fx: unknown, am: un
  * with a safepoint (or an unknown or region op): the raw bits of a heap pointer taken at the loop entry go stale once
  * the loop moves the object, the rule LICM follows (xa-air-opt-licm-stable-p).
  */
-export function xaAirOptLoopBitsOkP(op: unknown, args: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopBitsOkP(op: unknown, args: unknown, lp: unknown, fx: unknown): unknown {
   return (
     (!(al_equal(op, "l.val.bits")))
       ? true
@@ -651,7 +669,8 @@ export function xaAirOptLoopBitsOkP(op: unknown, args: unknown, lp: unknown, fx:
  * (whose implicit function-entry edge no predecessor list shows) that the branch alone enters and that dominates the
  * header. A then never moves, so its raw bits are stable across safepoints.
  */
-export function xaAirOptLoopImmDomP(an: unknown, lp: unknown, fx: unknown, b: bigint, n: bigint): unknown {
+// local
+function xaAirOptLoopImmDomP(an: unknown, lp: unknown, fx: unknown, b: bigint, n: bigint): unknown {
   const d = xaSbGetVal(b, al_vec_ref(fx, 5n));
   const term = ((numberp(d) && (!(d === b))) ? xaAirBlkTerm(al_vec_ref(al_vec_ref(fx, 0n), d)) : null);
   const args = ((term === null) ? null : xaAirTermArgs(term));
@@ -695,7 +714,8 @@ export function xaAirOptLoopImmDomP(an: unknown, lp: unknown, fx: unknown, b: bi
 }
 
 /** True when operand `c` is `(l.eq (l.and (l.val.bits A) 7) k)` with k 0 or 7 and A the `val` named `an`. */
-export function xaAirOptLoopTagTestP(c: unknown, an: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopTagTestP(c: unknown, an: unknown, fx: unknown): unknown {
   const ca = (al_equal(xaAirOptLoopDefOp(c, fx), "l.eq") ? xaAirOptLoopDefArgs(c, fx) : null);
   const k = xaAirOptLoopImm(nth(1n, ca));
   const m = (
@@ -717,7 +737,8 @@ export function xaAirOptLoopTagTestP(c: unknown, an: unknown, fx: unknown): unkn
  * bits only of a proven non-pointer). The length word of a vector length-equal to a length-stable header parameter
  * reads that parameter's entry operand (xa-air-opt-loop-stable-len-hp). Equal re-emitted instructions are shared.
  */
-export function xaAirOptLoopMatIns(ins: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, d: unknown): unknown {
+// local
+function xaAirOptLoopMatIns(ins: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, d: unknown): unknown {
   const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
   const dsts = xaAirInstDsts(ins);
   const dty = ((pairp(dsts) && (tail(dsts) === null)) ? nth(1n, head(dsts)) : null);
@@ -761,7 +782,8 @@ export function xaAirOptLoopMatIns(ins: unknown, lp: unknown, fx: unknown, am: u
 }
 
 /** Materializes an operand list: (operands . state), or nil when any operand varies. */
-export function xaAirOptLoopMatArgs(args: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, d: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopMatArgs(args: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, d: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return cons(reverse(acc), ms);
   } else {
@@ -780,7 +802,8 @@ export function xaAirOptLoopInvP(a: unknown, lp: unknown, fx: unknown): unknown 
 }
 
 /** Parameter map sending each header parameter to itself (for invariance probes). */
-export function xaAirOptLoopIdentityAm(lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopIdentityAm(lp: unknown, fx: unknown): unknown {
   return xaAirVsumBindMap(
     xaAirBlkParams(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 0n))),
     xaAirSroaParamVars(xaAirBlkParams(al_vec_ref(al_vec_ref(fx, 0n), al_vec_ref(lp, 0n))), null),
@@ -792,7 +815,8 @@ export function xaAirOptLoopIdentityAm(lp: unknown, fx: unknown): unknown {
  * Continue relation ("lt" "le" "gt" "ge" "ne") of a loop that stays on the true arm of a compare `op` (on its false arm
  * when `inv`), or nil.
  */
-export function xaAirOptLoopRel(op: unknown, inv: unknown): unknown {
+// local
+function xaAirOptLoopRel(op: unknown, inv: unknown): unknown {
   if (al_equal(op, "l.lt")) {
     if (al_truthy(inv)) {
       return "ge";
@@ -835,7 +859,8 @@ export function xaAirOptLoopRel(op: unknown, inv: unknown): unknown {
 }
 
 /** (Y . k) when operand `a` is `(l.add Y (i k))` (either order) with k in 1..2^20, else nil. */
-export function xaAirOptLoopGoff(a: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopGoff(a: unknown, fx: unknown): unknown {
   const args = (al_equal(xaAirOptLoopDefOp(a, fx), "l.add") ? xaAirOptLoopDefArgs(a, fx) : null);
   const k0 = xaAirOptLoopImm(nth(1n, args));
   const k1 = xaAirOptLoopImm(nth(0n, args));
@@ -851,7 +876,8 @@ export function xaAirOptLoopGoff(a: unknown, fx: unknown): unknown {
  * (x l incl k eq) of continue relation `rel` over the compare operands (P Q): the loop runs while X + k < L (incl nil)
  * or X + k <= L (incl t), or while X != L (eq t), L invariant. Mode 0 accepts only the strict k = 0 forms.
  */
-export function xaAirOptLoopGform(rel: unknown, ca: unknown, lp: unknown, fx: unknown, gm: bigint): unknown {
+// local
+function xaAirOptLoopGform(rel: unknown, ca: unknown, lp: unknown, fx: unknown, gm: bigint): unknown {
   const pq = (al_equal(rel, "lt") || al_equal(rel, "le"));
   const ne = al_equal(rel, "ne");
   const qi = xaAirOptLoopInvP(nth(1n, ca), lp, fx);
@@ -877,7 +903,8 @@ export function xaAirOptLoopGform(rel: unknown, ca: unknown, lp: unknown, fx: un
  * or `l.gt L X`, or the inverted `l.ge X L` or `l.le L X` that `(if (>= i n) done ...)` lowers to; mode 1 adds
  * inclusive, offset (`(fx<= (fx+ i 4) n)`) and `l.eq`/`l.ne` guards. Else nil.
  */
-export function xaAirOptLoopGuardAt(b: unknown, lp: unknown, fx: unknown, gm: bigint): unknown {
+// local
+function xaAirOptLoopGuardAt(b: unknown, lp: unknown, fx: unknown, gm: bigint): unknown {
   const term = xaAirBlkTerm(al_vec_ref(al_vec_ref(fx, 0n), b));
   const args = ((term === null) ? null : xaAirTermArgs(term));
   if ((!((!(term === null)) &&
@@ -927,7 +954,8 @@ export function xaAirOptLoopGuardAt(b: unknown, lp: unknown, fx: unknown, gm: bi
  * Next block of the header's spine after body block `b` of loop `lp`: b ends in a branch with one arm outside the
  * body and the other entering a non-header block that b alone enters, which is returned; else nil.
  */
-export function xaAirOptLoopSpineNext(b: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopSpineNext(b: unknown, lp: unknown, fx: unknown): unknown {
   const rs = xaAirOptLoopBlkRefs(al_vec_ref(al_vec_ref(fx, 0n), b));
   const r1 = ((xaListLen(rs) === 2n) ? ((al_vec_ref(fx, 1n)).get(nth(1n, nth(0n, rs))) ?? null) : null);
   const r2 = ((xaListLen(rs) === 2n) ? ((al_vec_ref(fx, 1n)).get(nth(1n, nth(1n, rs))) ?? null) : null);
@@ -947,7 +975,8 @@ export function xaAirOptLoopSpineNext(b: unknown, lp: unknown, fx: unknown): unk
  * (xa-air-opt-loop-spine-next, at most 4 deep), a deeper ordered guard beating the first `l.ne` one (`best`): the body
  * past the guard is entered only through its continuing arm, and earlier spine exits just leave the loop sooner.
  */
-export function xaAirOptLoopGuardSp(b: unknown, lp: unknown, fx: unknown, gm: bigint, n: bigint, best: unknown): unknown {
+// local
+function xaAirOptLoopGuardSp(b: unknown, lp: unknown, fx: unknown, gm: bigint, n: bigint, best: unknown): unknown {
   const g = xaAirOptLoopGuardAt(b, lp, fx, ((gm > 1n) ? 1n : gm));
   const nx = (((gm < 2n) || (n >= 4n)) ? null : xaAirOptLoopSpineNext(b, lp, fx));
   if ((pairp(g) && (!(al_truthy(nth(9n, g)))))) {
@@ -979,7 +1008,8 @@ export function xaAirOptLoopXP(a: unknown, p: unknown, pval: unknown, fx: unknow
  * Step c of `(l.add X (i c))` or `(l.add (i c) X)` over the IV value of `p`, or nil (c > 0, below 2^20, a
  * multiple of 8 when p is tagged).
  */
-export function xaAirOptLoopAddStep(op: unknown, args: unknown, p: unknown, pval: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopAddStep(op: unknown, args: unknown, p: unknown, pval: unknown, fx: unknown): unknown {
   const c0 = ((xaListLen(args) === 2n) ? xaAirOptLoopImm(nth(1n, args)) : null);
   const c1 = ((xaListLen(args) === 2n) ? xaAirOptLoopImm(nth(0n, args)) : null);
   const c = ((numberp(c0) && al_truthy(xaAirOptLoopXP(nth(0n, args), p, pval, fx))) ? c0 : ((numberp(c1) && al_truthy(xaAirOptLoopXP(nth(1n, args), p, pval, fx))) ? c1 : null));
@@ -1020,7 +1050,8 @@ export function xaAirOptLoopPlainStep(u: unknown, p: unknown, pval: unknown, fx:
  * Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
  * operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
  */
-export function xaAirOptLoopJoinIv(ws: unknown, p: unknown, pval: unknown, lp: unknown, fx: unknown, c: unknown, ovf: unknown, rs: unknown, seen: unknown, n: bigint): unknown {
+// local
+function xaAirOptLoopJoinIv(ws: unknown, p: unknown, pval: unknown, lp: unknown, fx: unknown, c: unknown, ovf: unknown, rs: unknown, seen: unknown, n: bigint): unknown {
   if ((ws === null)) {
     if (numberp(c)) {
       return [c, ovf, rs];
@@ -1054,7 +1085,8 @@ export function xaAirOptLoopJoinIv(ws: unknown, p: unknown, pval: unknown, lp: u
  * Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
  * `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
  */
-export function xaAirOptLoopOvfEdge(q: unknown, mname: unknown, j: unknown, lp: unknown, p: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopOvfEdge(q: unknown, mname: unknown, j: unknown, lp: unknown, p: unknown, fx: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const al = xaAirOptLoopEdgeArgs(al_vec_ref(blocks, q), mname);
   const a = ((al_eq(al, sym("no")) || (j >= xaListLen(al))) ? null : nth(j, al));
@@ -1083,7 +1115,8 @@ export function xaAirOptLoopOvfEdge(q: unknown, mname: unknown, j: unknown, lp: 
 }
 
 /** ('slow r flag) when block r ends in `br flag Q X` whose true arm is block q and false arm another block. */
-export function xaAirOptLoopSlowEdge(q: unknown, r: unknown, blocks: unknown): unknown {
+// local
+function xaAirOptLoopSlowEdge(q: unknown, r: unknown, blocks: unknown): unknown {
   const term = xaAirBlkTerm(al_vec_ref(blocks, r));
   const args = ((term === null) ? null : xaAirTermArgs(term));
   const qn = xaAirBlkName(al_vec_ref(blocks, q));
@@ -1102,7 +1135,8 @@ export function xaAirOptLoopSlowEdge(q: unknown, r: unknown, blocks: unknown): u
 }
 
 /** Folds the edge classes of an overflow-merge latch value into (c flag slow-rs), or nil when inconsistent. */
-export function xaAirOptLoopOvfFold(qs: unknown, mname: unknown, j: unknown, lp: unknown, p: unknown, fx: unknown, c: unknown, flag: unknown, rs: unknown): unknown {
+// local
+function xaAirOptLoopOvfFold(qs: unknown, mname: unknown, j: unknown, lp: unknown, p: unknown, fx: unknown, c: unknown, flag: unknown, rs: unknown): unknown {
   if ((qs === null)) {
     if ((numberp(c) && (!(flag === null)))) {
       return [c, flag, rs];
@@ -1128,7 +1162,8 @@ export function xaAirOptLoopOvfFold(qs: unknown, mname: unknown, j: unknown, lp:
 }
 
 /** Overflow-merge step (c slow-rs) of a tagged latch value `u` that is a body block parameter, or nil. */
-export function xaAirOptLoopOvfStep(u: unknown, lp: unknown, p: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopOvfStep(u: unknown, lp: unknown, p: unknown, fx: unknown): unknown {
   const site = (
     al_truthy(xaAirOptLicmVarP(u))
       ? xaAirOptLicmSite(nth(1n, u), al_vec_ref(fx, 2n), al_vec_ref(fx, 0n))
@@ -1162,7 +1197,8 @@ export function xaAirOptLoopIv(lp: unknown, fx: unknown): unknown {
  * `fix` fact: its raw bits then never move under a GC, so every `(l.val.bits p)` agrees. inv-p marks an inverted
  * guard (exit on the true arm), gblk is the guard block; an `l.ne`/`l.eq` guard needs a power-of-two step.
  */
-export function xaAirOptLoopIvX(lp: unknown, fx: unknown, gm: bigint): unknown {
+// local
+function xaAirOptLoopIvX(lp: unknown, fx: unknown, gm: bigint): unknown {
   const g = xaAirOptLoopGuardSp(al_vec_ref(lp, 0n), lp, fx, gm, 0n, null);
   const h = al_vec_ref(lp, 0n);
   const hps = xaAirBlkParams(al_vec_ref(al_vec_ref(fx, 0n), h));
@@ -1235,7 +1271,8 @@ export function xaAirOptLoopNameVals(ds: unknown, fx: unknown, vmap: unknown, ta
 }
 
 /** Adds fresh names for the destinations of insts[i..n) to the value map: returns (vmap . taken). */
-export function xaAirOptLoopNameInsts(insts: unknown, i: bigint, n: bigint, fx: unknown, vmap: unknown, taken: unknown): unknown {
+// local
+function xaAirOptLoopNameInsts(insts: unknown, i: bigint, n: bigint, fx: unknown, vmap: unknown, taken: unknown): unknown {
   if ((i >= n)) {
     return cons(vmap, taken);
   } else {
@@ -1245,7 +1282,8 @@ export function xaAirOptLoopNameInsts(insts: unknown, i: bigint, n: bigint, fx: 
 }
 
 /** Fresh block and value names for a clone of `blks` (block records): returns #(bmap vmap taken). */
-export function xaAirOptLoopNameBlks(blks: unknown, fx: unknown, sfx: unknown, bmap: unknown, vmap: unknown, taken: unknown): unknown {
+// local
+function xaAirOptLoopNameBlks(blks: unknown, fx: unknown, sfx: unknown, bmap: unknown, vmap: unknown, taken: unknown): unknown {
   if ((blks === null)) {
     return [bmap, vmap, taken];
   } else {
@@ -1287,7 +1325,8 @@ export function xaAirOptLoopRenParams(ps: unknown, vmap: unknown, acc: unknown):
 }
 
 /** Instructions of a cloned block: operands substituted and destinations renamed. */
-export function xaAirOptLoopRenInsts(insts: unknown, i: bigint, n: bigint, vmap: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopRenInsts(insts: unknown, i: bigint, n: bigint, vmap: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -1307,7 +1346,8 @@ export function xaAirOptLoopRenInsts(insts: unknown, i: bigint, n: bigint, vmap:
 }
 
 /** Clone of one block under (bmap vmap): renamed parameters, instructions, edge arguments and in-loop targets. */
-export function xaAirOptLoopCloneBlk(blk: unknown, bmap: unknown, vmap: unknown): unknown {
+// local
+function xaAirOptLoopCloneBlk(blk: unknown, bmap: unknown, vmap: unknown): unknown {
   const insts = xaAirBlkInsts(blk);
   return xaAirMkBlk(
     -1n,
@@ -1331,7 +1371,8 @@ export function xaAirOptLoopClone(blks: unknown, fx: unknown, sfx: unknown, take
 }
 
 /** Tail-recursive list loop of xa-air-opt-loop-clone. */
-export function xaAirOptLoopCloneList(blks: unknown, bmap: unknown, vmap: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopCloneList(blks: unknown, bmap: unknown, vmap: unknown, acc: unknown): unknown {
   if ((blks === null)) {
     return reverse(acc);
   } else {
@@ -1349,7 +1390,8 @@ export function xaAirOptLoopCurBlks(bids: unknown, rm: unknown, blocks: unknown,
 }
 
 /** Replaces, in a block list, the block named `name` by the block record `nblk`. */
-export function xaAirOptLoopReplaceNamed(blks: unknown, name: unknown, nblk: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopReplaceNamed(blks: unknown, name: unknown, nblk: unknown, acc: unknown): unknown {
   if ((blks === null)) {
     return reverse(acc);
   } else if (al_equal(xaAirBlkName(head(blks)), name)) {
@@ -1454,7 +1496,8 @@ export function xaAirOptLoopFold(op: unknown, cs: unknown, ms: unknown, fx: unkn
 }
 
 /** Map of every destination name of the instructions `insts`. */
-export function xaAirOptLoopFoldDefs(insts: unknown, m: unknown): unknown {
+// local
+function xaAirOptLoopFoldDefs(insts: unknown, m: unknown): unknown {
   if ((insts === null)) {
     return m;
   } else {
@@ -1463,7 +1506,8 @@ export function xaAirOptLoopFoldDefs(insts: unknown, m: unknown): unknown {
 }
 
 /** Map of the variable operands of `cs` that `defs` defines (folded during the walk). */
-export function xaAirOptLoopFoldPend(cs: unknown, defs: unknown, m: unknown): unknown {
+// local
+function xaAirOptLoopFoldPend(cs: unknown, defs: unknown, m: unknown): unknown {
   if ((cs === null)) {
     return m;
   } else if ((al_truthy(xaAirOptLicmVarP(head(cs))) && defs.has(nth(1n, head(cs))))) {
@@ -1477,7 +1521,8 @@ export function xaAirOptLoopFoldPend(cs: unknown, defs: unknown, m: unknown): un
  * Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
  * (acc . state), acc nil before the first. Returns the pair.
  */
-export function xaAirOptLoopFoldOuts(op: unknown, cs: unknown, defs: unknown, seen: unknown, s: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopFoldOuts(op: unknown, cs: unknown, defs: unknown, seen: unknown, s: unknown, fx: unknown): unknown {
   if ((cs === null)) {
     return s;
   } else if ((seen.has(al_str(head(cs))) ||
@@ -1489,7 +1534,8 @@ export function xaAirOptLoopFoldOuts(op: unknown, cs: unknown, defs: unknown, se
 }
 
 /** Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state). */
-export function xaAirOptLoopFoldOne(op: unknown, c: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopFoldOne(op: unknown, c: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
   const z = xaAirOptLoopEmit(ms, "lv_z", "i64", "l.zext", [[sym("imm-type"), "i64"], c], fx);
   if ((acc === null)) {
     return z;
@@ -1502,7 +1548,8 @@ export function xaAirOptLoopFoldOne(op: unknown, c: unknown, acc: unknown, ms: u
  * Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
  * flag among its destinations is folded once. Returns (acc . state).
  */
-export function xaAirOptLoopFoldWalk(op: unknown, insts: unknown, pend: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopFoldWalk(op: unknown, insts: unknown, pend: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
   if ((insts === null)) {
     return cons(acc, ms);
   } else {
@@ -1512,7 +1559,8 @@ export function xaAirOptLoopFoldWalk(op: unknown, insts: unknown, pend: unknown,
 }
 
 /** Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state). */
-export function xaAirOptLoopFoldDsts(op: unknown, ds: unknown, pend: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopFoldDsts(op: unknown, ds: unknown, pend: unknown, acc: unknown, ms: unknown, fx: unknown): unknown {
   if ((ds === null)) {
     return [pend, acc, ms];
   } else if (pend.has(nth(0n, head(ds)))) {
@@ -1538,7 +1586,8 @@ export function xaAirOptLoopAllLatchesInvP(latches: unknown, hname: unknown, pna
 }
 
 /** Common variable name passed at parameter index `k` by all outside predecessors `outs` into `hname`, or nil. */
-export function xaAirOptLoopOutsSameVar(outs: unknown, hname: unknown, k: bigint, blocks: unknown, cur: unknown): unknown {
+// local
+function xaAirOptLoopOutsSameVar(outs: unknown, hname: unknown, k: bigint, blocks: unknown, cur: unknown): unknown {
   if ((outs === null)) {
     return cur;
   } else {
@@ -1553,7 +1602,8 @@ export function xaAirOptLoopOutsSameVar(outs: unknown, hname: unknown, k: bigint
 }
 
 /** Merges propagatable facts (`fix`, `kind`, and dominating `len-of`) from `src-facts` into `dst-facts`. */
-export function xaAirOptLoopMergeFacts(srcFacts: unknown, dstFacts: unknown, pty: unknown, h: unknown, fx: unknown, changed: unknown): unknown {
+// local
+function xaAirOptLoopMergeFacts(srcFacts: unknown, dstFacts: unknown, pty: unknown, h: unknown, fx: unknown, changed: unknown): unknown {
   if ((srcFacts === null)) {
     return cons(dstFacts, changed);
   } else {
@@ -1567,7 +1617,8 @@ export function xaAirOptLoopMergeFacts(srcFacts: unknown, dstFacts: unknown, pty
 }
 
 /** Propagates invariant facts into the parameters of one loop header `h`: returns (new-params extra-fm changed-p). */
-export function xaAirOptLoopPropParams(ps: unknown, k: bigint, h: unknown, hname: unknown, latches: unknown, outs: unknown, fx: unknown, fm: unknown, acc: unknown, changed: unknown): unknown {
+// local
+function xaAirOptLoopPropParams(ps: unknown, k: bigint, h: unknown, hname: unknown, latches: unknown, outs: unknown, fx: unknown, fm: unknown, acc: unknown, changed: unknown): unknown {
   if ((ps === null)) {
     return [reverse(acc), fm, changed];
   } else {
@@ -1590,7 +1641,8 @@ export function xaAirOptLoopPropParams(ps: unknown, k: bigint, h: unknown, hname
 }
 
 /** Walks RPO headers (outer before inner) propagating invariant `kind`, `fix` and `len-of` facts across nested loops. */
-export function xaAirOptLoopPropHdrs(rpo: unknown, fx: unknown, rm: unknown, fm: unknown, changed: unknown): unknown {
+// local
+function xaAirOptLoopPropHdrs(rpo: unknown, fx: unknown, rm: unknown, fm: unknown, changed: unknown): unknown {
   if ((rpo === null)) {
     return cons(rm, changed);
   } else {
@@ -1629,7 +1681,8 @@ export function xaAirOptLoopPropHdrs(rpo: unknown, fx: unknown, rm: unknown, fm:
  * Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
  * `fn`, given its already built (non-nil) function context `fx`.
  */
-export function xaAirOptLoopPropFactsFx(fn: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopPropFactsFx(fn: unknown, fx: unknown): unknown {
   const r = xaAirOptLoopPropHdrs(al_vec_ref(fx, 4n), fx, new Map(), new Map(), null);
   if ((!al_truthy(tail(r)))) {
     return fn;
@@ -1639,7 +1692,8 @@ export function xaAirOptLoopPropFactsFx(fn: unknown, fx: unknown): unknown {
 }
 
 /** Rebuilds `fn` from `fx` with replaced blocks `rm`. */
-export function xaAirOptOptRebuildOrNoop(fn: unknown, fx: unknown, rm: unknown): unknown {
+// local
+function xaAirOptOptRebuildOrNoop(fn: unknown, fx: unknown, rm: unknown): unknown {
   return xaAirOptRebuildFn(
     fn,
     xaAirListToVec(xaAirOptLoopBlkList(al_vec_ref(fx, 0n), 0n, al_len(al_vec_ref(fx, 0n)), rm, null, null))
@@ -1684,7 +1738,8 @@ export function xaAirOptLoopInvI64P(k: unknown, lp: unknown, fx: unknown): unkno
  * Linear form (s S ts c), S dropped when s = 0, or nil past the small ranges the dispatch assumes (|s|, |k| <= 2^20,
  * |c| <= 2^32, at most 4 terms).
  */
-export function xaAirOptLoopLinMk(s: bigint, sv: unknown, ts: unknown, c: bigint): unknown {
+// local
+function xaAirOptLoopLinMk(s: bigint, sv: unknown, ts: unknown, c: bigint): unknown {
   if (((s > 1048576n) ||
     (s < -1048576n) ||
     (c > 4294967296n) ||
@@ -1698,7 +1753,8 @@ export function xaAirOptLoopLinMk(s: bigint, sv: unknown, ts: unknown, c: bigint
 }
 
 /** True when every term coefficient of `ts` lies in -2^20..2^20. */
-export function xaAirOptLoopLinSmallP(ts: unknown): unknown {
+// local
+function xaAirOptLoopLinSmallP(ts: unknown): unknown {
   if ((ts === null)) {
     return true;
   } else if (((head(head(ts)) > 1048576n) || (head(head(ts)) < -1048576n))) {
@@ -1709,7 +1765,8 @@ export function xaAirOptLoopLinSmallP(ts: unknown): unknown {
 }
 
 /** Term list `ts` with `(k . a)` added: k joins the coefficient of an equal operand (a zero sum drops the term). */
-export function xaAirOptLoopLinT1(ts: unknown, k: bigint, a: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopLinT1(ts: unknown, k: bigint, a: unknown, acc: unknown): unknown {
   if ((ts === null)) {
     if ((k === 0n)) {
       return reverse(acc);
@@ -1731,7 +1788,8 @@ export function xaAirOptLoopLinT1(ts: unknown, k: bigint, a: unknown, acc: unkno
 }
 
 /** Term list `ts` plus every term of `us` scaled by `k`. */
-export function xaAirOptLoopLinTs(ts: unknown, us: unknown, k: bigint): unknown {
+// local
+function xaAirOptLoopLinTs(ts: unknown, us: unknown, k: bigint): unknown {
   if ((us === null)) {
     return ts;
   } else {
@@ -1740,7 +1798,8 @@ export function xaAirOptLoopLinTs(ts: unknown, us: unknown, k: bigint): unknown 
 }
 
 /** Linear form l1 + k*l2 (|k| at most 2^20), or nil when either is nil or both scale the base by different strides. */
-export function xaAirOptLoopLinAdd(l1: unknown, l2: unknown, k: bigint): unknown {
+// local
+function xaAirOptLoopLinAdd(l1: unknown, l2: unknown, k: bigint): unknown {
   if (((l1 === null) ||
     (l2 === null) ||
     ((!(nth(0n, l1) === 0n)) && (!(nth(0n, l2) === 0n)) && (!(al_equal(nth(1n, l1), nth(1n, l2))))))) {
@@ -1751,7 +1810,8 @@ export function xaAirOptLoopLinAdd(l1: unknown, l2: unknown, k: bigint): unknown
 }
 
 /** Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand, else nil. */
-export function xaAirOptLoopLinStr(l: unknown, y: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopLinStr(l: unknown, y: unknown, lp: unknown, fx: unknown): unknown {
   if ((pairp(l) &&
     (!(nth(0n, l) === 0n)) &&
     (nth(1n, l) === null) &&
@@ -1769,7 +1829,8 @@ export function xaAirOptLoopLinStr(l: unknown, y: unknown, lp: unknown, fx: unkn
  * invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
  * disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
  */
-export function xaAirOptLoopLin(a: unknown, b: unknown, lp: unknown, iv: unknown, fx: unknown, d: bigint): unknown {
+// local
+function xaAirOptLoopLin(a: unknown, b: unknown, lp: unknown, iv: unknown, fx: unknown, d: bigint): unknown {
   const op = xaAirOptLoopDefOp(a, fx);
   const args = xaAirOptLoopDefArgs(a, fx);
   const x = nth(0n, args);
@@ -1814,7 +1875,8 @@ export function xaAirOptLoopLin(a: unknown, b: unknown, lp: unknown, iv: unknown
 }
 
 /** Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper. */
-export function xaAirOptLoopLin1(a: unknown, b: unknown, lp: unknown, iv: unknown, fx: unknown, d: bigint): unknown {
+// local
+function xaAirOptLoopLin1(a: unknown, b: unknown, lp: unknown, iv: unknown, fx: unknown, d: bigint): unknown {
   return xaAirOptLoopLin(a, b, lp, iv, fx, al_wrap((d + 1n)));
 }
 
@@ -1855,7 +1917,8 @@ export function xaAirOptLoopIdx(i: unknown, lp: unknown, iv: unknown, fx: unknow
  * index of spec xa-air-opt-loop-idx (not a negative constant, which always wraps from the end) and N an invariant
  * length operand; else nil.
  */
-export function xaAirOptLoopCheck(b: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopCheck(b: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
   const term = xaAirBlkTerm(al_vec_ref(al_vec_ref(fx, 0n), b));
   const args = ((term === null) ? null : xaAirTermArgs(term));
   const c = (
@@ -1908,7 +1971,8 @@ export function xaAirOptLoopCheck(b: unknown, lp: unknown, iv: unknown, fx: unkn
  * below its limit there), at most 128. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
  * they never pollute the fast-path dispatch conjunction.
  */
-export function xaAirOptLoopChecks(bids: unknown, lp: unknown, iv: unknown, fx: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopChecks(bids: unknown, lp: unknown, iv: unknown, fx: unknown, acc: unknown): unknown {
   if (((bids === null) || (xaListLen(acc) >= 128n))) {
     return reverse(acc);
   } else if (((head(bids) === al_vec_ref(lp, 0n)) ||
@@ -1951,7 +2015,8 @@ export function xaAirOptLoopOvf(op: unknown, a: unknown, b: unknown, st: unknown
 }
 
 /** Adds one term holding when no overflow flag of the state's `bad` list is set: returns the state (nil stays nil). */
-export function xaAirOptLoopNobad(st: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopNobad(st: unknown, fx: unknown): unknown {
   if (((st === null) || (al_vec_ref(st, 1n) === null))) {
     return st;
   } else {
@@ -1966,7 +2031,8 @@ export function xaAirOptLoopNobad(st: unknown, fx: unknown): unknown {
  * and L + c are redone overflow-checked, so `X + k` never wraps below L' + c. A constant L' is folded only inside the
  * fixnum range the compiler computes in. Returns (limit . state), or nil for a BigInt L or an out-of-range constant.
  */
-export function xaAirOptLoopLeff(iv: unknown, l: unknown, st: unknown, fx: unknown, ck: unknown): unknown {
+// local
+function xaAirOptLoopLeff(iv: unknown, l: unknown, st: unknown, fx: unknown, ck: unknown): unknown {
   const k = al_vec_ref(iv, 14n);
   const incl = al_vec_ref(iv, 13n);
   const lv = xaAirOptLoopImm(l);
@@ -2000,7 +2066,8 @@ export function xaAirOptLoopLeff(iv: unknown, l: unknown, st: unknown, fx: unkno
 }
 
 /** `(op a b)` into the dispatch state: overflow-checked (xa-air-opt-loop-ovf) when `ck`, else wrapping. */
-export function xaAirOptLoopOp2(ck: unknown, op: unknown, a: unknown, b: unknown, st: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopOp2(ck: unknown, op: unknown, a: unknown, b: unknown, st: unknown, fx: unknown): unknown {
   if (al_truthy(ck)) {
     return xaAirOptLoopOvf((op + ".ovf"), a, b, st, fx);
   } else {
@@ -2023,7 +2090,8 @@ export function xaAirOptLoopMatTs(ts: unknown, lp: unknown, fx: unknown, am: unk
 }
 
 /** Group list `gs` of (key cmin cmax) with the constant `c` joined to the group of `key` (a new one when absent). */
-export function xaAirOptLoopGput(gs: unknown, key: unknown, c: bigint, acc: unknown): unknown {
+// local
+function xaAirOptLoopGput(gs: unknown, key: unknown, c: bigint, acc: unknown): unknown {
   if ((gs === null)) {
     return reverse(cons([key, c, c], acc));
   } else if (al_equal(head(head(gs)), key)) {
@@ -2041,7 +2109,8 @@ export function xaAirOptLoopGput(gs: unknown, key: unknown, c: bigint, acc: unkn
  * Dispatch groups (key cmin cmax) of the checks `cks`: checks of one length N whose indices differ only in c share
  * the key (N base sar s S terms) of materialized operands. Returns (groups . ms), or nil.
  */
-export function xaAirOptLoopGroups(cks: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopGroups(cks: unknown, lp: unknown, fx: unknown, am: unknown, ms: unknown, acc: unknown): unknown {
   if ((cks === null)) {
     return cons(acc, ms);
   } else {
@@ -2119,7 +2188,8 @@ export function xaAirOptLoopGend(w: unknown, s: bigint, tt: unknown, c: bigint, 
  * cmin >= 0 and hi = s*Whi + T + cmax < N (W the endpoints times S, swapped for s < 0; shifted right by 3 under sar),
  * exactly the conjunction of its checks. Returns the state, or nil for a negative constant endpoint.
  */
-export function xaAirOptLoopGcond(g: unknown, ep: unknown, st: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopGcond(g: unknown, ep: unknown, st: unknown, fx: unknown): unknown {
   const key = nth(0n, g);
   const s = nth(3n, key);
   const sv = nth(4n, key);
@@ -2158,7 +2228,8 @@ export function xaAirOptLoopGcond(g: unknown, ep: unknown, st: unknown, fx: unkn
 }
 
 /** Dispatch terms of every group: returns the state or nil. */
-export function xaAirOptLoopGconds(gs: unknown, ep: unknown, st: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopGconds(gs: unknown, ep: unknown, st: unknown, fx: unknown): unknown {
   if (((gs === null) || (st === null))) {
     return st;
   } else {
@@ -2224,7 +2295,8 @@ function xaAirOptLoopSemitUrem(st: unknown, rd: unknown, c: bigint, fx: unknown)
   return xaAirOptLoopSemit(tail(qd), "lv_rm", "i64", "l.sub", [rd, head(qd)], fx);
 }
 
-export function xaAirOptLoopBceCondEx(cks: unknown, fcks: unknown, wf: unknown, lp: unknown, iv: unknown, fx: unknown, dk: unknown, trapOk: unknown): unknown {
+// local
+function xaAirOptLoopBceCondEx(cks: unknown, fcks: unknown, wf: unknown, lp: unknown, iv: unknown, fx: unknown, dk: unknown, trapOk: unknown): unknown {
   const am = al_vec_ref(dk, 2n);
   const pval = al_vec_ref(iv, 2n);
   const c = al_vec_ref(iv, 5n);
@@ -2366,7 +2438,8 @@ export function xaAirOptLoopDset(ds: unknown, m: unknown): unknown {
 }
 
 /** Adds to `acc` (a set) the names of `defs` read by the operands, edge arguments or `len-of` facts in `ops`. */
-export function xaAirOptLoopUsesOps(ops: unknown, defs: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopUsesOps(ops: unknown, defs: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return acc;
   } else {
@@ -2386,7 +2459,8 @@ export function xaAirOptLoopUsesOps(ops: unknown, defs: unknown, acc: unknown): 
 }
 
 /** Adds the uses of `defs` by insts[i..n) to a set. */
-export function xaAirOptLoopUsesInsts(insts: unknown, i: bigint, n: bigint, defs: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopUsesInsts(insts: unknown, i: bigint, n: bigint, defs: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -2412,7 +2486,8 @@ export function xaAirOptLoopOutUses(blocks: unknown, b: bigint, nb: bigint, body
 }
 
 /** Adds the uses of `defs` by the `len-of` facts of block parameters to a set. */
-export function xaAirOptLoopUsesParams(ps: unknown, defs: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopUsesParams(ps: unknown, defs: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -2424,7 +2499,8 @@ export function xaAirOptLoopUsesParams(ps: unknown, defs: unknown, acc: unknown)
  * Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
  * values' types and their facts minus `len-of`.
  */
-export function xaAirOptLoopExitParams(us: unknown, fx: unknown, taken: unknown, ps: unknown, subst: unknown): unknown {
+// local
+function xaAirOptLoopExitParams(us: unknown, fx: unknown, taken: unknown, ps: unknown, subst: unknown): unknown {
   if ((us === null)) {
     return [reverse(ps), subst, taken];
   } else {
@@ -2436,7 +2512,8 @@ export function xaAirOptLoopExitParams(us: unknown, fx: unknown, taken: unknown,
 }
 
 /** Rewrites every block outside the loop body through `subst`, into the replacement map. */
-export function xaAirOptLoopSubstOut(blocks: unknown, b: bigint, nb: bigint, body: unknown, subst: unknown, rm: unknown): unknown {
+// local
+function xaAirOptLoopSubstOut(blocks: unknown, b: bigint, nb: bigint, body: unknown, subst: unknown, rm: unknown): unknown {
   if ((b >= nb)) {
     return rm;
   } else {
@@ -2451,7 +2528,8 @@ export function xaAirOptLoopSubstOut(blocks: unknown, b: bigint, nb: bigint, bod
  * dedicated exit blocks entered only from `rg` (single guard-only exit fast path, or disjoint multi-exit LCSSA).
  * Returns (replacements . taken), or 'no when exits share outside blocks or have outside predecessors.
  */
-export function xaAirOptLoopLcssa(lp: unknown, iv: unknown, fx: unknown, rg: unknown, taken: unknown, multiOk: unknown): unknown {
+// local
+function xaAirOptLoopLcssa(lp: unknown, iv: unknown, fx: unknown, rg: unknown, taken: unknown, multiOk: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const h = al_vec_ref(iv, 12n);
   const defs = xaAirOptLoopDefs(tail(rg), blocks, new Map());
@@ -2651,7 +2729,8 @@ function xaAirOptLoopLcssaMulti(lp: unknown, fx: unknown, rg: unknown, defs: unk
  * True when every successor of the region blocks `bids` but the guard block `g` lies in the region `set` or is a
  * terminal block reading no region value `defs` (a shared trap, which both copies may then enter).
  */
-export function xaAirOptLoopShutP(bids: unknown, g: bigint, set_2: unknown, blocks: unknown, blkidx: unknown, defs: unknown): unknown {
+// local
+function xaAirOptLoopShutP(bids: unknown, g: bigint, set_2: unknown, blocks: unknown, blkidx: unknown, defs: unknown): unknown {
   if ((bids === null)) {
     return true;
   } else if (((head(bids) === g) ||
@@ -2663,7 +2742,8 @@ export function xaAirOptLoopShutP(bids: unknown, g: bigint, set_2: unknown, bloc
 }
 
 /** Successor test of xa-air-opt-loop-shut-p over the block references `refs`. */
-export function xaAirOptLoopShutRefsP(refs: unknown, set_2: unknown, blocks: unknown, blkidx: unknown, defs: unknown): unknown {
+// local
+function xaAirOptLoopShutRefsP(refs: unknown, set_2: unknown, blocks: unknown, blkidx: unknown, defs: unknown): unknown {
   const s = ((refs === null) ? null : (blkidx.get(nth(1n, head(refs))) ?? null));
   if ((refs === null)) {
     return true;
@@ -2678,7 +2758,8 @@ export function xaAirOptLoopShutRefsP(refs: unknown, set_2: unknown, blocks: unk
 }
 
 /** Variable operands of a name list. */
-export function xaAirOptLoopNameVars(ns: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopNameVars(ns: unknown, acc: unknown): unknown {
   if ((ns === null)) {
     return reverse(acc);
   } else {
@@ -2687,7 +2768,8 @@ export function xaAirOptLoopNameVars(ns: unknown, acc: unknown): unknown {
 }
 
 /** True when every name is defined in a body block of loop `lp` that dominates block `g`. */
-export function xaAirOptLoopAllInP(ns: unknown, g: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopAllInP(ns: unknown, g: unknown, lp: unknown, fx: unknown): unknown {
   const d = ((ns === null) ? null : xaAirOptLoopDblk(head(ns), fx));
   if ((ns === null)) {
     return true;
@@ -2754,7 +2836,8 @@ export function xaAirOptLoopCkBids(cks: unknown, acc: unknown): unknown {
 }
 
 /** Loop BCE versioning of one canonical loop with at least one bounds check. */
-export function xaAirOptLoopBce(fn: unknown, fx: unknown, lp: unknown, iv: unknown): unknown {
+// local
+function xaAirOptLoopBce(fn: unknown, fx: unknown, lp: unknown, iv: unknown): unknown {
   return xaAirOptLoopBceN(fn, fx, lp, iv, 1n);
 }
 
@@ -2762,7 +2845,8 @@ export function xaAirOptLoopBce(fn: unknown, fx: unknown, lp: unknown, iv: unkno
  * Loop BCE/FFI/writable versioning of one canonical loop with at least `mn` bounds/FFI/writable guards, or (when
  * `mn == 1`) any hoistable writable-setter plan (`wf`) even after `(len-is N)` folded away all bounds checks.
  */
-export function xaAirOptLoopBceN(fn: unknown, fx: unknown, lp: unknown, iv: unknown, mn: bigint): unknown {
+// local
+function xaAirOptLoopBceN(fn: unknown, fx: unknown, lp: unknown, iv: unknown, mn: bigint): unknown {
   const cks = xaAirOptLoopChecks(al_vec_ref(lp, 2n), lp, iv, fx, null);
   const fcks = xaAirOptLoopFfiChecks(al_vec_ref(lp, 2n), lp, iv, fx, null);
   const nck = al_wrap((xaListLen(cks) + xaListLen(fcks)));
@@ -2810,7 +2894,8 @@ export function xaAirOptLoopRegion(lp: unknown, fx: unknown): unknown {
 }
 
 /** Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions. */
-export function xaAirOptLoopDomtree(rpo: unknown, h: unknown, fx: unknown, set_2: unknown, rev: unknown, ni: bigint): unknown {
+// local
+function xaAirOptLoopDomtree(rpo: unknown, h: unknown, fx: unknown, set_2: unknown, rev: unknown, ni: bigint): unknown {
   if (((xaListLen(rev) > 40n) || (ni > 400n))) {
     return null;
   } else if ((rpo === null)) {
@@ -2823,7 +2908,8 @@ export function xaAirOptLoopDomtree(rpo: unknown, h: unknown, fx: unknown, set_2
 }
 
 /** Tail-recursive scan of xa-air-opt-loop-region over the body ids. */
-export function xaAirOptLoopSinks(bids: unknown, lp: unknown, fx: unknown, set_2: unknown, rev: unknown, nrev: bigint): unknown {
+// local
+function xaAirOptLoopSinks(bids: unknown, lp: unknown, fx: unknown, set_2: unknown, rev: unknown, nrev: bigint): unknown {
   if ((bids === null)) {
     return cons(set_2, reverse(rev));
   } else {
@@ -2836,7 +2922,8 @@ export function xaAirOptLoopSinks(bids: unknown, lp: unknown, fx: unknown, set_2
  * Adds the terminal targets among `refs` whose predecessors all lie in the body to the region: returns `(set rev nrev)`.
  * A sink also reached from outside the body would stay reachable from the clone through that path.
  */
-export function xaAirOptLoopSinksRefs(refs: unknown, lp: unknown, fx: unknown, set_2: unknown, rev: unknown, nrev: bigint): unknown {
+// local
+function xaAirOptLoopSinksRefs(refs: unknown, lp: unknown, fx: unknown, set_2: unknown, rev: unknown, nrev: bigint): unknown {
   if ((refs === null)) {
     return [set_2, rev, nrev];
   } else {
@@ -3211,7 +3298,8 @@ export function xaAirOptLoopBceApply(fn: unknown, fx: unknown, lp: unknown, iv: 
  * True when `rtn` names a packed setter routine (`rt_fbip_*_vec_set`, `rt_b_*_vec_set` of the five packed kinds): it
  * stores in place and returns its vector, returns a copy of the same length, or raises.
  */
-export function xaAirOptLoopSetRtP(rtn: unknown): unknown {
+// local
+function xaAirOptLoopSetRtP(rtn: unknown): unknown {
   return (
     stringp(rtn) &&
     (
@@ -3278,7 +3366,8 @@ export function xaAirOptLoopInArgs(j: bigint, preds: unknown, blocks: unknown, b
 }
 
 /** Operands whose length the value `vn` of loop `lp` has (see xa-air-opt-loop-leneq-p), or 'no. */
-export function xaAirOptLoopLeneqSrcs(vn: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopLeneqSrcs(vn: unknown, lp: unknown, fx: unknown): unknown {
   const site = xaAirOptLicmSite(vn, al_vec_ref(fx, 2n), al_vec_ref(fx, 0n));
   const b = (pairp(site) ? nth(0n, site) : null);
   const ins = (pairp(site) ? nth(1n, site) : null);
@@ -3309,7 +3398,8 @@ export function xaAirOptLoopLeneqSrcs(vn: unknown, lp: unknown, fx: unknown): un
  * iteration: `pn` itself, or a value all of whose sources (xa-air-opt-loop-leneq-srcs) do. `seen` skips values already
  * expanded; at most 256 values are examined.
  */
-export function xaAirOptLoopLeneqP(ws: unknown, pn: unknown, lp: unknown, fx: unknown, seen: unknown, n: bigint): unknown {
+// local
+function xaAirOptLoopLeneqP(ws: unknown, pn: unknown, lp: unknown, fx: unknown, seen: unknown, n: bigint): unknown {
   if ((ws === null)) {
     return true;
   } else if (((n > 256n) || (!al_truthy(xaAirOptLicmVarP(head(ws)))))) {
@@ -3350,7 +3440,8 @@ export function xaAirOptLoopLenstableP(pn: unknown, lp: unknown, fx: unknown): u
  * chain's later updates are; every such value is a vector of P's packed kind (a setter returns its vector or a copy
  * of it, or raises), so offset 3 is its length word even when V itself carries no kind fact.
  */
-export function xaAirOptLoopStableLenHp(op: unknown, args: unknown, lp: unknown, fx: unknown, am: unknown): unknown {
+// local
+function xaAirOptLoopStableLenHp(op: unknown, args: unknown, lp: unknown, fx: unknown, am: unknown): unknown {
   if ((al_equal(op, "l.load") &&
     (xaListLen(args) === 3n) &&
     pairp(nth(0n, args)) &&
@@ -3365,7 +3456,8 @@ export function xaAirOptLoopStableLenHp(op: unknown, args: unknown, lp: unknown,
 }
 
 /** First header parameter of `ps` that `am` covers, that is length-stable, and that operand `v` is length-equal to. */
-export function xaAirOptLoopLenHp(ps: unknown, v: unknown, lp: unknown, fx: unknown, am: unknown): unknown {
+// local
+function xaAirOptLoopLenHp(ps: unknown, v: unknown, lp: unknown, fx: unknown, am: unknown): unknown {
   if ((ps === null)) {
     return null;
   } else if (al_truthy((() => {
@@ -3387,7 +3479,8 @@ export function xaAirOptLoopLenHp(ps: unknown, v: unknown, lp: unknown, fx: unkn
 }
 
 /** Forcing map `m` with the check block H and the probe block W of every site forced to their pass arm (1). */
-export function xaAirOptLoopFmapSites(sites: unknown, m: unknown): unknown {
+// local
+function xaAirOptLoopFmapSites(sites: unknown, m: unknown): unknown {
   if ((sites === null)) {
     return m;
   } else {
@@ -3396,7 +3489,8 @@ export function xaAirOptLoopFmapSites(sites: unknown, m: unknown): unknown {
 }
 
 /** Block ids of the block references `refs` pushed onto the worklist `wl`. */
-export function xaAirOptLoopRefIds(refs: unknown, blkidx: unknown, wl: unknown): unknown {
+// local
+function xaAirOptLoopRefIds(refs: unknown, blkidx: unknown, wl: unknown): unknown {
   if ((refs === null)) {
     return wl;
   } else {
@@ -3408,7 +3502,8 @@ export function xaAirOptLoopRefIds(refs: unknown, blkidx: unknown, wl: unknown):
  * Blocks of the body set `body` reachable from the worklist `wl` when each block of the forcing map `fm` follows only
  * the forced arm of its `br`: a set.
  */
-export function xaAirOptLoopReach(wl: unknown, fm: unknown, blocks: unknown, blkidx: unknown, body: unknown, seen: unknown): unknown {
+// local
+function xaAirOptLoopReach(wl: unknown, fm: unknown, blocks: unknown, blkidx: unknown, body: unknown, seen: unknown): unknown {
   if ((wl === null)) {
     return seen;
   } else if (((!numberp(head(wl))) || seen.has(head(wl)) || (!body.has(head(wl))))) {
@@ -3430,7 +3525,8 @@ export function xaAirOptLoopReach(wl: unknown, fm: unknown, blocks: unknown, blk
 }
 
 /** True when every instruction of insts[i..n) keeps a pwf proof (xa-air-pwf-safe-inst-p). */
-export function xaAirOptLoopSafeInstsP(insts: unknown, i: bigint, n: bigint): unknown {
+// local
+function xaAirOptLoopSafeInstsP(insts: unknown, i: bigint, n: bigint): unknown {
   if ((i >= n)) {
     return true;
   } else if (al_truthy(xaAirPwfSafeInstP(al_vec_ref(insts, i)))) {
@@ -3441,7 +3537,8 @@ export function xaAirOptLoopSafeInstsP(insts: unknown, i: bigint, n: bigint): un
 }
 
 /** True when every instruction of the blocks `ids` keeps a pwf proof. */
-export function xaAirOptLoopSafeBlksP(ids: unknown, blocks: unknown): unknown {
+// local
+function xaAirOptLoopSafeBlksP(ids: unknown, blocks: unknown): unknown {
   if ((ids === null)) {
     return true;
   } else if (al_truthy((() => {
@@ -3510,7 +3607,8 @@ function xaAirOptLoopIdentWl(ws: unknown, lp: unknown, fx: unknown, rs: unknown,
 }
 
 /** Header parameter that the value `v` is on every path reachable under the forcing (the set `rs`), or nil. */
-export function xaAirOptLoopIdent(v: unknown, lp: unknown, fx: unknown, rs: unknown, n: bigint): unknown {
+// local
+function xaAirOptLoopIdent(v: unknown, lp: unknown, fx: unknown, rs: unknown, n: bigint): unknown {
   const _ = n;
   return xaAirOptLoopIdentWl([[sym("var"), v]], lp, fx, rs, new Map(), null, 0n);
 }
@@ -3519,7 +3617,8 @@ export function xaAirOptLoopIdent(v: unknown, lp: unknown, fx: unknown, rs: unkn
  * Distinct container header parameters of `sites` (xa-air-opt-loop-ident under the reachable set `rs`) consed onto
  * `acc`, or 'no when some container is not one or its latch argument is not that very parameter.
  */
-export function xaAirOptLoopWfHps(sites: unknown, lp: unknown, fx: unknown, rs: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopWfHps(sites: unknown, lp: unknown, fx: unknown, rs: unknown, acc: unknown): unknown {
   if ((sites === null)) {
     return acc;
   } else {
@@ -3568,7 +3667,8 @@ export function xaAirOptLoopWfSites(bids: unknown, blocks: unknown, preds: unkno
  * Map from each site's check block H to the length of its trailing single-use sandbox test (xa-air-pwf-sb-tail),
  * which the forced clone drops.
  */
-export function xaAirOptLoopHdrop(sites: unknown, blocks: unknown, uses: unknown, m: unknown): unknown {
+// local
+function xaAirOptLoopHdrop(sites: unknown, blocks: unknown, uses: unknown, m: unknown): unknown {
   if ((sites === null)) {
     return m;
   } else {
@@ -3666,7 +3766,8 @@ function xaAirOptLoopWrCondsRec(hps: unknown, am: unknown, ms: unknown, rterms: 
 }
 
 /** Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`. */
-export function xaAirOptLoopWrConds(hps: unknown, am: unknown, ms: unknown, terms: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopWrConds(hps: unknown, am: unknown, ms: unknown, terms: unknown, fx: unknown): unknown {
   const r = xaAirOptLoopWrCondsRec(hps, am, ms, null, null, fx);
   return cons(xaAppendFast(terms, reverse(head(r))), tail(r));
 }
@@ -3745,7 +3846,8 @@ export function xaAirOptLoopAttrAnyP(blocks: unknown, b: bigint, nb: bigint, key
  * The blocks `b..nb-1` with every `lv-wdisp` dispatch `br c F S` replaced by an unmarked `jump S` that keeps its
  * parameters and instructions, as a list: LICM or GVN may have placed values there that the original loop uses.
  */
-export function xaAirOptLoopUnforceBlks(blocks: unknown, b: bigint, nb: bigint, acc: unknown): unknown {
+// local
+function xaAirOptLoopUnforceBlks(blocks: unknown, b: bigint, nb: bigint, acc: unknown): unknown {
   if ((b >= nb)) {
     return reverse(acc);
   } else {
@@ -3774,7 +3876,8 @@ export function xaAirOptLoopUnforceBlks(blocks: unknown, b: bigint, nb: bigint, 
 }
 
 /** Names of the `lv-wdisp` blocks of `b..nb-1` as a set. */
-export function xaAirOptLoopWdispNames(blocks: unknown, b: bigint, nb: bigint, m: unknown): unknown {
+// local
+function xaAirOptLoopWdispNames(blocks: unknown, b: bigint, nb: bigint, m: unknown): unknown {
   if ((b >= nb)) {
     return m;
   } else if (al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, b)), "lv-wdisp"))) {
@@ -3788,7 +3891,8 @@ export function xaAirOptLoopWdispNames(blocks: unknown, b: bigint, nb: bigint, m
  * True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
  * ownership probe or a CPU-feature query), so it can go once nothing uses that result.
  */
-export function xaAirOptLoopDeadOpP(ins: unknown): unknown {
+// local
+function xaAirOptLoopDeadOpP(ins: unknown): unknown {
   const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
   const k = xaAirOptLicmOpClass(op);
   return (
@@ -3840,7 +3944,8 @@ export function xaAirOptLoopDeadOpP(ins: unknown): unknown {
 }
 
 /** Use counts `uses` with one use of every variable operand of `args` taken back. */
-export function xaAirOptLoopUnuse(args: unknown, uses: unknown): unknown {
+// local
+function xaAirOptLoopUnuse(args: unknown, uses: unknown): unknown {
   if ((args === null)) {
     return uses;
   } else if (al_truthy(xaAirOptLicmVarP(head(args)))) {
@@ -3856,7 +3961,8 @@ export function xaAirOptLoopUnuse(args: unknown, uses: unknown): unknown {
  * left and whose op only computes it (xa-air-opt-loop-dead-op-p): the dispatch tests die with its branch, a value
  * the loop uses stays. Returns (kept instructions in order . uses).
  */
-export function xaAirOptLoopDceInsts(insts: unknown, i: bigint, uses: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopDceInsts(insts: unknown, i: bigint, uses: unknown, acc: unknown): unknown {
   if ((i < 0n)) {
     return cons(acc, uses);
   } else {
@@ -3918,7 +4024,8 @@ export function xaAirOptLoopUnforceFn(fn: unknown): unknown {
 }
 
 /** Strength-reduction spec of `ins` for `mode` ('mul or 'shl), or nil: ('b K) for X*K / X<<s, ('s K) for (l.sar X 3)*K. */
-export function xaAirOptLoopSrSpec(ins: unknown, lp: unknown, iv: unknown, fx: unknown, mode: unknown): unknown {
+// local
+function xaAirOptLoopSrSpec(ins: unknown, lp: unknown, iv: unknown, fx: unknown, mode: unknown): unknown {
   const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
   const ds = xaAirInstDsts(ins);
@@ -3947,7 +4054,8 @@ export function xaAirOptLoopSrSpec(ins: unknown, lp: unknown, iv: unknown, fx: u
 }
 
 /** Multiplier spec of `x * k` (see xa-air-opt-loop-sr-spec), or nil. */
-export function xaAirOptLoopSrMul(x: unknown, k: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopSrMul(x: unknown, k: unknown, lp: unknown, iv: unknown, fx: unknown): unknown {
   const pn = al_vec_ref(iv, 1n);
   const pval = al_vec_ref(iv, 2n);
   const kc = xaAirOptLoopImm(k);
@@ -3990,7 +4098,8 @@ export function xaAirOptLoopFixParamP(pn: unknown, lp: unknown, fx: unknown): un
 }
 
 /** Fused scan of strength-reduction candidates (dst-name spec) over non-cold-dominated blocks of `bids`, up to `lim`. */
-export function xaAirOptLoopSrCands(bids: unknown, lp: unknown, iv: unknown, fx: unknown, lim: bigint, mode: unknown, i: bigint, insts: unknown, ni: bigint, acc: unknown): unknown {
+// local
+function xaAirOptLoopSrCands(bids: unknown, lp: unknown, iv: unknown, fx: unknown, lim: bigint, mode: unknown, i: bigint, insts: unknown, ni: bigint, acc: unknown): unknown {
   if ((lim <= xaListLen(acc))) {
     return acc;
   } else if ((i < ni)) {
@@ -4012,7 +4121,8 @@ export function xaAirOptLoopSrCands(bids: unknown, lp: unknown, iv: unknown, fx:
 }
 
 /** Emits entry value Q0 and step S of one candidate at the dispatch block: returns ((q0 s) . state). */
-export function xaAirOptLoopSrInit(cand: unknown, b0: unknown, lp: unknown, iv: unknown, fx: unknown, am: unknown, ms: unknown): unknown {
+// local
+function xaAirOptLoopSrInit(cand: unknown, b0: unknown, lp: unknown, iv: unknown, fx: unknown, am: unknown, ms: unknown): unknown {
   const sp = nth(1n, cand);
   const k = nth(1n, sp);
   const c = al_vec_ref(iv, 5n);
@@ -4033,7 +4143,8 @@ export function xaAirOptLoopSrInit(cand: unknown, b0: unknown, lp: unknown, iv: 
 }
 
 /** Emits Q0 and S for every candidate: returns (((q0 s) ...) . state). */
-export function xaAirOptLoopSrInits(cands: unknown, b0: unknown, lp: unknown, iv: unknown, fx: unknown, am: unknown, ms: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopSrInits(cands: unknown, b0: unknown, lp: unknown, iv: unknown, fx: unknown, am: unknown, ms: unknown, acc: unknown): unknown {
   if ((cands === null)) {
     return cons(reverse(acc), ms);
   } else {
@@ -4057,7 +4168,8 @@ export function xaAirOptLoopSrNames(cands: unknown, qs: unknown, fx: unknown, ta
 }
 
 /** Removes instructions whose single destination is in `dead` from insts[i..n). */
-export function xaAirOptLoopDrop(insts: unknown, i: bigint, n: bigint, dead: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopDrop(insts: unknown, i: bigint, n: bigint, dead: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return reverse(acc);
   } else {
@@ -4113,7 +4225,8 @@ export function xaAirOptLoopLsr(fn: unknown, fx: unknown, lp: unknown, iv: unkno
 }
 
 /** Rewriting half of xa-air-opt-loop-lsr: adds Q header params and latch increments, drops candidates, substitutes uses. */
-export function xaAirOptLoopLsrApply(fn: unknown, fx: unknown, lp: unknown, cands: unknown, dk: unknown, ir: unknown): unknown {
+// local
+function xaAirOptLoopLsrApply(fn: unknown, fx: unknown, lp: unknown, cands: unknown, dk: unknown, ir: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const h = al_vec_ref(lp, 0n);
   const la = al_vec_ref(lp, 3n);
@@ -4148,7 +4261,8 @@ export function xaAirOptLoopLsrApply(fn: unknown, fx: unknown, lp: unknown, cand
 }
 
 /** Entry values Q0 of the candidate inits. */
-export function xaAirOptLoopQ0s(inits: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopQ0s(inits: unknown, acc: unknown): unknown {
   if ((inits === null)) {
     return reverse(acc);
   } else {
@@ -4157,7 +4271,8 @@ export function xaAirOptLoopQ0s(inits: unknown, acc: unknown): unknown {
 }
 
 /** Set of candidate destination names. */
-export function xaAirOptLoopCandSet(cands: unknown, m: unknown): unknown {
+// local
+function xaAirOptLoopCandSet(cands: unknown, m: unknown): unknown {
   if ((cands === null)) {
     return m;
   } else {
@@ -4166,7 +4281,8 @@ export function xaAirOptLoopCandSet(cands: unknown, m: unknown): unknown {
 }
 
 /** Drops the candidate instructions from every loop block into the replacement map (keeping prior replacements). */
-export function xaAirOptLoopDropBlks(bids: unknown, blocks: unknown, dead: unknown, rm: unknown): unknown {
+// local
+function xaAirOptLoopDropBlks(bids: unknown, blocks: unknown, dead: unknown, rm: unknown): unknown {
   if ((bids === null)) {
     return rm;
   } else {
@@ -4188,7 +4304,8 @@ export function xaAirOptLoopNoColdP(bids: unknown, blocks: unknown): unknown {
 }
 
 /** Unroll factor of a canonical loop with induction record `iv`: 4, 2, or 0 when the loop is not a tiny pure loop. */
-export function xaAirOptLoopFactor(lp: unknown, iv: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopFactor(lp: unknown, iv: unknown, fx: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const bids = al_vec_ref(lp, 2n);
   const n = xaAirOptLoopNinsts(bids, blocks, 0n);
@@ -4202,7 +4319,8 @@ export function xaAirOptLoopFactor(lp: unknown, iv: unknown, fx: unknown): unkno
 }
 
 /** Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap). */
-export function xaAirOptLoopCopies(blks: unknown, fx: unknown, f: bigint, taken: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopCopies(blks: unknown, fx: unknown, f: bigint, taken: unknown, acc: unknown): unknown {
   if ((f <= 0n)) {
     return cons(reverse(acc), taken);
   } else {
@@ -4215,7 +4333,8 @@ export function xaAirOptLoopCopies(blks: unknown, fx: unknown, f: bigint, taken:
  * Rewrites copy j of the unrolled body: its header ends in `br (l.lt X_j Lm) T_j H` for j = 0 and in a jump to T_j
  * otherwise, and its latch edge enters the header of the next copy (copy 0 after the last).
  */
-export function xaAirOptLoopUnrollCopy(cl: unknown, nextHn: unknown, lp: unknown, iv: unknown, fx: unknown, lm: unknown, cu: unknown): unknown {
+// local
+function xaAirOptLoopUnrollCopy(cl: unknown, nextHn: unknown, lp: unknown, iv: unknown, fx: unknown, lm: unknown, cu: unknown): unknown {
   const bmap = al_vec_ref(cl, 1n);
   const vmap = al_vec_ref(cl, 2n);
   const hn = (bmap.get(al_vec_ref(lp, 5n)) ?? null);
@@ -4256,7 +4375,8 @@ export function xaAirOptLoopNoLh(attrs: unknown, acc: unknown): unknown {
  * once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
  * without the mark leaves `blks` unchanged.
  */
-export function xaAirOptLoopMoveTick(blks: unknown, hn: unknown, tn: unknown): unknown {
+// local
+function xaAirOptLoopMoveTick(blks: unknown, hn: unknown, tn: unknown): unknown {
   const hb = xaAirOptLoopFindNamed(blks, hn);
   const tb = xaAirOptLoopFindNamed(blks, tn);
   if ((!(al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(hb), "loop-header"))))) {
@@ -4283,7 +4403,8 @@ export function xaAirOptLoopMoveTick(blks: unknown, hn: unknown, tn: unknown): u
 }
 
 /** Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header. */
-export function xaAirOptLoopUnrollHead(hb: unknown, tref: unknown, lp: unknown, iv: unknown, vmap: unknown, lm: unknown, cu: unknown): unknown {
+// local
+function xaAirOptLoopUnrollHead(hb: unknown, tref: unknown, lp: unknown, iv: unknown, vmap: unknown, lm: unknown, cu: unknown): unknown {
   const x = al_vec_ref(iv, 3n);
   const x0 = (vmap.has(nth(1n, x)) ? (vmap.get(nth(1n, x)) ?? null) : x);
   const ci = xaAirMkInst([[cu, "b1"]], "l.lt", [x0, lm], null, null, null);
@@ -4304,7 +4425,8 @@ export function xaAirOptLoopUnrollHead(hb: unknown, tref: unknown, lp: unknown, 
  * Rewrites every copy (j = 0..f-1, `hs` the headers from copy j on, `h0` the header of copy 0) and concatenates
  * their blocks.
  */
-export function xaAirOptLoopUnrollAll(cls: unknown, hs: unknown, h0: unknown, lp: unknown, iv: unknown, fx: unknown, lm: unknown, cu: unknown, j: bigint, acc: unknown): unknown {
+// local
+function xaAirOptLoopUnrollAll(cls: unknown, hs: unknown, h0: unknown, lp: unknown, iv: unknown, fx: unknown, lm: unknown, cu: unknown, j: bigint, acc: unknown): unknown {
   if ((cls === null)) {
     return acc;
   } else {
@@ -4314,7 +4436,8 @@ export function xaAirOptLoopUnrollAll(cls: unknown, hs: unknown, h0: unknown, lp
 }
 
 /** Copy header names of the clone list. */
-export function xaAirOptLoopCopyHns(cls: unknown, hn: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopCopyHns(cls: unknown, hn: unknown, acc: unknown): unknown {
   if ((cls === null)) {
     return reverse(acc);
   } else {
@@ -4323,7 +4446,8 @@ export function xaAirOptLoopCopyHns(cls: unknown, hn: unknown, acc: unknown): un
 }
 
 /** Unrolling of one tiny canonical loop: returns (new-fn . header-names) or nil. */
-export function xaAirOptLoopUnroll(fn: unknown, fx: unknown, lp: unknown, iv: unknown): unknown {
+// local
+function xaAirOptLoopUnroll(fn: unknown, fx: unknown, lp: unknown, iv: unknown): unknown {
   const f = xaAirOptLoopFactor(lp, iv, fx);
   const k = al_wrap((al_wrap((f - 1n)) * al_vec_ref(iv, 5n)));
   if (((f === 0n) || (k >= 1048576n))) {
@@ -4342,7 +4466,8 @@ export function xaAirOptLoopUnroll(fn: unknown, fx: unknown, lp: unknown, iv: un
 }
 
 /** Rewriting half of xa-air-opt-loop-unroll: builds the copies, chains them, and dispatches on the wrap test. */
-export function xaAirOptLoopUnrollApply(fn: unknown, fx: unknown, lp: unknown, iv: unknown, f: unknown, dk: unknown, lm: unknown, ok: unknown): unknown {
+// local
+function xaAirOptLoopUnrollApply(fn: unknown, fx: unknown, lp: unknown, iv: unknown, f: unknown, dk: unknown, lm: unknown, ok: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const ms = tail(ok);
   const cp = xaAirOptLoopCopies(xaAirOptLoopCurBlks(al_vec_ref(lp, 2n), new Map(), blocks, null), fx, f, al_vec_ref(ms, 1n), null);
@@ -4367,7 +4492,8 @@ export function xaAirOptLoopUnrollApply(fn: unknown, fx: unknown, lp: unknown, i
  * True when operand `a` (a variable, edge reference or switch arm, recursively) only reads values that dominate
  * position `i` of reachable block `b` (block parameters sit at position -1) and every edge matches its target's arity.
  */
-export function xaAirOptLoopDomOpsP(ops: unknown, b: unknown, i: bigint, fx: unknown): unknown {
+// local
+function xaAirOptLoopDomOpsP(ops: unknown, b: unknown, i: bigint, fx: unknown): unknown {
   if ((ops === null)) {
     return true;
   } else {
@@ -4391,7 +4517,8 @@ export function xaAirOptLoopDomOpsP(ops: unknown, b: unknown, i: bigint, fx: unk
 }
 
 /** True when block reference `r` names an existing block and passes one argument of the right type per parameter. */
-export function xaAirOptLoopArityP(r: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopArityP(r: unknown, fx: unknown): unknown {
   const t0 = ((al_vec_ref(fx, 1n)).get(nth(1n, r)) ?? null);
   return (
     numberp(t0)
@@ -4405,7 +4532,8 @@ export function xaAirOptLoopArityP(r: unknown, fx: unknown): unknown {
 }
 
 /** True when every variable edge argument has its target parameter's type (immediates are not checked). */
-export function xaAirOptLoopArgTypesP(args: unknown, ps: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopArgTypesP(args: unknown, ps: unknown, fx: unknown): unknown {
   if (((args === null) || (ps === null))) {
     return true;
   } else if ((al_truthy(xaAirOptLicmVarP(head(args))) &&
@@ -4417,7 +4545,8 @@ export function xaAirOptLoopArgTypesP(args: unknown, ps: unknown, fx: unknown): 
 }
 
 /** True when the value-table entry `e` of a used value defines it before position `i` of block `b` or in a dominator. */
-export function xaAirOptLoopDomUseP(e: unknown, b: unknown, i: bigint, fx: unknown): unknown {
+// local
+function xaAirOptLoopDomUseP(e: unknown, b: unknown, i: bigint, fx: unknown): unknown {
   return (
     pairp(e)
       ? (
@@ -4434,7 +4563,8 @@ export function xaAirOptLoopDomUseP(e: unknown, b: unknown, i: bigint, fx: unkno
 }
 
 /** True when every instruction and the terminator of reachable block `b` read only dominating values. */
-export function xaAirOptLoopDomInstsP(insts: unknown, i: bigint, n: bigint, b: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopDomInstsP(insts: unknown, i: bigint, n: bigint, b: unknown, fx: unknown): unknown {
   if ((i >= n)) {
     return true;
   } else {
@@ -4447,7 +4577,8 @@ export function xaAirOptLoopDomInstsP(insts: unknown, i: bigint, n: bigint, b: u
 }
 
 /** SSA safety net over the reachable blocks `rpo` of a rewritten function: every use is dominated by its definition. */
-export function xaAirOptLoopSsaOkP(rpo: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLoopSsaOkP(rpo: unknown, fx: unknown): unknown {
   if ((rpo === null)) {
     return true;
   } else {
@@ -4477,7 +4608,8 @@ export function xaAirOptLoopFnOkP(fn: unknown): unknown {
 }
 
 /** Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil. */
-export function xaAirOptLoopApply(kind: unknown, fn: unknown, fx: unknown, lp: unknown, iv: unknown): unknown {
+// local
+function xaAirOptLoopApply(kind: unknown, fn: unknown, fx: unknown, lp: unknown, iv: unknown): unknown {
   if (al_eq(kind, sym("bce"))) {
     return xaAirOptLoopBce(fn, fx, lp, iv);
   } else if (al_eq(kind, sym("lsr"))) {
@@ -4488,7 +4620,8 @@ export function xaAirOptLoopApply(kind: unknown, fn: unknown, fx: unknown, lp: u
 }
 
 /** Marks `kind` done for every header name. */
-export function xaAirOptLoopMark(kind: unknown, names: unknown, done: unknown): unknown {
+// local
+function xaAirOptLoopMark(kind: unknown, names: unknown, done: unknown): unknown {
   if ((names === null)) {
     return done;
   } else {
@@ -4510,7 +4643,8 @@ export function xaAirOptLoopCanonEntry(fn: unknown, fx: unknown): unknown {
  * of h by the predecessors `ps`: the outside ones and all latches but one (that latch alone then closes an inner loop
  * nested in O's, as LLVM's loop-simplify separates nested loops), or every latch (O then is the only latch).
  */
-export function xaAirOptLoopFwd(fn: unknown, fx: unknown, h: bigint, ps: unknown): unknown {
+// local
+function xaAirOptLoopFwd(fn: unknown, fx: unknown, h: bigint, ps: unknown): unknown {
   const blocks = al_vec_ref(fx, 0n);
   const hb = al_vec_ref(blocks, h);
   const on = xaAirOptLoopFreshBlk(xaAirBlkName(hb), "_lo", 0n, al_vec_ref(fx, 1n), new Map());
@@ -4531,7 +4665,8 @@ export function xaAirOptLoopFwd(fn: unknown, fx: unknown, h: bigint, ps: unknown
 }
 
 /** Replacement map retargeting, through `bm`, the edges of every block of `ps`. */
-export function xaAirOptLoopFwdRm(ps: unknown, blocks: unknown, bm: unknown, rm: unknown): unknown {
+// local
+function xaAirOptLoopFwdRm(ps: unknown, blocks: unknown, bm: unknown, rm: unknown): unknown {
   if ((ps === null)) {
     return rm;
   } else {
@@ -4540,7 +4675,8 @@ export function xaAirOptLoopFwdRm(ps: unknown, blocks: unknown, bm: unknown, rm:
 }
 
 /** True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`. */
-export function xaAirOptLoopReachesP(wl: unknown, tgt: bigint, s1: bigint, s2: bigint, fx: unknown, seen: unknown): unknown {
+// local
+function xaAirOptLoopReachesP(wl: unknown, tgt: bigint, s1: bigint, s2: bigint, fx: unknown, seen: unknown): unknown {
   if ((wl === null)) {
     return null;
   } else {
@@ -4563,7 +4699,8 @@ export function xaAirOptLoopReachesP(wl: unknown, tgt: bigint, s1: bigint, s2: b
  * inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
  * `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
  */
-export function xaAirOptLoopSepBce(cs: unknown, fn: unknown, fx: unknown, h: bigint, mn: bigint): unknown {
+// local
+function xaAirOptLoopSepBce(cs: unknown, fn: unknown, fx: unknown, h: bigint, mn: bigint): unknown {
   if ((cs === null)) {
     return null;
   } else {
@@ -4594,7 +4731,8 @@ export function xaAirOptLoopSepBce(cs: unknown, fn: unknown, fx: unknown, h: big
  * Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
  * merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
  */
-export function xaAirOptLoopSepSets(ls: unknown, fx: unknown, h: bigint): unknown {
+// local
+function xaAirOptLoopSepSets(ls: unknown, fx: unknown, h: bigint): unknown {
   return cons(
     cons(ls, null),
     (
@@ -4613,7 +4751,8 @@ export function xaAirOptLoopSepSets(ls: unknown, fx: unknown, h: bigint): unknow
 }
 
 /** Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`. */
-export function xaAirOptLoopBySize(ls: unknown, fx: unknown, h: bigint, acc: unknown): unknown {
+// local
+function xaAirOptLoopBySize(ls: unknown, fx: unknown, h: bigint, acc: unknown): unknown {
   if ((ls === null)) {
     return xaAirOptLoopCkBids(acc, null);
   } else {
@@ -4623,7 +4762,8 @@ export function xaAirOptLoopBySize(ls: unknown, fx: unknown, h: bigint, acc: unk
 }
 
 /** List `ps` of (latch size) with `x` inserted before the first entry of a smaller size. */
-export function xaAirOptLoopInsDesc(x: unknown, ps: unknown, acc: unknown): unknown {
+// local
+function xaAirOptLoopInsDesc(x: unknown, ps: unknown, acc: unknown): unknown {
   if (((ps === null) || (nth(1n, x) > nth(1n, head(ps))))) {
     return xaRevPrepend(acc, cons(x, ps));
   } else {
@@ -4649,7 +4789,8 @@ function xaAirOptLoopWbceMulti(fn: unknown, fx: unknown, h: bigint, ls: unknown)
  * BCE takes loops of up to 128 blocks and guards down the header's spine, 'mbce multi-latch loops (2 to 4 latches),
  * 'wbce IV-free writable-only loops; strength reduction takes mode-1 guards, unrolling only mode-0 ones.
  */
-export function xaAirOptLoopTry(kind: unknown, hdrs: unknown, fn: unknown, fx: unknown, done: unknown): unknown {
+// local
+function xaAirOptLoopTry(kind: unknown, hdrs: unknown, fn: unknown, fx: unknown, done: unknown): unknown {
   if ((hdrs === null)) {
     return null;
   } else {
@@ -4711,7 +4852,8 @@ export function xaAirOptLoopTry(kind: unknown, hdrs: unknown, fn: unknown, fx: u
  * Outcome of xa-air-opt-loop-try for the rewrite `r` (or nil) of loop `key`: (fn done t) when it keeps SSA dominance
  * (xa-air-opt-loop-fn-ok-p), else the search goes on past the loop.
  */
-export function xaAirOptLoopTook(kind: unknown, r: unknown, hdrs: unknown, fn: unknown, fx: unknown, done: unknown, key: unknown): unknown {
+// local
+function xaAirOptLoopTook(kind: unknown, r: unknown, hdrs: unknown, fn: unknown, fx: unknown, done: unknown, key: unknown): unknown {
   if (((r === null) || (!al_truthy(xaAirOptLoopFnOkP(head(r)))))) {
     return xaAirOptLoopTry(kind, tail(hdrs), fn, fx, mapPut(done, key, true));
   } else {
@@ -4724,7 +4866,8 @@ export function xaAirOptLoopTook(kind: unknown, r: unknown, hdrs: unknown, fn: u
  * `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
  * phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
  */
-export function xaAirOptLoopFcxC(fn: unknown, cache: unknown): unknown {
+// local
+function xaAirOptLoopFcxC(fn: unknown, cache: unknown): unknown {
   if ((pairp(cache) && al_eq(head(cache), fn))) {
     return tail(cache);
   } else {
@@ -4834,7 +4977,8 @@ export function xaAirOptLoopFn(fn: unknown): unknown {
 }
 
 /** Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8). */
-export function xaAirOptLvMmtUnwrapInv(op: unknown, lp: unknown, fx: unknown, d: bigint): unknown {
+// local
+function xaAirOptLvMmtUnwrapInv(op: unknown, lp: unknown, fx: unknown, d: bigint): unknown {
   if (((d >= 8n) || (!al_truthy(xaAirOptLicmVarP(op))))) {
     return op;
   } else {
@@ -4914,7 +5058,8 @@ export function xaAirOptLvMmtSelSameP(arg: unknown, c: unknown, lp: unknown, fx:
 }
 
 /** Whether untagged `i64` operand `u` represents the same value as tagged `val` operand `v`. */
-export function xaAirOptLvMmtValPairP(u: unknown, v: unknown, lp: unknown, fx: unknown): unknown {
+// local
+function xaAirOptLvMmtValPairP(u: unknown, v: unknown, lp: unknown, fx: unknown): unknown {
   if ((al_equal(xaAirOptLoopDefOp(v, fx), "l.fix.word") &&
     al_truthy(xaAirOptLvMmtSelSameP(u, head(xaAirOptLoopDefArgs(v, fx)), lp, fx)))) {
     return true;

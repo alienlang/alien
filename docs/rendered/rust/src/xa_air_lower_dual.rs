@@ -554,7 +554,8 @@ pub fn xa_air_w13b_mode_on_p(cmod: Val) -> Val {
 }
 
 /// Name of the raw worker of dual-entry function `nm`.
-pub fn xa_air_l_dual_wname(nm: Val) -> Val {
+// local
+fn xa_air_l_dual_wname(nm: Val) -> Val {
     concat("__air_lam_", concat(nm, "_f64"))
 }
 
@@ -583,7 +584,8 @@ pub fn xa_air_l_dual_root(fname: Val, fn_sigs: Val) -> Val {
 /// a worker name free both as a definition and as a parameter (the wrapper's call of the worker would reach the
 /// parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
 /// accessor (7c inlines those instead).
-pub fn xa_air_l_dual_cand_p(d: Val, locals: Val, exports: Val, fn_sigs: Val, cmod: Val, tfn: Val) -> Val {
+// local
+fn xa_air_l_dual_cand_p(d: Val, locals: Val, exports: Val, fn_sigs: Val, cmod: Val, tfn: Val) -> Val {
     let nm = nth(0, d);
     let rg = nth(7, d);
     if stringp(nm) {
@@ -637,7 +639,8 @@ pub fn xa_air_l_dual_cand_p(d: Val, locals: Val, exports: Val, fn_sigs: Val, cmo
 /// True when `d` binds the name of an f64 builtin the unboxed convention reads as an unboxed use
 /// (xa-air-l-rcc-f64-op-class) as a parameter, a `let`/`let*`/`bind`/`mv-let`/`lambda` binder or a `match` pattern
 /// variable: a call of that local would get a raw parameter re-boxed, a new object in place of the caller's.
-pub fn xa_air_l_dual_shadow_p(d: Val) -> Val {
+// local
+fn xa_air_l_dual_shadow_p(d: Val) -> Val {
     al_or(
         xa_air_l_dual_binders_op_p(nth(9, d)),
         || al_or(
@@ -648,7 +651,8 @@ pub fn xa_air_l_dual_shadow_p(d: Val) -> Val {
 }
 
 /// True when a symbol or string anywhere in the worklist `stk` (a `match` pattern, deep) names an f64 builtin.
-pub fn xa_air_l_dual_op_names_p(stk: Val) -> Val {
+// local
+fn xa_air_l_dual_op_names_p(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else if pairp(head(stk)) {
@@ -661,7 +665,8 @@ pub fn xa_air_l_dual_op_names_p(stk: Val) -> Val {
 }
 
 /// True when binder `b` (a string or symbol) names an f64 builtin the unboxed convention reads as an unboxed use.
-pub fn xa_air_l_dual_op_name_p(b: Val) -> Val {
+// local
+fn xa_air_l_dual_op_name_p(b: Val) -> Val {
     let h = (if stringp(b) { xa_bi_name(b) } else { (if (symbolp(b) && (!b.is_none())) { xa_bi_name(symbol_to_string(b)) } else { None }) });
     (
         stringp(h) &&
@@ -676,7 +681,8 @@ pub fn xa_air_l_dual_op_name_p(b: Val) -> Val {
 }
 
 /// True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
-pub fn xa_air_l_dual_shadow_scan(stk: Val) -> Val {
+// local
+fn xa_air_l_dual_shadow_scan(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else if (!pairp(head(stk))) {
@@ -698,7 +704,8 @@ pub fn xa_air_l_dual_shadow_scan(stk: Val) -> Val {
 }
 
 /// True when a binder list `bs` (names, `(name init)` or `((name type) init)` forms) names an f64 builtin.
-pub fn xa_air_l_dual_binders_op_p(bs: Val) -> Val {
+// local
+fn xa_air_l_dual_binders_op_p(bs: Val) -> Val {
     if (!pairp(bs)) {
         xa_air_l_dual_op_name_p(bs)
     } else if al_truthy(&(xa_air_l_dual_op_name_p((if (!pairp(head(bs))) { head(bs) } else { (if pairp(head(head(bs))) { head(head(head(bs))) } else { head(head(bs)) }) })))) {
@@ -709,7 +716,8 @@ pub fn xa_air_l_dual_binders_op_p(bs: Val) -> Val {
 }
 
 /// True when the pattern of a `match` clause of `cls` holds an f64 builtin name (a pattern variable).
-pub fn xa_air_l_dual_patterns_op_p(cls: Val) -> Val {
+// local
+fn xa_air_l_dual_patterns_op_p(cls: Val) -> Val {
     if (!pairp(cls)) {
         None
     } else if (pairp(head(cls)) && al_truthy(&(xa_air_l_dual_op_names_p(vec![head(head(cls))])))) {
@@ -720,7 +728,8 @@ pub fn xa_air_l_dual_patterns_op_p(cls: Val) -> Val {
 }
 
 /// True when a guard list holds an `f64` scalar guard.
-pub fn xa_air_l_dual_f64_p(gs: Val) -> Val {
+// local
+fn xa_air_l_dual_f64_p(gs: Val) -> Val {
     if (!pairp(gs)) {
         None
     } else if (head(gs) == "f64") {
@@ -731,7 +740,8 @@ pub fn xa_air_l_dual_f64_p(gs: Val) -> Val {
 }
 
 /// True when `names` is a list of exactly `n` strings.
-pub fn xa_air_l_dual_names_p(names: Val, n: Val) -> Val {
+// local
+fn xa_air_l_dual_names_p(names: Val, n: Val) -> Val {
     if names.is_none() {
         (n == 0)
     } else if ((!pairp(names)) || (!stringp(head(names)))) {
@@ -776,7 +786,8 @@ pub fn xa_air_l_dual_merge(ks: Val, src: Val, m: Val) -> Val {
 }
 
 /// Set `acc` plus each key of `ks` that set `b` holds (`in-p` true) or lacks (`in-p` nil).
-pub fn xa_air_l_dual_filter(ks: Val, b: Val, in_p: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_filter(ks: Val, b: Val, in_p: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
@@ -790,7 +801,8 @@ pub fn xa_air_l_dual_filter(ks: Val, b: Val, in_p: Val, acc: Val) -> Val {
 
 /// Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
 /// `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
-pub fn xa_air_l_dual_ctx(ctx: Val, esc: Val, noraw: Val, skip: Val) -> Val {
+// local
+fn xa_air_l_dual_ctx(ctx: Val, esc: Val, noraw: Val, skip: Val) -> Val {
     vec![
         ctx[0],
         ctx[1],
@@ -825,13 +837,15 @@ pub fn xa_air_l_dual_skip(ctx: Val) -> Val {
 }
 
 /// Closed-world W13-B worker name for non-escaped `def-` function `nm` (`_rmv`, `_rmv6` on Win64, or `_cwv2`).
-pub fn xa_air_w13b_cw_wname(nm: Val, sfx: Val) -> Val {
+// local
+fn xa_air_w13b_cw_wname(nm: Val, sfx: Val) -> Val {
     concat("__air_lam_", concat(nm, sfx))
 }
 
 /// Collect closed-world `def-` functions in `cands0` (not in `esc`, not in `duals`, free worker name) eligible for
 /// W13-B `raw-mv` (`2 <= retcnt <= 8`) or `raw-f64-v2` (`> 8` raw f64 params on non-Win64), returning `nm -> wname`.
-pub fn xa_air_w13b_cw_workers(defs: Val, cands0: Val, esc: Val, duals: Val, fs: Val, win64_p: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_cw_workers(defs: Val, cands0: Val, esc: Val, duals: Val, fs: Val, win64_p: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
@@ -874,7 +888,8 @@ pub fn xa_air_w13b_cw_workers(defs: Val, cands0: Val, esc: Val, duals: Val, fs: 
 }
 
 /// Tag a worker function's `fn-sigs` entry with internal `'w13b-worker` marker and `kind` (never set on user fns).
-pub fn xa_air_w13b_mark_worker_sig(sig: Val, kind: Val) -> Val {
+// local
+fn xa_air_w13b_mark_worker_sig(sig: Val, kind: Val) -> Val {
     vec![
         nth(0, sig),
         nth(1, sig),
@@ -899,7 +914,8 @@ pub fn xa_air_w13b_def_attrs(fname: Val, fnsigs: Val, attrs: Val) -> Val {
 }
 
 /// Redirect `fn-sigs` entries for closed-world `def-` workers `ks` (`nm -> wn`) via `'dual wn` (no boxed wrapper).
-pub fn xa_air_w13b_cw_sigs(ks: Val, cwm: Val, fs: Val) -> Val {
+// local
+fn xa_air_w13b_cw_sigs(ks: Val, cwm: Val, fs: Val) -> Val {
     if ks.is_none() {
         fs
     } else {
@@ -926,7 +942,8 @@ pub fn xa_air_w13b_n_nils(n: Val, acc: Val) -> Val {
 
 /// Tiny unreachable stub for a closed-world `def-` redirected to its worker `wn` (keeps `xfn_<fid>` defined for
 /// static `fnclos` entries without calling `wn`).
-pub fn xa_air_w13b_cw_stub(d: Val) -> Val {
+// local
+fn xa_air_w13b_cw_stub(d: Val) -> Val {
     let rc = nth(2, d);
     let body = if (numberp(rc) && (rc >= 2)) {
         vec![cons(sym("values"), xa_air_w13b_n_nils(rc, None))]
@@ -940,7 +957,8 @@ pub fn xa_air_w13b_cw_stub(d: Val) -> Val {
 }
 
 /// Emit the unreachable stub + closed-world worker `wn` for every definition in `rdefs` whose name is in `cwm`.
-pub fn xa_air_w13b_cw_rename_defs(rdefs: Val, cwm: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_cw_rename_defs(rdefs: Val, cwm: Val, acc: Val) -> Val {
     if rdefs.is_none() {
         reverse(acc)
     } else {
@@ -1002,7 +1020,8 @@ pub fn xa_air_l_dual_finish(defs: Val, sqs: Val, sr: Val, dset: Val, fn_sigs: Va
 }
 
 /// Map of each string definition name of `defs` to the set of definitions its body tail-calls (xa-air-l-rcc-tails).
-pub fn xa_air_l_dual_tail_callees(defs: Val, fn_sigs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_tail_callees(defs: Val, fn_sigs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
@@ -1021,7 +1040,8 @@ pub fn xa_air_l_dual_tail_callees(defs: Val, fn_sigs: Val, acc: Val) -> Val {
 
 /// Set `seen` plus the names of worklist `ks` and, transitively, the definitions they tail-call (`tm`,
 /// xa-air-l-dual-tail-callees).
-pub fn xa_air_l_dual_tail_reach(ks: Val, tm: Val, seen: Val) -> Val {
+// local
+fn xa_air_l_dual_tail_reach(ks: Val, tm: Val, seen: Val) -> Val {
     if ks.is_none() {
         seen
     } else if al_truthy(&(xa_sb_has_p(head(ks), seen))) {
@@ -1033,7 +1053,8 @@ pub fn xa_air_l_dual_tail_reach(ks: Val, tm: Val, seen: Val) -> Val {
 }
 
 /// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
-pub fn xa_air_l_dual_chosen(ks: Val, fs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_chosen(ks: Val, fs: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
@@ -1043,7 +1064,8 @@ pub fn xa_air_l_dual_chosen(ks: Val, fs: Val, acc: Val) -> Val {
 
 /// Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
 /// to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
-pub fn xa_air_l_dual_sigs_opts(ks: Val, fs: Val, w13b_p: Val) -> Val {
+// local
+fn xa_air_l_dual_sigs_opts(ks: Val, fs: Val, w13b_p: Val) -> Val {
     if ks.is_none() {
         fs
     } else {
@@ -1064,7 +1086,8 @@ pub fn xa_air_l_dual_sigs_opts(ks: Val, fs: Val, w13b_p: Val) -> Val {
 
 /// Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
 /// its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
-pub fn xa_air_l_dual_split(defs: Val, rdefs: Val, duals: Val, cmod: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_split(defs: Val, rdefs: Val, duals: Val, cmod: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else {
@@ -1111,7 +1134,8 @@ pub fn xa_air_l_dual_wrapper(d: Val, cmod: Val) -> Val {
 }
 
 /// Symbols of parameter names, in order.
-pub fn xa_air_l_dual_syms(names: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_syms(names: Val, acc: Val) -> Val {
     if names.is_none() {
         reverse(acc)
     } else {
@@ -1121,7 +1145,8 @@ pub fn xa_air_l_dual_syms(names: Val, acc: Val) -> Val {
 
 /// Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
 /// classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
-pub fn xa_air_l_dual_shared_set(defs: Val) -> Val {
+// local
+fn xa_air_l_dual_shared_set(defs: Val) -> Val {
     let dn = xa_air_l_dual_def_set(defs, HashMap::new());
     let lk = xa_air_l_dual_leak_map(defs, dn, HashMap::new());
     let cls = xa_air_l_dual_class_fix(defs, dn, lk, HashMap::new(), al_wrap((al_wrap((2 * xa_list_len(defs))) + 4)));
@@ -1130,13 +1155,15 @@ pub fn xa_air_l_dual_shared_set(defs: Val) -> Val {
 
 /// The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
 /// every definition whose name occurs in their bodies.
-pub fn xa_air_l_dual_relevant(defs: Val, ks: Val) -> Val {
+// local
+fn xa_air_l_dual_relevant(defs: Val, ks: Val) -> Val {
     let dm = xa_air_l_dual_body_map(defs, HashMap::new());
     xa_air_l_dual_keep_defs(defs, xa_air_l_dual_reach(ks, dm, HashMap::new()), None)
 }
 
 /// Map of each string definition name of `defs` to the list of its bodies (a name may be defined twice).
-pub fn xa_air_l_dual_body_map(defs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_body_map(defs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else if stringp(nth(0, head(defs))) {
@@ -1147,7 +1174,8 @@ pub fn xa_air_l_dual_body_map(defs: Val, acc: Val) -> Val {
 }
 
 /// Set `seen` plus the names of worklist `ks` and, transitively, every definition name of `dm` in their bodies.
-pub fn xa_air_l_dual_reach(ks: Val, dm: Val, seen: Val) -> Val {
+// local
+fn xa_air_l_dual_reach(ks: Val, dm: Val, seen: Val) -> Val {
     if ks.is_none() {
         seen
     } else if (al_truthy(&(xa_sb_has_p(head(ks), seen))) || (!(al_truthy(&(xa_sb_has_p(head(ks), dm)))))) {
@@ -1158,7 +1186,8 @@ pub fn xa_air_l_dual_reach(ks: Val, dm: Val, seen: Val) -> Val {
 }
 
 /// Worklist `ks` plus each definition name of `dm` not yet `seen` that occurs anywhere in the forms of worklist `stk`.
-pub fn xa_air_l_dual_names_in(stk: Val, dm: Val, seen: Val, ks: Val) -> Val {
+// local
+fn xa_air_l_dual_names_in(stk: Val, dm: Val, seen: Val, ks: Val) -> Val {
     if stk.is_none() {
         ks
     } else if pairp(head(stk)) {
@@ -1176,7 +1205,8 @@ pub fn xa_air_l_dual_names_in(stk: Val, dm: Val, seen: Val, ks: Val) -> Val {
 }
 
 /// The definitions of `defs` named in set `keep`, in order.
-pub fn xa_air_l_dual_keep_defs(defs: Val, keep: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_keep_defs(defs: Val, keep: Val, acc: Val) -> Val {
     if defs.is_none() {
         reverse(acc)
     } else if (stringp(nth(0, head(defs))) && al_truthy(&(xa_sb_has_p(nth(0, head(defs)), keep)))) {
@@ -1187,7 +1217,8 @@ pub fn xa_air_l_dual_keep_defs(defs: Val, keep: Val, acc: Val) -> Val {
 }
 
 /// Set of the string names of `defs`.
-pub fn xa_air_l_dual_def_set(defs: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_def_set(defs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else if stringp(nth(0, head(defs))) {
@@ -1199,7 +1230,8 @@ pub fn xa_air_l_dual_def_set(defs: Val, acc: Val) -> Val {
 
 /// Iterate xa-air-l-dual-class-round over `defs` (names `dn`, leaky parameters `lk`) until no class `cls` (name ->
 /// non-empty index list or `'all`) grows.
-pub fn xa_air_l_dual_class_fix(defs: Val, dn: Val, lk: Val, cls: Val, fuel: Val) -> Val {
+// local
+fn xa_air_l_dual_class_fix(defs: Val, dn: Val, lk: Val, cls: Val, fuel: Val) -> Val {
     let r = xa_air_l_dual_class_round(defs, dn, lk, cls, None);
     if tail(r).is_none() {
         head(r)
@@ -1211,7 +1243,8 @@ pub fn xa_air_l_dual_class_fix(defs: Val, dn: Val, lk: Val, cls: Val, fuel: Val)
 }
 
 /// Map of every name of `ks` to `'all`.
-pub fn xa_air_l_dual_all_map(ks: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_all_map(ks: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
@@ -1221,7 +1254,8 @@ pub fn xa_air_l_dual_all_map(ks: Val, acc: Val) -> Val {
 
 /// One round: reclass each definition of `defs` from the classes `cls` (`'all` for one that binds an f64 builtin name,
 /// which the use counts of xa-air-l-dual-clear-p would misread). Returns `(cls . changed)`.
-pub fn xa_air_l_dual_class_round(defs: Val, dn: Val, lk: Val, cls: Val, changed: Val) -> Val {
+// local
+fn xa_air_l_dual_class_round(defs: Val, dn: Val, lk: Val, cls: Val, changed: Val) -> Val {
     if defs.is_none() {
         cons(cls, changed)
     } else {
@@ -1235,7 +1269,8 @@ pub fn xa_air_l_dual_class_round(defs: Val, dn: Val, lk: Val, cls: Val, changed:
 }
 
 /// Class `c`, or `'all` when it may hand back a parameter of `leaky` (indices, xa-air-l-dual-leak-map).
-pub fn xa_air_l_dual_unleaked(c: Val, leaky: Val) -> Val {
+// local
+fn xa_air_l_dual_unleaked(c: Val, leaky: Val) -> Val {
     if (pairp(c) && al_truthy(&(xa_air_l_dual_any_ix_p(c, leaky)))) {
         sym("all")
     } else {
@@ -1244,7 +1279,8 @@ pub fn xa_air_l_dual_unleaked(c: Val, leaky: Val) -> Val {
 }
 
 /// True when an index of list `xs` is in list `ys`.
-pub fn xa_air_l_dual_any_ix_p(xs: Val, ys: Val) -> Val {
+// local
+fn xa_air_l_dual_any_ix_p(xs: Val, ys: Val) -> Val {
     if xs.is_none() {
         None
     } else if al_truthy(&(xa_air_l_dual_has_ix_p(head(xs), ys))) {
@@ -1256,7 +1292,8 @@ pub fn xa_air_l_dual_any_ix_p(xs: Val, ys: Val) -> Val {
 
 /// Map of each string definition name of `defs` to the indices of the parameters its body may keep or pass on (a use
 /// that is neither a tail result, an unboxed f64 operand nor an argument of a tail call of a definition of `dn`).
-pub fn xa_air_l_dual_leak_map(defs: Val, dn: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_leak_map(defs: Val, dn: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
@@ -1275,7 +1312,8 @@ pub fn xa_air_l_dual_leak_map(defs: Val, dn: Val, acc: Val) -> Val {
 }
 
 /// Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
-pub fn xa_air_l_dual_leaky(names: Val, body: Val, dn: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_leaky(names: Val, body: Val, dn: Val, i: Val, acc: Val) -> Val {
     if (!pairp(names)) {
         acc
     } else {
@@ -1291,7 +1329,8 @@ pub fn xa_air_l_dual_leaky(names: Val, body: Val, dn: Val, i: Val, acc: Val) -> 
 /// Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
 /// that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
 /// the argument back only as its callee's class says.
-pub fn xa_air_l_dual_tailargs(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_tailargs(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -1326,7 +1365,8 @@ pub fn xa_air_l_dual_tailargs(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
 }
 
 /// Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none).
-pub fn xa_air_l_dual_body_lasts(cls: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_dual_body_lasts(cls: Val, stk: Val) -> Val {
     if (!pairp(cls)) {
         stk
     } else if (pairp(head(cls)) && pairp(tail(head(cls)))) {
@@ -1337,7 +1377,8 @@ pub fn xa_air_l_dual_body_lasts(cls: Val, stk: Val) -> Val {
 }
 
 /// Worklist `((form . bound))` of definition `d`: its last body form, with each parameter bound to `(index . guard)`.
-pub fn xa_air_l_dual_tail_items(d: Val) -> Val {
+// local
+fn xa_air_l_dual_tail_items(d: Val) -> Val {
     if pairp(nth(4, d)) {
         vec![
             cons(
@@ -1351,7 +1392,8 @@ pub fn xa_air_l_dual_tail_items(d: Val) -> Val {
 }
 
 /// Map `acc` plus each parameter name of `names` (from index `i`) bound to `(i . guard)` (guard `t` when it has none).
-pub fn xa_air_l_dual_param_guards(names: Val, gs: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_param_guards(names: Val, gs: Val, i: Val, acc: Val) -> Val {
     if (!pairp(names)) {
         acc
     } else {
@@ -1377,7 +1419,8 @@ pub fn xa_air_l_dual_bind_names(xs: Val, acc: Val) -> Val {
 }
 
 /// Map `acc` plus the name binder `b` introduces.
-pub fn xa_air_l_dual_bind_one(b: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_bind_one(b: Val, acc: Val) -> Val {
     if stringp(b) {
         xa_sb_put(b, true, acc)
     } else if (symbolp(b) && (!b.is_none())) {
@@ -1393,7 +1436,8 @@ pub fn xa_air_l_dual_bind_one(b: Val, acc: Val) -> Val {
 /// `'all`), given the definition names `dn` and the classes `cls`; `bound` maps the names in scope (a parameter to
 /// `(index . guard)`, a clear `let` local to `('let init . bound)` (xa-air-l-dual-let-binds), any other binder to `t`),
 /// which also shadow call heads.
-pub fn xa_air_l_dual_class_p(stk: Val, dn: Val, cls: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_class_p(stk: Val, dn: Val, cls: Val, acc: Val) -> Val {
     if (stk.is_none() || al_eq(acc, sym("all"))) {
         acc
     } else {
@@ -1445,7 +1489,8 @@ pub fn xa_air_l_dual_class_p(stk: Val, dn: Val, cls: Val, acc: Val) -> Val {
 }
 
 /// Index list `acc` with `i` added.
-pub fn xa_air_l_dual_add_ix(i: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_add_ix(i: Val, acc: Val) -> Val {
     if al_truthy(&(xa_air_l_dual_has_ix_p(i, acc))) {
         acc
     } else {
@@ -1465,7 +1510,8 @@ pub fn xa_air_l_dual_has_ix_p(i: Val, xs: Val) -> Val {
 }
 
 /// Worklist `stk` plus an item for each argument of `args` at an index of `ix` (a callee may hand those back).
-pub fn xa_air_l_dual_arg_items(ix: Val, args: Val, bd: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_dual_arg_items(ix: Val, args: Val, bd: Val, stk: Val) -> Val {
     if ix.is_none() {
         stk
     } else {
@@ -1474,7 +1520,8 @@ pub fn xa_air_l_dual_arg_items(ix: Val, args: Val, bd: Val, stk: Val) -> Val {
 }
 
 /// True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
-pub fn xa_air_l_dual_fresh_op_p(bn: Val) -> Val {
+// local
+fn xa_air_l_dual_fresh_op_p(bn: Val) -> Val {
     (
         stringp(bn) &&
         (
@@ -1546,7 +1593,8 @@ pub fn xa_air_l_dual_fresh_op_p(bn: Val) -> Val {
 
 /// True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
 /// parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).
-pub fn xa_air_l_dual_int_p(x: Val, bd: Val, dn: Val) -> Val {
+// local
+fn xa_air_l_dual_int_p(x: Val, bd: Val, dn: Val) -> Val {
     if numberp(x) {
         true
     } else if symbolp(x) {
@@ -1573,7 +1621,8 @@ pub fn xa_air_l_dual_int_p(x: Val, bd: Val, dn: Val) -> Val {
 
 /// Worklist items for the values form `e` (builtin head name `bn`, bound names `bd`, definition names `dn`) may return,
 /// or `'bad` for a form this walk does not follow.
-pub fn xa_air_l_dual_tails(e: Val, bn: Val, bd: Val, dn: Val) -> Val {
+// local
+fn xa_air_l_dual_tails(e: Val, bn: Val, bd: Val, dn: Val) -> Val {
     if (bn == "if") {
         if (xa_list_len(e) == 4) {
             vec![cons(nth(2, e), bd), cons(nth(3, e), bd)]
@@ -1610,7 +1659,8 @@ pub fn xa_air_l_dual_tails(e: Val, bn: Val, bd: Val, dn: Val) -> Val {
 }
 
 /// Items for the last forms of `cond` (`test-p`: a clause without a body yields its test) or `case` clauses `cls`.
-pub fn xa_air_l_dual_clause_tails(cls: Val, bd: Val, test_p: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_clause_tails(cls: Val, bd: Val, test_p: Val, acc: Val) -> Val {
     if cls.is_none() {
         acc
     } else if ((!pairp(head(cls))) || ((!al_truthy(&(test_p))) && (!pairp(tail(head(cls)))))) {
@@ -1621,7 +1671,8 @@ pub fn xa_air_l_dual_clause_tails(cls: Val, bd: Val, test_p: Val, acc: Val) -> V
 }
 
 /// One item for the last form of body `forms`, or `'bad` when it is empty.
-pub fn xa_air_l_dual_last(forms: Val, bd: Val) -> Val {
+// local
+fn xa_air_l_dual_last(forms: Val, bd: Val) -> Val {
     if pairp(forms) {
         vec![cons(head(reverse(forms)), bd)]
     } else {
@@ -1632,7 +1683,8 @@ pub fn xa_air_l_dual_last(forms: Val, bd: Val) -> Val {
 /// Bound map for the body `body` of a `let` (or, with `star`, a `let*`) with binders `bs`, extending `bd` (`bd0` is the
 /// map outside the form): a binder clear in its scope (xa-air-l-dual-clear-p) maps to `('let init . bound)`, so a
 /// result through it is its initial form's, any other to `t`.
-pub fn xa_air_l_dual_let_binds(bs: Val, body: Val, star: Val, bd0: Val, bd: Val, dn: Val) -> Val {
+// local
+fn xa_air_l_dual_let_binds(bs: Val, body: Val, star: Val, bd0: Val, bd: Val, dn: Val) -> Val {
     if (!pairp(bs)) {
         bd
     } else {
@@ -1667,12 +1719,14 @@ pub fn xa_air_l_dual_binder_name(b: Val) -> Val {
 /// True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
 /// tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
 /// other use, a rebinding included, counts against it.
-pub fn xa_air_l_dual_clear_p(n: Val, scope: Val, body: Val, dn: Val) -> Val {
+// local
+fn xa_air_l_dual_clear_p(n: Val, scope: Val, body: Val, dn: Val) -> Val {
     (xa_air_l_dual_occ(scope, n, 0) == al_wrap((xa_air_l_dual_safe(scope, n, dn, 0) + xa_air_l_dual_tailc(xa_air_l_dual_push_last(body, None), n, 0))))
 }
 
 /// Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
-pub fn xa_air_l_dual_occ(stk: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_occ(stk: Val, n: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else if pairp(head(stk)) {
@@ -1686,7 +1740,8 @@ pub fn xa_air_l_dual_occ(stk: Val, n: Val, acc: Val) -> Val {
 
 /// Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
 /// unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
-pub fn xa_air_l_dual_safe(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_safe(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else if (!pairp(head(stk))) {
@@ -1706,7 +1761,8 @@ pub fn xa_air_l_dual_safe(stk: Val, n: Val, dn: Val, acc: Val) -> Val {
 }
 
 /// Elements of `xs` that are the symbol named `n`, onto `acc`.
-pub fn xa_air_l_dual_occ_args(xs: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_occ_args(xs: Val, n: Val, acc: Val) -> Val {
     if (!pairp(xs)) {
         acc
     } else {
@@ -1715,13 +1771,15 @@ pub fn xa_air_l_dual_occ_args(xs: Val, n: Val, acc: Val) -> Val {
 }
 
 /// True when `x` is the symbol named `n`.
-pub fn xa_air_l_dual_sym_is_p(x: Val, n: Val) -> Val {
+// local
+fn xa_air_l_dual_sym_is_p(x: Val, n: Val) -> Val {
     (symbolp(x) && ((!x.is_none()) && (symbol_to_string(x) == n)))
 }
 
 /// Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
 /// xa-air-l-dual-tails).
-pub fn xa_air_l_dual_tailc(stk: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_tailc(stk: Val, n: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -1758,7 +1816,8 @@ pub fn xa_air_l_dual_tailc(stk: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body).
-pub fn xa_air_l_dual_clause_lasts(cls: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_dual_clause_lasts(cls: Val, stk: Val) -> Val {
     if (!pairp(cls)) {
         stk
     } else if pairp(head(cls)) {
@@ -1769,7 +1828,8 @@ pub fn xa_air_l_dual_clause_lasts(cls: Val, stk: Val) -> Val {
 }
 
 /// Worklist `stk` plus the last form of `forms`.
-pub fn xa_air_l_dual_push_last(forms: Val, stk: Val) -> Val {
+// local
+fn xa_air_l_dual_push_last(forms: Val, stk: Val) -> Val {
     if pairp(forms) {
         cons(head(reverse(forms)), stk)
     } else {
@@ -1789,7 +1849,8 @@ pub fn xa_air_l_dual_fp_cap(cmod: Val) -> Val {
 }
 
 /// Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV.
-pub fn xa_air_l_dual_t1_cap(cmod: Val) -> Val {
+// local
+fn xa_air_l_dual_t1_cap(cmod: Val) -> Val {
     let td = xa_cmod_target_desc(cmod);
     if al_truthy(&(xa_tgt_win64_abi_p(td))) {
         6
@@ -1850,7 +1911,8 @@ pub fn xa_air_l_rcc_push_last(body: Val, stk: Val) -> Val {
 }
 
 /// Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
-pub fn xa_air_l_dual_demote_t2_tails(defs: Val, fs: Val, t1_cap: Val) -> Val {
+// local
+fn xa_air_l_dual_demote_t2_tails(defs: Val, fs: Val, t1_cap: Val) -> Val {
     let cands = xa_air_l_dual_t2_cands(defs, fs, t1_cap, HashMap::new());
     if (cands.len() == 0) {
         fs
@@ -1862,7 +1924,8 @@ pub fn xa_air_l_dual_demote_t2_tails(defs: Val, fs: Val, t1_cap: Val) -> Val {
 }
 
 /// Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
-pub fn xa_air_l_dual_demote_t2_loop(ks: Val, tmap: Val, t1_cap: Val, fs: Val) -> Val {
+// local
+fn xa_air_l_dual_demote_t2_loop(ks: Val, tmap: Val, t1_cap: Val, fs: Val) -> Val {
     if ks.is_none() {
         fs
     } else {
@@ -1883,7 +1946,8 @@ pub fn xa_air_l_dual_demote_t2_loop(ks: Val, tmap: Val, t1_cap: Val, fs: Val) ->
 }
 
 /// True when list `ks` contains a name other than `self`.
-pub fn xa_air_l_dual_has_other_key_p(ks: Val, self_: Val) -> Val {
+// local
+fn xa_air_l_dual_has_other_key_p(ks: Val, self_: Val) -> Val {
     if ks.is_none() {
         None
     } else if (!(head(ks) == self_)) {
@@ -1894,7 +1958,8 @@ pub fn xa_air_l_dual_has_other_key_p(ks: Val, self_: Val) -> Val {
 }
 
 /// Count `"f64"` entries in representation list `ptys`.
-pub fn xa_air_l_dual_count_f64(ptys: Val, acc: Val) -> Val {
+// local
+fn xa_air_l_dual_count_f64(ptys: Val, acc: Val) -> Val {
     if ptys.is_none() {
         acc
     } else if (head(ptys) == "f64") {
@@ -1938,7 +2003,8 @@ pub fn xa_air_dual_str_mem_p(s: Val, xs: Val) -> Val {
 }
 
 /// True when single convention atom `x` (symbol or string) equals `tag`.
-pub fn xa_air_int_conv_atom_p(x: Val, tag: Val) -> Val {
+// local
+fn xa_air_int_conv_atom_p(x: Val, tag: Val) -> Val {
     if symbolp(x) {
         (symbol_to_string(x) == tag)
     } else if stringp(x) {
@@ -1949,7 +2015,8 @@ pub fn xa_air_int_conv_atom_p(x: Val, tag: Val) -> Val {
 }
 
 /// True when convention descriptor `conv` (symbol, string, or list of them) includes `tag`.
-pub fn xa_air_int_conv_has_p(conv: Val, tag: Val) -> Val {
+// local
+fn xa_air_int_conv_has_p(conv: Val, tag: Val) -> Val {
     if conv.is_none() {
         None
     } else if pairp(conv) {
@@ -1964,7 +2031,8 @@ pub fn xa_air_int_conv_has_p(conv: Val, tag: Val) -> Val {
 }
 
 /// True when RA target `target` is AArch64.
-pub fn xa_air_int_a64_p(target: Val) -> Val {
+// local
+fn xa_air_int_a64_p(target: Val) -> Val {
     (vecp(target) && (xa_air_ra_tgt_name(target) == "aarch64"))
 }
 
@@ -1977,7 +2045,8 @@ pub fn xa_air_int_win64_p(target: Val) -> Val {
 }
 
 /// True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout).
-pub fn xa_air_int_has_simd_p(reps: Val) -> Val {
+// local
+fn xa_air_int_has_simd_p(reps: Val) -> Val {
     if reps.is_none() {
         None
     } else if al_eq(xa_air_ra_rep_kind(xa_air_ra_norm_rep(head(reps))), sym("simd")) {
@@ -1988,7 +2057,8 @@ pub fn xa_air_int_has_simd_p(reps: Val) -> Val {
 }
 
 /// GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
-pub fn xa_air_int_gpr_arg_count(target: Val) -> Val {
+// local
+fn xa_air_int_gpr_arg_count(target: Val) -> Val {
     if al_truthy(&(xa_air_int_a64_p(target))) {
         8
     } else {
@@ -1998,7 +2068,8 @@ pub fn xa_air_int_gpr_arg_count(target: Val) -> Val {
 
 /// FP argument registers the legacy conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
 /// all of them when it has fewer (6 on Win64).
-pub fn xa_air_int_fp_arg_count(target: Val) -> Val {
+// local
+fn xa_air_int_fp_arg_count(target: Val) -> Val {
     let n = xa_list_len(xa_air_ra_tgt_fp(target));
     if (n < 8) {
         n
@@ -2009,7 +2080,8 @@ pub fn xa_air_int_fp_arg_count(target: Val) -> Val {
 
 /// FP argument register count under `raw-f64-v2`: 16 on AArch64 (`d0..d7, d16..d23`), 15 on x86-64 SysV
 /// (`xmm0..xmm14`), 6 on Win64.
-pub fn xa_air_int_fp_v2_count(target: Val) -> Val {
+// local
+fn xa_air_int_fp_v2_count(target: Val) -> Val {
     if al_truthy(&(xa_air_int_win64_p(target))) {
         6
     } else if al_truthy(&(xa_air_int_a64_p(target))) {
@@ -2025,7 +2097,8 @@ pub fn xa_air_int_fp_v2_count(target: Val) -> Val {
 }
 
 /// Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps` under legacy conventions.
-pub fn xa_air_int_arg_entries(reps: Val, target: Val, gidx: Val, fidx: Val, eidx: Val, acc: Val) -> Val {
+// local
+fn xa_air_int_arg_entries(reps: Val, target: Val, gidx: Val, fidx: Val, eidx: Val, acc: Val) -> Val {
     if reps.is_none() {
         acc
     } else {
@@ -2044,7 +2117,8 @@ pub fn xa_air_int_arg_entries(reps: Val, target: Val, gidx: Val, fidx: Val, eidx
 }
 
 /// Argument entries under `raw-f64-v2`: Tier-1 FP regs up to `fcap`, Tier-2 `(tier2 J)` for `fcap..31`, `(boxed)` >= 32.
-pub fn xa_air_int_arg_entries_v2(reps: Val, target: Val, fcap: Val, gcap: Val, gidx: Val, fidx: Val, t2idx: Val, eidx: Val, acc: Val) -> Val {
+// local
+fn xa_air_int_arg_entries_v2(reps: Val, target: Val, fcap: Val, gcap: Val, gidx: Val, fidx: Val, t2idx: Val, eidx: Val, acc: Val) -> Val {
     if reps.is_none() {
         cons(acc, t2idx)
     } else {
@@ -2065,7 +2139,8 @@ pub fn xa_air_int_arg_entries_v2(reps: Val, target: Val, fcap: Val, gcap: Val, g
 }
 
 /// Result entries `(gpr R)`, `(fp REG)`, `(mv-root K)` or overflow markers of ordered result reps `reps`.
-pub fn xa_air_int_ret_entries_ex(reps: Val, target: Val, raw_mv_p: Val, fret_cap: Val, gidx: Val, fidx: Val, acc: Val) -> Val {
+// local
+fn xa_air_int_ret_entries_ex(reps: Val, target: Val, raw_mv_p: Val, fret_cap: Val, gidx: Val, fidx: Val, acc: Val) -> Val {
     if reps.is_none() {
         acc
     } else {
@@ -2232,7 +2307,8 @@ pub fn xa_air_int_param_types(params: Val, acc: Val) -> Val {
 }
 
 /// Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
-pub fn xa_air_int_mfn_param_reps(vregs: Val, params: Val, acc: Val) -> Val {
+// local
+fn xa_air_int_mfn_param_reps(vregs: Val, params: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
@@ -2292,7 +2368,8 @@ pub fn xa_air_int_term_layout(tm: Val, tm_op: Val, fn_lay: Val, target: Val) -> 
 }
 
 /// Format ordered `(POS REP CLASS LOC)` rows for parameter or result vector `svec` and rep list `reps`.
-pub fn xa_air_dual_desc_rows(reps: Val, svec: Val, pos: Val, acc: Val) -> Val {
+// local
+fn xa_air_dual_desc_rows(reps: Val, svec: Val, pos: Val, acc: Val) -> Val {
     if (reps.is_none() || (pos >= svec.len())) {
         reverse(acc)
     } else {
@@ -2304,7 +2381,8 @@ pub fn xa_air_dual_desc_rows(reps: Val, svec: Val, pos: Val, acc: Val) -> Val {
 }
 
 /// Stage-0 32-bit FNV-1a hash of string `s` starting from seed `h` (used for deterministic 16-hex worker-sym aliases).
-pub fn xa_air_dual_fnv32(s: Val, i: Val, n: Val, h: Val) -> Val {
+// local
+fn xa_air_dual_fnv32(s: Val, i: Val, n: Val, h: Val) -> Val {
     if (i >= n) {
         h
     } else {
@@ -2313,7 +2391,8 @@ pub fn xa_air_dual_fnv32(s: Val, i: Val, n: Val, h: Val) -> Val {
 }
 
 /// Format unsigned 32-bit integer `v` as 8 lowercase hex characters.
-pub fn xa_air_dual_hex8(v: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_air_dual_hex8(v: Val, i: Val, acc: Val) -> Val {
     if (i >= 8) {
         acc
     } else {
@@ -2324,7 +2403,8 @@ pub fn xa_air_dual_hex8(v: Val, i: Val, acc: Val) -> Val {
 }
 
 /// Extract `(dropped-guards ...)` list recorded by `xa-air-l-worker-drop-guards` on `attrs`, or nil if none.
-pub fn xa_air_dual_dropped_guards(attrs: Val) -> Val {
+// local
+fn xa_air_dual_dropped_guards(attrs: Val) -> Val {
     if (!pairp(attrs)) {
         None
     } else if (pairp(head(attrs)) && (head(head(attrs)).to_string() == "dropped-guards")) {
@@ -2335,7 +2415,8 @@ pub fn xa_air_dual_dropped_guards(attrs: Val) -> Val {
 }
 
 /// Extract explicit `(worker-sym "...")` attribute from `attrs`, or nil.
-pub fn xa_air_dual_attr_wsym(attrs: Val) -> Val {
+// local
+fn xa_air_dual_attr_wsym(attrs: Val) -> Val {
     if (!pairp(attrs)) {
         None
     } else if (pairp(head(attrs)) &&
@@ -2350,7 +2431,8 @@ pub fn xa_air_dual_attr_wsym(attrs: Val) -> Val {
 
 /// Derive hidden global worker alias `__air_w_<h16>_<name>` from worker function `fn`, target `tgt`, reps and dropped
 /// guard set (uses explicit `(worker-sym ...)` attr when already attached).
-pub fn xa_air_dual_worker_sym(fn_: Val, target: Val, preps: Val, rreps: Val, dropped: Val) -> Val {
+// local
+fn xa_air_dual_worker_sym(fn_: Val, target: Val, preps: Val, rreps: Val, dropped: Val) -> Val {
     let ex = xa_air_dual_attr_wsym(xa_air_fn_attrs(fn_));
     if stringp(ex) {
         ex
@@ -2375,7 +2457,8 @@ pub fn xa_air_dual_worker_sym(fn_: Val, target: Val, preps: Val, rreps: Val, dro
 
 /// Build exact Section 7.4 emitter-produced `(abi-desc "<worker-sym>" (params (POS REP CLASS LOC) ...) (rets ...)
 /// (dropped-guards (I FACT) ...))` records for finalized internal `"closed-world"` workers of verified `lmod`.
-pub fn xa_air_dual_abi_desc_records(fns: Val, target: Val, acc: Val) -> Val {
+// local
+fn xa_air_dual_abi_desc_records(fns: Val, target: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
@@ -2449,7 +2532,8 @@ pub fn xa_air_dual_abi_desc(cmod: Val, lmod: Val, xao7_p: Val, obj: Val) -> Val 
 }
 
 /// Safe map lookup returning nil when key `k` is absent from map `m`.
-pub fn xa_air_w13b_mget(m: Val, k: Val) -> Val {
+// local
+fn xa_air_w13b_mget(m: Val, k: Val) -> Val {
     if ((!m.is_none()) && m.contains_key(k)) {
         m.get(k)
     } else {
@@ -2458,7 +2542,8 @@ pub fn xa_air_w13b_mget(m: Val, k: Val) -> Val {
 }
 
 /// True when function `fn` has an attribute that disqualifies closed-world `raw-mv` / `raw-f64-v2` promotion.
-pub fn xa_air_w13b_fn_esc_attr_p(fn_: Val) -> Val {
+// local
+fn xa_air_w13b_fn_esc_attr_p(fn_: Val) -> Val {
     let attrs = xa_air_fn_attrs(fn_);
     al_or(
         xa_air_v_has_attr_p(attrs, "entry"),
@@ -2649,7 +2734,8 @@ pub fn xa_air_w13b_scan_mod(funcs: Val, fm: Val, st: Val) -> Val {
 }
 
 /// True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).
-pub fn xa_air_w13b_param_only_unbox_p(blks: Val, b: Val, nb: Val, pname: Val, seen: Val) -> Val {
+// local
+fn xa_air_w13b_param_only_unbox_p(blks: Val, b: Val, nb: Val, pname: Val, seen: Val) -> Val {
     if (b >= nb) {
         seen
     } else {
@@ -2667,7 +2753,8 @@ pub fn xa_air_w13b_param_only_unbox_p(blks: Val, b: Val, nb: Val, pname: Val, se
 }
 
 /// Helper for xa-air-w13b-param-only-unbox-p over one block's instructions; returns `'bad`, `t`, or `nil`.
-pub fn xa_air_w13b_insts_only_unbox_p(insts: Val, i: Val, n: Val, pname: Val, seen: Val) -> Val {
+// local
+fn xa_air_w13b_insts_only_unbox_p(insts: Val, i: Val, n: Val, pname: Val, seen: Val) -> Val {
     if (i >= n) {
         seen
     } else {
@@ -2699,7 +2786,8 @@ pub fn xa_air_w13b_flat_ops_has_var_p(ops: Val, vname: Val) -> Val {
 }
 
 /// True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
-pub fn xa_air_w13b_ops_has_var_p(ops: Val, vname: Val) -> Val {
+// local
+fn xa_air_w13b_ops_has_var_p(ops: Val, vname: Val) -> Val {
     if ops.is_none() {
         None
     } else {
@@ -2721,14 +2809,16 @@ pub fn xa_air_w13b_ops_has_var_p(ops: Val, vname: Val) -> Val {
 }
 
 /// True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
-pub fn xa_air_w13b_param_f64_fact_p(p: Val) -> Val {
+// local
+fn xa_air_w13b_param_f64_fact_p(p: Val) -> Val {
     let kf = xa_air_v_get_fact(xa_air_v_param_facts(p), "kind");
     (pairp(kf) && (tail(kf).to_string() == "f64"))
 }
 
 /// Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
 /// `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
-pub fn xa_air_w13b_pick_f64_promos(params: Val, idx: Val, blks: Val, nb: Val, budget: Val, acc: Val, cnt: Val) -> Val {
+// local
+fn xa_air_w13b_pick_f64_promos(params: Val, idx: Val, blks: Val, nb: Val, budget: Val, acc: Val, cnt: Val) -> Val {
     if (params.is_none() || (budget <= 0)) {
         cons(acc, cnt)
     } else {
@@ -2746,7 +2836,8 @@ pub fn xa_air_w13b_pick_f64_promos(params: Val, idx: Val, blks: Val, nb: Val, bu
 }
 
 /// Count GPR (`val`/`i64`) and FP (`f64`) return lanes of `rreps`, returning `(ok ng nf)`.
-pub fn xa_air_w13b_ret_counts(rreps: Val, ng: Val, nf: Val) -> Val {
+// local
+fn xa_air_w13b_ret_counts(rreps: Val, ng: Val, nf: Val) -> Val {
     if rreps.is_none() {
         vec![true, ng, nf]
     } else {
@@ -2776,7 +2867,8 @@ pub fn xa_air_w13b_ends_with_p(nm: Val, sfx: Val) -> Val {
 
 /// Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
 /// `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
-pub fn xa_air_w13b_worker_kind(fn_: Val) -> Val {
+// local
+fn xa_air_w13b_worker_kind(fn_: Val) -> Val {
     let attrs = xa_air_fn_attrs(fn_);
     let ioa = xa_air_v_get_attr(attrs, "ipa-owner");
     let io = (if (pairp(ioa) && stringp(tail(ioa))) { tail(ioa) } else { None });
@@ -2807,7 +2899,8 @@ pub fn xa_air_w13b_worker_kind(fn_: Val) -> Val {
 }
 
 /// True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof.
-pub fn xa_air_w13b_facts_fix_p(facts: Val) -> Val {
+// local
+fn xa_air_w13b_facts_fix_p(facts: Val) -> Val {
     if (!pairp(facts)) {
         None
     } else if (pairp(head(facts)) &&
@@ -2826,7 +2919,8 @@ pub fn xa_air_w13b_facts_fix_p(facts: Val) -> Val {
 }
 
 /// True when AIR op `op` produces a proven fixed-width `i64` representation.
-pub fn xa_air_w13b_i64_op_p(op: Val) -> Val {
+// local
+fn xa_air_w13b_i64_op_p(op: Val) -> Val {
     al_or(
         (if (op.len() >= 2) { string_eq_at(op, 0, "l.") } else { None }),
         || ((op == "h.fix.unbox") || (op == "h.i64.unbox"))
@@ -2834,14 +2928,16 @@ pub fn xa_air_w13b_i64_op_p(op: Val) -> Val {
 }
 
 /// Collect proven `i64` SSA variable names across function `fn` (typed `i64` params, `fix`/`range` facts, or `l.*` ops).
-pub fn xa_air_w13b_proven_i64_set(fn_: Val) -> Val {
+// local
+fn xa_air_w13b_proven_i64_set(fn_: Val) -> Val {
     let m0 = xa_air_w13b_proven_i64_params(xa_air_fn_params(fn_), HashMap::new());
     let blks = xa_air_fn_blocks(fn_);
     xa_air_w13b_proven_i64_blks(blks, 0, blks.len(), m0)
 }
 
 /// Seed proven `i64` set from typed `i64` function parameters.
-pub fn xa_air_w13b_proven_i64_params(ps: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_proven_i64_params(ps: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
@@ -2852,7 +2948,8 @@ pub fn xa_air_w13b_proven_i64_params(ps: Val, acc: Val) -> Val {
 }
 
 /// Scan blocks of `fn` to record proven `i64` SSA defs.
-pub fn xa_air_w13b_proven_i64_blks(blks: Val, b: Val, nb: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_proven_i64_blks(blks: Val, b: Val, nb: Val, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -2864,7 +2961,8 @@ pub fn xa_air_w13b_proven_i64_blks(blks: Val, b: Val, nb: Val, acc: Val) -> Val 
 }
 
 /// Scan one block's instructions for proven `i64` defs (`fix`/`range` fact or fixed-width `l.*` op).
-pub fn xa_air_w13b_proven_i64_insts(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_proven_i64_insts(insts: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -2881,14 +2979,16 @@ pub fn xa_air_w13b_proven_i64_insts(insts: Val, i: Val, n: Val, acc: Val) -> Val
 }
 
 /// True when every `ret` in `fn` has proven representations for all `"i64"` lanes (Section 6.1).
-pub fn xa_air_w13b_ret_lanes_proven_p(fn_: Val, rreps: Val) -> Val {
+// local
+fn xa_air_w13b_ret_lanes_proven_p(fn_: Val, rreps: Val) -> Val {
     let pi64 = xa_air_w13b_proven_i64_set(fn_);
     let blks = xa_air_fn_blocks(fn_);
     xa_air_w13b_ret_blks_proven_p(blks, 0, blks.len(), rreps, pi64)
 }
 
 /// Check every `ret` terminator in `blks` against `rreps` and proven-`i64` set `pi64`.
-pub fn xa_air_w13b_ret_blks_proven_p(blks: Val, b: Val, nb: Val, rreps: Val, pi64: Val) -> Val {
+// local
+fn xa_air_w13b_ret_blks_proven_p(blks: Val, b: Val, nb: Val, rreps: Val, pi64: Val) -> Val {
     if (b >= nb) {
         true
     } else {
@@ -2904,7 +3004,8 @@ pub fn xa_air_w13b_ret_blks_proven_p(blks: Val, b: Val, nb: Val, rreps: Val, pi6
 }
 
 /// Check that each `"i64"` operand in `ops` is an integer immediate or in `pi64`.
-pub fn xa_air_w13b_ret_ops_proven_p(ops: Val, rreps: Val, pi64: Val) -> Val {
+// local
+fn xa_air_w13b_ret_ops_proven_p(ops: Val, rreps: Val, pi64: Val) -> Val {
     if (ops.is_none() && rreps.is_none()) {
         true
     } else if (ops.is_none() || rreps.is_none()) {
@@ -2927,7 +3028,8 @@ pub fn xa_air_w13b_ret_ops_proven_p(ops: Val, rreps: Val, pi64: Val) -> Val {
 /// Strictly enforces Section 6.1: only closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and dual-entry `_f64`
 /// workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
 /// `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
-pub fn xa_air_w13b_classify_fns(funcs: Val, esc: Val, nstail: Val, bad_mv: Val, v2m: Val, rmvm: Val) -> Val {
+// local
+fn xa_air_w13b_classify_fns(funcs: Val, esc: Val, nstail: Val, bad_mv: Val, v2m: Val, rmvm: Val) -> Val {
     if funcs.is_none() {
         cons(v2m, rmvm)
     } else {
@@ -2989,7 +3091,8 @@ pub fn xa_air_w13b_classify_fns(funcs: Val, esc: Val, nstail: Val, bad_mv: Val, 
 
 /// Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
 /// `raw-mv` with the exact same return rep vector.
-pub fn xa_air_w13b_rmv_fix(rmvm: Val, tedges: Val, fuel: Val) -> Val {
+// local
+fn xa_air_w13b_rmv_fix(rmvm: Val, tedges: Val, fuel: Val) -> Val {
     if ((fuel <= 0) || (rmvm.len() == 0)) {
         rmvm
     } else {
@@ -3003,7 +3106,8 @@ pub fn xa_air_w13b_rmv_fix(rmvm: Val, tedges: Val, fuel: Val) -> Val {
 }
 
 /// One pass of xa-air-w13b-rmv-fix over tail-edge callers `ks`.
-pub fn xa_air_w13b_rmv_pass(ks: Val, rmv0: Val, tedges: Val, rmvm: Val, chg: Val) -> Val {
+// local
+fn xa_air_w13b_rmv_pass(ks: Val, rmv0: Val, tedges: Val, rmvm: Val, chg: Val) -> Val {
     if ks.is_none() {
         cons(rmvm, chg)
     } else {
@@ -3015,7 +3119,8 @@ pub fn xa_air_w13b_rmv_pass(ks: Val, rmv0: Val, tedges: Val, rmvm: Val, chg: Val
 }
 
 /// Check all tailcall callees of `caller` against `rmvm`, demoting mismatched caller or callee.
-pub fn xa_air_w13b_rmv_check_edges(caller: Val, callees: Val, rmvm: Val, chg: Val) -> Val {
+// local
+fn xa_air_w13b_rmv_check_edges(caller: Val, callees: Val, rmvm: Val, chg: Val) -> Val {
     if callees.is_none() {
         cons(rmvm, chg)
     } else {
@@ -3040,7 +3145,8 @@ pub fn xa_air_w13b_rmv_check_edges(caller: Val, callees: Val, rmvm: Val, chg: Va
 }
 
 /// Replace promoted `"val"` param types with `"f64"` in param list `params` according to index map `pm`.
-pub fn xa_air_w13b_rewrite_params(params: Val, idx: Val, pm: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_rewrite_params(params: Val, idx: Val, pm: Val, acc: Val) -> Val {
     if params.is_none() {
         reverse(acc)
     } else {
@@ -3050,7 +3156,8 @@ pub fn xa_air_w13b_rewrite_params(params: Val, idx: Val, pm: Val, acc: Val) -> V
 }
 
 /// Substitute SSA var names in a flat operand list `ops` using string map `sub`.
-pub fn xa_air_w13b_subst_flat_ops(ops: Val, sub: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_subst_flat_ops(ops: Val, sub: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
     } else {
@@ -3067,7 +3174,8 @@ pub fn xa_air_w13b_subst_flat_ops(ops: Val, sub: Val, acc: Val) -> Val {
 }
 
 /// Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
-pub fn xa_air_w13b_subst_ops(ops: Val, sub: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_subst_ops(ops: Val, sub: Val, acc: Val) -> Val {
     if ops.is_none() {
         reverse(acc)
     } else {
@@ -3105,7 +3213,8 @@ pub fn xa_air_w13b_subst_ops(ops: Val, sub: Val, acc: Val) -> Val {
 }
 
 /// Collect `unbox-dst -> param-name` substitution map for promoted parameters in `blks`.
-pub fn xa_air_w13b_collect_unbox_sub(blks: Val, b: Val, nb: Val, pset: Val, sub: Val) -> Val {
+// local
+fn xa_air_w13b_collect_unbox_sub(blks: Val, b: Val, nb: Val, pset: Val, sub: Val) -> Val {
     if (b >= nb) {
         sub
     } else {
@@ -3115,7 +3224,8 @@ pub fn xa_air_w13b_collect_unbox_sub(blks: Val, b: Val, nb: Val, pset: Val, sub:
 }
 
 /// Helper for xa-air-w13b-collect-unbox-sub over one block's instructions.
-pub fn xa_air_w13b_collect_unbox_insts(insts: Val, i: Val, n: Val, pset: Val, sub: Val) -> Val {
+// local
+fn xa_air_w13b_collect_unbox_insts(insts: Val, i: Val, n: Val, pset: Val, sub: Val) -> Val {
     if (i >= n) {
         sub
     } else {
@@ -3136,7 +3246,8 @@ pub fn xa_air_w13b_collect_unbox_insts(insts: Val, i: Val, n: Val, pset: Val, su
 }
 
 /// Update or add an attribute `(k v)` in attribute list `attrs`.
-pub fn xa_air_w13b_put_attr(attrs: Val, k: Val, v: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_put_attr(attrs: Val, k: Val, v: Val, acc: Val) -> Val {
     if attrs.is_none() {
         reverse(cons(vec![k, v], acc))
     } else if (pairp(head(attrs)) && (head(head(attrs)).to_string() == k)) {
@@ -3147,7 +3258,8 @@ pub fn xa_air_w13b_put_attr(attrs: Val, k: Val, v: Val, acc: Val) -> Val {
 }
 
 /// Drop any attribute `(k ...)` from attribute list `attrs`.
-pub fn xa_air_w13b_drop_attr(attrs: Val, k: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_drop_attr(attrs: Val, k: Val, acc: Val) -> Val {
     if attrs.is_none() {
         reverse(acc)
     } else if (pairp(head(attrs)) && (head(head(attrs)).to_string() == k)) {
@@ -3158,7 +3270,8 @@ pub fn xa_air_w13b_drop_attr(attrs: Val, k: Val, acc: Val) -> Val {
 }
 
 /// Drop bare symbol/string flag `flag` from function attributes `attrs`.
-pub fn xa_air_w13b_drop_flag(attrs: Val, flag: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_drop_flag(attrs: Val, flag: Val, acc: Val) -> Val {
     if attrs.is_none() {
         reverse(acc)
     } else if ((!pairp(head(attrs))) && (head(attrs).to_string() == flag)) {
@@ -3169,7 +3282,8 @@ pub fn xa_air_w13b_drop_flag(attrs: Val, flag: Val, acc: Val) -> Val {
 }
 
 /// True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
-pub fn xa_air_w13b_any_tagged_p(funcs: Val) -> Val {
+// local
+fn xa_air_w13b_any_tagged_p(funcs: Val) -> Val {
     if funcs.is_none() {
         None
     } else if al_truthy(&({
@@ -3183,7 +3297,8 @@ pub fn xa_air_w13b_any_tagged_p(funcs: Val) -> Val {
 }
 
 /// Add bare symbol/string flag `flag` to function attributes `attrs` if not already present.
-pub fn xa_air_w13b_add_flag(attrs: Val, flag: Val) -> Val {
+// local
+fn xa_air_w13b_add_flag(attrs: Val, flag: Val) -> Val {
     if al_truthy(&(xa_air_v_has_attr_p(attrs, flag))) {
         attrs
     } else {
@@ -3203,7 +3318,8 @@ pub fn xa_air_w13b_verify_abi_mod(lmod: Val) -> Val {
 }
 
 /// Check every function in `fns` for call-vs-callee `(attr abi ...)` agreement against `fm`.
-pub fn xa_air_w13b_verify_abi_fns(fns: Val, fm: Val) -> Val {
+// local
+fn xa_air_w13b_verify_abi_fns(fns: Val, fm: Val) -> Val {
     if fns.is_none() {
         None
     } else {
@@ -3220,7 +3336,8 @@ pub fn xa_air_w13b_verify_abi_fns(fns: Val, fm: Val) -> Val {
 }
 
 /// Check all blocks of one function for `(attr abi ...)` agreement.
-pub fn xa_air_w13b_verify_abi_blks(blks: Val, b: Val, nb: Val, fm: Val) -> Val {
+// local
+fn xa_air_w13b_verify_abi_blks(blks: Val, b: Val, nb: Val, fm: Val) -> Val {
     if (b >= nb) {
         None
     } else {
@@ -3248,7 +3365,8 @@ pub fn xa_air_w13b_verify_abi_blks(blks: Val, b: Val, nb: Val, fm: Val) -> Val {
 }
 
 /// Check all instructions of one block for `(attr abi ...)` agreement.
-pub fn xa_air_w13b_verify_abi_insts(insts: Val, i: Val, n: Val, fm: Val) -> Val {
+// local
+fn xa_air_w13b_verify_abi_insts(insts: Val, i: Val, n: Val, fm: Val) -> Val {
     if (i >= n) {
         None
     } else {
@@ -3268,7 +3386,8 @@ pub fn xa_air_w13b_verify_abi_insts(insts: Val, i: Val, n: Val, fm: Val) -> Val 
 }
 
 /// True when string/symbol rep lists `a` and `b` have identical lengths and element names.
-pub fn xa_air_w13b_reps_eq_p(a: Val, b: Val) -> Val {
+// local
+fn xa_air_w13b_reps_eq_p(a: Val, b: Val) -> Val {
     if (a.is_none() && b.is_none()) {
         true
     } else if (a.is_none() || b.is_none()) {
@@ -3281,7 +3400,8 @@ pub fn xa_air_w13b_reps_eq_p(a: Val, b: Val) -> Val {
 }
 
 /// Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
-pub fn xa_air_w13b_verify_abi_site(site: Val, args: Val, dsts: Val, fm: Val) -> Val {
+// local
+fn xa_air_w13b_verify_abi_site(site: Val, args: Val, dsts: Val, fm: Val) -> Val {
     if (!(pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))) {
         None
     } else {
@@ -3334,7 +3454,8 @@ pub fn xa_air_w13b_verify_abi_site(site: Val, args: Val, dsts: Val, fm: Val) -> 
 }
 
 /// Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
-pub fn xa_air_w13b_fresh_unbox(vt: Val, uid: Val) -> Val {
+// local
+fn xa_air_w13b_fresh_unbox(vt: Val, uid: Val) -> Val {
     let nm = concat("__w13b_u_", uid.to_string());
     if ((!vt.is_none()) && vt.contains_key(nm)) {
         xa_air_w13b_fresh_unbox(vt, al_wrap((uid + 1)))
@@ -3345,7 +3466,8 @@ pub fn xa_air_w13b_fresh_unbox(vt: Val, uid: Val) -> Val {
 
 /// Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
 /// Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
-pub fn xa_air_w13b_unbox_call_args(cargs: Val, idx: Val, pm: Val, pset: Val, vt: Val, uid: Val, pre: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_unbox_call_args(cargs: Val, idx: Val, pm: Val, pset: Val, vt: Val, uid: Val, pre: Val, acc: Val) -> Val {
     if cargs.is_none() {
         vec![pre, reverse(acc), uid]
     } else {
@@ -3371,7 +3493,8 @@ pub fn xa_air_w13b_unbox_call_args(cargs: Val, idx: Val, pm: Val, pset: Val, vt:
 
 /// Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
 /// attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
-pub fn xa_air_w13b_rw_insts(insts: Val, i: Val, n: Val, pset: Val, sub: Val, promo_m: Val, abi_m: Val, vt: Val, uid: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_rw_insts(insts: Val, i: Val, n: Val, pset: Val, sub: Val, promo_m: Val, abi_m: Val, vt: Val, uid: Val, acc: Val) -> Val {
     if (i >= n) {
         cons(xa_air_list_to_vec(reverse(acc)), uid)
     } else {
@@ -3426,7 +3549,8 @@ pub fn xa_air_w13b_vec_to_list(v: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Rewrite all blocks of function `fn` for W13-B promotion and `(attr abi ...)` call tagging.
-pub fn xa_air_w13b_rw_blks(blks: Val, b: Val, nb: Val, pset: Val, sub: Val, pm_self: Val, promo_m: Val, abi_m: Val, vt: Val, uid: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_rw_blks(blks: Val, b: Val, nb: Val, pset: Val, sub: Val, pm_self: Val, promo_m: Val, abi_m: Val, vt: Val, uid: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -3474,7 +3598,8 @@ pub fn xa_air_w13b_rw_blks(blks: Val, b: Val, nb: Val, pset: Val, sub: Val, pm_s
 }
 
 /// Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`.
-pub fn xa_air_w13b_build_abi_map(funcs: Val, v2m: Val, rmvm: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_build_abi_map(funcs: Val, v2m: Val, rmvm: Val, acc: Val) -> Val {
     if funcs.is_none() {
         acc
     } else {
@@ -3501,7 +3626,8 @@ pub fn xa_air_w13b_build_abi_map(funcs: Val, v2m: Val, rmvm: Val, acc: Val) -> V
 }
 
 /// Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses.
-pub fn xa_air_w13b_rw_fns(funcs: Val, v2m: Val, rmvm: Val, abi_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_w13b_rw_fns(funcs: Val, v2m: Val, rmvm: Val, abi_m: Val, acc: Val) -> Val {
     if funcs.is_none() {
         reverse(acc)
     } else {

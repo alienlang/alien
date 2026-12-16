@@ -1,12 +1,14 @@
 % [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_decl_name/2, xa_mod_trait_def_entry_p/1, xa_mod_trait_method_names/3, xa_mod_trait_exp_map/3, xa_mod_add_trait_exports/3, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_dyn_spec/3, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_rw_type_lex/4, xa_mod_ctr_type_p/2, xa_mod_ctr_spec_p/3, xa_mod_spec_leaf_p/4, xa_mod_rw_rec_items/5, xa_mod_rspec_shape_p/1, xa_mod_rw_rtype/4, xa_mod_rspec_kind/3, xa_mod_merge_arities/3, xa_mod_field_lex/1, xa_mod_rw_field_tail/2, xa_mtp_rtype/5, xa_mtp_hole_items/6, xa_mtp_rec_items/6, xa_mod_wrap_type_p/1, xa_mod_rw_wrap_types/5, xa_mtp_wrap_types/6, xa_mtp_no_hole_tail_p/1, xa_mod_pat_eval/5, xa_mod_pat_rich/4, xa_mod_pat_rich_slots/5, xa_mod_rw_bform/5, xa_list_head_n/2, xa_list_head_n_acc/3, xa_mod_rw_some_spec/3, xa_mod_rw_some_ents/4, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_type_call_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_some_form/6, xa_mtp_ifmatch_form/6, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4]).
+-export([xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_trait_def_entry_p/1, xa_mod_add_struct_defs/3, xa_mod_prescan_types/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_collect_loop/7, xa_mod_parse_imp_opts/6, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_rw_sym/4, xa_mod_rw_type/3, xa_mod_rw_type_lex/4, xa_mod_ctr_type_p/2, xa_mod_ctr_spec_p/3, xa_mod_rw_rtype/4, xa_mod_rspec_kind/3, xa_mod_field_lex/1, xa_mod_rw_field_tail/2, xa_mtp_rtype/5, xa_mtp_hole_items/6, xa_mtp_rec_items/6, xa_list_head_n_acc/3, xa_mod_rw_bnd_pair/4, xa_mod_bnds_pair_list_p/1, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_params_loop/6, xa_mtp_syms_p/1, xa_mtp_ret_refined_p/3, xa_mtp_type_call_p/3, xa_mtp_ret/5, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4]).
 
 %% Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
+% local
 xa_mod_alpha_p(C) ->
     (((C >= 65) andalso (C =< 90)) orelse ((C >= 97) andalso (C =< 122)) orelse (C =:= 95)).
 
 %% Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
+% local
 xa_mod_rest_p(C) ->
     case xa_mod_alpha_p(C) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -15,6 +17,7 @@ xa_mod_rest_p(C) ->
     end.
 
 %% Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
+% local
 xa_mod_valid_seg_loop(S, I, N) ->
     case (I >= N) of
         true -> true;
@@ -25,6 +28,7 @@ xa_mod_valid_seg_loop(S, I, N) ->
     end.
 
 %% Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
+% local
 xa_mod_valid_seg_p(S) ->
     case is_list(S) of
         true ->
@@ -45,6 +49,7 @@ xa_mod_valid_seg_p(S) ->
     end.
 
 %% Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
+% local
 xa_mod_valid_name_loop(S, I, N, Dotstart, SegCnt) ->
     case (I >= N) of
         true -> ((I > Dotstart) andalso (SegCnt =< 8));
@@ -129,6 +134,7 @@ xa_mod_check_no_slash_sym(Sym, What) ->
     end.
 
 %% Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+% local
 xa_mod_trait_decl_name(F, Mname) ->
     Hdr = case al_pairp(al_cdr(F)) of
         true -> al_nth(1, F);
@@ -166,6 +172,7 @@ xa_mod_trait_def_entry_p(M) ->
 %% default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
 %% method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
 %% operand name no method and are skipped; a malformed method is left for the trait validator to report.
+% local
 xa_mod_trait_method_names(Ms, Mname, Acc) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> lists:reverse(Acc);
@@ -202,6 +209,7 @@ xa_mod_trait_method_names(Ms, Mname, Acc) ->
     end.
 
 %% Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+% local
 xa_mod_trait_exp_map(Body, Mname, Acc) ->
     case (Body =:= nil orelse Body =:= []) of
         true -> Acc;
@@ -227,6 +235,7 @@ xa_mod_trait_exp_map(Body, Mname, Acc) ->
 
 %% Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
 %% declares, while an unexported trait and its methods stay private to the module.
+% local
 xa_mod_add_trait_exports(Exps, Tmap, Acc) ->
     case (Exps =:= nil orelse Exps =:= []) of
         true -> lists:reverse(Acc);
@@ -255,6 +264,7 @@ xa_mod_add_struct_defs(Nstr, Fields, Defmap) ->
 
 %% Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
 %% tail so the post-expansion variant validator reports the malformed spec.
+% local
 xa_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
     case (not (is_list(Fspecs) andalso Fspecs =/= [])) of
         true -> Defmap;
@@ -265,6 +275,7 @@ xa_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
 
 %% Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
 %% rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
+% local
 xa_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
     case (not (is_list(Vars) andalso Vars =/= [])) of
         true -> al_cons(Defmap, Adtset);
@@ -297,6 +308,7 @@ xa_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
     end.
 
 %% Collects and validates bare symbol names from an `(export ...)` declaration inside a module.
+% local
 xa_mod_add_exports_loop(Syms, Mname, Exps) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Exps;
@@ -326,6 +338,7 @@ xa_mod_prescan_types(Body, Acc) ->
 
 %% Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
 %% (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
+% local
 xa_mod_chk_type_name(Tname, Mname) ->
     case ((al_len(Tname) =:= 0) orelse
         (al_at(Tname, 0) =:= 33) orelse
@@ -335,6 +348,7 @@ xa_mod_chk_type_name(Tname, Mname) ->
     end.
 
 %% Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+% local
 xa_mod_sym_list_len(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -348,6 +362,7 @@ xa_mod_sym_list_len(Xs, Acc) ->
     end.
 
 %% Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+% local
 xa_mod_try_type_hdr(Hdr) ->
     case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= [])) andalso (not (Hdr =:= true))) of
         true -> al_cons(string:lowercase(al_str(Hdr)), 0);
@@ -365,6 +380,7 @@ xa_mod_try_type_hdr(Hdr) ->
     end.
 
 %% Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+% local
 xa_mod_prescan_types_safe(Body, Acc) ->
     case (Body =:= nil orelse Body =:= []) of
         true -> Acc;
@@ -387,6 +403,7 @@ xa_mod_prescan_types_safe(Body, Acc) ->
     end.
 
 %% Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+% local
 xa_mod_prescan_exp_syms(Syms, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Acc;
@@ -400,6 +417,7 @@ xa_mod_prescan_exp_syms(Syms, Acc) ->
     end.
 
 %% Walks a module body collecting all declared export names into an AVL set.
+% local
 xa_mod_prescan_mod_exports(Body, Acc) ->
     case (Body =:= nil orelse Body =:= []) of
         true -> Acc;
@@ -459,6 +477,7 @@ xa_mod_prescan_mod_exptyps(Forms, Acc) ->
     end.
 
 %% Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+% local
 xa_mod_scan_imp_opts(Opts, Hasas, Hasonly, Onlyset) ->
     case al_null((is_list(Opts) andalso Opts =/= [])) of
         true -> [Hasas, Hasonly, Onlyset];
@@ -491,6 +510,7 @@ xa_mod_scan_imp_opts(Opts, Hasas, Hasonly, Onlyset) ->
     end.
 
 %% Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+% local
 xa_mod_put_imp_tdecls(Ks, Typmap, Hasonly, Onlyset, Stbl) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Stbl;
@@ -511,6 +531,7 @@ xa_mod_put_imp_tdecls(Ks, Typmap, Hasonly, Onlyset, Stbl) ->
     end.
 
 %% Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+% local
 xa_mod_scan_imp_decls(Impform, ModExptyps, Decls) ->
     case (al_truthy(xa_asm_proper_list_p(Impform)) andalso
         al_pairp(al_cdr(Impform)) andalso
@@ -726,6 +747,7 @@ xa_mod_verify_exports(Exps, Defmap, Mname, Acc) ->
     end.
 
 %% Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks.
+% local
 xa_mod_macro_names(Body, Acc) ->
     case (Body =:= nil orelse Body =:= []) of
         true -> Acc;
@@ -874,6 +896,7 @@ xa_mod_collect_loop(Forms, Modmap, Topdefs, Toptypes, Topadt, GlobalDecls, ModEx
     end.
 
 %% Validates an `:only (...)` import list against the target module's export table.
+% local
 xa_mod_parse_only_list(Syms, Tname, Expmap, Onlyset) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Onlyset;
@@ -926,6 +949,7 @@ xa_mod_parse_imp_opts(Opts, Tname, Expmap, Alias, Onlyset, Hasonly) ->
 %% Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
 %% isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 %% other imports.
+% local
 xa_mod_bind_unqual_keys(Keys, Tname, Curmod, Localdefs, Unqual, Macset, Partial) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Unqual;
@@ -1071,6 +1095,7 @@ xa_mod_process_import(Impform, Curmod, Localdefs, Unqual, Aliases, Modmap, Parti
     end.
 
 %% Tests whether a module exports a declared `struct` or `data` type of the given name.
+% local
 xa_mod_is_exported_type_p(Tmod, Nm, Modmap) ->
     Mhit = xa_avl_get(Tmod, Modmap),
     case (Mhit =:= nil orelse Mhit =:= []) of
@@ -1106,6 +1131,7 @@ xa_mod_is_nullary_adt_p(Nm, Adtset) ->
 
 %% Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
 %% pattern variable).
+% local
 xa_mod_is_adt_ctor_p(Nm, Unqual, Env) ->
     Curmod = al_nth(0, Env),
     Adtset = al_nth(3, Env),
@@ -1211,6 +1237,7 @@ xa_mod_rw_sym(S, Lex, Istype, Env) ->
     end.
 
 %% Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting.
+% local
 xa_mod_rw_type_list(Xs, Tpset, Env, Kstk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_mod_rw_type_cont(nil, Tpset, Env, Kstk);
@@ -1219,6 +1246,7 @@ xa_mod_rw_type_list(Xs, Tpset, Env, Kstk) ->
 
 %% Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
 %% type parameters.
+% local
 xa_mod_rw_type_eval(Texpr, Tpset, Env, Kstk) ->
     case is_atom(Texpr) of
         true -> S = al_str(Texpr),
@@ -1246,6 +1274,7 @@ xa_mod_rw_type_eval(Texpr, Tpset, Env, Kstk) ->
 
 %% Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
 %% types (effect arguments stay as written) through the type scope.
+% local
 xa_mod_rw_dyn_spec(Spec, Tpset, Env) ->
     case is_atom(Spec) of
         true -> xa_mod_rw_sym(Spec, nil, nil, Env);
@@ -1258,6 +1287,7 @@ xa_mod_rw_dyn_spec(Spec, Tpset, Env) ->
     end.
 
 %% Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
+% local
 xa_mod_rw_type_cont(Val, Tpset, Env, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -1318,6 +1348,7 @@ xa_mod_ctr_spec_p(Texpr, Tpset, Env) ->
     end.
 
 %% Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
+% local
 xa_mod_spec_leaf_p(Stk, Tpset, Env, N) ->
     case (al_null((is_list(Stk) andalso Stk =/= [])) orelse (N > 4096)) of
         true -> nil;
@@ -1338,6 +1369,7 @@ xa_mod_spec_leaf_p(Stk, Tpset, Env, N) ->
 %% Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 %% `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
 %% plain type, as before; an improper tail stays verbatim for the record validator.
+% local
 xa_mod_rw_rec_items(Items, Tpset, Env, Lex, Acc) ->
     case al_null((is_list(Items) andalso Items =/= [])) of
         true -> xa_rev_prepend(Acc, Items);
@@ -1368,6 +1400,7 @@ xa_mod_rw_rec_items(Items, Tpset, Env, Lex, Acc) ->
 
 %% Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
 %% call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+% local
 xa_mod_rspec_shape_p(Texpr) ->
     case (is_list(Texpr) andalso Texpr =/= []) of
         true ->
@@ -1430,6 +1463,7 @@ xa_mod_rspec_kind(Texpr, Tpset, Env) ->
     end.
 
 %% Adds each type arity of `src` that the module map `acc` does not already carry.
+% local
 xa_mod_merge_arities(Ks, Src, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -1555,6 +1589,7 @@ xa_mtp_rec_items(Items, Tpset, Mlex, Env, Sc, Acc) ->
 
 %% True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
 %% refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+% local
 xa_mod_wrap_type_p(Texpr) ->
     case (is_list(Texpr) andalso Texpr =/= []) of
         true ->
@@ -1574,6 +1609,7 @@ xa_mod_wrap_type_p(Texpr) ->
     end.
 
 %% `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
+% local
 xa_mod_rw_wrap_types(Ts, Tpset, Env, Lex, Acc) ->
     case al_null((is_list(Ts) andalso Ts =/= [])) of
         true -> lists:reverse(Acc);
@@ -1588,6 +1624,7 @@ xa_mod_rw_wrap_types(Ts, Tpset, Env, Lex, Acc) ->
     end.
 
 %% `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
+% local
 xa_mtp_wrap_types(Ts, Tpset, Mlex, Env, Sc, Acc) ->
     case al_null((is_list(Ts) andalso Ts =/= [])) of
         true -> lists:reverse(Acc);
@@ -1604,6 +1641,7 @@ xa_mtp_wrap_types(Ts, Tpset, Mlex, Env, Sc, Acc) ->
 
 %% True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
 %% `xa-mtp-type` rewrites as one hole.
+% local
 xa_mtp_no_hole_tail_p(Xs) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> true;
@@ -1615,6 +1653,7 @@ xa_mtp_no_hole_tail_p(Xs) ->
 
 %% Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 %% pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
+% local
 xa_mod_pat_eval(Pat, Headp, Env, Pvars, Kstk) ->
     case ((Headp =:= nil orelse Headp =:= []) andalso
         (is_list(Pat) andalso Pat =/= []) andalso
@@ -1677,11 +1716,13 @@ end);
 
 %% Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
 %% as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+% local
 xa_mod_pat_rich(Pat, Env, Pvars, Kstk) ->
     R = xa_mod_pat_rich_slots(xa_mpat_pslots_full(Pat), Env, Pvars, Pvars, nil),
     xa_mod_pat_cont(xa_mpat_pfill_full(Pat, al_car(R)), al_cdr(R), Env, Kstk).
 
 %% Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+% local
 xa_mod_pat_rich_slots(Slots, Env, Lex, Pvars, Acc) ->
     case (Slots =:= nil orelse Slots =:= []) of
         true -> al_cons(lists:reverse(Acc), Pvars);
@@ -1719,6 +1760,7 @@ xa_mod_pat_rich_slots(Slots, Env, Lex, Pvars, Acc) ->
 
 %% Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
 %% initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+% local
 xa_mod_rw_bform(Hd, Hn, Args, Lex, Env) ->
     case al_truthy(xa_str_in(Hn, "if-match", "when-match")) of
         true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
@@ -1760,6 +1802,7 @@ xa_mod_rw_bform(Hd, Hn, Args, Lex, Env) ->
     end.
 
 %% First `n` elements of a list.
+% local
 xa_list_head_n(Xs, N) ->
     xa_list_head_n_acc(Xs, N, nil).
 
@@ -1771,6 +1814,7 @@ xa_list_head_n_acc(Xs, N, Acc) ->
     end.
 
 %% Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+% local
 xa_mod_rw_some_spec(Spec, Lex, Env) ->
     case ((is_list(Spec) andalso Spec =/= []) andalso
         is_atom(al_car(Spec)) andalso
@@ -1780,6 +1824,7 @@ xa_mod_rw_some_spec(Spec, Lex, Env) ->
     end.
 
 %% Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+% local
 xa_mod_rw_some_ents(Bs, Lex, Env, Acc) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> al_cons(lists:reverse(Acc), Lex);
@@ -1810,6 +1855,7 @@ xa_mod_rw_some_ents(Bs, Lex, Env, Acc) ->
     end.
 
 %% Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
+% local
 xa_mod_pat_list(Xs, Env, Pvars, Kstk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_mod_pat_cont(nil, Pvars, Env, Kstk);
@@ -1817,6 +1863,7 @@ xa_mod_pat_list(Xs, Env, Pvars, Kstk) ->
     end.
 
 %% Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables.
+% local
 xa_mod_pat_cont(Val, Pvars, Env, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> al_cons(Val, Pvars);
@@ -1860,6 +1907,7 @@ xa_mod_rw_bnd_pair(B, Lex, Tpset, Env) ->
     end.
 
 %% Explicit-stack helper rewriting a list of module expressions under the same lexical scope.
+% local
 xa_mod_rw_expr_list(Xs, Lex, Env, Kstk) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_mod_rw_expr_cont(nil, Lex, Env, Kstk);
@@ -1867,6 +1915,7 @@ xa_mod_rw_expr_list(Xs, Lex, Env, Kstk) ->
     end.
 
 %% Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
+% local
 xa_mod_lex_add_bnds(Bnds, Set) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> Set;
@@ -1894,6 +1943,7 @@ xa_mod_bnds_pair_list_p(Xs) ->
     end.
 
 %% Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+% local
 xa_mod_proper_list_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -1904,6 +1954,7 @@ xa_mod_proper_list_p(Xs) ->
     end.
 
 %% Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+% local
 xa_mod_all_proper_pairs_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -1926,6 +1977,7 @@ xa_mod_all_proper_pairs_p(Xs) ->
 %% set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
 %% Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
 %% macro-template flow.
+% local
 xa_mfl_consume_p(Hn) ->
     ((Hn =:= "equal") orelse
         (Hn =:= "eq") orelse
@@ -1963,6 +2015,7 @@ xa_mfl_consume_p(Hn) ->
         (Hn =:= "fx-")).
 
 %% results are (parts of) their arguments: the arguments flow when the call's value does
+% local
 xa_mfl_derive_p(Hn) ->
     ((Hn =:= "car") orelse
         (Hn =:= "cdr") orelse
@@ -1977,10 +2030,12 @@ xa_mfl_derive_p(Hn) ->
         (Hn =:= "last")).
 
 %% Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
+% local
 xa_mfl_lookup_p(Hn) ->
     ((Hn =:= "assoc") orelse (Hn =:= "member") orelse (Hn =:= "map-get") orelse (Hn =:= "get")).
 
 %% Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
+% local
 xa_mfl_memq(X, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -1991,12 +2046,14 @@ xa_mfl_memq(X, Xs) ->
     end.
 
 %% Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
+% local
 xa_mfl_name_in_p(V, Fv) ->
     (is_atom(V) andalso
         (not (V =:= nil orelse V =:= [])) andalso
         (not al_null(xa_sb_has_p(string:lowercase(al_str(V)), Fv)))).
 
 %% Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
+% local
 xa_mfl_names_in_p(Vs, Fv) ->
     case al_null((is_list(Vs) andalso Vs =/= [])) of
         true -> nil;
@@ -2007,6 +2064,7 @@ xa_mfl_names_in_p(Vs, Fv) ->
     end.
 
 %% Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
+% local
 xa_mfl_quote_form_p(X) ->
     ((is_list(X) andalso X =/= []) andalso
         is_atom(al_car(X)) andalso
@@ -2014,6 +2072,7 @@ xa_mfl_quote_form_p(X) ->
         al_pairp(al_cdr(X))).
 
 %% Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders.
+% local
 xa_mfl_definer_quote_p(X) ->
     case al_truthy(xa_mfl_quote_form_p(X)) of
         true ->
@@ -2033,10 +2092,12 @@ xa_mfl_definer_quote_p(X) ->
     end.
 
 %% Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
+% local
 xa_mfl_sub(E, Fl, Fv, Acc) ->
     xa_mfl_expr(E, Fl, Fv, Acc).
 
 %% Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
+% local
 xa_mfl_list(Xs, Fl, Fv, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true -> xa_mfl_list(al_cdr(Xs), Fl, Fv, xa_mfl_sub(al_car(Xs), Fl, Fv, Acc));
@@ -2047,12 +2108,14 @@ xa_mfl_list(Xs, Fl, Fv, Acc) ->
 %% a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
 %% plain probe, so it is not a template and the helpers building it keep their run-time values
 %% Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
+% local
 xa_mfl_call_form_p(X) ->
     ((is_list(X) andalso X =/= []) andalso
         is_atom(al_car(X)) andalso
         (not al_truthy(xa_mfl_quote_form_p(X)))).
 
 %% Checks whether any argument to a lookup call is a quoted probe literal.
+% local
 xa_mfl_any_quote_p(Xs) ->
     case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> nil;
@@ -2064,6 +2127,7 @@ xa_mfl_any_quote_p(Xs) ->
 
 %% Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
 %% probed by quotes.
+% local
 xa_mfl_lookup_args_in(Xs, Fl, Qp, Fv, Acc) ->
     case (is_list(Xs) andalso Xs =/= []) of
         true ->
@@ -2088,10 +2152,12 @@ xa_mfl_lookup_args_in(Xs, Fl, Qp, Fv, Acc) ->
     end.
 
 %% Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments.
+% local
 xa_mfl_lookup_args(Xs, Fl, Fv, Acc) ->
     xa_mfl_lookup_args_in(Xs, Fl, xa_mfl_any_quote_p(Xs), Fv, Acc).
 
 %% (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
+% local
 xa_mfl_list_args(Xs, Fv, Acc) ->
     case ((is_list(Xs) andalso Xs =/= []) andalso
         al_truthy(xa_mfl_definer_quote_p(al_car(Xs))) andalso
@@ -2108,6 +2174,7 @@ xa_mfl_list_args(Xs, Fv, Acc) ->
 
 %% Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
 %% quoted `',x` data).
+% local
 xa_mfl_qq_loop(Stk, Fl, Fv, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -2153,6 +2220,7 @@ xa_mfl_qq_loop(Stk, Fl, Fv, Acc) ->
     end.
 
 %% Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing.
+% local
 xa_mfl_clauses(Cls, Fl, Fv, Acc) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Acc;
@@ -2173,6 +2241,7 @@ xa_mfl_clauses(Cls, Fl, Fv, Acc) ->
     end.
 
 %% Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns.
+% local
 xa_mfl_body_clauses(Cls, Fl, Fv, Acc) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Acc;
@@ -2190,6 +2259,7 @@ xa_mfl_body_clauses(Cls, Fl, Fv, Acc) ->
     end.
 
 %% Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`.
+% local
 xa_mfl_let_bnds(Bnds, Fv, Acc) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> Acc;
@@ -2219,6 +2289,7 @@ xa_mfl_let_bnds(Bnds, Fv, Acc) ->
 
 %% Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
 %% `list`, and general calls.
+% local
 xa_mfl_call(E, Hd, Hn, Tl, Fl, Fv, Acc) ->
     Acc1 = case (al_truthy(Fl) andalso (not (Hd =:= nil orelse Hd =:= []))) of
         true -> [E | al_cons(Hn, Acc)];
@@ -2248,6 +2319,7 @@ xa_mfl_call(E, Hd, Hn, Tl, Fl, Fv, Acc) ->
 
 %% Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
 %% variable/helper names.
+% local
 xa_mfl_expr(E, Fl, Fv, Acc) ->
     case is_atom(E) of
         true -> case (al_truthy(Fl) andalso (not (E =:= nil orelse E =:= []))) of
@@ -2354,6 +2426,7 @@ xa_mfl_expr(E, Fl, Fv, Acc) ->
     end.
 
 %% Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
+% local
 xa_mfl_body_loop(Xs, Fv, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> Acc;
@@ -2365,6 +2438,7 @@ xa_mfl_body_loop(Xs, Fv, Acc) ->
 
 %% the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
 %% helper functions only when some flowing position names them (name in fv)
+% local
 xa_mfl_specs(Forms, Acc) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
         true -> lists:reverse(Acc);
@@ -2396,6 +2470,7 @@ xa_mfl_specs(Forms, Acc) ->
     end.
 
 %% Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
+% local
 xa_mfl_has_macro_p(Specs) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> nil;
@@ -2406,6 +2481,7 @@ xa_mfl_has_macro_p(Specs) ->
     end.
 
 %% Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`.
+% local
 xa_mfl_pass(Specs, Fv, Acc) ->
     case (Specs =:= nil orelse Specs =:= []) of
         true -> Acc;
@@ -2422,6 +2498,7 @@ xa_mfl_pass(Specs, Fv, Acc) ->
     end.
 
 %% Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
+% local
 xa_mfl_grow(Acc, Fv) ->
     case (Acc =:= nil orelse Acc =:= []) of
         true -> Fv;
@@ -2432,6 +2509,7 @@ xa_mfl_grow(Acc, Fv) ->
     end.
 
 %% Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
+% local
 xa_mfl_nodes(Acc, Out) ->
     case (Acc =:= nil orelse Acc =:= []) of
         true -> Out;
@@ -2442,6 +2520,7 @@ xa_mfl_nodes(Acc, Out) ->
     end.
 
 %% Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module.
+% local
 xa_mfl_fix(Specs, Fv) ->
     Acc = xa_mfl_pass(Specs, Fv, nil),
     Nf = xa_mfl_grow(Acc, Fv),
@@ -2483,15 +2562,18 @@ xa_mtp_hole_p(X) ->
     end.
 
 %% Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
+% local
 xa_mtp_hole(X, Mlex, Env) ->
     [al_car(X), xa_mod_rw_expr(al_nth(1, X), Mlex, Env)].
 
 %% template data / unsupported shapes: nothing is renamed, only unquote holes are processed
+% local
 xa_mtp_opaque(F, Mlex, Env) ->
     xa_mod_rw_qq_eval(F, 0, Mlex, Env, nil).
 
 %% Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
 %% symbols untouched.
+% local
 xa_mtp_sym(S, Sc, Env) ->
     Nm = string:lowercase(al_str(S)),
     Sl = xa_mod_last_slash(Nm, 0, -1),
@@ -2501,6 +2583,7 @@ xa_mtp_sym(S, Sc, Env) ->
     end.
 
 %% Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set.
+% local
 xa_mtp_bind(X, Sc) ->
     S = case ((is_list(X) andalso X =/= []) andalso al_null(xa_mtp_hole_p(X))) of
         true -> al_car(X);
@@ -2514,10 +2597,12 @@ xa_mtp_bind(X, Sc) ->
     end.
 
 %% Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
+% local
 xa_mtp_sub(F, Sc, Mlex, Env, Tpset) ->
     xa_mtp_expr_tp(F, Sc, Mlex, Env, Tpset).
 
 %% Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
+% local
 xa_mtp_list_loop(Xs, Sc, Mlex, Env, Tpset, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -2538,11 +2623,13 @@ xa_mtp_list_loop(Xs, Sc, Mlex, Env, Tpset, Acc) ->
     end.
 
 %% Entry point rewriting all elements of a code list inside a macro quasiquote template.
+% local
 xa_mtp_list(Xs, Sc, Mlex, Env, Tpset) ->
     xa_mtp_list_loop(Xs, Sc, Mlex, Env, Tpset, nil).
 
 %% names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
 %% typed pairs (name type [default]) and unquote holes
+% local
 xa_mtp_params_ok(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -2567,6 +2654,7 @@ xa_mtp_params_ok(Ps) ->
 
 %% Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
 %% parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
+% local
 xa_mtp_type_sym(S, Tpset, Env) ->
     Raw = al_str(S),
     case ((al_len(Raw) > 0) andalso (al_at(Raw, 0) =:= 33)) of
@@ -2582,6 +2670,7 @@ xa_mtp_type_sym(S, Tpset, Env) ->
 
 %% Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
 %% through `xa-mtp-hole` in the macro's lexical environment.
+% local
 xa_mtp_type_eval(Texpr, Tpset, Mlex, Env, Kstk) ->
     case al_truthy(xa_mtp_hole_p(Texpr)) of
         true -> xa_mtp_type_cont(xa_mtp_hole(Texpr, Mlex, Env), Tpset, Mlex, Env, Kstk);
@@ -2595,6 +2684,7 @@ xa_mtp_type_eval(Texpr, Tpset, Mlex, Env, Kstk) ->
     end.
 
 %% Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
+% local
 xa_mtp_type_cont(Val, Tpset, Mlex, Env, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -2617,10 +2707,12 @@ xa_mtp_type_cont(Val, Tpset, Mlex, Env, Kstk) ->
 
 %% Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
 %% environment while non-hole type names are module-qualified with `tpset` left unprefixed.
+% local
 xa_mtp_type(Texpr, Tpset, Mlex, Env) ->
     xa_mtp_type_eval(Texpr, Tpset, Mlex, Env, nil).
 
 %% Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
+% local
 xa_mtp_params_scope(Ps, Sc) ->
     case (al_null((is_list(Ps) andalso Ps =/= [])) orelse al_truthy(xa_mtp_hole_p(Ps))) of
         true -> Sc;
@@ -2667,12 +2759,14 @@ xa_mtp_params_loop(Ps, Sc, Mlex, Env, Tpset, Acc) ->
     end.
 
 %% Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
+% local
 xa_mtp_params(Ps, Sc, Mlex, Env, Tpset) ->
     Psc = xa_mtp_params_scope(Ps, Sc),
     al_cons(xa_mtp_params_loop(Ps, Psc, Mlex, Env, Tpset, nil), Psc).
 
 %% Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 %% opaque on exotic shapes.
+% local
 xa_mtp_lambda(F, Sc, Mlex, Env, Tpset) ->
     case (al_pairp(al_cdr(F)) andalso al_truthy(xa_mtp_params_ok(al_nth(1, F)))) of
         true ->
@@ -2687,6 +2781,7 @@ xa_mtp_lambda(F, Sc, Mlex, Env, Tpset) ->
 
 %% Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
 %% and whose type parameters are plain symbols.
+% local
 xa_mtp_def_hdr_ok(Hdr) ->
     case is_atom(Hdr) of
         true -> (not (Hdr =:= nil orelse Hdr =:= []));
@@ -2715,6 +2810,7 @@ xa_mtp_syms_p(Xs) ->
 
 %% Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
 %% quoted data and unquote holes.
+% local
 xa_mtp_mentions_result_p(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -2869,6 +2965,7 @@ xa_mtp_ret(Rawret, Sc, Mlex, Env, Tpset) ->
 
 %% Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 %% only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
+% local
 xa_mtp_contracts_body(Xs, Sc, Mlex, Env, Tpset, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -2912,6 +3009,7 @@ xa_mtp_contracts_body(Xs, Sc, Mlex, Env, Tpset, Acc) ->
 %% (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
 %% header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
 %% body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
+% local
 xa_mtp_def(F, Sc, Mlex, Env, Tpset) ->
     Hdr = case al_pairp(al_cdr(F)) of
         true -> al_nth(1, F);
@@ -2981,6 +3079,7 @@ end)]];
 
 %% Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
 %% scope-aware rewriting.
+% local
 xa_mtp_bnds_ok(Bnds) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> true;
@@ -3007,6 +3106,7 @@ xa_mtp_bnds_ok(Bnds) ->
 
 %% rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
 %% sees the binder itself as well (`xa-mod-rw-bnd-pair`).
+% local
 xa_mtp_bnds_loop(Bnds, Sc, Isstar, Nsc, Mlex, Env, Tpset, Acc) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> al_cons(lists:reverse(Acc), Nsc);
@@ -3076,6 +3176,7 @@ xa_mtp_bnds_loop(Bnds, Sc, Isstar, Nsc, Mlex, Env, Tpset, Acc) ->
 
 %% Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
 %% opaque on exotic shapes.
+% local
 xa_mtp_let(F, Sc, Mlex, Env, Tpset) ->
     Bnds = al_nth(1, F),
     case al_null(al_pairp(al_cdr(F))) of
@@ -3092,6 +3193,7 @@ xa_mtp_let(F, Sc, Mlex, Env, Tpset) ->
     end.
 
 %% Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
+% local
 xa_mtp_bind_form(F, Sc, Mlex, Env, Tpset) ->
     case (al_pairp(al_cdr(F)) andalso
         al_pairp(al_cdr(al_cdr(F))) andalso
@@ -3103,6 +3205,7 @@ xa_mtp_bind_form(F, Sc, Mlex, Env, Tpset) ->
     end.
 
 %% Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
+% local
 xa_mtp_cond_cls(Cls, Sc, Mlex, Env, Tpset, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> lists:reverse(Acc);
@@ -3127,6 +3230,7 @@ xa_mtp_cond_cls(Cls, Sc, Mlex, Env, Tpset, Acc) ->
     end.
 
 %% Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
+% local
 xa_mtp_case_cls(Cls, Sc, Mlex, Env, Tpset, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> lists:reverse(Acc);
@@ -3154,6 +3258,7 @@ xa_mtp_case_cls(Cls, Sc, Mlex, Env, Tpset, Acc) ->
     end.
 
 %% Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
+% local
 xa_mtp_pat_has_hole(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3168,6 +3273,7 @@ xa_mtp_pat_has_hole(Stk) ->
 
 %% Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
 %% `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
+% local
 xa_mtp_pat_syms(Stk, Sc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Sc;
@@ -3214,6 +3320,7 @@ xa_mtp_pat_syms(Stk, Sc) ->
     end.
 
 %% Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
+% local
 xa_mtp_match_cls(Cls, Isrecv, Sc, Mlex, Env, Tpset, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> lists:reverse(Acc);
@@ -3253,6 +3360,7 @@ xa_mtp_match_cls(Cls, Isrecv, Sc, Mlex, Env, Tpset, Acc) ->
     end.
 
 %% Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
+% local
 xa_mtp_call_head(S, Sc, Env) ->
     R = xa_mtp_sym(S, Sc, Env),
     case (is_atom(R) andalso (R =:= S) andalso (not (S =:= nil orelse S =:= []))) of
@@ -3266,6 +3374,7 @@ xa_mtp_call_head(S, Sc, Env) ->
     end.
 
 %% Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+% local
 xa_mtp_some_form(F, IsIf, Sc, Mlex, Env, Tpset) ->
     case al_null(al_pairp(al_cdr(F))) of
         true -> xa_mtp_opaque(F, Mlex, Env);
@@ -3299,6 +3408,7 @@ xa_mtp_some_form(F, IsIf, Sc, Mlex, Env, Tpset) ->
     end.
 
 %% Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+% local
 xa_mtp_ifmatch_form(F, IsIf, Sc, Mlex, Env, Tpset) ->
     case (al_null(al_pairp(al_cdr(F))) orelse al_null(al_pairp(al_cdr(al_cdr(F))))) of
         true -> xa_mtp_opaque(F, Mlex, Env);
@@ -3320,6 +3430,7 @@ xa_mtp_ifmatch_form(F, IsIf, Sc, Mlex, Env, Tpset) ->
 
 %% Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 %% type annotations and leaving binders, quotes, and decls intact.
+% local
 xa_mtp_expr_tp(F, Sc, Mlex, Env, Tpset) ->
     case al_null((is_list(F) andalso F =/= [])) of
         true -> case (is_atom(F) andalso (not (F =:= nil orelse F =:= []))) of
@@ -3407,10 +3518,12 @@ xa_mtp_expr_tp(F, Sc, Mlex, Env, Tpset) ->
     end.
 
 %% Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
+% local
 xa_mtp_expr(F, Sc, Mlex, Env) ->
     xa_mtp_expr_tp(F, Sc, Mlex, Env, nil).
 
 %% names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
+% local
 xa_mtp_def_names(Stk, Sc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Sc;
@@ -3438,11 +3551,13 @@ xa_mtp_def_names(Stk, Sc) ->
 
 %% Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
 %% stay use-site local.
+% local
 xa_mod_tpl_root(Form, Mlex, Env) ->
     xa_mtp_expr(Form, xa_mtp_def_names([Form], nil), Mlex, Env).
 
 %% Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
 %% inside vectors never hijack the tail spine.
+% local
 xa_mod_rw_qq_vec(Xs, Depth, Lex, Env, Kstk) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> xa_mod_rw_qq_cont(Xs, Lex, Env, Kstk);
@@ -3451,6 +3566,7 @@ xa_mod_rw_qq_vec(Xs, Depth, Lex, Env, Kstk) ->
 
 %% Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 %% qualifies depth-0 unquotes.
+% local
 xa_mod_rw_qq_eval(Form, Depth, Lex, Env, Kstk) ->
     case al_null((is_list(Form) andalso Form =/= [])) of
         true -> xa_mod_rw_qq_cont(Form, Lex, Env, Kstk);
@@ -3480,6 +3596,7 @@ xa_mod_rw_qq_eval(Form, Depth, Lex, Env, Kstk) ->
     end.
 
 %% Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers.
+% local
 xa_mod_rw_qq_cont(Val, Lex, Env, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -3501,6 +3618,7 @@ xa_mod_rw_qq_cont(Val, Lex, Env, Kstk) ->
 
 %% macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
 %% macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
+% local
 xa_mod_rw_csym(S, Lex, Env, Callp) ->
     R = xa_mod_rw_sym(S, Lex, nil, Env),
     case (al_truthy(Callp) andalso
@@ -3522,6 +3640,7 @@ xa_mod_rw_csym(S, Lex, Env, Callp) ->
 
 %% Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
 %% macro-time templates.
+% local
 xa_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
     case al_null((is_list(Expr) andalso Expr =/= [])) of
         true -> case is_atom(Expr) of
@@ -3676,6 +3795,7 @@ xa_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
     end.
 
 %% Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification.
+% local
 xa_mod_rw_expr_cond(Cls, Lex, Env, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> xa_mod_rw_expr_cont(['cond'], Lex, Env, Kstk);
@@ -3689,6 +3809,7 @@ xa_mod_rw_expr_cond(Cls, Lex, Env, Kstk) ->
     end.
 
 %% Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal.
+% local
 xa_mod_rw_expr_casecls(Cls, Lex, Env, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> xa_mod_rw_expr_cont(nil, Lex, Env, Kstk);
@@ -3698,6 +3819,7 @@ xa_mod_rw_expr_casecls(Cls, Lex, Env, Kstk) ->
     end.
 
 %% Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope.
+% local
 xa_mod_rw_expr_matchcls(Cls, Isrecv, Lex, Env, Kstk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> xa_mod_rw_expr_cont(nil, Lex, Env, Kstk);
@@ -3725,6 +3847,7 @@ xa_mod_rw_expr_matchcls(Cls, Isrecv, Lex, Env, Kstk) ->
 
 %% Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
 %% and `match` forms.
+% local
 xa_mod_rw_expr_cont(Val, Lex, Env, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -3899,6 +4022,7 @@ xa_mod_rw_exprs_loop(Xs, Lex, Env, Acc) ->
 
 %% Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
 %% (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
+% local
 xa_mod_param_lex_loop(Ps, Lex) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> Lex;
@@ -3913,6 +4037,7 @@ end),
 
 %% Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
 %% a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
+% local
 xa_mod_rw_params_loop(Ps, Lex, Env, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> [lists:reverse(Acc), Lex];

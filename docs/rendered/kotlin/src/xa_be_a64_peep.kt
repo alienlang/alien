@@ -65,7 +65,7 @@ private fun xaBeA64FindF64PoolLbl(xs: Any?, bits: Any?, lim: Any?): Any? {
 
 // Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
 // data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
-fun xaBeA64EmitF64BitsFpr(bits: Any?, freg: Any?, tmp: Any?, st: Any?): Any? {
+private fun xaBeA64EmitF64BitsFpr(bits: Any?, freg: Any?, tmp: Any?, st: Any?): Any? {
     val imm8 = xaBeA64FmovImm8(bits)
     when {
         bits == 0L -> {
@@ -202,7 +202,7 @@ fun xaBeA64NhrCallDeps(op: Any?, args: Any?, attrs: Any?, deps: Any?): Any? {
 }
 
 // Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
-fun xaBeA64NhrInstDeps(insts: Any?, i: Any?, n: Any?, deps: Any?): Any? {
+private fun xaBeA64NhrInstDeps(insts: Any?, i: Any?, n: Any?, deps: Any?): Any? {
     if (deps == null || i >= n) {
         return deps
     } else {
@@ -232,7 +232,7 @@ fun xaBeA64NhrInstDeps(insts: Any?, i: Any?, n: Any?, deps: Any?): Any? {
 }
 
 // Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
-fun xaBeA64NhrBlkDeps(blocks: Any?, i: Any?, n: Any?, deps: Any?): Any? {
+private fun xaBeA64NhrBlkDeps(blocks: Any?, i: Any?, n: Any?, deps: Any?): Any? {
     if (deps == null || i >= n) {
         return deps
     } else {
@@ -269,13 +269,13 @@ fun xaBeA64NhrBlkDeps(blocks: Any?, i: Any?, n: Any?, deps: Any?): Any? {
 }
 
 // Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
-fun xaBeA64NhrFnDeps(fn: Any?): Any? {
+private fun xaBeA64NhrFnDeps(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     return xaBeA64NhrBlkDeps(blocks, 0L, xaAirVNblks(blocks), true)
 }
 
 // Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
-fun xaBeA64NhrInit(funcs: Any?, candidates: Any?, edges: Any?): Any? {
+private fun xaBeA64NhrInit(funcs: Any?, candidates: Any?, edges: Any?): Any? {
     if (funcs == null) {
         return Pair(candidates, edges)
     } else {
@@ -383,7 +383,7 @@ fun xaBeA64NhrDemoteCall(mi: Any?, ins: Any?, op: Any?, c0: Any?, nhrM: Any?): A
 }
 
 // True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
-fun xaBeA64PeepCsetNeutralP(ins: Any?, r: Any?): Any? {
+private fun xaBeA64PeepCsetNeutralP(ins: Any?, r: Any?): Any? {
     when (ins.first) {
         "movz", "movn", "movk", "adr-ldr-x", "adr-lbl", "adr-lbl-add" -> {
             return !(nth(1L, ins) == r)
@@ -398,7 +398,7 @@ fun xaBeA64PeepCsetNeutralP(ins: Any?, r: Any?): Any? {
 }
 
 // Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
-fun xaBeA64PeepCsetSinkScan(xs: Any?, r: Any?, fuel: Any?, midsRev: Any?): Any? {
+private fun xaBeA64PeepCsetSinkScan(xs: Any?, r: Any?, fuel: Any?, midsRev: Any?): Any? {
     when {
         xs == null -> {
             return null
@@ -426,7 +426,7 @@ fun xaBeA64PeepCsetSinkScan(xs: Any?, r: Any?, fuel: Any?, midsRev: Any?): Any? 
 }
 
 // Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
-fun xaBeA64PeepPreLoop(xs: Any?, acc: Any?): Any? {
+private fun xaBeA64PeepPreLoop(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -470,12 +470,12 @@ fun xaBeA64PeepPre(ir: Any?): Any? {
 }
 
 // True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
-fun xaBeA64PeepFrameBaseP(b: Any?): Any? {
+private fun xaBeA64PeepFrameBaseP(b: Any?): Any? {
     return (b == 29L || b == 31L)
 }
 
 // Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
-fun xaBeA64PeepStLdRep(ins: Any?, ins1: Any?): Any? {
+private fun xaBeA64PeepStLdRep(ins: Any?, ins1: Any?): Any? {
     val op = ins.first
     val op1 = ins1.first
     if ((op == "str-x" || op == "stur-x") &&
@@ -498,14 +498,14 @@ fun xaBeA64PeepStLdRep(ins: Any?, ins1: Any?): Any? {
 }
 
 // True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
-fun xaBeA64PeepDeadMovP(ins: Any?, ins1: Any?): Any? {
+private fun xaBeA64PeepDeadMovP(ins: Any?, ins1: Any?): Any? {
     val d = nth(1L, ins)
     val s = nth(2L, ins)
     return (numberp(d) && numberp(s) && d < 29L && s < 31L && (xaBeA64PeepKillsGprP(ins1, d)) != null)
 }
 
 // Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
-fun xaBeA64PeepCmp0Br(ins: Any?, ins1: Any?, rest: Any?, flagM: Any?): Any? {
+private fun xaBeA64PeepCmp0Br(ins: Any?, ins1: Any?, rest: Any?, flagM: Any?): Any? {
     if (ins.first == "cmp-i" &&
         nth(2L, ins) == 0L &&
         numberp(nth(1L, ins)) &&
@@ -1153,7 +1153,7 @@ private fun xaBeA64PeepPostLoopEx(xs: Any?, refM: Any?, flagM: Any?, backM: Any?
 }
 
 // True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity.
-fun xaBeA64PeepHasCmp0BrP(xs: Any?): Any? {
+private fun xaBeA64PeepHasCmp0BrP(xs: Any?): Any? {
     when {
         (xs == null || xs.second == null) -> {
             return null
@@ -1184,7 +1184,7 @@ fun xaBeA64PeepHasCmp0BrP(xs: Any?): Any? {
 }
 
 // True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair.
-fun xaBeA64PeepHasMovStP(xs: Any?): Any? {
+private fun xaBeA64PeepHasMovStP(xs: Any?): Any? {
     when {
         (xs == null || xs.second == null) -> {
             return null
@@ -2138,7 +2138,7 @@ fun xaBeA64OwnStep(`in`: Any?, oin: Any?, out: Any?): Any? {
 // Input index of each output instruction xv[j, n) (input cursor `p`, `ni` input instructions), on `acc` reversed: the
 // object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
 // cursor (code a pass moved up; the cursor stays), else -1 (a new object).
-fun xaBeA64OwnMatch(xv: Any?, j: Any?, n: Any?, iv: Any?, p: Any?, ni: Any?, acc: Any?): Any? {
+private fun xaBeA64OwnMatch(xv: Any?, j: Any?, n: Any?, iv: Any?, p: Any?, ni: Any?, acc: Any?): Any? {
     if (j >= n) {
         return reverse(acc)
     } else {
@@ -2152,7 +2152,7 @@ fun xaBeA64OwnMatch(xv: Any?, j: Any?, n: Any?, iv: Any?, p: Any?, ni: Any?, acc
 }
 
 // Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code).
-fun xaBeA64OwnUsed(m: Any?, j: Any?, n: Any?, acc: Any?): Any? {
+private fun xaBeA64OwnUsed(m: Any?, j: Any?, n: Any?, acc: Any?): Any? {
     when {
         j >= n -> {
             return acc
@@ -2170,7 +2170,7 @@ fun xaBeA64OwnUsed(m: Any?, j: Any?, n: Any?, acc: Any?): Any? {
 // `ov` the input owners; `pa` the input index of the last forward match; `used` the matched input indices), on `acc`
 // reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
 // that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
-fun xaBeA64OwnRuns(m: Any?, j: Any?, n: Any?, xv: Any?, iv: Any?, ov: Any?, pa: Any?, used: Any?, acc: Any?): Any? {
+private fun xaBeA64OwnRuns(m: Any?, j: Any?, n: Any?, xv: Any?, iv: Any?, ov: Any?, pa: Any?, used: Any?, acc: Any?): Any? {
     when {
         j >= n -> {
             return reverse(acc)
@@ -2229,7 +2229,7 @@ fun xaBeA64OwnRuns(m: Any?, j: Any?, n: Any?, xv: Any?, iv: Any?, ov: Any?, pa: 
 // takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
 // instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
 // an owner).
-fun xaBeA64OwnNewRun(xv: Any?, j0: Any?, j: Any?, e: Any?, iv: Any?, ov: Any?, dv: Any?, i: Any?, one: Any?, acc: Any?, longP: Any?): Any? {
+private fun xaBeA64OwnNewRun(xv: Any?, j0: Any?, j: Any?, e: Any?, iv: Any?, ov: Any?, dv: Any?, i: Any?, one: Any?, acc: Any?, longP: Any?): Any? {
     if (j >= e) {
         return acc
     } else {
@@ -2311,7 +2311,7 @@ fun xaBeA64OwnNewRun(xv: Any?, j0: Any?, j: Any?, e: Any?, iv: Any?, ov: Any?, d
 }
 
 // True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
-fun xaBeA64OwnAllLblsP(iv: Any?, dv: Any?, i: Any?): Any? {
+private fun xaBeA64OwnAllLblsP(iv: Any?, dv: Any?, i: Any?): Any? {
     when {
         i >= dv.size -> {
             return true
@@ -2327,7 +2327,7 @@ fun xaBeA64OwnAllLblsP(iv: Any?, dv: Any?, i: Any?): Any? {
 
 // Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
 // sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
-fun xaBeA64OwnBrOwner(iv: Any?, ov: Any?, dv: Any?, po: Any?): Any? {
+private fun xaBeA64OwnBrOwner(iv: Any?, ov: Any?, dv: Any?, po: Any?): Any? {
     val pblk = if (vecp(po) && !(po[2] != null) && po[0] >= 0L) po[0] else -1L
     val same = if (pblk >= 0L) xaBeA64OwnLastBrBlk(iv, ov, dv, dv.size, pblk) else null
     if (same != null) {
@@ -2338,7 +2338,7 @@ fun xaBeA64OwnBrOwner(iv: Any?, ov: Any?, dv: Any?, po: Any?): Any? {
 }
 
 // Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
-fun xaBeA64OwnLastBrBlk(iv: Any?, ov: Any?, dv: Any?, e: Any?, blk: Any?): Any? {
+private fun xaBeA64OwnLastBrBlk(iv: Any?, ov: Any?, dv: Any?, e: Any?, blk: Any?): Any? {
     if (e <= 0L) {
         return null
     } else {
@@ -2353,7 +2353,7 @@ fun xaBeA64OwnLastBrBlk(iv: Any?, ov: Any?, dv: Any?, e: Any?, blk: Any?): Any? 
 }
 
 // Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
-fun xaBeA64OwnUniqBr(iv: Any?, ov: Any?, dv: Any?, i: Any?, n: Any?, best: Any?): Any? {
+private fun xaBeA64OwnUniqBr(iv: Any?, ov: Any?, dv: Any?, i: Any?, n: Any?, best: Any?): Any? {
     if (i >= n) {
         return best
     } else {
@@ -2372,7 +2372,7 @@ fun xaBeA64OwnUniqBr(iv: Any?, ov: Any?, dv: Any?, i: Any?, n: Any?, best: Any?)
 }
 
 // True when every register name of `rs` is the scratch `x16` or `x17`.
-fun xaBeA64EvScratchOnlyP(rs: Any?): Any? {
+private fun xaBeA64EvScratchOnlyP(rs: Any?): Any? {
     when {
         rs == null -> {
             return true
@@ -2387,7 +2387,7 @@ fun xaBeA64EvScratchOnlyP(rs: Any?): Any? {
 }
 
 // Number of the instructions of xv[j, e) with opcode `op`, plus `k`.
-fun xaBeA64OwnOpCount(xv: Any?, j: Any?, e: Any?, op: Any?, k: Any?): Any? {
+private fun xaBeA64OwnOpCount(xv: Any?, j: Any?, e: Any?, op: Any?, k: Any?): Any? {
     when {
         j >= e -> {
             return k
@@ -2402,7 +2402,7 @@ fun xaBeA64OwnOpCount(xv: Any?, j: Any?, e: Any?, op: Any?, k: Any?): Any? {
 }
 
 // Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
-fun xaBeA64OwnTailCount(xv: Any?, j: Any?, e: Any?, ins: Any?, k: Any?): Any? {
+private fun xaBeA64OwnTailCount(xv: Any?, j: Any?, e: Any?, ins: Any?, k: Any?): Any? {
     when {
         j >= e -> {
             return k
@@ -2419,7 +2419,7 @@ fun xaBeA64OwnTailCount(xv: Any?, j: Any?, e: Any?, ins: Any?, k: Any?): Any? {
 }
 
 // Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
-fun xaBeA64OwnImmCount(xv: Any?, j: Any?, e: Any?, ins: Any?, k: Any?): Any? {
+private fun xaBeA64OwnImmCount(xv: Any?, j: Any?, e: Any?, ins: Any?, k: Any?): Any? {
     when {
         j >= e -> {
             return k
@@ -2436,7 +2436,7 @@ fun xaBeA64OwnImmCount(xv: Any?, j: Any?, e: Any?, ins: Any?, k: Any?): Any? {
 }
 
 // Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
-fun xaBeA64OwnUnused(i: Any?, lo: Any?, used: Any?, acc: Any?): Any? {
+private fun xaBeA64OwnUnused(i: Any?, lo: Any?, used: Any?, acc: Any?): Any? {
     when {
         i <= lo -> {
             return acc
@@ -2454,7 +2454,7 @@ fun xaBeA64OwnUnused(i: Any?, lo: Any?, used: Any?, acc: Any?): Any? {
 // move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
 // tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
 // tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
-fun xaBeA64OwnSource(ins: Any?, iv: Any?, dv: Any?, nth: Any?, nt: Any?, ni: Any?): Any? {
+private fun xaBeA64OwnSource(ins: Any?, iv: Any?, dv: Any?, nth: Any?, nt: Any?, ni: Any?): Any? {
     val ds = xaBeA64EvDstRegs(ins)
     val kw = if (ds == null) -1L else xaBeA64OwnLastWrites(ds.first, iv, dv, dv.size)
     val kwn = if (ds == null || (member(ins.first, listOf("mov-rr", "fmov-dd"))) != null) -1L else xaBeA64OwnLastNonmovWrites(ds.first, iv, dv, dv.size)
@@ -2532,7 +2532,7 @@ fun xaBeA64OwnSource(ins: Any?, iv: Any?, dv: Any?, nth: Any?, nt: Any?, ni: Any
 }
 
 // Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
-fun xaBeA64OwnNthSameTail(ins: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? {
+private fun xaBeA64OwnNthSameTail(ins: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? {
     if (k < 0L || i >= dv.size) {
         return -1L
     } else {
@@ -2552,7 +2552,7 @@ fun xaBeA64OwnNthSameTail(ins: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any?
 }
 
 // Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
-fun xaBeA64OwnSameTail(ins: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
+private fun xaBeA64OwnSameTail(ins: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
     if (e <= 0L) {
         return -1L
     } else {
@@ -2566,7 +2566,7 @@ fun xaBeA64OwnSameTail(ins: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
 }
 
 // Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
-fun xaBeA64OwnNthSameImm(ins: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? {
+private fun xaBeA64OwnNthSameImm(ins: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? {
     if (k < 0L || i >= dv.size) {
         return -1L
     } else {
@@ -2588,7 +2588,7 @@ fun xaBeA64OwnNthSameImm(ins: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? 
 }
 
 // Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
-fun xaBeA64OwnSameImm(ins: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
+private fun xaBeA64OwnSameImm(ins: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
     if (e <= 0L) {
         return -1L
     } else {
@@ -2604,7 +2604,7 @@ fun xaBeA64OwnSameImm(ins: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
 }
 
 // Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
-fun xaBeA64OwnNthOp(op: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? {
+private fun xaBeA64OwnNthOp(op: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? {
     when {
         i >= dv.size -> {
             return -1L
@@ -2622,7 +2622,7 @@ fun xaBeA64OwnNthOp(op: Any?, iv: Any?, dv: Any?, i: Any?, k: Any?): Any? {
 }
 
 // Input index of the last of dv[0, e) with opcode `op`, or -1.
-fun xaBeA64OwnLastOp(op: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
+private fun xaBeA64OwnLastOp(op: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
     when {
         e <= 0L -> {
             return -1L
@@ -2637,7 +2637,7 @@ fun xaBeA64OwnLastOp(op: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
 }
 
 // Input index of the last of dv[0, e) writing register `r`, or -1.
-fun xaBeA64OwnLastWrites(r: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
+private fun xaBeA64OwnLastWrites(r: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
     when {
         e <= 0L -> {
             return -1L
@@ -2653,7 +2653,7 @@ fun xaBeA64OwnLastWrites(r: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
 
 // Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
 // later deleted `mov-rr`/`fmov-dd` that reused `r`).
-fun xaBeA64OwnLastNonmovWrites(r: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
+private fun xaBeA64OwnLastNonmovWrites(r: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
     if (e <= 0L) {
         return -1L
     } else {
@@ -2668,7 +2668,7 @@ fun xaBeA64OwnLastNonmovWrites(r: Any?, iv: Any?, dv: Any?, e: Any?): Any? {
 }
 
 // End of the run of -1 entries of m starting at j (below n).
-fun xaBeA64OwnRunEnd(m: Any?, j: Any?, n: Any?): Any? {
+private fun xaBeA64OwnRunEnd(m: Any?, j: Any?, n: Any?): Any? {
     if (j >= n || m[j.toInt()] >= 0L) {
         return j
     } else {
@@ -2677,7 +2677,7 @@ fun xaBeA64OwnRunEnd(m: Any?, j: Any?, n: Any?): Any? {
 }
 
 // Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`.
-fun xaBeA64OwnNextFwd(m: Any?, j: Any?, n: Any?, pa: Any?, ni: Any?): Any? {
+private fun xaBeA64OwnNextFwd(m: Any?, j: Any?, n: Any?, pa: Any?, ni: Any?): Any? {
     when {
         j >= n -> {
             return ni
@@ -2692,7 +2692,7 @@ fun xaBeA64OwnNextFwd(m: Any?, j: Any?, n: Any?, pa: Any?, ni: Any?): Any? {
 }
 
 // `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil.
-fun xaBeA64OwnUniq(ov: Any?, dv: Any?, i: Any?, o: Any?): Any? {
+private fun xaBeA64OwnUniq(ov: Any?, dv: Any?, i: Any?, o: Any?): Any? {
     when {
         i >= dv.size -> {
             return listOf(o)
@@ -2758,7 +2758,7 @@ fun xaBeA64EvPayload(evP: Any?, irList: Any?, cmod: Any?, meta: Any?, bind: Any?
 }
 
 // Index in ev[lo, hi) of the object `eq` to `ins`, or -1.
-fun xaBeA64EvFind(ins: Any?, ev: Any?, lo: Any?, hi: Any?): Any? {
+private fun xaBeA64EvFind(ins: Any?, ev: Any?, lo: Any?, hi: Any?): Any? {
     when {
         lo >= hi -> {
             return -1L
@@ -2773,7 +2773,7 @@ fun xaBeA64EvFind(ins: Any?, ev: Any?, lo: Any?, hi: Any?): Any? {
 }
 
 // True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment.
-fun xaBeA64EvRegOpP(op: Any?): Any? {
+private fun xaBeA64EvRegOpP(op: Any?): Any? {
     return member(
         op,
         listOf(
@@ -2789,7 +2789,7 @@ fun xaBeA64EvRegOpP(op: Any?): Any? {
 // of the start of the body, so each of its instructions takes the owner of the next emitted body instruction like it
 // (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
 // labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
-fun xaBeA64EvSwPrefix(v: Any?, os: Any?, ev: Any?, evo: Any?): Any? {
+private fun xaBeA64EvSwPrefix(v: Any?, os: Any?, ev: Any?, evo: Any?): Any? {
     val pp = xaBeA64CspEvPush(v, 0L, v.size)
     val b0 = xaBeA64EvFirstOwned(evo, 0L, evo.size)
     if (pp <= 4L || b0 < 0L || (xaBeA64EvExitInP(v, 4L, pp)) != null) {
@@ -2801,7 +2801,7 @@ fun xaBeA64EvSwPrefix(v: Any?, os: Any?, ev: Any?, evo: Any?): Any? {
 
 // True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
 // bridge after a frameless body).
-fun xaBeA64EvExitInP(v: Any?, i: Any?, e: Any?): Any? {
+private fun xaBeA64EvExitInP(v: Any?, i: Any?, e: Any?): Any? {
     when {
         i >= e -> {
             return null
@@ -2816,7 +2816,7 @@ fun xaBeA64EvExitInP(v: Any?, i: Any?, e: Any?): Any? {
 }
 
 // Index of the first AIR-owned entry of evo[i, n), or -1.
-fun xaBeA64EvFirstOwned(evo: Any?, i: Any?, n: Any?): Any? {
+private fun xaBeA64EvFirstOwned(evo: Any?, i: Any?, n: Any?): Any? {
     when {
         i >= n -> {
             return -1L
@@ -2831,7 +2831,7 @@ fun xaBeA64EvFirstOwned(evo: Any?, i: Any?, n: Any?): Any? {
 }
 
 // Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`).
-fun xaBeA64EvSwLoop(v: Any?, os: Any?, ev: Any?, evo: Any?, j: Any?, pp: Any?, c: Any?, acc: Any?): Any? {
+private fun xaBeA64EvSwLoop(v: Any?, os: Any?, ev: Any?, evo: Any?, j: Any?, pp: Any?, c: Any?, acc: Any?): Any? {
     when {
         os == null -> {
             return reverse(acc)
@@ -2913,7 +2913,7 @@ fun xaBeA64EvSameOp(ins: Any?, ev: Any?, evo: Any?, lo: Any?, hi: Any?): Any? {
 
 // Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
 // position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
-fun xaBeA64EvKey(o: Any?, pos: Any?): Any? {
+private fun xaBeA64EvKey(o: Any?, pos: Any?): Any? {
     when {
         !vecp(o) -> {
             return 0L
@@ -2934,7 +2934,7 @@ fun xaBeA64EvKey(o: Any?, pos: Any?): Any? {
 }
 
 // Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner).
-fun xaBeA64EvHotKey(o: Any?, pos: Any?): Any? {
+private fun xaBeA64EvHotKey(o: Any?, pos: Any?): Any? {
     return ((xaAirIpaGetCnt(pos, o[0]) + 1L) * 65536L) + (o[1] + 1L)
 }
 
@@ -2942,7 +2942,7 @@ fun xaBeA64EvHotKey(o: Any?, pos: Any?): Any? {
 // the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
 // instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
 // which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
-fun xaBeA64EvFill(rv: Any?, ri: Any?, nx: Any?, nl: Any?, acc: Any?): Any? {
+private fun xaBeA64EvFill(rv: Any?, ri: Any?, nx: Any?, nl: Any?, acc: Any?): Any? {
     if (rv == null) {
         return acc
     } else {
@@ -2980,7 +2980,7 @@ fun xaBeA64EvBrP(ins: Any?): Any? {
 
 // Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
 // owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
-fun xaBeA64EvColdLbl(ir: Any?, os: Any?, pv: Any?, acc: Any?): Any? {
+private fun xaBeA64EvColdLbl(ir: Any?, os: Any?, pv: Any?, acc: Any?): Any? {
     if (ir == null || os == null) {
         return reverse(acc)
     } else {
@@ -3196,7 +3196,7 @@ fun xaBeA64EvBrOwners(ir: Any?, os: Any?, m: Any?): Any? {
 // Owner vector `ov` with every machine call that no AIR call of its owner matches moved to the nearest earlier AIR call
 // of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
 // matching AIR call at or after the immediately preceding run's owner, from index `j`.
-fun xaBeA64EvCallOwn(v: Any?, ov: Any?, afn: Any?, fnLblMap: Any?, j: Any?, n: Any?): Any? {
+private fun xaBeA64EvCallOwn(v: Any?, ov: Any?, afn: Any?, fnLblMap: Any?, j: Any?, n: Any?): Any? {
     if (j >= n) {
         return ov
     } else {
@@ -3246,7 +3246,7 @@ fun xaBeA64EvCallOwn(v: Any?, ov: Any?, afn: Any?, fnLblMap: Any?, j: Any?, n: A
 // If the run of `o` containing user or `rt_b_*` call `m` at `j` follows (within up to 2 preceding hot runs) a hot owner
 // `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
 // `[rs2 .. j]` keeps the block contiguous; else nil.
-fun xaBeA64EvPrevBlkCall(ov: Any?, j: Any?, o: Any?, afn: Any?, m: Any?, fnLblMap: Any?): Any? {
+private fun xaBeA64EvPrevBlkCall(ov: Any?, j: Any?, o: Any?, afn: Any?, m: Any?, fnLblMap: Any?): Any? {
     if (m.first == "bl" &&
         stringp(nth(1L, m)) &&
         (!((stringEqAt(nth(1L, m), 0L, "rt_")) != null) ||
@@ -3258,7 +3258,7 @@ fun xaBeA64EvPrevBlkCall(ov: Any?, j: Any?, o: Any?, afn: Any?, m: Any?, fnLblMa
 }
 
 // Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call.
-fun xaBeA64EvPrevBlkCallK(ov: Any?, rs: Any?, afn: Any?, m: Any?, fnLblMap: Any?, k: Any?): Any? {
+private fun xaBeA64EvPrevBlkCallK(ov: Any?, rs: Any?, afn: Any?, m: Any?, fnLblMap: Any?, k: Any?): Any? {
     if (rs <= 0L || k <= 0L) {
         return null
     } else {
@@ -3277,7 +3277,7 @@ fun xaBeA64EvPrevBlkCallK(ov: Any?, rs: Any?, afn: Any?, m: Any?, fnLblMap: Any?
 }
 
 // `ov` with owner `nw` on every index in `[lo, hi]`.
-fun xaBeA64EvReownRange(ov: Any?, lo: Any?, hi: Any?, nw: Any?): Any? {
+private fun xaBeA64EvReownRange(ov: Any?, lo: Any?, hi: Any?, nw: Any?): Any? {
     if (lo > hi) {
         return ov
     } else {
@@ -3287,7 +3287,7 @@ fun xaBeA64EvReownRange(ov: Any?, lo: Any?, hi: Any?, nw: Any?): Any? {
 
 // After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
 // v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
-fun xaBeA64EvReownStubs(v: Any?, ov: Any?, lo: Any?, hi: Any?, nw: Any?, n: Any?): Any? {
+private fun xaBeA64EvReownStubs(v: Any?, ov: Any?, lo: Any?, hi: Any?, nw: Any?, n: Any?): Any? {
     if (lo > hi) {
         return ov
     } else {
@@ -3304,7 +3304,7 @@ fun xaBeA64EvReownStubs(v: Any?, ov: Any?, lo: Any?, hi: Any?, nw: Any?, n: Any?
 }
 
 // If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`.
-fun xaBeA64EvReownStubLbl(v: Any?, ov: Any?, tg: Any?, cnw: Any?, i: Any?, n: Any?): Any? {
+private fun xaBeA64EvReownStubLbl(v: Any?, ov: Any?, tg: Any?, cnw: Any?, i: Any?, n: Any?): Any? {
     when {
         i >= n -> {
             return ov
@@ -3324,7 +3324,7 @@ fun xaBeA64EvReownStubLbl(v: Any?, ov: Any?, tg: Any?, cnw: Any?, i: Any?, n: An
 }
 
 // First index of the contiguous run of owner `o` ending at or after `j`.
-fun xaBeA64EvRunStart(ov: Any?, j: Any?, o: Any?): Any? {
+private fun xaBeA64EvRunStart(ov: Any?, j: Any?, o: Any?): Any? {
     if (j <= 0L || !(ov[(j - 1L).toInt()] == o)) {
         return j
     } else {
@@ -3333,7 +3333,7 @@ fun xaBeA64EvRunStart(ov: Any?, j: Any?, o: Any?): Any? {
 }
 
 // Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1.
-fun xaBeA64EvNextCall(afn: Any?, bid: Any?, i: Any?, m: Any?, fnLblMap: Any?): Any? {
+private fun xaBeA64EvNextCall(afn: Any?, bid: Any?, i: Any?, m: Any?, fnLblMap: Any?): Any? {
     val ni = xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(afn), bid)))
     when {
         i >= ni -> {
@@ -3349,7 +3349,7 @@ fun xaBeA64EvNextCall(afn: Any?, bid: Any?, i: Any?, m: Any?, fnLblMap: Any?): A
 }
 
 // Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1.
-fun xaBeA64EvPrevCall(afn: Any?, bid: Any?, i: Any?, m: Any?, fnLblMap: Any?): Any? {
+private fun xaBeA64EvPrevCall(afn: Any?, bid: Any?, i: Any?, m: Any?, fnLblMap: Any?): Any? {
     when {
         i < 0L -> {
             return -1L
@@ -3364,7 +3364,7 @@ fun xaBeA64EvPrevCall(afn: Any?, bid: Any?, i: Any?, m: Any?, fnLblMap: Any?): A
 }
 
 // `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`).
-fun xaBeA64EvReown(ov: Any?, j: Any?, o: Any?, nw: Any?): Any? {
+private fun xaBeA64EvReown(ov: Any?, j: Any?, o: Any?, nw: Any?): Any? {
     if (j < 0L || !(ov[j.toInt()] == o)) {
         return ov
     } else {
@@ -3373,7 +3373,7 @@ fun xaBeA64EvReown(ov: Any?, j: Any?, o: Any?, nw: Any?): Any? {
 }
 
 // Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label).
-fun xaBeA64EvBlkLbls(lm: Any?, ord: Any?, m: Any?): Any? {
+private fun xaBeA64EvBlkLbls(lm: Any?, ord: Any?, m: Any?): Any? {
     if (ord == null) {
         return m
     } else {
@@ -3383,7 +3383,7 @@ fun xaBeA64EvBlkLbls(lm: Any?, ord: Any?, m: Any?): Any? {
 
 // Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
 // (a pass may rebuild a label object, but its name keeps the block), on `acc`.
-fun xaBeA64EvForceLbls(ir: Any?, os: Any?, blM: Any?, acc: Any?): Any? {
+private fun xaBeA64EvForceLbls(ir: Any?, os: Any?, blM: Any?, acc: Any?): Any? {
     if (ir == null || os == null) {
         return reverse(acc)
     } else {
@@ -3400,7 +3400,7 @@ fun xaBeA64EvForceLbls(ir: Any?, os: Any?, blM: Any?, acc: Any?): Any? {
 
 // Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
 // as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
-fun xaBeA64EvLatePro(os: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaBeA64EvLatePro(os: Any?, seen: Any?, acc: Any?): Any? {
     if (os == null) {
         return reverse(acc)
     } else {
@@ -3414,7 +3414,7 @@ fun xaBeA64EvLatePro(os: Any?, seen: Any?, acc: Any?): Any? {
 }
 
 // Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`.
-fun xaBeA64EvFillFwd(os: Any?, pv: Any?, acc: Any?): Any? {
+private fun xaBeA64EvFillFwd(os: Any?, pv: Any?, acc: Any?): Any? {
     if (os == null) {
         return reverse(acc)
     } else {
@@ -3486,7 +3486,7 @@ fun xaBeA64EvMono(os: Any?, pos: Any?, cur: Any?, hc: Any?, closed: Any?, acc: A
 }
 
 // True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups).
-fun xaBeA64EvDupP(o: Any?): Any? {
+private fun xaBeA64EvDupP(o: Any?): Any? {
     return (vecp(o) && o.size == 4L)
 }
 
@@ -3495,7 +3495,7 @@ fun xaBeA64EvDupP(o: Any?): Any? {
 // (xa-be-a64-ev-pos-runs); the main run is the one holding a call, else the one best placed among its block's
 // neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
 // idx nil K)`, K counting from 1 in machine order).
-fun xaBeA64EvMarkDups(ir: Any?, os: Any?): Any? {
+private fun xaBeA64EvMarkDups(ir: Any?, os: Any?): Any? {
     val ov = xaAirListToVec(os)
     val iv = xaAirListToVec(ir)
     val pp = xaBeA64EvSwPush(iv)
@@ -3508,7 +3508,7 @@ fun xaBeA64EvMarkDups(ir: Any?, os: Any?): Any? {
 
 // Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
 // that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
-fun xaBeA64EvSwPush(iv: Any?): Any? {
+private fun xaBeA64EvSwPush(iv: Any?): Any? {
     val p = xaBeA64CspEvPush(iv, 0L, iv.size)
     if ((xaBeA64EvSwJoinP(iv, p, iv.size)) != null) {
         return p
@@ -3537,7 +3537,7 @@ fun xaBeA64EvStubAfterP(iv: Any?, j: Any?, n: Any?): Any? {
 }
 
 // The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`.
-fun xaBeA64EvAfterRuns(runs: Any?, pp: Any?, dflt: Any?): Any? {
+private fun xaBeA64EvAfterRuns(runs: Any?, pp: Any?, dflt: Any?): Any? {
     val a = xaBeA64EvRunsAfter(runs, pp, null)
     if (pp < 0L || a == null) {
         return dflt
@@ -3547,7 +3547,7 @@ fun xaBeA64EvAfterRuns(runs: Any?, pp: Any?, dflt: Any?): Any? {
 }
 
 // The runs of `runs` starting after `pp`, on `acc` (in order).
-fun xaBeA64EvRunsAfter(runs: Any?, pp: Any?, acc: Any?): Any? {
+private fun xaBeA64EvRunsAfter(runs: Any?, pp: Any?, acc: Any?): Any? {
     when {
         runs == null -> {
             return reverse(acc)
@@ -3572,7 +3572,7 @@ fun xaBeA64EvPosKey(o: Any?): Any? {
 
 // Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
 // run's key, `s` its start).
-fun xaBeA64EvPosRuns(iv: Any?, ov: Any?, j: Any?, n: Any?, cur: Any?, s: Any?, m: Any?): Any? {
+private fun xaBeA64EvPosRuns(iv: Any?, ov: Any?, j: Any?, n: Any?, cur: Any?, s: Any?, m: Any?): Any? {
     if (j >= n) {
         return xaBeA64EvRunClose(m, cur, s, n)
     } else {
@@ -3592,7 +3592,7 @@ fun xaBeA64EvPosRuns(iv: Any?, ov: Any?, j: Any?, n: Any?, cur: Any?, s: Any?, m
 }
 
 // `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil).
-fun xaBeA64EvRunClose(m: Any?, k: Any?, s: Any?, e: Any?): Any? {
+private fun xaBeA64EvRunClose(m: Any?, k: Any?, s: Any?, e: Any?): Any? {
     if (k == null || s < 0L) {
         return m
     } else {
@@ -3602,7 +3602,7 @@ fun xaBeA64EvRunClose(m: Any?, k: Any?, s: Any?, e: Any?): Any? {
 
 // Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
 // xa-be-a64-ev-run-score.
-fun xaBeA64EvMainRun(iv: Any?, ov: Any?, runs: Any?): Any? {
+private fun xaBeA64EvMainRun(iv: Any?, ov: Any?, runs: Any?): Any? {
     val c = xaBeA64EvCallRun(iv, runs)
     if (pairp(c)) {
         return c
@@ -3612,7 +3612,7 @@ fun xaBeA64EvMainRun(iv: Any?, ov: Any?, runs: Any?): Any? {
 }
 
 // First run of `runs` holding a call, or nil.
-fun xaBeA64EvCallRun(iv: Any?, runs: Any?): Any? {
+private fun xaBeA64EvCallRun(iv: Any?, runs: Any?): Any? {
     when {
         runs == null -> {
             return null
@@ -3627,7 +3627,7 @@ fun xaBeA64EvCallRun(iv: Any?, runs: Any?): Any? {
 }
 
 // First run of the highest score in `runs` (best `b` of score `bs` so far).
-fun xaBeA64EvBestRun(iv: Any?, ov: Any?, runs: Any?, b: Any?, bs: Any?): Any? {
+private fun xaBeA64EvBestRun(iv: Any?, ov: Any?, runs: Any?, b: Any?, bs: Any?): Any? {
     if (runs == null) {
         return b
     } else {
@@ -3643,7 +3643,7 @@ fun xaBeA64EvBestRun(iv: Any?, ov: Any?, runs: Any?, b: Any?, bs: Any?): Any? {
 // Placement score of the run `r` = `(s . e)` of position `(bid, idx)`: one for the owned instruction before it (labels
 // aside) of the same block at a position not after it, one for the one after it of the same block at a position not
 // before it.
-fun xaBeA64EvRunScore(iv: Any?, ov: Any?, r: Any?): Any? {
+private fun xaBeA64EvRunScore(iv: Any?, ov: Any?, r: Any?): Any? {
     val o = ov[r.first.toInt()]
     val p = xaBeA64EvPrevOwned(iv, ov, r.first - 1L)
     val x = xaBeA64EvNextOwned(iv, ov, r.second, ov.size)
@@ -3651,7 +3651,7 @@ fun xaBeA64EvRunScore(iv: Any?, ov: Any?, r: Any?): Any? {
 }
 
 // Owner of the last hot-owned non-label instruction of ov[0, j], or nil.
-fun xaBeA64EvPrevOwned(iv: Any?, ov: Any?, j: Any?): Any? {
+private fun xaBeA64EvPrevOwned(iv: Any?, ov: Any?, j: Any?): Any? {
     when {
         j < 0L -> {
             return null
@@ -3666,7 +3666,7 @@ fun xaBeA64EvPrevOwned(iv: Any?, ov: Any?, j: Any?): Any? {
 }
 
 // Owner of the first hot-owned non-label instruction of ov[j, n), or nil.
-fun xaBeA64EvNextOwned(iv: Any?, ov: Any?, j: Any?, n: Any?): Any? {
+private fun xaBeA64EvNextOwned(iv: Any?, ov: Any?, j: Any?, n: Any?): Any? {
     when {
         j >= n -> {
             return null
@@ -3683,7 +3683,7 @@ fun xaBeA64EvNextOwned(iv: Any?, ov: Any?, j: Any?, n: Any?): Any? {
 // Owners ov[j, n) on `acc` reversed with every run of a position other than its main one (`mains`) and without a call
 // marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
 // shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
-fun xaBeA64EvDupApply(iv: Any?, ov: Any?, j: Any?, n: Any?, rs: Any?, mains: Any?, kd: Any?, acc: Any?, pp: Any?): Any? {
+private fun xaBeA64EvDupApply(iv: Any?, ov: Any?, j: Any?, n: Any?, rs: Any?, mains: Any?, kd: Any?, acc: Any?, pp: Any?): Any? {
     if (j >= n) {
         return reverse(acc)
     } else {
@@ -3738,7 +3738,7 @@ fun xaBeA64EvDupApply(iv: Any?, ov: Any?, j: Any?, n: Any?, rs: Any?, mains: Any
 // True when the opcodes of v[s, e) but labels, branches and register moves are, in order, those the main run `m` =
 // `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
 // duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
-fun xaBeA64EvCopyLikeP(iv: Any?, s: Any?, e: Any?, m: Any?): Any? {
+private fun xaBeA64EvCopyLikeP(iv: Any?, s: Any?, e: Any?, m: Any?): Any? {
     val d = xaBeA64EvOpsOf(iv, s, e, null)
     return (pairp(m) &&
         (xaBeA64EvOpsPrefixP(reverse(d), reverse(xaBeA64EvOpsOf(iv, m.first, m.second, null)))) != null &&
@@ -3746,7 +3746,7 @@ fun xaBeA64EvCopyLikeP(iv: Any?, s: Any?, e: Any?, m: Any?): Any? {
 }
 
 // Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
-fun xaBeA64EvOpsOf(iv: Any?, s: Any?, e: Any?, acc: Any?): Any? {
+private fun xaBeA64EvOpsOf(iv: Any?, s: Any?, e: Any?, acc: Any?): Any? {
     when {
         s >= e -> {
             return acc
@@ -3762,7 +3762,7 @@ fun xaBeA64EvOpsOf(iv: Any?, s: Any?, e: Any?, acc: Any?): Any? {
 }
 
 // True when list `a` is a prefix of list `b`.
-fun xaBeA64EvOpsPrefixP(a: Any?, b: Any?): Any? {
+private fun xaBeA64EvOpsPrefixP(a: Any?, b: Any?): Any? {
     when {
         a == null -> {
             return true
@@ -3780,7 +3780,7 @@ fun xaBeA64EvOpsPrefixP(a: Any?, b: Any?): Any? {
 }
 
 // True when v[s, e) holds a branch.
-fun xaBeA64EvBrInP(iv: Any?, s: Any?, e: Any?): Any? {
+private fun xaBeA64EvBrInP(iv: Any?, s: Any?, e: Any?): Any? {
     when {
         s >= e -> {
             return null
@@ -3797,7 +3797,7 @@ fun xaBeA64EvBrInP(iv: Any?, s: Any?, e: Any?): Any? {
 // Owners `ds` (marked by xa-be-a64-ev-mark-dups) with each duplicate extended over the unowned branches right after
 // it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
 // duplicate the open copy continues).
-fun xaBeA64EvDupExt(ir: Any?, ds: Any?, ms: Any?, pd: Any?, acc: Any?): Any? {
+private fun xaBeA64EvDupExt(ir: Any?, ds: Any?, ms: Any?, pd: Any?, acc: Any?): Any? {
     if (ir == null || ds == null) {
         return reverse(acc)
     } else {
@@ -3830,7 +3830,7 @@ fun xaBeA64EvDupExt(ir: Any?, ds: Any?, ms: Any?, pd: Any?, acc: Any?): Any? {
 // duplicate run of `dv` laid over it where it does not split one position's range of `bv` (the owner of `bv` right
 // before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
 // one), from index `j`.
-fun xaBeA64EvDupOverlay(iv: Any?, bv: Any?, dv: Any?, j: Any?, n: Any?, acc: Any?, pp: Any?): Any? {
+private fun xaBeA64EvDupOverlay(iv: Any?, bv: Any?, dv: Any?, j: Any?, n: Any?, acc: Any?, pp: Any?): Any? {
     when {
         j >= n -> {
             return xaAirListToVec(reverse(acc))
@@ -3863,7 +3863,7 @@ fun xaBeA64EvDupOverlay(iv: Any?, bv: Any?, dv: Any?, j: Any?, n: Any?, acc: Any
 // Final owners `ov` from index `j` with every duplicate run whose code is no copy of the start of its position's main
 // range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
 // duplicate), as a vector.
-fun xaBeA64EvDupCheck(iv: Any?, ov: Any?, j: Any?, n: Any?, acc: Any?): Any? {
+private fun xaBeA64EvDupCheck(iv: Any?, ov: Any?, j: Any?, n: Any?, acc: Any?): Any? {
     when {
         j >= n -> {
             return xaAirListToVec(reverse(acc))
@@ -3905,7 +3905,7 @@ fun xaBeA64EvDupCheck(iv: Any?, ov: Any?, j: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // First index of ov[j, n) owned by `o` (`equal`), or -1.
-fun xaBeA64EvOwnerAt(ov: Any?, o: Any?, j: Any?, n: Any?): Any? {
+private fun xaBeA64EvOwnerAt(ov: Any?, o: Any?, j: Any?, n: Any?): Any? {
     when {
         j >= n -> {
             return -1L
@@ -3995,7 +3995,7 @@ fun xaBeA64EvFinalOwners(v: Any?, ir: Any?, os: Any?, pos: Any?): Any? {
 }
 
 // Set of `(bid . idx)` keys that currently own a cold range in `ov`.
-fun xaBeA64EvColdSet(ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
+private fun xaBeA64EvColdSet(ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
     if (j >= n) {
         return m
     } else {
@@ -4010,7 +4010,7 @@ fun xaBeA64EvColdSet(ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
 }
 
 // Branch target label of instruction `ins`, or nil.
-fun xaBeA64EvBrTgt(ins: Any?): Any? {
+private fun xaBeA64EvBrTgt(ins: Any?): Any? {
     val op = ins.first
     when {
         (op == "b" || op == "b-far") -> {
@@ -4034,7 +4034,7 @@ fun xaBeA64EvBrTgt(ins: Any?): Any? {
 }
 
 // Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
-fun xaBeA64EvHotBrMap(v: Any?, ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
+private fun xaBeA64EvHotBrMap(v: Any?, ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
     if (j >= n) {
         return m
     } else {
@@ -4050,7 +4050,7 @@ fun xaBeA64EvHotBrMap(v: Any?, ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
 }
 
 // True when owner list `os` contains hot AIR owner `(bid, idx)`.
-fun xaBeA64EvOwnersHasP(os: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvOwnersHasP(os: Any?, bid: Any?, idx: Any?): Any? {
     when {
         os == null -> {
             return null
@@ -4160,7 +4160,7 @@ private fun xaBeA64EvColdRunEnd(v: Any?, ov: Any?, k: Any?, lim: Any?, o: Any?):
 // Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 // its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 // to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
-fun xaBeA64EvFixColdOwners(v: Any?, ov: Any?, j: Any?, n: Any?, cset: Any?, bmap: Any?, acc: Any?): Any? {
+private fun xaBeA64EvFixColdOwners(v: Any?, ov: Any?, j: Any?, n: Any?, cset: Any?, bmap: Any?, acc: Any?): Any? {
     if (j >= n) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4210,12 +4210,12 @@ fun xaBeA64EvFixColdOwners(v: Any?, ov: Any?, j: Any?, n: Any?, cset: Any?, bmap
 // labels, register moves and branches owned like its structural twin in the body v[re, n)
 // (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
 // code a pass hoisted before the frame push.
-fun xaBeA64EvPrefixTwins(v: Any?, mv: Any?, j: Any?, pp: Any?, re: Any?, n: Any?, acc: Any?): Any? {
+private fun xaBeA64EvPrefixTwins(v: Any?, mv: Any?, j: Any?, pp: Any?, re: Any?, n: Any?, acc: Any?): Any? {
     return xaBeA64EvTwinsLoop(v, mv, j, pp, re, n, re, acc)
 }
 
 // Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`).
-fun xaBeA64EvTwinsLoop(v: Any?, mv: Any?, j: Any?, pp: Any?, re: Any?, n: Any?, c: Any?, acc: Any?): Any? {
+private fun xaBeA64EvTwinsLoop(v: Any?, mv: Any?, j: Any?, pp: Any?, re: Any?, n: Any?, c: Any?, acc: Any?): Any? {
     when {
         j >= mv.size -> {
             return reverse(acc)
@@ -4239,7 +4239,7 @@ fun xaBeA64EvTwinsLoop(v: Any?, mv: Any?, j: Any?, pp: Any?, re: Any?, n: Any?, 
 }
 
 // Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1.
-fun xaBeA64EvTwinAt(v: Any?, mv: Any?, ins: Any?, c: Any?, e: Any?): Any? {
+private fun xaBeA64EvTwinAt(v: Any?, mv: Any?, ins: Any?, c: Any?, e: Any?): Any? {
     when {
         c >= e -> {
             return -1L
@@ -4256,14 +4256,14 @@ fun xaBeA64EvTwinAt(v: Any?, mv: Any?, ins: Any?, c: Any?, e: Any?): Any? {
 // True when instructions `a` and `b` have the same opcode and operand count and agree at every operand up to register
 // numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
 // copy's labels).
-fun xaBeA64EvTwinP(a: Any?, b: Any?): Any? {
+private fun xaBeA64EvTwinP(a: Any?, b: Any?): Any? {
     return (a.first == b.first &&
         xaListLen(a) == xaListLen(b) &&
         (if (xaBeA64EvBrP(a) != null) xaBeA64EvTwinOpsP(reverse(reverse(a.second).second), reverse(reverse(b.second).second), true) else xaBeA64EvTwinOpsP(a.second, b.second, true)) != null)
 }
 
 // Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far).
-fun xaBeA64EvTwinOpsP(a: Any?, b: Any?, eqP: Any?): Any? {
+private fun xaBeA64EvTwinOpsP(a: Any?, b: Any?, eqP: Any?): Any? {
     when {
         (a == null || b == null) -> {
             return (a == null && b == null && eqP != null)
@@ -4287,7 +4287,7 @@ fun xaBeA64EvTwinOpsP(a: Any?, b: Any?, eqP: Any?): Any? {
 
 // Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
 // the glue a pass attaches to a position is no copy of its code).
-fun xaBeA64EvHotKeys(iv: Any?, ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
+private fun xaBeA64EvHotKeys(iv: Any?, ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
     if (j >= n) {
         return m
     } else {
@@ -4307,7 +4307,7 @@ fun xaBeA64EvHotKeys(iv: Any?, ov: Any?, j: Any?, n: Any?, m: Any?): Any? {
 // of a position the body also holds (`ks`) is a duplicate of it when it is that position's twin (or a branch or label
 // continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
 // runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
-fun xaBeA64EvPrefixDups(iv: Any?, ov: Any?, tv: Any?, j: Any?, e: Any?, ks: Any?, bks: Any?, kd: Any?, acc: Any?): Any? {
+private fun xaBeA64EvPrefixDups(iv: Any?, ov: Any?, tv: Any?, j: Any?, e: Any?, ks: Any?, bks: Any?, kd: Any?, acc: Any?): Any? {
     if (j >= e) {
         return reverse(acc)
     } else {
@@ -4365,7 +4365,7 @@ fun xaBeA64EvPrefixDups(iv: Any?, ov: Any?, tv: Any?, j: Any?, e: Any?, ks: Any?
 // End of the prologue region of the shrink-wrapped frame push at `pp` (the push, the stores and register moves after it
 // and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
 // `mv` ends it).
-fun xaBeA64EvRegionEnd(iv: Any?, mv: Any?, j: Any?, n: Any?): Any? {
+private fun xaBeA64EvRegionEnd(iv: Any?, mv: Any?, j: Any?, n: Any?): Any? {
     val ins = if (j < n) iv[j.toInt()] else null
     when {
         (ins == null ||
@@ -4386,7 +4386,7 @@ fun xaBeA64EvRegionEnd(iv: Any?, mv: Any?, j: Any?, n: Any?): Any? {
 }
 
 // End of the run of owners equal to `o` in dv[j, n).
-fun xaBeA64EvSameRun(dv: Any?, j: Any?, n: Any?, o: Any?): Any? {
+private fun xaBeA64EvSameRun(dv: Any?, j: Any?, n: Any?, o: Any?): Any? {
     if (j >= n || !(dv[j.toInt()] == o)) {
         return j
     } else {
@@ -4396,7 +4396,7 @@ fun xaBeA64EvSameRun(dv: Any?, j: Any?, n: Any?, o: Any?): Any? {
 
 // True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
 // nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
-fun xaBeA64EvProBeforeP(iv: Any?, ov: Any?, j: Any?): Any? {
+private fun xaBeA64EvProBeforeP(iv: Any?, ov: Any?, j: Any?): Any? {
     when {
         j < 0L -> {
             return true
@@ -4412,7 +4412,7 @@ fun xaBeA64EvProBeforeP(iv: Any?, ov: Any?, j: Any?): Any? {
 }
 
 // The run `(s . e)` of `runs` holding index `j`, or nil.
-fun xaBeA64EvRunOfIdx(runs: Any?, j: Any?): Any? {
+private fun xaBeA64EvRunOfIdx(runs: Any?, j: Any?): Any? {
     when {
         runs == null -> {
             return null
@@ -4427,7 +4427,7 @@ fun xaBeA64EvRunOfIdx(runs: Any?, j: Any?): Any? {
 }
 
 // First non-label index from `s` (the first instruction a run's copy number is counted at).
-fun xaBeA64EvRunFirst(iv: Any?, s: Any?): Any? {
+private fun xaBeA64EvRunFirst(iv: Any?, s: Any?): Any? {
     if (s >= iv.size || !(iv[s.toInt()].first == "lbl")) {
         return s
     } else {
@@ -4436,7 +4436,7 @@ fun xaBeA64EvRunFirst(iv: Any?, s: Any?): Any? {
 }
 
 // Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
-fun xaBeA64EvRuns(ov: Any?, kv: Any?, j: Any?, n: Any?, s: Any?, acc: Any?): Any? {
+private fun xaBeA64EvRuns(ov: Any?, kv: Any?, j: Any?, n: Any?, s: Any?, acc: Any?): Any? {
     when {
         j >= n -> {
             return reverse(if (s < n) Pair(listOf(ov[s.toInt()], s, n), acc) else acc)
@@ -4451,7 +4451,7 @@ fun xaBeA64EvRuns(ov: Any?, kv: Any?, j: Any?, n: Any?, s: Any?, acc: Any?): Any
 }
 
 // AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
-fun xaBeA64EvAirIns(airFn: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvAirIns(airFn: Any?, bid: Any?, idx: Any?): Any? {
     val blks = xaAirFnBlocks(airFn)
     if (bid < 0L || bid >= xaAirVNblks(blks)) {
         return null
@@ -4479,7 +4479,7 @@ fun xaBeA64EvAirIns(airFn: Any?, bid: Any?, idx: Any?): Any? {
 // True when the machine call `m` (in a cold range when `cold-p`) is the call of AIR call instruction `ins`: the callee
 // label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
 // any `bl` / `blr` for `call.ext*`.
-fun xaBeA64EvCallMatchP(ins: Any?, m: Any?, coldP: Any?, fnLblMap: Any?): Any? {
+private fun xaBeA64EvCallMatchP(ins: Any?, m: Any?, coldP: Any?, fnLblMap: Any?): Any? {
     val op = if (ins == null) "" else xaBeA64OpStr(xaAirInstOp(ins))
     when {
         (op == "call" || op == "call.u") -> {
@@ -4507,7 +4507,7 @@ fun xaBeA64EvCallMatchP(ins: Any?, m: Any?, coldP: Any?, fnLblMap: Any?): Any? {
 }
 
 // MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
-fun xaBeA64EvMflags(mfn: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvMflags(mfn: Any?, bid: Any?, idx: Any?): Any? {
     val blks = xaAirRaMfnBlks(mfn)
     if (bid < 0L || bid >= blks.size) {
         return 0L
@@ -4522,7 +4522,7 @@ fun xaBeA64EvMflags(mfn: Any?, bid: Any?, idx: Any?): Any? {
 }
 
 // Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path).
-fun xaBeA64EvPath(o: Any?, twoP: Any?): Any? {
+private fun xaBeA64EvPath(o: Any?, twoP: Any?): Any? {
     when {
         (xaBeA64EvDupP(o) != null && o[3] == 0L) -> {
             return "(pro)"
@@ -4547,7 +4547,7 @@ fun xaBeA64EvPath(o: Any?, twoP: Any?): Any? {
 }
 
 // Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector.
-fun xaBeA64EvKeys(ov: Any?, pos: Any?, j: Any?, n: Any?, acc: Any?): Any? {
+private fun xaBeA64EvKeys(ov: Any?, pos: Any?, j: Any?, n: Any?, acc: Any?): Any? {
     if (j >= n) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4556,7 +4556,7 @@ fun xaBeA64EvKeys(ov: Any?, pos: Any?, j: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`.
-fun xaBeA64EvHasColdP(runs: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvHasColdP(runs: Any?, bid: Any?, idx: Any?): Any? {
     when {
         runs == null -> {
             return null
@@ -4574,7 +4574,7 @@ fun xaBeA64EvHasColdP(runs: Any?, bid: Any?, idx: Any?): Any? {
 }
 
 // True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`).
-fun xaBeA64EvTwoP(afn: Any?, runs: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvTwoP(afn: Any?, runs: Any?, bid: Any?, idx: Any?): Any? {
     val ins = xaBeA64EvAirIns(afn, bid, idx)
     return (ins != null &&
         xaBeA64OpStr(xaAirInstOp(ins)) == "call.clo" &&
@@ -4582,7 +4582,7 @@ fun xaBeA64EvTwoP(afn: Any?, runs: Any?, bid: Any?, idx: Any?): Any? {
 }
 
 // `(blk idx path start end)` text of one range of owner `o`.
-fun xaBeA64EvRngText(bid: Any?, idx: Any?, path: Any?, s: Any?, e: Any?): Any? {
+private fun xaBeA64EvRngText(bid: Any?, idx: Any?, path: Any?, s: Any?, e: Any?): Any? {
     return xaCat5(
         xaCat4(" (", bid.toString(), " ", idx.toString()),
         " ",
@@ -4595,7 +4595,7 @@ fun xaBeA64EvRngText(bid: Any?, idx: Any?, path: Any?, s: Any?, e: Any?): Any? {
 // The imap entries `(owner start end)` in final order: every run, with an empty hot range (owner `(vec bid idx nil)`) at
 // its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
 // position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
-fun xaBeA64EvSeq(runs: Any?, afn: Any?, n: Any?, cb: Any?, ni: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaBeA64EvSeq(runs: Any?, afn: Any?, n: Any?, cb: Any?, ni: Any?, seen: Any?, acc: Any?): Any? {
     if (runs == null) {
         return xaBeA64EvSeqRest(afn, 0L, n, seen, xaBeA64EvClose(afn, cb, ni, n, acc))
     } else {
@@ -4636,7 +4636,7 @@ fun xaBeA64EvSeq(runs: Any?, afn: Any?, n: Any?, cb: Any?, ni: Any?, seen: Any?,
 }
 
 // Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
-fun xaBeA64EvEmpties(bid: Any?, i: Any?, k: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaBeA64EvEmpties(bid: Any?, i: Any?, k: Any?, pos: Any?, acc: Any?): Any? {
     if (i >= k) {
         return acc
     } else {
@@ -4645,7 +4645,7 @@ fun xaBeA64EvEmpties(bid: Any?, i: Any?, k: Any?, pos: Any?, acc: Any?): Any? {
 }
 
 // `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
-fun xaBeA64EvClose(afn: Any?, cb: Any?, ni: Any?, pos: Any?, acc: Any?): Any? {
+private fun xaBeA64EvClose(afn: Any?, cb: Any?, ni: Any?, pos: Any?, acc: Any?): Any? {
     if (cb == null || cb < 0L) {
         return acc
     } else {
@@ -4660,7 +4660,7 @@ fun xaBeA64EvClose(afn: Any?, cb: Any?, ni: Any?, pos: Any?, acc: Any?): Any? {
 }
 
 // `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order.
-fun xaBeA64EvSeqRest(afn: Any?, b: Any?, n: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaBeA64EvSeqRest(afn: Any?, b: Any?, n: Any?, seen: Any?, acc: Any?): Any? {
     if (b >= xaAirVNblks(xaAirFnBlocks(afn))) {
         return reverse(acc)
     } else {
@@ -4675,7 +4675,7 @@ fun xaBeA64EvSeqRest(afn: Any?, b: Any?, n: Any?, seen: Any?, acc: Any?): Any? {
 }
 
 // imap range texts of the sequence entries `es`, on `acc`.
-fun xaBeA64EvSeqText(es: Any?, afn: Any?, runs: Any?, acc: Any?): Any? {
+private fun xaBeA64EvSeqText(es: Any?, afn: Any?, runs: Any?, acc: Any?): Any? {
     if (es == null) {
         return acc
     } else {
@@ -4696,7 +4696,7 @@ fun xaBeA64EvSeqText(es: Any?, afn: Any?, runs: Any?, acc: Any?): Any? {
 }
 
 // Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot).
-fun xaBeA64EvSelRuns(runs: Any?, coldP: Any?, acc: Any?): Any? {
+private fun xaBeA64EvSelRuns(runs: Any?, coldP: Any?, acc: Any?): Any? {
     if (runs == null) {
         return reverse(acc)
     } else {
@@ -4721,7 +4721,7 @@ fun xaBeA64EvSelRuns(runs: Any?, coldP: Any?, acc: Any?): Any? {
 // `(calls ...)` records of v[j, n) on `acc` (text) with the bound AIR calls `(j bid idx path flags)` on `bound`:
 // a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
 // and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
-fun xaBeA64EvCalls(v: Any?, j: Any?, n: Any?, own: Any?, kv: Any?, afn: Any?, mfn: Any?, runs: Any?, fnLblMap: Any?, used: Any?, acc: Any?, bound: Any?): Any? {
+private fun xaBeA64EvCalls(v: Any?, j: Any?, n: Any?, own: Any?, kv: Any?, afn: Any?, mfn: Any?, runs: Any?, fnLblMap: Any?, used: Any?, acc: Any?, bound: Any?): Any? {
     if (j >= n) {
         return Pair(reverse(acc), reverse(bound))
     } else {
@@ -4781,7 +4781,7 @@ fun xaBeA64EvCalls(v: Any?, j: Any?, n: Any?, own: Any?, kv: Any?, afn: Any?, mf
 // `(site ...)` texts on `acc`: every recognized cold-safepoint save plan of xa-be-a64-csp-ev-plan (`(rt alloc)` slow
 // paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
 // safepoint (MIR flag 256, `bound`) whose call saves nothing.
-fun xaBeA64EvSites(v: Any?, sp: Any?, n: Any?, nn: Any?, bound: Any?, acc: Any?): Any? {
+private fun xaBeA64EvSites(v: Any?, sp: Any?, n: Any?, nn: Any?, bound: Any?, acc: Any?): Any? {
     if (bound == null) {
         return acc
     } else {
@@ -4816,7 +4816,7 @@ fun xaBeA64EvSites(v: Any?, sp: Any?, n: Any?, nn: Any?, bound: Any?, acc: Any?)
 
 // Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
 // (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
-fun xaBeA64EvOrdinary(bound: Any?, m: Any?): Any? {
+private fun xaBeA64EvOrdinary(bound: Any?, m: Any?): Any? {
     if (bound == null) {
         return m
     } else {
@@ -4828,7 +4828,7 @@ fun xaBeA64EvOrdinary(bound: Any?, m: Any?): Any? {
 }
 
 // Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
-fun xaBeA64EvFirstDef(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
+private fun xaBeA64EvFirstDef(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
     when {
         s >= e -> {
             return -1L
@@ -4844,7 +4844,7 @@ fun xaBeA64EvFirstDef(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
 
 // Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
 // or sp, or any FP register), or -1.
-fun xaBeA64EvLastDef(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
+private fun xaBeA64EvLastDef(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
     when {
         e <= s -> {
             return -1L
@@ -4860,7 +4860,7 @@ fun xaBeA64EvLastDef(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
 
 // xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
 // instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
-fun xaBeA64EvLastDefBl(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
+private fun xaBeA64EvLastDefBl(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
     when {
         e <= s -> {
             return -1L
@@ -4879,7 +4879,7 @@ fun xaBeA64EvLastDefBl(v: Any?, s: Any?, e: Any?, loc: Any?): Any? {
 }
 
 // Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "".
-fun xaBeA64EvRaReg(bind: Any?, nm: Any?): Any? {
+private fun xaBeA64EvRaReg(bind: Any?, nm: Any?): Any? {
     val vid = xaAirRaVmapGet(bind[7], nm)
     val loc = if (vid == null) null else xaBeA64RaLoc(bind[8], vid)
     if (stringp(loc) &&
@@ -4894,7 +4894,7 @@ fun xaBeA64EvRaReg(bind: Any?, nm: Any?): Any? {
 
 // True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
 // user, such as a compare feeding a branch, has none and gets no def anchor).
-fun xaBeA64EvLocP(bind: Any?, nm: Any?): Any? {
+private fun xaBeA64EvLocP(bind: Any?, nm: Any?): Any? {
     val vid = xaAirRaVmapGet(bind[7], nm)
     return (vid != null && (xaBeA64RaLoc(bind[8], vid)) != null)
 }
@@ -5004,7 +5004,7 @@ fun xaBeA64EvAnchor(v: Any?, h: Any?, hs: Any?, loc: Any?, afn: Any?, bind: Any?
 }
 
 // True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere).
-fun xaBeA64EvLblsOnlyP(v: Any?, s: Any?, e: Any?): Any? {
+private fun xaBeA64EvLblsOnlyP(v: Any?, s: Any?, e: Any?): Any? {
     when {
         s >= e -> {
             return true
@@ -5021,7 +5021,7 @@ fun xaBeA64EvLblsOnlyP(v: Any?, s: Any?, e: Any?): Any? {
 // Anchor of a value without an RA register (a frame slot) in the non-empty range v[s, e): the last write of the
 // register the range's last frame store stores (the value's bits on their way to its slot), else the last register
 // write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
-fun xaBeA64EvSpillDef(v: Any?, s: Any?, e: Any?): Any? {
+private fun xaBeA64EvSpillDef(v: Any?, s: Any?, e: Any?): Any? {
     val k = xaBeA64EvLastStore(v, s, e)
     val r = run {
         when {
@@ -5072,7 +5072,7 @@ fun xaBeA64EvSlotSpillDef(v: Any?, s: Any?, e: Any?, soff: Any?, fr: Any?): Any?
 }
 
 // Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
-fun xaBeA64EvLastStore(v: Any?, s: Any?, e: Any?): Any? {
+private fun xaBeA64EvLastStore(v: Any?, s: Any?, e: Any?): Any? {
     when {
         e <= s -> {
             return -1L
@@ -5123,7 +5123,7 @@ fun xaBeA64EvLastNonaddr(v: Any?, s: Any?, e: Any?): Any? {
 }
 
 // RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
-fun xaBeA64EvOwnerReg(afn: Any?, bind: Any?, o: Any?): Any? {
+private fun xaBeA64EvOwnerReg(afn: Any?, bind: Any?, o: Any?): Any? {
     val ins = xaBeA64EvAirIns(afn, o[0], o[1])
     val ds = if (ins == null || (xaBeA64EvTermP(afn, o[0], o[1])) != null) null else xaAirInstDsts(ins)
     if (pairp(ds)) {
@@ -5134,7 +5134,7 @@ fun xaBeA64EvOwnerReg(afn: Any?, bind: Any?, o: Any?): Any? {
 }
 
 // The non-empty run of `hs` holding index `j`, or nil.
-fun xaBeA64EvRunOf(hs: Any?, j: Any?): Any? {
+private fun xaBeA64EvRunOf(hs: Any?, j: Any?): Any? {
     when {
         hs == null -> {
             return null
@@ -5150,12 +5150,12 @@ fun xaBeA64EvRunOf(hs: Any?, j: Any?): Any? {
 
 // Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 // pair load anchors two values, one per register).
-fun xaBeA64EvClaimKey(v: Any?, j: Any?, rloc: Any?): Any? {
+private fun xaBeA64EvClaimKey(v: Any?, j: Any?, rloc: Any?): Any? {
     return j.toString() + ":" + xaBeA64EvAnchorReg(v[j.toInt()], rloc)
 }
 
 // Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
-fun xaBeA64EvLastFree(v: Any?, s: Any?, e: Any?, claimed: Any?): Any? {
+private fun xaBeA64EvLastFree(v: Any?, s: Any?, e: Any?, claimed: Any?): Any? {
     val j = xaBeA64EvLastDef(v, s, e, "")
     when {
         j < 0L -> {
@@ -5171,7 +5171,7 @@ fun xaBeA64EvLastFree(v: Any?, s: Any?, e: Any?, claimed: Any?): Any? {
 }
 
 // Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
-fun xaBeA64EvPrevRun(hs: Any?, bid: Any?, s: Any?, acc: Any?): Any? {
+private fun xaBeA64EvPrevRun(hs: Any?, bid: Any?, s: Any?, acc: Any?): Any? {
     when {
         hs == null -> {
             return acc
@@ -5188,7 +5188,7 @@ fun xaBeA64EvPrevRun(hs: Any?, bid: Any?, s: Any?, acc: Any?): Any? {
 }
 
 // First non-empty hot run of block `bid` starting at `s` in `hs`, or nil.
-fun xaBeA64EvNextRun(hs: Any?, bid: Any?, s: Any?): Any? {
+private fun xaBeA64EvNextRun(hs: Any?, bid: Any?, s: Any?): Any? {
     when {
         hs == null -> {
             return null
@@ -5205,14 +5205,14 @@ fun xaBeA64EvNextRun(hs: Any?, bid: Any?, s: Any?): Any? {
 }
 
 // True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
-fun xaBeA64EvWritesP(ins: Any?, loc: Any?): Any? {
+private fun xaBeA64EvWritesP(ins: Any?, loc: Any?): Any? {
     val ds = xaBeA64EvDstRegs(ins)
     return (pairp(ds) && (loc == "" || (member(loc, ds)) != null))
 }
 
 // Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
 // destination (xa-be-a64-ev-dst-reg), else nil.
-fun xaBeA64EvDstRegs(ins: Any?): Any? {
+private fun xaBeA64EvDstRegs(ins: Any?): Any? {
     when (ins.first) {
         "ldp-off", "ldp-pre", "ldp-post" -> {
             return xaBeA64EvGprsBelow29(listOf(nth(1L, ins), nth(2L, ins)), null)
@@ -5232,7 +5232,7 @@ fun xaBeA64EvDstRegs(ins: Any?): Any? {
 }
 
 // Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed.
-fun xaBeA64EvGprsBelow29(rs: Any?, acc: Any?): Any? {
+private fun xaBeA64EvGprsBelow29(rs: Any?, acc: Any?): Any? {
     when {
         rs == null -> {
             return reverse(acc)
@@ -5248,7 +5248,7 @@ fun xaBeA64EvGprsBelow29(rs: Any?, acc: Any?): Any? {
 
 // Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 // first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
-fun xaBeA64EvAnchorReg(ins: Any?, rloc: Any?): Any? {
+private fun xaBeA64EvAnchorReg(ins: Any?, rloc: Any?): Any? {
     val ds = if ((member(ins.first, listOf("bl", "blr"))) != null) listOf("x0") else xaBeA64EvDstRegs(ins)
     when {
         ds == null -> {
@@ -5264,7 +5264,7 @@ fun xaBeA64EvAnchorReg(ins: Any?, rloc: Any?): Any? {
 }
 
 // Destination register name ("xN" / "dN") of a single-destination instruction, or "".
-fun xaBeA64EvDstReg(ins: Any?): Any? {
+private fun xaBeA64EvDstReg(ins: Any?): Any? {
     val op = ins.first
     when {
         (xaBeA64PeepSingleGprDefP(op) != null && numberp(nth(1L, ins)) && nth(1L, ins) < 29L) -> {
@@ -5313,7 +5313,7 @@ fun xaBeA64EvCallOpP(op: Any?): Any? {
 }
 
 // `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
-fun xaBeA64EvCallAnchors(bound: Any?, bid: Any?, idx: Any?, acc: Any?): Any? {
+private fun xaBeA64EvCallAnchors(bound: Any?, bid: Any?, idx: Any?, acc: Any?): Any? {
     when {
         bound == null -> {
             return acc
@@ -5335,7 +5335,7 @@ fun xaBeA64EvCallAnchors(bound: Any?, bid: Any?, idx: Any?, acc: Any?): Any? {
 // `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 // for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 // write of its hot range.
-fun xaBeA64EvDefs(hs: Any?, v: Any?, afn: Any?, bound: Any?, acc: Any?, bind: Any?): Any? {
+private fun xaBeA64EvDefs(hs: Any?, v: Any?, afn: Any?, bound: Any?, acc: Any?, bind: Any?): Any? {
     val r0 = xaBeA64EvDefsLoop(hs, hs, v, afn, bound, acc, bind, emptyMap(), 0L)
     return (xaBeA64EvDefsLoop(hs, hs, v, afn, bound, r0.first, bind, r0.second, 1L)).first
 }
@@ -5343,7 +5343,7 @@ fun xaBeA64EvDefs(hs: Any?, v: Any?, afn: Any?, bound: Any?, acc: Any?, bind: An
 // Loop of xa-be-a64-ev-defs over the hot runs `hr` (`hs` all of them): pass 0 binds the instructions with code of their
 // own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
 // neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
-fun xaBeA64EvDefsLoop(hr: Any?, hs: Any?, v: Any?, afn: Any?, bound: Any?, acc: Any?, bind: Any?, claimed: Any?, pass: Any?): Any? {
+private fun xaBeA64EvDefsLoop(hr: Any?, hs: Any?, v: Any?, afn: Any?, bound: Any?, acc: Any?, bind: Any?, claimed: Any?, pass: Any?): Any? {
     when {
         hr == null -> {
             return Pair(acc, claimed)
@@ -5491,7 +5491,7 @@ fun xaBeA64EvDefsLoop(hr: Any?, hs: Any?, v: Any?, afn: Any?, bound: Any?, acc: 
 }
 
 // Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`.
-fun xaBeA64EvDupTexts(ds: Any?, acc: Any?): Any? {
+private fun xaBeA64EvDupTexts(ds: Any?, acc: Any?): Any? {
     if (ds == null) {
         return acc
     } else {
@@ -5557,7 +5557,7 @@ fun xaBeA64EvDupAnchors(v: Any?, own: Any?, afn: Any?, hs: Any?, bind: Any?, j: 
 
 // `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
 // `(-1 . "main")`.
-fun xaBeA64EvHotCall(bound: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvHotCall(bound: Any?, bid: Any?, idx: Any?): Any? {
     when {
         bound == null -> {
             return Pair(-1L, "main")
@@ -5575,7 +5575,7 @@ fun xaBeA64EvHotCall(bound: Any?, bid: Any?, idx: Any?): Any? {
 }
 
 // Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1.
-fun xaBeA64EvRecvCsel(v: Any?, s: Any?, e: Any?, k: Any?): Any? {
+private fun xaBeA64EvRecvCsel(v: Any?, s: Any?, e: Any?, k: Any?): Any? {
     when {
         s >= e -> {
             return -1L
@@ -5600,7 +5600,7 @@ private fun xaBeA64EvOtherMvCselP(ins: Any?, k: Any?): Any? {
 
 // Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
 // receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
-fun xaBeA64EvMvDefs(h: Any?, v: Any?, dsts: Any?, hc: Any?, bind: Any?, i: Any?, g: Any?, f: Any?, acc: Any?, claimed: Any?): Any? {
+private fun xaBeA64EvMvDefs(h: Any?, v: Any?, dsts: Any?, hc: Any?, bind: Any?, i: Any?, g: Any?, f: Any?, acc: Any?, claimed: Any?): Any? {
     if (dsts == null || hc.first < 0L) {
         return Pair(acc, claimed)
     } else {
@@ -5672,7 +5672,7 @@ fun xaBeA64EvMvDefs(h: Any?, v: Any?, dsts: Any?, hc: Any?, bind: Any?, i: Any?,
 
 // `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
 // records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
-fun xaBeA64EvParamDefs(afn: Any?, b: Any?, bind: Any?, acc: Any?): Any? {
+private fun xaBeA64EvParamDefs(afn: Any?, b: Any?, bind: Any?, acc: Any?): Any? {
     val blks = xaAirFnBlocks(afn)
     if (b >= xaAirVNblks(blks)) {
         return acc
@@ -5687,7 +5687,7 @@ fun xaBeA64EvParamDefs(afn: Any?, b: Any?, bind: Any?, acc: Any?): Any? {
 }
 
 // Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
-fun xaBeA64EvRaSlotOff(bind: Any?, nm: Any?): Any? {
+private fun xaBeA64EvRaSlotOff(bind: Any?, nm: Any?): Any? {
     val vid = xaAirRaVmapGet(bind[7], nm)
     val loc = if (vid == null) null else xaBeA64RaLoc(bind[8], vid)
     when {
@@ -5709,7 +5709,7 @@ fun xaBeA64EvRaSlotOff(bind: Any?, nm: Any?): Any? {
 }
 
 // xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
-fun xaBeA64EvParamDefsLoop(ps: Any?, bind: Any?, acc: Any?): Any? {
+private fun xaBeA64EvParamDefsLoop(ps: Any?, bind: Any?, acc: Any?): Any? {
     if (ps == null) {
         return acc
     } else {
@@ -5736,7 +5736,7 @@ fun xaBeA64EvParamDefsLoop(ps: Any?, bind: Any?, acc: Any?): Any? {
 }
 
 // True when any operand in AIR argument list `args` is variable `nm`.
-fun xaBeA64EvArgsVarP(args: Any?, nm: Any?): Any? {
+private fun xaBeA64EvArgsVarP(args: Any?, nm: Any?): Any? {
     when {
         args == null -> {
             return null
@@ -5751,7 +5751,7 @@ fun xaBeA64EvArgsVarP(args: Any?, nm: Any?): Any? {
 }
 
 // True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
-fun xaBeA64EvStoreToSlotP(v: Any?, s: Any?, k: Any?, soff: Any?, fr: Any?): Any? {
+private fun xaBeA64EvStoreToSlotP(v: Any?, s: Any?, k: Any?, soff: Any?, fr: Any?): Any? {
     if (k < s || soff > -16L) {
         return null
     } else {
@@ -5794,7 +5794,7 @@ fun xaBeA64EvStoreToSlotP(v: Any?, s: Any?, k: Any?, soff: Any?, fr: Any?): Any?
 }
 
 // True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
-fun xaBeA64EvOvfOpP(op: Any?): Any? {
+private fun xaBeA64EvOvfOpP(op: Any?): Any? {
     return (op == "l.add.ovf" ||
         op == "l.sub.ovf" ||
         op == "l.mul.ovf" ||
@@ -5803,7 +5803,7 @@ fun xaBeA64EvOvfOpP(op: Any?): Any? {
 }
 
 // True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
-fun xaBeA64EvOvfBrFusedP(afn: Any?, hs: Any?, v: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvOvfBrFusedP(afn: Any?, hs: Any?, v: Any?, bid: Any?, idx: Any?): Any? {
     val ins = xaBeA64EvAirIns(afn, bid, idx)
     val r = if (ins == null) null else xaBeA64EvRunAt(hs, bid, idx)
     val tr = run {
@@ -5875,7 +5875,7 @@ fun xaBeA64EvFusedNextP(afn: Any?, hs: Any?, bind: Any?, o: Any?, rloc: Any?, v:
 }
 
 // True when v[s, e) holds a call.
-fun xaBeA64EvHasCallP(v: Any?, s: Any?, e: Any?): Any? {
+private fun xaBeA64EvHasCallP(v: Any?, s: Any?, e: Any?): Any? {
     when {
         s >= e -> {
             return null
@@ -5892,7 +5892,7 @@ fun xaBeA64EvHasCallP(v: Any?, s: Any?, e: Any?): Any? {
 // Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
 // instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
 // the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
-fun xaBeA64EvFusedPrev(afn: Any?, hs: Any?, bind: Any?, o: Any?, v: Any?): Any? {
+private fun xaBeA64EvFusedPrev(afn: Any?, hs: Any?, bind: Any?, o: Any?, v: Any?): Any? {
     val po = if (o[1] > 0L) listOf(o[0], o[1] - 1L, o[2]) else null
     val ph = if (po == null) null else xaBeA64EvRunAt(hs, po[0], po[1])
     val pi = if (po == null) null else xaBeA64EvAirIns(afn, po[0], po[1])
@@ -5917,7 +5917,7 @@ fun xaBeA64EvFusedPrev(afn: Any?, hs: Any?, bind: Any?, o: Any?, v: Any?): Any? 
 }
 
 // The hot run of AIR position `(bid, idx)` in `hs`, or nil.
-fun xaBeA64EvRunAt(hs: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvRunAt(hs: Any?, bid: Any?, idx: Any?): Any? {
     when {
         hs == null -> {
             return null
@@ -5936,7 +5936,7 @@ fun xaBeA64EvRunAt(hs: Any?, bid: Any?, idx: Any?): Any? {
 
 // Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
 // a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
-fun xaBeA64EvCopySrc(ins: Any?): Any? {
+private fun xaBeA64EvCopySrc(ins: Any?): Any? {
     val op = xaBeA64OpStr(xaAirInstOp(ins))
     val args = xaAirInstArgs(ins)
     val a0 = if (pairp(args)) args.first else null
@@ -5956,7 +5956,7 @@ fun xaBeA64EvCopySrc(ins: Any?): Any? {
 }
 
 // True when `(bid, idx)` names the terminator of its block.
-fun xaBeA64EvTermP(afn: Any?, bid: Any?, idx: Any?): Any? {
+private fun xaBeA64EvTermP(afn: Any?, bid: Any?, idx: Any?): Any? {
     return idx == xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(afn), bid)))
 }
 

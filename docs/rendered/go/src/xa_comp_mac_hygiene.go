@@ -158,16 +158,19 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
 // Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
+// local
 func xaModAlphaP(c any) any {
 	return (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || alEqual(c, 95))
 }
 
 // Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
+// local
 func xaModRestP(c any) any {
 	return alOr(xaModAlphaP(c), func() any { return (((c >= 48) && (c <= 57)) || alEqual(c, 45)) })
 }
 
 // Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
+// local
 func xaModValidSegLoop(s any, i any, n any) any {
 	if (i >= n) {
 		return true
@@ -179,6 +182,7 @@ func xaModValidSegLoop(s any, i any, n any) any {
 }
 
 // Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
+// local
 func xaModValidSegP(s any) any {
 	return alAnd(
 		stringp(s),
@@ -199,6 +203,7 @@ func xaModValidSegP(s any) any {
 }
 
 // Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
+// local
 func xaModValidNameLoop(s any, i any, n any, dotstart any, segCnt any) any {
 	if (i >= n) {
 		return ((i > dotstart) && (segCnt <= 8))
@@ -286,6 +291,7 @@ func xaModCheckNoSlashSym(sym any, what any) any {
 }
 
 // Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+// local
 func xaModTraitDeclName(f any, mname any) any {
 	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
 	if (pairp(hdr) && symbolp(alHead(hdr))) {
@@ -327,6 +333,7 @@ func xaModTraitDefEntryP(m any) any {
 // default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
 // method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
 // operand name no method and are skipped; a malformed method is left for the trait validator to report.
+// local
 func xaModTraitMethodNames(ms any, mname any, acc any) any {
 	if (pairp(ms) == nil) {
 		return reverse(acc)
@@ -359,6 +366,7 @@ func xaModTraitMethodNames(ms any, mname any, acc any) any {
 }
 
 // Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+// local
 func xaModTraitExpMap(body any, mname any, acc any) any {
 	if (body == nil) {
 		return acc
@@ -385,6 +393,7 @@ func xaModTraitExpMap(body any, mname any, acc any) any {
 
 // Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
 // declares, while an unexported trait and its methods stay private to the module.
+// local
 func xaModAddTraitExports(exps any, tmap any, acc any) any {
 	if (exps == nil) {
 		return reverse(acc)
@@ -412,6 +421,7 @@ func xaModAddStructDefs(nstr any, fields any, defmap any) any {
 
 // Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
 // tail so the post-expansion variant validator reports the malformed spec.
+// local
 func xaModAddDataVarDefs(vname any, fspecs any, defmap any) any {
 	if (!pairp(fspecs)) {
 		return defmap
@@ -427,6 +437,7 @@ func xaModAddDataVarDefs(vname any, fspecs any, defmap any) any {
 
 // Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
 // rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
+// local
 func xaModAddDataVars(tname any, vars any, defmap any, adtset any, mname any) any {
 	if (!pairp(vars)) {
 		return alCons(defmap, adtset)
@@ -456,6 +467,7 @@ func xaModAddDataVars(tname any, vars any, defmap any, adtset any, mname any) an
 }
 
 // Collects and validates bare symbol names from an `(export ...)` declaration inside a module.
+// local
 func xaModAddExportsLoop(syms any, mname any, exps any) any {
 	if (syms == nil) {
 		return exps
@@ -491,6 +503,7 @@ func xaModPrescanTypes(body any, acc any) any {
 
 // Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
 // (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
+// local
 func xaModChkTypeName(tname any, mname any) any {
 	if (alEqual(alLen(tname), 0) || alEqual(alAt(tname, 0), 33) || alTruthy(xaBuiltinTypeNameP(tname))) {
 		panic(alCat("Module error: cannot define builtin type name ", alCat(tname, alCat(" in module ", mname))))
@@ -500,6 +513,7 @@ func xaModChkTypeName(tname any, mname any) any {
 }
 
 // Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+// local
 func xaModSymListLen(xs any, acc any) any {
 	if (xs == nil) {
 		return acc
@@ -511,6 +525,7 @@ func xaModSymListLen(xs any, acc any) any {
 }
 
 // Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+// local
 func xaModTryTypeHdr(hdr any) any {
 	if (symbolp(hdr) && (!(hdr == nil)) && (!(alEq(hdr, true)))) {
 		return alCons(stringDowncase(alStr(hdr)), 0)
@@ -527,6 +542,7 @@ func xaModTryTypeHdr(hdr any) any {
 }
 
 // Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+// local
 func xaModPrescanTypesSafe(body any, acc any) any {
 	if (body == nil) {
 		return acc
@@ -554,6 +570,7 @@ func xaModPrescanTypesSafe(body any, acc any) any {
 }
 
 // Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+// local
 func xaModPrescanExpSyms(syms any, acc any) any {
 	if (syms == nil) {
 		return acc
@@ -567,6 +584,7 @@ func xaModPrescanExpSyms(syms any, acc any) any {
 }
 
 // Walks a module body collecting all declared export names into an AVL set.
+// local
 func xaModPrescanModExports(body any, acc any) any {
 	if (body == nil) {
 		return acc
@@ -623,6 +641,7 @@ func xaModPrescanModExptyps(forms any, acc any) any {
 }
 
 // Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+// local
 func xaModScanImpOpts(opts any, hasas any, hasonly any, onlyset any) any {
 	if (pairp(opts) == nil) {
 		return []any{hasas, hasonly, onlyset}
@@ -652,6 +671,7 @@ func xaModScanImpOpts(opts any, hasas any, hasonly any, onlyset any) any {
 }
 
 // Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+// local
 func xaModPutImpTdecls(ks any, typmap any, hasonly any, onlyset any, stbl any) any {
 	if (ks == nil) {
 		return stbl
@@ -673,6 +693,7 @@ func xaModPutImpTdecls(ks any, typmap any, hasonly any, onlyset any, stbl any) a
 }
 
 // Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+// local
 func xaModScanImpDecls(impform any, modExptyps any, decls any) any {
 	if (alTruthy(xaAsmProperListP(impform)) && pairp(alTail(impform)) && symbolp(nth(1, impform))) {
 		tname := stringDowncase(alStr(nth(1, impform)))
@@ -877,6 +898,7 @@ func xaModVerifyExports(exps any, defmap any, mname any, acc any) any {
 }
 
 // Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks.
+// local
 func xaModMacroNames(body any, acc any) any {
 	if (body == nil) {
 		return acc
@@ -1018,6 +1040,7 @@ func xaModCollectLoop(forms any, modmap any, topdefs any, toptypes any, topadt a
 }
 
 // Validates an `:only (...)` import list against the target module's export table.
+// local
 func xaModParseOnlyList(syms any, tname any, expmap any, onlyset any) any {
 	if (syms == nil) {
 		return onlyset
@@ -1072,6 +1095,7 @@ func xaModParseImpOpts(opts any, tname any, expmap any, alias any, onlyset any, 
 // Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
 // isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 // other imports.
+// local
 func xaModBindUnqualKeys(keys any, tname any, curmod any, localdefs any, unqual any, macset any, partial any) any {
 	if (keys == nil) {
 		return unqual
@@ -1202,6 +1226,7 @@ func xaModProcessImport(impform any, curmod any, localdefs any, unqual any, alia
 }
 
 // Tests whether a module exports a declared `struct` or `data` type of the given name.
+// local
 func xaModIsExportedTypeP(tmod any, nm any, modmap any) any {
 	mhit := xaAvlGet(tmod, modmap)
 	if (mhit == nil) {
@@ -1240,6 +1265,7 @@ func xaModIsNullaryAdtP(nm any, adtset any) any {
 
 // Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
 // pattern variable).
+// local
 func xaModIsAdtCtorP(nm any, unqual any, env any) any {
 	curmod := nth(0, env)
 	adtset := nth(3, env)
@@ -1344,6 +1370,7 @@ func xaModRwSym(s any, lex any, istype any, env any) any {
 }
 
 // Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting.
+// local
 func xaModRwTypeList(xs any, tpset any, env any, kstk any) any {
 	if (xs == nil) {
 		return xaModRwTypeCont(nil, tpset, env, kstk)
@@ -1354,6 +1381,7 @@ func xaModRwTypeList(xs any, tpset any, env any, kstk any) any {
 
 // Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
 // type parameters.
+// local
 func xaModRwTypeEval(texpr any, tpset any, env any, kstk any) any {
 	if symbolp(texpr) {
 		s := alStr(texpr)
@@ -1382,6 +1410,7 @@ func xaModRwTypeEval(texpr any, tpset any, env any, kstk any) any {
 
 // Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
 // types (effect arguments stay as written) through the type scope.
+// local
 func xaModRwDynSpec(spec any, tpset any, env any) any {
 	if symbolp(spec) {
 		return xaModRwSym(spec, nil, nil, env)
@@ -1393,6 +1422,7 @@ func xaModRwDynSpec(spec any, tpset any, env any) any {
 }
 
 // Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
+// local
 func xaModRwTypeCont(val any, tpset any, env any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -1457,6 +1487,7 @@ func xaModCtrSpecP(texpr any, tpset any, env any) any {
 }
 
 // Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
+// local
 func xaModSpecLeafP(stk any, tpset any, env any, n any) any {
 	if ((pairp(stk) == nil) || (n > 4096)) {
 		return nil
@@ -1477,6 +1508,7 @@ func xaModSpecLeafP(stk any, tpset any, env any, n any) any {
 // Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 // `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
 // plain type, as before; an improper tail stays verbatim for the record validator.
+// local
 func xaModRwRecItems(items any, tpset any, env any, lex any, acc any) any {
 	if (pairp(items) == nil) {
 		return xaRevPrepend(acc, items)
@@ -1507,6 +1539,7 @@ func xaModRwRecItems(items any, tpset any, env any, lex any, acc any) any {
 
 // Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
 // call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+// local
 func xaModRspecShapeP(texpr any) any {
 	return alAnd(
 		pairp(texpr),
@@ -1571,6 +1604,7 @@ func xaModRspecKind(texpr any, tpset any, env any) any {
 }
 
 // Adds each type arity of `src` that the module map `acc` does not already carry.
+// local
 func xaModMergeArities(ks any, src any, acc any) any {
 	if (ks == nil) {
 		return acc
@@ -1688,6 +1722,7 @@ func xaMtpRecItems(items any, tpset any, mlex any, env any, sc any, acc any) any
 
 // True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
 // refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+// local
 func xaModWrapTypeP(texpr any) any {
 	return alAnd(
 		pairp(texpr),
@@ -1711,6 +1746,7 @@ func xaModWrapTypeP(texpr any) any {
 }
 
 // `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
+// local
 func xaModRwWrapTypes(ts any, tpset any, env any, lex any, acc any) any {
 	if (pairp(ts) == nil) {
 		return reverse(acc)
@@ -1726,6 +1762,7 @@ func xaModRwWrapTypes(ts any, tpset any, env any, lex any, acc any) any {
 }
 
 // `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
+// local
 func xaMtpWrapTypes(ts any, tpset any, mlex any, env any, sc any, acc any) any {
 	if (pairp(ts) == nil) {
 		return reverse(acc)
@@ -1743,6 +1780,7 @@ func xaMtpWrapTypes(ts any, tpset any, mlex any, env any, sc any, acc any) any {
 
 // True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
 // `xa-mtp-type` rewrites as one hole.
+// local
 func xaMtpNoHoleTailP(xs any) any {
 	if (pairp(xs) == nil) {
 		return true
@@ -1755,6 +1793,7 @@ func xaMtpNoHoleTailP(xs any) any {
 
 // Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 // pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
+// local
 func xaModPatEval(pat any, headp any, env any, pvars any, kstk any) any {
 	if ((headp == nil) && pairp(pat) && alTruthy(xaMpatRichP(pat))) {
 		return xaModPatRich(pat, env, pvars, kstk)
@@ -1800,12 +1839,14 @@ func xaModPatEval(pat any, headp any, env any, pvars any, kstk any) any {
 
 // Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
 // as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+// local
 func xaModPatRich(pat any, env any, pvars any, kstk any) any {
 	r := xaModPatRichSlots(xaMpatPslotsFull(pat), env, pvars, pvars, nil)
 	return xaModPatCont(xaMpatPfillFull(pat, alHead(r)), alTail(r), env, kstk)
 }
 
 // Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+// local
 func xaModPatRichSlots(slots any, env any, lex any, pvars any, acc any) any {
 	if (slots == nil) {
 		return alCons(reverse(acc), pvars)
@@ -1842,6 +1883,7 @@ func xaModPatRichSlots(slots any, env any, lex any, pvars any, acc any) any {
 
 // Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
 // initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+// local
 func xaModRwBform(hd any, hn any, args any, lex any, env any) any {
 	if alTruthy(xaStrIn(hn, "if-match", "when-match")) {
 		if (pairp(args) && pairp(alTail(args))) {
@@ -1872,6 +1914,7 @@ func xaModRwBform(hd any, hn any, args any, lex any, env any) any {
 }
 
 // First `n` elements of a list.
+// local
 func xaListHeadN(xs any, n any) any {
 	return xaListHeadNAcc(xs, n, nil)
 }
@@ -1886,6 +1929,7 @@ func xaListHeadNAcc(xs any, n any, acc any) any {
 }
 
 // Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+// local
 func xaModRwSomeSpec(spec any, lex any, env any) any {
 	if (pairp(spec) && symbolp(alHead(spec)) && (!(alHead(spec) == nil))) {
 		return alCons(alCons(alHead(spec), xaModRwExprs(alTail(spec), lex, env)), xaAvlPut(stringDowncase(alStr(alHead(spec))), true, lex))
@@ -1895,6 +1939,7 @@ func xaModRwSomeSpec(spec any, lex any, env any) any {
 }
 
 // Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+// local
 func xaModRwSomeEnts(bs any, lex any, env any, acc any) any {
 	if (pairp(bs) == nil) {
 		return alCons(reverse(acc), lex)
@@ -1914,6 +1959,7 @@ func xaModRwSomeEnts(bs any, lex any, env any, acc any) any {
 }
 
 // Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
+// local
 func xaModPatList(xs any, env any, pvars any, kstk any) any {
 	if (xs == nil) {
 		return xaModPatCont(nil, pvars, env, kstk)
@@ -1923,6 +1969,7 @@ func xaModPatList(xs any, env any, pvars any, kstk any) any {
 }
 
 // Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables.
+// local
 func xaModPatCont(val any, pvars any, env any, kstk any) any {
 	if (kstk == nil) {
 		return alCons(val, pvars)
@@ -1963,6 +2010,7 @@ func xaModRwBndPair(b any, lex any, tpset any, env any) any {
 }
 
 // Explicit-stack helper rewriting a list of module expressions under the same lexical scope.
+// local
 func xaModRwExprList(xs any, lex any, env any, kstk any) any {
 	if (xs == nil) {
 		return xaModRwExprCont(nil, lex, env, kstk)
@@ -1972,6 +2020,7 @@ func xaModRwExprList(xs any, lex any, env any, kstk any) any {
 }
 
 // Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
+// local
 func xaModLexAddBnds(bnds any, set any) any {
 	if (bnds == nil) {
 		return set
@@ -1999,6 +2048,7 @@ func xaModBndsPairListP(xs any) any {
 }
 
 // Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+// local
 func xaModProperListP(xs any) any {
 	if (xs == nil) {
 		return true
@@ -2010,6 +2060,7 @@ func xaModProperListP(xs any) any {
 }
 
 // Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+// local
 func xaModAllProperPairsP(xs any) any {
 	if (xs == nil) {
 		return true
@@ -2032,6 +2083,7 @@ func xaModAllProperPairsP(xs any) any {
 // set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
 // Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
 // macro-template flow.
+// local
 func xaMflConsumeP(hn any) any {
 	return (alEqual(hn, "equal") ||
 		alEqual(hn, "eq") ||
@@ -2070,6 +2122,7 @@ func xaMflConsumeP(hn any) any {
 }
 
 // results are (parts of) their arguments: the arguments flow when the call's value does
+// local
 func xaMflDeriveP(hn any) any {
 	return (alEqual(hn, "car") ||
 		alEqual(hn, "cdr") ||
@@ -2085,11 +2138,13 @@ func xaMflDeriveP(hn any) any {
 }
 
 // Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
+// local
 func xaMflLookupP(hn any) any {
 	return (alEqual(hn, "assoc") || alEqual(hn, "member") || alEqual(hn, "map-get") || alEqual(hn, "get"))
 }
 
 // Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
+// local
 func xaMflMemq(x any, xs any) any {
 	if (xs == nil) {
 		return nil
@@ -2101,11 +2156,13 @@ func xaMflMemq(x any, xs any) any {
 }
 
 // Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
+// local
 func xaMflNameInP(v any, fv any) any {
 	return (symbolp(v) && (!(v == nil)) && (!(xaSbHasP(stringDowncase(alStr(v)), fv) == nil)))
 }
 
 // Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
+// local
 func xaMflNamesInP(vs any, fv any) any {
 	if (pairp(vs) == nil) {
 		return nil
@@ -2117,6 +2174,7 @@ func xaMflNamesInP(vs any, fv any) any {
 }
 
 // Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
+// local
 func xaMflQuoteFormP(x any) any {
 	return (pairp(x) &&
 		symbolp(alHead(x)) &&
@@ -2125,6 +2183,7 @@ func xaMflQuoteFormP(x any) any {
 }
 
 // Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders.
+// local
 func xaMflDefinerQuoteP(x any) any {
 	return alAnd(
 		xaMflQuoteFormP(x),
@@ -2147,11 +2206,13 @@ func xaMflDefinerQuoteP(x any) any {
 }
 
 // Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
+// local
 func xaMflSub(e any, fl any, fv any, acc any) any {
 	return xaMflExpr(e, fl, fv, acc)
 }
 
 // Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
+// local
 func xaMflList(xs any, fl any, fv any, acc any) any {
 	if pairp(xs) {
 		return xaMflList(alTail(xs), fl, fv, xaMflSub(alHead(xs), fl, fv, acc))
@@ -2164,11 +2225,13 @@ func xaMflList(xs any, fl any, fv any, acc any) any {
 // a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
 // plain probe, so it is not a template and the helpers building it keep their run-time values
 // Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
+// local
 func xaMflCallFormP(x any) any {
 	return (pairp(x) && symbolp(alHead(x)) && (!alTruthy(xaMflQuoteFormP(x))))
 }
 
 // Checks whether any argument to a lookup call is a quoted probe literal.
+// local
 func xaMflAnyQuoteP(xs any) any {
 	if (!pairp(xs)) {
 		return nil
@@ -2181,6 +2244,7 @@ func xaMflAnyQuoteP(xs any) any {
 
 // Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
 // probed by quotes.
+// local
 func xaMflLookupArgsIn(xs any, fl any, qp any, fv any, acc any) any {
 	if pairp(xs) {
 		return xaMflLookupArgsIn(
@@ -2207,11 +2271,13 @@ func xaMflLookupArgsIn(xs any, fl any, qp any, fv any, acc any) any {
 }
 
 // Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments.
+// local
 func xaMflLookupArgs(xs any, fl any, fv any, acc any) any {
 	return xaMflLookupArgsIn(xs, fl, xaMflAnyQuoteP(xs), fv, acc)
 }
 
 // (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
+// local
 func xaMflListArgs(xs any, fv any, acc any) any {
 	if (pairp(xs) && alTruthy(xaMflDefinerQuoteP(alHead(xs))) && pairp(alTail(xs))) {
 		return xaMflList(
@@ -2227,6 +2293,7 @@ func xaMflListArgs(xs any, fv any, acc any) any {
 
 // Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
 // quoted `',x` data).
+// local
 func xaMflQqLoop(stk any, fl any, fv any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -2272,6 +2339,7 @@ func xaMflQqLoop(stk any, fl any, fv any, acc any) any {
 }
 
 // Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing.
+// local
 func xaMflClauses(cls any, fl any, fv any, acc any) any {
 	if (pairp(cls) == nil) {
 		return acc
@@ -2295,6 +2363,7 @@ func xaMflClauses(cls any, fl any, fv any, acc any) any {
 }
 
 // Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns.
+// local
 func xaMflBodyClauses(cls any, fl any, fv any, acc any) any {
 	if (pairp(cls) == nil) {
 		return acc
@@ -2310,6 +2379,7 @@ func xaMflBodyClauses(cls any, fl any, fv any, acc any) any {
 }
 
 // Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`.
+// local
 func xaMflLetBnds(bnds any, fv any, acc any) any {
 	if (pairp(bnds) == nil) {
 		return acc
@@ -2339,6 +2409,7 @@ func xaMflLetBnds(bnds any, fv any, acc any) any {
 
 // Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
 // `list`, and general calls.
+// local
 func xaMflCall(e any, hd any, hn any, tl any, fl any, fv any, acc any) any {
 	acc1 := func() any { if (alTruthy(fl) && (!(hd == nil))) { return alCons(e, alCons(hn, acc)) }; return acc }()
 	if alTruthy(xaMflConsumeP(hn)) {
@@ -2363,6 +2434,7 @@ func xaMflCall(e any, hd any, hn any, tl any, fl any, fv any, acc any) any {
 
 // Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
 // variable/helper names.
+// local
 func xaMflExpr(e any, fl any, fv any, acc any) any {
 	if symbolp(e) {
 		if (alTruthy(fl) && (!(e == nil))) {
@@ -2461,6 +2533,7 @@ func xaMflExpr(e any, fl any, fv any, acc any) any {
 }
 
 // Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
+// local
 func xaMflBodyLoop(xs any, fv any, acc any) any {
 	if (pairp(xs) == nil) {
 		return acc
@@ -2473,6 +2546,7 @@ func xaMflBodyLoop(xs any, fv any, acc any) any {
 
 // the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
 // helper functions only when some flowing position names them (name in fv)
+// local
 func xaMflSpecs(forms any, acc any) any {
 	if (pairp(forms) == nil) {
 		return reverse(acc)
@@ -2507,6 +2581,7 @@ func xaMflSpecs(forms any, acc any) any {
 }
 
 // Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
+// local
 func xaMflHasMacroP(specs any) any {
 	if (specs == nil) {
 		return nil
@@ -2518,6 +2593,7 @@ func xaMflHasMacroP(specs any) any {
 }
 
 // Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`.
+// local
 func xaMflPass(specs any, fv any, acc any) any {
 	if (specs == nil) {
 		return acc
@@ -2532,6 +2608,7 @@ func xaMflPass(specs any, fv any, acc any) any {
 }
 
 // Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
+// local
 func xaMflGrow(acc any, fv any) any {
 	if (acc == nil) {
 		return fv
@@ -2543,6 +2620,7 @@ func xaMflGrow(acc any, fv any) any {
 }
 
 // Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
+// local
 func xaMflNodes(acc any, out any) any {
 	if (acc == nil) {
 		return out
@@ -2554,6 +2632,7 @@ func xaMflNodes(acc any, out any) any {
 }
 
 // Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module.
+// local
 func xaMflFix(specs any, fv any) any {
 	acc := xaMflPass(specs, fv, nil)
 	nf := xaMflGrow(acc, fv)
@@ -2604,17 +2683,20 @@ func xaMtpHoleP(x any) any {
 }
 
 // Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
+// local
 func xaMtpHole(x any, mlex any, env any) any {
 	return []any{alHead(x), xaModRwExpr(nth(1, x), mlex, env)}
 }
 
 // template data / unsupported shapes: nothing is renamed, only unquote holes are processed
+// local
 func xaMtpOpaque(f any, mlex any, env any) any {
 	return xaModRwQqEval(f, 0, mlex, env, nil)
 }
 
 // Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
 // symbols untouched.
+// local
 func xaMtpSym(s any, sc any, env any) any {
 	nm := stringDowncase(alStr(s))
 	sl := xaModLastSlash(nm, 0, -1)
@@ -2626,6 +2708,7 @@ func xaMtpSym(s any, sc any, env any) any {
 }
 
 // Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set.
+// local
 func xaMtpBind(x any, sc any) any {
 	s := func() any { if (pairp(x) && (xaMtpHoleP(x) == nil)) { return alHead(x) }; return x }()
 	if (symbolp(s) && (!(s == nil)) && (!(alEqual(stringDowncase(alStr(s)), "&rest")))) {
@@ -2636,11 +2719,13 @@ func xaMtpBind(x any, sc any) any {
 }
 
 // Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
+// local
 func xaMtpSub(f any, sc any, mlex any, env any, tpset any) any {
 	return xaMtpExprTp(f, sc, mlex, env, tpset)
 }
 
 // Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
+// local
 func xaMtpListLoop(xs any, sc any, mlex any, env any, tpset any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -2661,12 +2746,14 @@ func xaMtpListLoop(xs any, sc any, mlex any, env any, tpset any, acc any) any {
 }
 
 // Entry point rewriting all elements of a code list inside a macro quasiquote template.
+// local
 func xaMtpList(xs any, sc any, mlex any, env any, tpset any) any {
 	return xaMtpListLoop(xs, sc, mlex, env, tpset, nil)
 }
 
 // names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
 // typed pairs (name type [default]) and unquote holes
+// local
 func xaMtpParamsOk(ps any) any {
 	if (ps == nil) {
 		return true
@@ -2692,6 +2779,7 @@ func xaMtpParamsOk(ps any) any {
 
 // Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
 // parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
+// local
 func xaMtpTypeSym(s any, tpset any, env any) any {
 	raw := alStr(s)
 	if ((alLen(raw) > 0) && alEqual(alAt(raw, 0), 33)) {
@@ -2709,6 +2797,7 @@ func xaMtpTypeSym(s any, tpset any, env any) any {
 
 // Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
 // through `xa-mtp-hole` in the macro's lexical environment.
+// local
 func xaMtpTypeEval(texpr any, tpset any, mlex any, env any, kstk any) any {
 	if alTruthy(xaMtpHoleP(texpr)) {
 		return xaMtpTypeCont(xaMtpHole(texpr, mlex, env), tpset, mlex, env, kstk)
@@ -2722,6 +2811,7 @@ func xaMtpTypeEval(texpr any, tpset any, mlex any, env any, kstk any) any {
 }
 
 // Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
+// local
 func xaMtpTypeCont(val any, tpset any, mlex any, env any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -2744,11 +2834,13 @@ func xaMtpTypeCont(val any, tpset any, mlex any, env any, kstk any) any {
 
 // Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
 // environment while non-hole type names are module-qualified with `tpset` left unprefixed.
+// local
 func xaMtpType(texpr any, tpset any, mlex any, env any) any {
 	return xaMtpTypeEval(texpr, tpset, mlex, env, nil)
 }
 
 // Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
+// local
 func xaMtpParamsScope(ps any, sc any) any {
 	if ((pairp(ps) == nil) || alTruthy(xaMtpHoleP(ps))) {
 		return sc
@@ -2796,6 +2888,7 @@ func xaMtpParamsLoop(ps any, sc any, mlex any, env any, tpset any, acc any) any 
 }
 
 // Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
+// local
 func xaMtpParams(ps any, sc any, mlex any, env any, tpset any) any {
 	psc := xaMtpParamsScope(ps, sc)
 	return alCons(xaMtpParamsLoop(ps, psc, mlex, env, tpset, nil), psc)
@@ -2803,6 +2896,7 @@ func xaMtpParams(ps any, sc any, mlex any, env any, tpset any) any {
 
 // Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 // opaque on exotic shapes.
+// local
 func xaMtpLambda(f any, sc any, mlex any, env any, tpset any) any {
 	if (pairp(alTail(f)) && alTruthy(xaMtpParamsOk(nth(1, f)))) {
 		pr := xaMtpParams(nth(1, f), sc, mlex, env, tpset)
@@ -2819,6 +2913,7 @@ func xaMtpLambda(f any, sc any, mlex any, env any, tpset any) any {
 
 // Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
 // and whose type parameters are plain symbols.
+// local
 func xaMtpDefHdrOk(hdr any) any {
 	if symbolp(hdr) {
 		return (!(hdr == nil))
@@ -2847,6 +2942,7 @@ func xaMtpSymsP(xs any) any {
 
 // Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
 // quoted data and unquote holes.
+// local
 func xaMtpMentionsResultP(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -3005,6 +3101,7 @@ func xaMtpRet(rawret any, sc any, mlex any, env any, tpset any) any {
 
 // Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 // only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
+// local
 func xaMtpContractsBody(xs any, sc any, mlex any, env any, tpset any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -3048,6 +3145,7 @@ func xaMtpContractsBody(xs any, sc any, mlex any, env any, tpset any, acc any) a
 // (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
 // header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
 // body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
+// local
 func xaMtpDef(f any, sc any, mlex any, env any, tpset any) any {
 	hdr := func() any { if pairp(alTail(f)) { return nth(1, f) }; return nil }()
 	shapeOk := alAnd(
@@ -3116,6 +3214,7 @@ func xaMtpDef(f any, sc any, mlex any, env any, tpset any) any {
 
 // Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
 // scope-aware rewriting.
+// local
 func xaMtpBndsOk(bnds any) any {
 	if (bnds == nil) {
 		return true
@@ -3144,6 +3243,7 @@ func xaMtpBndsOk(bnds any) any {
 
 // rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
 // sees the binder itself as well (`xa-mod-rw-bnd-pair`).
+// local
 func xaMtpBndsLoop(bnds any, sc any, isstar any, nsc any, mlex any, env any, tpset any, acc any) any {
 	if (pairp(bnds) == nil) {
 		return alCons(reverse(acc), nsc)
@@ -3205,6 +3305,7 @@ func xaMtpBndsLoop(bnds any, sc any, isstar any, nsc any, mlex any, env any, tps
 
 // Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
 // opaque on exotic shapes.
+// local
 func xaMtpLet(f any, sc any, mlex any, env any, tpset any) any {
 	bnds := nth(1, f)
 	if (pairp(alTail(f)) == nil) {
@@ -3221,6 +3322,7 @@ func xaMtpLet(f any, sc any, mlex any, env any, tpset any) any {
 }
 
 // Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
+// local
 func xaMtpBindForm(f any, sc any, mlex any, env any, tpset any) any {
 	if (pairp(alTail(f)) && pairp(alTail(alTail(f))) && alTruthy(xaMtpParamsOk(nth(1, f)))) {
 		pr := xaMtpParams(nth(1, f), sc, mlex, env, tpset)
@@ -3231,6 +3333,7 @@ func xaMtpBindForm(f any, sc any, mlex any, env any, tpset any) any {
 }
 
 // Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
+// local
 func xaMtpCondCls(cls any, sc any, mlex any, env any, tpset any, acc any) any {
 	if (cls == nil) {
 		return reverse(acc)
@@ -3252,6 +3355,7 @@ func xaMtpCondCls(cls any, sc any, mlex any, env any, tpset any, acc any) any {
 }
 
 // Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
+// local
 func xaMtpCaseCls(cls any, sc any, mlex any, env any, tpset any, acc any) any {
 	if (cls == nil) {
 		return reverse(acc)
@@ -3281,6 +3385,7 @@ func xaMtpCaseCls(cls any, sc any, mlex any, env any, tpset any, acc any) any {
 }
 
 // Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
+// local
 func xaMtpPatHasHole(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -3295,6 +3400,7 @@ func xaMtpPatHasHole(stk any) any {
 
 // Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
 // `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
+// local
 func xaMtpPatSyms(stk any, sc any) any {
 	if (stk == nil) {
 		return sc
@@ -3342,6 +3448,7 @@ func xaMtpPatSyms(stk any, sc any) any {
 }
 
 // Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
+// local
 func xaMtpMatchCls(cls any, isrecv any, sc any, mlex any, env any, tpset any, acc any) any {
 	if (cls == nil) {
 		return reverse(acc)
@@ -3381,6 +3488,7 @@ func xaMtpMatchCls(cls any, isrecv any, sc any, mlex any, env any, tpset any, ac
 }
 
 // Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
+// local
 func xaMtpCallHead(s any, sc any, env any) any {
 	r := xaMtpSym(s, sc, env)
 	if (symbolp(r) && alEq(r, s) && (!(s == nil))) {
@@ -3396,6 +3504,7 @@ func xaMtpCallHead(s any, sc any, env any) any {
 }
 
 // Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+// local
 func xaMtpSomeForm(f any, isIf any, sc any, mlex any, env any, tpset any) any {
 	if (pairp(alTail(f)) == nil) {
 		return xaMtpOpaque(f, mlex, env)
@@ -3431,6 +3540,7 @@ func xaMtpSomeForm(f any, isIf any, sc any, mlex any, env any, tpset any) any {
 }
 
 // Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+// local
 func xaMtpIfmatchForm(f any, isIf any, sc any, mlex any, env any, tpset any) any {
 	if ((pairp(alTail(f)) == nil) || (pairp(alTail(alTail(f))) == nil)) {
 		return xaMtpOpaque(f, mlex, env)
@@ -3451,6 +3561,7 @@ func xaMtpIfmatchForm(f any, isIf any, sc any, mlex any, env any, tpset any) any
 
 // Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 // type annotations and leaving binders, quotes, and decls intact.
+// local
 func xaMtpExprTp(f any, sc any, mlex any, env any, tpset any) any {
 	if (pairp(f) == nil) {
 		if (symbolp(f) && (!(f == nil))) {
@@ -3530,11 +3641,13 @@ func xaMtpExprTp(f any, sc any, mlex any, env any, tpset any) any {
 }
 
 // Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
+// local
 func xaMtpExpr(f any, sc any, mlex any, env any) any {
 	return xaMtpExprTp(f, sc, mlex, env, nil)
 }
 
 // names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
+// local
 func xaMtpDefNames(stk any, sc any) any {
 	if (stk == nil) {
 		return sc
@@ -3563,12 +3676,14 @@ func xaMtpDefNames(stk any, sc any) any {
 
 // Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
 // stay use-site local.
+// local
 func xaModTplRoot(form any, mlex any, env any) any {
 	return xaMtpExpr(form, xaMtpDefNames([]any{form}, nil), mlex, env)
 }
 
 // Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
 // inside vectors never hijack the tail spine.
+// local
 func xaModRwQqVec(xs any, depth any, lex any, env any, kstk any) any {
 	if (pairp(xs) == nil) {
 		return xaModRwQqCont(xs, lex, env, kstk)
@@ -3579,6 +3694,7 @@ func xaModRwQqVec(xs any, depth any, lex any, env any, kstk any) any {
 
 // Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 // qualifies depth-0 unquotes.
+// local
 func xaModRwQqEval(form any, depth any, lex any, env any, kstk any) any {
 	if (pairp(form) == nil) {
 		return xaModRwQqCont(form, lex, env, kstk)
@@ -3609,6 +3725,7 @@ func xaModRwQqEval(form any, depth any, lex any, env any, kstk any) any {
 }
 
 // Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers.
+// local
 func xaModRwQqCont(val any, lex any, env any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -3630,6 +3747,7 @@ func xaModRwQqCont(val any, lex any, env any, kstk any) any {
 
 // macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
 // macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
+// local
 func xaModRwCsym(s any, lex any, env any, callp any) any {
 	r := xaModRwSym(s, lex, nil, env)
 	if (alTruthy(callp) &&
@@ -3653,6 +3771,7 @@ func xaModRwCsym(s any, lex any, env any, callp any) any {
 
 // Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
 // macro-time templates.
+// local
 func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 	if (pairp(expr) == nil) {
 		if symbolp(expr) {
@@ -3787,6 +3906,7 @@ func xaModRwExprEval(expr any, lex any, env any, kstk any) any {
 }
 
 // Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification.
+// local
 func xaModRwExprCond(cls any, lex any, env any, kstk any) any {
 	if (cls == nil) {
 		return xaModRwExprCont([]any{alSym("cond")}, lex, env, kstk)
@@ -3801,6 +3921,7 @@ func xaModRwExprCond(cls any, lex any, env any, kstk any) any {
 }
 
 // Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal.
+// local
 func xaModRwExprCasecls(cls any, lex any, env any, kstk any) any {
 	if (cls == nil) {
 		return xaModRwExprCont(nil, lex, env, kstk)
@@ -3816,6 +3937,7 @@ func xaModRwExprCasecls(cls any, lex any, env any, kstk any) any {
 }
 
 // Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope.
+// local
 func xaModRwExprMatchcls(cls any, isrecv any, lex any, env any, kstk any) any {
 	if (cls == nil) {
 		return xaModRwExprCont(nil, lex, env, kstk)
@@ -3848,6 +3970,7 @@ func xaModRwExprMatchcls(cls any, isrecv any, lex any, env any, kstk any) any {
 
 // Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
 // and `match` forms.
+// local
 func xaModRwExprCont(val any, lex any, env any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -4013,6 +4136,7 @@ func xaModRwExprsLoop(xs any, lex any, env any, acc any) any {
 
 // Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
 // (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
+// local
 func xaModParamLexLoop(ps any, lex any) any {
 	if (!pairp(ps)) {
 		return lex
@@ -4025,6 +4149,7 @@ func xaModParamLexLoop(ps any, lex any) any {
 
 // Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
 // a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
+// local
 func xaModRwParamsLoop(ps any, lex any, env any, acc any) any {
 	if (ps == nil) {
 		return []any{reverse(acc), lex}

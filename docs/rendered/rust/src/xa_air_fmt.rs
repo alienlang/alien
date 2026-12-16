@@ -56,7 +56,8 @@ pub fn xa_air_parse_type(form: Val) -> Val {
 
 /// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
 /// `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
-pub fn xa_air_parse_fact(form: Val) -> Val {
+// local
+fn xa_air_parse_fact(form: Val) -> Val {
     if symbolp(form) {
         let s = symbol_to_string(form);
         if al_truthy(&(xa_air_fact_valid_p(s))) {
@@ -120,7 +121,8 @@ pub fn xa_air_parse_fact(form: Val) -> Val {
 }
 
 /// Tail-recursively parses a list of refinement facts, short-circuiting on the first error.
-pub fn xa_air_parse_facts_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_facts_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -134,7 +136,8 @@ pub fn xa_air_parse_facts_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses a function or block parameter (bare name defaulting to val, or typed with optional facts).
-pub fn xa_air_parse_param(form: Val) -> Val {
+// local
+fn xa_air_parse_param(form: Val) -> Val {
     if symbolp(form) {
         let nm = xa_air_val_ident_str(form);
         if nm.is_none() {
@@ -189,7 +192,8 @@ pub fn xa_air_parse_param(form: Val) -> Val {
 }
 
 /// Tail-recursively parses a parameter list into canonical (name type facts) entries.
-pub fn xa_air_parse_params_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_params_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -203,7 +207,8 @@ pub fn xa_air_parse_params_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Rejects duplicate SSA value names within a parameter list using a balanced string map.
-pub fn xa_air_check_dup_params_loop(ps: Val, seen: Val) -> Val {
+// local
+fn xa_air_check_dup_params_loop(ps: Val, seen: Val) -> Val {
     if ps.is_none() {
         xa_air_ok(true)
     } else {
@@ -217,7 +222,8 @@ pub fn xa_air_check_dup_params_loop(ps: Val, seen: Val) -> Val {
 }
 
 /// Tail-recursively parses a function's return type signature list.
-pub fn xa_air_parse_rets_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_rets_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -231,7 +237,8 @@ pub fn xa_air_parse_rets_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Folds a list of effect names or integer masks into a validated 9-bit effect bitmask.
-pub fn xa_air_parse_effs_loop(xs: Val, mask: Val) -> Val {
+// local
+fn xa_air_parse_effs_loop(xs: Val, mask: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(mask)
     } else {
@@ -259,7 +266,8 @@ pub fn xa_air_parse_effs_loop(xs: Val, mask: Val) -> Val {
 }
 
 /// Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
-pub fn xa_air_parse_caps_loop(xs: Val, mask: Val) -> Val {
+// local
+fn xa_air_parse_caps_loop(xs: Val, mask: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(mask)
     } else {
@@ -287,7 +295,8 @@ pub fn xa_air_parse_caps_loop(xs: Val, mask: Val) -> Val {
 }
 
 /// Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
-pub fn xa_air_special_float_str(s: Val) -> Val {
+// local
+fn xa_air_special_float_str(s: Val) -> Val {
     let low = string_downcase(s);
     if ((low == "inf") || (low == "+inf")) {
         "inf"
@@ -337,7 +346,8 @@ pub fn xa_air_parse_operand_f(v: Val) -> Val {
 }
 
 /// Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms).
-pub fn xa_air_parse_simple_operand(form: Val) -> Val {
+// local
+fn xa_air_parse_simple_operand(form: Val) -> Val {
     if form.is_none() {
         xa_air_ok(vec![sym("imm-nil")])
     } else if (form == true) {
@@ -419,7 +429,8 @@ pub fn xa_air_parse_simple_operand(form: Val) -> Val {
 }
 
 /// Tail-recursively parses the argument operands passed to a block target reference.
-pub fn xa_air_parse_blk_ref_args(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_blk_ref_args(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -433,7 +444,8 @@ pub fn xa_air_parse_blk_ref_args(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses a block jump target as either a bare label or (label arg...) carrying block arguments.
-pub fn xa_air_parse_blk_ref(form: Val) -> Val {
+// local
+fn xa_air_parse_blk_ref(form: Val) -> Val {
     if (symbolp(form) || stringp(form)) {
         let bn = xa_air_ident_str(form);
         if bn.is_none() {
@@ -459,7 +471,8 @@ pub fn xa_air_parse_blk_ref(form: Val) -> Val {
 }
 
 /// Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
-pub fn xa_air_parse_operand(form: Val) -> Val {
+// local
+fn xa_air_parse_operand(form: Val) -> Val {
     if (pairp(form) &&
         al_truthy(&(xa_air_proper_list_p(form))) &&
         (xa_list_len(form) >= 2) &&
@@ -471,7 +484,8 @@ pub fn xa_air_parse_operand(form: Val) -> Val {
 }
 
 /// Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr).
-pub fn xa_air_clause_head_p(x: Val) -> Val {
+// local
+fn xa_air_clause_head_p(x: Val) -> Val {
     if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x)))) {
         let hd = xa_air_ident_str(head(x));
         if (hd == "facts") {
@@ -505,7 +519,8 @@ pub fn xa_air_clause_head_p(x: Val) -> Val {
 }
 
 /// Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
-pub fn xa_air_reserved_clause_p(hd: Val) -> bool {
+// local
+fn xa_air_reserved_clause_p(hd: Val) -> bool {
     (
         (hd == "wproof") ||
         (
@@ -527,7 +542,8 @@ pub fn xa_air_reserved_clause_p(hd: Val) -> bool {
 /// Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
 /// `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
 /// `xa-air-v-has-tag-p` matches both shapes.
-pub fn xa_air_reserved_fn_attr_p(x: Val) -> bool {
+// local
+fn xa_air_reserved_fn_attr_p(x: Val) -> bool {
     let k = (if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x)))) { xa_air_ident_str(head(x)) } else { (if (symbolp(x) || stringp(x)) { xa_air_ident_str(x) } else { None }) });
     (
         (k == "h-final") ||
@@ -548,7 +564,8 @@ pub fn xa_air_reserved_fn_attr_p(x: Val) -> bool {
 }
 
 /// Rejects (attr k v) keys that have dedicated first-class clause syntax.
-pub fn xa_air_reserved_attr_key_p(k: Val) -> Val {
+// local
+fn xa_air_reserved_attr_key_p(k: Val) -> Val {
     if (k == "ord") {
         true
     } else {
@@ -584,7 +601,8 @@ pub fn xa_air_attr_has_key_p(attrs: Val, k: Val) -> Val {
 }
 
 /// Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses.
-pub fn xa_air_split_tail_clauses_loop(rev_xs: Val, clauses: Val) -> Val {
+// local
+fn xa_air_split_tail_clauses_loop(rev_xs: Val, clauses: Val) -> Val {
     if (pairp(rev_xs) && al_truthy(&(xa_air_clause_head_p(head(rev_xs))))) {
         xa_air_split_tail_clauses_loop(tail(rev_xs), cons(head(rev_xs), clauses))
     } else {
@@ -674,7 +692,8 @@ pub fn xa_air_parse_clauses_loop(xs: Val, facts: Val, src: Val, attrs: Val) -> V
 }
 
 /// Tail-recursively parses a homogeneous list of general AIR operands.
-pub fn xa_air_parse_op_list_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_op_list_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -729,7 +748,8 @@ pub fn xa_air_op_takes_type0_p(op: Val) -> Val {
 }
 
 /// Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
-pub fn xa_air_op_takes_sym0_p(op: Val) -> Val {
+// local
+fn xa_air_op_takes_sym0_p(op: Val) -> Val {
     (
         (op == "call") ||
         (
@@ -761,12 +781,14 @@ pub fn xa_air_op_takes_sym0_p(op: Val) -> Val {
 }
 
 /// Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
-pub fn xa_air_op_takes_kind0_p(op: Val) -> Val {
+// local
+fn xa_air_op_takes_kind0_p(op: Val) -> Val {
     ((op == "h.is") || (op == "h.check"))
 }
 
 /// Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
-pub fn xa_air_type_form_p(x: Val) -> Val {
+// local
+fn xa_air_type_form_p(x: Val) -> Val {
     al_or(
         if pairp(x) {
             if al_truthy(&(xa_air_proper_list_p(x))) {
@@ -782,7 +804,8 @@ pub fn xa_air_type_form_p(x: Val) -> Val {
 }
 
 /// Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
-pub fn xa_air_parse_type_arg0(a0: Val) -> Val {
+// local
+fn xa_air_parse_type_arg0(a0: Val) -> Val {
     if (pairp(a0) && al_truthy(&(xa_air_proper_list_p(a0))) && (xa_air_ident_str(head(a0)) == "type")) {
         xa_air_parse_simple_operand(a0)
     } else {
@@ -796,7 +819,8 @@ pub fn xa_air_parse_type_arg0(a0: Val) -> Val {
 }
 
 /// Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
-pub fn xa_air_parse_sym_arg0(a0: Val) -> Val {
+// local
+fn xa_air_parse_sym_arg0(a0: Val) -> Val {
     if (symbolp(a0) && (!(a0 == true))) {
         let s = symbol_to_string(a0);
         if (s.len() > 0) {
@@ -816,7 +840,8 @@ pub fn xa_air_parse_sym_arg0(a0: Val) -> Val {
 }
 
 /// Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
-pub fn xa_air_guard_kind_p(k: Val) -> Val {
+// local
+fn xa_air_guard_kind_p(k: Val) -> Val {
     (
         stringp(k) &&
         (
@@ -830,7 +855,8 @@ pub fn xa_air_guard_kind_p(k: Val) -> Val {
 }
 
 /// Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
-pub fn xa_air_parse_kind_arg0(a0: Val) -> Val {
+// local
+fn xa_air_parse_kind_arg0(a0: Val) -> Val {
     if (pairp(a0) && al_truthy(&(xa_air_proper_list_p(a0))) && (xa_air_ident_str(head(a0)) == "kind")) {
         xa_air_parse_simple_operand(a0)
     } else {
@@ -844,7 +870,8 @@ pub fn xa_air_parse_kind_arg0(a0: Val) -> Val {
 }
 
 /// Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
-pub fn xa_air_parse_fact_arg(a1: Val) -> Val {
+// local
+fn xa_air_parse_fact_arg(a1: Val) -> Val {
     if (pairp(a1) && al_truthy(&(xa_air_proper_list_p(a1))) && (xa_air_ident_str(head(a1)) == "fact")) {
         xa_air_parse_simple_operand(a1)
     } else {
@@ -858,7 +885,8 @@ pub fn xa_air_parse_fact_arg(a1: Val) -> Val {
 }
 
 /// Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
-pub fn xa_air_parse_sw_key(k: Val) -> Val {
+// local
+fn xa_air_parse_sw_key(k: Val) -> Val {
     if numberp(k) {
         xa_air_ok(k)
     } else if symbolp(k) {
@@ -896,7 +924,8 @@ pub fn xa_air_parse_sw_key(k: Val) -> Val {
 }
 
 /// Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
-pub fn xa_air_parse_sw_arm(arm: Val) -> Val {
+// local
+fn xa_air_parse_sw_arm(arm: Val) -> Val {
     if (!(pairp(arm) && al_truthy(&(xa_air_proper_list_p(arm))) && (xa_list_len(arm) == 2))) {
         xa_air_err("air-parse: malformed switch arm")
     } else {
@@ -915,7 +944,8 @@ pub fn xa_air_parse_sw_arm(arm: Val) -> Val {
 }
 
 /// Tail-recursively parses a list of switch arms into sw-arm records.
-pub fn xa_air_parse_sw_arms_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_sw_arms_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -929,7 +959,8 @@ pub fn xa_air_parse_sw_arms_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
-pub fn xa_air_grouped_sw_arm_elem_p(a: Val) -> Val {
+// local
+fn xa_air_grouped_sw_arm_elem_p(a: Val) -> Val {
     if pairp(a) {
         (if al_truthy(&(xa_air_proper_list_p(a))) { (xa_list_len(a) == 2) } else { None })
     } else {
@@ -938,7 +969,8 @@ pub fn xa_air_grouped_sw_arm_elem_p(a: Val) -> Val {
 }
 
 /// Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
-pub fn xa_air_all_sw_arms_p(xs: Val) -> Val {
+// local
+fn xa_air_all_sw_arms_p(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else if al_truthy(&(xa_air_grouped_sw_arm_elem_p(head(xs)))) {
@@ -949,7 +981,8 @@ pub fn xa_air_all_sw_arms_p(xs: Val) -> Val {
 }
 
 /// Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands.
-pub fn xa_air_grouped_sw_arms_p(r1: Val) -> Val {
+// local
+fn xa_air_grouped_sw_arms_p(r1: Val) -> Val {
     if r1.is_none() {
         true
     } else if (pairp(r1) && al_truthy(&(xa_air_proper_list_p(r1))) && al_truthy(&(xa_air_all_sw_arms_p(r1)))) {
@@ -962,7 +995,8 @@ pub fn xa_air_grouped_sw_arms_p(r1: Val) -> Val {
 }
 
 /// Recognizes a (default target) clause in switch and h.case forms.
-pub fn xa_air_default_clause_p(x: Val) -> Val {
+// local
+fn xa_air_default_clause_p(x: Val) -> Val {
     if pairp(x) {
         if al_truthy(&(xa_air_proper_list_p(x))) {
             ((xa_list_len(x) == 2) && (xa_air_ident_str(head(x)) == "default"))
@@ -975,7 +1009,8 @@ pub fn xa_air_default_clause_p(x: Val) -> Val {
 }
 
 /// Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
-pub fn xa_air_operand_tag_hd_p(hd: Val) -> Val {
+// local
+fn xa_air_operand_tag_hd_p(hd: Val) -> Val {
     (
         (hd == "i") ||
         (
@@ -992,7 +1027,8 @@ pub fn xa_air_operand_tag_hd_p(hd: Val) -> Val {
 }
 
 /// Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
-pub fn xa_air_parse_hcase_flat_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_hcase_flat_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -1034,7 +1070,8 @@ pub fn xa_air_parse_hcase_flat_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses h.case arms and optional default target in either grouped or flat textual syntax.
-pub fn xa_air_parse_hcase_tail(rest: Val) -> Val {
+// local
+fn xa_air_parse_hcase_tail(rest: Val) -> Val {
     if rest.is_none() {
         xa_air_ok(None)
     } else {
@@ -1065,7 +1102,8 @@ pub fn xa_air_parse_hcase_tail(rest: Val) -> Val {
 }
 
 /// Parses a leading type argument followed by standard operands for typed memory and cast ops.
-pub fn xa_air_parse_typed0_and_rest(a0: Val, rest: Val) -> Val {
+// local
+fn xa_air_parse_typed0_and_rest(a0: Val, rest: Val) -> Val {
     let r0 = xa_air_parse_type_arg0(a0);
     if al_truthy(&(xa_air_err_p(r0))) {
         r0
@@ -1080,7 +1118,8 @@ pub fn xa_air_parse_typed0_and_rest(a0: Val, rest: Val) -> Val {
 }
 
 /// Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics.
-pub fn xa_air_parse_sym0_and_rest(a0: Val, rest: Val) -> Val {
+// local
+fn xa_air_parse_sym0_and_rest(a0: Val, rest: Val) -> Val {
     let r0 = xa_air_parse_sym_arg0(a0);
     if al_truthy(&(xa_air_err_p(r0))) {
         r0
@@ -1095,7 +1134,8 @@ pub fn xa_air_parse_sym0_and_rest(a0: Val, rest: Val) -> Val {
 }
 
 /// Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
-pub fn xa_air_parse_tc_args(op: Val, a0: Val, rest: Val, n: Val) -> Val {
+// local
+fn xa_air_parse_tc_args(op: Val, a0: Val, rest: Val, n: Val) -> Val {
     if (((op == "l.tc.load") && ((n == 2) || (n == 3))) ||
         ((op == "l.tc.store") && ((n == 3) || (n == 4)))) {
         if al_truthy(&(xa_air_type_form_p(a0))) {
@@ -1120,7 +1160,8 @@ pub fn xa_air_parse_tc_args(op: Val, a0: Val, rest: Val, n: Val) -> Val {
 }
 
 /// Identifies conversion and broadcast ops that accept an optional leading target-type argument.
-pub fn xa_air_parse_opt_width_op_p(op: Val) -> Val {
+// local
+fn xa_air_parse_opt_width_op_p(op: Val) -> Val {
     (
         (op == "l.zext") ||
         (
@@ -1143,7 +1184,8 @@ pub fn xa_air_parse_opt_width_op_p(op: Val) -> Val {
 }
 
 /// Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
-pub fn xa_air_parse_op_args(op: Val, raw_args: Val) -> Val {
+// local
+fn xa_air_parse_op_args(op: Val, raw_args: Val) -> Val {
     if raw_args.is_none() {
         xa_air_ok(None)
     } else {
@@ -1259,7 +1301,8 @@ pub fn xa_air_parse_op_args(op: Val, raw_args: Val) -> Val {
 }
 
 /// Parses a single SSA destination as either a bare name (defaulting to val) or (name type).
-pub fn xa_air_parse_dst_spec(spec: Val) -> Val {
+// local
+fn xa_air_parse_dst_spec(spec: Val) -> Val {
     if symbolp(spec) {
         let nm = xa_air_val_ident_str(spec);
         if nm.is_none() {
@@ -1292,7 +1335,8 @@ pub fn xa_air_parse_dst_spec(spec: Val) -> Val {
 }
 
 /// Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
-pub fn xa_air_parse_dsts_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_dsts_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -1306,7 +1350,8 @@ pub fn xa_air_parse_dsts_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
-pub fn xa_air_single_typed_dst_p(dst_form: Val) -> Val {
+// local
+fn xa_air_single_typed_dst_p(dst_form: Val) -> Val {
     if (pairp(dst_form) &&
         al_truthy(&(xa_air_proper_list_p(dst_form))) &&
         (xa_list_len(dst_form) == 2)) {
@@ -1319,7 +1364,8 @@ pub fn xa_air_single_typed_dst_p(dst_form: Val) -> Val {
 }
 
 /// Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings.
-pub fn xa_air_parse_dsts(dst_form: Val) -> Val {
+// local
+fn xa_air_parse_dsts(dst_form: Val) -> Val {
     if dst_form.is_none() {
         xa_air_ok(None)
     } else if symbolp(dst_form) {
@@ -1340,7 +1386,8 @@ pub fn xa_air_parse_dsts(dst_form: Val) -> Val {
 }
 
 /// Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses.
-pub fn xa_air_parse_inst(form: Val) -> Val {
+// local
+fn xa_air_parse_inst(form: Val) -> Val {
     if (!(pairp(form) && al_truthy(&(xa_air_proper_list_p(form))))) {
         xa_air_err("air-parse: malformed instruction")
     } else {
@@ -1399,7 +1446,8 @@ pub fn xa_air_parse_inst(form: Val) -> Val {
 }
 
 /// Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...).
-pub fn xa_air_parse_jump_term(raw_args: Val) -> Val {
+// local
+fn xa_air_parse_jump_term(raw_args: Val) -> Val {
     if raw_args.is_none() {
         xa_air_err("air-parse: jump requires target block")
     } else if ((xa_list_len(raw_args) == 1) && pairp(head(raw_args))) {
@@ -1425,7 +1473,8 @@ pub fn xa_air_parse_jump_term(raw_args: Val) -> Val {
 }
 
 /// Parses a conditional br terminator's condition operand and true/false block references.
-pub fn xa_air_parse_br_term(raw_args: Val) -> Val {
+// local
+fn xa_air_parse_br_term(raw_args: Val) -> Val {
     if (!(xa_list_len(raw_args) == 3)) {
         xa_air_err("air-parse: br requires cond and 2 branch targets")
     } else {
@@ -1445,7 +1494,8 @@ pub fn xa_air_parse_br_term(raw_args: Val) -> Val {
 }
 
 /// Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
-pub fn xa_air_split_switch_flat(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_split_switch_flat(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_err("air-parse: switch missing (default ...) clause")
     } else if al_truthy(&(xa_air_default_clause_p(head(xs)))) {
@@ -1456,7 +1506,8 @@ pub fn xa_air_split_switch_flat(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
-pub fn xa_air_parse_switch_term(raw_args: Val) -> Val {
+// local
+fn xa_air_parse_switch_term(raw_args: Val) -> Val {
     if (xa_list_len(raw_args) < 2) {
         xa_air_err("air-parse: switch requires value, arms, and default")
     } else {
@@ -1506,7 +1557,8 @@ pub fn xa_air_parse_switch_term(raw_args: Val) -> Val {
 }
 
 /// Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
-pub fn xa_air_finish_term(op: Val, args: Val, ci: Val) -> Val {
+// local
+fn xa_air_finish_term(op: Val, args: Val, ci: Val) -> Val {
     if (!((nth(0, ci)).is_none())) {
         xa_air_err("air-parse: terminators cannot have (facts ...) clause")
     } else {
@@ -1515,7 +1567,8 @@ pub fn xa_air_finish_term(op: Val, args: Val, ci: Val) -> Val {
 }
 
 /// Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret).
-pub fn xa_air_parse_term(form: Val) -> Val {
+// local
+fn xa_air_parse_term(form: Val) -> Val {
     if (!(pairp(form) && al_truthy(&(xa_air_proper_list_p(form))))) {
         xa_air_err("air-parse: malformed terminator")
     } else {
@@ -1585,13 +1638,15 @@ pub fn xa_air_parse_term(form: Val) -> Val {
 }
 
 /// Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
-pub fn xa_air_term_op_p(op: Val) -> Val {
+// local
+fn xa_air_term_op_p(op: Val) -> Val {
     let info = xa_air_op_info_term(op);
     (!info.is_none())
 }
 
 /// Tail-recursively parses a list of non-empty symbol or string attribute tags.
-pub fn xa_air_parse_str_attrs_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_str_attrs_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_ok(reverse(acc))
     } else {
@@ -1605,7 +1660,8 @@ pub fn xa_air_parse_str_attrs_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses a block's body forms into sequential instructions and requires the final form to be a terminator.
-pub fn xa_air_parse_blk_insts_loop(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_parse_blk_insts_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_air_err("air-parse: block missing terminator")
     } else if tail(xs).is_none() {
@@ -1638,7 +1694,8 @@ pub fn xa_air_parse_blk_insts_loop(xs: Val, acc: Val) -> Val {
 }
 
 /// Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record.
-pub fn xa_air_parse_block(form: Val, blk_id: Val) -> Val {
+// local
+fn xa_air_parse_block(form: Val, blk_id: Val) -> Val {
     if (!(pairp(form) && al_truthy(&(xa_air_proper_list_p(form))) && (xa_list_len(form) >= 4))) {
         xa_air_err("air-parse: malformed block form")
     } else {
@@ -1694,7 +1751,8 @@ pub fn xa_air_parse_block(form: Val, blk_id: Val) -> Val {
 }
 
 /// Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
-pub fn xa_air_reg_params_valtbl(params: Val, blk_id: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
+// local
+fn xa_air_reg_params_valtbl(params: Val, blk_id: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
     if params.is_none() {
         xa_air_ok(vec![valtbl, valord_rev, vid])
     } else {
@@ -1711,7 +1769,8 @@ pub fn xa_air_reg_params_valtbl(params: Val, blk_id: Val, valtbl: Val, valord_re
 }
 
 /// Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
-pub fn xa_air_reg_dsts_valtbl(dsts: Val, op: Val, facts: Val, blk_id: Val, idx: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
+// local
+fn xa_air_reg_dsts_valtbl(dsts: Val, op: Val, facts: Val, blk_id: Val, idx: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
     if dsts.is_none() {
         xa_air_ok(vec![valtbl, valord_rev, vid])
     } else {
@@ -1727,7 +1786,8 @@ pub fn xa_air_reg_dsts_valtbl(dsts: Val, op: Val, facts: Val, blk_id: Val, idx: 
 }
 
 /// Walks all instructions in a block to populate the function's SSA value table and definition order.
-pub fn xa_air_reg_insts_valtbl(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
+// local
+fn xa_air_reg_insts_valtbl(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: Val, valord_rev: Val, vid: Val) -> Val {
     if (i >= n) {
         xa_air_ok(vec![valtbl, valord_rev, vid])
     } else {
@@ -1746,7 +1806,8 @@ pub fn xa_air_reg_insts_valtbl(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: 
 }
 
 /// Parses all blocks in a function while building its value table, definition order, and block-name index.
-pub fn xa_air_parse_blocks_loop(bforms: Val, blk_id: Val, blk_acc: Val, valtbl: Val, valord_rev: Val, vid: Val, blkidx: Val) -> Val {
+// local
+fn xa_air_parse_blocks_loop(bforms: Val, blk_id: Val, blk_acc: Val, valtbl: Val, valord_rev: Val, vid: Val, blkidx: Val) -> Val {
     if bforms.is_none() {
         xa_air_ok(vec![reverse(blk_acc), valtbl, reverse(valord_rev), blkidx])
     } else {
@@ -1780,12 +1841,14 @@ pub fn xa_air_parse_blocks_loop(bforms: Val, blk_id: Val, blk_acc: Val, valtbl: 
 }
 
 /// Validates that an (entry ...) function attribute lists at least one valid exported alias.
-pub fn xa_air_entry_attr_valid_p(xs: Val) -> Val {
+// local
+fn xa_air_entry_attr_valid_p(xs: Val) -> Val {
     (if pairp(xs) { xa_air_entry_aliases_ok_p(xs) } else { None })
 }
 
 /// Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol.
-pub fn xa_air_entry_aliases_ok_p(xs: Val) -> Val {
+// local
+fn xa_air_entry_aliases_ok_p(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else {
@@ -1940,12 +2003,14 @@ pub fn xa_air_parse_func(form: Val) -> Val {
 }
 
 /// Tests whether a value is a non-float integer in the unsigned byte range 0..255.
-pub fn xa_air_v_byte_int_p(x: Val) -> Val {
+// local
+fn xa_air_v_byte_int_p(x: Val) -> Val {
     (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= 255))))
 }
 
 /// Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
-pub fn xa_air_v_byte_list_ok_p(xs: Val) -> Val {
+// local
+fn xa_air_v_byte_list_ok_p(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else if pairp(xs) {
@@ -1960,7 +2025,8 @@ pub fn xa_air_v_byte_list_ok_p(xs: Val) -> Val {
 }
 
 /// Tail-recursively verifies that every element of a vector is an unsigned byte (0..255).
-pub fn xa_air_v_byte_vec_ok_loop(v: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_air_v_byte_vec_ok_loop(v: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         true
     } else if al_truthy(&(xa_air_v_byte_int_p(al_vec_ref(v, i)))) {
@@ -1971,7 +2037,8 @@ pub fn xa_air_v_byte_vec_ok_loop(v: Val, i: Val, n: Val) -> Val {
 }
 
 /// Tests whether a value is a vector of valid unsigned bytes (0..255).
-pub fn xa_air_v_byte_vec_ok_p(v: Val) -> Val {
+// local
+fn xa_air_v_byte_vec_ok_p(v: Val) -> Val {
     (if vecp(v) { xa_air_v_byte_vec_ok_loop(v, 0, v.len()) } else { None })
 }
 
@@ -2024,7 +2091,8 @@ pub fn xa_air_parse_data(form: Val) -> Val {
 }
 
 /// Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
-pub fn xa_air_parse_mod_items(items: Val, data_acc: Val, fn_acc: Val, attr_acc: Val) -> Val {
+// local
+fn xa_air_parse_mod_items(items: Val, data_acc: Val, fn_acc: Val, attr_acc: Val) -> Val {
     if items.is_none() {
         xa_air_ok(vec![reverse(data_acc), reverse(fn_acc), reverse(attr_acc)])
     } else {
@@ -2114,7 +2182,8 @@ pub fn xa_air_fmt_type(ty: Val) -> String {
 }
 
 /// Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
-pub fn xa_air_fmt_fact(f: Val) -> String {
+// local
+fn xa_air_fmt_fact(f: Val) -> String {
     if stringp(f) {
         xa_air_sym_repr(f)
     } else if pairp(f) {
@@ -2142,12 +2211,14 @@ pub fn xa_air_fmt_fact(f: Val) -> String {
 }
 
 /// Tail-recursively formats a list of refinement facts into printable strings.
-pub fn xa_air_fmt_facts_loop(fs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
+// local
+fn xa_air_fmt_facts_loop(fs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
     xa_air_map_list_loop(xa_air_fmt_fact, fs, acc)
 }
 
 /// Formats a function or block parameter as (name type) or (name type (facts...)).
-pub fn xa_air_fmt_param(p: Vec<Val>) -> String {
+// local
+fn xa_air_fmt_param(p: Vec<Val>) -> String {
     let nm = xa_air_sym_repr(nth(0, p));
     let ty = xa_air_fmt_type(nth(1, p));
     let fs = nth(2, p);
@@ -2159,7 +2230,8 @@ pub fn xa_air_fmt_param(p: Vec<Val>) -> String {
 }
 
 /// Formats a parameter list as a parenthesized, space-separated sequence.
-pub fn xa_air_fmt_params_loop(ps: Vec<Val>, acc: XaAirStrList) -> String {
+// local
+fn xa_air_fmt_params_loop(ps: Vec<Val>, acc: XaAirStrList) -> String {
     if ps.is_none() {
         xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
     } else {
@@ -2168,7 +2240,8 @@ pub fn xa_air_fmt_params_loop(ps: Vec<Val>, acc: XaAirStrList) -> String {
 }
 
 /// Formats a function's return type list as a parenthesized, space-separated sequence.
-pub fn xa_air_fmt_rets_loop(rs: Vec<Val>, acc: XaAirStrList) -> String {
+// local
+fn xa_air_fmt_rets_loop(rs: Vec<Val>, acc: XaAirStrList) -> String {
     if rs.is_none() {
         xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
     } else {
@@ -2177,7 +2250,8 @@ pub fn xa_air_fmt_rets_loop(rs: Vec<Val>, acc: XaAirStrList) -> String {
 }
 
 /// Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
-pub fn xa_air_fmt_imm_f(s: String) -> String {
+// local
+fn xa_air_fmt_imm_f(s: String) -> String {
     if (al_truthy(&(xa_air_hex_imm_p(s))) || al_truthy(&(xa_std_fl_lit_p(s)))) {
         xa_cat3("(f ", s, ")")
     } else {
@@ -2186,7 +2260,8 @@ pub fn xa_air_fmt_imm_f(s: String) -> String {
 }
 
 /// Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
-pub fn xa_air_fmt_simple_operand(opnd: Val) -> String {
+// local
+fn xa_air_fmt_simple_operand(opnd: Val) -> String {
     if (!pairp(opnd)) {
         xa_std_format_sexp(opnd)
     } else {
@@ -2222,12 +2297,14 @@ pub fn xa_air_fmt_simple_operand(opnd: Val) -> String {
 }
 
 /// Tail-recursively formats a list of simple operands into canonical text fragments.
-pub fn xa_air_fmt_simple_op_list_loop(xs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
+// local
+fn xa_air_fmt_simple_op_list_loop(xs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
     xa_air_map_list_loop(xa_air_fmt_simple_operand, xs, acc)
 }
 
 /// Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
-pub fn xa_air_fmt_blk_ref_list(br1: Vec<Val>) -> String {
+// local
+fn xa_air_fmt_blk_ref_list(br1: Vec<Val>) -> String {
     let bn = xa_air_sym_repr(nth(1, br1));
     let args = nth(2, br1);
     if args.is_none() {
@@ -2238,7 +2315,8 @@ pub fn xa_air_fmt_blk_ref_list(br1: Vec<Val>) -> String {
 }
 
 /// Renders a br target as bare label when nullary or (label args...) when passing block arguments.
-pub fn xa_air_fmt_blk_ref_br(br1: Vec<Val>) -> String {
+// local
+fn xa_air_fmt_blk_ref_br(br1: Vec<Val>) -> String {
     let bn = xa_air_sym_repr(nth(1, br1));
     let args = nth(2, br1);
     if args.is_none() {
@@ -2249,7 +2327,8 @@ pub fn xa_air_fmt_blk_ref_br(br1: Vec<Val>) -> String {
 }
 
 /// Renders a switch arm key as a decimal integer or canonical AIR symbol.
-pub fn xa_air_fmt_sw_key(k: Val) -> String {
+// local
+fn xa_air_fmt_sw_key(k: Val) -> String {
     if numberp(k) {
         number_to_string(k)
     } else {
@@ -2258,14 +2337,16 @@ pub fn xa_air_fmt_sw_key(k: Val) -> String {
 }
 
 /// Renders a (sw-arm key blk-ref) entry as (key (label args...)).
-pub fn xa_air_fmt_sw_arm(arm: Vec<Val>) -> String {
+// local
+fn xa_air_fmt_sw_arm(arm: Vec<Val>) -> String {
     let k = xa_air_fmt_sw_key(nth(1, arm));
     let br1 = xa_air_fmt_blk_ref_list(nth(2, arm));
     xa_cat5("(", k, " ", br1, ")")
 }
 
 /// Renders any instruction operand, including (blk label args...) references and sw-arm entries.
-pub fn xa_air_fmt_operand(opnd: Val) -> String {
+// local
+fn xa_air_fmt_operand(opnd: Val) -> String {
     if (!pairp(opnd)) {
         xa_std_format_sexp(opnd)
     } else {
@@ -2291,12 +2372,14 @@ pub fn xa_air_fmt_operand(opnd: Val) -> String {
 }
 
 /// Tail-recursively formats a list of general AIR operands into canonical strings.
-pub fn xa_air_fmt_op_list_loop(xs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
+// local
+fn xa_air_fmt_op_list_loop(xs: Vec<Val>, acc: XaAirStrList) -> XaAirStrList {
     xa_air_map_list_loop(xa_air_fmt_operand, xs, acc)
 }
 
 /// Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
-pub fn xa_air_fmt_attr(kv: Val) -> Val {
+// local
+fn xa_air_fmt_attr(kv: Val) -> Val {
     if (!(pairp(kv) && pairp(tail(kv)))) {
         xa_cat3("(attr unknown ", xa_std_format_sexp(kv), ")")
     } else {
@@ -2338,7 +2421,8 @@ pub fn xa_air_fmt_attr(kv: Val) -> Val {
 }
 
 /// Tail-recursively formats an instruction or terminator attribute list into trailing clause strings.
-pub fn xa_air_fmt_attrs_clauses(attrs: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_attrs_clauses(attrs: Val, acc: Val) -> Val {
     if attrs.is_none() {
         reverse(acc)
     } else {
@@ -2347,7 +2431,8 @@ pub fn xa_air_fmt_attrs_clauses(attrs: Val, acc: Val) -> Val {
 }
 
 /// Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
-pub fn xa_air_fmt_src_pos(src: Val) -> Val {
+// local
+fn xa_air_fmt_src_pos(src: Val) -> Val {
     if numberp(src) {
         src
     } else if (vecp(src) && (src.len() >= 2) && al_eq(src[0], sym("inl"))) {
@@ -2358,7 +2443,8 @@ pub fn xa_air_fmt_src_pos(src: Val) -> Val {
 }
 
 /// Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
-pub fn xa_air_fmt_tail_clauses(facts: Val, src: Val, attrs: Val) -> Val {
+// local
+fn xa_air_fmt_tail_clauses(facts: Val, src: Val, attrs: Val) -> Val {
     let c1 = if facts.is_none() {
         None
     } else {
@@ -2375,12 +2461,14 @@ pub fn xa_air_fmt_tail_clauses(facts: Val, src: Val, attrs: Val) -> Val {
 }
 
 /// Formats a single SSA destination binding as (name type).
-pub fn xa_air_fmt_dst(d: Val) -> Val {
+// local
+fn xa_air_fmt_dst(d: Val) -> Val {
     xa_cat5("(", xa_air_sym_repr(nth(0, d)), " ", xa_air_fmt_type(nth(1, d)), ")")
 }
 
 /// Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...).
-pub fn xa_air_fmt_dsts_loop(ds: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_dsts_loop(ds: Val, acc: Val) -> Val {
     if ds.is_none() {
         xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
     } else {
@@ -2389,7 +2477,8 @@ pub fn xa_air_fmt_dsts_loop(ds: Val, acc: Val) -> Val {
 }
 
 /// Formats an instruction's destination list, omitting outer parens for single-result bindings.
-pub fn xa_air_fmt_dsts(ds: Val) -> Val {
+// local
+fn xa_air_fmt_dsts(ds: Val) -> Val {
     if tail(ds).is_none() {
         xa_air_fmt_dst(head(ds))
     } else {
@@ -2398,7 +2487,8 @@ pub fn xa_air_fmt_dsts(ds: Val) -> Val {
 }
 
 /// Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands.
-pub fn xa_air_split_hcase_args(xs: Val, arms_acc: Val, def_blk: Val, extra_acc: Val) -> Val {
+// local
+fn xa_air_split_hcase_args(xs: Val, arms_acc: Val, def_blk: Val, extra_acc: Val) -> Val {
     if xs.is_none() {
         vec![reverse(arms_acc), def_blk, reverse(extra_acc)]
     } else {
@@ -2414,7 +2504,8 @@ pub fn xa_air_split_hcase_args(xs: Val, arms_acc: Val, def_blk: Val, extra_acc: 
 }
 
 /// Formats h.case into its canonical grouped-arms and (default ...) token sequence.
-pub fn xa_air_fmt_hcase_parts(args: Val) -> Val {
+// local
+fn xa_air_fmt_hcase_parts(args: Val) -> Val {
     if args.is_none() {
         vec!["h.case"]
     } else {
@@ -2435,7 +2526,8 @@ pub fn xa_air_fmt_hcase_parts(args: Val) -> Val {
 }
 
 /// Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
-pub fn xa_air_fmt_call_str(op: Val, args: Val) -> Val {
+// local
+fn xa_air_fmt_call_str(op: Val, args: Val) -> Val {
     if (op == "h.case") {
         xa_cat3("(", xa_air_join_sp(xa_air_fmt_hcase_parts(args)), ")")
     } else {
@@ -2449,7 +2541,8 @@ pub fn xa_air_fmt_call_str(op: Val, args: Val) -> Val {
 }
 
 /// Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses.
-pub fn xa_air_fmt_inst(ins: Val) -> Val {
+// local
+fn xa_air_fmt_inst(ins: Val) -> Val {
     let dsts = xa_air_inst_dsts(ins);
     let op = xa_air_inst_op(ins);
     let args = xa_air_inst_args(ins);
@@ -2477,7 +2570,8 @@ pub fn xa_air_fmt_inst(ins: Val) -> Val {
 }
 
 /// Splits a switch terminator's argument tail into formatted arms and the final default block ref.
-pub fn xa_air_fmt_switch_arms(xs: Val, arms_acc: Val) -> Val {
+// local
+fn xa_air_fmt_switch_arms(xs: Val, arms_acc: Val) -> Val {
     if xs.is_none() {
         cons(reverse(arms_acc), None)
     } else if tail(xs).is_none() {
@@ -2488,7 +2582,8 @@ pub fn xa_air_fmt_switch_arms(xs: Val, arms_acc: Val) -> Val {
 }
 
 /// Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators.
-pub fn xa_air_fmt_term(tm: Val) -> Val {
+// local
+fn xa_air_fmt_term(tm: Val) -> Val {
     let op = xa_air_term_op(tm);
     let args = xa_air_term_args(tm);
     let src = xa_air_term_src(tm);
@@ -2515,7 +2610,8 @@ pub fn xa_air_fmt_term(tm: Val) -> Val {
 }
 
 /// Tail-recursively formats a list of attribute symbol names using canonical escaping.
-pub fn xa_air_fmt_sym_list(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_sym_list(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -2524,7 +2620,8 @@ pub fn xa_air_fmt_sym_list(xs: Val, acc: Val) -> Val {
 }
 
 /// Appends all formatted instructions of a basic block onto a reversed string accumulator.
-pub fn xa_air_fmt_blk_insts(insts: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_blk_insts(insts: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -2533,7 +2630,8 @@ pub fn xa_air_fmt_blk_insts(insts: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator.
-pub fn xa_air_fmt_block(blk: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_block(blk: Val, acc: Val) -> Val {
     let bname = xa_air_sym_repr(xa_air_blk_name(blk));
     let pstr = xa_air_fmt_params_loop(xa_air_blk_params(blk), None);
     let attrs = xa_air_blk_attrs(blk);
@@ -2554,7 +2652,8 @@ pub fn xa_air_fmt_block(blk: Val, acc: Val) -> Val {
 }
 
 /// Appends all formatted basic blocks of a function onto a reversed string accumulator.
-pub fn xa_air_fmt_fn_blocks(blocks: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_fn_blocks(blocks: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -2563,7 +2662,8 @@ pub fn xa_air_fmt_fn_blocks(blocks: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
-pub fn xa_air_fmt_fn_extra_attrs(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_fn_extra_attrs(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -2580,7 +2680,8 @@ pub fn xa_air_fmt_fn_extra_attrs(xs: Val, acc: Val) -> Val {
 }
 
 /// Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
-pub fn xa_air_fmt_fn_attrs(fn_: Val) -> Val {
+// local
+fn xa_air_fmt_fn_attrs(fn_: Val) -> Val {
     let effs = xa_air_fn_effects(fn_);
     let caps = xa_air_fn_caps(fn_);
     let extra = xa_air_fn_attrs(fn_);
@@ -2599,7 +2700,8 @@ pub fn xa_air_fmt_fn_attrs(fn_: Val) -> Val {
 }
 
 /// Appends a complete formatted (func ...) definition onto a reversed string accumulator.
-pub fn xa_air_fmt_fn_into(fn_: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_fn_into(fn_: Val, acc: Val) -> Val {
     let fname = xa_air_sym_repr(xa_air_fn_name(fn_));
     let pstr = xa_air_fmt_params_loop(xa_air_fn_params(fn_), None);
     let rstr = xa_air_fmt_rets_loop(xa_air_fn_rets(fn_), None);
@@ -2622,7 +2724,8 @@ pub fn xa_air_print_fn(fn_: Val) -> Val {
 }
 
 /// Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
-pub fn xa_air_fmt_mod_data(ds: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_mod_data(ds: Val, acc: Val) -> Val {
     if ds.is_none() {
         acc
     } else {
@@ -2639,7 +2742,8 @@ pub fn xa_air_fmt_mod_data(ds: Val, acc: Val) -> Val {
 }
 
 /// Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
-pub fn xa_air_fmt_mod_funcs(fns: Val, acc: Val) -> Val {
+// local
+fn xa_air_fmt_mod_funcs(fns: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
@@ -2682,7 +2786,8 @@ pub fn xa_air_wproof_fact_errs(fn_: Val, fname: Val, acc: Val) -> Val {
 }
 
 /// True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
-pub fn xa_air_wproof_h_ops_p(blocks: Val, b: Val) -> Val {
+// local
+fn xa_air_wproof_h_ops_p(blocks: Val, b: Val) -> Val {
     if (b >= blocks.len()) {
         None
     } else if al_truthy(&(xa_air_wproof_h_insts_p(xa_air_blk_insts(al_vec_ref(blocks, b)), 0))) {
@@ -2693,7 +2798,8 @@ pub fn xa_air_wproof_h_ops_p(blocks: Val, b: Val) -> Val {
 }
 
 /// Scan of instructions `i..` for xa-air-wproof-h-ops-p.
-pub fn xa_air_wproof_h_insts_p(insts: Val, i: Val) -> Val {
+// local
+fn xa_air_wproof_h_insts_p(insts: Val, i: Val) -> Val {
     if (i >= insts.len()) {
         None
     } else if al_truthy(&({
@@ -2711,7 +2817,8 @@ pub fn xa_air_wproof_h_insts_p(insts: Val, i: Val) -> Val {
 }
 
 /// Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
-pub fn xa_air_wproof_blk_errs(blocks: Val, b: Val, l_p: Val, fname: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_blk_errs(blocks: Val, b: Val, l_p: Val, fname: Val, acc: Val) -> Val {
     if (b >= blocks.len()) {
         acc
     } else {
@@ -2723,7 +2830,8 @@ pub fn xa_air_wproof_blk_errs(blocks: Val, b: Val, l_p: Val, fname: Val, acc: Va
 }
 
 /// Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
-pub fn xa_air_wproof_ps_errs(ps: Val, all: Val, ok_place: Val, l_p: Val, fname: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_ps_errs(ps: Val, all: Val, ok_place: Val, l_p: Val, fname: Val, acc: Val) -> Val {
     if ps.is_none() {
         acc
     } else {
@@ -2732,7 +2840,8 @@ pub fn xa_air_wproof_ps_errs(ps: Val, all: Val, ok_place: Val, l_p: Val, fname: 
 }
 
 /// Errors of the fact list `fs` of one parameter.
-pub fn xa_air_wproof_fs_errs(fs: Val, all: Val, ok_place: Val, l_p: Val, fname: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_fs_errs(fs: Val, all: Val, ok_place: Val, l_p: Val, fname: Val, acc: Val) -> Val {
     if fs.is_none() {
         acc
     } else {
@@ -2748,7 +2857,8 @@ pub fn xa_air_wproof_fs_errs(fs: Val, all: Val, ok_place: Val, l_p: Val, fname: 
 }
 
 /// True when every `(C P)` term of `ts` names a parameter of `ps`.
-pub fn xa_air_wproof_peers_in_p(ts: Val, ps: Val) -> Val {
+// local
+fn xa_air_wproof_peers_in_p(ts: Val, ps: Val) -> Val {
     if ts.is_none() {
         true
     } else if (pairp(head(ts)) &&
@@ -2760,7 +2870,8 @@ pub fn xa_air_wproof_peers_in_p(ts: Val, ps: Val) -> Val {
 }
 
 /// True when a parameter of `ps` is named `n`.
-pub fn xa_air_wproof_param_named_p(ps: Val, n: Val) -> Val {
+// local
+fn xa_air_wproof_param_named_p(ps: Val, n: Val) -> Val {
     if ps.is_none() {
         None
     } else if (xa_air_v_param_name(head(ps)) == n) {
@@ -2771,7 +2882,8 @@ pub fn xa_air_wproof_param_named_p(ps: Val, n: Val) -> Val {
 }
 
 /// Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
-pub fn xa_air_wproof_inst_errs(insts: Val, i: Val, fname: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_inst_errs(insts: Val, i: Val, fname: Val, acc: Val) -> Val {
     if (i >= insts.len()) {
         acc
     } else {
@@ -2790,12 +2902,14 @@ pub fn xa_air_wproof_inst_errs(insts: Val, i: Val, fname: Val, acc: Val) -> Val 
 }
 
 /// True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
-pub fn xa_air_wproof_nt_p(x: Val, k: Val) -> Val {
+// local
+fn xa_air_wproof_nt_p(x: Val, k: Val) -> Val {
     xa_air_wproof_nt_loop(vec![x], k)
 }
 
 /// Worklist loop of xa-air-wproof-nt-p.
-pub fn xa_air_wproof_nt_loop(stk: Val, k: Val) -> Val {
+// local
+fn xa_air_wproof_nt_loop(stk: Val, k: Val) -> Val {
     if (stk.is_none() || (k <= 0)) {
         None
     } else if pairp(head(stk)) {
@@ -2833,7 +2947,8 @@ pub fn xa_air_wproof_peer_drop(fn_: Val) -> Val {
 }
 
 /// True for a parameter fact the peer drop removes.
-pub fn xa_air_wproof_pd_fact_p(f: Val, vt: Val) -> Val {
+// local
+fn xa_air_wproof_pd_fact_p(f: Val, vt: Val) -> Val {
     if (!pairp(f)) {
         None
     } else {
@@ -2867,7 +2982,8 @@ pub fn xa_air_wproof_pd_fact_p(f: Val, vt: Val) -> Val {
 }
 
 /// True when a parameter of `ps` carries a fact the peer drop removes.
-pub fn xa_air_wproof_pd_ps_p(ps: Val, vt: Val) -> Val {
+// local
+fn xa_air_wproof_pd_ps_p(ps: Val, vt: Val) -> Val {
     if ps.is_none() {
         None
     } else if al_truthy(&(xa_air_wproof_pd_fs_p(xa_air_v_param_facts(head(ps)), vt))) {
@@ -2878,7 +2994,8 @@ pub fn xa_air_wproof_pd_ps_p(ps: Val, vt: Val) -> Val {
 }
 
 /// True when the fact list `fs` holds a fact the peer drop removes.
-pub fn xa_air_wproof_pd_fs_p(fs: Val, vt: Val) -> Val {
+// local
+fn xa_air_wproof_pd_fs_p(fs: Val, vt: Val) -> Val {
     if fs.is_none() {
         None
     } else if al_truthy(&(xa_air_wproof_pd_fact_p(head(fs), vt))) {
@@ -2889,7 +3006,8 @@ pub fn xa_air_wproof_pd_fs_p(fs: Val, vt: Val) -> Val {
 }
 
 /// True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
-pub fn xa_air_wproof_pd_blks_p(blocks: Val, b: Val, vt: Val) -> Val {
+// local
+fn xa_air_wproof_pd_blks_p(blocks: Val, b: Val, vt: Val) -> Val {
     if (b >= blocks.len()) {
         None
     } else if al_truthy(&(xa_air_wproof_pd_ps_p(xa_air_blk_params(al_vec_ref(blocks, b)), vt))) {
@@ -2900,7 +3018,8 @@ pub fn xa_air_wproof_pd_blks_p(blocks: Val, b: Val, vt: Val) -> Val {
 }
 
 /// Parameters `ps` with the dropped facts removed.
-pub fn xa_air_wproof_pd_ps(ps: Val, vt: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_pd_ps(ps: Val, vt: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -2911,7 +3030,8 @@ pub fn xa_air_wproof_pd_ps(ps: Val, vt: Val, acc: Val) -> Val {
 }
 
 /// Fact list `fs` without the dropped facts.
-pub fn xa_air_wproof_pd_fs(fs: Val, vt: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_pd_fs(fs: Val, vt: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_air_wproof_pd_fact_p(head(fs), vt))) {
@@ -2922,7 +3042,8 @@ pub fn xa_air_wproof_pd_fs(fs: Val, vt: Val, acc: Val) -> Val {
 }
 
 /// Blocks `b..` with the dropped parameter facts removed.
-pub fn xa_air_wproof_pd_blks(blocks: Val, b: Val, vt: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_pd_blks(blocks: Val, b: Val, vt: Val, acc: Val) -> Val {
     if (b >= blocks.len()) {
         reverse(acc)
     } else {
@@ -2947,7 +3068,8 @@ pub fn xa_air_wproof_pd_blks(blocks: Val, b: Val, vt: Val, acc: Val) -> Val {
 
 /// Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
 /// internal `(cert ...)` wrapper is never accepted from input.
-pub fn xa_air_wproof_parse_fact(hd: Val, form: Val) -> Val {
+// local
+fn xa_air_wproof_parse_fact(hd: Val, form: Val) -> Val {
     if (hd == "cert") {
         xa_air_err("air-parse: reserved (cert ...) fact")
     } else if (hd == "shape") {
@@ -2969,7 +3091,8 @@ pub fn xa_air_wproof_parse_fact(hd: Val, form: Val) -> Val {
 }
 
 /// `(C "P")` terms of a parsed `len-lin` form, or 'bad.
-pub fn xa_air_wproof_parse_terms(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_parse_terms(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else if (pairp(head(xs)) &&
@@ -2988,7 +3111,8 @@ pub fn xa_air_wproof_parse_terms(xs: Val, acc: Val) -> Val {
 }
 
 /// Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
-pub fn xa_air_wproof_fmt_fact(f: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_fact(f: Val) -> Val {
     if (head(f) == "cert") {
         concat("(cert ", concat(xa_air_wproof_fmt_claim(nth(1, f)), ")"))
     } else {
@@ -2997,7 +3121,8 @@ pub fn xa_air_wproof_fmt_fact(f: Val) -> Val {
 }
 
 /// Canonical text of a `len-lin` or `shape` claim.
-pub fn xa_air_wproof_fmt_claim(f: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_claim(f: Val) -> Val {
     if (!pairp(f)) {
         xa_std_format_sexp(f)
     } else if (head(f) == "shape") {
@@ -3008,7 +3133,8 @@ pub fn xa_air_wproof_fmt_claim(f: Val) -> Val {
 }
 
 /// ` (C P)` texts of named `len-lin` terms.
-pub fn xa_air_wproof_fmt_named(ts: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_named(ts: Val, acc: Val) -> Val {
     if ts.is_none() {
         xa_join_rev(acc)
     } else {
@@ -3021,7 +3147,8 @@ pub fn xa_air_wproof_fmt_named(ts: Val, acc: Val) -> Val {
 
 /// Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
 /// `(shape S)` of a `shape` fact.
-pub fn xa_air_wproof_fmt_canon(cn: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_canon(cn: Val) -> Val {
     if al_truthy(&(xa_air_wproof_shape_p(cn))) {
         concat("(shape ", concat(xa_air_sym_repr((nth(1, cn)).to_string()), ")"))
     } else {
@@ -3030,7 +3157,8 @@ pub fn xa_air_wproof_fmt_canon(cn: Val) -> Val {
 }
 
 /// ` (C J)` texts of canonical terms.
-pub fn xa_air_wproof_fmt_idx(ts: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_idx(ts: Val, acc: Val) -> Val {
     if ts.is_none() {
         xa_join_rev(acc)
     } else {
@@ -3044,7 +3172,8 @@ pub fn xa_air_wproof_fmt_idx(ts: Val, acc: Val) -> Val {
 /// Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
 /// FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
 /// generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
-pub fn xa_air_wproof_fmt_clause(v: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_clause(v: Val) -> Val {
     if (!(pairp(v) && pairp(tail(v)) && pairp(tail(tail(v))))) {
         "(attr wproof ?)"
     } else {
@@ -3053,7 +3182,8 @@ pub fn xa_air_wproof_fmt_clause(v: Val) -> Val {
 }
 
 /// ` V` texts of clause operands (`_` for a non-variable operand).
-pub fn xa_air_wproof_fmt_ops(xs: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_ops(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         xa_join_rev(acc)
     } else {
@@ -3062,7 +3192,8 @@ pub fn xa_air_wproof_fmt_ops(xs: Val, acc: Val) -> Val {
 }
 
 /// ` (I KIND FACT)` texts of clause witnesses.
-pub fn xa_air_wproof_fmt_wits(ws: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_wits(ws: Val, acc: Val) -> Val {
     if ws.is_none() {
         xa_join_rev(acc)
     } else {
@@ -3079,7 +3210,8 @@ pub fn xa_air_wproof_fmt_wits(ws: Val, acc: Val) -> Val {
 }
 
 /// Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
-pub fn xa_air_wproof_fmt_body(x: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_body(x: Val) -> Val {
     let b = (if pairp(tail(x)) { nth(1, x) } else { None });
     let k = (if pairp(b) { head(b).to_string() } else { "checked" });
     let es = (if (pairp(b) && pairp(tail(b))) { tail(nth(1, b)) } else { None });
@@ -3091,7 +3223,8 @@ pub fn xa_air_wproof_fmt_body(x: Val) -> Val {
 }
 
 /// ` (I FACT)` texts of a twin's entry facts.
-pub fn xa_air_wproof_fmt_entry(es: Val, acc: Val) -> Val {
+// local
+fn xa_air_wproof_fmt_entry(es: Val, acc: Val) -> Val {
     if es.is_none() {
         xa_join_rev(acc)
     } else {
@@ -3103,7 +3236,8 @@ pub fn xa_air_wproof_fmt_entry(es: Val, acc: Val) -> Val {
 }
 
 /// True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
-pub fn xa_air_v_fcmp_pred_ok_p(pred: Val) -> bool {
+// local
+fn xa_air_v_fcmp_pred_ok_p(pred: Val) -> bool {
     let p = string_downcase(pred.to_string());
     (
         (p == "eq") ||
@@ -3390,7 +3524,8 @@ fn xa_air_r2u_clone_copy(lbids: Val, hbid: i64, blocks: Val, hname: Val, nxt_h: 
     }
 }
 
-pub fn xa_air_r2u_clone_all(k: i64, trip: i64, lbids: Val, hbid: i64, blocks: Val, hname: Val, lset_n: Val, defkeys: Val, pfx: Val, exit_on_true: Val, ivb_nm: Val, start: i64, stp: i64, pin_p: Val, acc: Val) -> Val {
+// local
+fn xa_air_r2u_clone_all(k: i64, trip: i64, lbids: Val, hbid: i64, blocks: Val, hname: Val, lset_n: Val, defkeys: Val, pfx: Val, exit_on_true: Val, ivb_nm: Val, start: i64, stp: i64, pin_p: Val, acc: Val) -> Val {
     if (k >= trip) {
         acc
     } else {
@@ -4218,7 +4353,8 @@ fn xa_air_r2j_apply(fn_: Val, blocks: Vec<Val>, nb: i64, hit: Val) -> Val {
     xa_air_opt_rebuild_fn(fn_, blks2)
 }
 
-pub fn xa_air_r2j_loop_ex(fn_: Val, rem: i64, max_bi: i64) -> Val {
+// local
+fn xa_air_r2j_loop_ex(fn_: Val, rem: i64, max_bi: i64) -> Val {
     if (rem <= 0) {
         fn_
     } else {

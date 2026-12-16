@@ -159,6 +159,7 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
 // Returns the recorded gradual type of a local binding, or nil when it is unknown.
+// local
 func xaTrEnvTy(nm any, env any) any {
 	hit := xaAvlGet(nm, env)
 	if (hit == nil) {
@@ -176,6 +177,7 @@ func xaTrEnvHasP(nm any, env any) any {
 
 // Rejects a local binder taking a reserved `__xat_` name: locals shadow globals in head position, so such a
 // binder would capture the impl helper or specialization calls Pass B writes inside its scope.
+// local
 func xaTrChkLocal(nm any) any {
 	if alTruthy(xaTrReservedNameP(nm)) {
 		panic(alCat("Trait error: forbidden internal compiler name ", alCat(nm, ": the __xat_ prefix is reserved for trait lowering")))
@@ -185,6 +187,7 @@ func xaTrChkLocal(nm any) any {
 }
 
 // Binds every parameter of a definition or lambda to its declared type for call-site inference.
+// local
 func xaTrParamsEnv(ps any, env any) any {
 	if (pairp(ps) == nil) {
 		return env
@@ -228,6 +231,7 @@ func xaTrPatEnv(stk any, env any) any {
 
 // Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
 // yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
+// local
 func xaTrTyArgs(ty any, owner any) any {
 	if (pairp(ty) &&
 		alTruthy(xaAsmProperListP(ty)) &&
@@ -249,11 +253,13 @@ func xaTrBindTyArgs(tps any, tys any, acc any) any {
 }
 
 // Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
+// local
 func xaTrVecrefHeadP(hn any) any {
 	return xaStrIn(hn, "vec-ref", "__xa_b_vec-ref")
 }
 
 // Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
+// local
 func xaTrVecrefVar(e any) any {
 	if (pairp(e) &&
 		symbolp(alHead(e)) &&
@@ -273,6 +279,7 @@ func xaTrVecrefVar(e any) any {
 
 // Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
 // (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
+// local
 func xaTrCaseTagVar(e any) any {
 	if (pairp(e) &&
 		symbolp(alHead(e)) &&
@@ -291,6 +298,7 @@ func xaTrCaseTagVar(e any) any {
 }
 
 // Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
+// local
 func xaTrCaseArmEnv(sv any, keys any, env any) any {
 	if (alTruthy(sv) &&
 		pairp(keys) &&
@@ -305,6 +313,7 @@ func xaTrCaseArmEnv(sv any, keys any, env any) any {
 }
 
 // Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
+// local
 func xaTrNameLow(x any) any {
 	if (x == nil) {
 		return nil
@@ -318,6 +327,7 @@ func xaTrNameLow(x any) any {
 }
 
 // Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
+// local
 func xaTrRawvarTys(vname any, rvs any) any {
 	if (pairp(rvs) == nil) {
 		return nil
@@ -338,6 +348,7 @@ func xaTrMetaTps(xs any, acc any) any {
 }
 
 // Records `(owner tparams field-types)` under each variant's runtime tag.
+// local
 func xaTrAddVtags(vm any, rvs any, owner any, tps any, ctx any) any {
 	if (pairp(vm) == nil) {
 		return ctx
@@ -379,6 +390,7 @@ func xaTrCollectDmeta(f any, ctx any) any {
 }
 
 // Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
+// local
 func xaTrRawvarList(rvs any, acc any) any {
 	if (pairp(rvs) == nil) {
 		return reverse(acc)
@@ -391,6 +403,7 @@ func xaTrRawvarList(rvs any, acc any) any {
 }
 
 // Collects every expanded ADT's variant tags before Pass B rewrites the program.
+// local
 func xaTrCollectDmetas(forms any, ctx any) any {
 	if (forms == nil) {
 		return ctx
@@ -423,6 +436,7 @@ func xaTrTyHead(ty any) any {
 }
 
 // Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
+// local
 func xaTrCommonFieldTy(vs any, i any, cur any, first any) any {
 	if (pairp(vs) == nil) {
 		if alTruthy(first) {
@@ -443,6 +457,7 @@ func xaTrCommonFieldTy(vs any, i any, cur any, first any) any {
 }
 
 // `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
+// local
 func xaTrVtagField(vt any, i any) any {
 	fty := xaNthSafe(i, nth(2, vt))
 	if (fty == nil) {
@@ -453,6 +468,7 @@ func xaTrVtagField(vt any, i any) any {
 }
 
 // The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
+// local
 func xaTrDvField(owner any, i any, ctx any) any {
 	h := func() any { if (owner == nil) { return nil }; return xaAvlGet(alCat("dv:", owner), ctx) }()
 	if (h == nil) {
@@ -471,6 +487,7 @@ func xaTrDvField(owner any, i any, ctx any) any {
 // variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
 // the instantiation is unknown, which leaves the binding untyped exactly as before. A typed field-read marker
 // (`xa-mac-adt-fld-proj`) is seen through to the read it wraps.
+// local
 func xaTrAdtFieldTy(e0 any, env any, ctx any) any {
 	e := func() any { if (pairp(e0) && alEqual(alHead(e0), alSym("__xa_uniq")) && alTruthy(xaGtypMfldSpec(alTail(e0)))) { return nth(2, e0) }; return e0 }()
 	v := xaTrVecrefVar(e)
@@ -496,6 +513,7 @@ func xaTrAdtFieldTy(e0 any, env any, ctx any) any {
 }
 
 // Keeps the type parameters of `tpset` that `tyenv` leaves unbound.
+// local
 func xaTrUnboundLoop(ks any, tyenv any, acc any) any {
 	if (ks == nil) {
 		return acc
@@ -519,6 +537,7 @@ func xaTrInstTy(raw any, tyenv any, tpset any) any {
 }
 
 // Joins the result types of two branches: identical types survive, anything else widens to unknown.
+// local
 func xaTrJoinTy(a any, b any) any {
 	if (a == nil) {
 		return nil
@@ -577,6 +596,7 @@ func xaTrElemTy(ty any) any {
 
 // Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
 // `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
+// local
 func xaTrSlotTys(ty any) any {
 	if (pairp(ty) &&
 		alTruthy(xaAsmProperListP(ty)) &&
@@ -591,6 +611,7 @@ func xaTrSlotTys(ty any) any {
 }
 
 // The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart.
+// local
 func xaTrPairTys(ty any) any {
 	if (pairp(ty) &&
 		alTruthy(xaAsmProperListP(ty)) &&
@@ -606,6 +627,7 @@ func xaTrPairTys(ty any) any {
 
 // Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
 // non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
+// local
 func xaTrLitIdx(args any) any {
 	i := xaNthSafe(1, args)
 	if (numberp(i) && (f64p(i) == nil) && (i >= 0)) {
@@ -618,6 +640,7 @@ func xaTrLitIdx(args any) any {
 // Call heads that read one element of a typed container: the slot readers `alien-verify` sees through, so a
 // receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
 // vector's own reader, which `at` is statically rejected on.
+// local
 func xaTrElemReadHeadP(hn any) any {
 	return xaStrIn(
 		hn,
@@ -634,6 +657,7 @@ func xaTrElemReadHeadP(hn any) any {
 // Type one element read yields: the element type of a `(list T)` / `(vec T)` / `(vec T N)` / `(pvec T)`, or the
 // component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
 // the index into a positional one, is unknown, which leaves the call untyped exactly as before.
+// local
 func xaTrElemReadTy(cty any, args any) any {
 	e := xaTrElemTy(cty)
 	if (!(e == nil)) {
@@ -650,6 +674,7 @@ func xaTrElemReadTy(cty any, args any) any {
 }
 
 // Type `car` reads: the element type of a container, or the left side of a `(pair A B)`.
+// local
 func xaTrCarTy(cty any) any {
 	e := xaTrElemTy(cty)
 	if (!(e == nil)) {
@@ -666,6 +691,7 @@ func xaTrCarTy(cty any) any {
 
 // Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
 // has no type expression of its own, so it stays unknown.
+// local
 func xaTrCdrTy(cty any) any {
 	if alTruthy(xaTrListTyP(cty)) {
 		return cty
@@ -680,6 +706,7 @@ func xaTrCdrTy(cty any) any {
 }
 
 // Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
+// local
 func xaTrListTyP(ty any) any {
 	return (pairp(ty) && symbolp(alHead(ty)) && alEqual(stringDowncase(alStr(alHead(ty))), "list"))
 }
@@ -755,6 +782,7 @@ func xaTrBuiltinTy(hn any, tys any) any {
 }
 
 // Resolves `ty` to a `(record ...)` / `(!record ...)` form, expanding top-level type aliases not shadowed by `tps`.
+// local
 func xaTrRecTy(ty any, tps any, ctx any) any {
 	if (ty == nil) {
 		return nil
@@ -774,6 +802,7 @@ func xaTrRecTy(ty any, tps any, ctx any) any {
 }
 
 // Keyword name `":k"` pinned by a record lookup's literal key argument or its singleton type, else nil.
+// local
 func xaTrRecKey(arg any, kt any) any {
 	if (pairp(arg) &&
 		symbolp(alHead(arg)) &&
@@ -791,6 +820,7 @@ func xaTrRecKey(arg any, kt any) any {
 }
 
 // Value type `V` of a typed `(map K V)` / `(!map K V)` / `(&map K V)` (expanding type aliases), or nil.
+// local
 func xaTrMapValTy(ty any, tps any, ctx any) any {
 	et := func() any {
 		if (ty == nil) {
@@ -821,6 +851,7 @@ func xaTrMapValTy(ty any, tps any, ctx any) any {
 
 // Value type inferred for `(get|map-get|get-or|map-get-or m k [d])` when `m` is a typed `(map K V)`:
 // `(? V)` for `get`/`map-get` or a literal-`nil` default, `V` for `get-or`/`map-get-or` when the default agrees.
+// local
 func xaTrMapReadTy(isOr any, tys any, args any, tps any, ctx any) any {
 	vt := func() any { if pairp(tys) { return xaTrMapValTy(alHead(tys), tps, ctx) }; return nil }()
 	if (vt == nil) {
@@ -845,6 +876,7 @@ func xaTrMapReadTy(isOr any, tys any, args any, tps any, ctx any) any {
 
 // Field or value type inferred for `(get r k)` / `(map-get r k)` (`is-or` nil) or `(get-or r k d)` /
 // `(map-get-or r k d)` (`is-or` t) on a record type (including aliases) or a typed `(map K V)`.
+// local
 func xaTrRecReadTy(isOr any, tys any, args any, tps any, ctx any) any {
 	rty := func() any { if pairp(tys) { return xaTrRecTy(alHead(tys), tps, ctx) }; return nil }()
 	k := func() any { if (rty == nil) { return nil }; return xaTrRecKey(xaNthSafe(1, args), xaNthSafe(1, tys)) }()
@@ -940,6 +972,7 @@ func xaTrUnify(pat any, ty any, tpset any, tyenv any) any {
 }
 
 // Unifies label-aligned `(pattern . type)` field pairs of two record types (records are order-insensitive).
+// local
 func xaTrUnifyPairs(prs any, tpset any, tyenv any) any {
 	if (prs == nil) {
 		return tyenv
@@ -953,11 +986,13 @@ func xaTrUnifyPairs(prs any, tpset any, tyenv any) any {
 }
 
 // Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
+// local
 func xaTrUnify1(pat any, ty any, tpset any, tyenv any) any {
 	return xaTrUnify(pat, ty, tpset, tyenv)
 }
 
 // Unifies the tails of two type expressions position by position.
+// local
 func xaTrUnifyL(ps any, ts any, tpset any, tyenv any) any {
 	if (pairp(ps) && pairp(ts)) {
 		return xaTrUnifyL(alTail(ps), alTail(ts), tpset, xaTrUnify1(alHead(ps), alHead(ts), tpset, tyenv))
@@ -1027,6 +1062,7 @@ func xaTrCpComps(tys any, cps any, fname any, acc any) any {
 }
 
 // Binds the type parameters of a parameterized impl to the type arguments of one concrete target.
+// local
 func xaTrZipEnv(ns any, tys any, acc any) any {
 	if ((ns == nil) || (pairp(tys) == nil)) {
 		return acc
@@ -1123,6 +1159,7 @@ func xaTrTyDispOf(ty any, ctx any) any {
 
 // Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
 // type argument through the parameterized impl of its constructor.
+// local
 func xaTrChkOneImpl(traits any, ty any, ctx any) any {
 	if (traits == nil) {
 		return true
@@ -1153,6 +1190,7 @@ func xaTrBindCps(cps any, tys any, tyenv any) any {
 }
 
 // Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
+// local
 func xaTrFreeTps(alltp any, cps any, acc any) any {
 	if (alltp == nil) {
 		return reverse(acc)
@@ -1174,6 +1212,7 @@ func xaTrEffSyms(xs any, acc any) any {
 }
 
 // Substitutes the concrete type arguments into the declared parameter list of a specialization.
+// local
 func xaTrSubstParams(ps any, tyenv any, acc any) any {
 	if (pairp(ps) == nil) {
 		return reverse(acc)
@@ -1189,6 +1228,7 @@ func xaTrSubstParams(ps any, tyenv any, acc any) any {
 
 // Builds the canonical owner key `<fn>|<t1>|<t2>...` (each part `xa-tr-klen`, so injective) of a monomorphized instance
 // so two distinct concrete type-argument tuples whose z-encoded `<fn>__xat_...` symbols ever collide are detected.
+// local
 func xaTrSpecOwnerLoop(names any, acc any) any {
 	if (names == nil) {
 		return acc
@@ -1227,6 +1267,7 @@ func xaTrEnqueue(fnlow any, spec any, names any, tyargs any, benv any, owner any
 }
 
 // Concrete type-parameter substitution of the specialization being rewritten, or nil outside one.
+// local
 func xaTrSubOf(tps any) any {
 	h := xaAvlGet(" ?sub", tps)
 	if (h == nil) {
@@ -1242,6 +1283,7 @@ func xaTrAbsP(tps any) any {
 }
 
 // Tests whether a template type variable carries a given trait among its declared bounds (abstract mode only).
+// local
 func xaTrTvBoundP(nm any, tlow any, tps any) any {
 	h := xaAvlGet(nm, tps)
 	return alAnd(
@@ -1253,6 +1295,7 @@ func xaTrTvBoundP(nm any, tlow any, tps any) any {
 }
 
 // Rewrites the declared type of one `(name T)` / `(name . T)` binder under a specialization's substitution.
+// local
 func xaTrSubstBinder(v any, sub any) any {
 	if ((sub == nil) || (pairp(v) == nil)) {
 		return v
@@ -1266,6 +1309,7 @@ func xaTrSubstBinder(v any, sub any) any {
 }
 
 // Rewrites the declared types of a proper binder list (lambda parameters, `bind` binders) under a substitution.
+// local
 func xaTrSubstPlist(ps any, sub any) any {
 	if (alTruthy(sub) && pairp(ps) && alTruthy(xaAsmProperListP(ps))) {
 		return xaTrSubstParams(ps, sub, nil)
@@ -1293,6 +1337,7 @@ func xaTrRwArgs(xs any, env any, tps any, ctx any, st any, acc any, tacc any) an
 }
 
 // Rewrites a body form list, returning `(forms type-of-last state)`.
+// local
 func xaTrRwBody(xs any, env any, tps any, ctx any, st any, acc any) any {
 	if (pairp(xs) == nil) {
 		return []any{reverse(acc), nil, st}
@@ -1360,6 +1405,7 @@ func xaTrRwBnds(bnds any, ienv any, benv any, seq any, tps any, ctx any, st any,
 }
 
 // Rewrites `cond` clauses, joining the result types of every arm.
+// local
 func xaTrRwCls(cls any, env any, tps any, ctx any, st any, acc any, ty any, first any) any {
 	if (pairp(cls) == nil) {
 		return []any{reverse(acc), ty, st}
@@ -1381,6 +1427,7 @@ func xaTrRwCls(cls any, env any, tps any, ctx any, st any, acc any, ty any, firs
 
 // Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
 // variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
+// local
 func xaTrRwCaseCls(cls any, sv any, env any, tps any, ctx any, st any, acc any) any {
 	if (pairp(cls) == nil) {
 		return []any{reverse(acc), st}
@@ -1408,6 +1455,7 @@ func xaTrRwCaseCls(cls any, sv any, env any, tps any, ctx any, st any, acc any) 
 }
 
 // Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
+// local
 func xaTrRwMatchCls(cls any, env any, tps any, ctx any, st any, acc any) any {
 	if (pairp(cls) == nil) {
 		return []any{reverse(acc), st}
@@ -1434,6 +1482,7 @@ func xaTrRwMatchCls(cls any, env any, tps any, ctx any, st any, acc any) any {
 }
 
 // Checks every argument of a resolved trait method call against the instantiated signature.
+// local
 func xaTrChkArgs(ps any, tys any, tp any, dty any, mdisp any, i any) any {
 	if (ps == nil) {
 		return true
@@ -1456,6 +1505,7 @@ func xaTrChkArgs(ps any, tys any, tp any, dty any, mdisp any, i any) any {
 }
 
 // Declared parameter types of a trait method instantiated at the receiver type.
+// local
 func xaTrStubPtys(ps any, tp any, dty any, acc any) any {
 	if (pairp(ps) == nil) {
 		return reverse(acc)
@@ -1544,6 +1594,7 @@ func xaTrBinderSyms(bnds any, acc any) any {
 }
 
 // Looks up the generated helper of one trait method at a concrete receiver type, named or structured.
+// local
 func xaTrImplHit(tlow any, dty any, hn any, ctx any) any {
 	ident := xaTrTyIdent(dty)
 	if (ident == nil) {
@@ -1568,6 +1619,7 @@ func xaTrRwMethod(hn any, args any, tys any, tps any, ctx any, st any) any {
 }
 
 // The Wave-T11 receiver-dispatch path of `xa-tr-rw-method`.
+// local
 func xaTrRwMethod1(hn any, args any, tys any, tps any, ctx any, st any) any {
 	tlow := alTail(xaAvlGet(alCat("m:", hn), ctx))
 	trec := alTail(xaAvlGet(alCat("t:", tlow), ctx))
@@ -1671,6 +1723,7 @@ func xaTrChkConcSupers(ss any, dty any, tdisp any, ctx any) any {
 }
 
 // Requires every trait of a callee constraint among the bounds of the template type variable bound to it.
+// local
 func xaTrChkTvTraits(traits any, nm any, tps any) any {
 	if (traits == nil) {
 		return true
@@ -1684,6 +1737,7 @@ func xaTrChkTvTraits(traits any, nm any, tps any) any {
 // Entailment of one constraint by an open type argument inside a template's abstract check copy: the type's
 // constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
 // when an instance is built, at the concrete types the caller supplies there.
+// local
 func xaTrChkAbsTraits(traits any, ty any, ctx any) any {
 	h := func() any { if (pairp(ty) && alTruthy(xaAsmProperListP(ty))) { return xaTrTyHead(ty) }; return nil }()
 	if (h == nil) {
@@ -1694,6 +1748,7 @@ func xaTrChkAbsTraits(traits any, ty any, ctx any) any {
 }
 
 // Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor.
+// local
 func xaTrChkAbsLoop(traits any, ty any, h any, ctx any) any {
 	if (traits == nil) {
 		return true
@@ -1742,6 +1797,7 @@ func xaTrTyOpenP(ty any, tpset any) any {
 }
 
 // Explicit-stack scan for leftover type parameters inside a substituted type expression.
+// local
 func xaTrTyOpenLoop(stk any, tpset any) any {
 	if (stk == nil) {
 		return nil
@@ -1804,6 +1860,7 @@ func xaTrRwLambda(hd any, args any, env any, tps any, ctx any, st any) any {
 
 // Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,
 // any other concrete type -> `(T)`, nil -> nil), expanding top-level aliases when needed.
+// local
 func xaTrValuesTys(pty any, tps any, ctx any) any {
 	if (pty == nil) {
 		return nil
@@ -1834,6 +1891,7 @@ func xaTrValuesTys(pty any, tps any, ctx any) any {
 
 // Binds `bind`/`mv-let` parameters into `env`, keeping explicit `(x T)` annotations and filling bare binders
 // from the producer's positional `(values T1 T2 ...)` types `ptys`.
+// local
 func xaTrBindParamsEnv(ps any, ptys any, env any) any {
 	if (pairp(ps) == nil) {
 		return env
@@ -1885,6 +1943,7 @@ func xaTrRwUniq(hd any, args any, env any, tps any, ctx any, st any) any {
 
 // Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
 // patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+// local
 func xaTrRwMtyMarker(hd any, args any, env any, tps any, ctx any, st any) any {
 	spec := xaMtyMarkerSpec(args)
 	sub := xaTrSubOf(tps)
@@ -1899,6 +1958,7 @@ func xaTrRwMtyMarker(hd any, args any, env any, tps any, ctx any, st any) any {
 
 // Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
 // non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+// local
 func xaTrMtyTy(spec any, ity any, env any) any {
 	hd := alStr(alHead(spec))
 	if alEqual(hd, "__xa_mty") {
@@ -1924,11 +1984,13 @@ func xaTrMtyTy(spec any, ity any, env any) any {
 
 // Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
 // marker path down to the root variable is collected, then applied innermost first.
+// local
 func xaTrSdxTy(sdx any, env any) any {
 	return xaTrSdxPath(sdx, nil, env)
 }
 
 // Collects the marker path of a descriptor (innermost step first) and types its root.
+// local
 func xaTrSdxPath(sdx any, ops any, env any) any {
 	spec := func() any { if (pairp(sdx) && alEqual(alHead(sdx), alSym("__xa_uniq"))) { return xaMtyMarkerSpec(alTail(sdx)) }; return nil }()
 	if (symbolp(sdx) && (!(sdx == nil))) {
@@ -1945,6 +2007,7 @@ func xaTrSdxPath(sdx any, ops any, env any) any {
 }
 
 // Applies collected descriptor steps to a root type.
+// local
 func xaTrSdxApply(ops any, ty any) any {
 	if (ops == nil) {
 		return ty
@@ -1960,6 +2023,7 @@ func xaTrSdxApply(ops any, ty any) any {
 
 // Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
 // `ity` without its `?` once an earlier unguarded arm matched `nil`.
+// local
 func xaTrMtyClip(spec any, ity any) any {
 	if ((symbolp(nth(1, spec)) && alEqual(stringDowncase(alStr(nth(1, spec))), "any")) == nil) {
 		return nth(1, spec)
@@ -1971,6 +2035,7 @@ func xaTrMtyClip(spec any, ity any) any {
 }
 
 // Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+// local
 func xaTrFieldTy(ty any, k any, mode any) any {
 	if alTruthy(xaRecTypeP(ty)) {
 		f := assoc(k, xaRecPFields(xaRecParse(ty)))
@@ -1993,6 +2058,7 @@ func xaTrFieldTy(ty any, k any, mode any) any {
 }
 
 // Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+// local
 func xaTrRwUniqAnn(hd any, args any, env any, tps any, ctx any, st any) any {
 	q0 := xaNthSafe(2, args)
 	qq := (pairp(q0) && symbolp(alHead(q0)) && alEqual(alStr(alHead(q0)), "quote") && pairp(alTail(q0)))
@@ -2028,6 +2094,7 @@ func xaTrRwUniqAnn(hd any, args any, env any, tps any, ctx any, st any) any {
 }
 
 // Rewrites one compound form, dispatching the binding forms before ordinary calls.
+// local
 func xaTrRwForm(hd any, hn any, args any, e any, env any, tps any, ctx any, st any) any {
 	if alTruthy(xaStrIn(hn, "quote", "__xa_vec_lit")) {
 		return []any{
@@ -2084,6 +2151,7 @@ func xaTrRwForm(hd any, hn any, args any, e any, env any, tps any, ctx any, st a
 // `allowbig` codegen path legitimately takes one where an `i64` is declared; anything wider is the exact
 // `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
 // a receiver at all.
+// local
 func xaTrLitTy(e any) any {
 	if alTruthy(xaFixnumFits(e)) {
 		return alSym("i64")
@@ -2163,6 +2231,7 @@ func xaTrChkTraits(traits any, nm any, fname any, ctx any) any {
 }
 
 // Validates every constraint of one constrained generic header.
+// local
 func xaTrChkCparams(cps any, fname any, ctx any) any {
 	if (cps == nil) {
 		return true
@@ -2180,6 +2249,7 @@ func xaTrCloseBounds(traits any, ctx any) any {
 }
 
 // Appends the supertrait closure of each declared bound onto the reversed bound list.
+// local
 func xaTrCloseBoundsLoop(todo any, ctx any, acc any) any {
 	if (todo == nil) {
 		return reverse(acc)
@@ -2193,6 +2263,7 @@ func xaTrCloseBoundsLoop(todo any, ctx any, acc any) any {
 }
 
 // Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names.
+// local
 func xaTrPushSupers(ss any, ctx any, acc any) any {
 	if (ss == nil) {
 		return acc
@@ -2206,6 +2277,7 @@ func xaTrPushSupers(ss any, ctx any, acc any) any {
 }
 
 // Closes the bounds of every constrained type parameter of one generic header under supertraits.
+// local
 func xaTrCpsWithSupers(cps any, ctx any, acc any) any {
 	if (cps == nil) {
 		return reverse(acc)
@@ -2363,6 +2435,7 @@ func xaTrMacroHit(forms any, mset any) any {
 }
 
 // First method of one trait's method list (source signatures, or metadata tuples when `meta`) named like a macro.
+// local
 func xaTrMacroHitMs(ms any, tlow any, mset any, meta any) any {
 	if (pairp(ms) == nil) {
 		return nil
@@ -2487,6 +2560,7 @@ func xaTrSplitRet(rawret any) any {
 
 // Rewrites the refinement predicate of every `(x T pred)` parameter under the parameter environment, so a trait
 // call inside an inline refinement resolves like one in the body.
+// local
 func xaTrRwPrefs(ps any, env any, tps any, ctx any, st any, acc any) any {
 	if (pairp(ps) == nil) {
 		return []any{reverse(acc), st}
@@ -2510,6 +2584,7 @@ func xaTrRwPrefs(ps any, env any, tps any, ctx any, st any, acc any) any {
 
 // Rewrites the leading `requires` / `ensures` / `decreases` clauses of a definition body, an `ensures` clause seeing
 // `result` at the declared return type through `renv`; returns `(clauses remaining-body state)`.
+// local
 func xaTrRwCtrs(body any, env any, renv any, tps any, ctx any, st any, acc any) any {
 	if (pairp(body) &&
 		pairp(alHead(body)) &&
@@ -2622,6 +2697,7 @@ func xaTrMakeSpec(it any, ctx any, st any) any {
 }
 
 // Lowercase trait bounds of one type parameter of a template, or `t` when the template leaves it unconstrained.
+// local
 func xaTrBoundsOf(nm any, cps any) any {
 	if (cps == nil) {
 		return true
@@ -2677,6 +2753,7 @@ func xaTrMakeChk(fnlow any, ctx any, st any) any {
 }
 
 // Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
+// local
 func xaTrDrain(st any, ctx any, acc any) any {
 	if (nth(1, st) == nil) {
 		return alCons(reverse(acc), st)
@@ -2690,6 +2767,7 @@ func xaTrDrain(st any, ctx any, acc any) any {
 // Walks the top level, replacing each constrained generic template by its abstract check copy and rewriting
 // every other definition and expression; a form left wrapped by module flattening is rewritten inside its
 // `__xa_mod_top` wrapper the same way.
+// local
 func xaTrRwTop(forms any, ctx any, st any, acc any) any {
 	if (forms == nil) {
 		return []any{reverse(acc), st}
@@ -2732,6 +2810,7 @@ func xaTrRwTop(forms any, ctx any, st any, acc any) any {
 }
 
 // Indirection keeping `xa-tr-rw-top` free of non-tail direct self-recursion.
+// local
 func xaTrRwTop1(forms any, ctx any, st any) any {
 	return xaTrRwTop(forms, ctx, st, nil)
 }
@@ -2749,6 +2828,7 @@ func xaTrLastXat(s any, i any, best any) any {
 // Lowercase names of the module-qualified definitions the trait passes generated (the specializations and check
 // copy of a module's constrained generic): exactly the `__xat_` names containing `/`, since user code can bind
 // no `__xat_` name and an impl helper name never contains `/`.
+// local
 func xaTrGenQualNames(forms any, acc any) any {
 	if (forms == nil) {
 		return acc
@@ -2772,6 +2852,7 @@ func xaTrGenQualNames(forms any, acc any) any {
 }
 
 // Grants one module authorization slot per generated module-qualified name.
+// local
 func xaTrAuthCounts(names any, ac any) any {
 	if (names == nil) {
 		return ac
@@ -2782,6 +2863,7 @@ func xaTrAuthCounts(names any, ac any) any {
 
 // Gives each generated module-qualified name the privacy of its template: a specialization or check copy of a
 // module-private generic stays private to that module.
+// local
 func xaTrAuthPriv(names any, pm any) any {
 	if (names == nil) {
 		return pm
@@ -2811,6 +2893,7 @@ func xaTrOwnPrivs(owners any, pm any) any {
 
 // Rewrites the first module privacy record with the generated names authorized and every module impl helper's
 // owning module recorded.
+// local
 func xaTrAuthModLoop(forms any, names any, owners any, done any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
@@ -2842,6 +2925,7 @@ func xaTrAuthModLoop(forms any, names any, owners any, done any, acc any) any {
 // name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
 // helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
 // carries the same record for the helpers a module's parameterized impl was monomorphized into.
+// local
 func xaTrAuthMod(forms any, ctx any, extra any) any {
 	names := xaTrGenQualNames(forms, nil)
 	owners := xaAppendFast(xaTrOwnKs(xaAvlKeysStk([]any{ctx}, nil), ctx, nil), extra)
@@ -2855,6 +2939,7 @@ func xaTrAuthMod(forms any, ctx any, extra any) any {
 // The owning module of every specialization Pass B built from a module's parameterized impl, read back from
 // the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
 // is carried through the worklist rather than through the trait table.
+// local
 func xaTrSpecOwnerKs(ks any, seen any, acc any) any {
 	if (ks == nil) {
 		return reverse(acc)
@@ -2870,6 +2955,7 @@ func xaTrSpecOwnerKs(ks any, seen any, acc any) any {
 
 // Prepends `(nm . own)` to the impl-owner list, plus `((xa-tr-chk-name nm) . own)` for parameterized-impl
 // templates (`__xat_bimpl_*`) so their Pass B abstract check copies keep the impl or trait module's privacy.
+// local
 func xaTrOwnKsCons(nm any, own any, acc any) any {
 	acc1 := alCons(alCons(nm, own), acc)
 	if alTruthy(xaTrBimplNameP(nm)) {
@@ -2881,6 +2967,7 @@ func xaTrOwnKsCons(nm any, own any, acc any) any {
 
 // The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
 // `io:` keys of the trait table.
+// local
 func xaTrOwnKs(ks any, ctx any, acc any) any {
 	if (ks == nil) {
 		return reverse(acc)
@@ -2923,6 +3010,7 @@ func xaTrPassBX(forms00 any, extra any, ctx0 any) any {
 }
 
 // Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
+// local
 func xaMacSeedStructMeta(f any, stbl any) any {
 	nstr := nth(1, f)
 	nf := nth(2, f)
@@ -2946,6 +3034,7 @@ func xaMacSeedStructMeta(f any, stbl any) any {
 }
 
 // Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`.
+// local
 func xaMacMetaTparams(f any) any {
 	if alEqual(alHead(f), alSym("__xa_struct_meta")) {
 		if pairp(alTail(alTail(alTail(alTail(alTail(alTail(f))))))) {
@@ -2961,6 +3050,7 @@ func xaMacMetaTparams(f any) any {
 }
 
 // Checks whether a qualified name `mod/base` belongs to a sibling module in `seed-mods` that does NOT export `base`.
+// local
 func xaMacSeedIsPrivP(nm any, seedMods any) any {
 	if (seedMods == nil) {
 		return nil
@@ -2980,6 +3070,7 @@ func xaMacSeedIsPrivP(nm any, seedMods any) any {
 }
 
 // Filters a sibling `__xa_data_meta` variant list to exclude module-private variants before registering `__data_var:` pattern heads.
+// local
 func xaMacSeedPubVmeta(vmeta any, seedMods any, acc any) any {
 	if (vmeta == nil) {
 		return reverse(acc)
@@ -2996,6 +3087,7 @@ func xaMacSeedPubVmeta(vmeta any, seedMods any, acc any) any {
 
 // Registers a sibling `__xa_data_meta` into `stbl` while omitting module-private variants from pattern matching,
 // failing closed when a different type already owns the same tag base.
+// local
 func xaMacSeedDataMetaVis(f any, seedMods any, stbl any) any {
 	tname := stringDowncase(nth(1, f))
 	base := nth(2, f)
@@ -3019,6 +3111,7 @@ func xaMacSeedDataMetaVis(f any, seedMods any, stbl any) any {
 }
 
 // Tail-recursive worker for `xa-mac-seed-metas` respecting sibling module export privacy from `seed-mods`.
+// local
 func xaMacSeedMetasLoop(ms any, seedMods any, stbl any, alltp any) any {
 	if (ms == nil) {
 		return xaAvlPut("__all_tparams", alltp, stbl)
@@ -3251,6 +3344,7 @@ func xaPrepStdMissing(std any, defs any) any {
 }
 
 // Finds the first user-defined `xa-std-*` symbol name to report in reserved-name diagnostics.
+// local
 func xaPrepFirstStdDef(forms any) any {
 	if (forms == nil) {
 		return "xa-std-"
@@ -3290,6 +3384,7 @@ func xaPrepShadowNames(forms any, acc any) any {
 }
 
 // Tests whether the byte following a candidate builtin name in stdlib source text is a Lisp token delimiter.
+// local
 func xaPrepDelimP(txt any, e any) any {
 	if (e >= alLen(txt)) {
 		return true
@@ -3300,6 +3395,7 @@ func xaPrepDelimP(txt any, e any) any {
 }
 
 // Rewrites all call-position occurrences of `(<builtin>` in embedded-stdlib source text to `(__xa_b_<builtin>`.
+// local
 func xaPrepRenameLoop(txt any, pat any, pos any, acc any) any {
 	p := stringFind(txt, pat, pos)
 	if (p < 0) {
@@ -3320,6 +3416,7 @@ func xaPrepRenameLoop(txt any, pat any, pos any, acc any) any {
 }
 
 // Applies `__xa_b_` call-site renaming across embedded-stdlib source text for every user-shadowed builtin.
+// local
 func xaPrepRenameAll(txt any, names any) any {
 	if (names == nil) {
 		return txt
@@ -3365,6 +3462,7 @@ func xaExternCP(nm any, st any) any {
 }
 
 // Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
+// local
 func xaPrepRenameSubLoop(txt any, pat any, rep any, pos any, acc any) any {
 	p := stringFind(txt, pat, pos)
 	if (p < 0) {
@@ -3395,6 +3493,7 @@ func xaPrepStdFormsSn(names any) any {
 }
 
 // Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
+// local
 func xaPrepHasXaDefP(forms any) any {
 	if (forms == nil) {
 		return nil
@@ -3422,6 +3521,7 @@ func xaPrepHasXaDefP(forms any) any {
 
 // Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
 // `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+// local
 func xaPrepCheckReservedStd(expanded any) any {
 	if (xaPrepHasXaDefP(expanded) == nil) {
 		return expanded
@@ -3476,6 +3576,7 @@ func xaPrepEmbedStd(expanded any) any {
 // f64 atom inside quoted data stays as is, and an f64 case key is a compile error (case keys compare with eq/equal
 // semantics that do not exist for floats; use if with f64= instead).
 // Visit kinds: 1 = code, 4 = quoted data, 5 = case clause, 6 = case key; frame kinds 2 / 3 rebuild a list / vec literal.
+// local
 func xaNvlHasVecList(xs any, rem any) any {
 	if pairp(xs) {
 		hd := alHead(xs)
@@ -3495,6 +3596,7 @@ func xaNvlHasVecList(xs any, rem any) any {
 }
 
 // Fast-path scan detecting whether an AST contains any raw vector or f64 literal atoms needing normalization.
+// local
 func xaNvlHasVec(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -3514,6 +3616,7 @@ func xaNvlHasVec(stk any) any {
 }
 
 // Pushes raw vector literal elements onto the normalization worklist in index order.
+// local
 func xaNvlPushVecElems(v any, i any, mode any, acc any) any {
 	if (i < 0) {
 		return acc
@@ -3523,6 +3626,7 @@ func xaNvlPushVecElems(v any, i any, mode any, acc any) any {
 }
 
 // push the kids of list x (first kid ends on top); kid 0 gets visit kind ma, kid 1 mb, the rest mc
+// local
 func xaNvlPk3(rev any, i any, ma any, mb any, mc any, stk any) any {
 	if (rev == nil) {
 		return stk
@@ -3541,6 +3645,7 @@ func xaNvlPk3(rev any, i any, ma any, mb any, mc any, stk any) any {
 }
 
 // Counts the proper prefix length of a possibly dotted list during literal normalization.
+// local
 func xaNvlListLen(x any, n any) any {
 	if pairp(x) {
 		return xaNvlListLen(alTail(x), (n + 1))
@@ -3550,6 +3655,7 @@ func xaNvlListLen(x any, n any) any {
 }
 
 // Returns the terminal cdr (nil or dotted atom) of a list during literal normalization.
+// local
 func xaNvlListTail(x any) any {
 	if pairp(x) {
 		return xaNvlListTail(alTail(x))
@@ -3580,6 +3686,7 @@ func xaNvlSameP(a any, b any) any {
 
 // Normalizes an f64 atom: stays bare inside quotes and quasiquote templates, errors as a `case` key,
 // and wraps in `(quote <f64>)` in code.
+// local
 func xaNvlF64Atom(kind any, x any) any {
 	if (alEqual(kind, 4) || (kind >= 10)) {
 		return x
@@ -3591,6 +3698,7 @@ func xaNvlF64Atom(kind any, x any) any {
 }
 
 // Chooses element visit mode for a raw vector literal (`6` inside `case` keys, same depth inside quasiquote, `4` otherwise).
+// local
 func xaNvlVecMode(kind any) any {
 	if alEqual(kind, 6) {
 		return kind
@@ -3653,6 +3761,7 @@ func xaNvlVisitQqPair(kind any, x any, stk any, vals any) any {
 }
 
 // Schedules child normalization for a cons list according to `xa-nvl-modes` and handles improper dotted tails.
+// local
 func xaNvlVisitPair(kind any, x any, stk any, vals any) any {
 	if (kind >= 10) {
 		return xaNvlVisitQqPair(kind, x, stk, vals)
@@ -3670,6 +3779,7 @@ func xaNvlVisitPair(kind any, x any, stk any, vals any) any {
 }
 
 // Dispatches literal normalization on pairs, raw vectors (to `__xa_vec_lit`), f64 atoms, and pass-through atoms.
+// local
 func xaNvlVisit(kind any, x any, stk any, vals any) any {
 	if pairp(x) {
 		return xaNvlVisitPair(kind, x, stk, vals)
@@ -3685,6 +3795,7 @@ func xaNvlVisit(kind any, x any, stk any, vals any) any {
 
 // Explicit-stack driver normalizing raw `#(...)` vectors and f64 literals identically across file and
 // data-reader paths, reusing unchanged pairs by identity (`eq`) so shared datums never split.
+// local
 func xaNvlLoop(stk any, vals any) any {
 	if (stk == nil) {
 		return alHead(vals)
@@ -3774,6 +3885,7 @@ func xaFormsUseStdP(stk any) any {
 
 // Fused single-pass frontend scan flags: 1=has_vec/f64, 2=has_mod, 4=needs_mac, 8=has_uniq.
 // Sets a feature bit in the fused frontend scan bitmask when `condp` holds.
+// local
 func xaFeFlagSet(flags any, bit any, condp any) any {
 	if (alTruthy(condp) && alEqual((flags & bit), 0)) {
 		return (flags | bit)
@@ -3783,6 +3895,7 @@ func xaFeFlagSet(flags any, bit any, condp any) any {
 }
 
 // Checks `case` datum key lists for raw vector/f64 literals to set frontend bit 1.
+// local
 func xaFeCaseKeysHasVec(cls any, flags any) any {
 	if (!(alEqual((flags & 1), 0))) {
 		return flags
@@ -3800,6 +3913,7 @@ func xaFeCaseKeysHasVec(cls any, flags any) any {
 
 // Validates `let`/`let*` binding names and type annotations against forbidden internal ops while pushing
 // binding RHS expressions onto the frontend scan stack.
+// local
 func xaChkLetBndsRaw(bnds any, acc any) any {
 	if (bnds == nil) {
 		return acc
@@ -3837,6 +3951,7 @@ func xaChkLetBndsRaw(bnds any, acc any) any {
 }
 
 // Flattens `cond` clause test and body expressions onto the frontend scan stack so `xa-fe-scan-expr` validates every subform.
+// local
 func xaChkCondClsRaw(cls any, acc any) any {
 	if (cls == nil) {
 		return acc
@@ -3853,6 +3968,7 @@ func xaChkCondClsRaw(cls any, acc any) any {
 }
 
 // Pushes `case` clause body expressions (skipping literal key datums) onto the frontend scan stack for `xa-fe-scan-expr`.
+// local
 func xaChkCaseClsRaw(cls any, acc any) any {
 	if (cls == nil) {
 		return acc
@@ -3870,6 +3986,7 @@ func xaChkCaseClsRaw(cls any, acc any) any {
 
 // Explicit-stack expression validator and feature-flag scanner for non-top-level forms; checks special-form
 // shapes/forbidden symbols and tracks literal-normalization (bit 1) and macro-expansion (bit 4) flags.
+// local
 func xaFeScanExpr(stk any, flags any) any {
 	if (stk == nil) {
 		return flags
@@ -4009,6 +4126,7 @@ func xaFeScanExpr(stk any, flags any) any {
 }
 
 // Fused frontend validator/scanner for top-level `def`/`defun` forms checking internal ops, types, and pass-need flags.
+// local
 func xaFeScanDefun(hn any, args any, rem any, flags any) any {
 	isgen := (pairp(args) && pairp(alHead(args)))
 	fn := func() any { if pairp(args) { return xaDefHdrName(alHead(args)) }; return nil }()
@@ -4250,6 +4368,7 @@ func xaFeScanFormB(hd any, hn any, args any, istop any, rem any, flags any) any 
 }
 
 // Runs shape, duplicate-binder, and fused frontend checks on one compound form.
+// local
 func xaFeScanForm(hd any, hn any, args any, istop any, rem any, flags any) any {
 	_shape := xaChkShapeForm(hn, args)
 	if alEqual(hn, "quote") {
@@ -4270,6 +4389,7 @@ func xaFeScanForm(hd any, hn any, args any, istop any, rem any, flags any) any {
 
 // Selectively normalizes vector/f64 literals per top-level form via `xa-nvl-loop`, skipping forms that
 // contain none and falling back on improper lists.
+// local
 func xaNvlFormsLoop(xs any, orig any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -4293,6 +4413,7 @@ func xaNvlForms(forms0 any) any {
 }
 
 // Explicit-stack single-pass frontend scan validating user forms and computing `(vec|mod|mac|uniq)` feature flags.
+// local
 func xaFeScanLoop(stk any, flags any) any {
 	if (stk == nil) {
 		return flags
@@ -4362,6 +4483,7 @@ func xaFeScanFormsOpts(forms any, allowStash any) any {
 
 // Scans reversed top-level forms one by one in the exact order `xa-chk-push-exprs` pops them, recording which
 // individual forms set flag bit 1 (vector/f64 literal) so `xa-nvl-loop` skips all remaining forms.
+// local
 func xaFeScanRevForms(rforms any, baseFlags any, allFlags any, tagged any) any {
 	if (rforms == nil) {
 		return alCons(allFlags, tagged)
@@ -4378,6 +4500,7 @@ func xaFeScanRevForms(rforms any, baseFlags any, allFlags any, tagged any) any {
 }
 
 // Rebuilds top-level forms from `(form . has-vec)` tags, normalizing only forms that flagged bit 1.
+// local
 func xaNvlApplyTagged(tagged any, acc any) any {
 	if (tagged == nil) {
 		return reverse(acc)

@@ -656,6 +656,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Packed vector runtime subtag for element kind tag ('f64 'f32 'i64 'i32 'u8).
+// local
 [[nodiscard]] AlVal xa_air_h2l_tvec_subtag(auto ek) {
   if (al_eq(ek, al_sym("f64"))) {
     return int64_t{56};
@@ -673,6 +674,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Packed vector element byte stride for element kind tag ('f64 'f32 'i64 'i32 'u8).
+// local
 [[nodiscard]] AlVal xa_air_h2l_tvec_scale(auto ek) {
   if (al_eq(ek, al_sym("f64")) || al_eq(ek, al_sym("i64"))) {
     return int64_t{8};
@@ -684,6 +686,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Packed vector raw AIR element type string for element kind tag ('f64 'f32 'i64 'i32 'u8).
+// local
 [[nodiscard]] AlVal xa_air_h2l_tvec_ety(auto ek) {
   if (al_eq(ek, al_sym("f64"))) {
     return "f64";
@@ -785,6 +788,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
 /// lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
+// local
 [[nodiscard]] AlVal xa_air_h2l_tvec_bits_idx_p(auto ek) {
   return (xa_air_h2l_tvec_scale(ek) == int64_t{8});
 }
@@ -1017,6 +1021,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 /// `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
+// local
 [[nodiscard]] AlVal xa_air_h2l_emit_tvec_ref_chk(auto ek, auto rtn, auto x_op, auto i_op, auto known, auto const_k, auto known_fix, auto inb, auto dst, auto facts, auto attrs, auto st) {
   if (al_truthy(xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs, dst, st))) {
     return xa_air_h2l_emit_tvec_ref_trap(
@@ -1078,6 +1083,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
 /// An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
 /// comparison: the receiver and fixnum index checks stay.
+// local
 [[nodiscard]] AlVal xa_air_h2l_emit_tvec_ref_trap(auto ek, auto rtn, auto x_op, auto i_op, auto known, auto const_k, auto known_fix, auto inb, auto dst, auto facts, auto attrs, auto st) {
   const auto src = xa_air_h2l_st_src(st);
   const auto brg = xa_air_h2l_fresh_blk(st);
@@ -1385,6 +1391,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
 /// failing check calls `rtn` in one cold block that rejoins the fast path's result.
+// local
 [[nodiscard]] AlVal xa_air_h2l_emit_tvec_ref_join(auto ek, auto rtn, auto x_op, auto i_op, auto known, auto const_k, auto known_fix, auto inb, auto dst, auto facts, auto attrs, auto st) {
   const auto src = xa_air_h2l_st_src(st);
   const auto brs = xa_air_h2l_fresh_blk(st);
@@ -1799,11 +1806,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `n` is a canonical constant `K` the schema and the Pillar C arithmetic bound both accept.
+// local
 [[nodiscard]] AlVal xa_air_wproof_k_ok_p(auto n) {
   return xa_air_lin_ok_p(n);
 }
 
 /// True when `c` is a peer coefficient `1 <= C <= 2^16`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_c_ok_p(auto c) {
   return al_and(
     xa_air_lin_ok_p(c),
@@ -1815,6 +1824,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Insert `(k . c)` into the index-sorted term list `ts` (merging an equal index, dropping a zero sum); `acc` holds
 /// the passed smaller terms in reverse.
+// local
 [[nodiscard]] AlVal xa_air_wproof_ins_term(auto k, auto c, auto ts, auto acc) {
   if (al_is_null(ts)) {
     return xa_rev_prepend(acc, al_list(al_cons(k, c)));
@@ -1834,6 +1844,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Terms `ts` renamed through `ren` (root -> index; nil keeps indices) and sorted, or 'bad for an unmapped root or a
 /// coefficient outside the Pillar C bound.
+// local
 [[nodiscard]] AlVal xa_air_wproof_canon_loop(auto ts, auto ren, auto acc) {
   if (al_is_null(ts)) {
     return acc;
@@ -1866,6 +1877,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Coefficient of `root` in the Pillar C term list `ts`, 0 when absent.
+// local
 [[nodiscard]] AlVal xa_air_wproof_coef(auto root, auto ts) {
   if (al_is_null(ts)) {
     return int64_t{0};
@@ -1878,6 +1890,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Peer terms of `len(r) = sign*(rest)` for the solved position `i`: each other root of `ts` mapped to its argument
 /// position through `pos` with coefficient `sign*c` (which must be a valid peer coefficient), sorted; 'bad otherwise.
+// local
 [[nodiscard]] AlVal xa_air_wproof_solve_terms(auto ts, auto r, auto sign, auto pos, auto i, auto acc) {
   if (al_is_null(ts)) {
     return acc;
@@ -1904,6 +1917,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Fact `(i . (K . terms))` the exact relation `d = 0` (a normal form over length roots) gives the parameter at
 /// position `i` whose argument root is `r`, peers mapped through `pos` (root -> first position): solvable only when
 /// `r` has coefficient +-1, every peer coefficient is in `1 .. 2^16`, at most 4 peers, and `K >= 0` without peers.
+// local
 [[nodiscard]] AlVal xa_air_wproof_solve_at(auto d, auto r, auto i, auto pos) {
   const auto a = xa_air_wproof_coef(r, al_tail(d));
   if (!((a == int64_t{1}) || (a == int64_t{-1}))) {
@@ -1927,6 +1941,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Facts of `a` that `b` also holds, in `a`'s order.
+// local
 [[nodiscard]] AlVal xa_air_wproof_facts_and(auto a, auto b, auto acc) {
   if (al_is_null(a)) {
     return al_reverse(acc);
@@ -1949,6 +1964,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `fs` with each fact of `xs` it lacks appended (at most 16 facts are kept).
+// local
 [[nodiscard]] AlVal xa_air_wproof_facts_union(auto fs, auto xs) {
   if (al_is_null(xs) || (xa_list_len(fs) >= int64_t{16})) {
     return fs;
@@ -1960,6 +1976,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map from each argument root of `roots` (a list, position order) to its first position.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pos_map(auto roots, auto i, auto acc) {
   if (al_is_null(roots)) {
     return acc;
@@ -1975,6 +1992,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Facts the relation `d = 0` gives every argument position `i..` of `rs` (remaining roots), consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_solve_rel(auto d, auto rs, auto i, auto pos, auto acc) {
   if (al_is_null(rs)) {
     return acc;
@@ -1991,6 +2009,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Facts every relation of `rels` gives the argument roots `roots` of one site.
+// local
 [[nodiscard]] AlVal xa_air_wproof_solve_rels(auto rels, auto roots, auto pos, auto acc) {
   if (al_is_null(rels)) {
     return al_reverse(acc);
@@ -2005,6 +2024,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
+// local
 [[nodiscard]] AlVal xa_air_wproof_rel_eq_p(auto d1, auto d2) {
   if (al_is_null(d1) || al_is_null(d2)) {
     return nullptr;
@@ -2021,6 +2041,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Member test of relation `d` in `ds` (as the same equation).
+// local
 [[nodiscard]] AlVal xa_air_wproof_rel_mem_p(auto d, auto ds) {
   if (al_is_null(ds)) {
     return nullptr;
@@ -2032,6 +2053,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Relations of `a` that `b` also holds.
+// local
 [[nodiscard]] AlVal xa_air_wproof_rels_and(auto a, auto b, auto acc) {
   if (al_is_null(a)) {
     return al_reverse(acc);
@@ -2043,6 +2065,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `a` with each relation of `xs` it lacks appended, keeping at most 16 relations.
+// local
 [[nodiscard]] AlVal xa_air_wproof_rels_union(auto a, auto xs) {
   if (al_is_null(xs) || (xa_list_len(a) >= int64_t{16})) {
     return a;
@@ -2057,6 +2080,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Named fact of canonical form `cn`: `("len-lin" K (C peer) ...)`, peers named through parameter list `ps`, or
 /// `("shape" S)` for a `shape` fact.
+// local
 [[nodiscard]] AlVal xa_air_wproof_named_fact(auto cn, auto ps) {
   if (al_truthy(xa_air_wproof_shape_p(cn))) {
     return al_list("shape", al_nth(int64_t{1}, cn));
@@ -2066,6 +2090,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(C name)` peer terms of canonical terms `ts`, named through parameter list `ps`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_named_terms(auto ts, auto ps, auto acc) {
   if (al_is_null(ts)) {
     return al_reverse(acc);
@@ -2079,6 +2104,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Refine/check substitution of the instructions `i..n-1` (`h.refine` and `h.check` results map to their source).
+// local
 [[nodiscard]] AlVal xa_air_wproof_subst_insts(auto insts, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -2111,6 +2137,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Length-read map of the instructions `i..n-1`: result name -> `(root . kind)` by H2L's own read classification.
+// local
 [[nodiscard]] AlVal xa_air_wproof_lenof_insts(auto insts, auto i, auto n, auto subst, auto valtbl, auto blocks, auto acc) {
   if (i >= n) {
     return acc;
@@ -2203,6 +2230,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
+// local
 [[nodiscard]] AlVal xa_air_wproof_safe_rt_p(auto cn) {
   return al_or(
     al_equal(cn, "rt_b_len"),
@@ -2291,6 +2319,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when AIR-H or AIR-L instruction `ins` cannot invalidate a length relation: no direct, closure or unknown
 /// runtime call, no FBIP reuse, and no heap `write` in its op-table effect mask.
+// local
 [[nodiscard]] AlVal xa_air_wproof_safe_inst_p(auto ins) {
   const auto op = al_str(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -2323,6 +2352,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when instructions `i..n-1` are all kill-free.
+// local
 [[nodiscard]] AlVal xa_air_wproof_safe_insts_p(auto insts, auto i, auto n) {
   if (i >= n) {
     return true;
@@ -2336,6 +2366,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Relations that `br` condition `c-op` having value `truth` establishes on AIR-H: a true `h.num.eq A B` gives the
 /// exact `eval(A) - eval(B) = 0` when both sides normalize (exact promoting arithmetic only; `h.fx.*`, `h.eq` and
 /// ordered comparisons give none).
+// local
 [[nodiscard]] AlVal xa_air_wproof_h_cond_rels(auto fi, auto c_op, auto truth) {
   const auto ins = al_if((al_truthy(truth) && al_eq(xa_air_v_op_tag(c_op), al_sym("var"))), [&]() { return xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(c_op), al_at_c<2>(fi), al_at_c<1>(fi)); }, [&]() { return nullptr; });
   if (al_is_null(ins) ||
@@ -2377,6 +2408,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Relations the edge from block `p` into block `x` establishes (its `br` condition), read by the AIR-L patterns when
 /// `lvl` is set and by the AIR-H `h.num.eq` reader otherwise; none unless every witness origin of the condition (its
 /// length reads and their operands) reaches the branch kill-free, so a length read before a kill is never current.
+// local
 [[nodiscard]] AlVal xa_air_wproof_edge_rels(auto fi, auto p, auto x, auto lvl) {
   const auto blocks = al_at_c<1>(fi);
   const auto term = xa_air_blk_term(al_vec_ref(blocks, p));
@@ -2403,6 +2435,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// blocks already walked; 'none when a predecessor is not walked yet (a back edge), else the intersection over every
 /// predecessor edge of `in(p)` plus the relation its branch establishes, both dropped when `p` holds a kill (the
 /// compared lengths may change before the branch).
+// local
 [[nodiscard]] AlVal xa_air_wproof_preds_rels(auto fi, auto ps, auto x, auto ins, auto lvl, auto acc, auto first) {
   if (al_is_null(ps)) {
     return acc;
@@ -2430,6 +2463,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Forward dataflow over the reverse postorder `rpo`: entry relations of every reached block (`in`, block -> list);
 /// the entry block and a block entered by an unwalked back edge start with none.
+// local
 [[nodiscard]] AlVal xa_air_wproof_rels_walk(auto fi, auto rpo, auto lvl, auto ins) {
   if (al_is_null(rpo)) {
     return ins;
@@ -2448,6 +2482,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// W1 relation of the value `r` an AIR-H constructor defines: `len(r) = eval(N)` for `*-vec-make N fill`, `len(r) = k`
 /// for a `k`-element `h.vec.new`; nil otherwise.
+// local
 [[nodiscard]] AlVal xa_air_wproof_h_ctor_rel(auto fi, auto r) {
   const auto ins = xa_air_h2l_vs_def_inst(r, al_at_c<2>(fi), al_at_c<1>(fi));
   const auto op = al_if(al_is_null(ins), [&]() { return ""; }, [&]() { return al_str(xa_air_inst_op(ins)); });
@@ -2471,6 +2506,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// W1 relations of every argument root of `roots` whose constructor and length operands reach the site before
 /// instruction `i` of block `b` kill-free.
+// local
 [[nodiscard]] AlVal xa_air_wproof_ctor_rels(auto fi, auto roots, auto lvl, auto b, auto i, auto acc) {
   if (al_is_null(roots)) {
     return acc;
@@ -2504,6 +2540,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Argument roots of call operands `args` (position order): the substituted SSA name of a `var`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_arg_roots(auto args, auto subst, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -2537,6 +2574,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
 /// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
 /// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
+// local
 [[nodiscard]] AlVal xa_air_wproof_site_facts(auto fi, auto b, auto i, auto args, auto ins, auto lvl) {
   return xa_air_wproof_site_facts_opt(fi, b, i, args, ins, lvl, true);
 }
@@ -2736,6 +2774,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
 /// the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
+// local
 [[nodiscard]] AlVal xa_air_wproof_entry_facts(auto sl, auto em) {
   if (al_is_null(sl)) {
     return em;
@@ -2748,6 +2787,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fold the sites `ss` of one caller into the candidate entry-fact map `em`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_entry_sites(auto ss, auto em) {
   if (al_is_null(ss)) {
     return em;
@@ -2773,6 +2813,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when argument `j` of every edge into block 0 (the loop back edges of a self-tail-recursive body) is the
 /// block-0 parameter `pn` itself, so an entry fact on it holds on every iteration.
+// local
 [[nodiscard]] AlVal xa_air_wproof_back_id_p(auto blocks, auto b, auto nb, auto bname, auto j, auto pn) {
   if (b >= nb) {
     return true;
@@ -2788,6 +2829,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Argument lists of the `blk-ref` operands of `ops` (switch arms included) that target the block named `bname`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_edges_to(auto ops, auto bname, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -2804,6 +2846,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when argument `j` of every argument list of `eds` is the variable `pn`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_args_id_p(auto eds, auto j, auto pn) {
   if (al_is_null(eds)) {
     return true;
@@ -2818,6 +2861,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when fact `(I . (K . terms))` (or a `shape` fact on `I`) fits callee `fn`: every named position is a `val`
 /// entry parameter that each back edge into block 0 passes unchanged.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fact_fits_p(auto f, auto fn) {
   return xa_air_wproof_idxs_fit_p(
     al_if(al_truthy(xa_air_wproof_shape_p(al_tail(f))), [&]() { return al_list(al_head(f)); }, [&]() { return al_cons(al_head(f), xa_air_wproof_term_idxs(al_tail(al_tail(f)), nullptr)); }),
@@ -2835,6 +2879,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every index of `js` names a `val` block-0 parameter of `fn` that block 0's back edges keep.
+// local
 [[nodiscard]] AlVal xa_air_wproof_idxs_fit_p(auto js, auto fn) {
   if (al_is_null(js)) {
     return true;
@@ -2881,6 +2926,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Facts of `fs` that fit callee `fn`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fit_facts(auto fs, auto fn, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -2893,6 +2939,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 /// entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_mk_twin(auto fn, auto efs) {
   const auto attrs = xa_air_ipa_twin_attrs(xa_air_fn_attrs(fn));
   return xa_air_mk_fn(
@@ -2923,11 +2970,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Total instruction count of a lowered function (the twin trial metric).
+// local
 [[nodiscard]] AlVal xa_air_wproof_ninsts(auto fn) {
   return xa_air_wproof_ninsts_loop(xa_air_fn_blocks(fn), int64_t{0}, int64_t{0});
 }
 
 /// Instruction count of blocks `b..`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_ninsts_loop(auto blocks, auto b, auto acc) {
   if (b >= al_len(blocks)) {
     return acc;
@@ -2943,6 +2992,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Table entry `(vec role fp facts sites owner)`: `role` 'twin, 'base or 'seen, `fp` the pinned AIR-H text (nil when
 /// nothing relies on the body), `facts` a twin's entry facts, `sites` (`"b:i"` -> `(target wits)`), `owner` the twin
 /// of a base or the base of a twin.
+// local
 [[nodiscard]] AlVal xa_air_wproof_entry(auto role, auto fn, auto facts, auto sites, auto owner) {
   return std::vector<AlVal>{
     role,
@@ -2955,6 +3005,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the guard-free twin of callee `fn` (entry facts `efs`) lowers to fewer AIR-L instructions than `fn` (after
 /// the AIR-L cleanup core when a `shape` fact folds guard branches, whose dead blocks only that cleanup removes).
+// local
 [[nodiscard]] AlVal xa_air_wproof_trial_p(auto fn, auto efs, auto dk) {
   const auto tw = xa_air_wproof_mk_twin(fn, efs);
   const auto tbl = xa_sb_put(
@@ -2980,6 +3031,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True for a twin candidate: an `-O2` (`loop-opt`) function with a loop header or a direct user call (a recursion),
 /// the kernels whose repeated checks a certified entry fact can remove (straight-line leaves and `-O1` code keep a
 /// single checked body).
+// local
 [[nodiscard]] AlVal xa_air_wproof_loop_kernel_p(auto fn) {
   return al_and(
     xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "loop-opt"),
@@ -2990,6 +3042,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a block of `blocks` from index `b` carries the `loop-header` attribute or a direct `call`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_has_loop_p(auto blocks, auto b) {
   if (b >= al_len(blocks)) {
     return nullptr;
@@ -3003,6 +3056,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when an instruction of `insts` from index `i` is a direct `call`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_has_call_p(auto insts, auto i) {
   if (i >= al_len(insts)) {
     return nullptr;
@@ -3015,6 +3069,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Twins worth building: callee -> entry facts, for each loop-kernel candidate of `ks` whose fitting facts are
 /// non-empty, whose twin name is free, and whose trial removes code.
+// local
 [[nodiscard]] AlVal xa_air_wproof_pick_twins(auto ks, auto em, auto fm, auto dk, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -3043,6 +3098,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// W3 facts a twin body with entry facts `gefs` forwards at a site: for each entry fact of a caller parameter passed
 /// unchanged at callee position `I`, the same relation with every caller peer mapped to the callee position that
 /// receives it (`pos`), and a `shape` fact as it is; a fact whose peer reaches no position is not forwarded.
+// local
 [[nodiscard]] AlVal xa_air_wproof_w3_facts(auto gefs, auto cps, auto roots, auto pos, auto acc) {
   if (al_is_null(gefs)) {
     return acc;
@@ -3073,6 +3129,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Peer renaming (caller parameter index -> callee position) of canonical terms `ts`, nil when a peer is not passed.
+// local
 [[nodiscard]] AlVal xa_air_wproof_peer_ren(auto ts, auto cps, auto pos, auto acc) {
   if (al_is_null(ts)) {
     return acc;
@@ -3088,6 +3145,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when no term of `ts` names position `i`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_term_idx_free_p(auto ts, auto i) {
   if (al_is_null(ts)) {
     return true;
@@ -3132,6 +3190,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
 /// `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
 /// twin, a `shape` entry fact by containment of its atoms.
+// local
 [[nodiscard]] AlVal xa_air_wproof_retarget(auto ss, auto tw, auto gefs, auto cps, auto subst, auto fi, auto acc) {
   return xa_air_wproof_retarget_fn_opt(ss, tw, gefs, cps, subst, fi, nullptr, acc);
 }
@@ -3198,6 +3257,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_wits(auto efs, auto w12, auto acc) {
   if (al_is_null(efs)) {
     return al_reverse(acc);
@@ -3216,6 +3276,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
 /// no call targeting `tw`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_all_sites(auto sl, auto fm, auto tw, auto acc) {
   if (al_is_null(sl)) {
     return acc;
@@ -3295,6 +3356,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Alias the parameters `ps` (position `j` on) whose incoming arguments over edges `es` resolve to one root.
+// local
 [[nodiscard]] AlVal xa_air_wproof_alias_ps(auto ps, auto j, auto es, auto subst) {
   if (al_is_null(ps)) {
     return subst;
@@ -3311,6 +3373,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The one root argument `j` of every edge of `es` resolves to (ignoring edges that pass `pn` itself), else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_alias_root(auto es, auto j, auto pn, auto subst, auto acc) {
   if (al_is_null(es)) {
     return acc;
@@ -3331,6 +3394,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Twins (callee names) that retargeted sites of the bodies `ks` (`sm`: body -> retarget map) enter, added to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_targets(auto ks, auto sm, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -3345,6 +3409,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Twin targets of the retarget map `m` (keys `ks`), added to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_map_targets(auto ks, auto m, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -3358,6 +3423,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Least set of live twins: those a checked body enters, then those a live twin's body enters, until stable.
+// local
 [[nodiscard]] AlVal xa_air_wproof_live(auto base_ks, auto sm, auto live) {
   const auto nl = xa_air_wproof_targets(
     xa_obj_wasm_bs(al_map_keys(live), nullptr),
@@ -3372,6 +3438,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Output function list (the live twins after every original function) and certificate table over `fns`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_assemble(auto fns, auto tw, auto sm, auto live, auto accf, auto tbl) {
   if (al_is_null(fns)) {
     return al_cons(xa_append_fast(
@@ -3425,6 +3492,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
 /// in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
+// local
 [[nodiscard]] AlVal xa_air_wproof_w3_cands(auto sl, auto fm, auto tw, auto em, auto nm) {
   if (al_is_null(sl)) {
     return em;
@@ -3459,6 +3527,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Fold the sites `ss` of one twin body (entry facts `gefs`, parameters `cps`, analysis record `fi`) into the W3
 /// candidate map `em`; W3 counts only at a site the entry reaches kill-free, and `shape` facts are matched against the
 /// callee's needs (`nm`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_w3_cand_sites(auto ss, auto tw, auto gefs, auto cps, auto fi, auto em, auto nm) {
   if (al_is_null(ss)) {
     return em;
@@ -3513,6 +3582,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Live twins of the bases among `fns`, in module order (appended after every original function, so lifted-lambda
 /// numbering and `-g` names of the original functions do not move).
+// local
 [[nodiscard]] AlVal xa_air_wproof_twins_of(auto fns, auto tw, auto live, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
@@ -3530,6 +3600,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Site lists `(caller . sites-with-facts)` of every function of `fns` (module function names `names`, callee `shape`
 /// needs `nm`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_site_lists(auto fns, auto names, auto nm, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
@@ -3544,6 +3615,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Mark an optimized AIR-H function final (`h-final`), so the per-function pipeline lowers exactly the certified text.
+// local
 [[nodiscard]] AlVal xa_air_wproof_mark_final(auto fn) {
   if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "h-final"))) {
     return fn;
@@ -3674,6 +3746,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
+// local
 [[nodiscard]] AlVal xa_air_wproof_claim_p(auto f) {
   return al_and(
     al_is_pair(f),
@@ -3687,6 +3760,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some parameter of `ps` carries a claim fact.
+// local
 [[nodiscard]] AlVal xa_air_wproof_params_claim_p(auto ps) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -3709,6 +3783,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fact list `fs` without claim facts.
+// local
 [[nodiscard]] AlVal xa_air_wproof_strip_facts(auto fs, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -3721,6 +3796,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Parameters `ps` (index `i` on) without claim facts, each `(I . canon)` of `efs` at its index added as a
 /// `("cert" FACT)` wrapper named through the parameter list `all`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_reparam(auto ps, auto i, auto efs, auto all, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -3739,6 +3815,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fact list `fs` plus the `cert` wrapper of every entry fact of `efs` on parameter index `i`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_cert_facts(auto efs, auto i, auto all, auto fs) {
   if (al_is_null(efs)) {
     return fs;
@@ -3758,6 +3835,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Attribute list `attrs` without the internal `h-final` marker.
+// local
 [[nodiscard]] AlVal xa_air_wproof_drop_final(auto attrs, auto acc) {
   if (al_is_null(attrs)) {
     return al_reverse(acc);
@@ -3770,6 +3848,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `fn` with parameter claims removed (and `efs` seeded as `cert` facts on the function and block-0 parameters) and
 /// without `h-final`; `fn` itself when nothing changes.
+// local
 [[nodiscard]] AlVal xa_air_wproof_reshape(auto fn, auto efs) {
   const auto attrs = xa_air_fn_attrs(fn);
   const auto hf = xa_air_v_has_attr_p(attrs, "h-final");
@@ -3847,6 +3926,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a raw block of `blks` has a parameter or an instruction with a claim fact.
+// local
 [[nodiscard]] AlVal xa_air_wproof_raw_claim_p(auto blks) {
   if (al_is_null(blks)) {
     return nullptr;
@@ -3859,6 +3939,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when an instruction of the list `xs` carries a claim fact.
+// local
 [[nodiscard]] AlVal xa_air_wproof_insts_claim_p(auto xs) {
   if (!al_is_pair(xs)) {
     return nullptr;
@@ -3870,6 +3951,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Instruction list `xs` with claim facts removed from every instruction.
+// local
 [[nodiscard]] AlVal xa_air_wproof_strip_insts(auto xs, auto acc) {
   if (!al_is_pair(xs)) {
     return al_reverse(acc);
@@ -3896,6 +3978,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Strip loop of xa-air-wproof-strip-raw.
+// local
 [[nodiscard]] AlVal xa_air_wproof_strip_raw_loop(auto blks, auto acc) {
   if (al_is_null(blks)) {
     return al_reverse(acc);
@@ -3915,11 +3998,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy of vector `v` with slot `i` replaced by `x`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_vec_with(auto v, auto i, auto x) {
   return xa_air_list_to_vec(xa_air_wproof_vec_with_loop(v, al_fx_sub(al_len(v), int64_t{1}), i, x, nullptr));
 }
 
 /// Slots `0..k` of `v` as a list, slot `i` replaced by `x`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_vec_with_loop(auto v, auto k, auto i, auto x, auto acc) {
   if (k < int64_t{0}) {
     return acc;
@@ -3935,12 +4020,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
+// local
 [[nodiscard]] AlVal xa_air_wproof_refs_cert_p(auto fn, auto tbl, auto bases) {
   const auto blocks = xa_air_fn_blocks(fn);
   return xa_air_wproof_refs_blks(blocks, int64_t{0}, al_len(blocks), tbl, bases);
 }
 
 /// Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_refs_blks(auto blocks, auto b, auto nb, auto tbl, auto bases) {
   if (b >= nb) {
     return nullptr;
@@ -3968,6 +4055,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_refs_insts(auto insts, auto i, auto n, auto tbl, auto bases) {
   if (i >= n) {
     return nullptr;
@@ -3991,6 +4079,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
 /// function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+// local
 [[nodiscard]] AlVal xa_air_wproof_cert_callee_p(auto cn, auto tbl, auto bases) {
   if ((!al_is_str(cn)) ||
     (al_is_null(bases) &&
@@ -4086,6 +4175,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Retargeted copies of blocks `b..nb-1`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_rt_blks(auto blocks, auto b, auto nb, auto fname, auto sm, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -4135,6 +4225,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Retargeted copies of instructions `i..n-1` of block `b`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_rt_insts(auto insts, auto i, auto n, auto b, auto fname, auto sm, auto acc) {
   if (i >= n) {
     return al_reverse(acc);
@@ -4171,11 +4262,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Call operands `args` with the callee replaced by the twin of site entry `se`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_rt_args(auto args, auto se) {
   return al_cons(al_list(xa_air_v_op_tag(al_head(args)), al_head(se)), al_tail(args));
 }
 
 /// The `("wproof" (ID ("ops" V ...) ("wit" (I KIND FACT) ...)))` attribute of a retargeted site.
+// local
 [[nodiscard]] AlVal xa_air_wproof_clause(auto fname, auto key, auto args, auto se) {
   return al_list(
     "wproof",
@@ -4188,6 +4281,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// SSA names of the `var` operands of `args` (nil for any other operand).
+// local
 [[nodiscard]] AlVal xa_air_wproof_op_names(auto args, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -4200,6 +4294,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(C name)` peer terms of a named `len-lin` fact as a Pillar C term list over parameter names, starting from `ts`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_seed_terms(auto xs, auto ts) {
   if (al_eq(ts, al_sym("bad"))) {
     return al_sym("bad");
@@ -4295,6 +4390,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record `d < len(p)` for each `len(p) >= len(s) + c` (`c >= k`) of every `s` of `bs`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_off_ub(auto d, auto k, auto bs, auto ml) {
   if (al_is_null(bs)) {
     return ml;
@@ -4309,6 +4405,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record `d < len(p)` for each `(p . c)` of `ents` with `c >= k`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_off_ub_one(auto d, auto k, auto ents, auto ml) {
   if (al_is_null(ents)) {
     return ml;
@@ -4325,6 +4422,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Vector-family header subtags (plain vector and the packed families), whose count word sits at +3.
+// local
 [[nodiscard]] AlVal xa_air_wproof_vec_subtag_p(auto k) {
   return (al_is_int(k) &&
     ((k == int64_t{104}) ||
@@ -4336,6 +4434,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`.
+// local
 // !unique: acc: !map, -> !map
 [[nodiscard]] AlMap xa_air_wproof_l_pdefs(auto blocks, auto b, auto nb, AlMap acc) {
   if (b >= nb) {
@@ -4351,6 +4450,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Definitions of the parameters `ps` (position `j` on) of block `b`.
+// local
 // !unique: acc: !map, -> !map
 [[nodiscard]] AlMap xa_air_wproof_l_pdef_ps(auto ps, auto b, auto j, AlMap acc) {
   if (al_is_null(ps)) {
@@ -4382,6 +4482,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
+// local
 // !unique: acc: !map, -> !map
 [[nodiscard]] AlMap xa_air_wproof_l_edge_ops(auto ops, auto b, AlMap acc) {
   if (al_is_null(ops)) {
@@ -4404,6 +4505,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// AIR-L analysis record: as xa-air-wproof-h-info, with slot 4 holding `(pdefs . edges)` instead of a length map.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_info(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -4440,6 +4542,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fi_at(auto fi, auto b) {
   return std::vector<AlVal>{
     al_at_c<0>(fi),
@@ -4458,6 +4561,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fi_ws(auto fi, auto ws) {
   return std::vector<AlVal>{
     al_at_c<0>(fi),
@@ -4477,6 +4581,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
 /// through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_tag0_p(auto fi, auto v, auto b, auto steps) {
   if ((!al_is_int(b)) || (b < int64_t{0}) || (steps <= int64_t{0})) {
     return nullptr;
@@ -4500,6 +4605,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the edge `p -> b` is the true edge of a fixnum tag test of `v`'s value word.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_tag0_edge_p(auto fi, auto p, auto b, auto v) {
   const auto term = xa_air_blk_term(al_vec_ref(al_at_c<1>(fi), p));
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -4538,6 +4644,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when one of the operands `ops` is the value word of root `vr`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_bits_of_p(auto fi, auto ops, auto vr) {
   if (al_is_null(ops)) {
     return nullptr;
@@ -4554,6 +4661,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Defining instruction of the root of AIR-L operand `op`, or nil (parameters, immediates).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_def(auto fi, auto op) {
   const auto r = xa_air_h2l_vs_root(op, al_at_c<3>(fi));
   if (al_is_null(r)) {
@@ -4564,6 +4672,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Call target of `call.rt` instruction `ins`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_rt_name(auto ins) {
   const auto args = al_if(al_is_null(ins), [&]() { return nullptr; }, [&]() { return xa_air_inst_args(ins); });
   if ((!al_is_null(ins)) &&
@@ -4577,6 +4686,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for an immediate operand `(i k)` with value `k`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_imm_p(auto op, auto k) {
   return (al_eq(xa_air_v_op_tag(op), al_sym("imm-i")) &&
     al_is_int(xa_air_v_op_arg1(op)) &&
@@ -4584,6 +4694,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Index of the block that defines root `r` of an AIR-L value, else -1.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_def_blk(auto fi, auto r) {
   const auto ve = xa_air_v_val_entry(r, al_at_c<2>(fi));
   const auto vb = al_if(al_is_pair(ve), [&]() { return al_nth(int64_t{3}, ve); }, [&]() { return nullptr; });
@@ -4596,6 +4707,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the value `x` is proven a vector-family object on entry to block `b`: some block on its dominator chain
 /// is entered only through the true edge of `l.eq (l.and (l.load X -5) 248) SUB` with a vector subtag `SUB`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_vec_p(auto fi, auto x, auto b, auto steps) {
   if ((b < int64_t{0}) || (steps <= int64_t{0})) {
     return nullptr;
@@ -4629,6 +4741,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when root `x` carries a compiler-proven vector-family kind fact (a parameter or value fact H2L and the
 /// closed-world analysis maintain; no AIR-L pass weakens it), so its count word at +3 is its length.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_vec_kind_p(auto fi, auto x) {
   const auto fs = xa_air_v_val_facts(x, al_at_c<2>(fi));
   return al_or(
@@ -4660,6 +4773,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the edge `p -> b` is the true edge of a vector subtag test of `x`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_subtag_edge_p(auto fi, auto p, auto b, auto x) {
   const auto term = xa_air_blk_term(al_vec_ref(al_at_c<1>(fi), p));
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -4711,6 +4825,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when AIR-L value operand `op` is a fixnum by construction: a length routine result, an integer constant, an
 /// `l.fix.word`, a value H2L tagged `fix`, or a join parameter every incoming argument of which is one of those.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_fix_p(auto fi, auto op) {
   const auto ins = xa_air_wproof_l_def(fi, op);
   const auto r = xa_air_h2l_vs_root(op, al_at_c<3>(fi));
@@ -4743,6 +4858,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when argument `j` of every incoming edge of `eds` has a fixnum-producing definition.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_fix_eds_p(auto fi, auto eds, auto j) {
   if (al_is_null(eds)) {
     return true;
@@ -4765,6 +4881,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when AIR-L instruction `ins` always defines a fixnum (see xa-air-wproof-l-fix-p).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_fix_def_p(auto ins) {
   const auto o = al_str(xa_air_inst_op(ins));
   const auto cn = xa_air_wproof_rt_name(ins);
@@ -4794,6 +4911,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when block `b` (where the result of the checked `l.{add,sub,mul}.ovf` instruction `ovf` is used) is dominated
 /// by that operation's no-overflow (false) flag edge: some block on `b`'s dominator chain is entered only through it.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_noovf_p(auto fi, auto ovf, auto b) {
   const auto fl = al_nth(int64_t{1}, xa_air_inst_dsts(ovf));
   return al_and(
@@ -4805,6 +4923,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Dominator walk of xa-air-wproof-l-noovf-p for flag name `flag` from block `b`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_noovf_at(auto fi, auto flag, auto b, auto steps) {
   if ((!al_is_int(b)) || (b < int64_t{0}) || (steps <= int64_t{0})) {
     return nullptr;
@@ -4828,6 +4947,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the edge `p -> b` is the false edge of a `br` on the variable `flag`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_false_edge_p(auto fi, auto p, auto b, auto flag) {
   const auto term = xa_air_blk_term(al_vec_ref(al_at_c<1>(fi), p));
   const auto targs = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -4839,6 +4959,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Linear sum `ea + s*eb` of two normal forms (`s` = 1 or -1), nil past the Pillar C bound.
+// local
 [[nodiscard]] AlVal xa_air_wproof_nf_add(auto ea, auto eb, auto s) {
   if (al_is_null(ea) || al_is_null(eb)) {
     return nullptr;
@@ -4854,6 +4975,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Normal form `k * e`, nil past the bound.
+// local
 [[nodiscard]] AlVal xa_air_wproof_nf_scale(auto e, auto k, [[maybe_unused]] auto acc) {
   if (al_is_null(e)) {
     return nullptr;
@@ -4863,6 +4985,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scale loop of xa-air-wproof-nf-scale over terms `ts`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_nf_scale_ts(auto ts, auto k, auto c0, auto acc) {
   if (!al_truthy(xa_air_lin_ok_p(c0))) {
     return nullptr;
@@ -4882,6 +5005,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Exact normal form of the AIR-L `val` operand `op` (a fixnum value over length roots), or nil; `fuel` bounds the
 /// definition chain (joins evaluate every incoming argument and must agree).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_eval(auto fi, auto op, auto fuel) {
   const auto r = xa_air_h2l_vs_root(op, al_at_c<3>(fi));
   const auto ins = al_if((al_is_null(r) || (fuel <= int64_t{0})), [&]() { return nullptr; }, [&]() { return xa_air_h2l_vs_def_inst(r, al_at_c<2>(fi), al_at_c<1>(fi)); });
@@ -4944,16 +5068,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Sub-evaluation step of xa-air-wproof-l-eval with one unit of fuel spent (keeps the walk tail-call shaped).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_ev(auto fi, auto op, auto fuel) {
   return xa_air_wproof_l_eval(fi, op, al_fx_sub(fuel, int64_t{1}));
 }
 
 /// Sub-evaluation step of xa-air-wproof-l-ieval with one unit of fuel spent.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_iev(auto fi, auto op, auto fuel) {
   return xa_air_wproof_l_ieval(fi, op, al_fx_sub(fuel, int64_t{1}));
 }
 
 /// Normal form of a multiplication by an integer constant (either operand order), or nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_eval_mul(auto fi, auto a, auto b, auto fuel) {
   const auto ea = xa_air_wproof_l_eval(fi, a, al_fx_sub(fuel, int64_t{1}));
   const auto eb = xa_air_wproof_l_eval(fi, b, al_fx_sub(fuel, int64_t{1}));
@@ -4969,6 +5096,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Normal form of block parameter `r`: every incoming edge's argument at its position evaluates to one equal form.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_eval_param(auto fi, auto r, auto fuel) {
   const auto pd = xa_sb_get_val(r, al_head(al_at_c<4>(fi)));
   const auto eds = [&]() -> AlVal {
@@ -4989,6 +5117,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Common normal form of argument `j` over incoming edges `eds`, or nil when one differs or does not evaluate.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_eval_eds(auto fi, auto eds, auto j, auto fuel, auto acc, auto first) {
   if (al_is_null(eds)) {
     return acc;
@@ -5013,6 +5142,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(scale . form)` of the raw AIR-L `i64` operand `op`, whose value is `scale * form` (scale 8 for fixnum value words,
 /// 1 for raw counts), or nil. A checked `*.ovf` result counts only where its no-overflow edge dominates the context
 /// block (slot 8), and `l.shl 3` only over a small form that cannot wrap.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_ieval(auto fi, auto op, auto fuel) {
   const auto ins = al_if((fuel <= int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_wproof_l_def(fi, op); });
   const auto o = al_if(al_is_null(ins), [&]() { return ""; }, [&]() { return al_str(xa_air_inst_op(ins)); });
@@ -5079,6 +5209,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(scale . form)` of an AIR-L integer add or subtract: both operands at one scale, or an immediate (either order for
 /// an add) divisible by the scale; a wrapping `l.add` only over small length forms (no `i64` wrap is possible).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_ieval_add(auto fi, auto o, auto args0, auto fuel) {
   const auto args = [&]() -> AlVal {
     if ((!(al_equal(o, "l.sub.ovf"))) &&
@@ -5119,6 +5250,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(scale . form)` of a checked AIR-L multiply by an immediate (either order): `m * scale * form`, at scale 8 when that
 /// factor is a multiple of 8, else at scale 1.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_ieval_mul(auto fi, auto args, auto fuel) {
   const auto a = al_nth(int64_t{0}, args);
   const auto b = al_nth(int64_t{1}, args);
@@ -5165,6 +5297,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True for a normal form whose raw `i64` sum of two or `l.shl 3` scaling cannot wrap: at most 4 terms, coefficient
 /// magnitudes summing to at most 1024, and a Pillar C bounded constant (lengths stay below 2^48, value below 2^59).
+// local
 [[nodiscard]] AlVal xa_air_wproof_small_nf_p(auto e) {
   return al_and(
     (xa_list_len(al_tail(e)) <= int64_t{4}),
@@ -5180,6 +5313,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Sum of the coefficient magnitudes of `ts` (from `acc`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_small_ts_p(auto ts, auto acc) {
   if (al_is_null(ts)) {
     return acc;
@@ -5192,6 +5326,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Relations the AIR-L condition `c-op` having value `truth` establishes (the H2L lowering patterns of `h.num.eq`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_cond_rels(auto fi, auto c_op, auto truth) {
   const auto ins = xa_air_wproof_l_def(fi, c_op);
   const auto r = al_if(al_is_null(ins), [&]() { return xa_air_h2l_vs_root(c_op, al_at_c<3>(fi)); }, [&]() { return nullptr; });
@@ -5203,6 +5338,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Relations of a `b1` join parameter `r`: those every incoming argument establishes with value `truth`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_join_rels(auto fi, auto r, auto truth) {
   const auto pd = xa_sb_get_val(r, al_head(al_at_c<4>(fi)));
   const auto eds = [&]() -> AlVal {
@@ -5223,6 +5359,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Intersection over incoming edges `eds` of the relations their argument `j` establishes.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_join_eds(auto fi, auto eds, auto j, auto truth, auto acc, auto first) {
   if (al_is_null(eds)) {
     return acc;
@@ -5245,6 +5382,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Relations of one AIR-L comparison instruction `ins` with value `truth`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_cmp_rels(auto fi0, auto ins, auto truth) {
   const auto fi = [&]() -> AlVal {
     if (al_is_null(ins)) {
@@ -5300,6 +5438,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(list ea - eb)` when both forms exist and the difference has a length term, else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_diff_rel(auto ea, auto eb) {
   const auto d = al_if((al_is_null(ea) || al_is_null(eb)), [&]() { return nullptr; }, [&]() { return xa_air_lin_sub(ea, eb, int64_t{0}); });
   if (al_is_pair(d) && al_is_pair(al_tail(d))) {
@@ -5311,6 +5450,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// W1 relation of the AIR-L value `r` defined by a surviving `*-vec-make N fill` (`len(r) = eval(N)`), or by the
 /// lowered `h.vec.new` (a plain vector `l.alloc` with subtag 104 whose count word holds `k`: `len(r) = k`), else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_ctor_rel(auto fi, auto r) {
   const auto ins = xa_air_h2l_vs_def_inst(r, al_at_c<2>(fi), al_at_c<1>(fi));
   const auto cn = xa_air_wproof_rt_name(ins);
@@ -5349,6 +5489,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Entry facts `(I . canon)` that the witness list `wits` (`(I KIND FACT)`) claims.
+// local
 [[nodiscard]] AlVal xa_air_wproof_wit_facts(auto wits, auto acc) {
   if (al_is_null(wits)) {
     return al_reverse(acc);
@@ -5373,6 +5514,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// call operands `args` and `wproof` clause `cl`, re-derives every claimed fact from the final AIR-L: W1/W2 relations
 /// through xa-air-wproof-site-facts (a `shape` fact by containment of its atoms), and W3 only from the entry facts of a
 /// `(wproof-body twin ...)` function whose parameters block 0 never rebinds and whose entry reaches the site kill-free.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_site_ok_p(auto fi, auto b, auto i, auto args, auto cl, auto ins) {
   const auto wits = al_if((al_is_pair(cl) && al_is_pair(al_tail(cl)) && al_is_pair(al_nth(int64_t{2}, cl))), [&]() { return al_tail(al_nth(int64_t{2}, cl)); }, [&]() { return nullptr; });
   const auto need = xa_air_wproof_wit_facts(wits, nullptr);
@@ -5408,6 +5550,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Checked operands, callee and attributes of one AIR-L call site `(callee-op args attrs)`: unchanged when its clause
 /// re-derives (operand names refreshed in `ops`), else demoted to the checked same-rep partner without a clause;
 /// `strict` collects an error instead of demoting. Returns `(vec args attrs err)`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_site(auto fi, auto b, auto i, auto args, auto attrs, auto ins, auto strict) {
   const auto cn = xa_air_v_callee_name(args);
   const auto cl = xa_air_wproof_clause_of(attrs);
@@ -5456,6 +5599,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when operands `args` of opcode `op` are a direct call of a worker in `ws` (the twins the gate retargeted this
 /// function to, plus every module twin for the backstop); a merely worker-named user function is never a worker.
+// local
 [[nodiscard]] AlVal xa_air_wproof_worker_call_p(auto op, auto args, auto ws) {
   return al_and(
     (al_equal(op, "call") ||
@@ -5479,6 +5623,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worker set of function `fn`: the targets its `wproof-calls` attribute names, added to `acc`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_fn_workers(auto fn, auto acc) {
   return xa_air_wproof_names_set(xa_air_wproof_calls_of(fn), acc);
 }
@@ -5489,6 +5634,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tail (after the key) of the first list attribute `(key ...)` of `attrs`, else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_attr_tail(auto attrs, auto k) {
   if (al_is_null(attrs)) {
     return nullptr;
@@ -5500,6 +5646,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Set `acc` with every string of `xs` added.
+// local
 [[nodiscard]] AlVal xa_air_wproof_names_set(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -5512,12 +5659,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_has_sites_p(auto fn, auto ws) {
   const auto blocks = xa_air_fn_blocks(fn);
   return xa_air_wproof_l_has_blks(blocks, int64_t{0}, al_len(blocks), ws);
 }
 
 /// Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_has_blks(auto blocks, auto b, auto nb, auto ws) {
   if (b >= nb) {
     return nullptr;
@@ -5550,6 +5699,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan of instructions `i..n-1` for xa-air-wproof-l-has-sites-p.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_has_insts(auto insts, auto i, auto n, auto ws) {
   if (i >= n) {
     return nullptr;
@@ -5569,6 +5719,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checked copies of instructions `i..n-1` of block `b`: `(insts . errs)`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_insts(auto fi, auto insts, auto i, auto n, auto b, auto ins, auto strict, auto acc, auto errs) {
   if (i >= n) {
     return al_cons(al_reverse(acc), errs);
@@ -5611,6 +5762,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checked copies of blocks `b..nb-1`: `(blocks . errs)`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_blks(auto fi, auto b, auto nb, auto ins, auto strict, auto acc, auto errs) {
   if (b >= nb) {
     return al_cons(al_reverse(acc), errs);
@@ -5689,6 +5841,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `(fn' . errs)` after re-deriving every `wproof` site of AIR-L function `fn` whose callee is in the worker set `ws`
 /// or that carries a clause (demoting, or with `strict` reporting).
+// local
 [[nodiscard]] AlVal xa_air_wproof_l_run(auto fn, auto strict, auto ws) {
   if (!(al_truthy(xa_air_wproof_l_has_sites_p(fn, ws)))) {
     return al_cons(fn, nullptr);
@@ -5726,6 +5879,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Symbol operands of `ops` naming a worker of `ws` outside the callee position (C-U2), as errors consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_u2_ops(auto ops, auto fname, auto ws, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -5749,6 +5903,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// C-U2 errors of blocks `b..nb-1`: a worker of `ws` named by any operand other than a direct call's callee.
+// local
 [[nodiscard]] AlVal xa_air_wproof_u2_blks(auto blocks, auto b, auto nb, auto fname, auto ws, auto acc) {
   if (b >= nb) {
     return acc;
@@ -5779,6 +5934,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// C-U2 errors of instructions `i..`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_u2_insts(auto insts, auto i, auto fname, auto ws, auto acc) {
   if (i >= al_len(insts)) {
     return acc;
@@ -5804,6 +5960,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// every call of a worker (a module twin or a target the function's `wproof-calls` names) must re-derive its `wproof`
 /// clause (rejecting instead of demoting), no operand names a worker outside a direct call, and the claim facts obey
 /// xa-air-wproof-fact-errs; errors are consed onto `errs`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_verify_fns(auto fns, auto tm, auto errs) {
   if (al_is_null(fns)) {
     return errs;
@@ -5821,6 +5978,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Map of every twin of `fns` (name -> its `wproof-body` entry facts).
+// local
 [[nodiscard]] AlVal xa_air_wproof_twin_map(auto fns, auto acc) {
   if (al_is_null(fns)) {
     return acc;
@@ -5835,6 +5993,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Errors for the sites among `ops`-carrying instructions `xs` (instructions or terminators as `(op args attrs)`)
 /// whose clause facts differ from the entry list of the twin they enter (`tm`).
+// local
 [[nodiscard]] AlVal xa_air_wproof_xchk(auto xs, auto tm, auto fname, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -5872,6 +6031,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(op args attrs)` triples of every instruction and terminator of blocks `b..nb-1`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_triples(auto blocks, auto b, auto nb, auto acc) {
   if (b >= nb) {
     return acc;
@@ -5910,6 +6070,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Cross-check loop of xa-air-wproof-verify-mod.
+// local
 [[nodiscard]] AlVal xa_air_wproof_verify_xmod(auto fns, auto tm, auto errs) {
   if (al_is_null(fns) || (al_len(tm) == int64_t{0})) {
     return errs;
@@ -5935,6 +6096,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a parameter of `ps` carries an internal `cert` wrapper.
+// local
 [[nodiscard]] AlVal xa_air_wproof_cert_left_p(auto ps) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -5946,6 +6108,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the fact list `fs` holds a `cert` wrapper.
+// local
 [[nodiscard]] AlVal xa_air_wproof_cert_in_p(auto fs) {
   if (al_is_null(fs)) {
     return nullptr;
@@ -5958,6 +6121,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when instruction `i` of `insts` cannot kill a witness whose operand chain holds the roots of `own`: a safe
 /// instruction (xa-air-wproof-safe-inst-p), or a store into a still-unescaped fresh allocation outside that chain.
+// local
 [[nodiscard]] AlVal xa_air_wproof_kf_inst_p(auto fi, auto own, auto insts, auto i) {
   const auto ins = al_vec_ref(insts, i);
   const auto args = xa_air_inst_args(ins);
@@ -6003,6 +6167,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when instructions `k..i` of `insts` use the allocation `b` only as an `l.store` base: no tag, call, stored
 /// value, address arithmetic or other alias of it exists yet, so a store into it cannot reach a witnessed value.
+// local
 [[nodiscard]] AlVal xa_air_wproof_noesc_p(auto fi, auto b, auto insts, auto k, auto i) {
   const auto x = al_if((k > i), [&]() { return nullptr; }, [&]() { return al_vec_ref(insts, k); });
   const auto as = al_if(al_is_null(x), [&]() { return nullptr; }, [&]() { return xa_air_inst_args(x); });
@@ -6024,6 +6189,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when an operand of `ops` (nested lists included) is a variable whose root is `b`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_esc_p(auto ops, auto b, auto subst) {
   if (!al_is_pair(ops)) {
     return nullptr;
@@ -6038,6 +6204,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when instructions `i..n-1` of `insts` are kill-free for the chain `own`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_kf_insts_p(auto fi, auto own, auto insts, auto i, auto n) {
   if (i >= n) {
     return true;
@@ -6222,6 +6389,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(positions . own)` of the witness origins in the operand chains of `ops`: the `(b . i)` of every defining
 /// non-`h.const` instruction (through refine/check substitution, operands and AIR-L join arguments), `own` the roots
 /// seen; `l.tag X 5` owns `X` without walking its construction stores. 'bad past `fuel` or for an unknown position.
+// local
 [[nodiscard]] AlVal xa_air_wproof_anchors(auto fi, auto lvl, auto ops, auto fuel, auto own, auto acc) {
   if (al_is_null(ops)) {
     return al_cons(acc, own);
@@ -6264,6 +6432,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Incoming arguments of AIR-L join parameter `r` over every edge (none for an entry or unknown parameter).
+// local
 [[nodiscard]] AlVal xa_air_wproof_join_args(auto fi, auto r) {
   const auto pd = xa_sb_get_val(r, al_head(al_at_c<4>(fi)));
   const auto eds = [&]() -> AlVal {
@@ -6280,6 +6449,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Argument `j` of each edge `(pred . args)` of `eds`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_nth_args(auto eds, auto j, auto acc) {
   if (al_is_null(eds)) {
     return acc;
@@ -6291,6 +6461,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
+// local
 [[nodiscard]] AlVal xa_air_wproof_def_pos(auto fi, auto r) {
   const auto ve = xa_air_v_val_entry(r, al_at_c<2>(fi));
   const auto blocks = al_at_c<1>(fi);
@@ -6328,6 +6499,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the destination list `ds` names `r`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_dsts_have_p(auto ds, auto r) {
   if (al_is_null(ds)) {
     return nullptr;
@@ -6351,6 +6523,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when each origin `(q . j)` of `as` reaches the target kill-free.
+// local
 [[nodiscard]] AlVal xa_air_wproof_poss_kf_p(auto fi, auto own, auto as, auto b, auto i) {
   if (al_is_null(as)) {
     return true;
@@ -6378,6 +6551,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Facts of `fs` without the raw `("shape" "*" ...)` site atom sets.
+// local
 [[nodiscard]] AlVal xa_air_wproof_cooked(auto fs, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -6390,11 +6564,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Atom `"w:O:K:V"` of the word at tagged offset `o`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_w_atom(auto o, auto k, auto v) {
   return al_cat("w:", al_cat(al_str(o), al_cat(":", al_cat(k, al_cat(":", v)))));
 }
 
 /// Struct symbol a constant operand names (`h.const (sym S)`, through `l.val.bits` on AIR-L), else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_sym_of(auto fi, auto op) {
   const auto d = al_if(al_eq(xa_air_v_op_tag(op), al_sym("var")), [&]() { return xa_air_wproof_l_def(fi, op); }, [&]() { return nullptr; });
   const auto o = al_if(al_is_null(d), [&]() { return ""; }, [&]() { return al_str(xa_air_inst_op(d)); });
@@ -6409,6 +6585,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Integer a constant operand names (an immediate or `h.const (i K)`), else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_int_of(auto fi, auto op) {
   const auto d = al_if(al_eq(xa_air_v_op_tag(op), al_sym("var")), [&]() { return xa_air_wproof_l_def(fi, op); }, [&]() { return nullptr; });
   const auto a = al_if(((!al_is_null(d)) && al_equal(al_str(xa_air_inst_op(d)), "h.const")), [&]() { return al_head(xa_air_inst_args(d)); }, [&]() { return op; });
@@ -6440,6 +6617,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Atoms of the tagged allocation `xop` that `l.tag` defines as `r`: the `l.alloc (i SIZE) (i HDR)` in the same block
 /// and every store into it between the allocation and the tag; nil when the pointer escapes before the tag.
+// local
 [[nodiscard]] AlVal xa_air_wproof_alloc_atoms(auto fi, auto r, auto xop) {
   const auto x = al_if(al_eq(xa_air_v_op_tag(xop), al_sym("var")), [&]() { return xa_air_v_op_arg1(xop); }, [&]() { return nullptr; });
   const auto ap = al_if(al_is_null(x), [&]() { return nullptr; }, [&]() { return xa_air_wproof_def_pos(fi, x); });
@@ -6473,6 +6651,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Atoms `acc` updated by the instructions `i..n-1` before the tag of allocation `x`: a constant store at a fixed
 /// offset sets that word's atom, any other store there clears it, and any other use of `x` (an escape) gives nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_store_atoms(auto fi, auto insts, auto i, auto n, auto x, auto acc) {
   if (i >= n) {
     return acc;
@@ -6514,6 +6693,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Atoms of `as` that do not start with `pfx`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_drop_pfx(auto as, auto pfx, auto acc) {
   if (al_is_null(as)) {
     return al_reverse(acc);
@@ -6634,6 +6814,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Atom of the equality `probe = konst` on root `r` (see xa-air-wproof-cond-atoms), else nil.
+// local
 [[nodiscard]] AlVal xa_air_wproof_eq_atom(auto fi, auto probe, auto konst, auto r) {
   const auto pr = xa_air_wproof_probe(fi, probe, r);
   const auto k = al_if(al_is_null(pr), [&]() { return nullptr; }, [&]() { return xa_air_wproof_int_of(fi, konst); });
@@ -6658,6 +6839,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Probe shape of operand `op` on root `r`: `("tag")`, `("sub")`, `("hsz")`, `("cnt8")`, `("cnt")` or `("w" O)`.
+// local
 [[nodiscard]] AlVal xa_air_wproof_probe(auto fi, auto op, auto r) {
   const auto d = xa_air_wproof_l_def(fi, op);
   const auto o = al_if(al_is_null(d), [&]() { return ""; }, [&]() { return al_str(xa_air_inst_op(d)); });
@@ -7178,6 +7360,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
+// local
 [[nodiscard]] AlVal xa_air_l_r1w_fx_fix(auto blocks, auto nb, auto blkidx, auto rt0_p, auto in_m, auto rem) {
   if ((rem <= int64_t{0}) || (nb > int64_t{384})) {
     return AlMap{};

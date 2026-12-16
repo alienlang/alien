@@ -65,6 +65,7 @@ def xa_dw_uleb(v):
     return xa_dwc_bytes(xa_dwc_uleb(v, None))
 
 # Push the SLEB128 encoding of an integer onto a reversed byte list.
+# local
 def xa_dw_sleb_rev(v, acc):
     lo = (v & 127)
     hi = (v >> 7)
@@ -104,6 +105,7 @@ def xa_dw_zeros(n):
         return xa_dw_zeros_loop(n, bytes_u64(0))
 
 # Grow a zero string geometrically until it covers `n` bytes.
+# local
 def xa_dw_zeros_loop(n, z):
     if (al_len(z) >= n):
         return al_sub(z, 0, n)
@@ -123,6 +125,7 @@ def xa_dw_digits(s, i):
         return xa_dw_digits_loop(s, i, n, 0)
 
 # Accumulate decimal digits of `s[i..n)` into `acc`.
+# local
 def xa_dw_digits_loop(s, i, n, acc):
     if (i >= n):
         return acc
@@ -142,6 +145,7 @@ def xa_dw_skip_ws(s, i, n):
         return j
 
 # Index just past the terminator `term` of a string or bar symbol whose body starts at `i` (escapes skip a byte).
+# local
 def xa_dw_skip_delim(s, i, n, term):
     if (i >= n):
         return n
@@ -190,6 +194,7 @@ def xa_dw_skip_datum(s, i, n, depth):
                 return xa_dw_skip_datum(s, e, n, depth)
 
 # Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
+# local
 def xa_dw_unbar(s, i, n, acc):
     if (i >= n):
         return xa_dw_join(reverse(acc))
@@ -199,6 +204,7 @@ def xa_dw_unbar(s, i, n, acc):
         return xa_dw_unbar(s, al_wrap((i + 1)), n, cons(al_sub(s, i, al_wrap((i + 1))), acc))
 
 # The symbol token at or after `i` as `(downcased-text . end)`, or nil when the next datum is not a symbol.
+# local
 def xa_dw_read_sym(s, i, n):
     j = xa_dw_skip_ws(s, i, n)
     if (j >= n):
@@ -213,6 +219,7 @@ def xa_dw_read_sym(s, i, n):
         return cons(string_downcase(al_sub(s, j, e)), e)
 
 # The name of a definition whose header follows `i`: a plain symbol, or the first symbol of a generic header list.
+# local
 def xa_dw_read_def_name(s, i, n):
     j = xa_dw_skip_ws(s, i, n)
     if ((j < n) and al_num_eq(al_at(s, j), 40)):
@@ -236,6 +243,7 @@ def xa_dw_def_head_p(hd):
     )
 
 # True for a head that declares rather than runs code (it does not start the top-level init code).
+# local
 def xa_dw_decl_head_p(hd):
     return al_or(
         xa_dw_def_head_p(hd),
@@ -276,6 +284,7 @@ def xa_dw_decl_head_p(hd):
     )
 
 # Generated function names of a struct with fields `fields`: constructor, predicate, accessors and updaters.
+# local
 def xa_dw_struct_names(nm, fields, acc):
     if (fields is None):
         return cons(("make-" + nm), cons((nm + "-p"), acc))
@@ -284,6 +293,7 @@ def xa_dw_struct_names(nm, fields, acc):
         return xa_dw_struct_names(nm, tail(fields), cons((nm + ("-with-" + f)), cons((nm + ("-" + f)), acc)))
 
 # Field names of the struct field specs from `i` up to the form's closing parenthesis (unwrapping grouped `((f T) ...)`).
+# local
 def xa_dw_struct_fields(s, i, n, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -305,6 +315,7 @@ def xa_dw_struct_fields(s, i, n, acc):
         return xa_dw_struct_fields(s, xa_dw_skip_datum(s, j, n, 0), n, (acc if (r is None) else cons(head(r), acc)))
 
 # Record `(name . off)` for every name in `names`, each qualified by `pfx`.
+# local
 def xa_dw_add_names(names, pfx, off, acc):
     if (names is None):
         return acc
@@ -313,6 +324,7 @@ def xa_dw_add_names(names, pfx, off, acc):
 
 # Entries of one list form starting at `j` whose head symbol `hd` ends at `he`: a definition's name, a struct's
 # generated names, or nothing.
+# local
 def xa_dw_form_entries(s, n, j, hd, he, pfx, acc):
     if al_truthy(xa_dw_def_head_p(hd)):
         nm = xa_dw_read_def_name(s, he, n)
@@ -342,6 +354,7 @@ def xa_dw_form_entries(s, n, j, hd, he, pfx, acc):
 
 # Generated function names of the variants of a `data` form from `i` to its closing parenthesis: each variant's
 # constructor and `-p` predicate, and a `<variant>-<field>` accessor per field.
+# local
 def xa_dw_data_names(s, i, n, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -358,6 +371,7 @@ def xa_dw_data_names(s, i, n, acc):
         return xa_dw_data_names(s, xa_dw_skip_datum(s, j, n, 0), n, (acc if (r is None) else cons(head(r), cons((head(r) + "-p"), acc))))
 
 # Accessor names `<variant>-<field>` of a variant's fields.
+# local
 def xa_dw_variant_names(v, fields, acc):
     if (fields is None):
         return acc
@@ -367,6 +381,7 @@ def xa_dw_variant_names(v, fields, acc):
 # Entries of an `(impl (Trait type) (def method ...) ...)` form whose header follows `he`: each method's
 # `__xat_impl_<trait>_<type>_<method>` helper (named by the compiler's own `xa-tr-impl-name`) at its `def`. A
 # structured target type, or any other shape, adds nothing (the unnamed-function fallback lines those helpers).
+# local
 def xa_dw_impl_entries(s, n, he, acc):
     k = xa_dw_skip_ws(s, he, n)
     if (not ((k < n) and al_num_eq(al_at(s, k), 40))):
@@ -380,6 +395,7 @@ def xa_dw_impl_entries(s, n, he, acc):
             return xa_dw_impl_methods(s, xa_dw_skip_datum(s, k, n, 0), n, head(tr), head(ty), acc)
 
 # Method entries of an impl body from `i` to its closing parenthesis.
+# local
 def xa_dw_impl_methods(s, i, n, tr, ty, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -396,6 +412,7 @@ def xa_dw_impl_methods(s, i, n, tr, ty, acc):
         return xa_dw_impl_methods(s, xa_dw_skip_datum(s, j, n, 0), n, tr, ty, acc)
 
 # Scan the body forms of `(module m ...)` from `i` to its closing parenthesis, qualifying names with `pfx`.
+# local
 def xa_dw_scan_module(s, i, n, pfx, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -409,6 +426,7 @@ def xa_dw_scan_module(s, i, n, pfx, acc):
 # Scan the top-level data from `i`: returns `#(entries first-init-offset forms)`, entries being reversed
 # `(name . offset)` pairs, first-init-offset the first top-level datum that is not a declaration (or -1), and
 # forms every top-level datum as reversed `(offset . declaration-p)` pairs.
+# local
 def xa_dw_scan_top(s, i, n, acc, init, forms):
     j = xa_dw_skip_ws(s, i, n)
     if (j >= n):
@@ -429,6 +447,7 @@ def xa_dw_scan_top(s, i, n, acc, init, forms):
             return xa_dw_scan_top(s, e, n, xa_dw_form_entries(s, n, j, hd, tail(h), "", acc), init2, forms2)
 
 # One-based line of each ascending byte offset in `offs` (a single forward pass over the newlines of `s`).
+# local
 def xa_dw_offs_lines(s, offs, pos, line, acc):
     if (offs is None):
         return reverse(acc)
@@ -441,6 +460,7 @@ def xa_dw_offs_lines(s, offs, pos, line, acc):
 
 # Add each name of `names` with the matching line of `lines` to the name -> `(file . line)` map `m`. The last
 # definition of a name wins, as in the compiler, which keeps the later of two same-named definitions.
+# local
 def xa_dw_lines_map(names, lines, file, m):
     if (names is None):
         return m
@@ -450,6 +470,7 @@ def xa_dw_lines_map(names, lines, file, m):
 # Scan source text `s` of file index `file` into the name -> `(file . line)` map `m`; returns
 # `#(m init-line forms)` where init-line is the line of the first top-level code form (or -1) and forms lists every
 # top-level form as ascending `(line . declaration-p)` pairs.
+# local
 def xa_dw_scan_source(s, file, m):
     n = al_len(s)
     start = (xa_std_tok_comment(s, 2, n) if ((n >= 2) and al_truthy(string_eq_at(s, 0, "#!"))) else 0)
@@ -466,6 +487,7 @@ def xa_dw_scan_source(s, file, m):
     ]
 
 # `(line . declaration-p)` of each `(offset . declaration-p)` form, in order.
+# local
 def xa_dw_forms_lines(fofs, lm, acc):
     if (fofs is None):
         return reverse(acc)
@@ -473,6 +495,7 @@ def xa_dw_forms_lines(fofs, lm, acc):
         return xa_dw_forms_lines(tail(fofs), lm, cons(cons(lm.get(head(head(fofs))), tail(head(fofs))), acc))
 
 # Lines of scanner entries, in order, through an offset -> line map.
+# local
 def xa_dw_ents_lines(ents, lm, acc):
     if (ents is None):
         return reverse(acc)
@@ -480,6 +503,7 @@ def xa_dw_ents_lines(ents, lm, acc):
         return xa_dw_ents_lines(tail(ents), lm, cons(lm.get(tail(head(ents))), acc))
 
 # Map each offset to its line.
+# local
 def xa_dw_off_line_map(offs, lines, m):
     if (offs is None):
         return m
@@ -516,6 +540,7 @@ def xa_dw_lbl_addr(v):
         return v
 
 # Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
+# local
 def xa_dw_code_labels(lbls, tbl, lo, hi, m):
     if (lbls is None):
         return m
@@ -528,6 +553,7 @@ def xa_dw_code_labels(lbls, tbl, lo, hi, m):
             return xa_dw_code_labels(tail(lbls), tbl, lo, hi, m)
 
 # fid -> name map inverting the module function table `funs` (name -> (fid arity ...)).
+# local
 def xa_dw_fid_names(names, funs, m):
     if (names is None):
         return m
@@ -537,6 +563,7 @@ def xa_dw_fid_names(names, funs, m):
 
 # `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 # definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
+# local
 def xa_dw_chunk_split(l):
     if (al_truthy(xa_dw_prefix_p(l, "_c")) and (al_len(l) > 3)):
         us = string_find(l, "_", 2)
@@ -568,11 +595,13 @@ def xa_dw_lam_owners(lbls, m):
             return xa_dw_lam_owners(tail(lbls), m)
 
 # Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
+# local
 def xa_dw_lam_key(pfx, idx):
     return (pfx + number_to_string(idx))
 
 # Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
 # for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
+# local
 def xa_dw_user_name(lbl, fidn, lamo):
     if al_equal(lbl, "xfn___air_top_init"):
         return "__air_top_init"
@@ -598,6 +627,7 @@ def xa_dw_user_name(lbl, fidn, lamo):
 
 # `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
 # `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+# local
 def xa_dw_strip_lam(name, i, best):
     d = string_find(name, ".lambda", i)
     if (d < 0):
@@ -636,6 +666,7 @@ def xa_dw_line_key(name):
 # CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
 # entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
 # frame, else 0.
+# local
 def xa_dw_seed_kind(lbls):
     if (lbls is None):
         return 0
@@ -649,6 +680,7 @@ def xa_dw_seed_kind(lbls):
         return xa_dw_seed_kind(tail(lbls))
 
 # Preferred display label among aliases: a user-code label first, else the shortest (then alphabetically first).
+# local
 def xa_dw_primary_label(lbls, best):
     if (lbls is None):
         return best
@@ -667,6 +699,7 @@ def xa_dw_primary_label(lbls, best):
         return xa_dw_primary_label(tail(lbls), best)
 
 # Byte-wise lexicographic order of two strings of equal length from index `i`.
+# local
 def xa_dw_str_less_p(a, b, i):
     if (i >= al_len(a)):
         return None
@@ -678,6 +711,7 @@ def xa_dw_str_less_p(a, b, i):
         return xa_dw_str_less_p(a, b, al_wrap((i + 1)))
 
 # First `(file . line)` of the runtime map `m` for any of the labels `lbls`, else `(pseudo . 1)`.
+# local
 def xa_dw_rt_line(lbls, m, pseudo):
     if (lbls is None):
         return cons(pseudo, 1)
@@ -719,6 +753,7 @@ def xa_dw_fn_records(starts, hi, ctx, acc):
 # its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 # `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
 # The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+# local
 def xa_dw_user_fl(uname, ctx):
     key = xa_dw_line_key(uname)
     ufl = xa_dw_get2(al_at(ctx, 3), uname, key)
@@ -737,6 +772,7 @@ def xa_dw_get2(m, a, b):
         return v
 
 # Function id of a record's `xfn_<fid>` label, or -1.
+# local
 def xa_dw_rec_fid(lbls):
     if (lbls is None):
         return -1
@@ -746,6 +782,7 @@ def xa_dw_rec_fid(lbls):
         return xa_dw_rec_fid(tail(lbls))
 
 # fid -> `(file . line)` of the user records with a line.
+# local
 def xa_dw_known_fids(fs, m):
     if (fs is None):
         return m
@@ -759,6 +796,7 @@ def xa_dw_known_fids(fs, m):
         ))
 
 # Largest key of ascending `ks` below `u` (-1 when none).
+# local
 def xa_dw_below(ks, u, best):
     if ((ks is None) or (head(ks) >= u)):
         return best
@@ -766,6 +804,7 @@ def xa_dw_below(ks, u, best):
         return xa_dw_below(tail(ks), u, head(ks))
 
 # Smallest key of ascending `ks` above `u` (-1 when none).
+# local
 def xa_dw_above(ks, u):
     if (ks is None):
         return -1
@@ -775,6 +814,7 @@ def xa_dw_above(ks, u):
         return xa_dw_above(tail(ks), u)
 
 # Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
+# local
 def xa_dw_form_between(forms, lo, hi):
     if (forms is None):
         return 0
@@ -785,6 +825,7 @@ def xa_dw_form_between(forms, lo, hi):
 
 # `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
 # and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
+# local
 def xa_dw_fallback_line(u, km, ks, fm):
     lo = xa_dw_below(ks, u, -1)
     hi = xa_dw_above(ks, u)
@@ -800,11 +841,13 @@ def xa_dw_fallback_line(u, km, ks, fm):
     )
 
 # Copy of record `f` with file and line.
+# local
 def xa_dw_with_line(f, fl):
     return [al_at(f, 0), al_at(f, 1), al_at(f, 2), al_at(f, 3), head(fl), tail(fl), al_at(f, 6), al_at(f, 7)]
 
 # Fill the lines of unnamed user records with an id (first pass) or a lambda owner (second pass, `nm` maps
 # names to `(file . line)`).
+# local
 def xa_dw_fill_pass(fs, km, ks, fm, nm, acc):
     if (fs is None):
         return reverse(acc)
@@ -818,6 +861,7 @@ def xa_dw_fill_pass(fs, km, ks, fm, nm, acc):
         ))
 
 # name -> `(file . line)` of the lined user records.
+# local
 def xa_dw_name_lines(fs, m):
     if (fs is None):
         return m
@@ -846,6 +890,7 @@ def xa_dw_scan_sources(paths):
 
 # Scan `paths` with file indices from `file` into the map `m` and the file -> forms map `fm`; `init` is the init
 # line found for file 1. Returns `#(map init-line forms)`.
+# local
 # !caps: (!fs-ro !try)
 def xa_dw_scan_files(paths, file, m, init, fm):
     if (paths is None):
@@ -857,6 +902,7 @@ def xa_dw_scan_files(paths, file, m, init, fm):
         return xa_dw_scan_files(tail(paths), al_wrap((file + 1)), (m if (sr is None) else al_at(sr, 0)), (al_at(sr, 1) if (al_truthy(sr) and al_num_eq(file, 1)) else init), (fm if (sr is None) else map_put(fm, file, al_at(sr, 2))))
 
 # Earliest of two `string-find` results (-1 = absent).
+# local
 def xa_dw_min_pos(a, b):
     if (a < 0):
         return b
@@ -871,6 +917,7 @@ def xa_dw_min_pos(a, b):
 # v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
 # (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
 # definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+# local
 def xa_dw_rt_entries(s, i, n, a64, acc):
     r = string_find(s, "routine \"", i)
     l = (-1 if al_truthy(a64) else string_find(s, "(label \"", i))
@@ -901,6 +948,7 @@ def xa_dw_rt_entries(s, i, n, a64, acc):
 
 # Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 # (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+# local
 def xa_dw_scan_rt_source(s, file, m, a64):
     ents = xa_dw_rt_entries(s, 0, al_len(s), a64, None)
     offs = xa_air_opt_par_strip_idx(ents, None)
@@ -919,6 +967,7 @@ def xa_dw_scan_rt_sources(paths, file, m, a64):
 
 # Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
 # removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
+# local
 def xa_dw_norm_path(p):
     if (not (stringp(p) and (al_len(p) > 0) and al_num_eq(al_at(p, 0), 47))):
         return p
@@ -930,6 +979,7 @@ def xa_dw_norm_path(p):
             return xa_dw_join(xa_dw_norm_join(reverse(segs), None))
 
 # Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
+# local
 def xa_dw_norm_segs(p, i, n, acc):
     if (i >= n):
         return acc
@@ -940,6 +990,7 @@ def xa_dw_norm_segs(p, i, n, acc):
         return xa_dw_norm_segs(p, al_wrap((e + 1)), n, (acc if (al_num_eq(al_len(seg), 0) or al_equal(seg, ".")) else ((acc if (acc is None) else tail(acc)) if al_equal(seg, "..") else cons(seg, acc))))
 
 # `("/" a "/" b ...)` from the segments `(a b ...)`.
+# local
 def xa_dw_norm_join(segs, acc):
     if (segs is None):
         return reverse(acc)
@@ -947,6 +998,7 @@ def xa_dw_norm_join(segs, acc):
         return xa_dw_norm_join(tail(segs), cons(head(segs), cons("/", acc)))
 
 # `xa-dw-norm-path` over a list of paths.
+# local
 def xa_dw_norm_all(ps, acc):
     if (ps is None):
         return reverse(acc)
@@ -954,6 +1006,7 @@ def xa_dw_norm_all(ps, acc):
         return xa_dw_norm_all(tail(ps), cons(xa_dw_norm_path(head(ps)), acc))
 
 # The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
+# local
 def xa_dw_resolve_maps(maps, cdir, acc):
     if (maps is None):
         return reverse(acc)
@@ -963,6 +1016,7 @@ def xa_dw_resolve_maps(maps, cdir, acc):
         return xa_dw_resolve_maps(tail(maps), cdir, cons(cons(xa_dw_norm_path(abs_2), tail(head(maps))), acc))
 
 # The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
+# local
 def xa_dw_map_find(maps, p):
     if (maps is None):
         return None
@@ -972,6 +1026,7 @@ def xa_dw_map_find(maps, p):
         return xa_dw_map_find(tail(maps), p)
 
 # True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
+# local
 def xa_dw_dir_prefix_p(p, old):
     n = al_len(old)
     return (
@@ -989,6 +1044,7 @@ def xa_dw_dir_prefix_p(p, old):
 
 # `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
 # the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
+# local
 def xa_dw_map_path(maps, p):
     m = xa_dw_map_find(maps, p)
     if (m is None):
@@ -1006,6 +1062,7 @@ def xa_dw_map_path(maps, p):
         return (nw2 + rest)
 
 # `xa-dw-map-path` over a list of paths.
+# local
 def xa_dw_map_all(maps, ps, acc):
     if (ps is None):
         return reverse(acc)
@@ -1013,6 +1070,7 @@ def xa_dw_map_all(maps, ps, acc):
         return xa_dw_map_all(maps, tail(ps), cons(xa_dw_map_path(maps, head(ps)), acc))
 
 # Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
+# local
 def xa_dw_rel_all(root, ps, acc):
     if (ps is None):
         return reverse(acc)
@@ -1074,6 +1132,7 @@ def xa_dw_strtab_bytes(st):
     return xa_dw_join(reverse(al_at(st, 1)))
 
 # Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
+# local
 def xa_dw_mod_pfx(s, i, last):
     if (i >= al_len(s)):
         if (last < 0):
@@ -1084,6 +1143,7 @@ def xa_dw_mod_pfx(s, i, last):
         return xa_dw_mod_pfx(s, al_wrap((i + 1)), (i if al_num_eq(al_at(s, i), 47) else last))
 
 # Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
+# local
 def xa_dw_resolve_alias(nm, aliases, pfx, depth):
     if ((depth <= 0) or (aliases is None)):
         return nm
@@ -1098,6 +1158,7 @@ def xa_dw_resolve_alias(nm, aliases, pfx, depth):
             return xa_dw_resolve_alias(tgt, aliases, npfx, al_wrap((depth - 1)))
 
 # Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
+# local
 def xa_dw_field_ty(tname, aliases, pfx):
     s = xa_dw_resolve_alias(string_downcase(tname), aliases, pfx, 16)
     if (al_equal(s, "i64") or al_equal(s, "fixnum")):
@@ -1108,6 +1169,7 @@ def xa_dw_field_ty(tname, aliases, pfx):
         return "val"
 
 # True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
+# local
 def xa_dw_builtin_ty_p(s):
     if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33)):
         return xa_type_fbip_base_p(al_sub(s, 1, al_len(s)))
@@ -1131,6 +1193,7 @@ def xa_dw_builtin_ty_p(s):
 
 # True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
 # Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+# local
 def xa_dw_texpr_sym_p(s, tnames, tpset, pfx):
     return al_or(
         xa_dw_builtin_ty_p(s),
@@ -1144,6 +1207,7 @@ def xa_dw_texpr_sym_p(s, tnames, tpset, pfx):
     )
 
 # True when every `(fname . fty)` pair in `fs` has field type `want`.
+# local
 def xa_dw_all_field_ty_p(fs, want):
     if (fs is None):
         return True
@@ -1153,6 +1217,7 @@ def xa_dw_all_field_ty_p(fs, want):
         return None
 
 # Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
+# local
 def xa_dw_list_items(s, i, n, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -1169,6 +1234,7 @@ def xa_dw_list_items(s, i, n, acc):
 # field only when `a` is a symbol, its tail is empty or a refinement list, and `b` is a list or recognized type name;
 # otherwise it is a grouped field list (`((x f64) (y f64))`, `(x y)`, `((x i64) y)`) unwrapped once into `'group` mode.
 # ADT variants (`'data` mode) never unwrap grouped lists and keep every field boxed (`"val"`).
+# local
 def xa_dw_struct_field_specs(s, i, n, mode, tnames, aliases, tpset, pfx, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -1231,6 +1297,7 @@ def xa_dw_struct_field_specs(s, i, n, mode, tnames, aliases, tpset, pfx, acc):
 
 # Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
 # When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+# local
 def xa_dw_make_field_recs(fs, off, force_val, acc):
     if (fs is None):
         return reverse(acc)
@@ -1239,6 +1306,7 @@ def xa_dw_make_field_recs(fs, off, force_val, acc):
         return xa_dw_make_field_recs(tail(fs), al_wrap((off + 8)), force_val, cons([head(head(fs)), fty, off], acc))
 
 # Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
+# local
 def xa_dw_data_struct_specs(s, i, n, pfx, tnames, aliases, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -1260,6 +1328,7 @@ def xa_dw_data_struct_specs(s, i, n, pfx, tnames, aliases, acc):
 # Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
 # Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)`/`(newtype ...)` aliases)
 # use unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+# local
 def xa_dw_form_structs(s, n, hd, he, pfx, tnames, aliases, acc):
     if (al_equal(hd, "struct") or al_equal(hd, "defstruct")):
         k = xa_dw_skip_ws(s, he, n)
@@ -1312,6 +1381,7 @@ def xa_dw_form_structs(s, n, hd, he, pfx, tnames, aliases, acc):
 
 # Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)` /
 # `(newtype Name Base)` aliases from one list form into `(tnames . aliases)`.
+# local
 def xa_dw_tdecl_form(s, n, hd, he, pfx, st):
     if (al_equal(hd, "struct") or al_equal(hd, "defstruct") or al_equal(hd, "data")):
         nm = xa_dw_read_def_name(s, he, n)
@@ -1335,6 +1405,7 @@ def xa_dw_tdecl_form(s, n, hd, he, pfx, st):
         return st
 
 # Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
+# local
 def xa_dw_tdecl_mod(s, i, n, pfx, st):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -1346,6 +1417,7 @@ def xa_dw_tdecl_mod(s, i, n, pfx, st):
         return xa_dw_tdecl_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, st)
 
 # Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
+# local
 def xa_dw_tdecl_top(s, i, n, st):
     j = xa_dw_skip_ws(s, i, n)
     if (j >= n):
@@ -1363,6 +1435,7 @@ def xa_dw_tdecl_top(s, i, n, st):
             return xa_dw_tdecl_top(s, e, n, xa_dw_tdecl_form(s, n, hd, tail(h), "", st))
 
 # Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
+# local
 def xa_dw_scan_structs_mod(s, i, n, pfx, tnames, aliases, acc):
     j = xa_dw_skip_ws(s, i, n)
     if ((j >= n) or al_num_eq(al_at(s, j), 41)):
@@ -1374,6 +1447,7 @@ def xa_dw_scan_structs_mod(s, i, n, pfx, tnames, aliases, acc):
         return xa_dw_scan_structs_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, tnames, aliases, acc)
 
 # Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
+# local
 def xa_dw_scan_structs_top(s, i, n, tnames, aliases, acc):
     j = xa_dw_skip_ws(s, i, n)
     if (j >= n):
@@ -1395,6 +1469,7 @@ def xa_dw_scan_structs_top(s, i, n, tnames, aliases, acc):
             return xa_dw_scan_structs_top(s, e, n, tnames, aliases, xa_dw_form_structs(s, n, hd, tail(h), "", tnames, aliases, acc))
 
 # Read readable source files from `paths` into a forward list of texts.
+# local
 # !caps: (!fs-ro !try)
 def xa_dw_read_texts(paths, acc):
     if (paths is None):
@@ -1405,6 +1480,7 @@ def xa_dw_read_texts(paths, acc):
         return xa_dw_read_texts(tail(paths), (acc if (txt is None) else cons(txt, acc)))
 
 # Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
+# local
 def xa_dw_tdecl_texts(txts, st):
     if (txts is None):
         return st
@@ -1415,6 +1491,7 @@ def xa_dw_tdecl_texts(txts, st):
         return xa_dw_tdecl_texts(tail(txts), xa_dw_tdecl_top(txt, s0, n, st))
 
 # Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
+# local
 def xa_dw_scan_structs_texts(txts, tnames, aliases, acc):
     if (txts is None):
         return acc
@@ -1425,6 +1502,7 @@ def xa_dw_scan_structs_texts(txts, tnames, aliases, acc):
         return xa_dw_scan_structs_texts(tail(txts), tnames, aliases, xa_dw_scan_structs_top(txt, s0, n, tnames, aliases, acc))
 
 # Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
+# local
 def xa_dw_dedup_structs(rev, seen, acc):
     if (rev is None):
         return acc
@@ -1668,6 +1746,7 @@ def xa_dw_abbrev():
     )
 
 # Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
+# local
 def xa_dw_one_base_type(name, enc, sz, pos, st, elf_rel, rels):
     sr = xa_dw_strtab_add(name, st)
     b = xa_dw_join([xa_dw_u8(7), xa_dw_u32(head(sr)), xa_dw_u8(enc), xa_dw_u8(sz)])
@@ -1696,6 +1775,7 @@ def xa_dw_base_types_st(off, pos, st, elf_rel, rels):
     ]
 
 # Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
+# local
 def xa_dw_struct_members(fs, ty_map, pos, st, elf_rel, rels, parts):
     if (fs is None):
         return [xa_dw_join(reverse(parts)), st, rels]
@@ -1729,6 +1809,7 @@ def xa_dw_struct_types_st(specs, ty_map, off, pos, ptr_sz, st, elf_rel, rels, pa
         return xa_dw_struct_types_st(tail(specs), tm1, al_wrap((off + tlen)), al_wrap((pos + tlen)), ptr_sz, al_at(mr, 1), elf_rel, al_at(mr, 2), cons(pdie, cons(sdie, parts)))
 
 # Collect all distinct callee names from an inline node list (using mutual helper for nested children).
+# local
 def xa_dw_collect_inl_callees_kids(kids, seen, acc):
     if (kids is None):
         return cons(seen, acc)
@@ -1736,6 +1817,7 @@ def xa_dw_collect_inl_callees_kids(kids, seen, acc):
         return xa_dw_collect_inl_callees(kids, seen, acc)
 
 # Collect all distinct callee names referenced by inline span nodes `nodes`.
+# local
 def xa_dw_collect_inl_callees(nodes, seen, acc):
     if (nodes is None):
         return cons(seen, acc)
@@ -1788,6 +1870,7 @@ def xa_dw_param_loc(p):
         return tail(p)
 
 # DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+# local
 def xa_dw_param_dies(ps, ty_map, st, acc):
     if (ps is None):
         return cons(xa_dw_join(reverse(acc)), st)
@@ -1807,6 +1890,7 @@ def xa_dw_param_dies(ps, ty_map, st, acc):
 
 # DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
 # threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+# local
 def xa_dw_var_dies(vs, ty_map, st, acc):
     if (vs is None):
         return cons(xa_dw_join(reverse(acc)), st)
@@ -1852,10 +1936,12 @@ def xa_dw_var_dies(vs, ty_map, st, acc):
         return xa_dw_var_dies(tail(vs), ty_map, tail(sr), cons(die, acc))
 
 # Mutual helper for nested `DW_TAG_inlined_subroutine` children.
+# local
 def xa_dw_inl_dies_kids(kids, abs_map):
     return xa_dw_inl_dies(kids, abs_map, None)
 
 # DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
+# local
 def xa_dw_inl_dies(nodes, abs_map, acc):
     if (nodes is None):
         return xa_dw_join(reverse(acc))
@@ -1928,6 +2014,7 @@ def xa_dw_inl_ranges(inls, acc):
         return xa_dw_inl_ranges(tail(inls), cons(cons(al_at(nd, 3), al_at(nd, 4)), acc))
 
 # True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
+# local
 def xa_dw_range_overlaps_p(s, e, rs):
     if (rs is None):
         return None
@@ -1957,6 +2044,7 @@ def xa_dw_filter_var_blocks(vs, used, acc):
             return xa_dw_filter_var_blocks(tail(vs), used, cons(v, acc))
 
 # DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
+# local
 def xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map, st):
     vs1 = (None if (vs is None) else xa_dw_filter_var_blocks(vs, xa_dw_inl_ranges(inls, None), None))
     sr = xa_dw_strtab_add(al_at(f, 2), st)
@@ -1981,6 +2069,7 @@ def xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map, st):
     )
 
 # DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
+# local
 def xa_dw_subprogram_dies(fs, pm, vm, inlm, ty_map, abs_map, st, acc):
     if (fs is None):
         return cons(reverse(acc), st)
@@ -1999,6 +2088,7 @@ def xa_dw_subprogram_dies(fs, pm, vm, inlm, ty_map, abs_map, st, acc):
 
 # One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
 # `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
+# local
 def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off, extra, st):
     sp0 = xa_dw_strtab_add(xa_dw_producer(), st)
     sp1 = xa_dw_strtab_add(name, tail(sp0))
@@ -2089,6 +2179,7 @@ def xa_dw_aranges(runs, cu_off):
     return (xa_dw_u32(al_len(body)) + body)
 
 # `(address, length)` tuple bytes of the runs.
+# local
 def xa_dw_aranges_tuples(runs, acc):
     if (runs is None):
         return xa_dw_join(reverse(acc))
@@ -2100,6 +2191,7 @@ def xa_dw_line_close(st):
     return xa_dw_join([xa_dw_u8(2), xa_dw_uleb(al_wrap((nth(3, st) - head(st)))), xa_dw_u8(0), xa_dw_uleb(1), xa_dw_u8(1)])
 
 # Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
+# local
 def xa_dw_line_row_at(addr, file, line, st):
     file0 = (1 if (st is None) else nth(1, st))
     line0 = (1 if (st is None) else nth(2, st))
@@ -2177,6 +2269,7 @@ def xa_dw_line(fs, paths, ss):
 # The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 # or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
 # `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
+# local
 def xa_dw_debug_sections(ufs, uss, uext, usrcs, rfs, rsrcs, comp_dir, rt_comp_dir):
     l1 = xa_dw_line(ufs, usrcs, uss)
     l2 = xa_dw_line(rfs, rsrcs, None)
@@ -2209,6 +2302,7 @@ def xa_dw_shstrtab(secs, pos, parts, offs):
         return xa_dw_shstrtab(tail(secs), al_wrap((pos + al_len(nm))), cons(nm, parts), cons(pos, offs))
 
 # One 64-byte section header.
+# local
 def xa_dw_shdr(sec, name_off):
     return xa_dw_join([
         xa_dw_u32(name_off),
@@ -2249,6 +2343,7 @@ def xa_dw_shdrs(secs, offs, acc):
         return xa_dw_shdrs(tail(secs), tail(offs), cons(xa_dw_shdr(head(secs), head(offs)), acc))
 
 # `.symtab` and `.strtab` for local function symbols `(name addr size)` in section `shndx`: `(symtab . strtab)`.
+# local
 def xa_dw_symtab(syms, shndx, pos, sparts, nparts):
     if (syms is None):
         return cons(xa_dw_join(reverse(sparts)), xa_dw_join(reverse(nparts)))
@@ -2266,6 +2361,7 @@ def xa_dw_symtab(syms, shndx, pos, sparts, nparts):
         return xa_dw_symtab(tail(syms), shndx, al_wrap((pos + al_len(nm))), cons(ent, sparts), cons(nm, nparts))
 
 # Function symbols of the records: one per label (aliases share an address), user functions named by source name.
+# local
 def xa_dw_fn_syms(fs, acc):
     if (fs is None):
         return reverse(acc)
@@ -2278,6 +2374,7 @@ def xa_dw_fn_syms(fs, acc):
         ))
 
 # Patch the section-table fields of the ELF header of `img` (e_shoff, e_shentsize 64, e_shnum, e_shstrndx).
+# local
 def xa_dw_patch_ehdr(img, shoff, shnum, shstrndx):
     return xa_dw_join([
         al_sub(img, 0, 40),
@@ -2291,6 +2388,7 @@ def xa_dw_patch_ehdr(img, shoff, shnum, shstrndx):
 
 # Append the sections to the image: lay out the appended data after the last image byte, the section header table
 # after it (8-aligned), and patch the ELF header to point at the table. The last section must be `.shstrtab`.
+# local
 def xa_dw_assemble(img, secs0):
     names = xa_dw_shstrtab(secs0, 0, None, None)
     secs1 = append(xa_dw_butlast(secs0, None), [xa_dw_set_data(xa_word_ziv_last(secs0), head(names))])
@@ -2302,6 +2400,7 @@ def xa_dw_assemble(img, secs0):
     return xa_dw_join([xa_dw_patch_ehdr(img, shoff, al_len(secs1), al_wrap((al_len(secs1) - 1))), head(pl), pad, table])
 
 # All but the last element of a list.
+# local
 def xa_dw_butlast(xs, acc):
     if ((xs is None) or (tail(xs) is None)):
         return reverse(acc)
@@ -2313,6 +2412,7 @@ def xa_dw_set_data(s, d):
     return xa_dw_sec(al_at(s, 0), al_at(s, 1), al_at(s, 2), al_at(s, 3), al_at(s, 4), al_at(s, 5), al_at(s, 6), al_at(s, 7), al_at(s, 8), al_at(s, 9), d)
 
 # Bytes of one packed scalar chunk: a raw string, a negative zero run, or a word whose top byte holds its length.
+# local
 def xa_dw_word_str(ch):
     if stringp(ch):
         return ch
@@ -2323,6 +2423,7 @@ def xa_dw_word_str(ch):
         return al_sub((bytes_u64((ch & 72057594037927935))), 0, n)
 
 # Bytes of a parallel-chunk vector: its packed words with the patched relocation words spliced in index order.
+# local
 def xa_dw_pvec_str(pv, plen, rv, rlen, pi, ri, acc):
     if (pi >= plen):
         return xa_dw_join(reverse(acc))
@@ -2332,6 +2433,7 @@ def xa_dw_pvec_str(pv, plen, rv, rlen, pi, ri, acc):
         return xa_dw_pvec_str(pv, plen, rv, rlen, al_wrap((pi + 1)), (al_wrap((ri + 2)) if al_truthy(hit) else ri), cons(xa_dw_word_str(w), acc))
 
 # Bytes of any chunk form of the packed ELF writer.
+# local
 def xa_dw_chunk_str(ch):
     if vecp(ch):
         return xa_dw_pvec_str(al_at(ch, 0), al_len(al_at(ch, 0)), al_at(ch, 1), al_len(al_at(ch, 1)), 0, 0, None)
@@ -2339,6 +2441,7 @@ def xa_dw_chunk_str(ch):
         return xa_dw_word_str(ch)
 
 # Flatten a forward chunk list in blocks of 1024 chunks, so no list ever holds one string per image byte.
+# local
 def xa_dw_flatten(chunks, blk, nblk, done):
     if (chunks is None):
         return xa_dw_join(reverse((done if (blk is None) else cons(xa_dw_join(reverse(blk)), done))))
@@ -2378,6 +2481,7 @@ def xa_dw_cfi_funcs(fs, lo, acc):
         return xa_dw_cfi_funcs(tail(fs), lo, cons([al_wrap((al_at(f, 0) - lo)), al_wrap((al_at(f, 1) - al_at(f, 0))), al_at(f, 6)], acc))
 
 # True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+# local
 def xa_dw_x64_ffi_pro_p(s, off, fnlen, p):
     return (
         al_bool((al_wrap((p + 10)) <= fnlen)) and
@@ -2412,6 +2516,7 @@ def xa_dw_x64_ffi_pro_p(s, off, fnlen, p):
     )
 
 # Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+# local
 def xa_dw_x64_ffi_find_pro(s, off, fnlen, evs):
     if (evs is None):
         return -1
@@ -2428,6 +2533,7 @@ def xa_dw_x64_ffi_find_pro(s, off, fnlen, evs):
         return xa_dw_x64_ffi_find_pro(s, off, fnlen, tail(evs))
 
 # Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+# local
 def xa_dw_x64_ffi_bit(r):
     if al_num_eq(r, 3):
         return 1
@@ -2443,6 +2549,7 @@ def xa_dw_x64_ffi_bit(r):
         return 0
 
 # Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+# local
 def xa_dw_x64_ffi_merge(old, new):
     if (old is None):
         return new
@@ -2459,6 +2566,7 @@ def xa_dw_x64_ffi_merge(old, new):
             return cons(xa_dwc_merge(head(old), head(new)), (tail(old) & tail(new)))
 
 # Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+# local
 def xa_dw_x64_ffi_body(in_, body):
     c = head(in_)
     if (xa_dwc_st_fp(c) < 0):
@@ -2473,6 +2581,7 @@ def xa_dw_x64_ffi_body(in_, body):
         return body
 
 # Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+# local
 def xa_dw_x64_ffi_emit_cm(prev_cm, cur_cm, specs, ops):
     if (specs is None):
         return ops
@@ -2485,6 +2594,7 @@ def xa_dw_x64_ffi_emit_cm(prev_cm, cur_cm, specs, ops):
         return xa_dw_x64_ffi_emit_cm(prev_cm, cur_cm, tail(specs), ops1)
 
 # Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+# local
 def xa_dw_x64_ffi_emit_rule(prev_r, prev_cm, cur_r, cur_cm, ops):
     specs = [[1, 3, 2], [2, 12, 4], [4, 13, 5], [8, 14, 6], [16, 15, 7]]
     cm2 = (0 if al_num_eq(cur_r, 0) else cur_cm)
@@ -2492,6 +2602,7 @@ def xa_dw_x64_ffi_emit_rule(prev_r, prev_cm, cur_r, cur_cm, ops):
     return xa_dw_x64_ffi_emit_cm(prev_cm, cm2, specs, o1)
 
 # Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+# local
 def xa_dw_x64_ffi_edge(pending, ev, fnlen, p, out):
     tg = xa_dwc_ev_target(ev, fnlen, None)
     if (tg < 0):
@@ -2505,6 +2616,7 @@ def xa_dw_x64_ffi_edge(pending, ev, fnlen, p, out):
             return cons(map_put(pending, tg, nv), al_bool((tg <= p)))
 
 # One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+# local
 def xa_dw_x64_ffi_sweep(pts, evs, all, pending, fnlen, pro, cur, prev_r, prev_cm, loc, body, changed, ops):
     if (pts is None):
         return [ops, pending, changed]
@@ -2541,6 +2653,7 @@ def xa_dw_x64_ffi_sweep(pts, evs, all, pending, fnlen, pro, cur, prev_r, prev_cm
             return xa_dw_x64_ffi_sweep(tail(pts), tail(evs), all, head(rec), fnlen, pro, cur2, rule, cm, (p if al_truthy(moved) else loc), body2, (changed if al_truthy(changed) else tail(rec)), ops2)
 
 # Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+# local
 def xa_dw_x64_ffi_fix(pts, evs, pending, fnlen, pro, seed, left):
     r = xa_dw_x64_ffi_sweep(pts, evs, evs, pending, fnlen, pro, seed, xa_dwc_rule_entry(None), 0, 0, seed, None, None)
     if (not al_truthy(al_at(r, 2))):
@@ -2554,6 +2667,7 @@ def xa_dw_x64_ffi_fix(pts, evs, pending, fnlen, pro, seed, left):
         return xa_dw_x64_ffi_fix(pts, evs, al_at(r, 1), fnlen, pro, seed, al_wrap((left - 1)))
 
 # Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+# local
 def xa_dw_x64_ffi_fn_ops(s, off, fnlen):
     dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, None)
     evs = (reverse(tail(dec)) if al_truthy(head(dec)) else None)
@@ -2604,6 +2718,7 @@ def xa_dw_debug_frame(s, base, funcs, a64):
     return [bytes_concat([cie, al_at(r, 0)]), al_at(r, 1), al_at(r, 2), al_at(r, 3)]
 
 # Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+# local
 def xa_dw_eh_cie(a64):
     body = reverse(
         (
@@ -2618,6 +2733,7 @@ def xa_dw_eh_cie(a64):
     return xa_dwc_bytes(append(padded, xa_obj_unpack_pk(al_wrap((total - 4)), 4, None)))
 
 # One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+# local
 def xa_dw_eh_fde(cie_ptr, flen, ops):
     n = al_wrap((17 + al_len(ops)))
     pad = (al_wrap((8 - (n & 7))) & 7)
@@ -2660,6 +2776,7 @@ def xa_dw_eh_frame(s, funcs, a64):
 # Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 # (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 # `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
+# local
 def xa_dw_elf_sections(lay, dw, fs, frames):
     codeoff = al_at(lay, 0)
     dataoff = al_at(lay, 2)

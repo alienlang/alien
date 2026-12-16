@@ -13,12 +13,12 @@ func xaAirRaParcopyStartsWithP(_ s: Any?, _ pfx: Any?) -> Any? {
 }
 
 /// Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
-func xaAirRaParcopyDigitP(_ cc: Any?) -> Any? {
+private func xaAirRaParcopyDigitP(_ cc: Any?) -> Any? {
     return (cc >= 48 && cc <= 57)
 }
 
 /// Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
-func xaAirRaParcopySimdLocP(_ loc: Any?) -> Any? {
+private func xaAirRaParcopySimdLocP(_ loc: Any?) -> Any? {
     if pairp(loc) {
         return (loc.0 == "simd-slot" || (loc.0 == "raw-slot" && pairp(loc.1.1) && nth(2, loc) == "simd"))
     } else if stringp(loc) {
@@ -33,7 +33,7 @@ func xaAirRaParcopySimdLocP(_ loc: Any?) -> Any? {
 }
 
 /// True when the list `xs` has at most `k` elements; walks at most k+1 cells.
-func xaAirRaLenLeP(_ xs: Any?, _ k: Any?) -> Any? {
+private func xaAirRaLenLeP(_ xs: Any?, _ k: Any?) -> Any? {
     if xs == nil {
         return true
     } else if k <= 0 {
@@ -45,7 +45,7 @@ func xaAirRaLenLeP(_ xs: Any?, _ k: Any?) -> Any? {
 
 /// xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
 /// as the map keys compare, so the verdict and its order are unchanged without hashing every location.
-func xaAirRaParcopyValidateL(_ copies: Any?, _ tmpReg: Any?, _ seen: Any?) -> Any? {
+private func xaAirRaParcopyValidateL(_ copies: Any?, _ tmpReg: Any?, _ seen: Any?) -> Any? {
     if copies == nil {
         return nil
     } else {
@@ -63,7 +63,7 @@ func xaAirRaParcopyValidateL(_ copies: Any?, _ tmpReg: Any?, _ seen: Any?) -> An
 }
 
 /// Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
-func xaAirRaParcopyValidate(_ copies: Any?, _ tmpReg: Any?, _ dsts: Any?) -> Any? {
+private func xaAirRaParcopyValidate(_ copies: Any?, _ tmpReg: Any?, _ dsts: Any?) -> Any? {
     if copies == nil {
         return nil
     } else {
@@ -81,7 +81,7 @@ func xaAirRaParcopyValidate(_ copies: Any?, _ tmpReg: Any?, _ dsts: Any?) -> Any
 }
 
 /// Drops trivial `dst == src` identity moves before parallel-copy scheduling.
-func xaAirRaParcopyFilterSelf(_ copies: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaParcopyFilterSelf(_ copies: Any?, _ acc: Any?) -> Any? {
     if copies == nil {
         return reverse(acc)
     } else {
@@ -93,7 +93,7 @@ func xaAirRaParcopyFilterSelf(_ copies: Any?, _ acc: Any?) -> Any? {
 /// Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 /// names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 /// first character so general-purpose register names cost one test).
-func xaAirRaParcopyFpSimdP(_ loc: Any?) -> Any? {
+private func xaAirRaParcopyFpSimdP(_ loc: Any?) -> Any? {
     if pairp(loc) {
         return xaAirRaParcopySimdLocP(loc)
     } else if stringp(loc) {
@@ -120,7 +120,7 @@ func xaAirRaParcopyFpSimdP(_ loc: Any?) -> Any? {
 }
 
 /// Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
-func xaAirRaParcopyHasSimdP(_ copies: Any?) -> Any? {
+private func xaAirRaParcopyHasSimdP(_ copies: Any?) -> Any? {
     if copies == nil {
         return nil
     } else if (xaAirRaParcopySimdLocP(copies.0.0) != nil || xaAirRaParcopySimdLocP(copies.0.1) != nil) {
@@ -132,7 +132,7 @@ func xaAirRaParcopyHasSimdP(_ copies: Any?) -> Any? {
 
 /// Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
 /// must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
-func xaAirRaParcopyHasYmmP(_ copies: Any?) -> Any? {
+private func xaAirRaParcopyHasYmmP(_ copies: Any?) -> Any? {
     if copies == nil {
         return nil
     } else if ((stringp(copies.0.0) && (xaAirRaParcopyStartsWithP(copies.0.0, "ymm")) != nil) ||
@@ -144,7 +144,7 @@ func xaAirRaParcopyHasYmmP(_ copies: Any?) -> Any? {
 }
 
 /// Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
-func xaAirRaParcopySeed(_ copies: Any?, _ fpLocs: Any?, _ fpSimdAcc: Any?, _ gprAcc: Any?) -> Any? {
+private func xaAirRaParcopySeed(_ copies: Any?, _ fpLocs: Any?, _ fpSimdAcc: Any?, _ gprAcc: Any?) -> Any? {
     if copies == nil {
         return [fpLocs, fpSimdAcc, reverse(gprAcc)]
     } else {
@@ -165,7 +165,7 @@ func xaAirRaParcopySeed(_ copies: Any?, _ fpLocs: Any?, _ fpSimdAcc: Any?, _ gpr
 }
 
 /// Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
-func xaAirRaParcopyExpand(_ rem: Any?, _ fpLocs: Any?, _ fpSimdAcc: Any?, _ gprAcc: Any?, _ changed: Any?) -> Any? {
+private func xaAirRaParcopyExpand(_ rem: Any?, _ fpLocs: Any?, _ fpSimdAcc: Any?, _ gprAcc: Any?, _ changed: Any?) -> Any? {
     if rem == nil {
         if changed != nil {
             return xaAirRaParcopyExpand(reverse(gprAcc), fpLocs, fpSimdAcc, nil, nil)
@@ -192,7 +192,7 @@ func xaAirRaParcopyExpand(_ rem: Any?, _ fpLocs: Any?, _ fpSimdAcc: Any?, _ gprA
 
 /// Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
 /// FP/SIMD move no location can join that partition, so the closure is skipped.
-func xaAirRaParcopyPartition(_ copies: Any?) -> Any? {
+private func xaAirRaParcopyPartition(_ copies: Any?) -> Any? {
     let seeded = xaAirRaParcopySeed(copies, [:], nil, nil)
     if (nth(1, seeded)) == nil {
         return [nth(2, seeded), nil]
@@ -202,7 +202,7 @@ func xaAirRaParcopyPartition(_ copies: Any?) -> Any? {
 }
 
 /// Counts how many pending parallel copies still read each source location to find safe overwrite targets.
-func xaAirRaParcopySrcCounts(_ rem: Any?, _ counts: Any?) -> Any? {
+private func xaAirRaParcopySrcCounts(_ rem: Any?, _ counts: Any?) -> Any? {
     if rem == nil {
         return counts
     } else {
@@ -216,7 +216,7 @@ func xaAirRaParcopySrcCounts(_ rem: Any?, _ counts: Any?) -> Any? {
 }
 
 /// Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
-func xaAirRaParcopyFindReady(_ rem: Any?, _ counts: Any?, _ prevRev: Any?) -> Any? {
+private func xaAirRaParcopyFindReady(_ rem: Any?, _ counts: Any?, _ prevRev: Any?) -> Any? {
     if rem == nil {
         return nil
     } else {
@@ -232,7 +232,7 @@ func xaAirRaParcopyFindReady(_ rem: Any?, _ counts: Any?, _ prevRev: Any?) -> An
 
 /// xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
 /// destination (a zero source count), found by scanning instead of building the count map; same pick and order.
-func xaAirRaParcopyFindReadyL(_ rem: Any?, _ all: Any?, _ prevRev: Any?) -> Any? {
+private func xaAirRaParcopyFindReadyL(_ rem: Any?, _ all: Any?, _ prevRev: Any?) -> Any? {
     if rem == nil {
         return nil
     } else {
@@ -246,7 +246,7 @@ func xaAirRaParcopyFindReadyL(_ rem: Any?, _ all: Any?, _ prevRev: Any?) -> Any?
 }
 
 /// Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
-func xaAirRaParcopyFindSlotPair(_ rem: Any?) -> Any? {
+private func xaAirRaParcopyFindSlotPair(_ rem: Any?) -> Any? {
     if rem == nil {
         return nil
     } else if xaAirRaParcopySlotP(rem.0.0) != nil {
@@ -257,7 +257,7 @@ func xaAirRaParcopyFindSlotPair(_ rem: Any?) -> Any? {
 }
 
 /// Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
-func xaAirRaParcopyRewriteSrc(_ rem: Any?, _ oldSrc: Any?, _ newSrc: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaParcopyRewriteSrc(_ rem: Any?, _ oldSrc: Any?, _ newSrc: Any?, _ acc: Any?) -> Any? {
     if rem == nil {
         return reverse(acc)
     } else {
@@ -267,7 +267,7 @@ func xaAirRaParcopyRewriteSrc(_ rem: Any?, _ oldSrc: Any?, _ newSrc: Any?, _ acc
 }
 
 /// Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
-func xaAirRaParcopyEmitMov(_ dst: Any?, _ src: Any?, _ memTmp: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaParcopyEmitMov(_ dst: Any?, _ src: Any?, _ memTmp: Any?, _ acc: Any?) -> Any? {
     if (xaAirRaParcopySlotP(dst) != nil && xaAirRaParcopySlotP(src) != nil) {
         return (["mov", dst, memTmp], (["mov", memTmp, src], acc))
     } else {
@@ -276,7 +276,7 @@ func xaAirRaParcopyEmitMov(_ dst: Any?, _ src: Any?, _ memTmp: Any?, _ acc: Any?
 }
 
 /// The pending copy of `rem` reading location `loc`, or nil.
-func xaAirRaParcopyReader(_ rem: Any?, _ loc: Any?) -> Any? {
+private func xaAirRaParcopyReader(_ rem: Any?, _ loc: Any?) -> Any? {
     if rem == nil {
         return nil
     } else if rem.0.1 == loc {
@@ -288,7 +288,7 @@ func xaAirRaParcopyReader(_ rem: Any?, _ loc: Any?) -> Any? {
 
 /// True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
 /// holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
-func xaAirRaParcopyCycleM2mP(_ rem: Any?, _ p0: Any?, _ p: Any?, _ k: Any?) -> Any? {
+private func xaAirRaParcopyCycleM2mP(_ rem: Any?, _ p0: Any?, _ p: Any?, _ k: Any?) -> Any? {
     let nx = xaAirRaParcopyReader(rem, p.0)
     if (nx == nil || k <= 0) {
         return true
@@ -305,7 +305,7 @@ func xaAirRaParcopyCycleM2mP(_ rem: Any?, _ p0: Any?, _ p: Any?, _ k: Any?) -> A
 /// copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
 /// only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
 /// `m2m` is 'unknown until the cycle is walked; nil when no register may.
-func xaAirRaParcopyPickRtmp(_ rem: Any?, _ p0: Any?, _ rtmps: Any?, _ m2m: Any?) -> Any? {
+private func xaAirRaParcopyPickRtmp(_ rem: Any?, _ p0: Any?, _ rtmps: Any?, _ m2m: Any?) -> Any? {
     if rtmps == nil {
         return nil
     } else if rtmps.0.1 != nil {
@@ -320,7 +320,7 @@ func xaAirRaParcopyPickRtmp(_ rem: Any?, _ p0: Any?, _ rtmps: Any?, _ m2m: Any?)
 }
 
 /// True when a copy of `copies` reads or writes location `loc`.
-func xaAirRaParcopyTouchesP(_ copies: Any?, _ loc: Any?) -> Any? {
+private func xaAirRaParcopyTouchesP(_ copies: Any?, _ loc: Any?) -> Any? {
     if copies == nil {
         return nil
     } else if (copies.0.0 == loc || copies.0.1 == loc) {
@@ -334,7 +334,7 @@ func xaAirRaParcopyTouchesP(_ copies: Any?, _ loc: Any?) -> Any? {
 /// steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
 /// and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
 /// one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
-func xaAirRaParcopyLoop(_ rem: Any?, _ cycleTmp: Any?, _ memTmp: Any?, _ slotCycleTmp: Any?, _ rtmps: Any?, _ steps: Any?, _ maxSteps: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaParcopyLoop(_ rem: Any?, _ cycleTmp: Any?, _ memTmp: Any?, _ slotCycleTmp: Any?, _ rtmps: Any?, _ steps: Any?, _ maxSteps: Any?, _ acc: Any?) -> Any? {
     if rem == nil {
         return reverse(acc)
     } else if steps >= maxSteps {
@@ -376,7 +376,7 @@ func xaAirRaParcopyLoop(_ rem: Any?, _ cycleTmp: Any?, _ memTmp: Any?, _ slotCyc
 }
 
 /// Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
-func xaAirRaParcopyRunPart(_ part: Any?, _ cycleTmp: Any?, _ memTmp: Any?, _ slotCycleTmp: Any?, _ rtmps: Any?) -> Any? {
+private func xaAirRaParcopyRunPart(_ part: Any?, _ cycleTmp: Any?, _ memTmp: Any?, _ slotCycleTmp: Any?, _ rtmps: Any?) -> Any? {
     if part == nil {
         return nil
     } else {
@@ -625,7 +625,7 @@ func xaAirRaInFlagPostP(_ pos: Any?, _ flagRanges: Any?) -> Any? {
 }
 
 /// Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries.
-func xaAirRaAdvanceFr(_ pos: Any?, _ frs: Any?) -> Any? {
+private func xaAirRaAdvanceFr(_ pos: Any?, _ frs: Any?) -> Any? {
     if (pairp(frs) && frs.0.1 < pos) {
         return xaAirRaAdvanceFr(pos, frs.1)
     } else {
@@ -634,7 +634,7 @@ func xaAirRaAdvanceFr(_ pos: Any?, _ frs: Any?) -> Any? {
 }
 
 /// Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves.
-func xaAirRaInFlagPreSortedP(_ pos: Any?, _ frs: Any?) -> Any? {
+private func xaAirRaInFlagPreSortedP(_ pos: Any?, _ frs: Any?) -> Any? {
     if frs == nil {
         return nil
     } else {
@@ -650,7 +650,7 @@ func xaAirRaInFlagPreSortedP(_ pos: Any?, _ frs: Any?) -> Any? {
 }
 
 /// Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves.
-func xaAirRaInFlagPostSortedP(_ pos: Any?, _ frs: Any?) -> Any? {
+private func xaAirRaInFlagPostSortedP(_ pos: Any?, _ frs: Any?) -> Any? {
     if frs == nil {
         return nil
     } else {
@@ -668,7 +668,7 @@ func xaAirRaInFlagPostSortedP(_ pos: Any?, _ frs: Any?) -> Any? {
 /// Build compact clobber structure: (vec target call-sp-vec explicit-clob-map)
 /// Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
 /// for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
-func xaAirRaClobAddRegs(_ regs: Any?, _ pos: Any?, _ cmap: Any?) -> Any? {
+private func xaAirRaClobAddRegs(_ regs: Any?, _ pos: Any?, _ cmap: Any?) -> Any? {
     if regs == nil {
         return cmap
     } else {
@@ -679,7 +679,7 @@ func xaAirRaClobAddRegs(_ regs: Any?, _ pos: Any?, _ cmap: Any?) -> Any? {
 }
 
 /// Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
-func xaAirRaClobAddExplicit(_ clobList: Any?, _ tgtAll: Any?, _ allPtr: Any?, _ allPos: Any?, _ cmap: Any?, _ posM: Any?) -> Any? {
+private func xaAirRaClobAddExplicit(_ clobList: Any?, _ tgtAll: Any?, _ allPtr: Any?, _ allPos: Any?, _ cmap: Any?, _ posM: Any?) -> Any? {
     if clobList == nil {
         return [cmap, posM, reverse(allPos)]
     } else {
@@ -718,7 +718,7 @@ func xaAirRaClobAddExplicit(_ clobList: Any?, _ tgtAll: Any?, _ allPtr: Any?, _ 
 }
 
 /// Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list.
-func xaAirRaClobFilterSps(_ sps: Any?, _ explicitPosM: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaClobFilterSps(_ sps: Any?, _ explicitPosM: Any?, _ acc: Any?) -> Any? {
     if sps == nil {
         return reverse(acc)
     } else {
@@ -732,7 +732,7 @@ func xaAirRaClobFilterSps(_ sps: Any?, _ explicitPosM: Any?, _ acc: Any?) -> Any
 }
 
 /// Checks whether an integer list is already strictly ascending after `prev`.
-func xaAirRaStrictAscLoop(_ xs: Any?, _ prev: Any?) -> Any? {
+private func xaAirRaStrictAscLoop(_ xs: Any?, _ prev: Any?) -> Any? {
     if xs == nil {
         return true
     } else if xs.0 <= prev {
@@ -756,7 +756,7 @@ func xaAirRaEnsureIset(_ xs: Any?) -> Any? {
 }
 
 /// Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector.
-func xaAirRaClobFinalizeRegs(_ regs: Any?, _ cmap: Any?, _ out: Any?) -> Any? {
+private func xaAirRaClobFinalizeRegs(_ regs: Any?, _ cmap: Any?, _ out: Any?) -> Any? {
     if regs == nil {
         return out
     } else {
@@ -793,7 +793,7 @@ func xaAirRaBuildClobMap(_ target: Any?, _ safepoints: Any?, _ calls: Any?, _ cl
 
 /// Groups soft fixed-operand uses `(reg pos . vid)` (latest first) into `reg -> ((pos . vid) ...)` lists in ascending
 /// position order.
-func xaAirRaSoftGroup(_ evs: Any?, _ m: Any?) -> Any? {
+private func xaAirRaSoftGroup(_ evs: Any?, _ m: Any?) -> Any? {
     if evs == nil {
         return m
     } else {
@@ -840,7 +840,7 @@ func xaAirRaRegClobberedP(_ preg: Any?, _ s: Any?, _ e: Any?, _ clobMap: Any?) -
 
 /// Walks crossed positions `ps`: a call or default safepoint (in `csp-v`) clobbers every scratch/FP register (`all-p`),
 /// an explicit clobber list only the registers indexed in `ev`.
-func xaAirRaRegClobberedAtLoop(_ ps: Any?, _ allP: Any?, _ cspV: Any?, _ ev: Any?) -> Any? {
+private func xaAirRaRegClobberedAtLoop(_ ps: Any?, _ allP: Any?, _ cspV: Any?, _ ev: Any?) -> Any? {
     if ps == nil {
         return nil
     } else if (allP != nil && (xaAirRaVecHasP(cspV, ps.0)) != nil) {
@@ -853,7 +853,7 @@ func xaAirRaRegClobberedAtLoop(_ ps: Any?, _ allP: Any?, _ cspV: Any?, _ ev: Any
 }
 
 /// True when physical register `preg` is clobbered at any of the positions in `ps`.
-func xaAirRaRegClobberedAtP(_ preg: Any?, _ ps: Any?, _ clobMap: Any?) -> Any? {
+private func xaAirRaRegClobberedAtP(_ preg: Any?, _ ps: Any?, _ clobMap: Any?) -> Any? {
     if ps == nil {
         return nil
     } else {
@@ -891,7 +891,7 @@ func xaAirRaRangesMeetP(_ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// True when ascending range list `a` intersects single closed range `[lo, hi]`.
-func xaAirRaRangesMeet1P(_ a: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
+private func xaAirRaRangesMeet1P(_ a: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
     if a == nil {
         return nil
     } else if a.0.1 < lo {
@@ -904,7 +904,7 @@ func xaAirRaRangesMeet1P(_ a: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
 }
 
 /// Fast-path occupancy fit check for a single closed range `[lo, hi]`.
-func xaAirRaLxFits1P(_ occ: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
+private func xaAirRaLxFits1P(_ occ: Any?, _ lo: Any?, _ hi: Any?) -> Any? {
     if occ == nil {
         return true
     } else {
@@ -943,7 +943,7 @@ func xaAirRaLxFitsP(_ occ: Any?, _ rs: Any?, _ s: Any?) -> Any? {
 }
 
 /// True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits).
-func xaAirRaLxFitsClassP(_ occ: Any?, _ rs: Any?, _ s: Any?, _ cls: Any?) -> Any? {
+private func xaAirRaLxFitsClassP(_ occ: Any?, _ rs: Any?, _ s: Any?, _ cls: Any?) -> Any? {
     if occ == nil {
         return true
     } else if (occ.0.0 >= s &&
@@ -957,7 +957,7 @@ func xaAirRaLxFitsClassP(_ occ: Any?, _ rs: Any?, _ s: Any?, _ cls: Any?) -> Any
 
 /// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
 /// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
-func xaAirRaLxCopyFitsP(_ occ: Any?, _ iv: Any?, _ rs: Any?, _ s: Any?) -> Any? {
+private func xaAirRaLxCopyFitsP(_ occ: Any?, _ iv: Any?, _ rs: Any?, _ s: Any?) -> Any? {
     let r = xaAirRaIvCroot(iv)
     return (r != nil &&
         iv[4] == nil &&
@@ -966,7 +966,7 @@ func xaAirRaLxCopyFitsP(_ occ: Any?, _ iv: Any?, _ rs: Any?, _ s: Any?) -> Any? 
 }
 
 /// Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
-func xaAirRaOccLive(_ occ: Any?, _ s: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaOccLive(_ occ: Any?, _ s: Any?, _ acc: Any?) -> Any? {
     if occ == nil {
         return acc
     } else if occ.0.0 < s {
@@ -1300,13 +1300,13 @@ func xaAirRaLxSpillHomesOpt(_ st: Any?, _ allowGcP: Any?, _ holeOk: Any?) -> Any
 }
 
 /// Adds `delta` to `vid`'s accumulated spill weight in `wm`.
-func xaAirRaWAdd(_ vid: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
+private func xaAirRaWAdd(_ vid: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
     let cur = wm[vid]
     return wm.merging([vid: (cur == nil ? delta : cur + delta)]) { _, new in new }
 }
 
 /// Adds `delta` spill weight for every operand vreg in `opnds`.
-func xaAirRaWOpnds(_ opnds: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
+private func xaAirRaWOpnds(_ opnds: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
     if opnds == nil {
         return wm
     } else {
@@ -1315,7 +1315,7 @@ func xaAirRaWOpnds(_ opnds: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
 }
 
 /// Adds `delta` spill weight for every vreg ID in `vids`.
-func xaAirRaWVids(_ vids: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
+private func xaAirRaWVids(_ vids: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
     if vids == nil {
         return wm
     } else {
@@ -1325,7 +1325,7 @@ func xaAirRaWVids(_ vids: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
 
 /// Adds `delta` spill weight for source and destination vregs of edge-copy pairs; a self-copy (a loop-invariant value
 /// passed back unchanged) emits no move and adds nothing.
-func xaAirRaWEcPairs(_ pairs: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
+private func xaAirRaWEcPairs(_ pairs: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
     if pairs == nil {
         return wm
     } else {
@@ -1339,7 +1339,7 @@ func xaAirRaWEcPairs(_ pairs: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
 }
 
 /// Adds `delta` spill weight across all outgoing edge copies of a block.
-func xaAirRaWEcs(_ ecs: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
+private func xaAirRaWEcs(_ ecs: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
     if ecs == nil {
         return wm
     } else {
@@ -1348,7 +1348,7 @@ func xaAirRaWEcs(_ ecs: Any?, _ delta: Any?, _ wm: Any?) -> Any? {
 }
 
 /// Accumulates per-vreg spill weights across one block's MIR instructions.
-func xaAirRaWInsts(_ minsts: Any?, _ i: Any?, _ n: Any?, _ bw: Any?, _ wm: Any?) -> Any? {
+private func xaAirRaWInsts(_ minsts: Any?, _ i: Any?, _ n: Any?, _ bw: Any?, _ wm: Any?) -> Any? {
     if i >= n {
         return wm
     } else {
@@ -1592,7 +1592,7 @@ func xaAirRaIvWeight(_ vid: Any?, _ weightM: Any?) -> Any? {
 }
 
 /// Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
-func xaAirRaOccDroppedMax(_ occ: Any?, _ s: Any?, _ m: Any?) -> Any? {
+private func xaAirRaOccDroppedMax(_ occ: Any?, _ s: Any?, _ m: Any?) -> Any? {
     if occ == nil {
         return m
     } else if occ.0.0 < s {
@@ -1768,7 +1768,7 @@ func xaAirRaParamPrefs(_ params: Any?, _ vregs: Any?, _ target: Any?, _ lay: Any
 
 /// Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 /// up to the last annotated interval (left counts the preferences still to place).
-func xaAirRaAddPrefs(_ ivs: Any?, _ prefM: Any?, _ left: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaAddPrefs(_ ivs: Any?, _ prefM: Any?, _ left: Any?, _ acc: Any?) -> Any? {
     if (ivs == nil || left <= 0) {
         return xaRevPrepend(acc, ivs)
     } else {
@@ -1783,7 +1783,7 @@ func xaAirRaAddPrefs(_ ivs: Any?, _ prefM: Any?, _ left: Any?, _ acc: Any?) -> A
 }
 
 /// Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
-func xaAirRaPreferEntryParams(_ ivs: Any?, _ mfn: Any?, _ target: Any?) -> Any? {
+private func xaAirRaPreferEntryParams(_ ivs: Any?, _ mfn: Any?, _ target: Any?) -> Any? {
     let blks = mfn[3]
     let params = (Int64(blks.count) > 0 ? blks[0][3] : nil)
     let prefM = (params == nil ? nil : xaAirRaParamPrefs(params, mfn[2], target, xaAirIntFnLayout(mfn, target), 0, 0, [:]))
@@ -1800,7 +1800,7 @@ func xaAirRaPreferEntryParams(_ ivs: Any?, _ mfn: Any?, _ target: Any?) -> Any? 
 /// clobber mask), its soft fixed-operand uses by register index (nil when none), the scratch-pressure prefix counts
 /// `rp` (xa-air-ra-raw-pressure, nil when the scratch registers never run short inside a loop) and the copy classes of
 /// `ivs` with a raw member (xa-air-ra-lx-raw-copied).
-func xaAirRaLxContext(_ target: Any?, _ clobMap: Any?, _ allowGcP: Any?, _ allowRawRootP: Any?, _ masksP: Any?, _ rp: Any?, _ ivs: Any?) -> Any? {
+private func xaAirRaLxContext(_ target: Any?, _ clobMap: Any?, _ allowGcP: Any?, _ allowRawRootP: Any?, _ masksP: Any?, _ rp: Any?, _ ivs: Any?) -> Any? {
     let names = xaAirRaTgtRegNames(target)
     let idxM = xaAirRaTgtRegIdxMap(target)
     let expM = clobMap[2]
@@ -1825,7 +1825,7 @@ func xaAirRaLxContext(_ target: Any?, _ clobMap: Any?, _ allowGcP: Any?, _ allow
 
 /// Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 /// a member shares its class's register only while the class stays out of the root registers, which raws never use.
-func xaAirRaLxRawCopied(_ ivs: Any?, _ m: Any?) -> Any? {
+private func xaAirRaLxRawCopied(_ ivs: Any?, _ m: Any?) -> Any? {
     if ivs == nil {
         return m
     } else {
@@ -1855,7 +1855,7 @@ func xaAirRaLxPosMasks(_ regs: Any?, _ expM: Any?, _ idxM: Any?, _ m: Any?) -> A
 }
 
 /// Adds register bit `bit` at every position of vector `v` from index `k`.
-func xaAirRaLxPosMasksV(_ v: Any?, _ k: Any?, _ bit: Any?, _ m: Any?) -> Any? {
+private func xaAirRaLxPosMasksV(_ v: Any?, _ k: Any?, _ bit: Any?, _ m: Any?) -> Any? {
     if k >= Int64(v.count) {
         return m
     } else {
@@ -1866,7 +1866,7 @@ func xaAirRaLxPosMasksV(_ v: Any?, _ k: Any?, _ bit: Any?, _ m: Any?) -> Any? {
 }
 
 /// Vector of the soft fixed-operand `(pos . vid)` lists by register index (registers `names[i..n)`).
-func xaAirRaLxSoftVec(_ i: Any?, _ n: Any?, _ names: Any?, _ softM: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaLxSoftVec(_ i: Any?, _ n: Any?, _ names: Any?, _ softM: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -1892,7 +1892,7 @@ func xaAirRaLxClobMask(_ iv: Any?, _ cx: Any?) -> Any? {
 
 /// Clobber mask over ascending crossed positions `xp` (`csp-v`: call/default-safepoint positions clobbering the caller
 /// mask `caller`; `pos-mask`: explicit clobbers by position, or nil).
-func xaAirRaLxXpMask(_ xp: Any?, _ cspV: Any?, _ posMask: Any?, _ caller: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaLxXpMask(_ xp: Any?, _ cspV: Any?, _ posMask: Any?, _ caller: Any?, _ acc: Any?) -> Any? {
     if xp == nil {
         return acc
     } else {
@@ -1904,7 +1904,7 @@ func xaAirRaLxXpMask(_ xp: Any?, _ cspV: Any?, _ posMask: Any?, _ caller: Any?, 
 }
 
 /// Span-only clobber mask: bit i is set when xa-air-ra-reg-clobbered-p holds for register `names[i]` over the span.
-func xaAirRaLxSpanMask(_ iv: Any?, _ clobMap: Any?, _ names: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaLxSpanMask(_ iv: Any?, _ clobMap: Any?, _ names: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if i >= Int64(names.count) {
         return acc
     } else {
@@ -1989,7 +1989,7 @@ private func xaAirRaCopyUi64v(_ src: Any?, _ i: Int64, _ n: Int64, _ dst: [Int64
     }
 }
 
-func xaAirRaLsStep(_ iv: Any?, _ cx: Any?, _ st: Any?) -> Any? {
+private func xaAirRaLsStep(_ iv: Any?, _ cx: Any?, _ st: Any?) -> Any? {
     let p0 = st[5]
     let pn = (i64Vecp(p0) ? Int64(p0.count) : Int64(p0.count))
     return xaAirRaLsLoopU(
@@ -2021,7 +2021,7 @@ private func xaAirRaRpDiffRs(_ rs: Any?, _ dv: [Int64]) -> [Int64] {
 /// True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
 /// (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
 /// safepoint.
-func xaAirRaRpScratchIvP(_ iv: Any?) -> Any? {
+private func xaAirRaRpScratchIvP(_ iv: Any?) -> Any? {
     return (iv[2] >= 0 &&
         iv[9] == nil &&
         xaAirRaIvCroot(iv) == nil &&
@@ -2556,7 +2556,7 @@ private func xaAirRaLsRun(_ sortedIvs: Any?, _ cx: Any?, _ target: Any?, _ wst: 
 }
 
 /// Collects the set of all physical registers actually assigned to at least one vreg.
-func xaAirRaCollectUsedRegsMap(_ vregs: [Any], _ i: Int64, _ n: Int64, _ locMap: [AnyHashable: Any], _ usedM: XaAirRaStrSet) -> XaAirRaStrSet {
+private func xaAirRaCollectUsedRegsMap(_ vregs: [Any], _ i: Int64, _ n: Int64, _ locMap: [AnyHashable: Any], _ usedM: XaAirRaStrSet) -> XaAirRaStrSet {
     if i >= n {
         return usedM
     } else {
@@ -2571,7 +2571,7 @@ func xaAirRaCollectUsedRegsMap(_ vregs: [Any], _ i: Int64, _ n: Int64, _ locMap:
 }
 
 /// Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
-func xaAirRaFilterOrderedUsed(_ regs: XaAirRaRegList, _ usedM: XaAirRaStrSet, _ acc: XaAirRaRegList) -> XaAirRaRegList {
+private func xaAirRaFilterOrderedUsed(_ regs: XaAirRaRegList, _ usedM: XaAirRaStrSet, _ acc: XaAirRaRegList) -> XaAirRaRegList {
     if regs == nil {
         return reverse(acc)
     } else {
@@ -2586,7 +2586,7 @@ func xaAirRaFilterOrderedUsed(_ regs: XaAirRaRegList, _ usedM: XaAirRaStrSet, _ 
 
 /// Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
 // !unique: accM: !map
-func xaAirRaOffsetGcLocMap(_ vregs: Any?, _ i: Any?, _ n: Any?, _ k: Any?, _ locMap: Any?, _ accM: [AnyHashable: Any], _ accList: Any?) -> Any? {
+private func xaAirRaOffsetGcLocMap(_ vregs: Any?, _ i: Any?, _ n: Any?, _ k: Any?, _ locMap: Any?, _ accM: [AnyHashable: Any], _ accList: Any?) -> Any? {
     if i >= n {
         return (accM, xaAirListToVec(reverse(accList)))
     } else {
@@ -2611,7 +2611,7 @@ func xaAirRaOffsetGcLocMap(_ vregs: Any?, _ i: Any?, _ n: Any?, _ k: Any?, _ loc
 /// - Pre-inst: (def dvid (tied use-idx)) where loc(dvid) != loc(uvid) -> (ipos, dvid, 'tied-copy, loc(dvid), loc(uvid), in-fl-pre, 'mov-noflags)
 /// - Post-inst: (def dvid (fixed preg)) where loc != preg -> (dpos, dvid, 'fixup-out, loc, preg, in-fl-post, 'mov-noflags)
 /// - Post-inst: (def dvid non-fixed) where loc is a slot -> (dpos, dvid, 'spill, loc, 'scratch-tmp, in-fl-post, 'mov-noflags)
-func xaAirRaLowerUses(_ uses: Any?, _ ipos: Any?, _ locMap: Any?, _ inFlPre: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaLowerUses(_ uses: Any?, _ ipos: Any?, _ locMap: Any?, _ inFlPre: Any?, _ acc: Any?) -> Any? {
     if uses == nil {
         return acc
     } else {
@@ -2647,7 +2647,7 @@ func xaAirRaLowerUses(_ uses: Any?, _ ipos: Any?, _ locMap: Any?, _ inFlPre: Any
 }
 
 /// Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands.
-func xaAirRaLowerDefs(_ defs: Any?, _ uses: Any?, _ ipos: Any?, _ locMap: Any?, _ frCur: Any?, _ inFlPre: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaLowerDefs(_ defs: Any?, _ uses: Any?, _ ipos: Any?, _ locMap: Any?, _ frCur: Any?, _ inFlPre: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else {
@@ -2694,7 +2694,7 @@ func xaAirRaLowerDefs(_ defs: Any?, _ uses: Any?, _ ipos: Any?, _ locMap: Any?, 
 }
 
 /// Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
-func xaAirRaLowerInsts(_ minsts: Any?, _ i: Any?, _ n: Any?, _ bstart: Any?, _ locMap: Any?, _ frCur: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaLowerInsts(_ minsts: Any?, _ i: Any?, _ n: Any?, _ bstart: Any?, _ locMap: Any?, _ frCur: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return (acc, frCur)
     } else {
@@ -2712,7 +2712,7 @@ func xaAirRaLowerInsts(_ minsts: Any?, _ i: Any?, _ n: Any?, _ bstart: Any?, _ l
 }
 
 /// Runs the post-allocation constraint-lowering pass across all blocks in RPO order.
-func xaAirRaLowerConstraintsBlks(_ blks: Any?, _ ord: Any?, _ blkSpans: Any?, _ locMap: Any?, _ frCur: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaLowerConstraintsBlks(_ blks: Any?, _ ord: Any?, _ blkSpans: Any?, _ locMap: Any?, _ frCur: Any?, _ acc: Any?) -> Any? {
     if ord == nil {
         return reverse(acc)
     } else {
@@ -2726,7 +2726,7 @@ func xaAirRaLowerConstraintsBlks(_ blks: Any?, _ ord: Any?, _ blkSpans: Any?, _ 
 }
 
 /// Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots
-func xaAirRaRawLayoutStats(_ i: Any?, _ rawNext: Any?, _ rawSizes: Any?, _ n16: Any?, _ n8: Any?) -> Any? {
+private func xaAirRaRawLayoutStats(_ i: Any?, _ rawNext: Any?, _ rawSizes: Any?, _ n16: Any?, _ n8: Any?) -> Any? {
     if i >= rawNext {
         return (n16, n8)
     } else {
@@ -2741,7 +2741,7 @@ func xaAirRaRawLayoutStats(_ i: Any?, _ rawNext: Any?, _ rawSizes: Any?, _ n16: 
 }
 
 /// Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`.
-func xaAirRaMkSavedRootSlots(_ roots: Any?, _ idx: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaMkSavedRootSlots(_ roots: Any?, _ idx: Any?, _ acc: Any?) -> Any? {
     if roots == nil {
         return reverse(acc)
     } else {
@@ -2753,7 +2753,7 @@ func xaAirRaMkSavedRootSlots(_ roots: Any?, _ idx: Any?, _ acc: Any?) -> Any? {
 /// - live-locs: ONLY locations of vregs truly live ACROSS ae-pos (inside one of their live ranges) (NEVER res-vids!)
 /// - scrub-locs: locations of ALL val vregs born in closing-rid (regardless of linear position!)
 ///               not live across ae-pos.
-func xaAirRaLiveAcrossAeLocs(_ ivs: Any?, _ aePos: Any?, _ locMap: Any?, _ accM: Any?) -> Any? {
+private func xaAirRaLiveAcrossAeLocs(_ ivs: Any?, _ aePos: Any?, _ locMap: Any?, _ accM: Any?) -> Any? {
     if ivs == nil {
         return accM
     } else {
@@ -2831,7 +2831,7 @@ func xaAirRaBuildScrubPlan(_ aeList: Any?, _ ivs: Any?, _ locMap: Any?, _ target
 
 /// Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
 /// Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
-func xaAirRaFindPosBlkRest(_ ord: Any?, _ blkSpans: Any?, _ pos: Any?) -> Any? {
+private func xaAirRaFindPosBlkRest(_ ord: Any?, _ blkSpans: Any?, _ pos: Any?) -> Any? {
     if ord == nil {
         return nil
     } else {
@@ -2845,7 +2845,7 @@ func xaAirRaFindPosBlkRest(_ ord: Any?, _ blkSpans: Any?, _ pos: Any?) -> Any? {
 }
 
 /// Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
-func xaAirRaAeMarkUses(_ opnds: Any?, _ pend: Any?, _ live: Any?) -> Any? {
+private func xaAirRaAeMarkUses(_ opnds: Any?, _ pend: Any?, _ live: Any?) -> Any? {
     if opnds == nil {
         return [pend, live]
     } else {
@@ -2863,7 +2863,7 @@ func xaAirRaAeMarkUses(_ opnds: Any?, _ pend: Any?, _ live: Any?) -> Any? {
 }
 
 /// Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
-func xaAirRaAeKillVids(_ vids: Any?, _ pend: Any?) -> Any? {
+private func xaAirRaAeKillVids(_ vids: Any?, _ pend: Any?) -> Any? {
     if vids == nil {
         return pend
     } else if (pend.index(forKey: vids.0) != nil) {
@@ -2875,7 +2875,7 @@ func xaAirRaAeKillVids(_ vids: Any?, _ pend: Any?) -> Any? {
 
 /// Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
 /// when nothing is pending; returns `(vec pend live steps)`.
-func xaAirRaAeMscan(_ minsts: Any?, _ i: Any?, _ n: Any?, _ pend: Any?, _ live: Any?, _ steps: Any?) -> Any? {
+private func xaAirRaAeMscan(_ minsts: Any?, _ i: Any?, _ n: Any?, _ pend: Any?, _ live: Any?, _ steps: Any?) -> Any? {
     if (i >= n || Int64(pend.count) == 0) {
         return [pend, live, steps]
     } else {
@@ -2887,7 +2887,7 @@ func xaAirRaAeMscan(_ minsts: Any?, _ i: Any?, _ n: Any?, _ pend: Any?, _ live: 
 }
 
 /// Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
-func xaAirRaAeMarkEcPairs(_ pairs: Any?, _ pend: Any?, _ live: Any?) -> Any? {
+private func xaAirRaAeMarkEcPairs(_ pairs: Any?, _ pend: Any?, _ live: Any?) -> Any? {
     if pairs == nil {
         return [pend, live]
     } else {
@@ -2905,7 +2905,7 @@ func xaAirRaAeMarkEcPairs(_ pairs: Any?, _ pend: Any?, _ live: Any?) -> Any? {
 }
 
 /// Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
-func xaAirRaAeMarkEcs(_ ecs: Any?, _ pend: Any?, _ live: Any?) -> Any? {
+private func xaAirRaAeMarkEcs(_ ecs: Any?, _ pend: Any?, _ live: Any?) -> Any? {
     if ecs == nil {
         return [pend, live]
     } else {
@@ -2915,7 +2915,7 @@ func xaAirRaAeMarkEcs(_ ecs: Any?, _ pend: Any?, _ live: Any?) -> Any? {
 }
 
 /// Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
-func xaAirRaAeUnseen(_ ks: Any?, _ seenB: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaAeUnseen(_ ks: Any?, _ seenB: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else if (seenB != nil && (seenB.index(forKey: ks.0) != nil)) {
@@ -2926,7 +2926,7 @@ func xaAirRaAeUnseen(_ ks: Any?, _ seenB: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
-func xaAirRaAeSeenAdd(_ ks: Any?, _ seenB: Any?) -> Any? {
+private func xaAirRaAeSeenAdd(_ ks: Any?, _ seenB: Any?) -> Any? {
     if ks == nil {
         return seenB
     } else {
@@ -2937,7 +2937,7 @@ func xaAirRaAeSeenAdd(_ ks: Any?, _ seenB: Any?) -> Any? {
 /// Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
 /// at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
 /// `steps` exceeds `budget` (the caller then falls back to the linear-span check).
-func xaAirRaAePassLoop(_ blks: Any?, _ wl: Any?, _ seen: Any?, _ live: Any?, _ ncand: Any?, _ steps: Any?, _ budget: Any?) -> Any? {
+private func xaAirRaAePassLoop(_ blks: Any?, _ wl: Any?, _ seen: Any?, _ live: Any?, _ ncand: Any?, _ steps: Any?, _ budget: Any?) -> Any? {
     if (wl == nil || Int64(live.count) >= ncand) {
         return [live, steps]
     } else if steps > budget {
@@ -2971,7 +2971,7 @@ func xaAirRaAePassLoop(_ blks: Any?, _ wl: Any?, _ seen: Any?, _ live: Any?, _ n
 }
 
 /// Steps the active catch stack through `minsts[i..lim-1]` (before an arena exit) and returns `(cstk . ce-rem)`.
-func xaAirRaAePostCstkPre(_ minsts: Any?, _ i: Any?, _ lim: Any?, _ cstk: Any?, _ ceRem: Any?) -> Any? {
+private func xaAirRaAePostCstkPre(_ minsts: Any?, _ i: Any?, _ lim: Any?, _ cstk: Any?, _ ceRem: Any?) -> Any? {
     if i >= lim {
         return (cstk, ceRem)
     } else {
@@ -3019,7 +3019,7 @@ func xaAirRaAePostAbnSuf(_ minsts: Any?, _ i: Any?, _ n: Any?, _ cstk: Any?, _ c
 
 /// Exact successor list reachable strictly after instruction index `i0 - 1` (`h.arena.exit`) in a block carrying
 /// abnormal catch edges: all normal successors plus handlers active at calls or catches in `minsts[i0..n-1]`.
-func xaAirRaAePostSuccs(_ blk: Any?, _ inCstk: Any?, _ i0: Any?) -> Any? {
+private func xaAirRaAePostSuccs(_ blk: Any?, _ inCstk: Any?, _ i0: Any?) -> Any? {
     let minsts = xaAirRaMblkMinsts(blk)
     let n = Int64(minsts.count)
     let iLim = ({
@@ -3042,7 +3042,7 @@ func xaAirRaAePostSuccs(_ blk: Any?, _ inCstk: Any?, _ i0: Any?) -> Any? {
 }
 
 /// Adds outgoing edge-copy sources for edges targeting any block in `ps-m` into live map `m`.
-func xaAirRaAeAddEcs(_ ecs: Any?, _ psM: Any?, _ m: Any?) -> Any? {
+private func xaAirRaAeAddEcs(_ ecs: Any?, _ psM: Any?, _ m: Any?) -> Any? {
     if ecs == nil {
         return m
     } else {
@@ -3056,7 +3056,7 @@ func xaAirRaAeAddEcs(_ ecs: Any?, _ psM: Any?, _ m: Any?) -> Any? {
 }
 
 /// Builds the exact live-out map for successors `succs` (excluding each successor's formal block parameters).
-func xaAirRaAeSuccsLiveOut(_ succs: Any?, _ blks: Any?, _ nblks: Any?, _ liveIn: Any?, _ m: Any?) -> Any? {
+private func xaAirRaAeSuccsLiveOut(_ succs: Any?, _ blks: Any?, _ nblks: Any?, _ liveIn: Any?, _ m: Any?) -> Any? {
     if succs == nil {
         return m
     } else {
@@ -3072,7 +3072,7 @@ func xaAirRaAeSuccsLiveOut(_ succs: Any?, _ blks: Any?, _ nblks: Any?, _ liveIn:
 }
 
 /// Backward live-set scan over `minsts[i..stop]` (from block end down to `stop = i_ae + 1`).
-func xaAirRaAeBwdScan(_ minsts: Any?, _ i: Any?, _ stop: Any?, _ live: Any?) -> Any? {
+private func xaAirRaAeBwdScan(_ minsts: Any?, _ i: Any?, _ stop: Any?, _ live: Any?) -> Any? {
     if i < stop {
         return live
     } else {
@@ -3101,7 +3101,7 @@ func xaAirRaAeExactLiveLocs(_ blks: Any?, _ bid: Any?, _ iAe: Any?, _ liveIn: An
 }
 
 /// True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
-func xaAirRaAeAnyAbnP(_ aeList: Any?, _ blks: Any?, _ ordRem: Any?, _ blkSpans: Any?) -> Any? {
+private func xaAirRaAeAnyAbnP(_ aeList: Any?, _ blks: Any?, _ ordRem: Any?, _ blkSpans: Any?) -> Any? {
     if aeList == nil {
         return nil
     } else {
@@ -3118,7 +3118,7 @@ func xaAirRaAeAnyAbnP(_ aeList: Any?, _ blks: Any?, _ ordRem: Any?, _ blkSpans: 
 
 /// Builds the full-allocator scrub plan when at least one `h.arena.exit` shares a block with abnormal catch edges,
 /// using exact post-exit suffix liveness there so dead arena-born roots are scrubbed after an earlier `h.catch.exit`.
-func xaAirRaBuildScrubPlanAbn(_ aeList: Any?, _ blks: Any?, _ ordRem: Any?, _ blkSpans: Any?, _ ivs: Any?, _ locMap: Any?, _ target: Any?, _ liveIn: Any?, _ cstkIn: Any?, _ vrepM: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaBuildScrubPlanAbn(_ aeList: Any?, _ blks: Any?, _ ordRem: Any?, _ blkSpans: Any?, _ ivs: Any?, _ locMap: Any?, _ target: Any?, _ liveIn: Any?, _ cstkIn: Any?, _ vrepM: Any?, _ acc: Any?) -> Any? {
     if aeList == nil {
         return reverse(acc)
     } else {
@@ -3163,7 +3163,7 @@ func xaAirRaBuildScrubPlanAbn(_ aeList: Any?, _ blks: Any?, _ ordRem: Any?, _ bl
 /// One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
 /// scans the rest of the exit block from the instruction after the exit, then the reachable CFG (filtering abnormal
 /// catch edges that are no longer reachable from the block suffix). Returns `(vec live steps)`, or nil on budget exhaust.
-func xaAirRaAeLivePass(_ blks: Any?, _ aeBid: Any?, _ aeBs: Any?, _ aePos: Any?, _ cands: Any?, _ cstkIn: Any?, _ steps: Any?, _ budget: Any?) -> Any? {
+private func xaAirRaAeLivePass(_ blks: Any?, _ aeBid: Any?, _ aeBs: Any?, _ aePos: Any?, _ cands: Any?, _ cstkIn: Any?, _ steps: Any?, _ budget: Any?) -> Any? {
     let blk = blks[Int(aeBid)]
     let minsts = blk[4]
     let n = Int64(minsts.count)
@@ -3192,7 +3192,7 @@ func xaAirRaAeLivePass(_ blks: Any?, _ aeBid: Any?, _ aeBs: Any?, _ aePos: Any?,
 }
 
 /// Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
-func xaAirRaAeSpanCands(_ ivs: Any?, _ aePos: Any?, _ locMap: Any?, _ cands: Any?, _ locs: Any?) -> Any? {
+private func xaAirRaAeSpanCands(_ ivs: Any?, _ aePos: Any?, _ locMap: Any?, _ cands: Any?, _ locs: Any?) -> Any? {
     if ivs == nil {
         return [cands, locs]
     } else {
@@ -3219,7 +3219,7 @@ func xaAirRaAeSpanCands(_ ivs: Any?, _ aePos: Any?, _ locMap: Any?, _ cands: Any
 }
 
 /// Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
-func xaAirRaAeCountInsts(_ blks: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaAeCountInsts(_ blks: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -3293,7 +3293,7 @@ func xaAirRaParcopyTagLoc(_ vid: Any?, _ loc: Any?, _ vrepM: Any?) -> Any? {
 }
 
 /// Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
-func xaAirRaMapEcPairs(_ pairs: Any?, _ locMap: Any?, _ vrepM: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaMapEcPairs(_ pairs: Any?, _ locMap: Any?, _ vrepM: Any?, _ acc: Any?) -> Any? {
     if pairs == nil {
         return reverse(acc)
     } else {
@@ -3316,7 +3316,7 @@ func xaAirRaMapEcPairs(_ pairs: Any?, _ locMap: Any?, _ vrepM: Any?, _ acc: Any?
 }
 
 /// Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
-func xaAirRaResolveBlkEcs(_ ecs: Any?, _ bid: Any?, _ locMap: Any?, _ vrepM: Any?, _ tmpReg: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaResolveBlkEcs(_ ecs: Any?, _ bid: Any?, _ locMap: Any?, _ vrepM: Any?, _ tmpReg: Any?, _ acc: Any?) -> Any? {
     if ecs == nil {
         return acc
     } else {
@@ -3329,7 +3329,7 @@ func xaAirRaResolveBlkEcs(_ ecs: Any?, _ bid: Any?, _ locMap: Any?, _ vrepM: Any
 }
 
 /// Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
-func xaAirRaResolveAllParcopies(_ ord: Any?, _ blks: Any?, _ locMap: Any?, _ vrepM: Any?, _ tmpReg: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaResolveAllParcopies(_ ord: Any?, _ blks: Any?, _ locMap: Any?, _ vrepM: Any?, _ tmpReg: Any?, _ acc: Any?) -> Any? {
     if ord == nil {
         return reverse(acc)
     } else {
@@ -3341,7 +3341,7 @@ func xaAirRaResolveAllParcopies(_ ord: Any?, _ blks: Any?, _ locMap: Any?, _ vre
 }
 
 /// Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
-func xaAirRaOffsetGcLocOnly(_ vregs: Any?, _ i: Any?, _ n: Any?, _ k: Any?, _ locMap: Any?) -> Any? {
+private func xaAirRaOffsetGcLocOnly(_ vregs: Any?, _ i: Any?, _ n: Any?, _ k: Any?, _ locMap: Any?) -> Any? {
     if i >= n {
         return locMap
     } else {
@@ -3362,7 +3362,7 @@ func xaAirRaOffsetGcLocOnly(_ vregs: Any?, _ i: Any?, _ n: Any?, _ k: Any?, _ lo
 }
 
 /// Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
-func xaAirRaBuildSimdVrepMap(_ vregs: Any?, _ i: Any?, _ n: Any?, _ m: Any?) -> Any? {
+private func xaAirRaBuildSimdVrepMap(_ vregs: Any?, _ i: Any?, _ n: Any?, _ m: Any?) -> Any? {
     if i >= n {
         return m
     } else {
@@ -3377,7 +3377,7 @@ func xaAirRaBuildSimdVrepMap(_ vregs: Any?, _ i: Any?, _ n: Any?, _ m: Any?) -> 
 }
 
 /// Returns true if any block in `ord` carries parallel edge copies requiring resolution.
-func xaAirRaHasAnyEcsP(_ ord: Any?, _ blks: Any?) -> Any? {
+private func xaAirRaHasAnyEcsP(_ ord: Any?, _ blks: Any?) -> Any? {
     if ord == nil {
         return nil
     } else if blks[Int(ord.0)][6] != nil {
@@ -3398,7 +3398,7 @@ func xaAirRaBuildVrepMap(_ vregs: Any?, _ i: Any?, _ n: Any?, _ m: Any?) -> Any?
 }
 
 /// Cold-safepoint positions strictly inside the linear span (s, e), for span-only (fast allocator) intervals.
-func xaAirRaSpanCspsLoop(_ v: Any?, _ k: Any?, _ e: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaSpanCspsLoop(_ v: Any?, _ k: Any?, _ e: Any?, _ acc: Any?) -> Any? {
     if (k >= Int64(v.count) || v[Int(k)] >= e) {
         return reverse(acc)
     } else {
@@ -3407,7 +3407,7 @@ func xaAirRaSpanCspsLoop(_ v: Any?, _ k: Any?, _ e: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Cold-safepoint positions an interval with only a linear span (s, e) may be live across.
-func xaAirRaSpanCsps(_ cspV: Any?, _ s: Any?, _ e: Any?) -> Any? {
+private func xaAirRaSpanCsps(_ cspV: Any?, _ s: Any?, _ e: Any?) -> Any? {
     if s < 0 {
         return nil
     } else {
@@ -3417,7 +3417,7 @@ func xaAirRaSpanCsps(_ cspV: Any?, _ s: Any?, _ e: Any?) -> Any? {
 
 /// Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
 /// when every position of `ps` is known to be one).
-func xaAirRaSaveAdd(_ ps: Any?, _ cspM: Any?, _ ent: Any?, _ m: Any?) -> Any? {
+private func xaAirRaSaveAdd(_ ps: Any?, _ cspM: Any?, _ ent: Any?, _ m: Any?) -> Any? {
     if ps == nil {
         return m
     } else if (cspM == nil || (cspM.index(forKey: ps.0) != nil)) {
@@ -3432,7 +3432,7 @@ func xaAirRaSaveAdd(_ ps: Any?, _ cspM: Any?, _ ent: Any?, _ m: Any?) -> Any? {
 /// through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
 /// (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
 /// set `csp-m` of `csps`, built on first use (nil until then).
-func xaAirRaSaveGroup(_ ivs: Any?, _ csps: Any?, _ cspM: Any?, _ cspV: Any?, _ locMap: Any?, _ target: Any?, _ m: Any?) -> Any? {
+private func xaAirRaSaveGroup(_ ivs: Any?, _ csps: Any?, _ cspM: Any?, _ cspV: Any?, _ locMap: Any?, _ target: Any?, _ m: Any?) -> Any? {
     if ivs == nil {
         return m
     } else {
@@ -3493,7 +3493,7 @@ func xaAirRaRangesKeepAcross(_ ps: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
 /// Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 /// raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 /// never stay in registers across a cold safepoint).
-func xaAirRaSaveAssign(_ ents: Any?, _ countedP: Any?, _ gcBase: Any?, _ rawBase: Any?, _ kv: Any?, _ kr: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaSaveAssign(_ ents: Any?, _ countedP: Any?, _ gcBase: Any?, _ rawBase: Any?, _ kv: Any?, _ kr: Any?, _ acc: Any?) -> Any? {
     if ents == nil {
         return [reverse(acc), kv, kr]
     } else {
@@ -3528,7 +3528,7 @@ func xaAirRaSaveAssign(_ ents: Any?, _ countedP: Any?, _ gcBase: Any?, _ rawBase
 
 /// Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 /// `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-func xaAirRaSavePlanLoop(_ poss: Any?, _ grp: Any?, _ countedP: Any?, _ gcBase: Any?, _ rawBase: Any?, _ kg: Any?, _ kr: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaSavePlanLoop(_ poss: Any?, _ grp: Any?, _ countedP: Any?, _ gcBase: Any?, _ rawBase: Any?, _ kg: Any?, _ kr: Any?, _ acc: Any?) -> Any? {
     if poss == nil {
         return [reverse(acc), kg, kr]
     } else {
@@ -3553,7 +3553,7 @@ func xaAirRaSavePlanLoop(_ poss: Any?, _ grp: Any?, _ countedP: Any?, _ gcBase: 
 
 /// Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 /// first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-func xaAirRaBuildSavePlan(_ csps: Any?, _ ivs: Any?, _ locMap: Any?, _ target: Any?, _ countedP: Any?, _ gcBase: Any?, _ rawBase: Any?) -> Any? {
+private func xaAirRaBuildSavePlan(_ csps: Any?, _ ivs: Any?, _ locMap: Any?, _ target: Any?, _ countedP: Any?, _ gcBase: Any?, _ rawBase: Any?) -> Any? {
     if csps == nil {
         return [nil, 0, 0]
     } else {
@@ -3567,7 +3567,7 @@ func xaAirRaBuildSavePlan(_ csps: Any?, _ ivs: Any?, _ locMap: Any?, _ target: A
 }
 
 /// Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
-func xaAirRaFilterMaskUsed(_ regs: Any?, _ idxM: Any?, _ mask: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaFilterMaskUsed(_ regs: Any?, _ idxM: Any?, _ mask: Any?, _ acc: Any?) -> Any? {
     if regs == nil {
         return reverse(acc)
     } else {
@@ -3602,7 +3602,7 @@ func xaAirRaFinalizeFrameAndResOpts(_ mode: Any?, _ mfn: Any?, _ target: Any?, _
 
 /// xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
 /// registers from `loc-map`).
-func xaAirRaFinalizeFrameAndResUsed(_ mode: Any?, _ mfn: Any?, _ target: Any?, _ order: Any?, _ ivinfo: Any?, _ ivs: Any?, _ locMap: Any?, _ gcNext: Any?, _ rawNext: Any?, _ rawSizes: Any?, _ skipParcopyP: Any?, _ needMovesP: Any?, _ usedMask: Any?) -> Any? {
+private func xaAirRaFinalizeFrameAndResUsed(_ mode: Any?, _ mfn: Any?, _ target: Any?, _ order: Any?, _ ivinfo: Any?, _ ivs: Any?, _ locMap: Any?, _ gcNext: Any?, _ rawNext: Any?, _ rawSizes: Any?, _ skipParcopyP: Any?, _ needMovesP: Any?, _ usedMask: Any?) -> Any? {
     return xaAirRaFinalizeFrameAndResLive(
         mode,
         mfn,
@@ -3622,7 +3622,7 @@ func xaAirRaFinalizeFrameAndResUsed(_ mode: Any?, _ mfn: Any?, _ target: Any?, _
 }
 
 /// Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks.
-func xaAirRaFinalizeFrameAndResLive(_ mode: Any?, _ mfn: Any?, _ target: Any?, _ order: Any?, _ ivinfo: Any?, _ ivs: Any?, _ locMap: Any?, _ gcNext: Any?, _ rawNext: Any?, _ rawSizes: Any?, _ skipParcopyP: Any?, _ needMovesP: Any?, _ usedMask: Any?, _ liveIn: Any?) -> Any? {
+private func xaAirRaFinalizeFrameAndResLive(_ mode: Any?, _ mfn: Any?, _ target: Any?, _ order: Any?, _ ivinfo: Any?, _ ivs: Any?, _ locMap: Any?, _ gcNext: Any?, _ rawNext: Any?, _ rawSizes: Any?, _ skipParcopyP: Any?, _ needMovesP: Any?, _ usedMask: Any?, _ liveIn: Any?) -> Any? {
     let vregs = mfn[2]
     let nv = Int64(vregs.count)
     let blks = mfn[3]
@@ -3761,7 +3761,7 @@ func xaAirRaFinalizeFrameAndResLive(_ mode: Any?, _ mfn: Any?, _ target: Any?, _
 }
 
 /// Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
-func xaAirRaScanAllocasInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tot: Any?, _ offsM: Any?) -> Any? {
+private func xaAirRaScanAllocasInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tot: Any?, _ offsM: Any?) -> Any? {
     if i >= n {
         return (tot, offsM)
     } else {
@@ -3786,7 +3786,7 @@ func xaAirRaScanAllocasInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tot: Any?, _
 }
 
 /// Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
-func xaAirRaScanAllocasBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tot: Any?, _ offsM: Any?) -> Any? {
+private func xaAirRaScanAllocasBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tot: Any?, _ offsM: Any?) -> Any? {
     if b >= nb {
         return (tot, offsM)
     } else {
@@ -3804,7 +3804,7 @@ func xaAirRaScanAllocas(_ fn: Any?) -> Any? {
 }
 
 /// Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
-func xaAirRaSingleBlkP(_ mfn: Any?) -> Any? {
+private func xaAirRaSingleBlkP(_ mfn: Any?) -> Any? {
     let blks = mfn[3]
     if !(Int64(blks.count) == 1) {
         return nil
@@ -3815,7 +3815,7 @@ func xaAirRaSingleBlkP(_ mfn: Any?) -> Any? {
 }
 
 /// Returns true if a call has any overflow/unfixed use operand requiring backend staging slots.
-func xaAirRaUsesHasUnfixedP(_ uses: Any?) -> Any? {
+private func xaAirRaUsesHasUnfixedP(_ uses: Any?) -> Any? {
     if uses == nil {
         return nil
     } else {
@@ -3829,7 +3829,7 @@ func xaAirRaUsesHasUnfixedP(_ uses: Any?) -> Any? {
 }
 
 /// Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints).
-func xaAirRaInstsMayStageP(_ minsts: Any?, _ i: Any?, _ n: Any?) -> Any? {
+private func xaAirRaInstsMayStageP(_ minsts: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return nil
     } else {
@@ -3854,7 +3854,7 @@ func xaAirRaInstsMayStageP(_ minsts: Any?, _ i: Any?, _ n: Any?) -> Any? {
 }
 
 /// Scans all MIR blocks to detect whether any instruction requires backend argument/call staging.
-func xaAirRaBlksMayStageP(_ blks: Any?, _ i: Any?, _ n: Any?) -> Any? {
+private func xaAirRaBlksMayStageP(_ blks: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return nil
     } else {
@@ -3868,13 +3868,13 @@ func xaAirRaBlksMayStageP(_ blks: Any?, _ i: Any?, _ n: Any?) -> Any? {
 }
 
 /// Returns true if the MIR function contains ops that may stage through root-reserved areas.
-func xaAirRaMfnMayStageP(_ mfn: Any?) -> Any? {
+private func xaAirRaMfnMayStageP(_ mfn: Any?) -> Any? {
     let blks = mfn[3]
     return xaAirRaBlksMayStageP(blks, 0, Int64(blks.count))
 }
 
 /// True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
-func xaAirRaMinstsNoLiveInP(_ minsts: Any?, _ i: Any?, _ n: Any?, _ defs: Any?) -> Any? {
+private func xaAirRaMinstsNoLiveInP(_ minsts: Any?, _ i: Any?, _ n: Any?, _ defs: Any?) -> Any? {
     if i >= n {
         return true
     } else {
@@ -3888,7 +3888,7 @@ func xaAirRaMinstsNoLiveInP(_ minsts: Any?, _ i: Any?, _ n: Any?, _ defs: Any?) 
 }
 
 /// True when every operand's vreg is in the `defs` set.
-func xaAirRaOpndsDefinedP(_ opnds: Any?, _ defs: Any?) -> Any? {
+private func xaAirRaOpndsDefinedP(_ opnds: Any?, _ defs: Any?) -> Any? {
     if opnds == nil {
         return true
     } else if (defs.index(forKey: opnds.0[1]) != nil) {
@@ -3909,7 +3909,7 @@ func xaAirRaOpndsAddDefs(_ opnds: Any?, _ defs: Any?) -> Any? {
 
 /// A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
 /// never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
-func xaAirRaSinkableExitP(_ blk: Any?, _ bid: Any?, _ coldV: Any?) -> Any? {
+private func xaAirRaSinkableExitP(_ blk: Any?, _ bid: Any?, _ coldV: Any?) -> Any? {
     return (!(bid == 0) &&
         blk[5] == nil &&
         blk[3] == nil &&
@@ -3922,7 +3922,7 @@ func xaAirRaSinkableExitP(_ blk: Any?, _ bid: Any?, _ coldV: Any?) -> Any? {
 }
 
 /// Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
-func xaAirRaSinkExitsLoop(_ ord: Any?, _ blks: Any?, _ coldV: Any?, _ keep: Any?, _ sink: Any?) -> Any? {
+private func xaAirRaSinkExitsLoop(_ ord: Any?, _ blks: Any?, _ coldV: Any?, _ keep: Any?, _ sink: Any?) -> Any? {
     if ord == nil {
         if sink == nil {
             return reverse(keep)
@@ -3964,7 +3964,7 @@ func xaAirRaLinOrder(_ mfn: Any?) -> Any? {
 
 /// Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
 /// (from every block's successor list).
-func xaAirRaUniquePredsLoop(_ blks: Any?, _ i: Any?, _ n: Any?, _ want: Any?, _ m: Any?) -> Any? {
+private func xaAirRaUniquePredsLoop(_ blks: Any?, _ i: Any?, _ n: Any?, _ want: Any?, _ m: Any?) -> Any? {
     if i >= n {
         return m
     } else {
@@ -3980,7 +3980,7 @@ func xaAirRaUniquePredsLoop(_ blks: Any?, _ i: Any?, _ n: Any?, _ want: Any?, _ 
 
 /// Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
 /// distinct predecessor turns the entry into -1).
-func xaAirRaUniquePredsSuccs(_ succs: Any?, _ p: Any?, _ n: Any?, _ want: Any?, _ m: Any?) -> Any? {
+private func xaAirRaUniquePredsSuccs(_ succs: Any?, _ p: Any?, _ n: Any?, _ want: Any?, _ m: Any?) -> Any? {
     if succs == nil {
         return m
     } else {
@@ -4010,7 +4010,7 @@ func xaAirRaUniquePredsSuccs(_ succs: Any?, _ p: Any?, _ n: Any?, _ want: Any?, 
 
 /// The blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap` exits
 /// without successors, parameters or handler role), consed onto `acc`.
-func xaAirRaTrapCands(_ ord: Any?, _ blks: Any?, _ coldV: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaTrapCands(_ ord: Any?, _ blks: Any?, _ coldV: Any?, _ acc: Any?) -> Any? {
     if ord == nil {
         return acc
     } else {
@@ -4041,7 +4041,7 @@ func xaAirRaTrapCands(_ ord: Any?, _ blks: Any?, _ coldV: Any?, _ acc: Any?) -> 
 
 /// A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
 /// no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
-func xaAirRaHoistableTrapP(_ blk: Any?, _ bid: Any?, _ preds: Any?, _ coldV: Any?) -> Any? {
+private func xaAirRaHoistableTrapP(_ blk: Any?, _ bid: Any?, _ preds: Any?, _ coldV: Any?) -> Any? {
     let minsts = blk[4]
     let nm = Int64(minsts.count)
     let tm = (nm > 0 ? minsts[Int(nm - 1)] : nil)
@@ -4060,7 +4060,7 @@ func xaAirRaHoistableTrapP(_ blk: Any?, _ bid: Any?, _ preds: Any?, _ coldV: Any
 }
 
 /// True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
-func xaAirRaMinstsFlagP(_ minsts: Any?, _ i: Any?, _ n: Any?, _ mask: Any?) -> Any? {
+private func xaAirRaMinstsFlagP(_ minsts: Any?, _ i: Any?, _ n: Any?, _ mask: Any?) -> Any? {
     if i >= n {
         return nil
     } else if !((minsts[Int(i)][4] & mask) == 0) {
@@ -4073,7 +4073,7 @@ func xaAirRaMinstsFlagP(_ minsts: Any?, _ i: Any?, _ n: Any?, _ mask: Any?) -> A
 /// Hoisted trap blocks of `ord` as `(vec k hs ps pm)`: their count `k`, their block set `hs`, the block set `ps` of the
 /// predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
 /// block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
-func xaAirRaTrapHoistMap(_ ord: Any?, _ blks: Any?, _ want: Any?, _ preds: Any?, _ coldV: Any?, _ hs: Any?, _ ps: Any?, _ pm: Any?, _ k: Any?) -> Any? {
+private func xaAirRaTrapHoistMap(_ ord: Any?, _ blks: Any?, _ want: Any?, _ preds: Any?, _ coldV: Any?, _ hs: Any?, _ ps: Any?, _ pm: Any?, _ k: Any?) -> Any? {
     if ord == nil {
         return [k, hs, ps, pm]
     } else {
@@ -4100,7 +4100,7 @@ func xaAirRaTrapHoistMap(_ ord: Any?, _ blks: Any?, _ want: Any?, _ preds: Any?,
 
 /// Rebuilds the block order without the hoisted traps (block set `hs`), placing each predecessor's traps (`pm`, keyed
 /// by the block set `ps`) right after it.
-func xaAirRaHoistTrapsLoop(_ ord: Any?, _ hs: Any?, _ ps: Any?, _ pm: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaHoistTrapsLoop(_ ord: Any?, _ hs: Any?, _ ps: Any?, _ pm: Any?, _ acc: Any?) -> Any? {
     if ord == nil {
         return reverse(acc)
     } else {
@@ -4263,7 +4263,7 @@ private func xaAirRaRematMulPairP(_ op: Any?, _ args: Any?, _ ins2: Any?) -> Any
 
 /// Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
 /// unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
-func xaAirRaRematScanInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ tname: Any?, _ defs: Any?, _ bad: Any?) -> Any? {
+private func xaAirRaRematScanInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ tname: Any?, _ defs: Any?, _ bad: Any?) -> Any? {
     if i >= n {
         return [defs, bad]
     } else {
@@ -4300,7 +4300,7 @@ func xaAirRaRematScanInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ tname: Any?,
 }
 
 /// Variable names mentioned by `len-of` facts.
-func xaAirRaRematFactVars(_ facts: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaRematFactVars(_ facts: Any?, _ acc: Any?) -> Any? {
     if facts == nil {
         return acc
     } else if (pairp(facts.0) && pairp(facts.0.1) && stringp(nth(1, facts.0))) {
@@ -4311,7 +4311,7 @@ func xaAirRaRematFactVars(_ facts: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Variable names referenced directly by an operand list.
-func xaAirRaRematArgVars(_ args: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaRematArgVars(_ args: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return acc
     } else if (pairp(args.0) && args.0.0 == "var") {
@@ -4322,7 +4322,7 @@ func xaAirRaRematArgVars(_ args: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Adds two name lists to the must-not-split set.
-func xaAirRaRematMarkBad(_ xs: Any?, _ ys: Any?, _ bad: Any?) -> Any? {
+private func xaAirRaRematMarkBad(_ xs: Any?, _ ys: Any?, _ bad: Any?) -> Any? {
     if xs != nil {
         return xaAirRaRematMarkBad(xs.1, ys, bad.merging([xs.0: true]) { _, new in new })
     } else if ys != nil {
@@ -4372,7 +4372,7 @@ func xaAirRaRematSpilled(_ vregs: Any?, _ i: Int64, _ n: Int64, _ locMap: Any?, 
 }
 
 /// Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
-func xaAirRaRematSubstVars(_ args: Any?, _ cm: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaRematSubstVars(_ args: Any?, _ cm: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -4386,7 +4386,7 @@ func xaAirRaRematSubstVars(_ args: Any?, _ cm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Rewrites a `blk-ref` operand's edge arguments through the clone map.
-func xaAirRaRematSubstBlkref(_ r: Any?, _ cm: Any?) -> Any? {
+private func xaAirRaRematSubstBlkref(_ r: Any?, _ cm: Any?) -> Any? {
     if (pairp(r) && r.0 == "blk-ref") {
         return ["blk-ref", nth(1, r), xaAirRaRematSubstVars(nth(2, r), cm, nil)]
     } else {
@@ -4395,7 +4395,7 @@ func xaAirRaRematSubstBlkref(_ r: Any?, _ cm: Any?) -> Any? {
 }
 
 /// Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
-func xaAirRaRematSubstArgs(_ args: Any?, _ cm: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaRematSubstArgs(_ args: Any?, _ cm: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -4419,7 +4419,7 @@ func xaAirRaRematSubstArgs(_ args: Any?, _ cm: Any?, _ acc: Any?) -> Any? {
 
 /// For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
 /// list) and returns `(acc clone-map taken)`.
-func xaAirRaRematClones(_ vns: Any?, _ split: Any?, _ defs: Any?, _ valtbl: Any?, _ taken: Any?, _ acc: Any?, _ cm: Any?) -> Any? {
+private func xaAirRaRematClones(_ vns: Any?, _ split: Any?, _ defs: Any?, _ valtbl: Any?, _ taken: Any?, _ acc: Any?, _ cm: Any?) -> Any? {
     if vns == nil {
         return [acc, cm, taken]
     } else if (!(split.index(forKey: vns.0) != nil) || (cm.index(forKey: vns.0) != nil)) {
@@ -4449,7 +4449,7 @@ func xaAirRaRematClones(_ vns: Any?, _ split: Any?, _ defs: Any?, _ valtbl: Any?
 }
 
 /// Fresh clone name `vn_rmK` absent from the value table and from names already taken.
-func xaAirRaRematFresh(_ vn: Any?, _ k: Int64, _ valtbl: Any?, _ taken: Any?) -> Any? {
+private func xaAirRaRematFresh(_ vn: Any?, _ k: Int64, _ valtbl: Any?, _ taken: Any?) -> Any? {
     let cand = vn + "_rm" + String(k)
     if ((valtbl.index(forKey: cand) != nil) || (taken.index(forKey: cand) != nil)) {
         return xaAirRaRematFresh(vn, k + 1, valtbl, taken)
@@ -4480,7 +4480,7 @@ func xaAirRaRematAllVars(_ args: Any?, _ acc: Any?) -> Any? {
 
 /// Splits one block: drops the split constants' original definitions and clones them before every use.
 /// Returns `(new-insts-vec new-term taken)`.
-func xaAirRaRematBlkInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ term: Any?, _ split: Any?, _ defs: Any?, _ valtbl: Any?, _ taken: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaRematBlkInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ term: Any?, _ split: Any?, _ defs: Any?, _ valtbl: Any?, _ taken: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         let r = xaAirRaRematClones(
             xaAirRaRematAllVars(xaAirTermArgs(term), nil),
@@ -4536,7 +4536,7 @@ func xaAirRaRematBlkInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ term: Any?, _
 }
 
 /// Splits every block of a function.
-func xaAirRaRematBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ split: Any?, _ defs: Any?, _ valtbl: Any?, _ taken: Any?, _ acc: Any?) -> Any? {
+private func xaAirRaRematBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ split: Any?, _ defs: Any?, _ valtbl: Any?, _ taken: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4625,12 +4625,12 @@ func xaAirRaRematFn(_ airFn: Any?, _ mfn: Any?, _ raRes: Any?, _ target: Any?) -
 }
 
 /// Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time).
-func xaAirRaRematVregsPerSlot() -> Int64 {
+private func xaAirRaRematVregsPerSlot() -> Int64 {
     return 48
 }
 
 /// True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
-func xaAirRaRematAnyValSlotP(_ vregs: Any?, _ i: Int64, _ n: Int64, _ locMap: Any?) -> Any? {
+private func xaAirRaRematAnyValSlotP(_ vregs: Any?, _ i: Int64, _ n: Int64, _ locMap: Any?) -> Any? {
     if i >= n {
         return nil
     } else if ({
@@ -4652,7 +4652,7 @@ func xaAirRaRematBetterP(_ ra0: Any?, _ ra1: Any?) -> Any? {
 /// True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
 /// root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
 /// `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
-func xaAirRaRematSpOpP(_ op: Any?) -> Any? {
+private func xaAirRaRematSpOpP(_ op: Any?) -> Any? {
     if Int64(op.count) < 4 {
         return nil
     } else if charCodeAt(op, 0) == 99 {

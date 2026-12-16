@@ -68,7 +68,8 @@ pub fn xa_air_opt_gvn_special_attrs_p(attrs: Val) -> Val {
 }
 
 /// Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
-pub fn xa_air_opt_gvn_special_key_p(it: Val) -> Val {
+// local
+fn xa_air_opt_gvn_special_key_p(it: Val) -> Val {
     let k = (if pairp(it) { head(it) } else { it }).to_string();
     ((k == "eff") || ((k == "effects") || ((k == "safepoint") || (k == "reuse"))))
 }
@@ -90,7 +91,8 @@ pub fn xa_air_opt_tags_has_p(items: Val, key: Val) -> Val {
 }
 
 /// True for AIR-H numeric comparison opcodes that are total, NaN-free, and trap-free when both operands carry fix facts.
-pub fn xa_air_opt_h_fix2_cmp_p(op: Val) -> Val {
+// local
+fn xa_air_opt_h_fix2_cmp_p(op: Val) -> Val {
     if ((op.len() < 4) || (!(al_at(op, 0) == 104))) {
         None
     } else {
@@ -113,7 +115,8 @@ pub fn xa_air_opt_h_fix2_cmp_p(op: Val) -> Val {
 }
 
 /// Scans `attrs` once to confirm both `(k0 "fix")` and `(k1 "fix")` are present (`bits`: 1=k0, 2=k1).
-pub fn xa_air_opt_h_both_fix_attrs_loop(attrs: Val, bits: Val) -> Val {
+// local
+fn xa_air_opt_h_both_fix_attrs_loop(attrs: Val, bits: Val) -> Val {
     if (bits == 3) {
         true
     } else if (!pairp(attrs)) {
@@ -136,12 +139,14 @@ pub fn xa_air_opt_h_both_fix_attrs_loop(attrs: Val, bits: Val) -> Val {
 }
 
 /// True when `attrs` carries both `(k0 "fix")` and `(k1 "fix")` from AIR-H fact narrowing.
-pub fn xa_air_opt_h_both_fix_attrs_p(attrs: Val) -> Val {
+// local
+fn xa_air_opt_h_both_fix_attrs_p(attrs: Val) -> Val {
     (if pairp(attrs) { xa_air_opt_h_both_fix_attrs_loop(attrs, 0) } else { None })
 }
 
 /// Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil.
-pub fn xa_air_opt_gvn_neg_key(key: Val) -> Val {
+// local
+fn xa_air_opt_gvn_neg_key(key: Val) -> Val {
     if ((!stringp(key)) || (key.len() < 5)) {
         None
     } else if ((al_at(key, 0) == 104) && (key.len() >= 11) && (al_at(key, 2) == 102)) {
@@ -166,7 +171,8 @@ pub fn xa_air_opt_gvn_neg_key(key: Val) -> Val {
 
 /// Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
 /// dispatching by prefix character to avoid scanning all op names on every instruction.
-pub fn xa_air_opt_gvn_op_p(op: Val, hi: Val) -> Val {
+// local
+fn xa_air_opt_gvn_op_p(op: Val, hi: Val) -> Val {
     if (op.len() < 3) {
         None
     } else {
@@ -197,7 +203,8 @@ pub fn xa_air_opt_gvn_op_p(op: Val, hi: Val) -> Val {
 /// Total, effect-free and trap-free AIR-L arithmetic, bitwise, shift, width-change, bitcast and float opcodes that
 /// GVN keys by opcode and operands (xa-air-opt-gvn-arith-key): equal operands give equal results, so a dominating
 /// computation can replace a recomputation (float ops included: IEEE results are deterministic for fixed operands).
-pub fn xa_air_opt_gvn_arith_op_p(op: Val) -> Val {
+// local
+fn xa_air_opt_gvn_arith_op_p(op: Val) -> Val {
     let c2 = (if (op.len() < 4) { 0 } else { al_at(op, 2) });
     if (c2 == 97) {
         ((op == "l.add") || (op == "l.and"))
@@ -257,7 +264,8 @@ pub fn xa_air_opt_gvn_arith_op_p(op: Val) -> Val {
 
 /// Key fragment of one operand of a GVN arithmetic op: `v<len>:<name>` for a variable, `i<n>;` for an integer,
 /// `f<text>;` for a float immediate and `t<type>;` for a scalar type operand; nil for any other operand (no key).
-pub fn xa_air_opt_gvn_arith_opnd_key(a: Val) -> Val {
+// local
+fn xa_air_opt_gvn_arith_opnd_key(a: Val) -> Val {
     let tag = xa_air_v_op_tag(a);
     let x = xa_air_v_op_arg1(a);
     if (al_eq(tag, sym("var")) && stringp(x)) {
@@ -290,7 +298,8 @@ pub fn xa_air_opt_gvn_arith_key(args: Val, acc: Val) -> Val {
 }
 
 /// Keys a proven-fixnum AIR-H comparison under canonical `h.fxcmp.<op>:` prefixes.
-pub fn xa_air_opt_gvn_fxcmp_key(op: Val, a: Val, b: Val) -> Val {
+// local
+fn xa_air_opt_gvn_fxcmp_key(op: Val, a: Val, b: Val) -> Val {
     let atag = xa_air_v_op_tag(a);
     let btag = xa_air_v_op_tag(b);
     let ck = (if ((op == "h.lt") || (op == "h.fx.lt")) { "h.fxcmp.lt" } else { (if ((op == "h.ge") || (op == "h.fx.ge")) { "h.fxcmp.ge" } else { (if ((op == "h.le") || (op == "h.fx.le")) { "h.fxcmp.le" } else { (if ((op == "h.gt") || (op == "h.fx.gt")) { "h.fxcmp.gt" } else { (if ((op == "h.num.eq") || (op == "h.fx.eq")) { "h.fxcmp.eq" } else { None }) }) }) }) });
@@ -309,7 +318,8 @@ pub fn xa_air_opt_gvn_fxcmp_key(op: Val, a: Val, b: Val) -> Val {
 }
 
 /// Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`).
-pub fn xa_air_opt_gvn_test_key(op: Val, a: Val, b: Val) -> Val {
+// local
+fn xa_air_opt_gvn_test_key(op: Val, a: Val, b: Val) -> Val {
     if (al_eq(xa_air_v_op_tag(a), sym("var")) && al_eq(xa_air_v_op_tag(b), sym("imm-i"))) {
         concat(op, ":i", xa_air_v_op_arg1(b).to_string(), ":", xa_air_v_op_arg1(a))
     } else if (al_eq(xa_air_v_op_tag(b), sym("var")) && al_eq(xa_air_v_op_tag(a), sym("imm-i"))) {
@@ -392,7 +402,8 @@ pub fn xa_air_opt_gvn_key(op: Val, args: Val, attrs: Val, hi: Val, valtbl: Val) 
 }
 
 /// Scans for at least two potentially reusable expressions before building predecessor maps.
-pub fn xa_air_opt_gvn_cands_insts(insts: Val, i: Val, n: Val, seen: Val, hi: Val) -> Val {
+// local
+fn xa_air_opt_gvn_cands_insts(insts: Val, i: Val, n: Val, seen: Val, hi: Val) -> Val {
     if ((i >= n) || (seen >= 2)) {
         seen
     } else {
@@ -403,7 +414,8 @@ pub fn xa_air_opt_gvn_cands_insts(insts: Val, i: Val, n: Val, seen: Val, hi: Val
 }
 
 /// Avoids a dataflow pass on functions too small to have a redundant expression.
-pub fn xa_air_opt_gvn_cands_blks_p(blocks: Val, b: Val, nb: Val, seen: Val, hi: Val) -> Val {
+// local
+fn xa_air_opt_gvn_cands_blks_p(blocks: Val, b: Val, nb: Val, seen: Val, hi: Val) -> Val {
     if (seen >= 2) {
         true
     } else if (b >= nb) {
@@ -416,7 +428,8 @@ pub fn xa_air_opt_gvn_cands_blks_p(blocks: Val, b: Val, nb: Val, seen: Val, hi: 
 }
 
 /// Records a value and its guaranteed facts so reuse cannot discard a stronger SSA fact.
-pub fn xa_air_opt_gvn_def(dst: Val, facts: Val) -> Val {
+// local
+fn xa_air_opt_gvn_def(dst: Val, facts: Val) -> Val {
     vec![xa_air_v_dst_name(dst), xa_air_v_param_type(dst), facts]
 }
 
@@ -504,7 +517,8 @@ pub fn xa_air_opt_gvn_key_mem_p(key: String) -> Val {
 /// AIR MIR rule R1 (raw unboxed values in callee-saved GC-root registers at a call). `val`-typed entries
 /// are GC-rooted; `b1`-typed predicate results are never placed in GC-root registers. Raw `i64`/`f64`/`ptr`
 /// dst types are rejected: extending their SSA live range across a call would be the R1 violation itself.
-pub fn xa_air_opt_gvn_entry_safe_across_call_p(ent: Val) -> Val {
+// local
+fn xa_air_opt_gvn_entry_safe_across_call_p(ent: Val) -> Val {
     if pairp(ent) {
         if pairp(tail(ent)) {
             {
@@ -523,7 +537,8 @@ pub fn xa_air_opt_gvn_entry_safe_across_call_p(ent: Val) -> Val {
 /// whose stored dst type is safe to keep live across a call (`val`/`b1`). Raw `i64`/`f64`/`ptr` dst types
 /// are dropped: extending their SSA live range across a safepoint would trigger AIR MIR rule R1.
 /// Filters a GVN map to barrier-safe entries via unordered `map-fold` (zero `map-keys` sort).
-pub fn xa_air_opt_gvn_filter_map(src: Val) -> Val {
+// local
+fn xa_air_opt_gvn_filter_map(src: Val) -> Val {
     al_map_fold((|acc, k, ent| {
         if ((!ent.is_none()) &&
             al_truthy(&(xa_air_opt_gvn_barrier_safe_key_p(k))) &&
@@ -546,7 +561,8 @@ pub fn xa_air_opt_gvn_filter_pure(pm: Val) -> Val {
 
 /// GVN availability state: a persistent-LCA scalar map whose slot 3 carries the pmap of its barrier-safe entries
 /// (xa-air-opt-gvn-safe-p), kept in step on every insert and join so a barrier swaps to it in O(1).
-pub fn xa_air_opt_gvn_av_of(spm: Val) -> Val {
+// local
+fn xa_air_opt_gvn_av_of(spm: Val) -> Val {
     vec![spm[0], spm[1], spm[2], spm]
 }
 
@@ -570,7 +586,8 @@ pub fn xa_air_opt_gvn_safe_p(key: Val, ent: Val) -> Val {
 
 /// True when a GVN key may survive a barrier: not memory-dependent (xa-air-opt-gvn-key-mem-p) and not an arithmetic
 /// key (`#` prefix), whose operands may be raw pointer bits that a moving GC invalidates.
-pub fn xa_air_opt_gvn_barrier_safe_key_p(key: Val) -> Val {
+// local
+fn xa_air_opt_gvn_barrier_safe_key_p(key: Val) -> Val {
     (
         (!al_truthy(&(xa_air_opt_gvn_key_mem_p(key)))) &&
         (!al_truthy(&(xa_air_opt_gvn_arith_key_p(key))))
@@ -578,7 +595,8 @@ pub fn xa_air_opt_gvn_barrier_safe_key_p(key: Val) -> Val {
 }
 
 /// True for an arithmetic GVN key (xa-air-opt-gvn-arith-key), which its `#` prefix marks.
-pub fn xa_air_opt_gvn_arith_key_p(key: Val) -> Val {
+// local
+fn xa_air_opt_gvn_arith_key_p(key: Val) -> Val {
     (stringp(key) && ((key.len() > 0) && (al_at(key, 0) == 35)))
 }
 
@@ -595,7 +613,8 @@ pub fn xa_air_opt_gvn_av_safe(av: Val) -> Val {
 }
 
 /// Adds an entry the caller proved absent to a GVN state, mirroring it into the safe pmap when it survives barriers.
-pub fn xa_air_opt_gvn_av_add(av: Val, key: Val, ent: Val) -> Val {
+// local
+fn xa_air_opt_gvn_av_add(av: Val, key: Val, ent: Val) -> Val {
     let f = xa_air_opt_pmap_add(av, key, ent);
     let s = xa_air_opt_gvn_av_safe(av);
     vec![
@@ -673,11 +692,16 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, sub
     } else {
         let orig = al_vec_ref(insts, i);
         let ins = (if (subst.len() == 0) { orig } else { xa_air_opt_subst_inst(orig, subst) });
-        let op0 = xa_air_inst_op(ins);
+        let iv = vecp(ins);
+        let op0 = (if al_truthy(&(iv)) { ins[2] } else { nth(2, ins) });
         let op = (if stringp(op0) { op0 } else { op0.to_string() });
         let sb_load = ((!al_truthy(&(hi))) && (op == "l.tc.load"));
         let eligible = (if al_truthy(&(sb_load)) { sb_load } else { xa_air_opt_gvn_op_p(op, hi) });
-        let dsts = (if al_truthy(&(eligible)) { xa_air_inst_dsts(ins) } else { None });
+        let dsts = if al_truthy(&(eligible)) {
+            (if al_truthy(&(iv)) { ins[1] } else { nth(1, ins) })
+        } else {
+            None
+        };
         let one = (pairp(dsts) && tail(dsts).is_none());
         let vctx1 = if ((!vctx.is_none()) &&
                 al_truthy(&({
@@ -691,13 +715,13 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, sub
                     )
                 }))) {
             {
-                let ds = (if al_truthy(&(eligible)) { dsts } else { xa_air_inst_dsts(ins) });
+                let ds = (if al_truthy(&(eligible)) { dsts } else { (if al_truthy(&(iv)) { ins[1] } else { nth(1, ins) }) });
                 if (pairp(ds) && tail(ds).is_none()) {
                     xa_air_opt_gvn_track_vdef(
                         op,
-                        xa_air_inst_args(ins),
-                        xa_air_v_dst_name(head(ds)),
-                        xa_air_inst_facts(ins),
+                        (if al_truthy(&(iv)) { ins[3] } else { nth(3, ins) }),
+                        head(head(ds)),
+                        (if al_truthy(&(iv)) { ins[4] } else { nth(4, ins) }),
                         valtbl,
                         vctx
                     )
@@ -710,9 +734,13 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, sub
         };
         let av_m = av[0];
         let av_nonempty = (av_m.len() > 0);
-        let facts = (if al_truthy(&(one)) { xa_air_inst_facts(ins) } else { None });
-        let attrs = (if (al_truthy(&(one)) || al_truthy(&(av_nonempty))) { xa_air_inst_attrs(ins) } else { None });
-        let iargs = (if al_truthy(&(one)) { xa_air_inst_args(ins) } else { None });
+        let facts = (if al_truthy(&(one)) { (if al_truthy(&(iv)) { ins[4] } else { nth(4, ins) }) } else { None });
+        let attrs = if (al_truthy(&(one)) || al_truthy(&(av_nonempty))) {
+            (if al_truthy(&(iv)) { ins[6] } else { nth(6, ins) })
+        } else {
+            None
+        };
+        let iargs = (if al_truthy(&(one)) { (if al_truthy(&(iv)) { ins[3] } else { nth(3, ins) }) } else { None });
         let key0 = if (al_truthy(&(one)) &&
                 (facts.is_none() ||
                     (!(al_truthy(&(xa_air_opt_tags_has_p(facts, "unique"))) ||
@@ -935,12 +963,14 @@ pub fn xa_air_opt_gvn_term(term: Val, av: Val, tests: Val) -> Val {
 }
 
 /// True when a terminator names no successor block (`ret`, `trap`, tail calls): its block's exit state is never read.
-pub fn xa_air_opt_gvn_no_succ_p(term: Val) -> Val {
+// local
+fn xa_air_opt_gvn_no_succ_p(term: Val) -> Val {
     (if term.is_none() { true } else { xa_air_opt_gvn_no_blkref_p(xa_air_term_args(term)) })
 }
 
 /// True when no operand is a `blk-ref` or `sw-arm` CFG edge.
-pub fn xa_air_opt_gvn_no_blkref_p(args: Val) -> Val {
+// local
+fn xa_air_opt_gvn_no_blkref_p(args: Val) -> Val {
     if args.is_none() {
         true
     } else if (pairp(head(args)) &&
@@ -1171,7 +1201,8 @@ pub fn xa_air_opt_gvn_opt_aux(blocks: Val, blkidx: Val, rr_opt: Val, hi: Val, va
 /// Jump threading over GVN facts (AIR-H and AIR-L)
 /// A join instruction can be bypassed only when it is pure and non-trapping: zero effects, zero op flags (rejecting
 /// loads, stores, volatiles, fences, calls, traps, and divs), not `l.load.imm`, not protected, no explicit effects.
-pub fn xa_air_opt_jt_pure_insts_p(insts: Val, i: Val, n: Val, hi: Val) -> Val {
+// local
+fn xa_air_opt_jt_pure_insts_p(insts: Val, i: Val, n: Val, hi: Val) -> Val {
     if (i >= n) {
         true
     } else {
@@ -1198,7 +1229,8 @@ pub fn xa_air_opt_jt_pure_insts_p(insts: Val, i: Val, n: Val, hi: Val) -> Val {
 
 /// Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
 /// `lim` pure non-trapping instructions, and a `br` on a var between two distinct blk-refs not naming the block itself.
-pub fn xa_air_opt_jt_cand(blk: Val, lim: i64, hi: Val) -> Val {
+// local
+fn xa_air_opt_jt_cand(blk: Val, lim: i64, hi: Val) -> Val {
     let term = xa_air_blk_term(blk);
     let insts = xa_air_blk_insts(blk);
     let battrs = xa_air_blk_attrs(blk);
@@ -1231,7 +1263,8 @@ pub fn xa_air_opt_jt_cand(blk: Val, lim: i64, hi: Val) -> Val {
 /// Lists non-entry candidate joins: up to eight pure instructions at AIR-H, or up to four pure instructions at AIR-L.
 /// Reject CFG backedges even without a loop-header attr: incoming args and GVN facts can refer to a prior
 /// execution of the join, but the edge evaluator keys both executions by the same SSA names.
-pub fn xa_air_opt_jt_find_cands(blocks: Val, b: Val, nb: Val, pred_m: Val, rpo_num: Val, hi: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_find_cands(blocks: Val, b: Val, nb: Val, pred_m: Val, rpo_num: Val, hi: Val, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -1289,7 +1322,8 @@ pub fn xa_air_opt_jt_imm_info(o: Val, raw: Val) -> Val {
 }
 
 /// Derives value info from a fact list (fix, tag or kind facts); a tag-7 value is exactly nil.
-pub fn xa_air_opt_jt_facts_info(flist: Val) -> Val {
+// local
+fn xa_air_opt_jt_facts_info(flist: Val) -> Val {
     let tg = xa_air_opt_h_facts_known_tag(flist);
     if (tg == 7) {
         cons(sym("b"), 7)
@@ -1301,7 +1335,8 @@ pub fn xa_air_opt_jt_facts_info(flist: Val) -> Val {
 }
 
 /// Value info proven by a val-producing definition: constants, pointer tagging, fixnum words, or its facts.
-pub fn xa_air_opt_jt_def_info(ins: Val) -> Val {
+// local
+fn xa_air_opt_jt_def_info(ins: Val) -> Val {
     let op0 = xa_air_inst_op(ins);
     let op = (if stringp(op0) { op0 } else { op0.to_string() });
     let args = xa_air_inst_args(ins);
@@ -1330,7 +1365,8 @@ pub fn xa_air_opt_jt_def_info(ins: Val) -> Val {
 }
 
 /// Records value info for val block parameters carrying fix/tag/kind facts.
-pub fn xa_air_opt_jt_param_info(params: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_param_info(params: Val, cst: Val) -> Val {
     if params.is_none() {
         cst
     } else {
@@ -1345,7 +1381,8 @@ pub fn xa_air_opt_jt_param_info(params: Val, cst: Val) -> Val {
 }
 
 /// Records value info for every single-destination val or constant i64 definition in a block's instructions.
-pub fn xa_air_opt_jt_inst_info(insts: Val, i: Val, n: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_inst_info(insts: Val, i: Val, n: Val, cst: Val) -> Val {
     if (i >= n) {
         cst
     } else {
@@ -1366,7 +1403,8 @@ pub fn xa_air_opt_jt_inst_info(insts: Val, i: Val, n: Val, cst: Val) -> Val {
 }
 
 /// Records value info for one block's parameters and instructions unless the block was already scanned.
-pub fn xa_air_opt_jt_scan_blk(blocks: Val, b: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_scan_blk(blocks: Val, b: Val, cst: Val) -> Val {
     if (!cst.get(b).is_none()) {
         cst
     } else {
@@ -1378,7 +1416,8 @@ pub fn xa_air_opt_jt_scan_blk(blocks: Val, b: Val, cst: Val) -> Val {
 }
 
 /// Records value info for a list of block ids.
-pub fn xa_air_opt_jt_scan_blks(blocks: Val, bs: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_scan_blks(blocks: Val, bs: Val, cst: Val) -> Val {
     if (!pairp(bs)) {
         cst
     } else {
@@ -1388,7 +1427,8 @@ pub fn xa_air_opt_jt_scan_blks(blocks: Val, bs: Val, cst: Val) -> Val {
 
 /// Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
 /// defined), keeping the threader linear in the size of the candidate neighbourhoods for both AIR-H and AIR-L.
-pub fn xa_air_opt_jt_const_scan(cands: Val, blocks: Val, pred_m: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_const_scan(cands: Val, blocks: Val, pred_m: Val, cst: Val) -> Val {
     if cands.is_none() {
         cst
     } else {
@@ -1399,7 +1439,8 @@ pub fn xa_air_opt_jt_const_scan(cands: Val, blocks: Val, pred_m: Val, cst: Val) 
 
 /// Resolves an operand to value info: evaluated join results first, then scanned definitions, declared facts, and
 /// immediates. `cst` is (info-map . valtbl).
-pub fn xa_air_opt_jt_info(o: Val, raw: Val, kap: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_info(o: Val, raw: Val, kap: Val, cst: Val) -> Val {
     if al_eq(xa_air_v_op_tag(o), sym("var")) {
         let nm = xa_air_v_op_arg1(o);
         let k = xa_air_opt_jt_aget(kap, nm);
@@ -1419,7 +1460,8 @@ pub fn xa_air_opt_jt_info(o: Val, raw: Val, kap: Val, cst: Val) -> Val {
 }
 
 /// Value info from the declared facts of a val-typed SSA name, or nil for any other type.
-pub fn xa_air_opt_jt_val_facts_info(nm: Val, valtbl: Val) -> Val {
+// local
+fn xa_air_opt_jt_val_facts_info(nm: Val, valtbl: Val) -> Val {
     let e = xa_air_v_val_entry(nm, valtbl);
     if (pairp(e) && al_truthy(&(xa_air_v_type_is_p(nth(1, e), "val")))) {
         xa_air_opt_jt_facts_info(nth(2, e))
@@ -1429,12 +1471,14 @@ pub fn xa_air_opt_jt_val_facts_info(nm: Val, valtbl: Val) -> Val {
 }
 
 /// Wraps a boolean as exact b1 value info.
-pub fn xa_air_opt_jt_b1(v: Val) -> Val {
+// local
+fn xa_air_opt_jt_b1(v: Val) -> Val {
     cons(sym("b"), (if al_truthy(&(v)) { 1 } else { 0 }))
 }
 
 /// Equality (`eqp`) or inequality of two operands: same var, two exact words, or a word whose tag rules out the other.
-pub fn xa_air_opt_jt_eq_info(eqp: Val, a0: Val, a1: Val, a: Val, b: Val) -> Val {
+// local
+fn xa_air_opt_jt_eq_info(eqp: Val, a0: Val, a1: Val, a: Val, b: Val) -> Val {
     let same = (if (al_eq(xa_air_v_op_tag(a0), sym("var")) &&
         al_eq(xa_air_v_op_tag(a1), sym("var")) &&
         (xa_air_v_op_arg1(a0) == xa_air_v_op_arg1(a1))) { sym("yes") } else { (if (a.is_none() || b.is_none()) { None } else { (if (al_eq(head(a), sym("b")) && al_eq(head(b), sym("b"))) { (if (tail(a) == tail(b)) { sym("yes") } else { sym("no") }) } else { (if (al_eq(head(a), sym("b")) && al_eq(head(b), true)) { (if (xa_air_opt_jt_low3(tail(a)) == tail(b)) { None } else { sym("no") }) } else { (if (al_eq(head(a), true) && al_eq(head(b), sym("b"))) { (if (xa_air_opt_jt_low3(tail(b)) == tail(a)) { None } else { sym("no") }) } else { (if (!(tail(a) == tail(b))) { sym("no") } else { None }) }) }) }) }) });
@@ -1467,7 +1511,8 @@ pub fn xa_air_opt_jt_and_info(a: Val, b: Val) -> Val {
 }
 
 /// Folds `h.is kind x` from x's value info through the AIR-H fact satisfaction and disjointness rules.
-pub fn xa_air_opt_jt_is_info(kind: Val, x: Val) -> Val {
+// local
+fn xa_air_opt_jt_is_info(kind: Val, x: Val) -> Val {
     if x.is_none() {
         None
     } else {
@@ -1562,7 +1607,8 @@ pub fn xa_air_opt_jt_eval_op(op: Val, args: Val, kap: Val, cst: Val, dty: Val, o
 }
 
 /// Type of the first SSA var among an instruction's operands, or nil when it has none.
-pub fn xa_air_opt_jt_opnd_ty(args: Val, valtbl: Val) -> Val {
+// local
+fn xa_air_opt_jt_opnd_ty(args: Val, valtbl: Val) -> Val {
     if args.is_none() {
         None
     } else if al_eq(xa_air_v_op_tag(head(args)), sym("var")) {
@@ -1573,7 +1619,8 @@ pub fn xa_air_opt_jt_opnd_ty(args: Val, valtbl: Val) -> Val {
 }
 
 /// Looks up a name in a small association list of (name . value) bindings, or nil.
-pub fn xa_air_opt_jt_aget(al: Val, nm: Val) -> Val {
+// local
+fn xa_air_opt_jt_aget(al: Val, nm: Val) -> Val {
     if al.is_none() {
         None
     } else if (head(head(al)) == nm) {
@@ -1584,7 +1631,8 @@ pub fn xa_air_opt_jt_aget(al: Val, nm: Val) -> Val {
 }
 
 /// Tests whether an operand list mentions a var bound in `sig`.
-pub fn xa_air_opt_jt_args_bound_p(args: Val, sig: Val) -> Val {
+// local
+fn xa_air_opt_jt_args_bound_p(args: Val, sig: Val) -> Val {
     if args.is_none() {
         None
     } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
@@ -1596,7 +1644,8 @@ pub fn xa_air_opt_jt_args_bound_p(args: Val, sig: Val) -> Val {
 }
 
 /// Substitutes join parameters (and earlier reused join results) in an operand list, keeping it when none applies.
-pub fn xa_air_opt_jt_subst_args(args: Val, sig: Val) -> Val {
+// local
+fn xa_air_opt_jt_subst_args(args: Val, sig: Val) -> Val {
     if (sig.is_none() || (!(al_truthy(&(xa_air_opt_jt_args_bound_p(args, sig)))))) {
         args
     } else {
@@ -1605,7 +1654,8 @@ pub fn xa_air_opt_jt_subst_args(args: Val, sig: Val) -> Val {
 }
 
 /// Rebuilds an operand list with `sig` bindings applied.
-pub fn xa_air_opt_jt_subst_args_loop(args: Val, sig: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_subst_args_loop(args: Val, sig: Val, acc: Val) -> Val {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -1620,7 +1670,8 @@ pub fn xa_air_opt_jt_subst_args_loop(args: Val, sig: Val, acc: Val) -> Val {
 }
 
 /// Truth of GVN predicate `key` (or its logical complement) on the edge from a predecessor with exit state `st` into `bname`.
-pub fn xa_air_opt_jt_key_truth(st: Val, bname: Val, key: Val) -> Val {
+// local
+fn xa_air_opt_jt_key_truth(st: Val, bname: Val, key: Val) -> Val {
     let e = head(st)[0].get(concat("?", key));
     let tr = (if pairp(e) { nth(3, e) } else { None });
     let br = tail(st);
@@ -1655,7 +1706,8 @@ pub fn xa_air_opt_jt_key_truth(st: Val, bname: Val, key: Val) -> Val {
 /// Evaluates a join block's instructions along one edge: exact infos where computable, else GVN predicate truths and
 /// available equivalent values from the predecessor's exit state `st`. `sig` and `kap` are association lists.
 /// Returns (sig . kap).
-pub fn xa_air_opt_jt_eval_insts(insts: Val, i: Val, n: Val, sig: Val, kap: Val, st: Val, bname: Val, hi: Val, valtbl: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_eval_insts(insts: Val, i: Val, n: Val, sig: Val, kap: Val, st: Val, bname: Val, hi: Val, valtbl: Val, cst: Val) -> Val {
     if (i >= n) {
         cons(sig, kap)
     } else {
@@ -1685,7 +1737,8 @@ pub fn xa_air_opt_jt_eval_insts(insts: Val, i: Val, n: Val, sig: Val, kap: Val, 
 
 /// Decides a join's branch condition on one edge: exact evaluated info, else the GVN predicate truth of the
 /// (substituted) condition on the edge. Returns 'true, 'false or nil.
-pub fn xa_air_opt_jt_cond_truth(c: Val, sig: Val, kap: Val, tests: Val, st: Val, bname: Val, cst: Val) -> Val {
+// local
+fn xa_air_opt_jt_cond_truth(c: Val, sig: Val, kap: Val, tests: Val, st: Val, bname: Val, cst: Val) -> Val {
     let r = xa_air_opt_jt_aget(sig, c);
     let cop = (if r.is_none() { vec![sym("var"), c] } else { r });
     let inf = xa_air_opt_jt_info(cop, true, kap, cst);
@@ -1708,7 +1761,8 @@ pub fn xa_air_opt_jt_cond_truth(c: Val, sig: Val, kap: Val, tests: Val, st: Val,
 }
 
 /// Returns a predecessor terminator's single blk-ref to block `bname` (jump or br only), or nil.
-pub fn xa_air_opt_jt_edge_ref(pblk: Val, bname: Val) -> Val {
+// local
+fn xa_air_opt_jt_edge_ref(pblk: Val, bname: Val) -> Val {
     let term = xa_air_blk_term(pblk);
     if term.is_none() {
         None
@@ -1723,7 +1777,8 @@ pub fn xa_air_opt_jt_edge_ref(pblk: Val, bname: Val) -> Val {
 }
 
 /// Scans terminator operands for blk-refs to `bname`, returning the ref only when there is exactly one.
-pub fn xa_air_opt_jt_edge_ref_loop(args: Val, bname: Val, found: Val, cnt: i64) -> Val {
+// local
+fn xa_air_opt_jt_edge_ref_loop(args: Val, bname: Val, found: Val, cnt: i64) -> Val {
     if args.is_none() {
         if (cnt == 1) {
             found
@@ -1738,7 +1793,8 @@ pub fn xa_air_opt_jt_edge_ref_loop(args: Val, bname: Val, found: Val, cnt: i64) 
 }
 
 /// Binds join parameter names to a predecessor's edge arguments as an association list.
-pub fn xa_air_opt_jt_bind_params(params: Val, args: Val, sig: Val) -> Val {
+// local
+fn xa_air_opt_jt_bind_params(params: Val, args: Val, sig: Val) -> Val {
     if (params.is_none() || args.is_none()) {
         sig
     } else {
@@ -1748,7 +1804,8 @@ pub fn xa_air_opt_jt_bind_params(params: Val, args: Val, sig: Val) -> Val {
 
 /// Decides one predecessor edge into candidate `cand` = (b c t-ref f-ref): returns (p b s-ref o-name sig0) when the
 /// branch outcome is known on that edge, else nil.
-pub fn xa_air_opt_jt_decide_edge(p: Val, pref: Val, cand: Val, blk: Val, st: Val, tests: Val, cst: Val, hi: Val, valtbl: Val) -> Val {
+// local
+fn xa_air_opt_jt_decide_edge(p: Val, pref: Val, cand: Val, blk: Val, st: Val, tests: Val, cst: Val, hi: Val, valtbl: Val) -> Val {
     let bparams = xa_air_blk_params(blk);
     let pargs = xa_air_v_op_arg2(pref);
     if (!(xa_list_len(bparams) == xa_list_len(pargs))) {
@@ -1772,7 +1829,8 @@ pub fn xa_air_opt_jt_decide_edge(p: Val, pref: Val, cand: Val, blk: Val, st: Val
 }
 
 /// Collects the decided predecessor edges of one candidate join.
-pub fn xa_air_opt_jt_decide_preds(preds: Val, cand: Val, blk: Val, blocks: Val, exit_m: Val, tests: Val, cst: Val, hi: Val, valtbl: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_decide_preds(preds: Val, cand: Val, blk: Val, blocks: Val, exit_m: Val, tests: Val, cst: Val, hi: Val, valtbl: Val, acc: Val) -> Val {
     if preds.is_none() {
         acc
     } else {
@@ -1797,7 +1855,8 @@ pub fn xa_air_opt_jt_decide_preds(preds: Val, cand: Val, blk: Val, blocks: Val, 
 }
 
 /// Collects decided edges across all candidate joins.
-pub fn xa_air_opt_jt_decide_cands(cands: Val, blocks: Val, exit_m: Val, tests: Val, pred_m: Val, cst: Val, hi: Val, valtbl: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_decide_cands(cands: Val, blocks: Val, exit_m: Val, tests: Val, pred_m: Val, cst: Val, hi: Val, valtbl: Val, acc: Val) -> Val {
     if cands.is_none() {
         acc
     } else {
@@ -1807,7 +1866,8 @@ pub fn xa_air_opt_jt_decide_cands(cands: Val, blocks: Val, exit_m: Val, tests: V
 }
 
 /// Maps a block's parameter and destination names to its id.
-pub fn xa_air_opt_jt_blk_defs(insts: Val, i: Val, n: Val, b: Val, m: Val) -> Val {
+// local
+fn xa_air_opt_jt_blk_defs(insts: Val, i: Val, n: Val, b: Val, m: Val) -> Val {
     if (i >= n) {
         m
     } else {
@@ -1816,7 +1876,8 @@ pub fn xa_air_opt_jt_blk_defs(insts: Val, i: Val, n: Val, b: Val, m: Val) -> Val
 }
 
 /// Maps each destination name to block id `b`.
-pub fn xa_air_opt_jt_dsts_put(dsts: Val, b: Val, m: Val) -> Val {
+// local
+fn xa_air_opt_jt_dsts_put(dsts: Val, b: Val, m: Val) -> Val {
     if dsts.is_none() {
         m
     } else {
@@ -1834,7 +1895,8 @@ pub fn xa_air_opt_jt_params_put(params: Val, b: Val, m: Val) -> Val {
 }
 
 /// Maps every name defined by a decided join (parameters and instruction results) to the join's id.
-pub fn xa_air_opt_jt_defs_map(decs: Val, blocks: Val, m: Val) -> Val {
+// local
+fn xa_air_opt_jt_defs_map(decs: Val, blocks: Val, m: Val) -> Val {
     if decs.is_none() {
         m
     } else {
@@ -1846,7 +1908,8 @@ pub fn xa_air_opt_jt_defs_map(decs: Val, blocks: Val, m: Val) -> Val {
 }
 
 /// Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
-pub fn xa_air_opt_jt_use_name(nm: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_use_name(nm: Val, b: Val, defs_m: Val, acc: Val) -> Val {
     let d = defs_m.get(nm);
     if (d.is_none() || (d == b)) {
         acc
@@ -1861,7 +1924,8 @@ pub fn xa_air_opt_jt_use_name(nm: Val, b: Val, defs_m: Val, acc: Val) -> Val {
 }
 
 /// Records use sites for the SSA names among a blk-ref's edge arguments.
-pub fn xa_air_opt_jt_use_args(args: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_use_args(args: Val, b: Val, defs_m: Val, acc: Val) -> Val {
     if args.is_none() {
         acc
     } else if al_eq(xa_air_v_op_tag(head(args)), sym("var")) {
@@ -1872,7 +1936,8 @@ pub fn xa_air_opt_jt_use_args(args: Val, b: Val, defs_m: Val, acc: Val) -> Val {
 }
 
 /// Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
-pub fn xa_air_opt_jt_use_ops(ops: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_use_ops(ops: Val, b: Val, defs_m: Val, acc: Val) -> Val {
     if ops.is_none() {
         acc
     } else {
@@ -1883,7 +1948,8 @@ pub fn xa_air_opt_jt_use_ops(ops: Val, b: Val, defs_m: Val, acc: Val) -> Val {
 }
 
 /// Records the use sites in one block's instructions.
-pub fn xa_air_opt_jt_use_insts(insts: Val, i: Val, n: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_use_insts(insts: Val, i: Val, n: Val, b: Val, defs_m: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -1892,7 +1958,8 @@ pub fn xa_air_opt_jt_use_insts(insts: Val, i: Val, n: Val, b: Val, defs_m: Val, 
 }
 
 /// Records the use sites in one block's instructions and terminator.
-pub fn xa_air_opt_jt_use_blk(blocks: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_use_blk(blocks: Val, b: Val, defs_m: Val, acc: Val) -> Val {
     let blk = al_vec_ref(blocks, b);
     let insts = xa_air_blk_insts(blk);
     let a1 = xa_air_opt_jt_use_insts(insts, 0, insts.len(), b, defs_m, acc);
@@ -1905,7 +1972,8 @@ pub fn xa_air_opt_jt_use_blk(blocks: Val, b: Val, defs_m: Val, acc: Val) -> Val 
 }
 
 /// Maps each decided join id to the other blocks that use one of its names, scanning every block.
-pub fn xa_air_opt_jt_use_blocks(blocks: Val, b: Val, nb: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_use_blocks(blocks: Val, b: Val, nb: Val, defs_m: Val, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -1915,7 +1983,8 @@ pub fn xa_air_opt_jt_use_blocks(blocks: Val, b: Val, nb: Val, defs_m: Val, acc: 
 
 /// Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
 /// is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
-pub fn xa_air_opt_jt_use_rpo(rpo: Val, skip: i64, blocks: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_use_rpo(rpo: Val, skip: i64, blocks: Val, defs_m: Val, acc: Val) -> Val {
     if rpo.is_none() {
         acc
     } else if (skip > 0) {
@@ -1926,7 +1995,8 @@ pub fn xa_air_opt_jt_use_rpo(rpo: Val, skip: i64, blocks: Val, defs_m: Val, acc:
 }
 
 /// Smallest RPO position among the decided joins.
-pub fn xa_air_opt_jt_min_rpo(decs: Val, rpo_num: Val, m: i64) -> Val {
+// local
+fn xa_air_opt_jt_min_rpo(decs: Val, rpo_num: Val, m: i64) -> Val {
     if decs.is_none() {
         m
     } else {
@@ -1936,7 +2006,8 @@ pub fn xa_air_opt_jt_min_rpo(decs: Val, rpo_num: Val, m: i64) -> Val {
 }
 
 /// Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
-pub fn xa_air_opt_jt_need_dom_p(decs: Val, uses_m: Val) -> Val {
+// local
+fn xa_air_opt_jt_need_dom_p(decs: Val, uses_m: Val) -> Val {
     if decs.is_none() {
         None
     } else if pairp(uses_m.get(nth(1, head(decs)))) {
@@ -1948,7 +2019,8 @@ pub fn xa_air_opt_jt_need_dom_p(decs: Val, uses_m: Val) -> Val {
 
 /// Substitutes the bypassed join's parameters in the chosen successor's edge arguments; 'bad if an argument names
 /// one of the join's instruction results, which the predecessor cannot supply.
-pub fn xa_air_opt_jt_subst_sargs(args: Val, sig0: Val, b: Val, defs_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_subst_sargs(args: Val, sig0: Val, b: Val, defs_m: Val, acc: Val) -> Val {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -1990,7 +2062,8 @@ pub fn xa_air_opt_jt_isect(a: i64, b: i64, idom: Val, rpo_num: Val, fuel: i64) -
 }
 
 /// Folds the processed predecessors of a block into its immediate-dominator candidate.
-pub fn xa_air_opt_jt_idom_preds(ps: Val, cur: Val, idom: Val, rpo_num: Val, fuel: i64) -> Val {
+// local
+fn xa_air_opt_jt_idom_preds(ps: Val, cur: Val, idom: Val, rpo_num: Val, fuel: i64) -> Val {
     if (!pairp(ps)) {
         cur
     } else if idom.get(head(ps)).is_none() {
@@ -2004,7 +2077,8 @@ pub fn xa_air_opt_jt_idom_preds(ps: Val, cur: Val, idom: Val, rpo_num: Val, fuel
 
 /// One RPO pass of the iterative dominator computation; returns (idom . changed). Roots (entry, handler targets)
 /// are their own immediate dominators.
-pub fn xa_air_opt_jt_idom_pass(rpo: Val, pred_m: Val, idom: Val, rpo_num: Val, fuel: i64, chg: Val) -> Val {
+// local
+fn xa_air_opt_jt_idom_pass(rpo: Val, pred_m: Val, idom: Val, rpo_num: Val, fuel: i64, chg: Val) -> Val {
     if rpo.is_none() {
         cons(idom, chg)
     } else {
@@ -2052,7 +2126,8 @@ pub fn xa_air_opt_jt_dom_p(o: i64, x: i64, idom: Val, fuel: i64) -> Val {
 }
 
 /// Tests whether every block in `us` is dominated by `o`.
-pub fn xa_air_opt_jt_all_dom_p(us: Val, o: Val, idom: Val, fuel: i64) -> Val {
+// local
+fn xa_air_opt_jt_all_dom_p(us: Val, o: Val, idom: Val, fuel: i64) -> Val {
     if us.is_none() {
         true
     } else if al_truthy(&(xa_air_opt_jt_dom_p(o, head(us), idom, fuel))) {
@@ -2101,7 +2176,8 @@ pub fn xa_air_opt_jt_dom_ok_p(b: Val, o: Val, s: Val, us: Val, dm: Val) -> Val {
 }
 
 /// Maps only instruction-defined names (excluding block parameters) of decided joins to their join id.
-pub fn xa_air_opt_jt_inst_defs_map(decs: Val, blocks: Val, m: Val) -> Val {
+// local
+fn xa_air_opt_jt_inst_defs_map(decs: Val, blocks: Val, m: Val) -> Val {
     if decs.is_none() {
         m
     } else {
@@ -2113,7 +2189,8 @@ pub fn xa_air_opt_jt_inst_defs_map(decs: Val, blocks: Val, m: Val) -> Val {
 
 /// Renames a join's block parameters with a fresh `__jt<bid>` suffix; returns `(renamed-params subst-map var-args)`
 /// or nil if any renamed name collides with `valtbl`.
-pub fn xa_air_opt_jt_rename_params(params: Val, sfx: Val, valtbl: Val, pacc: Val, sm: Val, vacc: Val) -> Val {
+// local
+fn xa_air_opt_jt_rename_params(params: Val, sfx: Val, valtbl: Val, pacc: Val, sm: Val, vacc: Val) -> Val {
     if params.is_none() {
         vec![reverse(pacc), sm, reverse(vacc)]
     } else {
@@ -2134,7 +2211,8 @@ pub fn xa_air_opt_jt_rename_params(params: Val, sfx: Val, valtbl: Val, pacc: Val
 }
 
 /// Reconstructs the predecessor's edge argument list in the exact order of `bparams` from `sig0`.
-pub fn xa_air_opt_jt_sig_args(bparams: Val, sig0: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_sig_args(bparams: Val, sig0: Val, acc: Val) -> Val {
     if bparams.is_none() {
         reverse(acc)
     } else {
@@ -2150,7 +2228,8 @@ pub fn xa_air_opt_jt_sig_args(bparams: Val, sig0: Val, acc: Val) -> Val {
 /// Tests whether decided edge `p -> b -> s` qualifies for AIR-H single-pred parameter lifting:
 /// `b` has parameters, zero instruction defs of `b` escape `b`, `s` is a non-handler/non-loop parameter-less
 /// block whose sole predecessor is `b`, `s` dominates all outside uses of `b` and does not dominate `p`.
-pub fn xa_air_opt_jt_lift_ok_p(p: Val, b: Val, s: Val, sref: Val, blocks: Val, us: Val, inst_uses_m: Val, cr: Val, lifts_m: Val, lift_tgts_m: Val, valtbl: Val) -> Val {
+// local
+fn xa_air_opt_jt_lift_ok_p(p: Val, b: Val, s: Val, sref: Val, blocks: Val, us: Val, inst_uses_m: Val, cr: Val, lifts_m: Val, lift_tgts_m: Val, valtbl: Val) -> Val {
     let blk = al_vec_ref(blocks, b);
     let bparams = xa_air_blk_params(blk);
     let idom = head(cr);
@@ -2208,7 +2287,8 @@ pub fn xa_air_opt_jt_lift_ok_p(p: Val, b: Val, s: Val, sref: Val, blocks: Val, u
 
 /// Validates decided edges, returning `(oks . lifts-m)` where `oks` are `(p join-name new-ref)` rewrites and
 /// `lifts-m` maps lifted join ids `b -> (list s renamed-params subst-m var-args sname orig-params)`.
-pub fn xa_air_opt_jt_valid_loop(decs: Val, blocks: Val, blkidx: Val, defs_m: Val, uses_m: Val, inst_uses_m: Val, cr: Val, hi: Val, valtbl: Val, oks: Val, lifts_m: Val, lift_tgts_m: Val) -> Val {
+// local
+fn xa_air_opt_jt_valid_loop(decs: Val, blocks: Val, blkidx: Val, defs_m: Val, uses_m: Val, inst_uses_m: Val, cr: Val, hi: Val, valtbl: Val, oks: Val, lifts_m: Val, lift_tgts_m: Val) -> Val {
     if decs.is_none() {
         cons(oks, lifts_m)
     } else {
@@ -2256,7 +2336,8 @@ pub fn xa_air_opt_jt_valid_loop(decs: Val, blocks: Val, blkidx: Val, defs_m: Val
 }
 
 /// Builds `target-id -> orig-params` from `lifts-m` so `xa-air-opt-jt-apply` installs lifted parameters in O(1).
-pub fn xa_air_opt_jt_lift_tgts_map(ks: Val, lifts_m: Val, m: Val) -> Val {
+// local
+fn xa_air_opt_jt_lift_tgts_map(ks: Val, lifts_m: Val, m: Val) -> Val {
     if ks.is_none() {
         m
     } else {
@@ -2266,7 +2347,8 @@ pub fn xa_air_opt_jt_lift_tgts_map(ks: Val, lifts_m: Val, m: Val) -> Val {
 }
 
 /// Replaces terminator blk-refs to bypassed joins (assoc list name -> new ref) in one operand list.
-pub fn xa_air_opt_jt_rewrite_args(args: Val, reps: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_rewrite_args(args: Val, reps: Val, acc: Val) -> Val {
     if args.is_none() {
         reverse(acc)
     } else {
@@ -2281,7 +2363,8 @@ pub fn xa_air_opt_jt_rewrite_args(args: Val, reps: Val, acc: Val) -> Val {
 }
 
 /// Groups threading rewrites by predecessor id: p -> assoc list (join-name . new-ref).
-pub fn xa_air_opt_jt_group(oks: Val, m: Val) -> Val {
+// local
+fn xa_air_opt_jt_group(oks: Val, m: Val) -> Val {
     if oks.is_none() {
         m
     } else {
@@ -2293,7 +2376,8 @@ pub fn xa_air_opt_jt_group(oks: Val, m: Val) -> Val {
 
 /// Applies grouped terminator rewrites and any single-pred lifted parameters to the block vector,
 /// rewriting terminator blk-refs before applying `sm` so threaded edges out of a lifted join rename cleanly.
-pub fn xa_air_opt_jt_apply(blocks: Val, b: Val, nb: Val, grp: Val, lifts_m: Val, ltgt_m: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_jt_apply(blocks: Val, b: Val, nb: Val, grp: Val, lifts_m: Val, ltgt_m: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -2359,7 +2443,8 @@ pub fn xa_air_opt_jt_apply(blocks: Val, b: Val, nb: Val, grp: Val, lifts_m: Val,
 /// the known successor; returns the rewritten blocks, or nil when nothing was threaded. Joins whose names are used
 /// later are dominance-checked on GVN's unchanged CFG (and AIR-H also lifts parameters onto a single-pred target
 /// when all outside uses lie under that target).
-pub fn xa_air_opt_jt(blocks: Val, blkidx: Val, aux: Val, hi: Val, valtbl: Val) -> Val {
+// local
+fn xa_air_opt_jt(blocks: Val, blkidx: Val, aux: Val, hi: Val, valtbl: Val) -> Val {
     let exit_m = nth(0, aux);
     let tests = nth(1, aux);
     let pred_m = nth(2, aux);
@@ -2414,7 +2499,8 @@ pub fn xa_air_opt_jt(blocks: Val, blkidx: Val, aux: Val, hi: Val, valtbl: Val) -
 }
 
 /// Pure read-only AIR-H opcodes eligible for first-instruction Partial Redundancy Elimination across a join.
-pub fn xa_air_opt_h_pre_op_p(op: Val) -> Val {
+// local
+fn xa_air_opt_h_pre_op_p(op: Val) -> Val {
     (
         (op == "h.str.byte") ||
         ((op == "h.str.len") || ((op == "h.vec.len") || ((op == "h.car") || (op == "h.cdr"))))
@@ -2423,7 +2509,8 @@ pub fn xa_air_opt_h_pre_op_p(op: Val) -> Val {
 
 /// Classifies every predecessor of candidate join `s` into HIT `(p . (pref . vhit))` or MISS `(p . (pref . iargs))`.
 /// Returns `(hits . misses)` or nil if any predecessor cannot be safely rewritten.
-pub fn xa_air_opt_h_pre_classify(preds: Val, sname: Val, sparams: Val, npar: Val, op: Val, iargs0: Val, dty: Val, f0: Val, attrs: Val, blocks: Val, exit_m: Val, valtbl: Val, hits: Val, misses: Val) -> Val {
+// local
+fn xa_air_opt_h_pre_classify(preds: Val, sname: Val, sparams: Val, npar: Val, op: Val, iargs0: Val, dty: Val, f0: Val, attrs: Val, blocks: Val, exit_m: Val, valtbl: Val, hits: Val, misses: Val) -> Val {
     if preds.is_none() {
         cons(hits, misses)
     } else {
@@ -2459,7 +2546,8 @@ pub fn xa_air_opt_h_pre_classify(preds: Val, sname: Val, sparams: Val, npar: Val
 
 /// Checks that no predecessor in `preds` is the PRE split block `s` itself or was already touched by an
 /// earlier insertion, which is what makes inserting into every missing predecessor safe.
-pub fn xa_air_opt_h_pre_preds_ok_p(preds: Val, s: Val, touched: Val) -> Val {
+// local
+fn xa_air_opt_h_pre_preds_ok_p(preds: Val, s: Val, touched: Val) -> Val {
     if preds.is_none() {
         true
     } else if ((head(preds) == s) || touched.contains_key(head(preds))) {
@@ -2470,7 +2558,8 @@ pub fn xa_air_opt_h_pre_preds_ok_p(preds: Val, s: Val, touched: Val) -> Val {
 }
 
 /// Records terminator rewrites for every HIT predecessor of a PRE join (appending `(var vhit)` to the edge args).
-pub fn xa_air_opt_h_pre_hit_reps(hits: Val, sname: Val, grp: Val) -> Val {
+// local
+fn xa_air_opt_h_pre_hit_reps(hits: Val, sname: Val, grp: Val) -> Val {
     if hits.is_none() {
         grp
     } else {
@@ -2483,7 +2572,8 @@ pub fn xa_air_opt_h_pre_hit_reps(hits: Val, sname: Val, grp: Val) -> Val {
 }
 
 /// Scans joins `b..nb` for first-instruction read-only PRE candidates with >= 1 HIT pred and exactly 1 MISS pred.
-pub fn xa_air_opt_h_pre_scan(blocks: Val, b: Val, nb: Val, blkidx: Val, valtbl: Val, pred_m: Val, exit_m: Val, touched: Val, grp: Val, mod_s: Val, new_blks: Val, next_id: Val) -> Val {
+// local
+fn xa_air_opt_h_pre_scan(blocks: Val, b: Val, nb: Val, blkidx: Val, valtbl: Val, pred_m: Val, exit_m: Val, touched: Val, grp: Val, mod_s: Val, new_blks: Val, next_id: Val) -> Val {
     if (b >= nb) {
         vec![grp, mod_s, reverse(new_blks)]
     } else {
@@ -2567,7 +2657,8 @@ pub fn xa_air_opt_h_pre_scan(blocks: Val, b: Val, nb: Val, blkidx: Val, valtbl: 
 }
 
 /// Rebuilds the block vector with PRE terminator rewrites, updated joins, and appended edge-split blocks.
-pub fn xa_air_opt_h_pre_apply(blocks: Val, b: Val, nb: Val, grp: Val, mod_s: Val, new_blks: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_h_pre_apply(blocks: Val, b: Val, nb: Val, grp: Val, mod_s: Val, new_blks: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(xa_append_fast(reverse(acc), new_blks))
     } else {
@@ -2685,7 +2776,8 @@ fn xa_air_opt_l_sc_scan_u(rpo: Val, blocks: Vec<Val>, blkidx: Val, scan_body_p: 
 }
 
 /// Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
-pub fn xa_air_opt_l_sc_scan_rpo(rpo: Val, blocks: Val, blkidx: Val, scan_body_p: Val, in_edges_m: Val, in_cnt_m: Val, abnormal_m: Val, has_ce_m: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_scan_rpo(rpo: Val, blocks: Val, blkidx: Val, scan_body_p: Val, in_edges_m: Val, in_cnt_m: Val, abnormal_m: Val, has_ce_m: Val) -> Val {
     xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, 0, None, None, 0, 0, None, if (in_edges_m.len() == 0) {
         HashMap::new()
     } else {
@@ -2708,7 +2800,8 @@ pub fn xa_air_opt_l_sc_scan_rpo(rpo: Val, blocks: Val, blkidx: Val, scan_body_p:
 /// Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 /// `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic
 /// and offset-checked ops); all other facts (ownership, immutability, range, len-of, noescape, unknown) stay protected.
-pub fn xa_air_opt_l_sc_fact_compat_p(f: Val, rep_facts: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_fact_compat_p(f: Val, rep_facts: Val) -> Val {
     if (f == "fix") {
         true
     } else if (pairp(f) && ((head(f) == "kind") || (head(f) == "tag"))) {
@@ -2730,7 +2823,8 @@ pub fn xa_air_opt_l_sc_facts_compat_p(facts: Val, rep_facts: Val) -> Val {
 }
 
 /// Checks whether a single fact is an AIR-L candidate (safe to inspect against `rep-facts`).
-pub fn xa_air_opt_l_sc_droppable_fact_p(f: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_droppable_fact_p(f: Val) -> Val {
     ((f == "fix") || (pairp(f) && ((head(f) == "kind") || (head(f) == "tag"))))
 }
 
@@ -2771,7 +2865,8 @@ pub fn xa_air_opt_l_sc_check_param(edges: Val, j: Val, pname: Val, rep: Val) -> 
 
 /// Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
 /// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
-pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, mut_m: Val, kept_acc: Val, mask_acc: Val, subst: Val, any_drop: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val, b_rpo: Val, rpo_num: Val, valtbl: Val, orig_blocks: Val, mut_m: Val, kept_acc: Val, mask_acc: Val, subst: Val, any_drop: Val) -> Val {
     if bparams.is_none() {
         vec![reverse(kept_acc), reverse(mask_acc), subst, any_drop]
     } else {
@@ -2804,7 +2899,8 @@ pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val
 }
 
 /// Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-pub fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edges_m: Val, abnormal_m: Val, rpo_num: Val, valtbl: Val, mut_m: Val, drop_m: Val, new_bp_m: Val, subst: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edges_m: Val, abnormal_m: Val, rpo_num: Val, valtbl: Val, mut_m: Val, drop_m: Val, new_bp_m: Val, subst: Val) -> Val {
     if rpo.is_none() {
         vec![drop_m, new_bp_m, subst]
     } else {
@@ -2834,7 +2930,8 @@ pub fn xa_air_opt_l_sc_find_elim(rpo: Val, blocks: Val, orig_blocks: Val, in_edg
 }
 
 /// Strips eliminated parameter slots from a single 'blk-ref operand without self-recursion.
-pub fn xa_air_opt_l_sc_strip_blkref(opnd: Val, drop_m: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_strip_blkref(opnd: Val, drop_m: Val) -> Val {
     if (pairp(opnd) && al_eq(head(opnd), sym("blk-ref"))) {
         let mask = drop_m.get(nth(1, opnd));
         if mask.is_none() {
@@ -2848,7 +2945,8 @@ pub fn xa_air_opt_l_sc_strip_blkref(opnd: Val, drop_m: Val) -> Val {
 }
 
 /// Strips eliminated parameter slots from a single 'blk-ref or 'sw-arm operand.
-pub fn xa_air_opt_l_sc_strip_op(opnd: Val, drop_m: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_strip_op(opnd: Val, drop_m: Val) -> Val {
     if (!pairp(opnd)) {
         opnd
     } else {
@@ -2870,7 +2968,8 @@ pub fn xa_air_opt_l_sc_strip_op(opnd: Val, drop_m: Val) -> Val {
 }
 
 /// Strips eliminated parameter slots across a terminator's operand list, preserving identity when unchanged.
-pub fn xa_air_opt_l_sc_strip_ops(ops: Val, drop_m: Val, acc: Val, chg: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_strip_ops(ops: Val, drop_m: Val, acc: Val, chg: Val) -> Val {
     if ops.is_none() {
         if al_truthy(&(chg)) {
             reverse(acc)
@@ -2885,7 +2984,8 @@ pub fn xa_air_opt_l_sc_strip_ops(ops: Val, drop_m: Val, acc: Val, chg: Val) -> V
 }
 
 /// Rewrites a terminator's blk-ref argument lists to match stripped target block parameters.
-pub fn xa_air_opt_l_sc_strip_term(term: Val, drop_m: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_strip_term(term: Val, drop_m: Val) -> Val {
     if (term.is_none() || (drop_m.len() == 0)) {
         term
     } else {
@@ -2901,7 +3001,8 @@ pub fn xa_air_opt_l_sc_strip_term(term: Val, drop_m: Val) -> Val {
 
 /// Applies eliminated block params, stripped edge args, and transitive substitutions (parameter `len-of` facts too)
 /// across reachable blocks.
-pub fn xa_air_opt_l_sc_apply_rpo(rpo: Val, blocks: Val, drop_m: Val, new_bp_m: Val, subst: Val, blks_m: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_apply_rpo(rpo: Val, blocks: Val, drop_m: Val, new_bp_m: Val, subst: Val, blks_m: Val) -> Val {
     if rpo.is_none() {
         blks_m
     } else {
@@ -2925,7 +3026,8 @@ pub fn xa_air_opt_l_sc_apply_rpo(rpo: Val, blocks: Val, drop_m: Val, new_bp_m: V
 }
 
 /// Looks up a block's latest version from an edit overlay map or falls back to the original block vector.
-pub fn xa_air_opt_l_sc_blk_at(b: Val, blocks: Val, blks_m: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_blk_at(b: Val, blocks: Val, blks_m: Val) -> Val {
     let eb = blks_m.get(b);
     if eb.is_none() {
         al_vec_ref(blocks, b)
@@ -2935,7 +3037,8 @@ pub fn xa_air_opt_l_sc_blk_at(b: Val, blocks: Val, blks_m: Val) -> Val {
 }
 
 /// Checks whether target block tblk has compatible attributes for merging into a predecessor with cold flag cur-cold.
-pub fn xa_air_opt_l_sc_merge_attrs_ok_p(tattrs: Val, cur_cold: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_merge_attrs_ok_p(tattrs: Val, cur_cold: Val) -> Val {
     if tattrs.is_none() {
         true
     } else {
@@ -2964,7 +3067,8 @@ pub fn xa_air_opt_l_sc_starts_pinned_p(insts: Val) -> Val {
 }
 
 /// Checks if a terminator is a parameterless unconditional jump and returns its target block ID, or nil.
-pub fn xa_air_opt_l_sc_jump_target_id(term: Val, blkidx: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_jump_target_id(term: Val, blkidx: Val) -> Val {
     if ((!term.is_none()) && (xa_air_term_op(term).to_string() == "jump")) {
         let targs = xa_air_term_args(term);
         if (pairp(targs) &&
@@ -2981,7 +3085,8 @@ pub fn xa_air_opt_l_sc_jump_target_id(term: Val, blkidx: Val) -> Val {
 }
 
 /// Follows a chain of single-predecessor parameterless unconditional jumps from head block b, absorbing each target.
-pub fn xa_air_opt_l_sc_merge_chain(b: Val, cur_term: Val, cur_cold: Val, cur_has_ce: Val, rev_acc: Val, blocks: Val, blks_m: Val, blkidx: Val, in_cnt_m: Val, abnormal_m: Val, has_ce_m: Val, absorbed: Val, merged_any: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_merge_chain(b: Val, cur_term: Val, cur_cold: Val, cur_has_ce: Val, rev_acc: Val, blocks: Val, blks_m: Val, blkidx: Val, in_cnt_m: Val, abnormal_m: Val, has_ce_m: Val, absorbed: Val, merged_any: Val) -> Val {
     let tid = (if al_truthy(&(cur_has_ce)) { None } else { xa_air_opt_l_sc_jump_target_id(cur_term, blkidx) });
     if (tid.is_none() ||
         (tid == 0) ||
@@ -3020,7 +3125,8 @@ pub fn xa_air_opt_l_sc_merge_chain(b: Val, cur_term: Val, cur_cold: Val, cur_has
 }
 
 /// Merges single-predecessor unconditional-jump blocks in forward RPO order (always starting at chain heads).
-pub fn xa_air_opt_l_sc_merge_rpo(rpo: Val, blocks: Val, blks_m: Val, blkidx: Val, in_cnt_m: Val, abnormal_m: Val, has_ce_m: Val, merged_m: Val, absorbed: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_merge_rpo(rpo: Val, blocks: Val, blks_m: Val, blkidx: Val, in_cnt_m: Val, abnormal_m: Val, has_ce_m: Val, merged_m: Val, absorbed: Val) -> Val {
     if rpo.is_none() {
         cons(merged_m, absorbed)
     } else {
@@ -3049,7 +3155,8 @@ pub fn xa_air_opt_l_sc_merge_rpo(rpo: Val, blocks: Val, blks_m: Val, blkidx: Val
 }
 
 /// Compacts surviving reachable, non-absorbed blocks contiguously from 0 while recording old-to-new IDs and blkidx.
-pub fn xa_air_opt_l_sc_compact_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, blks_m: Val, merged_m: Val, absorbed: Val, next_id: Val, acc: Val, blkidx: Val, id_map: Val) -> Val {
+// local
+fn xa_air_opt_l_sc_compact_loop(blocks: Val, b: Val, nb: Val, rpo_num: Val, blks_m: Val, merged_m: Val, absorbed: Val, next_id: Val, acc: Val, blkidx: Val, id_map: Val) -> Val {
     if (b >= nb) {
         vec![xa_air_list_to_vec(reverse(acc)), blkidx, id_map]
     } else if (((b == 0) || al_truthy(&(xa_air_opt_rn_has(rpo_num, b)))) && (!absorbed.contains_key(b))) {
@@ -3160,7 +3267,8 @@ pub fn xa_air_opt_l_simp_cfg_core(blocks: Val, orig_blocks: Val, blkidx: Val, va
 }
 
 /// Extracts `(cond-var h-id c-id)` from a 0-arg `br` terminator between two distinct non-self blocks, else nil.
-pub fn xa_air_opt_l_fd_br(blk: Val, b: Val, blkidx: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_br(blk: Val, b: Val, blkidx: Val) -> Val {
     let term = xa_air_blk_term(blk);
     if (term.is_none() ||
         (!({
@@ -3231,7 +3339,8 @@ pub fn xa_air_opt_l_fd_jump(blk: Val, blkidx: Val) -> Val {
 
 /// Fast zero-map probe checking whether any block in `blocks` starts two consecutive diamond shapes
 /// `P->(h1,c1)->j1->(h2,c2)->j2` whose join `j1` has at most 3 instructions.
-pub fn xa_air_opt_l_fd_has_cand_p(blocks: Val, b: Val, nb: Val, blkidx: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_has_cand_p(blocks: Val, b: Val, nb: Val, blkidx: Val) -> Val {
     if (b >= nb) {
         None
     } else {
@@ -3276,7 +3385,8 @@ pub fn xa_air_opt_l_fd_has_cand_p(blocks: Val, b: Val, nb: Val, blkidx: Val) -> 
 
 /// Tail-recursive counting worklist: `ops` is the operand list being scanned and `rest` the stack of operand lists
 /// suspended at a nested blk-ref or sw-arm, keeping the nested walk free of non-tail direct self-recursion.
-pub fn xa_air_opt_l_fd_use_ops_wl(ops: Val, rest: Val, want: Val, um: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_use_ops_wl(ops: Val, rest: Val, want: Val, um: Val) -> Val {
     if ops.is_none() {
         if rest.is_none() {
             um
@@ -3305,12 +3415,14 @@ pub fn xa_air_opt_l_fd_use_ops_wl(ops: Val, rest: Val, want: Val, um: Val) -> Va
 }
 
 /// Increments SSA var use counts in `um` for an operand list (only for vars in `want` when `want` is non-nil).
-pub fn xa_air_opt_l_fd_use_ops(ops: Val, want: Val, um: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_use_ops(ops: Val, want: Val, um: Val) -> Val {
     xa_air_opt_l_fd_use_ops_wl(ops, None, want, um)
 }
 
 /// Records canonical unattributed `l.eq`/`l.ne` definitions in `eq-m` across one block's instructions.
-pub fn xa_air_opt_l_fd_scan_eq(insts: Val, i: Val, n: Val, eq_m: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_scan_eq(insts: Val, i: Val, n: Val, eq_m: Val) -> Val {
     if (i >= n) {
         eq_m
     } else {
@@ -3341,7 +3453,8 @@ pub fn xa_air_opt_l_fd_scan_eq(insts: Val, i: Val, n: Val, eq_m: Val) -> Val {
 }
 
 /// Adds single-dst names of `insts` to `want` so global use counting ignores unrelated SSA variables.
-pub fn xa_air_opt_l_fd_add_want(insts: Val, i: Val, n: Val, want: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_add_want(insts: Val, i: Val, n: Val, want: Val) -> Val {
     if (i >= n) {
         want
     } else {
@@ -3375,7 +3488,8 @@ pub fn xa_air_opt_l_fd_incnt_ops(ops: Val, blkidx: Val, ic: Val) -> Val {
 }
 
 /// Pass 1: builds `in-cnt-m` and `eq-def-m` across all blocks without counting unrelated SSA variable uses.
-pub fn xa_air_opt_l_fd_analyze1(blocks: Val, b: Val, nb: Val, blkidx: Val, ic: Val, eq_m: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_analyze1(blocks: Val, b: Val, nb: Val, blkidx: Val, ic: Val, eq_m: Val) -> Val {
     if (b >= nb) {
         cons(ic, eq_m)
     } else {
@@ -3389,7 +3503,8 @@ pub fn xa_air_opt_l_fd_analyze1(blocks: Val, b: Val, nb: Val, blkidx: Val, ic: V
 
 /// Collects dst names of candidate diamond joins `j1` whose branch condition matches their predecessor diamond's,
 /// returning `(want . any-candidate)` so a 0-instruction `j1` still reports a candidate and fusion stays local.
-pub fn xa_air_opt_l_fd_collect_want(blocks: Val, b: Val, nb: Val, blkidx: Val, ic: Val, eq_m: Val, want: Val, cand: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_collect_want(blocks: Val, b: Val, nb: Val, blkidx: Val, ic: Val, eq_m: Val, want: Val, cand: Val) -> Val {
     if (b >= nb) {
         cons(want, cand)
     } else {
@@ -3424,7 +3539,8 @@ pub fn xa_air_opt_l_fd_collect_want(blocks: Val, b: Val, nb: Val, blkidx: Val, i
 
 /// Counts uses inside one block's instruction range `i..n`, restricted to the tiny `want` set of
 /// candidate join-block SSA values so unrelated variables never enter the count map.
-pub fn xa_air_opt_l_fd_count_want_insts(insts: Val, i: Val, n: Val, want: Val, um: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_count_want_insts(insts: Val, i: Val, n: Val, want: Val, um: Val) -> Val {
     if (i >= n) {
         um
     } else {
@@ -3446,7 +3562,8 @@ pub fn xa_air_opt_l_fd_count_want(blocks: Val, b: Val, nb: Val, want: Val, um: V
 }
 
 /// Counts only candidate join definitions used by an arm; unrelated SSA values need no counts.
-pub fn xa_air_opt_l_fd_blk_uses(blk: Val, want: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_blk_uses(blk: Val, want: Val) -> Val {
     let insts = xa_air_blk_insts(blk);
     let u1 = xa_air_opt_l_fd_count_want_insts(insts, 0, insts.len(), want, HashMap::new());
     let term = xa_air_blk_term(blk);
@@ -3459,7 +3576,8 @@ pub fn xa_air_opt_l_fd_blk_uses(blk: Val, want: Val) -> Val {
 
 /// Partitions `j1`'s instructions into `(h-insts . c-insts)` (dropping the redundant `br` condition `c2`),
 /// returning nil if any instruction has effects or escapes beyond a single successor arm (`h2` or `c2b`).
-pub fn xa_air_opt_l_fd_split_j1(insts: Val, i: Val, n: Val, c2: Val, um: Val, uh2: Val, uc2: Val, h_acc: Val, c_acc: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_split_j1(insts: Val, i: Val, n: Val, c2: Val, um: Val, uh2: Val, uc2: Val, h_acc: Val, c_acc: Val) -> Val {
     if (i >= n) {
         cons(reverse(h_acc), reverse(c_acc))
     } else {
@@ -3490,7 +3608,8 @@ pub fn xa_air_opt_l_fd_split_j1(insts: Val, i: Val, n: Val, c2: Val, um: Val, uh
 }
 
 /// Appends vector `v` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`).
-pub fn xa_air_opt_l_fd_append_vec(v: Val, i: Val, n: Val, sm: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_append_vec(v: Val, i: Val, n: Val, sm: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -3500,7 +3619,8 @@ pub fn xa_air_opt_l_fd_append_vec(v: Val, i: Val, n: Val, sm: Val, acc: Val) -> 
 }
 
 /// Appends list `ls` of instructions onto reverse accumulator `acc` (optionally substituting with `sm`).
-pub fn xa_air_opt_l_fd_append_list(ls: Val, sm: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_append_list(ls: Val, sm: Val, acc: Val) -> Val {
     if ls.is_none() {
         acc
     } else {
@@ -3521,7 +3641,8 @@ pub fn xa_air_opt_l_fd_subst_ops(args: Val, sm: Val, acc: Val) -> Val {
 }
 
 /// True when two branch condition vars `c1` and `c2` are provably identical (`eq` or same pure `l.eq`/`l.ne` key).
-pub fn xa_air_opt_l_fd_same_cond_p(c1: Val, c2: Val, eq_m: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_same_cond_p(c1: Val, c2: Val, eq_m: Val) -> Val {
     if (c1 == c2) {
         true
     } else {
@@ -3544,7 +3665,8 @@ pub fn xa_air_opt_l_fd_plain_blk_p(blk: Val) -> Val {
 /// Rejects a join parameter whose value cannot be carried across the second diamond's arms once fused:
 /// a `ptr` param would be re-read after an intervening safepoint (Rule P1) and any non-droppable fact
 /// (`unique`, `young`, arena/immutable ownership) stops holding once the incoming value outlives the join.
-pub fn xa_air_opt_l_fd_param_fusable_p(p: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_param_fusable_p(p: Val) -> Val {
     (
         (!(al_truthy(&(xa_air_v_type_is_p(xa_air_v_param_type(p), "ptr"))))) &&
         (!al_truthy(&(xa_air_opt_l_sc_protected_fact_p(xa_air_v_param_facts(p)))))
@@ -3552,7 +3674,8 @@ pub fn xa_air_opt_l_fd_param_fusable_p(p: Val) -> Val {
 }
 
 /// Gates a join's whole parameter list for fusion, symmetric with `xa-air-opt-l-sc-params-loop`'s rejections.
-pub fn xa_air_opt_l_fd_params_fusable_p(ps: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_params_fusable_p(ps: Val) -> Val {
     if ps.is_none() {
         true
     } else if al_truthy(&(xa_air_opt_l_fd_param_fusable_p(head(ps)))) {
@@ -3564,7 +3687,8 @@ pub fn xa_air_opt_l_fd_params_fusable_p(ps: Val) -> Val {
 
 /// True when an instruction ends the lifetime of a value a fused arm would carry past it: `h.arena.exit`
 /// kills every val of the closing arena region and a consuming reuse op invalidates its unique operand.
-pub fn xa_air_opt_l_fd_kills_carried_p(ins: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_kills_carried_p(ins: Val) -> Val {
     let op0 = xa_air_inst_op(ins);
     let opstr = (if stringp(op0) { op0 } else { op0.to_string() });
     if (opstr == "h.arena.exit") {
@@ -3579,7 +3703,8 @@ pub fn xa_air_opt_l_fd_kills_carried_p(ins: Val) -> Val {
 }
 
 /// Scans `insts[i..n)` for any instruction that would kill a join-parameter value carried into the fused terminator.
-pub fn xa_air_opt_l_fd_kills_carried_insts_p(insts: Val, i: Val, n: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_kills_carried_insts_p(insts: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         None
     } else if al_truthy(&(xa_air_opt_l_fd_kills_carried_p(al_vec_ref(insts, i)))) {
@@ -3590,7 +3715,8 @@ pub fn xa_air_opt_l_fd_kills_carried_insts_p(insts: Val, i: Val, n: Val) -> Val 
 }
 
 /// True when either second-diamond arm kills a value that the join parameters would carry to the new terminator.
-pub fn xa_air_opt_l_fd_arms_kill_p(h2i: Val, c2i: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_arms_kill_p(h2i: Val, c2i: Val) -> Val {
     al_or(
         xa_air_opt_l_fd_kills_carried_insts_p(h2i, 0, h2i.len()),
         || xa_air_opt_l_fd_kills_carried_insts_p(c2i, 0, c2i.len())
@@ -3599,7 +3725,8 @@ pub fn xa_air_opt_l_fd_arms_kill_p(h2i: Val, c2i: Val) -> Val {
 
 /// Attempts to fuse consecutive same-condition diamonds starting at header `p` (`c1`, `h1`, `c1b` -> `j1` -> ...).
 /// Returns `(list blks-m dead-m fused-p)`.
-pub fn xa_air_opt_l_fd_fuse_from(p: Val, c1: Val, h1: Val, c1b: Val, blocks: Val, blkidx: Val, ic: Val, um: Val, eq_m: Val, blks_m: Val, dead_m: Val, fused: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_fuse_from(p: Val, c1: Val, h1: Val, c1b: Val, blocks: Val, blkidx: Val, ic: Val, um: Val, eq_m: Val, blks_m: Val, dead_m: Val, fused: Val) -> Val {
     let bh1 = xa_air_opt_l_sc_blk_at(h1, blocks, blks_m);
     let bc1 = xa_air_opt_l_sc_blk_at(c1b, blocks, blks_m);
     let j1a = xa_air_opt_l_fd_jump(bh1, blkidx);
@@ -3745,7 +3872,8 @@ pub fn xa_air_opt_l_fd_fuse_from(p: Val, c1: Val, h1: Val, c1b: Val, blocks: Val
 }
 
 /// Drives consecutive same-condition diamond fusion across all blocks `b..nb`.
-pub fn xa_air_opt_l_fd_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, ic: Val, um: Val, eq_m: Val, blks_m: Val, dead_m: Val, chg: Val) -> Val {
+// local
+fn xa_air_opt_l_fd_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, ic: Val, um: Val, eq_m: Val, blks_m: Val, dead_m: Val, chg: Val) -> Val {
     if (b >= nb) {
         cons(blks_m, chg)
     } else if dead_m.contains_key(b) {
@@ -3864,7 +3992,8 @@ pub fn xa_air_opt_l_kgf_var_imm(args: Val) -> Val {
 }
 
 /// Base SSA name of a raw tag-5 header read `(l.load (type i64) x (i -5))`, or nil for any other load.
-pub fn xa_air_opt_l_kgf_hdr_base(args: Val) -> Val {
+// local
+fn xa_air_opt_l_kgf_hdr_base(args: Val) -> Val {
     if (pairp(args) &&
         pairp(tail(args)) &&
         pairp(tail(tail(args))) &&
@@ -3884,7 +4013,8 @@ pub fn xa_air_opt_l_kgf_hdr_base(args: Val) -> Val {
 /// lower to) fails a guard comparing the masked low tag (`mask` 7) or header subtag (`mask` 248) with `want`. A family
 /// kind admits each of its members: "vec" and "struct" cover subtags 104, 120 and 152 (raw structs pass `vec` checks
 /// and keep their raw subtag through `vec-set`), so a raw-struct predicate on a `vec` value never folds.
-pub fn xa_air_opt_l_kgf_contra_p(spec: Val, mask: Val, want: Val) -> Val {
+// local
+fn xa_air_opt_l_kgf_contra_p(spec: Val, mask: Val, want: Val) -> Val {
     if (!pairp(spec)) {
         None
     } else if (mask == 7) {
@@ -3908,7 +4038,8 @@ pub fn xa_air_opt_l_kgf_contra_p(spec: Val, mask: Val, want: Val) -> Val {
 /// Static value of branch condition `cname` when it is an H-to-L fast-path guard that the tested value's `kind`
 /// fact (the verifier's h.refine chain lookup) contradicts: `(l.eq (l.and (l.val.bits x) 7) tag)` or
 /// `(l.eq (l.and (l.load i64 x -5) 248) subtag)` gives 'false (`l.ne` gives 'true); nil otherwise.
-pub fn xa_air_opt_l_kgf_cond(cname: Val, valtbl: Val, blocks: Val) -> Val {
+// local
+fn xa_air_opt_l_kgf_cond(cname: Val, valtbl: Val, blocks: Val) -> Val {
     let ci = xa_air_opt_l_kgf_def(cname, valtbl, blocks);
     let cop = xa_air_opt_l_kgf_op(ci);
     let is_eq = (cop == "l.eq");
@@ -3957,7 +4088,8 @@ pub fn xa_air_opt_l_kgf_cond(cname: Val, valtbl: Val, blocks: Val) -> Val {
 }
 
 /// Collects `(block-index . folded-term)` for every `br` on a kind-contradicted guard (nil when none folds).
-pub fn xa_air_opt_l_kgf_scan(blocks: Val, b: Val, nb: Val, valtbl: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_l_kgf_scan(blocks: Val, b: Val, nb: Val, valtbl: Val, acc: Val) -> Val {
     if (b >= nb) {
         acc
     } else {
@@ -3982,7 +4114,8 @@ pub fn xa_air_opt_l_kgf_scan(blocks: Val, b: Val, nb: Val, valtbl: Val, acc: Val
 }
 
 /// Copies the block vector, replacing the terminator of each block listed in `fm` (a block-index -> term map).
-pub fn xa_air_opt_l_kgf_rebuild(blocks: Val, b: Val, nb: Val, fm: Val, acc: Val) -> Val {
+// local
+fn xa_air_opt_l_kgf_rebuild(blocks: Val, b: Val, nb: Val, fm: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -4013,7 +4146,8 @@ pub fn xa_air_opt_l_kgf_rebuild(blocks: Val, b: Val, nb: Val, fm: Val, acc: Val)
 /// (xa-air-opt-l-cfg-dce) at once, so a guard block left with only its dead test empties into a pass-through the main
 /// pipeline threads away; a surviving empty block would reach the backend as an orphan label after its branch
 /// threading, which the ACR post-RA CFG check must treat as a possible landing-pad root.
-pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
+// local
+fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     if (nb <= 1) {
@@ -4385,7 +4519,8 @@ pub fn xa_air_opt_l_fold_loadx_inst(dsts: Val, args: Val, facts: Val, isrc: Val,
 }
 
 /// Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`.
-pub fn xa_air_opt_l_fold_storex_inst(args: Val, facts: Val, isrc: Val, attrs: Val, ci64_m: Val) -> Val {
+// local
+fn xa_air_opt_l_fold_storex_inst(args: Val, facts: Val, isrc: Val, attrs: Val, ci64_m: Val) -> Val {
     let n = xa_list_len(args);
     if ((n < 5) || (n > 6) || (!(al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type"))))) {
         None

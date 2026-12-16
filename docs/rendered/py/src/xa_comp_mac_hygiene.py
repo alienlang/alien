@@ -40,6 +40,7 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 
 # Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
+# local
 def xa_mod_alpha_p(c):
     return (
         (al_bool((c >= 65)) and al_bool((c <= 90))) or
@@ -47,6 +48,7 @@ def xa_mod_alpha_p(c):
     )
 
 # Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
+# local
 def xa_mod_rest_p(c):
     return al_or(
         xa_mod_alpha_p(c),
@@ -54,6 +56,7 @@ def xa_mod_rest_p(c):
     )
 
 # Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
+# local
 def xa_mod_valid_seg_loop(s, i, n):
     if (i >= n):
         return True
@@ -63,6 +66,7 @@ def xa_mod_valid_seg_loop(s, i, n):
         return None
 
 # Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
+# local
 def xa_mod_valid_seg_p(s):
     return (
         (
@@ -79,6 +83,7 @@ def xa_mod_valid_seg_p(s):
     )
 
 # Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
+# local
 def xa_mod_valid_name_loop(s, i, n, dotstart, seg_cnt):
     if (i >= n):
         return (al_bool((i > dotstart)) and al_bool((seg_cnt <= 8)))
@@ -145,6 +150,7 @@ def xa_mod_check_no_slash_sym(sym_2, what):
             return string_downcase(s)
 
 # Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+# local
 def xa_mod_trait_decl_name(f, mname):
     hdr = (nth(1, f) if pairp(tail(f)) else None)
     if (pairp(hdr) and symbolp(head(hdr))):
@@ -179,6 +185,7 @@ def xa_mod_trait_def_entry_p(m):
 # default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
 # method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
 # operand name no method and are skipped; a malformed method is left for the trait validator to report.
+# local
 def xa_mod_trait_method_names(ms, mname, acc):
     if (pairp(ms) is None):
         return reverse(acc)
@@ -195,6 +202,7 @@ def xa_mod_trait_method_names(ms, mname, acc):
         ))
 
 # Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+# local
 def xa_mod_trait_exp_map(body, mname, acc):
     if (body is None):
         return acc
@@ -214,6 +222,7 @@ def xa_mod_trait_exp_map(body, mname, acc):
 
 # Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
 # declares, while an unexported trait and its methods stay private to the module.
+# local
 def xa_mod_add_trait_exports(exps, tmap, acc):
     if (exps is None):
         return reverse(acc)
@@ -237,6 +246,7 @@ def xa_mod_add_struct_defs(nstr, fields, defmap):
 
 # Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
 # tail so the post-expansion variant validator reports the malformed spec.
+# local
 def xa_mod_add_data_var_defs(vname, fspecs, defmap):
     if (not pairp(fspecs)):
         return defmap
@@ -246,6 +256,7 @@ def xa_mod_add_data_var_defs(vname, fspecs, defmap):
 
 # Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
 # rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
+# local
 def xa_mod_add_data_vars(tname, vars, defmap, adtset, mname):
     if (not pairp(vars)):
         return cons(defmap, adtset)
@@ -261,6 +272,7 @@ def xa_mod_add_data_vars(tname, vars, defmap, adtset, mname):
         return xa_mod_add_data_vars(tname, tail(vars), d2, a1, mname)
 
 # Collects and validates bare symbol names from an `(export ...)` declaration inside a module.
+# local
 def xa_mod_add_exports_loop(syms, mname, exps):
     if (syms is None):
         return exps
@@ -290,6 +302,7 @@ def xa_mod_prescan_types(body, acc):
 
 # Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
 # (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
+# local
 def xa_mod_chk_type_name(tname, mname):
     if (al_equal(al_len(tname), 0) or
         al_equal(al_at(tname, 0), 33) or
@@ -299,6 +312,7 @@ def xa_mod_chk_type_name(tname, mname):
         return True
 
 # Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+# local
 def xa_mod_sym_list_len(xs, acc):
     if (xs is None):
         return acc
@@ -308,6 +322,7 @@ def xa_mod_sym_list_len(xs, acc):
         return -1
 
 # Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+# local
 def xa_mod_try_type_hdr(hdr):
     if (symbolp(hdr) and (not (hdr is None)) and (not al_eq(hdr, True))):
         return cons(string_downcase(str(hdr)), 0)
@@ -324,6 +339,7 @@ def xa_mod_try_type_hdr(hdr):
         return None
 
 # Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+# local
 def xa_mod_prescan_types_safe(body, acc):
     if (body is None):
         return acc
@@ -346,6 +362,7 @@ def xa_mod_prescan_types_safe(body, acc):
             return xa_mod_prescan_types_safe(tail(body), acc)
 
 # Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+# local
 def xa_mod_prescan_exp_syms(syms, acc):
     if (syms is None):
         return acc
@@ -357,6 +374,7 @@ def xa_mod_prescan_exp_syms(syms, acc):
         return acc
 
 # Walks a module body collecting all declared export names into an AVL set.
+# local
 def xa_mod_prescan_mod_exports(body, acc):
     if (body is None):
         return acc
@@ -403,6 +421,7 @@ def xa_mod_prescan_mod_exptyps(forms, acc):
             return xa_mod_prescan_mod_exptyps(tail(forms), acc)
 
 # Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+# local
 def xa_mod_scan_imp_opts(opts, hasas, hasonly, onlyset):
     if (pairp(opts) is None):
         return [hasas, hasonly, onlyset]
@@ -426,6 +445,7 @@ def xa_mod_scan_imp_opts(opts, hasas, hasonly, onlyset):
                 return [True, None, None]
 
 # Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+# local
 def xa_mod_put_imp_tdecls(ks, typmap, hasonly, onlyset, stbl):
     if (ks is None):
         return stbl
@@ -438,6 +458,7 @@ def xa_mod_put_imp_tdecls(ks, typmap, hasonly, onlyset, stbl):
             return xa_mod_put_imp_tdecls(tail(ks), typmap, hasonly, onlyset, xa_avl_put(("__typ_decl:" + k), [True, ar, None], stbl))
 
 # Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+# local
 def xa_mod_scan_imp_decls(impform, mod_exptyps, decls):
     if (al_truthy(xa_asm_proper_list_p(impform)) and pairp(tail(impform)) and symbolp(nth(1, impform))):
         tname = string_downcase(str(nth(1, impform)))
@@ -571,6 +592,7 @@ def xa_mod_verify_exports(exps, defmap, mname, acc):
             return xa_mod_verify_exports(tail(exps), defmap, mname, xa_avl_put(e, True, acc))
 
 # Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks.
+# local
 def xa_mod_macro_names(body, acc):
     if (body is None):
         return acc
@@ -663,6 +685,7 @@ def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt, global_decls, 
             return xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt, global_decls, mod_exptyps)
 
 # Validates an `:only (...)` import list against the target module's export table.
+# local
 def xa_mod_parse_only_list(syms, tname, expmap, onlyset):
     if (syms is None):
         return onlyset
@@ -709,6 +732,7 @@ def xa_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
 # Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
 # isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 # other imports.
+# local
 def xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, macset, partial):
     if (keys is None):
         return unqual
@@ -810,6 +834,7 @@ def xa_mod_process_import(impform, curmod, localdefs, unqual, aliases, modmap, p
                         return cons(unqual, naliases)
 
 # Tests whether a module exports a declared `struct` or `data` type of the given name.
+# local
 def xa_mod_is_exported_type_p(tmod, nm, modmap):
     mhit = xa_avl_get(tmod, modmap)
     if (mhit is None):
@@ -844,6 +869,7 @@ def xa_mod_is_nullary_adt_p(nm, adtset):
 
 # Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
 # pattern variable).
+# local
 def xa_mod_is_adt_ctor_p(nm, unqual, env):
     curmod = nth(0, env)
     adtset = nth(3, env)
@@ -932,6 +958,7 @@ def xa_mod_rw_sym(s, lex, istype, env):
                     return s
 
 # Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting.
+# local
 def xa_mod_rw_type_list(xs, tpset, env, kstk):
     if (xs is None):
         return xa_mod_rw_type_cont(None, tpset, env, kstk)
@@ -940,6 +967,7 @@ def xa_mod_rw_type_list(xs, tpset, env, kstk):
 
 # Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
 # type parameters.
+# local
 def xa_mod_rw_type_eval(texpr, tpset, env, kstk):
     if symbolp(texpr):
         s = str(texpr)
@@ -960,6 +988,7 @@ def xa_mod_rw_type_eval(texpr, tpset, env, kstk):
 
 # Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
 # types (effect arguments stay as written) through the type scope.
+# local
 def xa_mod_rw_dyn_spec(spec, tpset, env):
     if symbolp(spec):
         return xa_mod_rw_sym(spec, None, None, env)
@@ -969,6 +998,7 @@ def xa_mod_rw_dyn_spec(spec, tpset, env):
         return spec
 
 # Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
+# local
 def xa_mod_rw_type_cont(val, tpset, env, kstk):
     if (kstk is None):
         return val
@@ -1030,6 +1060,7 @@ def xa_mod_ctr_spec_p(texpr, tpset, env):
     )
 
 # Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
+# local
 def xa_mod_spec_leaf_p(stk, tpset, env, n):
     if ((pairp(stk) is None) or (n > 4096)):
         return None
@@ -1047,6 +1078,7 @@ def xa_mod_spec_leaf_p(stk, tpset, env, n):
 # Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 # `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
 # plain type, as before; an improper tail stays verbatim for the record validator.
+# local
 def xa_mod_rw_rec_items(items, tpset, env, lex, acc):
     if (pairp(items) is None):
         return xa_rev_prepend(acc, items)
@@ -1064,6 +1096,7 @@ def xa_mod_rw_rec_items(items, tpset, env, lex, acc):
 
 # Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
 # call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+# local
 def xa_mod_rspec_shape_p(texpr):
     return (
         (
@@ -1124,6 +1157,7 @@ def xa_mod_rspec_kind(texpr, tpset, env):
         )
 
 # Adds each type arity of `src` that the module map `acc` does not already carry.
+# local
 def xa_mod_merge_arities(ks, src, acc):
     if (ks is None):
         return acc
@@ -1233,6 +1267,7 @@ def xa_mtp_rec_items(items, tpset, mlex, env, sc, acc):
 
 # True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
 # refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+# local
 def xa_mod_wrap_type_p(texpr):
     return (
         (
@@ -1252,6 +1287,7 @@ def xa_mod_wrap_type_p(texpr):
     )
 
 # `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
+# local
 def xa_mod_rw_wrap_types(ts, tpset, env, lex, acc):
     if (pairp(ts) is None):
         return reverse(acc)
@@ -1259,6 +1295,7 @@ def xa_mod_rw_wrap_types(ts, tpset, env, lex, acc):
         return xa_mod_rw_wrap_types(tail(ts), tpset, env, lex, cons(xa_mod_rw_type_lex(head(ts), tpset, env, lex), acc))
 
 # `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
+# local
 def xa_mtp_wrap_types(ts, tpset, mlex, env, sc, acc):
     if (pairp(ts) is None):
         return reverse(acc)
@@ -1267,6 +1304,7 @@ def xa_mtp_wrap_types(ts, tpset, mlex, env, sc, acc):
 
 # True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
 # `xa-mtp-type` rewrites as one hole.
+# local
 def xa_mtp_no_hole_tail_p(xs):
     if (pairp(xs) is None):
         return True
@@ -1277,6 +1315,7 @@ def xa_mtp_no_hole_tail_p(xs):
 
 # Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 # pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
+# local
 def xa_mod_pat_eval(pat, headp, env, pvars, kstk):
     if ((headp is None) and pairp(pat) and al_truthy(xa_mpat_rich_p(pat))):
         return xa_mod_pat_rich(pat, env, pvars, kstk)
@@ -1321,11 +1360,13 @@ def xa_mod_pat_eval(pat, headp, env, pvars, kstk):
 
 # Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
 # as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+# local
 def xa_mod_pat_rich(pat, env, pvars, kstk):
     r = xa_mod_pat_rich_slots(xa_mpat_pslots_full(pat), env, pvars, pvars, None)
     return xa_mod_pat_cont(xa_mpat_pfill_full(pat, head(r)), tail(r), env, kstk)
 
 # Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+# local
 def xa_mod_pat_rich_slots(slots, env, lex, pvars, acc):
     if (slots is None):
         return cons(reverse(acc), pvars)
@@ -1347,6 +1388,7 @@ def xa_mod_pat_rich_slots(slots, env, lex, pvars, acc):
 
 # Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
 # initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+# local
 def xa_mod_rw_bform(hd, hn, args, lex, env):
     if al_truthy(xa_str_in(hn, "if-match", "when-match")):
         if (pairp(args) and pairp(tail(args))):
@@ -1366,6 +1408,7 @@ def xa_mod_rw_bform(hd, hn, args, lex, env):
         return cons(hd, args)
 
 # First `n` elements of a list.
+# local
 def xa_list_head_n(xs, n):
     return xa_list_head_n_acc(xs, n, None)
 
@@ -1377,6 +1420,7 @@ def xa_list_head_n_acc(xs, n, acc):
         return xa_list_head_n_acc(tail(xs), (n - 1), cons(head(xs), acc))
 
 # Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+# local
 def xa_mod_rw_some_spec(spec, lex, env):
     if (pairp(spec) and symbolp(head(spec)) and (not (head(spec) is None))):
         return cons(
@@ -1387,6 +1431,7 @@ def xa_mod_rw_some_spec(spec, lex, env):
         return xa_mod_rw_some_ents(spec, lex, env, None)
 
 # Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+# local
 def xa_mod_rw_some_ents(bs, lex, env, acc):
     if (pairp(bs) is None):
         return cons(reverse(acc), lex)
@@ -1399,6 +1444,7 @@ def xa_mod_rw_some_ents(bs, lex, env, acc):
         return xa_mod_rw_some_ents(tail(bs), (xa_avl_put(string_downcase(str(x)), True, lex) if (symbolp(x) and (not (x is None))) else lex), env, cons(nb, acc))
 
 # Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
+# local
 def xa_mod_pat_list(xs, env, pvars, kstk):
     if (xs is None):
         return xa_mod_pat_cont(None, pvars, env, kstk)
@@ -1406,6 +1452,7 @@ def xa_mod_pat_list(xs, env, pvars, kstk):
         return xa_mod_pat_eval(head(xs), None, env, pvars, cons([1, None, tail(xs)], kstk))
 
 # Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables.
+# local
 def xa_mod_pat_cont(val, pvars, env, kstk):
     if (kstk is None):
         return cons(val, pvars)
@@ -1443,6 +1490,7 @@ def xa_mod_rw_bnd_pair(b, lex, tpset, env):
         return b
 
 # Explicit-stack helper rewriting a list of module expressions under the same lexical scope.
+# local
 def xa_mod_rw_expr_list(xs, lex, env, kstk):
     if (xs is None):
         return xa_mod_rw_expr_cont(None, lex, env, kstk)
@@ -1450,6 +1498,7 @@ def xa_mod_rw_expr_list(xs, lex, env, kstk):
         return xa_mod_rw_expr_eval(head(xs), lex, env, cons([0, None, tail(xs), lex], kstk))
 
 # Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
+# local
 def xa_mod_lex_add_bnds(bnds, set_2):
     if (bnds is None):
         return set_2
@@ -1472,6 +1521,7 @@ def xa_mod_bnds_pair_list_p(xs):
             return None
 
 # Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+# local
 def xa_mod_proper_list_p(xs):
     if (xs is None):
         return True
@@ -1481,6 +1531,7 @@ def xa_mod_proper_list_p(xs):
         return xa_mod_proper_list_p(tail(xs))
 
 # Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+# local
 def xa_mod_all_proper_pairs_p(xs):
     if (xs is None):
         return True
@@ -1501,6 +1552,7 @@ def xa_mod_all_proper_pairs_p(xs):
 # set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
 # Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
 # macro-template flow.
+# local
 def xa_mfl_consume_p(hn):
     return (
         al_equal(hn, "equal") or
@@ -1595,6 +1647,7 @@ def xa_mfl_consume_p(hn):
     )
 
 # results are (parts of) their arguments: the arguments flow when the call's value does
+# local
 def xa_mfl_derive_p(hn):
     return (
         al_equal(hn, "car") or
@@ -1623,6 +1676,7 @@ def xa_mfl_derive_p(hn):
     )
 
 # Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
+# local
 def xa_mfl_lookup_p(hn):
     return (
         al_equal(hn, "assoc") or
@@ -1630,6 +1684,7 @@ def xa_mfl_lookup_p(hn):
     )
 
 # Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
+# local
 def xa_mfl_memq(x, xs):
     if (xs is None):
         return None
@@ -1639,6 +1694,7 @@ def xa_mfl_memq(x, xs):
         return xa_mfl_memq(x, tail(xs))
 
 # Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
+# local
 def xa_mfl_name_in_p(v, fv):
     return (
         symbolp(v) and
@@ -1649,6 +1705,7 @@ def xa_mfl_name_in_p(v, fv):
     )
 
 # Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
+# local
 def xa_mfl_names_in_p(vs, fv):
     if (pairp(vs) is None):
         return None
@@ -1658,6 +1715,7 @@ def xa_mfl_names_in_p(vs, fv):
         return xa_mfl_names_in_p(tail(vs), fv)
 
 # Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
+# local
 def xa_mfl_quote_form_p(x):
     return (
         pairp(x) and
@@ -1665,6 +1723,7 @@ def xa_mfl_quote_form_p(x):
     )
 
 # Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders.
+# local
 def xa_mfl_definer_quote_p(x):
     return (
         (
@@ -1686,10 +1745,12 @@ def xa_mfl_definer_quote_p(x):
     )
 
 # Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
+# local
 def xa_mfl_sub(e, fl, fv, acc):
     return xa_mfl_expr(e, fl, fv, acc)
 
 # Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
+# local
 def xa_mfl_list(xs, fl, fv, acc):
     if pairp(xs):
         return xa_mfl_list(tail(xs), fl, fv, xa_mfl_sub(head(xs), fl, fv, acc))
@@ -1700,10 +1761,12 @@ def xa_mfl_list(xs, fl, fv, acc):
 # a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
 # plain probe, so it is not a template and the helpers building it keep their run-time values
 # Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
+# local
 def xa_mfl_call_form_p(x):
     return (pairp(x) and (symbolp(head(x)) and al_bool((not al_truthy(xa_mfl_quote_form_p(x))))))
 
 # Checks whether any argument to a lookup call is a quoted probe literal.
+# local
 def xa_mfl_any_quote_p(xs):
     if (not pairp(xs)):
         return None
@@ -1714,6 +1777,7 @@ def xa_mfl_any_quote_p(xs):
 
 # Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
 # probed by quotes.
+# local
 def xa_mfl_lookup_args_in(xs, fl, qp, fv, acc):
     if pairp(xs):
         return xa_mfl_lookup_args_in(tail(xs), fl, qp, fv, xa_mfl_sub(head(xs), (
@@ -1728,10 +1792,12 @@ def xa_mfl_lookup_args_in(xs, fl, qp, fv, acc):
         return acc
 
 # Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments.
+# local
 def xa_mfl_lookup_args(xs, fl, fv, acc):
     return xa_mfl_lookup_args_in(xs, fl, xa_mfl_any_quote_p(xs), fv, acc)
 
 # (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
+# local
 def xa_mfl_list_args(xs, fv, acc):
     if (pairp(xs) and al_truthy(xa_mfl_definer_quote_p(head(xs))) and pairp(tail(xs))):
         return xa_mfl_list(tail(tail(xs)), True, fv, xa_mfl_sub(nth(1, xs), al_bool((not al_truthy(xa_mfl_quote_form_p(nth(1, xs))))), fv, acc))
@@ -1740,6 +1806,7 @@ def xa_mfl_list_args(xs, fv, acc):
 
 # Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
 # quoted `',x` data).
+# local
 def xa_mfl_qq_loop(stk, fl, fv, acc):
     if (stk is None):
         return acc
@@ -1780,6 +1847,7 @@ def xa_mfl_qq_loop(stk, fl, fv, acc):
                 return xa_mfl_qq_loop(cons(cons(hd, depth), cons(cons(tl, depth), rem)), fl, fv, acc)
 
 # Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing.
+# local
 def xa_mfl_clauses(cls, fl, fv, acc):
     if (pairp(cls) is None):
         return acc
@@ -1788,6 +1856,7 @@ def xa_mfl_clauses(cls, fl, fv, acc):
         return xa_mfl_clauses(tail(cls), fl, fv, (acc if (pairp(cl) is None) else (xa_mfl_sub(head(cl), fl, fv, acc) if (pairp(tail(cl)) is None) else xa_mfl_list(tail(cl), fl, fv, xa_mfl_sub(head(cl), None, fv, acc)))))
 
 # Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns.
+# local
 def xa_mfl_body_clauses(cls, fl, fv, acc):
     if (pairp(cls) is None):
         return acc
@@ -1796,6 +1865,7 @@ def xa_mfl_body_clauses(cls, fl, fv, acc):
         return xa_mfl_body_clauses(tail(cls), fl, fv, (xa_mfl_list(tail(cl), fl, fv, acc) if pairp(cl) else acc))
 
 # Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`.
+# local
 def xa_mfl_let_bnds(bnds, fv, acc):
     if (pairp(bnds) is None):
         return acc
@@ -1809,6 +1879,7 @@ def xa_mfl_let_bnds(bnds, fv, acc):
 
 # Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
 # `list`, and general calls.
+# local
 def xa_mfl_call(e, hd, hn, tl, fl, fv, acc):
     acc1 = (cons(e, cons(hn, acc)) if (al_truthy(fl) and (not (hd is None))) else acc)
     if al_truthy(xa_mfl_consume_p(hn)):
@@ -1830,6 +1901,7 @@ def xa_mfl_call(e, hd, hn, tl, fl, fv, acc):
 
 # Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
 # variable/helper names.
+# local
 def xa_mfl_expr(e, fl, fv, acc):
     if symbolp(e):
         if (al_truthy(fl) and (not (e is None))):
@@ -1905,6 +1977,7 @@ def xa_mfl_expr(e, fl, fv, acc):
                 return xa_mfl_call(e, hd, hn, tl, fl, fv, acc)
 
 # Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
+# local
 def xa_mfl_body_loop(xs, fv, acc):
     if (pairp(xs) is None):
         return acc
@@ -1915,6 +1988,7 @@ def xa_mfl_body_loop(xs, fv, acc):
 
 # the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
 # helper functions only when some flowing position names them (name in fv)
+# local
 def xa_mfl_specs(forms, acc):
     if (pairp(forms) is None):
         return reverse(acc)
@@ -1941,6 +2015,7 @@ def xa_mfl_specs(forms, acc):
         ))
 
 # Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
+# local
 def xa_mfl_has_macro_p(specs):
     if (specs is None):
         return None
@@ -1950,6 +2025,7 @@ def xa_mfl_has_macro_p(specs):
         return xa_mfl_has_macro_p(tail(specs))
 
 # Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`.
+# local
 def xa_mfl_pass(specs, fv, acc):
     if (specs is None):
         return acc
@@ -1962,6 +2038,7 @@ def xa_mfl_pass(specs, fv, acc):
         ))
 
 # Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
+# local
 def xa_mfl_grow(acc, fv):
     if (acc is None):
         return fv
@@ -1971,6 +2048,7 @@ def xa_mfl_grow(acc, fv):
         return xa_mfl_grow(tail(acc), fv)
 
 # Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
+# local
 def xa_mfl_nodes(acc, out):
     if (acc is None):
         return out
@@ -1980,6 +2058,7 @@ def xa_mfl_nodes(acc, out):
         return xa_mfl_nodes(tail(acc), out)
 
 # Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module.
+# local
 def xa_mfl_fix(specs, fv):
     acc = xa_mfl_pass(specs, fv, None)
     nf = xa_mfl_grow(acc, fv)
@@ -2021,15 +2100,18 @@ def xa_mtp_hole_p(x):
     )
 
 # Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
+# local
 def xa_mtp_hole(x, mlex, env):
     return [head(x), xa_mod_rw_expr(nth(1, x), mlex, env)]
 
 # template data / unsupported shapes: nothing is renamed, only unquote holes are processed
+# local
 def xa_mtp_opaque(f, mlex, env):
     return xa_mod_rw_qq_eval(f, 0, mlex, env, None)
 
 # Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
 # symbols untouched.
+# local
 def xa_mtp_sym(s, sc, env):
     nm = string_downcase(str(s))
     sl = xa_mod_last_slash(nm, 0, -1)
@@ -2039,6 +2121,7 @@ def xa_mtp_sym(s, sc, env):
         return xa_mod_rw_sym(s, sc, None, env)
 
 # Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set.
+# local
 def xa_mtp_bind(x, sc):
     s = (head(x) if (pairp(x) and (xa_mtp_hole_p(x) is None)) else x)
     if (symbolp(s) and (not (s is None)) and (not al_equal(string_downcase(str(s)), "&rest"))):
@@ -2047,10 +2130,12 @@ def xa_mtp_bind(x, sc):
         return sc
 
 # Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
+# local
 def xa_mtp_sub(f, sc, mlex, env, tpset):
     return xa_mtp_expr_tp(f, sc, mlex, env, tpset)
 
 # Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
+# local
 def xa_mtp_list_loop(xs, sc, mlex, env, tpset, acc):
     if (xs is None):
         return reverse(acc)
@@ -2062,11 +2147,13 @@ def xa_mtp_list_loop(xs, sc, mlex, env, tpset, acc):
         return xa_mtp_list_loop(tail(xs), sc, mlex, env, tpset, cons(xa_mtp_sub(head(xs), sc, mlex, env, tpset), acc))
 
 # Entry point rewriting all elements of a code list inside a macro quasiquote template.
+# local
 def xa_mtp_list(xs, sc, mlex, env, tpset):
     return xa_mtp_list_loop(xs, sc, mlex, env, tpset, None)
 
 # names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
 # typed pairs (name type [default]) and unquote holes
+# local
 def xa_mtp_params_ok(ps):
     if (ps is None):
         return True
@@ -2089,6 +2176,7 @@ def xa_mtp_params_ok(ps):
 
 # Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
 # parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
+# local
 def xa_mtp_type_sym(s, tpset, env):
     raw = str(s)
     if ((al_len(raw) > 0) and al_equal(al_at(raw, 0), 33)):
@@ -2103,6 +2191,7 @@ def xa_mtp_type_sym(s, tpset, env):
 
 # Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
 # through `xa-mtp-hole` in the macro's lexical environment.
+# local
 def xa_mtp_type_eval(texpr, tpset, mlex, env, kstk):
     if al_truthy(xa_mtp_hole_p(texpr)):
         return xa_mtp_type_cont(xa_mtp_hole(texpr, mlex, env), tpset, mlex, env, kstk)
@@ -2114,6 +2203,7 @@ def xa_mtp_type_eval(texpr, tpset, mlex, env, kstk):
         return xa_mtp_type_cont(texpr, tpset, mlex, env, kstk)
 
 # Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
+# local
 def xa_mtp_type_cont(val, tpset, mlex, env, kstk):
     if (kstk is None):
         return val
@@ -2133,10 +2223,12 @@ def xa_mtp_type_cont(val, tpset, mlex, env, kstk):
 
 # Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
 # environment while non-hole type names are module-qualified with `tpset` left unprefixed.
+# local
 def xa_mtp_type(texpr, tpset, mlex, env):
     return xa_mtp_type_eval(texpr, tpset, mlex, env, None)
 
 # Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
+# local
 def xa_mtp_params_scope(ps, sc):
     if ((pairp(ps) is None) or al_truthy(xa_mtp_hole_p(ps))):
         return sc
@@ -2166,12 +2258,14 @@ def xa_mtp_params_loop(ps, sc, mlex, env, tpset, acc):
         ))
 
 # Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
+# local
 def xa_mtp_params(ps, sc, mlex, env, tpset):
     psc = xa_mtp_params_scope(ps, sc)
     return cons(xa_mtp_params_loop(ps, psc, mlex, env, tpset, None), psc)
 
 # Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 # opaque on exotic shapes.
+# local
 def xa_mtp_lambda(f, sc, mlex, env, tpset):
     if (pairp(tail(f)) and al_truthy(xa_mtp_params_ok(nth(1, f)))):
         pr = xa_mtp_params(nth(1, f), sc, mlex, env, tpset)
@@ -2197,6 +2291,7 @@ def xa_mtp_lambda(f, sc, mlex, env, tpset):
 
 # Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
 # and whose type parameters are plain symbols.
+# local
 def xa_mtp_def_hdr_ok(hdr):
     if symbolp(hdr):
         return al_bool((not (hdr is None)))
@@ -2221,6 +2316,7 @@ def xa_mtp_syms_p(xs):
 
 # Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
 # quoted data and unquote holes.
+# local
 def xa_mtp_mentions_result_p(stk):
     if (stk is None):
         return None
@@ -2358,6 +2454,7 @@ def xa_mtp_ret(rawret, sc, mlex, env, tpset):
 
 # Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 # only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
+# local
 def xa_mtp_contracts_body(xs, sc, mlex, env, tpset, acc):
     if (xs is None):
         return reverse(acc)
@@ -2383,6 +2480,7 @@ def xa_mtp_contracts_body(xs, sc, mlex, env, tpset, acc):
 # (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
 # header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
 # body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
+# local
 def xa_mtp_def(f, sc, mlex, env, tpset):
     hdr = (nth(1, f) if pairp(tail(f)) else None)
     shape_ok = (
@@ -2436,6 +2534,7 @@ def xa_mtp_def(f, sc, mlex, env, tpset):
 
 # Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
 # scope-aware rewriting.
+# local
 def xa_mtp_bnds_ok(bnds):
     if (bnds is None):
         return True
@@ -2461,6 +2560,7 @@ def xa_mtp_bnds_ok(bnds):
 
 # rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
 # sees the binder itself as well (`xa-mod-rw-bnd-pair`).
+# local
 def xa_mtp_bnds_loop(bnds, sc, isstar, nsc, mlex, env, tpset, acc):
     if (pairp(bnds) is None):
         return cons(reverse(acc), nsc)
@@ -2481,6 +2581,7 @@ def xa_mtp_bnds_loop(bnds, sc, isstar, nsc, mlex, env, tpset, acc):
 
 # Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
 # opaque on exotic shapes.
+# local
 def xa_mtp_let(f, sc, mlex, env, tpset):
     bnds = nth(1, f)
     if (pairp(tail(f)) is None):
@@ -2495,6 +2596,7 @@ def xa_mtp_let(f, sc, mlex, env, tpset):
         return xa_mtp_opaque(f, mlex, env)
 
 # Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
+# local
 def xa_mtp_bind_form(f, sc, mlex, env, tpset):
     if (pairp(tail(f)) and pairp(tail(tail(f))) and al_truthy(xa_mtp_params_ok(nth(1, f)))):
         pr = xa_mtp_params(nth(1, f), sc, mlex, env, tpset)
@@ -2512,6 +2614,7 @@ def xa_mtp_bind_form(f, sc, mlex, env, tpset):
         return xa_mtp_opaque(f, mlex, env)
 
 # Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
+# local
 def xa_mtp_cond_cls(cls, sc, mlex, env, tpset, acc):
     if (cls is None):
         return reverse(acc)
@@ -2531,6 +2634,7 @@ def xa_mtp_cond_cls(cls, sc, mlex, env, tpset, acc):
         ))
 
 # Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
+# local
 def xa_mtp_case_cls(cls, sc, mlex, env, tpset, acc):
     if (cls is None):
         return reverse(acc)
@@ -2546,6 +2650,7 @@ def xa_mtp_case_cls(cls, sc, mlex, env, tpset, acc):
         ))
 
 # Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
+# local
 def xa_mtp_pat_has_hole(stk):
     if (stk is None):
         return None
@@ -2558,6 +2663,7 @@ def xa_mtp_pat_has_hole(stk):
 
 # Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
 # `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
+# local
 def xa_mtp_pat_syms(stk, sc):
     if (stk is None):
         return sc
@@ -2598,6 +2704,7 @@ def xa_mtp_pat_syms(stk, sc):
         return xa_mtp_pat_syms(tail(stk), sc)
 
 # Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
+# local
 def xa_mtp_match_cls(cls, isrecv, sc, mlex, env, tpset, acc):
     if (cls is None):
         return reverse(acc)
@@ -2626,6 +2733,7 @@ def xa_mtp_match_cls(cls, isrecv, sc, mlex, env, tpset, acc):
         ))
 
 # Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
+# local
 def xa_mtp_call_head(s, sc, env):
     r = xa_mtp_sym(s, sc, env)
     if (symbolp(r) and al_eq(r, s) and (not (s is None))):
@@ -2638,6 +2746,7 @@ def xa_mtp_call_head(s, sc, env):
         return r
 
 # Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+# local
 def xa_mtp_some_form(f, is_if, sc, mlex, env, tpset):
     if (pairp(tail(f)) is None):
         return xa_mtp_opaque(f, mlex, env)
@@ -2680,6 +2789,7 @@ def xa_mtp_some_form(f, is_if, sc, mlex, env, tpset):
             return xa_mtp_opaque(f, mlex, env)
 
 # Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+# local
 def xa_mtp_ifmatch_form(f, is_if, sc, mlex, env, tpset):
     if ((pairp(tail(f)) is None) or (pairp(tail(tail(f))) is None)):
         return xa_mtp_opaque(f, mlex, env)
@@ -2710,6 +2820,7 @@ def xa_mtp_ifmatch_form(f, is_if, sc, mlex, env, tpset):
 
 # Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 # type annotations and leaving binders, quotes, and decls intact.
+# local
 def xa_mtp_expr_tp(f, sc, mlex, env, tpset):
     if (pairp(f) is None):
         if (symbolp(f) and (not (f is None))):
@@ -2795,10 +2906,12 @@ def xa_mtp_expr_tp(f, sc, mlex, env, tpset):
             return cons(xa_mtp_call_head(head(f), sc, env), xa_mtp_list(tail(f), sc, mlex, env, tpset))
 
 # Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
+# local
 def xa_mtp_expr(f, sc, mlex, env):
     return xa_mtp_expr_tp(f, sc, mlex, env, None)
 
 # names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
+# local
 def xa_mtp_def_names(stk, sc):
     if (stk is None):
         return sc
@@ -2823,11 +2936,13 @@ def xa_mtp_def_names(stk, sc):
 
 # Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
 # stay use-site local.
+# local
 def xa_mod_tpl_root(form, mlex, env):
     return xa_mtp_expr(form, xa_mtp_def_names([form], None), mlex, env)
 
 # Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
 # inside vectors never hijack the tail spine.
+# local
 def xa_mod_rw_qq_vec(xs, depth, lex, env, kstk):
     if (pairp(xs) is None):
         return xa_mod_rw_qq_cont(xs, lex, env, kstk)
@@ -2836,6 +2951,7 @@ def xa_mod_rw_qq_vec(xs, depth, lex, env, kstk):
 
 # Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 # qualifies depth-0 unquotes.
+# local
 def xa_mod_rw_qq_eval(form, depth, lex, env, kstk):
     if (pairp(form) is None):
         return xa_mod_rw_qq_cont(form, lex, env, kstk)
@@ -2862,6 +2978,7 @@ def xa_mod_rw_qq_eval(form, depth, lex, env, kstk):
             return xa_mod_rw_qq_eval(hd, depth, lex, env, cons([0, tl, depth], kstk))
 
 # Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers.
+# local
 def xa_mod_rw_qq_cont(val, lex, env, kstk):
     if (kstk is None):
         return val
@@ -2880,6 +2997,7 @@ def xa_mod_rw_qq_cont(val, lex, env, kstk):
 
 # macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
 # macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
+# local
 def xa_mod_rw_csym(s, lex, env, callp):
     r = xa_mod_rw_sym(s, lex, None, env)
     if (al_truthy(callp) and
@@ -2900,6 +3018,7 @@ def xa_mod_rw_csym(s, lex, env, callp):
 
 # Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
 # macro-time templates.
+# local
 def xa_mod_rw_expr_eval(expr, lex, env, kstk):
     if (pairp(expr) is None):
         if symbolp(expr):
@@ -3008,6 +3127,7 @@ def xa_mod_rw_expr_eval(expr, lex, env, kstk):
                 return xa_mod_rw_expr_list(args, lex, env, cons([1, [nhd]], kstk))
 
 # Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification.
+# local
 def xa_mod_rw_expr_cond(cls, lex, env, kstk):
     if (cls is None):
         return xa_mod_rw_expr_cont([sym("cond")], lex, env, kstk)
@@ -3015,6 +3135,7 @@ def xa_mod_rw_expr_cond(cls, lex, env, kstk):
         return xa_mod_rw_expr_list(head(cls), lex, env, cons([5, None, tail(cls), lex], cons([1, [sym("cond")]], kstk)))
 
 # Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal.
+# local
 def xa_mod_rw_expr_casecls(cls, lex, env, kstk):
     if (cls is None):
         return xa_mod_rw_expr_cont(None, lex, env, kstk)
@@ -3023,6 +3144,7 @@ def xa_mod_rw_expr_casecls(cls, lex, env, kstk):
         return xa_mod_rw_expr_list(tail(cl0), lex, env, cons([7, None, tail(cls), head(cl0), lex], kstk))
 
 # Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope.
+# local
 def xa_mod_rw_expr_matchcls(cls, isrecv, lex, env, kstk):
     if (cls is None):
         return xa_mod_rw_expr_cont(None, lex, env, kstk)
@@ -3042,6 +3164,7 @@ def xa_mod_rw_expr_matchcls(cls, isrecv, lex, env, kstk):
 
 # Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
 # and `match` forms.
+# local
 def xa_mod_rw_expr_cont(val, lex, env, kstk):
     if (kstk is None):
         return val
@@ -3146,6 +3269,7 @@ def xa_mod_rw_exprs_loop(xs, lex, env, acc):
 
 # Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
 # (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
+# local
 def xa_mod_param_lex_loop(ps, lex):
     if (not pairp(ps)):
         return lex
@@ -3156,6 +3280,7 @@ def xa_mod_param_lex_loop(ps, lex):
 
 # Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
 # a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
+# local
 def xa_mod_rw_params_loop(ps, lex, env, acc):
     if (ps is None):
         return [reverse(acc), lex]

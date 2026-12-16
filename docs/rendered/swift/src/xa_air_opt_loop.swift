@@ -98,7 +98,7 @@ func xaAirOptLoopFreshBlk(_ base: Any?, _ sfx: Any?, _ n: Int64, _ blkidx: Any?,
 }
 
 /// Number of code-emitting instructions (free re-tags and constants excluded) of the blocks `bids`.
-func xaAirOptLoopNinsts(_ bids: Any?, _ blocks: Any?, _ acc: Int64) -> Any? {
+private func xaAirOptLoopNinsts(_ bids: Any?, _ blocks: Any?, _ acc: Int64) -> Any? {
     if bids == nil {
         return acc
     } else {
@@ -108,7 +108,7 @@ func xaAirOptLoopNinsts(_ bids: Any?, _ blocks: Any?, _ acc: Int64) -> Any? {
 }
 
 /// Adds the code-emitting instructions of insts[i..n) to a count.
-func xaAirOptLoopNcost(_ insts: Any?, _ i: Int64, _ n: Int64, _ acc: Int64) -> Any? {
+private func xaAirOptLoopNcost(_ insts: Any?, _ i: Int64, _ n: Int64, _ acc: Int64) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -122,7 +122,7 @@ func xaAirOptLoopNcost(_ insts: Any?, _ i: Int64, _ n: Int64, _ acc: Int64) -> A
 }
 
 /// Facts of a fact list without `len-of` entries (which would name values of another scope).
-func xaAirOptLoopLocalFacts(_ facts: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopLocalFacts(_ facts: Any?, _ acc: Any?) -> Any? {
     if facts == nil {
         return reverse(acc)
     } else if (pairp(facts.0) && String(facts.0.0) == "len-of") {
@@ -133,7 +133,7 @@ func xaAirOptLoopLocalFacts(_ facts: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Block references of a terminator operand list (`blk-ref` operands and `sw-arm` targets), in order.
-func xaAirOptLoopRefs(_ args: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopRefs(_ args: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -162,7 +162,7 @@ func xaAirOptLoopBlkRefs(_ blk: Any?) -> Any? {
 }
 
 /// Block references among `refs` that target block `name`.
-func xaAirOptLoopRefsTo(_ refs: Any?, _ name: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopRefsTo(_ refs: Any?, _ name: Any?, _ acc: Any?) -> Any? {
     if refs == nil {
         return reverse(acc)
     } else if nth(1, refs.0) == name {
@@ -184,13 +184,13 @@ func xaAirOptLoopEdgeArgs(_ blk: Any?, _ name: Any?) -> Any? {
 
 /// Rewrites one block reference: its target renamed through `bmap`, and `extra` appended to its arguments when it
 /// targets `ext-name`.
-func xaAirOptLoopRtRef(_ r: Any?, _ bmap: Any?, _ extName: Any?, _ extra: Any?) -> Any? {
+private func xaAirOptLoopRtRef(_ r: Any?, _ bmap: Any?, _ extName: Any?, _ extra: Any?) -> Any? {
     let args = (nth(1, r) == extName ? append(nth(2, r), extra) : nth(2, r))
     return ["blk-ref", ((bmap.index(forKey: nth(1, r)) != nil) ? bmap[nth(1, r)] : nth(1, r)), args]
 }
 
 /// Rewrites the block references of a terminator operand list (see xa-air-opt-loop-rt-ref).
-func xaAirOptLoopRtArgs(_ args: Any?, _ bmap: Any?, _ extName: Any?, _ extra: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopRtArgs(_ args: Any?, _ bmap: Any?, _ extName: Any?, _ extra: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -209,7 +209,7 @@ func xaAirOptLoopRtArgs(_ args: Any?, _ bmap: Any?, _ extName: Any?, _ extra: An
 }
 
 /// Terminator with its targets renamed through `bmap` and `extra` arguments appended on the edge to `ext-name`.
-func xaAirOptLoopRtTerm(_ term: Any?, _ bmap: Any?, _ extName: Any?, _ extra: Any?) -> Any? {
+private func xaAirOptLoopRtTerm(_ term: Any?, _ bmap: Any?, _ extName: Any?, _ extra: Any?) -> Any? {
     if term == nil {
         return term
     } else {
@@ -223,7 +223,7 @@ func xaAirOptLoopRtTerm(_ term: Any?, _ bmap: Any?, _ extName: Any?, _ extra: An
 }
 
 /// Block with a replaced instruction vector and terminator.
-func xaAirOptLoopWith(_ blk: Any?, _ insts: Any?, _ term: Any?) -> Any? {
+private func xaAirOptLoopWith(_ blk: Any?, _ insts: Any?, _ term: Any?) -> Any? {
     return xaAirMkBlk(
         xaAirBlkId(blk),
         xaAirBlkName(blk),
@@ -262,7 +262,7 @@ func xaAirOptLoopClosedP(_ bids: Any?, _ h: Any?, _ body: Any?, _ blocks: Any?, 
 }
 
 /// True when every block reference targets a body block.
-func xaAirOptLoopRefsInP(_ refs: Any?, _ body: Any?, _ blkidx: Any?) -> Any? {
+private func xaAirOptLoopRefsInP(_ refs: Any?, _ body: Any?, _ blkidx: Any?) -> Any? {
     if refs == nil {
         return true
     } else if (body.index(forKey: blkidx[nth(1, refs.0)]) != nil) {
@@ -350,7 +350,7 @@ func xaAirOptLoopRecN(_ h: Any?, _ fx: Any?, _ lim: Int64) -> Any? {
 }
 
 /// Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
-func xaAirOptLoopJoinInArgs(_ u: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopJoinInArgs(_ u: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let site = (xaAirOptLicmVarP(u) != nil ? xaAirOptLicmSite(nth(1, u), fx[2], fx[0]) : nil)
     let m = ((pairp(site) && (nth(1, site)) == nil) ? nth(0, site) : nil)
     let mb = (numberp(m) ? fx[0][Int(m)] : nil)
@@ -375,7 +375,7 @@ func xaAirOptLoopJoinInArgs(_ u: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 }
 
 /// True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
-func xaAirOptLoopInvWl(_ ws: Any?, _ want: Any?, _ lp: Any?, _ fx: Any?, _ seen: Any?, _ n: Int64) -> Any? {
+private func xaAirOptLoopInvWl(_ ws: Any?, _ want: Any?, _ lp: Any?, _ fx: Any?, _ seen: Any?, _ n: Int64) -> Any? {
     if ws == nil {
         return true
     } else if ws.0 == want {
@@ -403,7 +403,7 @@ func xaAirOptLoopInvWl(_ ws: Any?, _ want: Any?, _ lp: Any?, _ fx: Any?, _ seen:
 
 /// True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
 /// non-header body joins, as xa-air-opt-loop-fwd's merged latch).
-func xaAirOptLoopInvParamP(_ vn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopInvParamP(_ vn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let k = xaAirOptLoopParamIdx(xaAirBlkParams(fx[0][Int(lp[0])]), vn, 0)
     let la = (k < 0 ? nil : nth(k, lp[6]))
     let want = ["var", vn]
@@ -444,7 +444,7 @@ func xaAirOptLoopEmit2(_ ms: Any?, _ b1: Any?, _ t1: Any?, _ b2: Any?, _ t2: Any
 
 /// True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
 /// (off 6) whose kind V's facts prove.
-func xaAirOptLoopLenLoadP(_ op: Any?, _ args: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopLenLoadP(_ op: Any?, _ args: Any?, _ fx: Any?) -> Any? {
     return (op == "l.load" &&
         xaListLen(args) == 3 &&
         pairp(nth(0, args)) &&
@@ -460,7 +460,7 @@ func xaAirOptLoopLenLoadP(_ op: Any?, _ args: Any?, _ fx: Any?) -> Any? {
 }
 
 /// True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant.
-func xaAirOptLoopLenFactP(_ facts: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopLenFactP(_ facts: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     if facts == nil {
         return nil
     } else if (pairp(facts.0) && String(facts.0.0) == "len-of" && pairp(facts.0.1)) {
@@ -480,7 +480,7 @@ func xaAirOptLoopLenFactP(_ facts: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 /// True when variable operand `n` of loop `lp` is the length word of a loop-invariant or length-stable
 /// (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or carrying a propagated `(len-of V)` fact), or that
 /// word shifted left by 3 (the limit a raw tagged index is checked against).
-func xaAirOptLoopLenOpndP(_ n: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLoopLenOpndP(_ n: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> Any? {
     let ni = xaAirOptLoopDef(nth(1, n), fx)
     let nop = (ni == nil ? "" : xaAirOptLicmOpstr(xaAirInstOp(ni)))
     let nargs = (ni == nil ? nil : xaAirInstArgs(ni))
@@ -521,7 +521,7 @@ func xaAirOptLoopMat(_ a: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, 
 
 /// Variable case of xa-air-opt-loop-mat: outside values stay, invariant header parameters map through `am`, and pure
 /// or length-word instructions of the body are re-emitted over materialized operands.
-func xaAirOptLoopMatVar(_ vn: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ d: Any?) -> Any? {
+private func xaAirOptLoopMatVar(_ vn: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ d: Any?) -> Any? {
     let site = xaAirOptLicmSite(vn, fx[2], fx[0])
     if site == nil {
         return nil
@@ -541,7 +541,7 @@ func xaAirOptLoopMatVar(_ vn: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: An
 /// True unless `(l.val.bits A)` reads a `val` not proven a non-pointer (by a fact or a dominating tag test) in a loop
 /// with a safepoint (or an unknown or region op): the raw bits of a heap pointer taken at the loop entry go stale once
 /// the loop moves the object, the rule LICM follows (xa-air-opt-licm-stable-p).
-func xaAirOptLoopBitsOkP(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopBitsOkP(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     return (!(op == "l.val.bits") ||
         (pairp(args) &&
             xaAirOptLicmVarP(args.0) != nil &&
@@ -564,7 +564,7 @@ func xaAirOptLoopBitsOkP(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?) -> An
 /// true arm: the true block is the header entered from outside only from the branch, or a block other than the entry
 /// (whose implicit function-entry edge no predecessor list shows) that the branch alone enters and that dominates the
 /// header. A then never moves, so its raw bits are stable across safepoints.
-func xaAirOptLoopImmDomP(_ an: Any?, _ lp: Any?, _ fx: Any?, _ b: Int64, _ n: Int64) -> Any? {
+private func xaAirOptLoopImmDomP(_ an: Any?, _ lp: Any?, _ fx: Any?, _ b: Int64, _ n: Int64) -> Any? {
     let d = xaSbGetVal(b, fx[5])
     let term = ((numberp(d) && !(d == b)) ? xaAirBlkTerm(fx[0][Int(d)]) : nil)
     let args = (term == nil ? nil : xaAirTermArgs(term))
@@ -588,7 +588,7 @@ func xaAirOptLoopImmDomP(_ an: Any?, _ lp: Any?, _ fx: Any?, _ b: Int64, _ n: In
 }
 
 /// True when operand `c` is `(l.eq (l.and (l.val.bits A) 7) k)` with k 0 or 7 and A the `val` named `an`.
-func xaAirOptLoopTagTestP(_ c: Any?, _ an: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopTagTestP(_ c: Any?, _ an: Any?, _ fx: Any?) -> Any? {
     let ca = (xaAirOptLoopDefOp(c, fx) == "l.eq" ? xaAirOptLoopDefArgs(c, fx) : nil)
     let k = xaAirOptLoopImm(nth(1, ca))
     let m = (xaAirOptLoopDefOp(nth(0, ca), fx) == "l.and" ? xaAirOptLoopDefArgs(nth(0, ca), fx) : nil)
@@ -600,7 +600,7 @@ func xaAirOptLoopTagTestP(_ c: Any?, _ an: Any?, _ fx: Any?) -> Any? {
 /// Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
 /// bits only of a proven non-pointer). The length word of a vector length-equal to a length-stable header parameter
 /// reads that parameter's entry operand (xa-air-opt-loop-stable-len-hp). Equal re-emitted instructions are shared.
-func xaAirOptLoopMatIns(_ ins: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ d: Any?) -> Any? {
+private func xaAirOptLoopMatIns(_ ins: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ d: Any?) -> Any? {
     let op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     let dsts = xaAirInstDsts(ins)
     let dty = ((pairp(dsts) && dsts.1 == nil) ? nth(1, dsts.0) : nil)
@@ -633,7 +633,7 @@ func xaAirOptLoopMatIns(_ ins: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: A
 }
 
 /// Materializes an operand list: (operands . state), or nil when any operand varies.
-func xaAirOptLoopMatArgs(_ args: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ d: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopMatArgs(_ args: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ d: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return (reverse(acc), ms)
     } else {
@@ -652,7 +652,7 @@ func xaAirOptLoopInvP(_ a: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Parameter map sending each header parameter to itself (for invariance probes).
-func xaAirOptLoopIdentityAm(_ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopIdentityAm(_ lp: Any?, _ fx: Any?) -> Any? {
     return xaAirVsumBindMap(
         xaAirBlkParams(fx[0][Int(lp[0])]),
         xaAirSroaParamVars(xaAirBlkParams(fx[0][Int(lp[0])]), nil),
@@ -662,7 +662,7 @@ func xaAirOptLoopIdentityAm(_ lp: Any?, _ fx: Any?) -> Any? {
 
 /// Continue relation ("lt" "le" "gt" "ge" "ne") of a loop that stays on the true arm of a compare `op` (on its false arm
 /// when `inv`), or nil.
-func xaAirOptLoopRel(_ op: Any?, _ inv: Any?) -> Any? {
+private func xaAirOptLoopRel(_ op: Any?, _ inv: Any?) -> Any? {
     if op == "l.lt" {
         if inv != nil {
             return "ge"
@@ -705,7 +705,7 @@ func xaAirOptLoopRel(_ op: Any?, _ inv: Any?) -> Any? {
 }
 
 /// (Y . k) when operand `a` is `(l.add Y (i k))` (either order) with k in 1..2^20, else nil.
-func xaAirOptLoopGoff(_ a: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopGoff(_ a: Any?, _ fx: Any?) -> Any? {
     let args = (xaAirOptLoopDefOp(a, fx) == "l.add" ? xaAirOptLoopDefArgs(a, fx) : nil)
     let k0 = xaAirOptLoopImm(nth(1, args))
     let k1 = xaAirOptLoopImm(nth(0, args))
@@ -719,7 +719,7 @@ func xaAirOptLoopGoff(_ a: Any?, _ fx: Any?) -> Any? {
 
 /// (x l incl k eq) of continue relation `rel` over the compare operands (P Q): the loop runs while X + k < L (incl nil)
 /// or X + k <= L (incl t), or while X != L (eq t), L invariant. Mode 0 accepts only the strict k = 0 forms.
-func xaAirOptLoopGform(_ rel: Any?, _ ca: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
+private func xaAirOptLoopGform(_ rel: Any?, _ ca: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
     let pq = (rel == "lt" || rel == "le")
     let ne = rel == "ne"
     let qi = xaAirOptLoopInvP(nth(1, ca), lp, fx)
@@ -743,7 +743,7 @@ func xaAirOptLoopGform(_ rel: Any?, _ ca: Any?, _ lp: Any?, _ fx: Any?, _ gm: In
 /// satisfy the relation of xa-air-opt-loop-gform. inv-p marks continuing on the false arm: mode 0 accepts `l.lt X L`
 /// or `l.gt L X`, or the inverted `l.ge X L` or `l.le L X` that `(if (>= i n) done ...)` lowers to; mode 1 adds
 /// inclusive, offset (`(fx<= (fx+ i 4) n)`) and `l.eq`/`l.ne` guards. Else nil.
-func xaAirOptLoopGuardAt(_ b: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
+private func xaAirOptLoopGuardAt(_ b: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
     let term = xaAirBlkTerm(fx[0][Int(b)])
     let args = (term == nil ? nil : xaAirTermArgs(term))
     if !(term != nil &&
@@ -791,7 +791,7 @@ func xaAirOptLoopGuardAt(_ b: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any?
 
 /// Next block of the header's spine after body block `b` of loop `lp`: b ends in a branch with one arm outside the
 /// body and the other entering a non-header block that b alone enters, which is returned; else nil.
-func xaAirOptLoopSpineNext(_ b: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopSpineNext(_ b: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let rs = xaAirOptLoopBlkRefs(fx[0][Int(b)])
     let r1 = (xaListLen(rs) == 2 ? fx[1][nth(1, nth(0, rs))] : nil)
     let r2 = (xaListLen(rs) == 2 ? fx[1][nth(1, nth(1, rs))] : nil)
@@ -817,7 +817,7 @@ func xaAirOptLoopSpineNext(_ b: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 /// Guard of loop `lp` at block `b` (xa-air-opt-loop-guard-at) or, in mode 2, at a block of the header's spine
 /// (xa-air-opt-loop-spine-next, at most 4 deep), a deeper ordered guard beating the first `l.ne` one (`best`): the body
 /// past the guard is entered only through its continuing arm, and earlier spine exits just leave the loop sooner.
-func xaAirOptLoopGuardSp(_ b: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64, _ n: Int64, _ best: Any?) -> Any? {
+private func xaAirOptLoopGuardSp(_ b: Any?, _ lp: Any?, _ fx: Any?, _ gm: Int64, _ n: Int64, _ best: Any?) -> Any? {
     let g = xaAirOptLoopGuardAt(b, lp, fx, (gm > 1 ? 1 : gm))
     let nx = ((gm < 2 || n >= 4) ? nil : xaAirOptLoopSpineNext(b, lp, fx))
     if (pairp(g) && !((nth(9, g)) != nil)) {
@@ -844,7 +844,7 @@ func xaAirOptLoopXP(_ a: Any?, _ p: Any?, _ pval: Any?, _ fx: Any?) -> Any? {
 
 /// Step c of `(l.add X (i c))` or `(l.add (i c) X)` over the IV value of `p`, or nil (c > 0, below 2^20, a
 /// multiple of 8 when p is tagged).
-func xaAirOptLoopAddStep(_ op: Any?, _ args: Any?, _ p: Any?, _ pval: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopAddStep(_ op: Any?, _ args: Any?, _ p: Any?, _ pval: Any?, _ fx: Any?) -> Any? {
     let c0 = (xaListLen(args) == 2 ? xaAirOptLoopImm(nth(1, args)) : nil)
     let c1 = (xaListLen(args) == 2 ? xaAirOptLoopImm(nth(0, args)) : nil)
     let c = ({
@@ -891,7 +891,7 @@ func xaAirOptLoopPlainStep(_ u: Any?, _ p: Any?, _ pval: Any?, _ fx: Any?) -> An
 
 /// Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
 /// operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
-func xaAirOptLoopJoinIv(_ ws: Any?, _ p: Any?, _ pval: Any?, _ lp: Any?, _ fx: Any?, _ c: Any?, _ ovf: Any?, _ rs: Any?, _ seen: Any?, _ n: Int64) -> Any? {
+private func xaAirOptLoopJoinIv(_ ws: Any?, _ p: Any?, _ pval: Any?, _ lp: Any?, _ fx: Any?, _ c: Any?, _ ovf: Any?, _ rs: Any?, _ seen: Any?, _ n: Int64) -> Any? {
     if ws == nil {
         if numberp(c) {
             return [c, ovf, rs]
@@ -934,7 +934,7 @@ func xaAirOptLoopJoinIv(_ ws: Any?, _ p: Any?, _ pval: Any?, _ lp: Any?, _ fx: A
 
 /// Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 /// `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
-func xaAirOptLoopOvfEdge(_ q: Any?, _ mname: Any?, _ j: Any?, _ lp: Any?, _ p: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopOvfEdge(_ q: Any?, _ mname: Any?, _ j: Any?, _ lp: Any?, _ p: Any?, _ fx: Any?) -> Any? {
     let blocks = fx[0]
     let al = xaAirOptLoopEdgeArgs(blocks[Int(q)], mname)
     let a = ((al == "no" || j >= xaListLen(al)) ? nil : nth(j, al))
@@ -956,7 +956,7 @@ func xaAirOptLoopOvfEdge(_ q: Any?, _ mname: Any?, _ j: Any?, _ lp: Any?, _ p: A
 }
 
 /// ('slow r flag) when block r ends in `br flag Q X` whose true arm is block q and false arm another block.
-func xaAirOptLoopSlowEdge(_ q: Any?, _ r: Any?, _ blocks: Any?) -> Any? {
+private func xaAirOptLoopSlowEdge(_ q: Any?, _ r: Any?, _ blocks: Any?) -> Any? {
     let term = xaAirBlkTerm(blocks[Int(r)])
     let args = (term == nil ? nil : xaAirTermArgs(term))
     let qn = xaAirBlkName(blocks[Int(q)])
@@ -975,7 +975,7 @@ func xaAirOptLoopSlowEdge(_ q: Any?, _ r: Any?, _ blocks: Any?) -> Any? {
 }
 
 /// Folds the edge classes of an overflow-merge latch value into (c flag slow-rs), or nil when inconsistent.
-func xaAirOptLoopOvfFold(_ qs: Any?, _ mname: Any?, _ j: Any?, _ lp: Any?, _ p: Any?, _ fx: Any?, _ c: Any?, _ flag: Any?, _ rs: Any?) -> Any? {
+private func xaAirOptLoopOvfFold(_ qs: Any?, _ mname: Any?, _ j: Any?, _ lp: Any?, _ p: Any?, _ fx: Any?, _ c: Any?, _ flag: Any?, _ rs: Any?) -> Any? {
     if qs == nil {
         if (numberp(c) && flag != nil) {
             return [c, flag, rs]
@@ -1001,7 +1001,7 @@ func xaAirOptLoopOvfFold(_ qs: Any?, _ mname: Any?, _ j: Any?, _ lp: Any?, _ p: 
 }
 
 /// Overflow-merge step (c slow-rs) of a tagged latch value `u` that is a body block parameter, or nil.
-func xaAirOptLoopOvfStep(_ u: Any?, _ lp: Any?, _ p: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopOvfStep(_ u: Any?, _ lp: Any?, _ p: Any?, _ fx: Any?) -> Any? {
     let site = (xaAirOptLicmVarP(u) != nil ? xaAirOptLicmSite(nth(1, u), fx[2], fx[0]) : nil)
     let m = ((pairp(site) && (nth(1, site)) == nil) ? nth(0, site) : nil)
     if (m == nil || m == lp[0] || !(lp[1].index(forKey: m) != nil)) {
@@ -1027,7 +1027,7 @@ func xaAirOptLoopIv(_ lp: Any?, _ fx: Any?) -> Any? {
 /// Induction record of loop `lp` under guard mode `gm` (xa-air-opt-loop-guard-sp), or nil. A tagged IV must carry the
 /// `fix` fact: its raw bits then never move under a GC, so every `(l.val.bits p)` agrees. inv-p marks an inverted
 /// guard (exit on the true arm), gblk is the guard block; an `l.ne`/`l.eq` guard needs a power-of-two step.
-func xaAirOptLoopIvX(_ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
+private func xaAirOptLoopIvX(_ lp: Any?, _ fx: Any?, _ gm: Int64) -> Any? {
     let g = xaAirOptLoopGuardSp(lp[0], lp, fx, gm, 0, nil)
     let h = lp[0]
     let hps = xaAirBlkParams(fx[0][Int(h)])
@@ -1130,7 +1130,7 @@ func xaAirOptLoopNameVals(_ ds: Any?, _ fx: Any?, _ vmap: Any?, _ taken: Any?) -
 }
 
 /// Adds fresh names for the destinations of insts[i..n) to the value map: returns (vmap . taken).
-func xaAirOptLoopNameInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ fx: Any?, _ vmap: Any?, _ taken: Any?) -> Any? {
+private func xaAirOptLoopNameInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ fx: Any?, _ vmap: Any?, _ taken: Any?) -> Any? {
     if i >= n {
         return (vmap, taken)
     } else {
@@ -1140,7 +1140,7 @@ func xaAirOptLoopNameInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ fx: Any?, _ 
 }
 
 /// Fresh block and value names for a clone of `blks` (block records): returns #(bmap vmap taken).
-func xaAirOptLoopNameBlks(_ blks: Any?, _ fx: Any?, _ sfx: Any?, _ bmap: Any?, _ vmap: Any?, _ taken: Any?) -> Any? {
+private func xaAirOptLoopNameBlks(_ blks: Any?, _ fx: Any?, _ sfx: Any?, _ bmap: Any?, _ vmap: Any?, _ taken: Any?) -> Any? {
     if blks == nil {
         return [bmap, vmap, taken]
     } else {
@@ -1190,7 +1190,7 @@ func xaAirOptLoopRenParams(_ ps: Any?, _ vmap: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Instructions of a cloned block: operands substituted and destinations renamed.
-func xaAirOptLoopRenInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ vmap: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopRenInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ vmap: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -1213,7 +1213,7 @@ func xaAirOptLoopRenInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ vmap: Any?, _
 }
 
 /// Clone of one block under (bmap vmap): renamed parameters, instructions, edge arguments and in-loop targets.
-func xaAirOptLoopCloneBlk(_ blk: Any?, _ bmap: Any?, _ vmap: Any?) -> Any? {
+private func xaAirOptLoopCloneBlk(_ blk: Any?, _ bmap: Any?, _ vmap: Any?) -> Any? {
     let insts = xaAirBlkInsts(blk)
     return xaAirMkBlk(
         -1,
@@ -1232,7 +1232,7 @@ func xaAirOptLoopClone(_ blks: Any?, _ fx: Any?, _ sfx: Any?, _ taken: Any?) -> 
 }
 
 /// Tail-recursive list loop of xa-air-opt-loop-clone.
-func xaAirOptLoopCloneList(_ blks: Any?, _ bmap: Any?, _ vmap: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopCloneList(_ blks: Any?, _ bmap: Any?, _ vmap: Any?, _ acc: Any?) -> Any? {
     if blks == nil {
         return reverse(acc)
     } else {
@@ -1255,7 +1255,7 @@ func xaAirOptLoopCurBlks(_ bids: Any?, _ rm: Any?, _ blocks: Any?, _ acc: Any?) 
 }
 
 /// Replaces, in a block list, the block named `name` by the block record `nblk`.
-func xaAirOptLoopReplaceNamed(_ blks: Any?, _ name: Any?, _ nblk: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopReplaceNamed(_ blks: Any?, _ name: Any?, _ nblk: Any?, _ acc: Any?) -> Any? {
     if blks == nil {
         return reverse(acc)
     } else if xaAirBlkName(blks.0) == name {
@@ -1352,7 +1352,7 @@ func xaAirOptLoopFold(_ op: Any?, _ cs: Any?, _ ms: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Map of every destination name of the instructions `insts`.
-func xaAirOptLoopFoldDefs(_ insts: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLoopFoldDefs(_ insts: Any?, _ m: Any?) -> Any? {
     if insts == nil {
         return m
     } else {
@@ -1361,7 +1361,7 @@ func xaAirOptLoopFoldDefs(_ insts: Any?, _ m: Any?) -> Any? {
 }
 
 /// Map of the variable operands of `cs` that `defs` defines (folded during the walk).
-func xaAirOptLoopFoldPend(_ cs: Any?, _ defs: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLoopFoldPend(_ cs: Any?, _ defs: Any?, _ m: Any?) -> Any? {
     if cs == nil {
         return m
     } else if (xaAirOptLicmVarP(cs.0) != nil && (defs.index(forKey: nth(1, cs.0)) != nil)) {
@@ -1373,7 +1373,7 @@ func xaAirOptLoopFoldPend(_ cs: Any?, _ defs: Any?, _ m: Any?) -> Any? {
 
 /// Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
 /// (acc . state), acc nil before the first. Returns the pair.
-func xaAirOptLoopFoldOuts(_ op: Any?, _ cs: Any?, _ defs: Any?, _ seen: Any?, _ s: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFoldOuts(_ op: Any?, _ cs: Any?, _ defs: Any?, _ seen: Any?, _ s: Any?, _ fx: Any?) -> Any? {
     if cs == nil {
         return s
     } else if ((seen.index(forKey: String(cs.0)) != nil) ||
@@ -1392,7 +1392,7 @@ func xaAirOptLoopFoldOuts(_ op: Any?, _ cs: Any?, _ defs: Any?, _ seen: Any?, _ 
 }
 
 /// Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state).
-func xaAirOptLoopFoldOne(_ op: Any?, _ c: Any?, _ acc: Any?, _ ms: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFoldOne(_ op: Any?, _ c: Any?, _ acc: Any?, _ ms: Any?, _ fx: Any?) -> Any? {
     let z = xaAirOptLoopEmit(ms, "lv_z", "i64", "l.zext", [["imm-type", "i64"], c], fx)
     if acc == nil {
         return z
@@ -1403,7 +1403,7 @@ func xaAirOptLoopFoldOne(_ op: Any?, _ c: Any?, _ acc: Any?, _ ms: Any?, _ fx: A
 
 /// Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
 /// flag among its destinations is folded once. Returns (acc . state).
-func xaAirOptLoopFoldWalk(_ op: Any?, _ insts: Any?, _ pend: Any?, _ acc: Any?, _ ms: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFoldWalk(_ op: Any?, _ insts: Any?, _ pend: Any?, _ acc: Any?, _ ms: Any?, _ fx: Any?) -> Any? {
     if insts == nil {
         return (acc, ms)
     } else {
@@ -1420,7 +1420,7 @@ func xaAirOptLoopFoldWalk(_ op: Any?, _ insts: Any?, _ pend: Any?, _ acc: Any?, 
 }
 
 /// Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state).
-func xaAirOptLoopFoldDsts(_ op: Any?, _ ds: Any?, _ pend: Any?, _ acc: Any?, _ ms: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFoldDsts(_ op: Any?, _ ds: Any?, _ pend: Any?, _ acc: Any?, _ ms: Any?, _ fx: Any?) -> Any? {
     if ds == nil {
         return [pend, acc, ms]
     } else if (pend.index(forKey: nth(0, ds.0)) != nil) {
@@ -1446,7 +1446,7 @@ func xaAirOptLoopAllLatchesInvP(_ latches: Any?, _ hname: Any?, _ pname: Any?, _
 }
 
 /// Common variable name passed at parameter index `k` by all outside predecessors `outs` into `hname`, or nil.
-func xaAirOptLoopOutsSameVar(_ outs: Any?, _ hname: Any?, _ k: Int64, _ blocks: Any?, _ cur: Any?) -> Any? {
+private func xaAirOptLoopOutsSameVar(_ outs: Any?, _ hname: Any?, _ k: Int64, _ blocks: Any?, _ cur: Any?) -> Any? {
     if outs == nil {
         return cur
     } else {
@@ -1461,7 +1461,7 @@ func xaAirOptLoopOutsSameVar(_ outs: Any?, _ hname: Any?, _ k: Int64, _ blocks: 
 }
 
 /// Merges propagatable facts (`fix`, `kind`, and dominating `len-of`) from `src-facts` into `dst-facts`.
-func xaAirOptLoopMergeFacts(_ srcFacts: Any?, _ dstFacts: Any?, _ pty: Any?, _ h: Any?, _ fx: Any?, _ changed: Any?) -> Any? {
+private func xaAirOptLoopMergeFacts(_ srcFacts: Any?, _ dstFacts: Any?, _ pty: Any?, _ h: Any?, _ fx: Any?, _ changed: Any?) -> Any? {
     if srcFacts == nil {
         return (dstFacts, changed)
     } else {
@@ -1492,7 +1492,7 @@ func xaAirOptLoopMergeFacts(_ srcFacts: Any?, _ dstFacts: Any?, _ pty: Any?, _ h
 }
 
 /// Propagates invariant facts into the parameters of one loop header `h`: returns (new-params extra-fm changed-p).
-func xaAirOptLoopPropParams(_ ps: Any?, _ k: Int64, _ h: Any?, _ hname: Any?, _ latches: Any?, _ outs: Any?, _ fx: Any?, _ fm: Any?, _ acc: Any?, _ changed: Any?) -> Any? {
+private func xaAirOptLoopPropParams(_ ps: Any?, _ k: Int64, _ h: Any?, _ hname: Any?, _ latches: Any?, _ outs: Any?, _ fx: Any?, _ fm: Any?, _ acc: Any?, _ changed: Any?) -> Any? {
     if ps == nil {
         return [reverse(acc), fm, changed]
     } else {
@@ -1536,7 +1536,7 @@ func xaAirOptLoopPropParams(_ ps: Any?, _ k: Int64, _ h: Any?, _ hname: Any?, _ 
 }
 
 /// Walks RPO headers (outer before inner) propagating invariant `kind`, `fix` and `len-of` facts across nested loops.
-func xaAirOptLoopPropHdrs(_ rpo: Any?, _ fx: Any?, _ rm: Any?, _ fm: Any?, _ changed: Any?) -> Any? {
+private func xaAirOptLoopPropHdrs(_ rpo: Any?, _ fx: Any?, _ rm: Any?, _ fm: Any?, _ changed: Any?) -> Any? {
     if rpo == nil {
         return (rm, changed)
     } else {
@@ -1586,7 +1586,7 @@ func xaAirOptLoopPropHdrs(_ rpo: Any?, _ fx: Any?, _ rm: Any?, _ fm: Any?, _ cha
 
 /// Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
 /// `fn`, given its already built (non-nil) function context `fx`.
-func xaAirOptLoopPropFactsFx(_ fn: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopPropFactsFx(_ fn: Any?, _ fx: Any?) -> Any? {
     let r = xaAirOptLoopPropHdrs(fx[4], fx, [:], [:], nil)
     if !(r.1 != nil) {
         return fn
@@ -1596,7 +1596,7 @@ func xaAirOptLoopPropFactsFx(_ fn: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Rebuilds `fn` from `fx` with replaced blocks `rm`.
-func xaAirOptOptRebuildOrNoop(_ fn: Any?, _ fx: Any?, _ rm: Any?) -> Any? {
+private func xaAirOptOptRebuildOrNoop(_ fn: Any?, _ fx: Any?, _ rm: Any?) -> Any? {
     return xaAirOptRebuildFn(
         fn,
         xaAirListToVec(xaAirOptLoopBlkList(fx[0], 0, Int64(fx[0].count), rm, nil, nil))
@@ -1624,7 +1624,7 @@ func xaAirOptLoopInvI64P(_ k: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 
 /// Linear form (s S ts c), S dropped when s = 0, or nil past the small ranges the dispatch assumes (|s|, |k| <= 2^20,
 /// |c| <= 2^32, at most 4 terms).
-func xaAirOptLoopLinMk(_ s: Int64, _ sv: Any?, _ ts: Any?, _ c: Int64) -> Any? {
+private func xaAirOptLoopLinMk(_ s: Int64, _ sv: Any?, _ ts: Any?, _ c: Int64) -> Any? {
     if (s > 1048576 ||
         s < -1048576 ||
         c > 4294967296 ||
@@ -1638,7 +1638,7 @@ func xaAirOptLoopLinMk(_ s: Int64, _ sv: Any?, _ ts: Any?, _ c: Int64) -> Any? {
 }
 
 /// True when every term coefficient of `ts` lies in -2^20..2^20.
-func xaAirOptLoopLinSmallP(_ ts: Any?) -> Any? {
+private func xaAirOptLoopLinSmallP(_ ts: Any?) -> Any? {
     if ts == nil {
         return true
     } else if (ts.0.0 > 1048576 || ts.0.0 < -1048576) {
@@ -1649,7 +1649,7 @@ func xaAirOptLoopLinSmallP(_ ts: Any?) -> Any? {
 }
 
 /// Term list `ts` with `(k . a)` added: k joins the coefficient of an equal operand (a zero sum drops the term).
-func xaAirOptLoopLinT1(_ ts: Any?, _ k: Int64, _ a: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopLinT1(_ ts: Any?, _ k: Int64, _ a: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         if k == 0 {
             return reverse(acc)
@@ -1664,7 +1664,7 @@ func xaAirOptLoopLinT1(_ ts: Any?, _ k: Int64, _ a: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Term list `ts` plus every term of `us` scaled by `k`.
-func xaAirOptLoopLinTs(_ ts: Any?, _ us: Any?, _ k: Int64) -> Any? {
+private func xaAirOptLoopLinTs(_ ts: Any?, _ us: Any?, _ k: Int64) -> Any? {
     if us == nil {
         return ts
     } else {
@@ -1673,7 +1673,7 @@ func xaAirOptLoopLinTs(_ ts: Any?, _ us: Any?, _ k: Int64) -> Any? {
 }
 
 /// Linear form l1 + k*l2 (|k| at most 2^20), or nil when either is nil or both scale the base by different strides.
-func xaAirOptLoopLinAdd(_ l1: Any?, _ l2: Any?, _ k: Int64) -> Any? {
+private func xaAirOptLoopLinAdd(_ l1: Any?, _ l2: Any?, _ k: Int64) -> Any? {
     if (l1 == nil ||
         l2 == nil ||
         (!(nth(0, l1) == 0) && !(nth(0, l2) == 0) && !(nth(1, l1) == nth(1, l2)))) {
@@ -1689,7 +1689,7 @@ func xaAirOptLoopLinAdd(_ l1: Any?, _ l2: Any?, _ k: Int64) -> Any? {
 }
 
 /// Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand, else nil.
-func xaAirOptLoopLinStr(_ l: Any?, _ y: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopLinStr(_ l: Any?, _ y: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     if (pairp(l) &&
         !(nth(0, l) == 0) &&
         (nth(1, l)) == nil &&
@@ -1705,7 +1705,7 @@ func xaAirOptLoopLinStr(_ l: Any?, _ y: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 /// Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
 /// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
 /// disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
-func xaAirOptLoopLin(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLoopLin(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ d: Int64) -> Any? {
     let op = xaAirOptLoopDefOp(a, fx)
     let args = xaAirOptLoopDefArgs(a, fx)
     let x = nth(0, args)
@@ -1750,7 +1750,7 @@ func xaAirOptLoopLin(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _
 }
 
 /// Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper.
-func xaAirOptLoopLin1(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLoopLin1(_ a: Any?, _ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ d: Int64) -> Any? {
     return xaAirOptLoopLin(a, b, lp, iv, fx, d + 1)
 }
 
@@ -1787,7 +1787,7 @@ func xaAirOptLoopIdx(_ i: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
 /// Bounds check `(bid cname n-opnd spec)` of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I an
 /// index of spec xa-air-opt-loop-idx (not a negative constant, which always wraps from the end) and N an invariant
 /// length operand; else nil.
-func xaAirOptLoopCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
     let term = xaAirBlkTerm(fx[0][Int(b)])
     let args = (term == nil ? nil : xaAirTermArgs(term))
     let c = ({
@@ -1833,7 +1833,7 @@ func xaAirOptLoopCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
 /// Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
 /// below its limit there), at most 128. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
 /// they never pollute the fast-path dispatch conjunction.
-func xaAirOptLoopChecks(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopChecks(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ acc: Any?) -> Any? {
     if (bids == nil || xaListLen(acc) >= 128) {
         return reverse(acc)
     } else if (bids.0 == lp[0] ||
@@ -1870,7 +1870,7 @@ func xaAirOptLoopOvf(_ op: Any?, _ a: Any?, _ b: Any?, _ st: Any?, _ fx: Any?) -
 }
 
 /// Adds one term holding when no overflow flag of the state's `bad` list is set: returns the state (nil stays nil).
-func xaAirOptLoopNobad(_ st: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopNobad(_ st: Any?, _ fx: Any?) -> Any? {
     if (st == nil || st[1] == nil) {
         return st
     } else {
@@ -1883,7 +1883,7 @@ func xaAirOptLoopNobad(_ st: Any?, _ fx: Any?) -> Any? {
 /// Effective exclusive IV limit L': L, else L - k (+ 1 when inclusive), wrapping for the short-trip test; with `ck` it
 /// and L + c are redone overflow-checked, so `X + k` never wraps below L' + c. A constant L' is folded only inside the
 /// fixnum range the compiler computes in. Returns (limit . state), or nil for a BigInt L or an out-of-range constant.
-func xaAirOptLoopLeff(_ iv: Any?, _ l: Any?, _ st: Any?, _ fx: Any?, _ ck: Any?) -> Any? {
+private func xaAirOptLoopLeff(_ iv: Any?, _ l: Any?, _ st: Any?, _ fx: Any?, _ ck: Any?) -> Any? {
     let k = iv[14]
     let incl = iv[13]
     let lv = xaAirOptLoopImm(l)
@@ -1909,7 +1909,7 @@ func xaAirOptLoopLeff(_ iv: Any?, _ l: Any?, _ st: Any?, _ fx: Any?, _ ck: Any?)
 }
 
 /// `(op a b)` into the dispatch state: overflow-checked (xa-air-opt-loop-ovf) when `ck`, else wrapping.
-func xaAirOptLoopOp2(_ ck: Any?, _ op: Any?, _ a: Any?, _ b: Any?, _ st: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopOp2(_ ck: Any?, _ op: Any?, _ a: Any?, _ b: Any?, _ st: Any?, _ fx: Any?) -> Any? {
     if ck != nil {
         return xaAirOptLoopOvf(op + ".ovf", a, b, st, fx)
     } else {
@@ -1932,7 +1932,7 @@ func xaAirOptLoopMatTs(_ ts: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any
 }
 
 /// Group list `gs` of (key cmin cmax) with the constant `c` joined to the group of `key` (a new one when absent).
-func xaAirOptLoopGput(_ gs: Any?, _ key: Any?, _ c: Int64, _ acc: Any?) -> Any? {
+private func xaAirOptLoopGput(_ gs: Any?, _ key: Any?, _ c: Int64, _ acc: Any?) -> Any? {
     if gs == nil {
         return reverse(([key, c, c], acc))
     } else if gs.0.0 == key {
@@ -1948,7 +1948,7 @@ func xaAirOptLoopGput(_ gs: Any?, _ key: Any?, _ c: Int64, _ acc: Any?) -> Any? 
 
 /// Dispatch groups (key cmin cmax) of the checks `cks`: checks of one length N whose indices differ only in c share
 /// the key (N base sar s S terms) of materialized operands. Returns (groups . ms), or nil.
-func xaAirOptLoopGroups(_ cks: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopGroups(_ cks: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
     if cks == nil {
         return (acc, ms)
     } else {
@@ -2022,7 +2022,7 @@ func xaAirOptLoopGend(_ w: Any?, _ s: Int64, _ tt: Any?, _ c: Int64, _ sar: Any?
 /// Dispatch terms of group `g` over the IV endpoints `ep` #(b0 xhi ulo uhi): S >= 0 for a stride S, lo = s*Wlo + T +
 /// cmin >= 0 and hi = s*Whi + T + cmax < N (W the endpoints times S, swapped for s < 0; shifted right by 3 under sar),
 /// exactly the conjunction of its checks. Returns the state, or nil for a negative constant endpoint.
-func xaAirOptLoopGcond(_ g: Any?, _ ep: Any?, _ st: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopGcond(_ g: Any?, _ ep: Any?, _ st: Any?, _ fx: Any?) -> Any? {
     let key = nth(0, g)
     let s = nth(3, key)
     let sv = nth(4, key)
@@ -2053,7 +2053,7 @@ func xaAirOptLoopGcond(_ g: Any?, _ ep: Any?, _ st: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Dispatch terms of every group: returns the state or nil.
-func xaAirOptLoopGconds(_ gs: Any?, _ ep: Any?, _ st: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopGconds(_ gs: Any?, _ ep: Any?, _ st: Any?, _ fx: Any?) -> Any? {
     if (gs == nil || st == nil) {
         return st
     } else {
@@ -2108,7 +2108,7 @@ private func xaAirOptLoopSemitUrem(_ st: Any?, _ rd: Any?, _ c: Int64, _ fx: Any
     return xaAirOptLoopSemit(qd.1, "lv_rm", "i64", "l.sub", [rd, qd.0], fx)
 }
 
-func xaAirOptLoopBceCondEx(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ dk: Any?, _ trapOk: Any?) -> Any? {
+private func xaAirOptLoopBceCondEx(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ dk: Any?, _ trapOk: Any?) -> Any? {
     let am = dk[2]
     let pval = iv[2]
     let c = iv[5]
@@ -2257,7 +2257,7 @@ func xaAirOptLoopDset(_ ds: Any?, _ m: Any?) -> Any? {
 }
 
 /// Adds to `acc` (a set) the names of `defs` read by the operands, edge arguments or `len-of` facts in `ops`.
-func xaAirOptLoopUsesOps(_ ops: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopUsesOps(_ ops: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else {
@@ -2277,7 +2277,7 @@ func xaAirOptLoopUsesOps(_ ops: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Adds the uses of `defs` by insts[i..n) to a set.
-func xaAirOptLoopUsesInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ defs: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopUsesInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ defs: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -2325,7 +2325,7 @@ func xaAirOptLoopOutUses(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ body: Any?, 
 }
 
 /// Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
-func xaAirOptLoopUsesParams(_ ps: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopUsesParams(_ ps: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -2339,7 +2339,7 @@ func xaAirOptLoopUsesParams(_ ps: Any?, _ defs: Any?, _ acc: Any?) -> Any? {
 
 /// Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
 /// values' types and their facts minus `len-of`.
-func xaAirOptLoopExitParams(_ us: Any?, _ fx: Any?, _ taken: Any?, _ ps: Any?, _ subst: Any?) -> Any? {
+private func xaAirOptLoopExitParams(_ us: Any?, _ fx: Any?, _ taken: Any?, _ ps: Any?, _ subst: Any?) -> Any? {
     if us == nil {
         return [reverse(ps), subst, taken]
     } else {
@@ -2357,7 +2357,7 @@ func xaAirOptLoopExitParams(_ us: Any?, _ fx: Any?, _ taken: Any?, _ ps: Any?, _
 }
 
 /// Rewrites every block outside the loop body through `subst`, into the replacement map.
-func xaAirOptLoopSubstOut(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ body: Any?, _ subst: Any?, _ rm: Any?) -> Any? {
+private func xaAirOptLoopSubstOut(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ body: Any?, _ subst: Any?, _ rm: Any?) -> Any? {
     if b >= nb {
         return rm
     } else {
@@ -2377,7 +2377,7 @@ func xaAirOptLoopSubstOut(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ body: Any?,
 /// Exit SSA repair for versioning region `rg` = (set . ids): loop values used outside it become new parameters of
 /// dedicated exit blocks entered only from `rg` (single guard-only exit fast path, or disjoint multi-exit LCSSA).
 /// Returns (replacements . taken), or 'no when exits share outside blocks or have outside predecessors.
-func xaAirOptLoopLcssa(_ lp: Any?, _ iv: Any?, _ fx: Any?, _ rg: Any?, _ taken: Any?, _ multiOk: Any?) -> Any? {
+private func xaAirOptLoopLcssa(_ lp: Any?, _ iv: Any?, _ fx: Any?, _ rg: Any?, _ taken: Any?, _ multiOk: Any?) -> Any? {
     let blocks = fx[0]
     let h = iv[12]
     let defs = xaAirOptLoopDefs(rg.1, blocks, [:])
@@ -2593,7 +2593,7 @@ private func xaAirOptLoopLcssaMulti(_ lp: Any?, _ fx: Any?, _ rg: Any?, _ defs: 
 
 /// True when every successor of the region blocks `bids` but the guard block `g` lies in the region `set` or is a
 /// terminal block reading no region value `defs` (a shared trap, which both copies may then enter).
-func xaAirOptLoopShutP(_ bids: Any?, _ g: Int64, _ set: Any?, _ blocks: Any?, _ blkidx: Any?, _ defs: Any?) -> Any? {
+private func xaAirOptLoopShutP(_ bids: Any?, _ g: Int64, _ set: Any?, _ blocks: Any?, _ blkidx: Any?, _ defs: Any?) -> Any? {
     if bids == nil {
         return true
     } else if (bids.0 == g ||
@@ -2605,7 +2605,7 @@ func xaAirOptLoopShutP(_ bids: Any?, _ g: Int64, _ set: Any?, _ blocks: Any?, _ 
 }
 
 /// Successor test of xa-air-opt-loop-shut-p over the block references `refs`.
-func xaAirOptLoopShutRefsP(_ refs: Any?, _ set: Any?, _ blocks: Any?, _ blkidx: Any?, _ defs: Any?) -> Any? {
+private func xaAirOptLoopShutRefsP(_ refs: Any?, _ set: Any?, _ blocks: Any?, _ blkidx: Any?, _ defs: Any?) -> Any? {
     let s = (refs == nil ? nil : blkidx[nth(1, refs.0)])
     if refs == nil {
         return true
@@ -2620,7 +2620,7 @@ func xaAirOptLoopShutRefsP(_ refs: Any?, _ set: Any?, _ blocks: Any?, _ blkidx: 
 }
 
 /// Variable operands of a name list.
-func xaAirOptLoopNameVars(_ ns: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopNameVars(_ ns: Any?, _ acc: Any?) -> Any? {
     if ns == nil {
         return reverse(acc)
     } else {
@@ -2629,7 +2629,7 @@ func xaAirOptLoopNameVars(_ ns: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when every name is defined in a body block of loop `lp` that dominates block `g`.
-func xaAirOptLoopAllInP(_ ns: Any?, _ g: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopAllInP(_ ns: Any?, _ g: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let d = (ns == nil ? nil : xaAirOptLoopDblk(ns.0, fx))
     if ns == nil {
         return true
@@ -2693,13 +2693,13 @@ func xaAirOptLoopCkBids(_ cks: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Loop BCE versioning of one canonical loop with at least one bounds check.
-func xaAirOptLoopBce(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
+private func xaAirOptLoopBce(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
     return xaAirOptLoopBceN(fn, fx, lp, iv, 1)
 }
 
 /// Loop BCE/FFI/writable versioning of one canonical loop with at least `mn` bounds/FFI/writable guards, or (when
 /// `mn == 1`) any hoistable writable-setter plan (`wf`) even after `(len-is N)` folded away all bounds checks.
-func xaAirOptLoopBceN(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ mn: Int64) -> Any? {
+private func xaAirOptLoopBceN(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ mn: Int64) -> Any? {
     let cks = xaAirOptLoopChecks(lp[2], lp, iv, fx, nil)
     let fcks = xaAirOptLoopFfiChecks(lp[2], lp, iv, fx, nil)
     let nck = xaListLen(cks) + xaListLen(fcks)
@@ -2738,7 +2738,7 @@ func xaAirOptLoopRegion(_ lp: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
-func xaAirOptLoopDomtree(_ rpo: Any?, _ h: Any?, _ fx: Any?, _ set: Any?, _ rev: Any?, _ ni: Int64) -> Any? {
+private func xaAirOptLoopDomtree(_ rpo: Any?, _ h: Any?, _ fx: Any?, _ set: Any?, _ rev: Any?, _ ni: Int64) -> Any? {
     if (xaListLen(rev) > 40 || ni > 400) {
         return nil
     } else if rpo == nil {
@@ -2758,7 +2758,7 @@ func xaAirOptLoopDomtree(_ rpo: Any?, _ h: Any?, _ fx: Any?, _ set: Any?, _ rev:
 }
 
 /// Tail-recursive scan of xa-air-opt-loop-region over the body ids.
-func xaAirOptLoopSinks(_ bids: Any?, _ lp: Any?, _ fx: Any?, _ set: Any?, _ rev: Any?, _ nrev: Int64) -> Any? {
+private func xaAirOptLoopSinks(_ bids: Any?, _ lp: Any?, _ fx: Any?, _ set: Any?, _ rev: Any?, _ nrev: Int64) -> Any? {
     if bids == nil {
         return (set, reverse(rev))
     } else {
@@ -2769,7 +2769,7 @@ func xaAirOptLoopSinks(_ bids: Any?, _ lp: Any?, _ fx: Any?, _ set: Any?, _ rev:
 
 /// Adds the terminal targets among `refs` whose predecessors all lie in the body to the region: returns `(set rev nrev)`.
 /// A sink also reached from outside the body would stay reachable from the clone through that path.
-func xaAirOptLoopSinksRefs(_ refs: Any?, _ lp: Any?, _ fx: Any?, _ set: Any?, _ rev: Any?, _ nrev: Int64) -> Any? {
+private func xaAirOptLoopSinksRefs(_ refs: Any?, _ lp: Any?, _ fx: Any?, _ set: Any?, _ rev: Any?, _ nrev: Int64) -> Any? {
     if refs == nil {
         return [set, rev, nrev]
     } else {
@@ -3156,7 +3156,7 @@ func xaAirOptLoopBceApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ cks:
 
 /// True when `rtn` names a packed setter routine (`rt_fbip_*_vec_set`, `rt_b_*_vec_set` of the five packed kinds): it
 /// stores in place and returns its vector, returns a copy of the same length, or raises.
-func xaAirOptLoopSetRtP(_ rtn: Any?) -> Any? {
+private func xaAirOptLoopSetRtP(_ rtn: Any?) -> Any? {
     return (stringp(rtn) &&
         (rtn == "rt_fbip_i64_vec_set" ||
             rtn == "rt_fbip_f64_vec_set" ||
@@ -3192,7 +3192,7 @@ func xaAirOptLoopInArgs(_ j: Int64, _ preds: Any?, _ blocks: Any?, _ bname: Any?
 }
 
 /// Operands whose length the value `vn` of loop `lp` has (see xa-air-opt-loop-leneq-p), or 'no.
-func xaAirOptLoopLeneqSrcs(_ vn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopLeneqSrcs(_ vn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     let site = xaAirOptLicmSite(vn, fx[2], fx[0])
     let b = (pairp(site) ? nth(0, site) : nil)
     let ins = (pairp(site) ? nth(1, site) : nil)
@@ -3225,7 +3225,7 @@ func xaAirOptLoopLeneqSrcs(_ vn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 /// True when every operand of the worklist `ws` has the length of header parameter `pn` on every path of one
 /// iteration: `pn` itself, or a value all of whose sources (xa-air-opt-loop-leneq-srcs) do. `seen` skips values already
 /// expanded; at most 256 values are examined.
-func xaAirOptLoopLeneqP(_ ws: Any?, _ pn: Any?, _ lp: Any?, _ fx: Any?, _ seen: Any?, _ n: Int64) -> Any? {
+private func xaAirOptLoopLeneqP(_ ws: Any?, _ pn: Any?, _ lp: Any?, _ fx: Any?, _ seen: Any?, _ n: Int64) -> Any? {
     if ws == nil {
         return true
     } else if (n > 256 || !(xaAirOptLicmVarP(ws.0) != nil)) {
@@ -3263,7 +3263,7 @@ func xaAirOptLoopLenstableP(_ pn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 /// the word then materializes from P's entry. V is P or length-equal to it (xa-air-opt-loop-leneq-p), as a setter
 /// chain's later updates are; every such value is a vector of P's packed kind (a setter returns its vector or a copy
 /// of it, or raises), so offset 3 is its length word even when V itself carries no kind fact.
-func xaAirOptLoopStableLenHp(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?) -> Any? {
+private func xaAirOptLoopStableLenHp(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?) -> Any? {
     if (op == "l.load" &&
         xaListLen(args) == 3 &&
         pairp(nth(0, args)) &&
@@ -3278,7 +3278,7 @@ func xaAirOptLoopStableLenHp(_ op: Any?, _ args: Any?, _ lp: Any?, _ fx: Any?, _
 }
 
 /// First header parameter of `ps` that `am` covers, that is length-stable, and that operand `v` is length-equal to.
-func xaAirOptLoopLenHp(_ ps: Any?, _ v: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?) -> Any? {
+private func xaAirOptLoopLenHp(_ ps: Any?, _ v: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?) -> Any? {
     if ps == nil {
         return nil
     } else if ({
@@ -3294,7 +3294,7 @@ func xaAirOptLoopLenHp(_ ps: Any?, _ v: Any?, _ lp: Any?, _ fx: Any?, _ am: Any?
 }
 
 /// Forcing map `m` with the check block H and the probe block W of every site forced to their pass arm (1).
-func xaAirOptLoopFmapSites(_ sites: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLoopFmapSites(_ sites: Any?, _ m: Any?) -> Any? {
     if sites == nil {
         return m
     } else {
@@ -3306,7 +3306,7 @@ func xaAirOptLoopFmapSites(_ sites: Any?, _ m: Any?) -> Any? {
 }
 
 /// Block ids of the block references `refs` pushed onto the worklist `wl`.
-func xaAirOptLoopRefIds(_ refs: Any?, _ blkidx: Any?, _ wl: Any?) -> Any? {
+private func xaAirOptLoopRefIds(_ refs: Any?, _ blkidx: Any?, _ wl: Any?) -> Any? {
     if refs == nil {
         return wl
     } else {
@@ -3316,7 +3316,7 @@ func xaAirOptLoopRefIds(_ refs: Any?, _ blkidx: Any?, _ wl: Any?) -> Any? {
 
 /// Blocks of the body set `body` reachable from the worklist `wl` when each block of the forcing map `fm` follows only
 /// the forced arm of its `br`: a set.
-func xaAirOptLoopReach(_ wl: Any?, _ fm: Any?, _ blocks: Any?, _ blkidx: Any?, _ body: Any?, _ seen: Any?) -> Any? {
+private func xaAirOptLoopReach(_ wl: Any?, _ fm: Any?, _ blocks: Any?, _ blkidx: Any?, _ body: Any?, _ seen: Any?) -> Any? {
     if wl == nil {
         return seen
     } else if (!numberp(wl.0) || (seen.index(forKey: wl.0) != nil) || !(body.index(forKey: wl.0) != nil)) {
@@ -3347,7 +3347,7 @@ func xaAirOptLoopReach(_ wl: Any?, _ fm: Any?, _ blocks: Any?, _ blkidx: Any?, _
 }
 
 /// True when every instruction of insts[i..n) keeps a pwf proof (xa-air-pwf-safe-inst-p).
-func xaAirOptLoopSafeInstsP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any? {
+private func xaAirOptLoopSafeInstsP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any? {
     if i >= n {
         return true
     } else if xaAirPwfSafeInstP(insts[Int(i)]) != nil {
@@ -3358,7 +3358,7 @@ func xaAirOptLoopSafeInstsP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any? {
 }
 
 /// True when every instruction of the blocks `ids` keeps a pwf proof.
-func xaAirOptLoopSafeBlksP(_ ids: Any?, _ blocks: Any?) -> Any? {
+private func xaAirOptLoopSafeBlksP(_ ids: Any?, _ blocks: Any?) -> Any? {
     if ids == nil {
         return true
     } else if ({
@@ -3446,14 +3446,14 @@ private func xaAirOptLoopIdentWl(_ ws: Any?, _ lp: Any?, _ fx: Any?, _ rs: Any?,
 }
 
 /// Header parameter that the value `v` is on every path reachable under the forcing (the set `rs`), or nil.
-func xaAirOptLoopIdent(_ v: Any?, _ lp: Any?, _ fx: Any?, _ rs: Any?, _ n: Int64) -> Any? {
+private func xaAirOptLoopIdent(_ v: Any?, _ lp: Any?, _ fx: Any?, _ rs: Any?, _ n: Int64) -> Any? {
     _ = n
     return xaAirOptLoopIdentWl([["var", v]], lp, fx, rs, [:], nil, 0)
 }
 
 /// Distinct container header parameters of `sites` (xa-air-opt-loop-ident under the reachable set `rs`) consed onto
 /// `acc`, or 'no when some container is not one or its latch argument is not that very parameter.
-func xaAirOptLoopWfHps(_ sites: Any?, _ lp: Any?, _ fx: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopWfHps(_ sites: Any?, _ lp: Any?, _ fx: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
     if sites == nil {
         return acc
     } else {
@@ -3494,7 +3494,7 @@ func xaAirOptLoopWfSites(_ bids: Any?, _ blocks: Any?, _ preds: Any?, _ defs: An
 
 /// Map from each site's check block H to the length of its trailing single-use sandbox test (xa-air-pwf-sb-tail),
 /// which the forced clone drops.
-func xaAirOptLoopHdrop(_ sites: Any?, _ blocks: Any?, _ uses: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLoopHdrop(_ sites: Any?, _ blocks: Any?, _ uses: Any?, _ m: Any?) -> Any? {
     if sites == nil {
         return m
     } else {
@@ -3619,7 +3619,7 @@ private func xaAirOptLoopWrCondsRec(_ hps: Any?, _ am: Any?, _ ms: Any?, _ rterm
 }
 
 /// Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
-func xaAirOptLoopWrConds(_ hps: Any?, _ am: Any?, _ ms: Any?, _ terms: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopWrConds(_ hps: Any?, _ am: Any?, _ ms: Any?, _ terms: Any?, _ fx: Any?) -> Any? {
     let r = xaAirOptLoopWrCondsRec(hps, am, ms, nil, nil, fx)
     return (xaAppendFast(terms, reverse(r.0)), r.1)
 }
@@ -3711,7 +3711,7 @@ func xaAirOptLoopAttrAnyP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ key: Any?) 
 
 /// The blocks `b..nb-1` with every `lv-wdisp` dispatch `br c F S` replaced by an unmarked `jump S` that keeps its
 /// parameters and instructions, as a list: LICM or GVN may have placed values there that the original loop uses.
-func xaAirOptLoopUnforceBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ acc: Any?) -> Any? {
+private func xaAirOptLoopUnforceBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ acc: Any?) -> Any? {
     if b >= nb {
         return reverse(acc)
     } else {
@@ -3744,7 +3744,7 @@ func xaAirOptLoopUnforceBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ acc: Any
 }
 
 /// Names of the `lv-wdisp` blocks of `b..nb-1` as a set.
-func xaAirOptLoopWdispNames(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ m: Any?) -> Any? {
+private func xaAirOptLoopWdispNames(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ m: Any?) -> Any? {
     if b >= nb {
         return m
     } else if (xaAirOptLicmTagP(xaAirBlkAttrs(blocks[Int(b)]), "lv-wdisp")) != nil {
@@ -3761,7 +3761,7 @@ func xaAirOptLoopWdispNames(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ m: Any?) 
 
 /// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
 /// ownership probe or a CPU-feature query), so it can go once nothing uses that result.
-func xaAirOptLoopDeadOpP(_ ins: Any?) -> Any? {
+private func xaAirOptLoopDeadOpP(_ ins: Any?) -> Any? {
     let op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     let k = xaAirOptLicmOpClass(op)
     return (k == "pure" ||
@@ -3782,7 +3782,7 @@ func xaAirOptLoopDeadOpP(_ ins: Any?) -> Any? {
 }
 
 /// Use counts `uses` with one use of every variable operand of `args` taken back.
-func xaAirOptLoopUnuse(_ args: Any?, _ uses: Any?) -> Any? {
+private func xaAirOptLoopUnuse(_ args: Any?, _ uses: Any?) -> Any? {
     if args == nil {
         return uses
     } else if xaAirOptLicmVarP(args.0) != nil {
@@ -3799,7 +3799,7 @@ func xaAirOptLoopUnuse(_ args: Any?, _ uses: Any?) -> Any? {
 /// Instructions insts[0..i] of a revoked dispatch, scanned last to first, minus those whose single result has no use
 /// left and whose op only computes it (xa-air-opt-loop-dead-op-p): the dispatch tests die with its branch, a value
 /// the loop uses stays. Returns (kept instructions in order . uses).
-func xaAirOptLoopDceInsts(_ insts: Any?, _ i: Int64, _ uses: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopDceInsts(_ insts: Any?, _ i: Int64, _ uses: Any?, _ acc: Any?) -> Any? {
     if i < 0 {
         return (acc, uses)
     } else {
@@ -3866,7 +3866,7 @@ func xaAirOptLoopUnforceFn(_ fn: Any?) -> Any? {
 }
 
 /// Strength-reduction spec of `ins` for `mode` ('mul or 'shl), or nil: ('b K) for X*K / X<<s, ('s K) for (l.sar X 3)*K.
-func xaAirOptLoopSrSpec(_ ins: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ mode: Any?) -> Any? {
+private func xaAirOptLoopSrSpec(_ ins: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ mode: Any?) -> Any? {
     let op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let ds = xaAirInstDsts(ins)
@@ -3892,7 +3892,7 @@ func xaAirOptLoopSrSpec(_ ins: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ mode:
 }
 
 /// Multiplier spec of `x * k` (see xa-air-opt-loop-sr-spec), or nil.
-func xaAirOptLoopSrMul(_ x: Any?, _ k: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopSrMul(_ x: Any?, _ k: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
     let pn = iv[1]
     let pval = iv[2]
     let kc = xaAirOptLoopImm(k)
@@ -3929,7 +3929,7 @@ func xaAirOptLoopFixParamP(_ pn: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Fused scan of strength-reduction candidates (dst-name spec) over non-cold-dominated blocks of `bids`, up to `lim`.
-func xaAirOptLoopSrCands(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ lim: Int64, _ mode: Any?, _ i: Int64, _ insts: Any?, _ ni: Int64, _ acc: Any?) -> Any? {
+private func xaAirOptLoopSrCands(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ lim: Int64, _ mode: Any?, _ i: Int64, _ insts: Any?, _ ni: Int64, _ acc: Any?) -> Any? {
     if lim <= xaListLen(acc) {
         return acc
     } else if i < ni {
@@ -3962,7 +3962,7 @@ func xaAirOptLoopSrCands(_ bids: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ lim
 }
 
 /// Emits entry value Q0 and step S of one candidate at the dispatch block: returns ((q0 s) . state).
-func xaAirOptLoopSrInit(_ cand: Any?, _ b0: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?) -> Any? {
+private func xaAirOptLoopSrInit(_ cand: Any?, _ b0: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?) -> Any? {
     let sp = nth(1, cand)
     let k = nth(1, sp)
     let c = iv[5]
@@ -3975,7 +3975,7 @@ func xaAirOptLoopSrInit(_ cand: Any?, _ b0: Any?, _ lp: Any?, _ iv: Any?, _ fx: 
 }
 
 /// Emits Q0 and S for every candidate: returns (((q0 s) ...) . state).
-func xaAirOptLoopSrInits(_ cands: Any?, _ b0: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopSrInits(_ cands: Any?, _ b0: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ am: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
     if cands == nil {
         return (reverse(acc), ms)
     } else {
@@ -4005,7 +4005,7 @@ func xaAirOptLoopSrNames(_ cands: Any?, _ qs: Any?, _ fx: Any?, _ taken: Any?, _
 }
 
 /// Removes instructions whose single destination is in `dead` from insts[i..n).
-func xaAirOptLoopDrop(_ insts: Any?, _ i: Int64, _ n: Int64, _ dead: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopDrop(_ insts: Any?, _ i: Int64, _ n: Int64, _ dead: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return reverse(acc)
     } else {
@@ -4055,7 +4055,7 @@ func xaAirOptLoopLsr(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
 }
 
 /// Rewriting half of xa-air-opt-loop-lsr: adds Q header params and latch increments, drops candidates, substitutes uses.
-func xaAirOptLoopLsrApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ cands: Any?, _ dk: Any?, _ ir: Any?) -> Any? {
+private func xaAirOptLoopLsrApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ cands: Any?, _ dk: Any?, _ ir: Any?) -> Any? {
     let blocks = fx[0]
     let h = lp[0]
     let la = lp[3]
@@ -4092,7 +4092,7 @@ func xaAirOptLoopLsrApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ cands: Any?, _ d
 }
 
 /// Entry values Q0 of the candidate inits.
-func xaAirOptLoopQ0s(_ inits: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopQ0s(_ inits: Any?, _ acc: Any?) -> Any? {
     if inits == nil {
         return reverse(acc)
     } else {
@@ -4101,7 +4101,7 @@ func xaAirOptLoopQ0s(_ inits: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Set of candidate destination names.
-func xaAirOptLoopCandSet(_ cands: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLoopCandSet(_ cands: Any?, _ m: Any?) -> Any? {
     if cands == nil {
         return m
     } else {
@@ -4110,7 +4110,7 @@ func xaAirOptLoopCandSet(_ cands: Any?, _ m: Any?) -> Any? {
 }
 
 /// Drops the candidate instructions from every loop block into the replacement map (keeping prior replacements).
-func xaAirOptLoopDropBlks(_ bids: Any?, _ blocks: Any?, _ dead: Any?, _ rm: Any?) -> Any? {
+private func xaAirOptLoopDropBlks(_ bids: Any?, _ blocks: Any?, _ dead: Any?, _ rm: Any?) -> Any? {
     if bids == nil {
         return rm
     } else {
@@ -4141,7 +4141,7 @@ func xaAirOptLoopNoColdP(_ bids: Any?, _ blocks: Any?) -> Any? {
 }
 
 /// Unroll factor of a canonical loop with induction record `iv`: 4, 2, or 0 when the loop is not a tiny pure loop.
-func xaAirOptLoopFactor(_ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFactor(_ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
     let blocks = fx[0]
     let bids = lp[2]
     let n = xaAirOptLoopNinsts(bids, blocks, 0)
@@ -4155,7 +4155,7 @@ func xaAirOptLoopFactor(_ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
-func xaAirOptLoopCopies(_ blks: Any?, _ fx: Any?, _ f: Int64, _ taken: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopCopies(_ blks: Any?, _ fx: Any?, _ f: Int64, _ taken: Any?, _ acc: Any?) -> Any? {
     if f <= 0 {
         return (reverse(acc), taken)
     } else {
@@ -4166,7 +4166,7 @@ func xaAirOptLoopCopies(_ blks: Any?, _ fx: Any?, _ f: Int64, _ taken: Any?, _ a
 
 /// Rewrites copy j of the unrolled body: its header ends in `br (l.lt X_j Lm) T_j H` for j = 0 and in a jump to T_j
 /// otherwise, and its latch edge enters the header of the next copy (copy 0 after the last).
-func xaAirOptLoopUnrollCopy(_ cl: Any?, _ nextHn: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ lm: Any?, _ cu: Any?) -> Any? {
+private func xaAirOptLoopUnrollCopy(_ cl: Any?, _ nextHn: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ lm: Any?, _ cu: Any?) -> Any? {
     let bmap = cl[1]
     let vmap = cl[2]
     let hn = bmap[lp[5]]
@@ -4212,7 +4212,7 @@ func xaAirOptLoopNoLh(_ attrs: Any?, _ acc: Any?) -> Any? {
 /// Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
 /// once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
 /// without the mark leaves `blks` unchanged.
-func xaAirOptLoopMoveTick(_ blks: Any?, _ hn: Any?, _ tn: Any?) -> Any? {
+private func xaAirOptLoopMoveTick(_ blks: Any?, _ hn: Any?, _ tn: Any?) -> Any? {
     let hb = xaAirOptLoopFindNamed(blks, hn)
     let tb = xaAirOptLoopFindNamed(blks, tn)
     if !((xaAirOptLicmTagP(xaAirBlkAttrs(hb), "loop-header")) != nil) {
@@ -4239,7 +4239,7 @@ func xaAirOptLoopMoveTick(_ blks: Any?, _ hn: Any?, _ tn: Any?) -> Any? {
 }
 
 /// Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.
-func xaAirOptLoopUnrollHead(_ hb: Any?, _ tref: Any?, _ lp: Any?, _ iv: Any?, _ vmap: Any?, _ lm: Any?, _ cu: Any?) -> Any? {
+private func xaAirOptLoopUnrollHead(_ hb: Any?, _ tref: Any?, _ lp: Any?, _ iv: Any?, _ vmap: Any?, _ lm: Any?, _ cu: Any?) -> Any? {
     let x = iv[3]
     let x0 = ((vmap.index(forKey: nth(1, x)) != nil) ? vmap[nth(1, x)] : x)
     let ci = xaAirMkInst([[cu, "b1"]], "l.lt", [x0, lm], nil, nil, nil)
@@ -4258,7 +4258,7 @@ func xaAirOptLoopUnrollHead(_ hb: Any?, _ tref: Any?, _ lp: Any?, _ iv: Any?, _ 
 
 /// Rewrites every copy (j = 0..f-1, `hs` the headers from copy j on, `h0` the header of copy 0) and concatenates
 /// their blocks.
-func xaAirOptLoopUnrollAll(_ cls: Any?, _ hs: Any?, _ h0: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ lm: Any?, _ cu: Any?, _ j: Int64, _ acc: Any?) -> Any? {
+private func xaAirOptLoopUnrollAll(_ cls: Any?, _ hs: Any?, _ h0: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ lm: Any?, _ cu: Any?, _ j: Int64, _ acc: Any?) -> Any? {
     if cls == nil {
         return acc
     } else {
@@ -4279,7 +4279,7 @@ func xaAirOptLoopUnrollAll(_ cls: Any?, _ hs: Any?, _ h0: Any?, _ lp: Any?, _ iv
 }
 
 /// Copy header names of the clone list.
-func xaAirOptLoopCopyHns(_ cls: Any?, _ hn: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopCopyHns(_ cls: Any?, _ hn: Any?, _ acc: Any?) -> Any? {
     if cls == nil {
         return reverse(acc)
     } else {
@@ -4288,7 +4288,7 @@ func xaAirOptLoopCopyHns(_ cls: Any?, _ hn: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Unrolling of one tiny canonical loop: returns (new-fn . header-names) or nil.
-func xaAirOptLoopUnroll(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
+private func xaAirOptLoopUnroll(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
     let f = xaAirOptLoopFactor(lp, iv, fx)
     let k = (f - 1) * iv[5]
     if (f == 0 || k >= 1048576) {
@@ -4307,7 +4307,7 @@ func xaAirOptLoopUnroll(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? 
 }
 
 /// Rewriting half of xa-air-opt-loop-unroll: builds the copies, chains them, and dispatches on the wrap test.
-func xaAirOptLoopUnrollApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ f: Any?, _ dk: Any?, _ lm: Any?, _ ok: Any?) -> Any? {
+private func xaAirOptLoopUnrollApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ f: Any?, _ dk: Any?, _ lm: Any?, _ ok: Any?) -> Any? {
     let blocks = fx[0]
     let ms = ok.1
     let cp = xaAirOptLoopCopies(xaAirOptLoopCurBlks(lp[2], [:], blocks, nil), fx, f, ms[1], nil)
@@ -4322,7 +4322,7 @@ func xaAirOptLoopUnrollApply(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ f
 
 /// True when operand `a` (a variable, edge reference or switch arm, recursively) only reads values that dominate
 /// position `i` of reachable block `b` (block parameters sit at position -1) and every edge matches its target's arity.
-func xaAirOptLoopDomOpsP(_ ops: Any?, _ b: Any?, _ i: Int64, _ fx: Any?) -> Any? {
+private func xaAirOptLoopDomOpsP(_ ops: Any?, _ b: Any?, _ i: Int64, _ fx: Any?) -> Any? {
     if ops == nil {
         return true
     } else {
@@ -4343,7 +4343,7 @@ func xaAirOptLoopDomOpsP(_ ops: Any?, _ b: Any?, _ i: Int64, _ fx: Any?) -> Any?
 }
 
 /// True when block reference `r` names an existing block and passes one argument of the right type per parameter.
-func xaAirOptLoopArityP(_ r: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopArityP(_ r: Any?, _ fx: Any?) -> Any? {
     let t0 = fx[1][nth(1, r)]
     return (numberp(t0) &&
         xaListLen(nth(2, r)) == xaListLen(xaAirBlkParams(fx[0][Int(t0)])) &&
@@ -4351,7 +4351,7 @@ func xaAirOptLoopArityP(_ r: Any?, _ fx: Any?) -> Any? {
 }
 
 /// True when every variable edge argument has its target parameter's type (immediates are not checked).
-func xaAirOptLoopArgTypesP(_ args: Any?, _ ps: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopArgTypesP(_ args: Any?, _ ps: Any?, _ fx: Any?) -> Any? {
     if (args == nil || ps == nil) {
         return true
     } else if (xaAirOptLicmVarP(args.0) != nil &&
@@ -4363,7 +4363,7 @@ func xaAirOptLoopArgTypesP(_ args: Any?, _ ps: Any?, _ fx: Any?) -> Any? {
 }
 
 /// True when the value-table entry `e` of a used value defines it before position `i` of block `b` or in a dominator.
-func xaAirOptLoopDomUseP(_ e: Any?, _ b: Any?, _ i: Int64, _ fx: Any?) -> Any? {
+private func xaAirOptLoopDomUseP(_ e: Any?, _ b: Any?, _ i: Int64, _ fx: Any?) -> Any? {
     return (pairp(e) &&
         numberp(nth(3, e)) &&
         numberp(nth(4, e)) &&
@@ -4371,7 +4371,7 @@ func xaAirOptLoopDomUseP(_ e: Any?, _ b: Any?, _ i: Int64, _ fx: Any?) -> Any? {
 }
 
 /// True when every instruction and the terminator of reachable block `b` read only dominating values.
-func xaAirOptLoopDomInstsP(_ insts: Any?, _ i: Int64, _ n: Int64, _ b: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopDomInstsP(_ insts: Any?, _ i: Int64, _ n: Int64, _ b: Any?, _ fx: Any?) -> Any? {
     if i >= n {
         return true
     } else {
@@ -4381,7 +4381,7 @@ func xaAirOptLoopDomInstsP(_ insts: Any?, _ i: Int64, _ n: Int64, _ b: Any?, _ f
 }
 
 /// SSA safety net over the reachable blocks `rpo` of a rewritten function: every use is dominated by its definition.
-func xaAirOptLoopSsaOkP(_ rpo: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopSsaOkP(_ rpo: Any?, _ fx: Any?) -> Any? {
     if rpo == nil {
         return true
     } else {
@@ -4405,7 +4405,7 @@ func xaAirOptLoopFnOkP(_ fn: Any?) -> Any? {
 }
 
 /// Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil.
-func xaAirOptLoopApply(_ kind: Any?, _ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
+private func xaAirOptLoopApply(_ kind: Any?, _ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
     if kind == "bce" {
         return xaAirOptLoopBce(fn, fx, lp, iv)
     } else if kind == "lsr" {
@@ -4416,7 +4416,7 @@ func xaAirOptLoopApply(_ kind: Any?, _ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: A
 }
 
 /// Marks `kind` done for every header name.
-func xaAirOptLoopMark(_ kind: Any?, _ names: Any?, _ done: Any?) -> Any? {
+private func xaAirOptLoopMark(_ kind: Any?, _ names: Any?, _ done: Any?) -> Any? {
     if names == nil {
         return done
     } else {
@@ -4437,7 +4437,7 @@ func xaAirOptLoopCanonEntry(_ fn: Any?, _ fx: Any?) -> Any? {
 /// Function `fn` with a fresh block O passing its parameters (copies of header h's, facts kept) on to h, entered instead
 /// of h by the predecessors `ps`: the outside ones and all latches but one (that latch alone then closes an inner loop
 /// nested in O's, as LLVM's loop-simplify separates nested loops), or every latch (O then is the only latch).
-func xaAirOptLoopFwd(_ fn: Any?, _ fx: Any?, _ h: Int64, _ ps: Any?) -> Any? {
+private func xaAirOptLoopFwd(_ fn: Any?, _ fx: Any?, _ h: Int64, _ ps: Any?) -> Any? {
     let blocks = fx[0]
     let hb = blocks[Int(h)]
     let on = xaAirOptLoopFreshBlk(xaAirBlkName(hb), "_lo", 0, fx[1], [:])
@@ -4467,7 +4467,7 @@ func xaAirOptLoopFwd(_ fn: Any?, _ fx: Any?, _ h: Int64, _ ps: Any?) -> Any? {
 }
 
 /// Replacement map retargeting, through `bm`, the edges of every block of `ps`.
-func xaAirOptLoopFwdRm(_ ps: Any?, _ blocks: Any?, _ bm: Any?, _ rm: Any?) -> Any? {
+private func xaAirOptLoopFwdRm(_ ps: Any?, _ blocks: Any?, _ bm: Any?, _ rm: Any?) -> Any? {
     if ps == nil {
         return rm
     } else {
@@ -4481,7 +4481,7 @@ func xaAirOptLoopFwdRm(_ ps: Any?, _ blocks: Any?, _ bm: Any?, _ rm: Any?) -> An
 }
 
 /// True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
-func xaAirOptLoopReachesP(_ wl: Any?, _ tgt: Int64, _ s1: Int64, _ s2: Int64, _ fx: Any?, _ seen: Any?) -> Any? {
+private func xaAirOptLoopReachesP(_ wl: Any?, _ tgt: Int64, _ s1: Int64, _ s2: Int64, _ fx: Any?, _ seen: Any?) -> Any? {
     if wl == nil {
         return nil
     } else {
@@ -4509,7 +4509,7 @@ func xaAirOptLoopReachesP(_ wl: Any?, _ tgt: Int64, _ s1: Int64, _ s2: Int64, _ 
 /// (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
 /// inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
 /// `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
-func xaAirOptLoopSepBce(_ cs: Any?, _ fn: Any?, _ fx: Any?, _ h: Int64, _ mn: Int64) -> Any? {
+private func xaAirOptLoopSepBce(_ cs: Any?, _ fn: Any?, _ fx: Any?, _ h: Int64, _ mn: Int64) -> Any? {
     if cs == nil {
         return nil
     } else {
@@ -4532,7 +4532,7 @@ func xaAirOptLoopSepBce(_ cs: Any?, _ fn: Any?, _ fx: Any?, _ h: Int64, _ mn: In
 
 /// Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
 /// merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
-func xaAirOptLoopSepSets(_ ls: Any?, _ fx: Any?, _ h: Int64) -> Any? {
+private func xaAirOptLoopSepSets(_ ls: Any?, _ fx: Any?, _ h: Int64) -> Any? {
     return ((ls, nil), ({
         if pairp(ls.1.1) {
             return nil
@@ -4548,7 +4548,7 @@ func xaAirOptLoopSepSets(_ ls: Any?, _ fx: Any?, _ h: Int64) -> Any? {
 }
 
 /// Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
-func xaAirOptLoopBySize(_ ls: Any?, _ fx: Any?, _ h: Int64, _ acc: Any?) -> Any? {
+private func xaAirOptLoopBySize(_ ls: Any?, _ fx: Any?, _ h: Int64, _ acc: Any?) -> Any? {
     if ls == nil {
         return xaAirOptLoopCkBids(acc, nil)
     } else {
@@ -4562,7 +4562,7 @@ func xaAirOptLoopBySize(_ ls: Any?, _ fx: Any?, _ h: Int64, _ acc: Any?) -> Any?
 }
 
 /// List `ps` of (latch size) with `x` inserted before the first entry of a smaller size.
-func xaAirOptLoopInsDesc(_ x: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLoopInsDesc(_ x: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
     if (ps == nil || nth(1, x) > nth(1, ps.0)) {
         return xaRevPrepend(acc, (x, ps))
     } else {
@@ -4585,7 +4585,7 @@ private func xaAirOptLoopWbceMulti(_ fn: Any?, _ fx: Any?, _ h: Int64, _ ls: Any
 /// Tries `kind` on the headers `hdrs` (inner loops first): returns (fn done real-p), or nil when no header is left.
 /// BCE takes loops of up to 128 blocks and guards down the header's spine, 'mbce multi-latch loops (2 to 4 latches),
 /// 'wbce IV-free writable-only loops; strength reduction takes mode-1 guards, unrolling only mode-0 ones.
-func xaAirOptLoopTry(_ kind: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done: Any?) -> Any? {
+private func xaAirOptLoopTry(_ kind: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done: Any?) -> Any? {
     if hdrs == nil {
         return nil
     } else {
@@ -4663,7 +4663,7 @@ func xaAirOptLoopTry(_ kind: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done:
 
 /// Outcome of xa-air-opt-loop-try for the rewrite `r` (or nil) of loop `key`: (fn done t) when it keeps SSA dominance
 /// (xa-air-opt-loop-fn-ok-p), else the search goes on past the loop.
-func xaAirOptLoopTook(_ kind: Any?, _ r: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done: Any?, _ key: Any?) -> Any? {
+private func xaAirOptLoopTook(_ kind: Any?, _ r: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done: Any?, _ key: Any?) -> Any? {
     if (r == nil || !(xaAirOptLoopFnOkP(r.0) != nil)) {
         return xaAirOptLoopTry(kind, hdrs.1, fn, fx, done.merging([key: true]) { _, new in new })
     } else {
@@ -4674,7 +4674,7 @@ func xaAirOptLoopTook(_ kind: Any?, _ r: Any?, _ hdrs: Any?, _ fn: Any?, _ fx: A
 /// Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
 /// `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
 /// phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
-func xaAirOptLoopFcxC(_ fn: Any?, _ cache: Any?) -> Any? {
+private func xaAirOptLoopFcxC(_ fn: Any?, _ cache: Any?) -> Any? {
     if (pairp(cache) && cache.0 == fn) {
         return cache.1
     } else {
@@ -4771,7 +4771,7 @@ func xaAirOptLoopFn(_ fn: Any?) -> Any? {
 }
 
 /// Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8).
-func xaAirOptLvMmtUnwrapInv(_ op: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvMmtUnwrapInv(_ op: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> Any? {
     if (d >= 8 || !(xaAirOptLicmVarP(op) != nil)) {
         return op
     } else {
@@ -4829,7 +4829,7 @@ func xaAirOptLvMmtSelSameP(_ arg: Any?, _ c: Any?, _ lp: Any?, _ fx: Any?) -> An
 }
 
 /// Whether untagged `i64` operand `u` represents the same value as tagged `val` operand `v`.
-func xaAirOptLvMmtValPairP(_ u: Any?, _ v: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvMmtValPairP(_ u: Any?, _ v: Any?, _ lp: Any?, _ fx: Any?) -> Any? {
     if (xaAirOptLoopDefOp(v, fx) == "l.fix.word" &&
         (xaAirOptLvMmtSelSameP(u, (xaAirOptLoopDefArgs(v, fx)).0, lp, fx)) != nil) {
         return true

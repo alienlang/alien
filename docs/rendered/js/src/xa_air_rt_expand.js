@@ -83,6 +83,7 @@ function xaAirRtSName(x) {
 }
 
 /** Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names. */
+// local
 function xaAirRtSBinding(x, env) {
   const nm = xaAirRtSName(x);
   const entry = xaSbGet(nm, env);
@@ -94,6 +95,7 @@ function xaAirRtSBinding(x, env) {
 }
 
 /** Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals. */
+// local
 function xaAirRtSSlice(x, env) {
   const b = xaAirRtSBinding(x, env);
   if (pairp(b)) {
@@ -104,6 +106,7 @@ function xaAirRtSSlice(x, env) {
 }
 
 /** Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars. */
+// local
 function xaAirRtSMutSlice(x, env) {
   const b = xaAirRtSBinding(x, env);
   if ((pairp(b) && al_truthy(nth(2n, b)))) {
@@ -114,6 +117,7 @@ function xaAirRtSMutSlice(x, env) {
 }
 
 /** Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds. */
+// local
 function xaAirRtSParams(ps, env, abiRev, ptrRev) {
   if ((ps === null)) {
     return [env, reverse(abiRev), reverse(ptrRev)];
@@ -170,6 +174,7 @@ function xaAirRtSFactAdd(fs, a, b, c) {
 }
 
 /** Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends. */
+// local
 function xaAirRtSFactAddLoop(fs, xs, a, b, c, acc) {
   if ((xs === null)) {
     return cons([a, b, c], fs);
@@ -194,6 +199,7 @@ function xaAirRtSFactAddAll(fs, xs) {
 }
 
 /** One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist). */
+// local
 function xaAirRtSRelax(cs, dist, changed) {
   if ((cs === null)) {
     return cons(changed, dist);
@@ -215,6 +221,7 @@ function xaAirRtSRelax(cs, dist, changed) {
 }
 
 /** Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts). */
+// local
 function xaAirRtSDistsLoop(fs, dist, rounds) {
   const r = xaAirRtSRelax(fs, dist, null);
   if ((head(r) === null)) {
@@ -227,6 +234,7 @@ function xaAirRtSDistsLoop(fs, dist, rounds) {
 }
 
 /** Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict. */
+// local
 function xaAirRtSDists(fs, src) {
   return xaAirRtSDistsLoop(fs, xaSbPut(src, 0n, new Map()), xaListLen(fs));
 }
@@ -246,6 +254,7 @@ function xaAirRtSBound(fs, a, b) {
 }
 
 /** Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search). */
+// local
 function xaAirRtSDirectP(fs, a, b, c) {
   if ((fs === null)) {
     return null;
@@ -267,6 +276,7 @@ function xaAirRtSProve(fs, a, b, c) {
 }
 
 /** Reverses every fact edge, so distances from x give bounds of x - y instead of y - x. */
+// local
 function xaAirRtSRev(fs, acc) {
   if ((fs === null)) {
     return acc;
@@ -297,6 +307,7 @@ function xaAirRtSSrcEdges(atoms, src, acc) {
 }
 
 /** Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point). */
+// local
 function xaAirRtSFeasibleP(fs) {
   return al_bool((!(xaAirRtSDists(xaAirRtSSrcEdges(xaAirRtSAtoms(fs, null), "xa-s-src", fs), "xa-s-src") === null)));
 }
@@ -306,6 +317,7 @@ function xaAirRtSFeasibleP(fs) {
  * (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
  * contradiction without mentioning x.
  */
+// local
 function xaAirRtSSplit(fs, x, ins, outs, rest) {
   if ((fs === null)) {
     return [ins, outs, rest];
@@ -321,6 +333,7 @@ function xaAirRtSSplit(fs, x, ins, outs, rest) {
 }
 
 /** Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2. */
+// local
 function xaAirRtSElimPair(in_, outs, fs) {
   if ((outs === null)) {
     return fs;
@@ -330,6 +343,7 @@ function xaAirRtSElimPair(in_, outs, fs) {
 }
 
 /** Combines every (u x c1) fact with every (x v c2) fact. */
+// local
 function xaAirRtSElimIns(ins, outs, fs) {
   if ((ins === null)) {
     return fs;
@@ -372,6 +386,7 @@ function xaAirRtSSarOfLenP(a, lenNm) {
 }
 
 /** Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`. */
+// local
 function xaAirRtSSarAtomsFor(atoms, lenNm, acc) {
   if ((atoms === null)) {
     return acc;
@@ -382,6 +397,7 @@ function xaAirRtSSarAtomsFor(atoms, lenNm, acc) {
 }
 
 /** Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination). */
+// local
 function xaAirRtSElimOne(fs, x) {
   const sp = xaAirRtSSplit(fs, x, null, null, null);
   return xaAirRtSElimIns(nth(0n, sp), nth(1n, sp), nth(2n, sp));
@@ -397,6 +413,7 @@ function xaAirRtSElimOnes(fs, xs) {
 }
 
 /** Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`. */
+// local
 function xaAirRtSElimMmioAlign(fs, lenNm) {
   return xaAirRtSElimOnes(fs, [("xa-s-al4-" + lenNm), ("xa-s-al8-" + lenNm)]);
 }
@@ -412,6 +429,7 @@ function xaAirRtSElim(fs, x) {
 }
 
 /** Eliminates every atom named in xs. */
+// local
 function xaAirRtSElimAll(fs, xs) {
   if ((xs === null)) {
     return fs;
@@ -424,6 +442,7 @@ function xaAirRtSElimAll(fs, xs) {
  * Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
  * (x x c) is unchanged by the shift.
  */
+// local
 function xaAirRtSShift(fs, x, k, acc) {
   if ((fs === null)) {
     return acc;
@@ -437,6 +456,7 @@ function xaAirRtSShift(fs, x, k, acc) {
 }
 
 /** Returns the larger of two bounds. */
+// local
 function xaAirRtSMax(a, b) {
   if ((a > b)) {
     return a;
@@ -446,6 +466,7 @@ function xaAirRtSMax(a, b) {
 }
 
 /** Adds the join of both paths' bounds of each a - src (a in atoms) to acc. */
+// local
 function xaAirRtSJoinDst(atoms, src, d1, d2, acc) {
   if ((atoms === null)) {
     return acc;
@@ -458,6 +479,7 @@ function xaAirRtSJoinDst(atoms, src, d1, d2, acc) {
 }
 
 /** Adds joined bounds for every source atom in srcs. */
+// local
 function xaAirRtSJoinSrc(srcs, atoms, f1, f2, acc) {
   if ((srcs === null)) {
     return acc;
@@ -468,6 +490,7 @@ function xaAirRtSJoinSrc(srcs, atoms, f1, f2, acc) {
 }
 
 /** Keeps the atoms of xs that also occur in ys. */
+// local
 function xaAirRtSCommon(xs, ys, acc) {
   if ((xs === null)) {
     return acc;
@@ -482,6 +505,7 @@ function xaAirRtSCommon(xs, ys, acc) {
  * Facts holding after either of two paths: every bound derivable on both, at the weaker constant
  * (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
  */
+// local
 function xaAirRtSJoin(f1, f2) {
   if (al_equal(f1, f2)) {
     return f1;
@@ -505,6 +529,7 @@ function xaAirRtSJoinAll(fss, fs) {
 }
 
 /** Returns true if the source expression x mentions any symbol in names. */
+// local
 function xaAirRtSMentionsP(stk, names) {
   if ((stk === null)) {
     return null;
@@ -540,6 +565,7 @@ function xaAirRtSAssigned(stk, acc) {
  * Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
  * e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
  */
+// local
 function xaAirRtSRoomP(fs, p, k) {
   if ((al_equal(p, xaAirRtSZero()) || (k === 0n))) {
     return true;
@@ -553,6 +579,7 @@ function xaAirRtSRoomP(fs, p, k) {
 }
 
 /** Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim. */
+// local
 function xaAirRtSRoomKeys(ks, d, p, lim, zcap) {
   if (((ks === null) || (d === null))) {
     return null;
@@ -575,6 +602,7 @@ function xaAirRtSRoomKeys(ks, d, p, lim, zcap) {
 }
 
 /** Collects the symbols occurring anywhere in the forms of worklist stk onto acc. */
+// local
 function xaAirRtSSyms(stk, acc) {
   if ((stk === null)) {
     return acc;
@@ -625,6 +653,7 @@ function xaAirRtSFlowSyms(stk, acc) {
 }
 
 /** Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op. */
+// local
 function xaAirRtSValueSyms(stk, acc) {
   if ((stk === null)) {
     return acc;
@@ -649,6 +678,7 @@ function xaAirRtSValueSyms(stk, acc) {
 }
 
 /** Adds the symbols of xs missing from rel; returns (changed . rel). */
+// local
 function xaAirRtSRelAdd(xs, rel, changed) {
   if ((xs === null)) {
     return cons(changed, rel);
@@ -660,6 +690,7 @@ function xaAirRtSRelAdd(xs, rel, changed) {
 }
 
 /** Returns true if any symbol of xs is in rel. */
+// local
 function xaAirRtSRelAnyP(xs, rel) {
   if ((xs === null)) {
     return null;
@@ -674,6 +705,7 @@ function xaAirRtSRelAnyP(xs, rel) {
  * Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
  * e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
  */
+// local
 function xaAirRtSRelFlow(x, e, rel, changed) {
   const xs = xaAirRtSValueSyms([e], null);
   if (al_truthy(xaAirRtInListP(x, rel))) {
@@ -686,6 +718,7 @@ function xaAirRtSRelFlow(x, e, rel, changed) {
 }
 
 /** Applies the relevance flow rule to every (name i64 init) binding of a let/let* list. */
+// local
 function xaAirRtSRelBinds(bs, rel, changed) {
   if ((!pairp(bs))) {
     return cons(changed, rel);
@@ -810,6 +843,7 @@ function xaAirRtSRelPass(stk, rel, changed) {
 }
 
 /** Repeats relevance passes over the body until no symbol is added. */
+// local
 function xaAirRtSRelFix(body, rel) {
   const r = xaAirRtSRelPass(body, rel, null);
   if (al_truthy(head(r))) {
@@ -824,11 +858,13 @@ function xaAirRtSRelFix(body, rel) {
  * parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
  * the fact graph small and only ever loses precision.
  */
+// local
 function xaAirRtSRelevant(body, seeds) {
   return xaAirRtSRelMap(xaAirRtSRelFix(body, seeds), new Map());
 }
 
 /** Symbols of the slice parameters in a typed parameter list (the relevance seeds). */
+// local
 function xaAirRtSSliceSyms(ps, acc) {
   if ((!pairp(ps))) {
     return acc;
@@ -840,6 +876,7 @@ function xaAirRtSSliceSyms(ps, acc) {
 }
 
 /** Converts a symbol list into a name-string set. */
+// local
 function xaAirRtSRelMap(syms, m) {
   if ((syms === null)) {
     return m;
@@ -870,6 +907,7 @@ function xaAirRtSRelP(a, env) {
 }
 
 /** Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil. */
+// local
 function xaAirRtSSmallLit(x) {
   if ((numberp(x) && (!f64p(x)) && al_truthy(xaAirRtSSmallP(x)))) {
     return x;
@@ -879,6 +917,7 @@ function xaAirRtSSmallLit(x) {
 }
 
 /** Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil. */
+// local
 function xaAirRtSConstForm(x, env) {
   const stbl = xaSbGetVal("xa-s-structs", env);
   if (((stbl === null) || (!pairp(x)))) {
@@ -911,6 +950,7 @@ function xaAirRtSConstForm(x, env) {
 }
 
 /** Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil. */
+// local
 function xaAirRtSSmallLitEnv(x, env) {
   const k = xaAirRtSSmallLit(x);
   if ((!(k === null))) {
@@ -926,11 +966,13 @@ function xaAirRtSSmallLitEnv(x, env) {
 }
 
 /** Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`. */
+// local
 function xaAirRtSSarAtom(k, lenNm) {
   return ("xa-s-sar-" + (numberToString(k) + ("-" + lenNm)));
 }
 
 /** Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const. */
+// local
 function xaAirRtSLinAtom(x, env) {
   const k = xaAirRtSSmallLitEnv(x, env);
   if ((!(k === null))) {
@@ -970,6 +1012,7 @@ function xaAirRtSLinAtom(x, env) {
  * Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
  * Returns (innermost-term . constants innermost-first).
  */
+// local
 function xaAirRtSLinPeel(x, env, ks) {
   if ((al_truthy(xaAirRtSFormP(x, 3n)) && (al_eq(head(x), sym("+")) || al_eq(head(x), sym("-"))))) {
     const kr = xaAirRtSSmallLitEnv(nth(2n, x), env);
@@ -987,6 +1030,7 @@ function xaAirRtSLinPeel(x, env, ks) {
 }
 
 /** Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range. */
+// local
 function xaAirRtSLinSum(fs, p, k, ks) {
   if ((ks === null)) {
     return cons(p, k);
@@ -1001,6 +1045,7 @@ function xaAirRtSLinSum(fs, p, k, ks) {
 }
 
 /** Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term. */
+// local
 function xaAirRtSLin(x, env, fs) {
   const pk = xaAirRtSLinPeel(x, env, null);
   const base = xaAirRtSLinAtom(head(pk), env);
@@ -1012,6 +1057,7 @@ function xaAirRtSLin(x, env, fs) {
 }
 
 /** Records lin(a) - lin(b) <= c when both sides are linear terms. */
+// local
 function xaAirRtSFactLin(fs, la, lb, c) {
   if (((la === null) || (lb === null))) {
     return fs;
@@ -1021,6 +1067,7 @@ function xaAirRtSFactLin(fs, la, lb, c) {
 }
 
 /** Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil. */
+// local
 function xaAirRtSRelLin(x, env, fs) {
   const l = xaAirRtSLin(x, env, fs);
   if (((!(l === null)) && al_truthy(xaAirRtSRelP(head(l), env)))) {
@@ -1031,11 +1078,13 @@ function xaAirRtSRelLin(x, env, fs) {
 }
 
 /** Returns true if linear term l is provably >= 0. */
+// local
 function xaAirRtSNonnegP(fs, l) {
   return ((!(l === null)) ? xaAirRtSProve(fs, xaAirRtSZero(), head(l), tail(l)) : null);
 }
 
 /** Adds the facts implied by comparison `(op a b)` evaluating to pol. */
+// local
 function xaAirRtSCmpFacts(op, a, b, pol, env, fs) {
   if (al_eq(op, sym(">"))) {
     return xaAirRtSCmpFactsLin(sym("<"), b, a, pol, env, fs);
@@ -1051,6 +1100,7 @@ function xaAirRtSCmpFacts(op, a, b, pol, env, fs) {
 }
 
 /** Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol. */
+// local
 function xaAirRtSCmpFactsLin(op, a, b, pol, env, fs) {
   const fa = xaAirRtSAfterRead(a, env, fs, fs);
   const fs_2 = xaAirRtSAfterRead(b, env, fs, fa);
@@ -1118,6 +1168,7 @@ function xaAirRtSCondFacts(c, pol, env, fs) {
 }
 
 /** Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order. */
+// local
 function xaAirRtSConjFacts(cs, pol, env, fs) {
   if ((cs === null)) {
     return fs;
@@ -1127,11 +1178,13 @@ function xaAirRtSConjFacts(cs, pol, env, fs) {
 }
 
 /** Facts after local x takes the value of an if-expression: the join of both arms under their conditions. */
+// local
 function xaAirRtSAssignIf(fs, x, e, env) {
   return xaAirRtSJoin(xaAirRtSAssign(xaAirRtSCondFacts(nth(1n, e), true, env, fs), x, nth(2n, e), env), xaAirRtSAssign(xaAirRtSCondFacts(nth(1n, e), null, env, fs), x, nth(3n, e), env));
 }
 
 /** Returns the absolute upper bound of a linear expression, if known against zero. */
+// local
 function xaAirRtSUpper(e, env, fs) {
   const l = xaAirRtSLin(e, env, fs);
   const hi = ((l === null) ? null : xaAirRtSBound(fs, head(l), xaAirRtSZero()));
@@ -1143,6 +1196,7 @@ function xaAirRtSUpper(e, env, fs) {
 }
 
 /** A nonnegative AND operand bounds the result above and clears its sign bit. */
+// local
 function xaAirRtSMaskUpper(e, env, fs) {
   const c = xaAirRtSConstForm(e, env);
   const k = (numberp(e) ? e : c);
@@ -1157,6 +1211,7 @@ function xaAirRtSMaskUpper(e, env, fs) {
 }
 
 /** Bounds directly recognizable unsigned loads, logical shifts, and nonnegative linear expressions. */
+// local
 function xaAirRtSUpperAtom(e, env, fs) {
   const span = xaAirRtSReadSpan(e, env);
   if ((!(span === null))) {
@@ -1180,6 +1235,7 @@ function xaAirRtSUpperAtom(e, env, fs) {
 }
 
 /** Combines two bounds, rejecting additions and multiplications that can wrap into the signed range. */
+// local
 function xaAirRtSUpperMerge(op, a, b) {
   if (al_eq(op, sym("bit-and"))) {
     if ((a === null)) {
@@ -1204,6 +1260,7 @@ function xaAirRtSUpperMerge(op, a, b) {
 }
 
 /** Evaluates bounds in postorder using an explicit stack, keeping Stage-0 recursion tail-only. */
+// local
 function xaAirRtSUpperLoop(work, vals, env, fs) {
   if ((work === null)) {
     return head(vals);
@@ -1239,11 +1296,13 @@ function xaAirRtSUpperLoop(work, vals, env, fs) {
 }
 
 /** Returns an absolute upper bound for a nonnegative expression, or nil when it cannot be proved. */
+// local
 function xaAirRtSUnsignedUpper(e, env, fs) {
   return xaAirRtSUpperLoop([[sym("expr"), e]], null, env, fs);
 }
 
 /** Returns exponent k (1..30) when c == 2^k, or nil otherwise. */
+// local
 function xaAirRtSPow2Shift(c) {
   if ((numberp(c) && (!f64p(c)) && (c >= 2n) && (c <= 1073741824n))) {
     const k = xaAirOptU64Pow2Exp(c);
@@ -1258,6 +1317,7 @@ function xaAirRtSPow2Shift(c) {
 }
 
 /** Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30. */
+// local
 function xaAirRtSScaleExpr(e, env) {
   if ((!(al_truthy(xaAirRtSFormP(e, 3n))))) {
     return null;
@@ -1290,6 +1350,7 @@ function xaAirRtSScaleExpr(e, env) {
  * Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
  * Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
  */
+// local
 function xaAirRtSSarMargin(fs, lb, sarAtom, k) {
   if ((!(al_truthy(xaAirRtSNonnegP(fs, lb))))) {
     return null;
@@ -1316,6 +1377,7 @@ function xaAirRtSSarMargin(fs, lb, sarAtom, k) {
 }
 
 /** Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs. */
+// local
 function xaAirRtSSarBoundsLoop(atoms, pfx, plen, fs, lb, k, acc) {
   if ((atoms === null)) {
     return acc;
@@ -1331,6 +1393,7 @@ function xaAirRtSSarBoundsLoop(atoms, pfx, plen, fs, lb, k, acc) {
 }
 
 /** Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs. */
+// local
 function xaAirRtSSarAddBounds(fs, x, bs) {
   if ((bs === null)) {
     return fs;
@@ -1345,6 +1408,7 @@ function xaAirRtSSarAddBounds(fs, x, bs) {
 }
 
 /** Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index. */
+// local
 function xaAirRtSSarBounds(fs, e, env) {
   const sc = xaAirRtSScaleExpr(e, env);
   if ((sc === null)) {
@@ -1362,6 +1426,7 @@ function xaAirRtSSarBounds(fs, e, env) {
 }
 
 /** Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound. */
+// local
 function xaAirRtSDispSafeP(ks, cur, maxDisp) {
   if ((ks === null)) {
     return true;
@@ -1376,6 +1441,7 @@ function xaAirRtSDispSafeP(ks, cur, maxDisp) {
 }
 
 /** Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts. */
+// local
 function xaAirRtSScaledInboundsP(idx, n, w, env, fs) {
   const pk = xaAirRtSLinPeel(idx, env, null);
   const sc = xaAirRtSScaleExpr(head(pk), env);
@@ -1395,6 +1461,7 @@ function xaAirRtSScaledInboundsP(idx, n, w, env, fs) {
 }
 
 /** Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals. */
+// local
 function xaAirRtSAssign(fs, x, e, env) {
   if ((!(al_truthy(xaAirRtSRelP(x, env))))) {
     return xaAirRtSElim(fs, x);
@@ -1418,6 +1485,7 @@ function xaAirRtSAssign(fs, x, e, env) {
 }
 
 /** Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil). */
+// local
 function xaAirRtSAssignLin(fs, x, l) {
   if (((l === null) || al_truthy(xaAirRtSSumHasP(head(l), x)))) {
     return xaAirRtSElim(fs, x);
@@ -1456,6 +1524,7 @@ function xaAirRtSCheckMode(idx, sl, w, env, fs) {
  * True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
  * guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
  */
+// local
 function xaAirRtSSmallTopP(fs, l, w) {
   const u = xaAirRtSBound(fs, head(l), xaAirRtSZero());
   return (al_bool((!(u === null))) && al_bool(((u + (tail(l) + w)) <= 4611686018427387904n)));
@@ -1475,6 +1544,7 @@ function xaAirRtSProvable(fs, cands, acc) {
 }
 
 /** Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged. */
+// local
 function xaAirRtSCandsYs(ys, x, dfw, dbw, assigned, acc) {
   if ((ys === null)) {
     return acc;
@@ -1488,6 +1558,7 @@ function xaAirRtSCandsYs(ys, x, dfw, dbw, assigned, acc) {
 }
 
 /** Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged. */
+// local
 function xaAirRtSLoopCands(xs, fs, assigned, acc) {
   if ((xs === null)) {
     return acc;
@@ -1498,6 +1569,7 @@ function xaAirRtSLoopCands(xs, fs, assigned, acc) {
 }
 
 /** Drops facts about names from the break-point fact sets recorded since old (they leave a let scope). */
+// local
 function xaAirRtSBrkElim(brk, old, names, acc) {
   if ((al_eq(brk, old) || (!pairp(brk)))) {
     return xaRevPrepend(acc, brk);
@@ -1518,6 +1590,7 @@ function xaAirRtSExpr(x, want, env, fs) {
 }
 
 /** Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false). */
+// local
 function xaAirRtSBoolArgs(xs, pol, env, fs, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -1688,6 +1761,7 @@ function xaAirRtSExprType(x, env, fs) {
 }
 
 /** Returns true if op is a whitelisted total 64-bit unary ALU operator. */
+// local
 function xaAirRtSUnopP(op) {
   return xaAirRtInListP(
     op,
@@ -1704,6 +1778,7 @@ function xaAirRtSUnopP(op) {
 }
 
 /** Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator. */
+// local
 function xaAirRtSBinopP(op) {
   return xaAirRtInListP(
     op,
@@ -1731,6 +1806,7 @@ function xaAirRtSBinopP(op) {
 }
 
 /** Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator. */
+// local
 function xaAirRtSBinopTarget(op) {
   if (al_eq(op, sym("bit-and"))) {
     return sym("and");
@@ -1746,11 +1822,13 @@ function xaAirRtSBinopTarget(op) {
 }
 
 /** Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar). */
+// local
 function xaAirRtSShiftP(op) {
   return xaAirRtInListP(op, [sym("shl"), sym("shr"), sym("sar")]);
 }
 
 /** Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics. */
+// local
 function xaAirRtSShiftExpr(op, a, b) {
   const n = (numberp(b) ? al_mod((al_mod(b, 64n) + 64n), 64n) : b);
   if ((al_eq(op, sym("shl")) && numberp(a) && numberp(n))) {
@@ -1762,6 +1840,7 @@ function xaAirRtSShiftExpr(op, a, b) {
 }
 
 /** Materialize a single-bit mask from a boolean without branching. All other conditional arms stay lazy. */
+// local
 function xaAirRtSIfValue(c, a, b) {
   if ((numberp(a) && numberp(b))) {
     const flip = al_bool((a === 0n));
@@ -1784,6 +1863,7 @@ function xaAirRtSIfValue(c, a, b) {
  * Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
  * such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
  */
+// local
 function xaAirRtSEqRoot(fs, cur, atom, baseK, maxOff, env, bestR, bestD) {
   if ((cur === null)) {
     if ((bestR === null)) {
@@ -1814,6 +1894,7 @@ function xaAirRtSEqRoot(fs, cur, atom, baseK, maxOff, env, bestR, bestD) {
  * Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
  * canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
  */
+// local
 function xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs) {
   const l = xaAirRtSLin(idxSrc, env, fs);
   if ((l === null)) {
@@ -1842,6 +1923,7 @@ function xaAirRtSSplitBaseOff(idxSrc, extraOff, w, env, fs) {
 }
 
 /** Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`). */
+// local
 function xaAirRtSMemSym(w) {
   if ((w === 1n)) {
     return sym("i8");
@@ -1855,6 +1937,7 @@ function xaAirRtSMemSym(w) {
 }
 
 /** Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64. */
+// local
 function xaAirRtSVmax(w) {
   if ((w === 1n)) {
     return 255n;
@@ -1868,6 +1951,7 @@ function xaAirRtSVmax(w) {
 }
 
 /** Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds). */
+// local
 function xaAirRtSValAtomInRangeP(e, vmax, env, fs) {
   if ((numberp(e) && (!f64p(e)))) {
     return (al_bool((e >= 0n)) && al_bool((e <= vmax)));
@@ -1882,6 +1966,7 @@ function xaAirRtSValAtomInRangeP(e, vmax, env, fs) {
 }
 
 /** Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`). */
+// local
 function xaAirRtSValRangeLoop(stk, env, fuel) {
   if ((stk === null)) {
     return true;
@@ -1932,11 +2017,13 @@ function xaAirRtSValRangeLoop(stk, env, fuel) {
 }
 
 /** True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`. */
+// local
 function xaAirRtSValInRangeP(e, vmax, env, fs, fuel) {
   return xaAirRtSValRangeLoop([[e, vmax, fs]], env, al_wrap((fuel * 4n)));
 }
 
 /** Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants. */
+// local
 function xaAirRtSEmitElidedLoad(w, extraOff, sl, idxSrc, idx, env, fs) {
   const ptr = head(sl);
   const slen = nth(1n, sl);
@@ -1969,6 +2056,7 @@ function xaAirRtSEmitElidedLoad(w, extraOff, sl, idxSrc, idx, env, fs) {
 }
 
 /** Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven. */
+// local
 function xaAirRtSEmitElidedStore(w, extraOff, sl, idxSrc, idx, valSrc, val, env, fs) {
   const ptr = head(sl);
   const slen = nth(1n, sl);
@@ -2050,6 +2138,7 @@ function xaAirRtSMmioAlignedP(sl, idx, w, fs) {
 }
 
 /** Describes a checked read as (slice index span width), or nil for a different expression. */
+// local
 function xaAirRtSReadSpan(e, env) {
   if ((!pairp(e))) {
     return null;
@@ -2092,6 +2181,7 @@ function xaAirRtSReadSpan(e, env) {
  * Learns the minimum length and index bounds on the continuation of a checked access.
  * Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
  */
+// local
 function xaAirRtSAfterAccess(sl, index, span, env, entry, fs) {
   const n = symbolToString(nth(1n, sl));
   const z = xaAirRtSZero();
@@ -2105,6 +2195,7 @@ function xaAirRtSAfterAccess(sl, index, span, env, entry, fs) {
 }
 
 /** Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or). */
+// local
 function xaAirRtSAfterReadLoop(stk, env, entry, fs) {
   if ((stk === null)) {
     return fs;
@@ -2138,11 +2229,13 @@ function xaAirRtSAfterReadLoop(stk, env, entry, fs) {
 }
 
 /** Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions. */
+// local
 function xaAirRtSAfterRead(e, env, entry, fs) {
   return xaAirRtSAfterReadLoop([e], env, entry, fs);
 }
 
 /** Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names). */
+// local
 function xaAirRtSBindings(bs, env, fs, acc, names) {
   if ((bs === null)) {
     return [reverse(acc), env, fs, names];
@@ -2165,6 +2258,7 @@ function xaAirRtSBindings(bs, env, fs, acc, names) {
  * Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
  * Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
  */
+// local
 function xaAirRtSLetBindings(bs, outerEnv, bodyEnv, fs0, fs, seen, acc, syms) {
   if ((bs === null)) {
     return [reverse(acc), bodyEnv, fs, xaAirRtSSymNames(syms, null)];
@@ -2193,6 +2287,7 @@ function xaAirRtSLetBindings(bs, outerEnv, bodyEnv, fs0, fs, seen, acc, syms) {
 }
 
 /** Converts bound symbols to their name strings. */
+// local
 function xaAirRtSSymNames(syms, acc) {
   if ((syms === null)) {
     return acc;
@@ -2231,6 +2326,7 @@ function xaAirRtSStmts(xs, env, fs, brk, acc, exits) {
 }
 
 /** Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside). */
+// local
 function xaAirRtSScope(head_2, b, body, brk) {
   const r = xaAirRtSStmts(body, nth(1n, b), nth(2n, b), brk, null, null);
   const names = nth(3n, b);
@@ -2243,6 +2339,7 @@ function xaAirRtSScope(head_2, b, body, brk) {
 }
 
 /** Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt. */
+// local
 function xaAirRtSArm(x, env, fs, brk) {
   const r = xaAirRtSStmts([x], env, fs, brk, null, null);
   return [head(nth(0n, r)), nth(1n, r), nth(2n, r), nth(3n, r)];
@@ -2313,6 +2410,7 @@ function xaAirRtSRewriteAddCmp(c, env, fs, assigned) {
  * Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
  * `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
  */
+// local
 function xaAirRtSAtomicForm(x, env, fs) {
   const op = head(x);
   const isLd = al_eq(op, sym("atomic-load-acq-u64"));
@@ -2353,6 +2451,7 @@ function xaAirRtSAtomicForm(x, env, fs) {
  * Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
  * Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
  */
+// local
 function xaAirRtSMmioForm(x, env, fs, writeP) {
   const op = head(x);
   const w = ((al_eq(op, sym("mmio-load-u8")) || al_eq(op, sym("mmio-put-u8!"))) ? 1n : ((al_eq(op, sym("mmio-load-u16")) || al_eq(op, sym("mmio-put-u16!"))) ? 2n : ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-put-u32!"))) ? 4n : 8n)));
@@ -2377,6 +2476,7 @@ function xaAirRtSMmioForm(x, env, fs, writeP) {
  * Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
  * of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
  */
+// local
 function xaAirRtSStmt(x, env, fs, brk) {
   if ((!(pairp(x) && al_truthy(xaAirProperListP(x))))) {
     throw new Error("Alien-S: expected a statement");
@@ -2525,6 +2625,7 @@ function xaAirRtSStmt(x, env, fs, brk) {
 }
 
 /** True when x is an integer literal in the i64 range (the only literals xa-air-rt-s-expr-type accepts). */
+// local
 function xaAirRtSI64LitP(x) {
   return (
     numberp(x) &&
@@ -2536,6 +2637,7 @@ function xaAirRtSI64LitP(x) {
 }
 
 /** True when x is an integer literal or an i64 local: an operand that costs nothing to evaluate and cannot trap. */
+// local
 function xaAirRtSBlAtomP(x, env) {
   if (numberp(x)) {
     return xaAirRtSI64LitP(x);
@@ -2548,6 +2650,7 @@ function xaAirRtSBlAtomP(x, env) {
 }
 
 /** True when x is an atom or one total ALU operation over atoms (no slice access or call, so evaluating it never traps). */
+// local
 function xaAirRtSBlTermP(x, env) {
   if (al_truthy(xaAirRtSBlAtomP(x, env))) {
     return true;
@@ -2566,6 +2669,7 @@ function xaAirRtSBlTermP(x, env) {
 }
 
 /** Worklist check for xa-air-rt-s-bl-cond-p: k counts the comparisons seen so far (at most 4 are eager). */
+// local
 function xaAirRtSBlCondLoop(stk, env, k) {
   if ((k > 4n)) {
     return null;
@@ -2614,11 +2718,13 @@ function xaAirRtSBlCondLoop(stk, env, k) {
  * True when condition c is at most 4 comparisons of trap-free terms joined by and/or/not, so evaluating all of it
  * eagerly (no short circuit) has the same result and no effect.
  */
+// local
 function xaAirRtSBlCondP(c, env) {
   return xaAirRtSBlCondLoop([c], env, 0n);
 }
 
 /** The comparison that holds exactly when `(op a b)` does not. */
+// local
 function xaAirRtSNegCmp(op) {
   if (al_eq(op, sym("<"))) {
     return sym(">=");
@@ -2647,6 +2753,7 @@ function xaAirRtSNegCmp(op) {
  * Expands an eager condition (xa-air-rt-s-bl-cond-p) to an i64 that is 1 when c evaluates to pol and 0 otherwise:
  * each comparison (negated for pol false) becomes a zext bit and and/or become bitwise and/or (De Morgan).
  */
+// local
 function xaAirRtSBlBits(c, pol, env, fs) {
   const op = head(c);
   if (al_eq(op, sym("not"))) {
@@ -2673,6 +2780,7 @@ function xaAirRtSBlFold(op, acc, xs) {
 }
 
 /** Expands each operand of an eager and/or with xa-air-rt-s-bl-bits. */
+// local
 function xaAirRtSBlBitsArgs(xs, pol, env, fs, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -2682,6 +2790,7 @@ function xaAirRtSBlBitsArgs(xs, pol, env, fs, acc) {
 }
 
 /** Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves. */
+// local
 function xaAirRtSBlIf(c, a, b, env, fs) {
   if ((!(al_truthy(xaAirRtSBlCondP(c, env))))) {
     return null;
@@ -2723,6 +2832,7 @@ function xaAirRtSBlIf(c, a, b, env, fs) {
  * Rewrites `(if c (return a))` followed by `(return b)`, for integer literals a/b, into `(return (if c a b))`, which
  * xa-air-rt-s-bl-if can then expand branch-free; other statement lists are returned unchanged.
  */
+// local
 function xaAirRtSBlRetPair(xs, env) {
   const s1 = head(xs);
   const s2 = (pairp(tail(xs)) ? head(tail(xs)) : null);
@@ -2742,6 +2852,7 @@ function xaAirRtSBlRetPair(xs, env) {
 }
 
 /** True when facts fs prove that eager condition c holds: assuming its negation leaves the facts contradictory. */
+// local
 function xaAirRtSProvenP(c, env, fs) {
   return (
     al_truthy(xaAirRtSBlCondP(c, env))
@@ -2773,6 +2884,7 @@ function xaAirRtSFoldAnd(c, env, fs) {
 }
 
 /** Keeps each operand of xs not proven by fs, threading every operand's facts left to right. */
+// local
 function xaAirRtSFoldAndLoop(xs, env, fs, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -2782,6 +2894,7 @@ function xaAirRtSFoldAndLoop(xs, env, fs, acc) {
 }
 
 /** Counts the residual bounds guards (accesses with a mode other than none) in an expanded statement worklist. */
+// local
 function xaAirRtSGuardCount(stk, k) {
   if ((stk === null)) {
     return k;
@@ -2831,6 +2944,7 @@ function xaAirRtSLenInRangeP(fs, nm) {
 }
 
 /** Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`. */
+// local
 function xaAirRtSLoopLens(syms, env, fs, acc) {
   if ((syms === null)) {
     return acc;
@@ -2862,6 +2976,7 @@ function xaAirRtSAddCondBound(c, env, fs, assigned, lens) {
 }
 
 /** Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`. */
+// local
 function xaAirRtSNonnegLens(lens, fs) {
   if ((lens === null)) {
     return fs;
@@ -2986,6 +3101,7 @@ function xaAirRtSIvsTest(ivs) {
 }
 
 /** True when x is an integer literal or a symbol the loop never assigns (names in assigned). */
+// local
 function xaAirRtSInvAtomP(x, assigned) {
   if (numberp(x)) {
     return al_bool((!f64p(x)));
@@ -3000,6 +3116,7 @@ function xaAirRtSInvAtomP(x, assigned) {
  * True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
  * are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
  */
+// local
 function xaAirRtSInvP(x, assigned) {
   return (
     al_truthy(xaAirRtSFormP(x, 3n))
@@ -3027,6 +3144,7 @@ function xaAirRtSInvP(x, assigned) {
  * Replaces each loop-invariant term (xa-air-rt-s-inv-p) of routine-DSL form x by a fresh local named pfx + K;
  * st is (next-K . reversed let bindings). Returns (x' . st').
  */
+// local
 function xaAirRtSInvTerm(x, assigned, pfx, st) {
   if (al_truthy(xaAirRtSInvP(x, assigned))) {
     const nm = stringToSymbol((pfx + al_str(head(st))));
@@ -3040,6 +3158,7 @@ function xaAirRtSInvTerm(x, assigned, pfx, st) {
 }
 
 /** Applies xa-air-rt-s-inv-term to each operand of a routine-DSL form. */
+// local
 function xaAirRtSInvArgs(xs, assigned, pfx, st, acc) {
   if ((xs === null)) {
     return cons(reverse(acc), st);
@@ -4234,6 +4353,7 @@ function xaAirRtSTryUnroll2xG0(x, env, env2, fs, assigned, depth, r1) {
 }
 
 /** Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs. */
+// local
 function xaAirRtSWhile(x, env, fs, brk) {
   const ur = xaAirRtSTryUnrollConst(x, env, fs, brk);
   if ((!(ur === null))) {
@@ -4281,6 +4401,7 @@ function xaAirRtSWhile(x, env, fs, brk) {
 }
 
 /** Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error. */
+// local
 function xaAirRtSLookupStruct(sname, env) {
   const nm = xaAirRtSName(sname);
   const stbl = xaSbGetVal("xa-s-structs", env);
@@ -4293,6 +4414,7 @@ function xaAirRtSLookupStruct(sname, env) {
 }
 
 /** Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error. */
+// local
 function xaAirRtSLookupField(sname, fname, env) {
   const sd = xaAirRtSLookupStruct(sname, env);
   const fnm = xaAirRtSName(fname);
@@ -4360,6 +4482,7 @@ function xaAirRtSParseFields(fs, packedP, off, maxa, fmap) {
 }
 
 /** Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`. */
+// local
 function xaAirRtSParseStruct(form, stbl) {
   const rest = tail(form);
   const packedP = (pairp(rest) && (symbolp(head(rest)) && al_equal(symbolToString(head(rest)), ":packed")));
@@ -4385,6 +4508,7 @@ function xaAirRtSPfxP(s, pfx) {
 }
 
 /** Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces. */
+// local
 function xaAirRtSModFnName(x) {
   const nm = xaAirRtSName(x);
   if ((al_truthy(xaAirRtSPfxP(nm, "rt_")) ||
@@ -4402,6 +4526,7 @@ function xaAirRtSModFnName(x) {
 }
 
 /** Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature. */
+// local
 function xaAirRtSParamKinds(ps, kindsRev, nwords) {
   if ((ps === null)) {
     if ((nwords > 6n)) {
@@ -4430,6 +4555,7 @@ function xaAirRtSParamKinds(ps, kindsRev, nwords) {
 }
 
 /** Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint. */
+// local
 function xaAirRtSCallArgs(args, kinds, env, fs, seenSl, acc) {
   if (((args === null) && (kinds === null))) {
     return reverse(acc);
@@ -4478,6 +4604,7 @@ function xaAirRtSParseDefAttrs(tail_2) {
 }
 
 /** Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present. */
+// local
 function xaAirRtSCheckDefAttrs(as, isrP) {
   if ((as === null)) {
     return isrP;
@@ -4495,6 +4622,7 @@ function xaAirRtSCheckDefAttrs(as, isrP) {
  * Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
  * Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
  */
+// local
 function xaAirRtSExpandCallLeaf(callee, args, env, fs) {
   const cnm = xaAirRtSName(callee);
   const ftbl = xaSbGetVal("xa-s-fns", env);
@@ -4521,6 +4649,7 @@ function xaAirRtSExpandCallLeaf(callee, args, env, fs) {
 }
 
 /** Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization. */
+// local
 function xaAirRtSIoOpP(op) {
   return (
     al_eq(op, sym("fence-acq"))
@@ -4586,6 +4715,7 @@ function xaAirRtSIoOpP(op) {
 }
 
 /** Pushes let initializers, not bindings themselves: a variable name is not an operator. */
+// local
 function xaAirRtSPushInits(bindings, stk) {
   if ((!pairp(bindings))) {
     return stk;
@@ -4629,6 +4759,7 @@ function xaAirRtSCollectDeps(stk, callees, sync) {
 }
 
 /** Queries already-completed callees in dependency order to propagate synchronization transitively. */
+// local
 function xaAirRtSSyncCalleeP(callees, state) {
   if ((callees === null)) {
     return null;
@@ -4640,6 +4771,7 @@ function xaAirRtSSyncCalleeP(callees, state) {
 }
 
 /** Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers. */
+// local
 function xaAirRtSDagDfs(stk, edges, state) {
   if ((stk === null)) {
     return state;
@@ -4664,6 +4796,7 @@ function xaAirRtSDagDfs(stk, edges, state) {
 }
 
 /** Pushes `(visit . callee)` entries onto the DFS worklist. */
+// local
 function xaAirRtSPushVisits(cs, stk) {
   if ((cs === null)) {
     return stk;
@@ -4673,6 +4806,7 @@ function xaAirRtSPushVisits(cs, stk) {
 }
 
 /** Checks every leaf and returns the finalized name-to-sync-mark map. */
+// local
 function xaAirRtSCheckDag(names, edges, state) {
   if ((names === null)) {
     return state;
@@ -4682,6 +4816,7 @@ function xaAirRtSCheckDag(names, edges, state) {
 }
 
 /** Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`. */
+// local
 function xaAirRtSScanMod(forms, stbl, ftbl, edges, defs, names) {
   if ((forms === null)) {
     return [stbl, ftbl, edges, reverse(defs), reverse(names)];
@@ -4715,6 +4850,7 @@ function xaAirRtSScanMod(forms, stbl, ftbl, edges, defs, names) {
 }
 
 /** Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form. */
+// local
 function xaAirRtSExpandIn(form, stbl, ftbl, syncs) {
   if ((!(pairp(form) &&
     al_truthy(xaAirProperListP(form)) &&
@@ -4748,6 +4884,7 @@ function xaAirRtSExpand(form) {
 }
 
 /** Expands all def forms in a scanned module into routine ASTs in declaration order. */
+// local
 function xaAirRtSExpandDefs(defs, stbl, ftbl, syncs, acc) {
   if ((defs === null)) {
     return reverse(acc);
@@ -4885,6 +5022,7 @@ function xaAirRtSFuseUrange(cs, env, orP, acc) {
  * Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
  * `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
  */
+// local
 function xaAirRtSFoldCond(c, env, fs) {
   if ((pairp(c) && al_eq(head(c), sym("and")) && pairp(tail(c)))) {
     const c1 = xaAirRtSFoldAnd(c, env, fs);
@@ -4914,6 +5052,7 @@ function xaAirRtSFoldCond(c, env, fs) {
 }
 
 /** Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest. */
+// local
 function xaAirRtSFoldOrLoop(cs, env, fs, acc) {
   if ((cs === null)) {
     if ((tail(acc) === null)) {
@@ -4935,6 +5074,7 @@ function xaAirRtSFoldOrLoop(cs, env, fs, acc) {
  * `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
  * Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
  */
+// local
 function xaAirRtSEmitIfFused(c, thenS, elseS, hasElse) {
   if ((pairp(c) && al_eq(head(c), sym("or")) && pairp(tail(c)) && pairp(tail(tail(c))))) {
     const c1 = nth(1n, c);
@@ -4992,6 +5132,7 @@ function xaAirRtSEmitIfFused(c, thenS, elseS, hasElse) {
 }
 
 /** True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0). */
+// local
 function xaAirRtSHasContinueP(wl) {
   if ((!pairp(wl))) {
     return null;
@@ -5010,6 +5151,7 @@ function xaAirRtSHasContinueP(wl) {
 }
 
 /** True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical). */
+// local
 function xaAirRtSSymEqP(a, b, fs) {
   return (
     al_eq(a, b)
@@ -5103,6 +5245,7 @@ function xaAirRtSTryInvertVersioned(lens, slowHoisted, fastStmt, fs, depth, assi
 }
 
 /** Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible. */
+// local
 function xaAirRtSEmitVersioned(lens, slow, fast, fs, depth, assigned) {
   const slowH = xaAirRtSHoistWhile(slow, assigned, depth);
   const inv = xaAirRtSTryInvertVersioned(lens, slowH, fast, fs, depth, assigned);
@@ -5114,6 +5257,7 @@ function xaAirRtSEmitVersioned(lens, slow, fast, fs, depth, assigned) {
 }
 
 /** True when `op` is a single-value Typed Alien-S ISA expression intrinsic. */
+// local
 function xaAirRtSIsaExprP(op) {
   return xaAirRtInListP(
     op,
@@ -5129,6 +5273,7 @@ function xaAirRtSIsaExprP(op) {
 }
 
 /** True when `op` is a void Typed Alien-S ISA statement intrinsic. */
+// local
 function xaAirRtSIsaStmtP(op) {
   return xaAirRtInListP(
     op,
@@ -5153,6 +5298,7 @@ function xaAirRtSIsaStmtP(op) {
 }
 
 /** True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`. */
+// local
 function xaAirRtSIsaMvP(op) {
   return xaAirRtInListP(
     op,
@@ -5200,6 +5346,7 @@ function xaAirRtSIsaArgs(xs, env, fs, acc) {
 }
 
 /** Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form. */
+// local
 function xaAirRtSExpandIsaExpr(x, env, fs) {
   const op = head(x);
   const n = xaListLen(x);
@@ -5216,6 +5363,7 @@ function xaAirRtSExpandIsaExpr(x, env, fs) {
 }
 
 /** Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form. */
+// local
 function xaAirRtSExpandIsaStmt(x, env, fs) {
   const op = head(x);
   const n = xaListLen(x);
@@ -5282,6 +5430,7 @@ function xaAirRtSMvBinds(bs, env, fs, seen, acc, names) {
 }
 
 /** Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`. */
+// local
 function xaAirRtSExpandLetMv(x, env, fs, brk) {
   const bsRaw = nth(1n, x);
   const mve = nth(2n, x);

@@ -87,6 +87,7 @@ def xa_ref_binder_sym_p(x):
 # inside the predicate. That is capture-avoiding in both directions: a binding inside the predicate that
 # shadows the binder keeps its own meaning, and a predicate that mentions the target name reads the target it
 # always meant, so no rename can turn a predicate into a tautology.
+# local
 def xa_ref_bind_pred(pred, bsym, to):
     if (pred is None):
         return None
@@ -104,6 +105,7 @@ def xa_ref_conj(a, b):
 
 # True when `hd` heads a type expression rather than a predicate call, so `(map k (vec k))` is never read as a
 # refinement of `map` and `(> p 0)` always is.
+# local
 def xa_ref_type_head_p(hd, tnames):
     return (
         (
@@ -167,6 +169,7 @@ def xa_ref_param_head_p(s):
 
 # True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 # or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
+# local
 def xa_ref_base_ok_p(hd, tnames):
     return (
         (
@@ -197,6 +200,7 @@ def xa_ref_base_ok_p(hd, tnames):
 # type, or a type this unit declares with arity 0. Such a base can never head a type application, so a
 # binder that merely shares a declared type's name (`(type Port (i64 p ...))`, whose own folded name is the
 # binder, or a binder named after a sibling struct) is still a binder, not a type argument.
+# local
 def xa_ref_base_atomic_p(hd, tnames):
     return (
         (
@@ -239,6 +243,7 @@ def xa_ref_spec_kind(texpr, tnames, tpset):
 
 # Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
 # from silently compiling as an unconstrained type.
+# local
 def xa_ref_chk_spec(kind, texpr, ctx):
     if al_equal(kind, 1):
         raise RuntimeError(("Type error: refinement binder must be a variable symbol in " + (ctx + (": " + format_sexp(texpr)))))
@@ -263,6 +268,7 @@ def xa_ref_collect_tnames(forms, acc):
 
 # Type parameters of a `(type (Name a) ...)` header as a lookup set, so a generic alias body never reads its own
 # parameter as a refinement binder.
+# local
 def xa_ref_hdr_tpset(hdr):
     return xa_str_list_to_avl(nth(2, xa_parse_type_hdr(hdr, "Type error")), None)
 
@@ -297,6 +303,7 @@ def xa_ref_fv_binder_head_p(s):
 # a binding form the scan does not model included, has all of its arguments scanned as expressions, so an unmodelled
 # binder fails closed as a free name instead of hiding a real free variable (a skipped `case` or `match` arm let
 # `(case p ((0) t) (t (= p y)))` read the use site's `y`).
+# local
 def xa_ref_fv_opaque_head_p(s):
     return xa_str_in(s, "quote", "__xa_vec_lit")
 
@@ -311,6 +318,7 @@ def xa_ref_qq_form_p(x):
     )
 
 # True for a well-formed `,` or `,@` hole, `(unquote E)` or `(unquote-splicing E)`, of a quasiquote template.
+# local
 def xa_ref_qq_hole_p(x):
     return (
         (
@@ -332,6 +340,7 @@ def xa_ref_qq_code(x):
         return None
 
 # Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
+# local
 def xa_ref_fv_literal_sym_p(x):
     return (
         True
@@ -356,6 +365,7 @@ def xa_ref_fv_literal_sym_p(x):
     )
 
 # Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`).
+# local
 def xa_ref_fv_bnd_name(b):
     if symbolp(b):
         return b
@@ -377,6 +387,7 @@ def xa_ref_fv_add_names(bs, sc):
         return xa_ref_fv_add_names(tail(bs), (xa_avl_put(xa_ref_low(nm), True, sc) if symbolp(nm) else sc))
 
 # Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`.
+# local
 def xa_ref_fv_push_inits(bs, sc, stk):
     if (pairp(bs) is None):
         return stk
@@ -388,6 +399,7 @@ def xa_ref_fv_push_inits(bs, sc, stk):
 # earlier bindings introduce and no later one. Extending the scope with all of them upfront would let a
 # later binding back-shadow a free name in an earlier initializer, so `(let* ((a y) (y 1)) (= p a))` read
 # the use site's `y` while the scan called it bound.
+# local
 def xa_ref_fv_push_inits_seq(bs, sc, stk):
     if (pairp(bs) is None):
         return stk
@@ -399,6 +411,7 @@ def xa_ref_fv_push_inits_seq(bs, sc, stk):
 
 # Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
 # tokens are types rather than expressions.
+# local
 def xa_ref_fv_lam_body(e):
     rest = tail(tail(e))
     if (pairp(rest) and symbolp(head(rest)) and al_equal(xa_ref_low(head(rest)), "->")):
@@ -451,6 +464,7 @@ def xa_ref_fv_scan(stk, bsym, ctx, hs, tn, n):
 
 # Records call head `h` in the head set unless it names the binder, a name bound inside the predicate or a core
 # special form, which no local binding can shadow (`(let ((or f)) (or a b))` still means the special form).
+# local
 def xa_ref_fv_add_head(h, bsym, sc, hs):
     s = xa_ref_low(h)
     if (al_equal(s, xa_ref_low(bsym)) or
@@ -464,6 +478,7 @@ def xa_ref_fv_add_head(h, bsym, sc, hs):
 # inline refinement spec of a typed `let` / `let*` / `par-let` binder or `bind` / `mv-let` variable included: the
 # lambda pass checks each where its binder is bound, so a free `y` in `(let (((a (i64 q (= q y))) p)) a)` read the use
 # site's `y` (`xa-ref-fv-push-bnd-specs`).
+# local
 def xa_ref_fv_push_binder(e, sc, tn, rem):
     hs = xa_ref_low(head(e))
     bs = xa_nth_safe(1, e)
@@ -556,6 +571,7 @@ def xa_ref_ctr_elems(u, tn):
         return [nth(1, parts), nth(2, parts)]
 
 # `xa-ref-fv-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+# local
 def xa_ref_fv_push_leaves(ts, sc, tn, stk):
     if (ts is None):
         return stk
@@ -602,6 +618,7 @@ def xa_ref_fv_push_var_specs(vs, sc, tn, stk):
 
 # Pushes the inline refinements of every `lambda` parameter: the third slot of `(x T pred)` and the predicates of an
 # inline spec in the type slot.
+# local
 def xa_ref_fv_push_param_refs(ps, sc, tn, stk):
     if (pairp(ps) is None):
         return stk
@@ -613,6 +630,7 @@ def xa_ref_fv_push_param_refs(ps, sc, tn, stk):
         return xa_ref_fv_push_param_refs(tail(ps), sc, tn, stk)
 
 # Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+# local
 def xa_ref_fv_push_pat_slots(slots, sc, tn, stk):
     if (slots is None):
         return stk
@@ -621,6 +639,7 @@ def xa_ref_fv_push_pat_slots(slots, sc, tn, stk):
         return xa_ref_fv_push_pat_slots(tail(slots), sc, tn, (cons(cons(nth(1, s), sc), stk) if al_equal(head(s), "D") else (xa_ref_fv_push_spec(nth(1, s), sc, tn, stk) if al_equal(head(s), "T") else stk)))
 
 # Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+# local
 def xa_ref_fv_push_pat_code(pat, sc, tn, stk):
     if (xa_mpat_pslots_p(pat) is None):
         return stk
@@ -651,6 +670,7 @@ def xa_ref_fv_push_rec_items(its, stk):
 # Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
 # `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
 # the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
+# local
 def xa_ref_fv_push_clauses(cls, sc, mode, tn, stk):
     if (pairp(cls) is None):
         return stk
@@ -670,11 +690,13 @@ def xa_ref_fv_push_clauses(cls, sc, mode, tn, stk):
         return xa_ref_fv_push_clauses(tail(cls), sc, mode, tn, xa_ref_fv_push_pat_code(head(head(cls)), sc, tn, xa_nt_gref_push_pol(tail(head(cls)), xa_ref_clause_binds(head(head(cls)), tn, sc), stk)))
 
 # True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing.
+# local
 def xa_ref_recv_after_p(c0):
     return (pairp(c0) and (symbolp(head(c0)) and al_equal(xa_ref_low2(head(c0)), ":after")))
 
 # Scope a `match` / `recv-match` clause guard and body see: `sc` plus the variables the clause pattern binds, and
 # nothing more for the bare catch-all `else` (`xa-mac-norm-top-else`).
+# local
 def xa_ref_clause_binds(pat, tn, sc):
     if (symbolp(pat) and al_equal(xa_ref_low2(pat), "else")):
         return sc
@@ -685,6 +707,7 @@ def xa_ref_clause_binds(pat, tn, sc):
 # vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
 # `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
 # unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
+# local
 def xa_ref_fv_pat_names(stk, tn, sc):
     if (stk is None):
         return sc
@@ -766,6 +789,7 @@ def xa_ref_collect_vars(forms, acc):
         ))
 
 # Records each variant name of one `data` declaration, bare (`Non`) or with fields (`(Som v)`).
+# local
 def xa_ref_put_vars(vs, acc):
     if (pairp(vs) is None):
         return acc
@@ -822,6 +846,7 @@ def xa_ref_collect_refs(forms, tnames, tab, plains, order):
 # Walks an alias chain from `nm`, collecting each level as `(binder . predicates)` from the innermost base
 # outward; a plain alias is followed through, a chain ending at a foreign refined alias (the `" ?foreign"` table of
 # `tab`) takes its serialized levels first, and a repeated name is a cycle and fails closed.
+# local
 def xa_ref_chain_loop(nm, tab, plains, seen, acc):
     if (not (xa_sb_has_p(nm, seen) is None)):
         raise RuntimeError(("Type error: cyclic refined type alias " + nm))
@@ -837,6 +862,7 @@ def xa_ref_chain_loop(nm, tab, plains, seen, acc):
 
 # Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
 # `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
+# local
 def xa_ref_resolve_one(nm, tab, plains):
     return xa_ref_chain_loop(nm, tab, plains, None, None)
 
@@ -849,10 +875,12 @@ def xa_ref_resolve_all(names, tab, plains, acc):
         return xa_ref_resolve_all(tail(names), tab, plains, xa_avl_put(head(names), xa_ref_resolve_one(head(names), tab, plains), acc))
 
 # Conjoins the predicates of one chain level under a `let` binding its own binder to `to`.
+# local
 def xa_ref_level_pred(lv, to):
     return xa_ref_bind_pred(xa_vecn_conj_list(tail(lv)), head(lv), to)
 
 # Folds every chain level of a resolved alias into one predicate over `to`.
+# local
 def xa_ref_levels_pred(lvs, to, acc):
     if (lvs is None):
         return acc
@@ -860,6 +888,7 @@ def xa_ref_levels_pred(lvs, to, acc):
         return xa_ref_levels_pred(tail(lvs), to, xa_ref_conj(acc, xa_ref_level_pred(head(lvs), to)))
 
 # Predicate of refined alias `nm` over the value `to`, or nil when `nm` carries no refinement.
+# local
 def xa_ref_alias_pred(nm, to, rtab):
     lvs = xa_sb_get_val(nm, rtab)
     if (lvs is None):
@@ -870,6 +899,7 @@ def xa_ref_alias_pred(nm, to, rtab):
 # `xa-ref-alias-pred` for a type name read where the generic type parameters `tpset` are in scope: a parameter that
 # shares a refined alias's spelling (`(def (id E) ((x E)) -> E x)` beside `(type E (i64 p (even-p p)))`) names the
 # parameter, never the alias, so it contributes no predicate.
+# local
 def xa_ref_alias_pred_tp(nm, to, rtab, tpset):
     if (not (xa_sb_has_p(nm, tpset) is None)):
         return None
@@ -928,6 +958,7 @@ def xa_ref_alias_part(rawt, to, rtab, tn, tpset, ret):
 # Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
 # declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
 # records and container key and element types (bounded worklist).
+# local
 def xa_ref_alias_parts_decl(ts, to, rtab, tn, acc, n):
     if ((ts is None) or (n > 512)):
         return acc
@@ -973,6 +1004,7 @@ def xa_ref_ctr_alias_part(rawt, to, rtab, tn, tpset):
 
 # Conjoined `xa-ref-alias-part` of the field types of an inline record (`xa-ref-rec-leaves`) or of a container's key and
 # element types (a nil key type contributes nothing).
+# local
 def xa_ref_alias_parts(ts, to, rtab, tn, tpset, acc):
     if (ts is None):
         return acc
@@ -982,6 +1014,7 @@ def xa_ref_alias_parts(ts, to, rtab, tn, tpset, acc):
 # Rejects an expansion site where a local binding shares the name of a function the alias predicate calls: the
 # synthesized contract or always-on `lambda` guard would call that local instead (a `len` parameter or enclosing
 # `let` turned `(> (len s) 0)` into a call of an integer, and a local `even-p` lambda waived the check outright).
+# local
 def xa_ref_hy_chk(pred, locals, ctx, tn):
     if ((pred is None) or (locals is None)):
         return True
@@ -993,6 +1026,7 @@ def xa_ref_hy_chk(pred, locals, ctx, tn):
             raise RuntimeError(("Type error: refinement predicate expanded in " + (ctx + (" calls " + (hit + ", which a local binding of the same name shadows there; rename that local")))))
 
 # Hygiene of every refined-alias binder of a parameter or field list against the local set.
+# local
 def xa_ref_hy_chk_binders(ps, locals, rtab, tn, tpset, ctx):
     if (pairp(ps) is None):
         return True
@@ -1011,6 +1045,7 @@ def xa_ref_hy_chk_binders(ps, locals, rtab, tn, tpset, ctx):
 # Hygiene of a definition's refinements: parameter predicates against the parameter names its synthesized
 # `requires` sees, the return predicate against those plus `result`, which its `ensures` binds (a helper named
 # `result` was captured by the return value, waiving the check or trapping "Not callable" on valid data).
+# local
 def xa_ref_hy_chk_def(ps, sig, rtab, tn, tpset, ctx):
     locals = xa_ref_fv_add_names(ps, None)
     return (
@@ -1025,6 +1060,7 @@ def xa_ref_hy_chk_def(ps, sig, rtab, tn, tpset, ctx):
 
 # Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
 # multi-value `(values T0 T1 ...)` return (`xa-ref-rw-values-slots` checks slot `k` over `result` / `__xa_cr<k>`).
+# local
 def xa_ref_hy_chk_ret(rawret, locals, rtab, tn, tpset, ctx):
     if al_truthy(xa_ref_values_ret_p(rawret)):
         return xa_ref_hy_chk_binders(xa_ref_slot_specs(tail(rawret), 0, None), locals, rtab, tn, tpset, ctx)
@@ -1032,6 +1068,7 @@ def xa_ref_hy_chk_ret(rawret, locals, rtab, tn, tpset, ctx):
         return xa_ref_hy_chk(xa_ref_alias_part(rawret, sym("result"), rtab, tn, tpset, True), locals, ctx, tn)
 
 # The slots of a `(values T0 T1 ...)` return as `(name T)` specs over the names their `ensures` binds.
+# local
 def xa_ref_slot_specs(slots, idx, acc):
     if (pairp(slots) is None):
         return reverse(acc)
@@ -1043,11 +1080,13 @@ def xa_ref_slot_specs(slots, idx, acc):
 
 # Hygiene of a `struct` or ADT variant's refined-alias fields: the generated constructor's `requires` sees every
 # field name, and the generated accessor's `ensures` binds `result`.
+# local
 def xa_ref_hy_chk_fields(fs, rtab, tn, tpset, ctx):
     return xa_ref_hy_chk_binders(fs, xa_avl_put("result", True, xa_ref_fv_add_names(fs, None)), rtab, tn, tpset, ctx)
 
 # Hygiene of every refined `lambda` of one top-level form, each checked against the binders that actually enclose
 # it plus its own parameters: the locals its always-on guards run under. The form is in declaration position.
+# local
 def xa_ref_hy_chk_form(f, rtab, tn):
     return xa_ref_hy_walk(xa_ref_hy_push_decl(f, cons(None, None), tn, None), rtab, tn)
 
@@ -1079,6 +1118,7 @@ def xa_ref_hy_walk(stk, rtab, tn):
 # contract assertion of each refined typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder under the binders in
 # scope where `xa-ref-lam-fix` places it. A function parameter named `even-p` was called by an `Even` binder's check.
 # Under generic type parameters each such binder's and `lambda`'s types take `xa-ref-tp-chk-node` first.
+# local
 def xa_ref_hy_chk_node(x, hs, env, rtab, tn):
     _tp = (True if (tail(env) is None) else xa_ref_tp_chk_node(x, hs, tail(env), rtab, tn))
     if (al_equal(hs, "lambda") and al_truthy(xa_ref_lam_form_p(x))):
@@ -1103,6 +1143,7 @@ def xa_ref_hy_chk_node(x, hs, env, rtab, tn):
 # parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
 # / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
 # (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
+# local
 def xa_ref_tp_chk_node(x, hs, tps, rtab, tn):
     if (al_equal(hs, "lambda") and al_truthy(xa_ref_lam_form_p(x))):
         sig = xa_split_defun_sig(tail(tail(x)))
@@ -1130,6 +1171,7 @@ def xa_ref_tp_chk_node(x, hs, tps, rtab, tn):
 
 # The type a `lambda` return refines: the head of a two-element `(T pred)` return with a predicate-shaped `pred`, else
 # the return itself.
+# local
 def xa_ref_tp_ret_head(rawret, tn, tps):
     if (pairp(rawret) and
         al_truthy(xa_asm_proper_list_p(rawret)) and
@@ -1140,6 +1182,7 @@ def xa_ref_tp_ret_head(rawret, tn, tps):
         return rawret
 
 # `xa-ref-tp-chk-type` over the type of every `(name T ...)` entry of a parameter or variable list.
+# local
 def xa_ref_tp_chk_specs(ps, tps, rtab, tn):
     if (pairp(ps) is None):
         return True
@@ -1153,6 +1196,7 @@ def xa_ref_tp_chk_specs(ps, tps, rtab, tn):
         return xa_ref_tp_chk_specs(tail(ps), tps, rtab, tn)
 
 # `xa-ref-tp-chk-type` over the type of every typed binding `((name T) init)` of a `let` binding list.
+# local
 def xa_ref_tp_chk_bnds(bs, tps, rtab, tn):
     if (pairp(bs) is None):
         return True
@@ -1168,6 +1212,7 @@ def xa_ref_tp_chk_bnds(bs, tps, rtab, tn):
 # Rejects a type annotation, read through `(? ...)` and the field types of an inline record, that spells a refinement
 # spec `(Base b pred ...)` over a non-parameter base whose binder `b` is in `tps`: "Type error: Type [alias] <base>
 # expects 0 type arguments, got <n>", as the type checks reject it in a generic definition.
+# local
 def xa_ref_tp_chk_type(texpr, tps, rtab, tn):
     u = head(xa_ref_unwrap_opt(texpr, 0))
     if al_truthy(xa_rec_type_p(u)):
@@ -1195,6 +1240,7 @@ def xa_ref_tp_chk_type(texpr, tps, rtab, tn):
         return True
 
 # `xa-ref-tp-chk-type` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+# local
 def xa_ref_tp_chk_leaves(ts, tps, rtab, tn):
     if (ts is None):
         return True
@@ -1206,6 +1252,7 @@ def xa_ref_tp_chk_leaves(ts, tps, rtab, tn):
         )
 
 # True for a typed binding `((name T) init)`, the shape whose refinement `xa-ref-rw-let-bnds` checks.
+# local
 def xa_ref_typed_bnd_p(b):
     return (
         (
@@ -1218,6 +1265,7 @@ def xa_ref_typed_bnd_p(b):
     )
 
 # True for a typed binder `(name T)` of a `let` binding or a `bind` / `mv-let` variable list.
+# local
 def xa_ref_typed_var_p(v):
     return (
         (
@@ -1230,11 +1278,13 @@ def xa_ref_typed_var_p(v):
     )
 
 # Hygiene of one typed binder `(name T)` of form `hs`: its alias-contributed predicate against `locals`.
+# local
 def xa_ref_hy_chk_bnd(v, hs, locals, rtab, tn, tps):
     return xa_ref_hy_chk(xa_ref_alias_part(nth(1, v), head(v), rtab, tn, tps, None), locals, (hs + (" binder " + str(head(v)))), tn)
 
 # Hygiene of a parallel `let` / `par-let`: each refined binding is checked inside its own initializer
 # (`xa-ref-rw-let-bnds`), where the outer scope `locals` and the binder itself are bound and no sibling is.
+# local
 def xa_ref_hy_chk_let_bnds(bs, hs, locals, rtab, tn, tps):
     if (pairp(bs) is None):
         return True
@@ -1249,6 +1299,7 @@ def xa_ref_hy_chk_let_bnds(bs, hs, locals, rtab, tn, tps):
 
 # Hygiene of a `let*`: each refined binding is checked right after it binds (`xa-ref-fold-letstar`), under the outer
 # scope, every earlier binder and itself.
+# local
 def xa_ref_hy_chk_seq_bnds(bs, locals, rtab, tn, tps):
     if (pairp(bs) is None):
         return True
@@ -1266,6 +1317,7 @@ def xa_ref_hy_chk_seq_bnds(bs, locals, rtab, tn, tps):
 
 # Hygiene of a `bind` / `mv-let` variable list: every refined variable is checked at the head of the body
 # (`xa-ref-rw-bind-vars`), where all of the variables are bound.
+# local
 def xa_ref_hy_chk_vars(vs, hs, locals, rtab, tn, tps):
     if (pairp(vs) is None):
         return True
@@ -1279,6 +1331,7 @@ def xa_ref_hy_chk_vars(vs, hs, locals, rtab, tn, tps):
         return xa_ref_hy_chk_vars(tail(vs), hs, locals, rtab, tn, tps)
 
 # Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
+# local
 def xa_ref_hy_chk_lam(x, locs, rtab, tn, tps):
     sig = xa_split_defun_sig(tail(tail(x)))
     return (
@@ -1323,10 +1376,12 @@ def xa_ref_tp_names(ps, tps):
         return xa_ref_tp_names(tail(ps), tps)
 
 # The walker scope `env` with the names a binder or parameter list introduces added to its value binders.
+# local
 def xa_ref_hy_env_add(bs, env):
     return cons(xa_ref_fv_add_names(bs, head(env)), tail(env))
 
 # The walker scope `env` with the one lowercase name `s` added to its value binders.
+# local
 def xa_ref_hy_env_put(s, env):
     return cons(xa_avl_put(s, True, head(env)), tail(env))
 
@@ -1402,6 +1457,7 @@ def xa_ref_hy_push_decl(f, env, tn, stk):
             return xa_ref_hy_push_fields(xa_ref_tail(2, f), denv, tn, stk)
 
 # `xa-ref-hy-push-decl` over every element of an `impl` body after its head; an atom tail holds no form.
+# local
 def xa_ref_hy_push_decls(ms, env, tn, stk):
     if pairp(ms):
         return xa_ref_hy_push_decls(tail(ms), env, tn, xa_ref_hy_push_decl(head(ms), env, tn, stk))
@@ -1413,6 +1469,7 @@ def xa_ref_hy_push_decls(ms, env, tn, stk):
 # `xa-ref-fold-letstar`): the outer scope and the binder itself, plus every earlier binder of a `let*`. Left out, a
 # nested `(let (((w Even) q)) w)` in such a spec escaped the hygiene check, and its `even-p` call reached a local
 # `even-p`.
+# local
 def xa_ref_hy_push_bnd_specs(bs, env, seq, tn, stk):
     if (pairp(bs) is None):
         return stk
@@ -1426,6 +1483,7 @@ def xa_ref_hy_push_bnd_specs(bs, env, seq, tn, stk):
 
 # Pushes the inline spec predicates of each typed `(name T)` variable of a `bind` / `mv-let` under `env`, which binds
 # every variable, as the checks at the head of the body see them (`xa-ref-rw-bind-vars`).
+# local
 def xa_ref_hy_push_var_specs(vs, env, tn, stk):
     if (pairp(vs) is None):
         return stk
@@ -1452,6 +1510,7 @@ def xa_ref_hy_push_lam(x, env, tn, stk):
 # Pushes a definition's code under the scopes its contract lowering gives it: inline parameter refinements, `requires`
 # and `decreases` clauses and the body under the parameters, its `->` return refinement and every leading `ensures`
 # clause under the parameters plus `result`, the return value both are checked against.
+# local
 def xa_ref_hy_push_def(x, env, tn, stk):
     penv = xa_ref_hy_env_add(xa_nth_safe(2, x), env)
     sig = xa_split_defun_sig(xa_ref_tail(3, x))
@@ -1461,6 +1520,7 @@ def xa_ref_hy_push_def(x, env, tn, stk):
 
 # Pushes a definition body: each leading contract clause (never the last form, as `xa-split-defun-contracts` peels
 # them) under `env`, an `ensures` one under `env` plus `result`, then the remaining forms under `env`.
+# local
 def xa_ref_hy_push_body(body, env, stk):
     if (pairp(body) and
         pairp(tail(body)) and
@@ -1520,6 +1580,7 @@ def xa_ref_sig_parts(m):
 # (`xa-ref-hy-push-sig`). Walking a required method as plain code left its parameters and `result` out of scope, so a
 # `(requires ...)` whose refined lambda's guard calls `len` passed a trait parameter `len` by, which the impl's carried
 # copy then called.
+# local
 def xa_ref_hy_push_trait(ms, env, tn, stk):
     if (pairp(ms) is None):
         return stk
@@ -1542,6 +1603,7 @@ def xa_ref_hy_push_sig(m, env, tn, stk):
 
 # Pushes the contract clauses of a required trait method: an `ensures` clause's predicates under `env` plus `result`, a
 # `requires` or `decreases` clause's under `env`, and any other form as one node under `env`.
+# local
 def xa_ref_hy_push_ctrs(cs, env, stk):
     if (pairp(cs) is None):
         return stk
@@ -1664,6 +1726,7 @@ def xa_ref_hy_push_recal(todo, seen, env, tn, stk, n):
             return xa_ref_hy_push_recal(xa_append_fast(xa_ref_type_kids(u, tn), tail(todo)), seen, env, tn, stk, (n + 1))
 
 # `xa-ref-hy-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+# local
 def xa_ref_hy_push_leaves(ts, env, tn, stk):
     if (ts is None):
         return stk
@@ -1686,10 +1749,12 @@ def xa_ref_hy_push_specs(ps, env, tn, stk):
 
 # Pushes a `struct` or ADT variant's field specs under the scope its generated helpers check them in: every field
 # name (the constructor's parameters) and `result` (the accessor's `ensures`), on top of `env`.
+# local
 def xa_ref_hy_push_fields(fs, env, tn, stk):
     return xa_ref_hy_push_specs(fs, xa_ref_hy_env_put("result", xa_ref_hy_env_add(fs, env)), tn, stk)
 
 # Pushes the field specs of every `data` variant, each variant under its own field names (`xa-ref-hy-push-fields`).
+# local
 def xa_ref_hy_push_vars(vs, env, tn, stk):
     if (pairp(vs) is None):
         return stk
@@ -1699,6 +1764,7 @@ def xa_ref_hy_push_vars(vs, env, tn, stk):
         return xa_ref_hy_push_vars(tail(vs), env, tn, stk)
 
 # The list after the first `k` elements of `x`, or nil when `x` is shorter or dotted before that point.
+# local
 def xa_ref_tail(k, x):
     if al_equal(k, 0):
         return x
@@ -1708,6 +1774,7 @@ def xa_ref_tail(k, x):
         return None
 
 # Pushes the initializers of a `let` / `par-let` binding list under the outer scope.
+# local
 def xa_ref_hy_push_inits(bs, env, stk):
     if (pairp(bs) is None):
         return stk
@@ -1717,6 +1784,7 @@ def xa_ref_hy_push_inits(bs, env, stk):
         return xa_ref_hy_push_inits(tail(bs), env, stk)
 
 # Pushes each `let*` initializer under the binders before it, then the body under all of them.
+# local
 def xa_ref_hy_push_seq(bs, env, body, stk):
     if (pairp(bs) is None):
         return xa_air_l_cw_tself_seq_all(body, env, stk)
@@ -1724,6 +1792,7 @@ def xa_ref_hy_push_seq(bs, env, body, stk):
         return xa_ref_hy_push_seq(tail(bs), xa_ref_hy_env_add([head(bs)], env), body, (xa_air_l_cw_tself_seq_all(tail(head(bs)), env, stk) if pairp(head(bs)) else stk))
 
 # Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+# local
 def xa_ref_hy_push_pat_slots(slots, env, tn, stk):
     if (slots is None):
         return stk
@@ -1732,6 +1801,7 @@ def xa_ref_hy_push_pat_slots(slots, env, tn, stk):
         return xa_ref_hy_push_pat_slots(tail(slots), env, tn, (cons(cons(nth(1, s), env), stk) if al_equal(head(s), "D") else (xa_ref_hy_push_spec(nth(1, s), env, tn, stk) if al_equal(head(s), "T") else stk)))
 
 # Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+# local
 def xa_ref_hy_push_pat_code(pat, env, tn, stk):
     if (xa_mpat_pslots_p(pat) is None):
         return stk
@@ -1740,6 +1810,7 @@ def xa_ref_hy_push_pat_code(pat, env, tn, stk):
 
 # Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
 # the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
+# local
 def xa_ref_hy_push_cls(cls, env, tn, stk):
     if (pairp(cls) is None):
         return stk
@@ -1777,6 +1848,7 @@ def xa_ref_rewrap_opt(base, depth):
 # container alias whose element types are refined (`xa-ref-ctr-type-pred`, `xa-ref-ctr-alias-pred`); nil when
 # unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 # alias of the same spelling.
+# local
 def xa_ref_type_pred_base(rawt, to, rtab, tnames, tpset, ctx):
     if (not (xa_ref_recal_tgt(rawt, xa_sb_get_val(" ?recalias", rtab), tpset) is None)):
         return xa_rec_refine_pred(rawt, to, rtab, tnames, tpset, ctx, xa_sb_get_val(" ?recalias", rtab))
@@ -1815,6 +1887,7 @@ def xa_ref_type_pred(rawt, to, rtab, tnames, tpset, ctx):
 
 # Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
 # refinement slot; every other shape is kept verbatim for the existing parameter validation.
+# local
 def xa_ref_rw_binder(p, rtab, tnames, tpset, ctx):
     if ((pairp(p) is None) or
         (xa_asm_proper_list_p(p) is None) or
@@ -1837,6 +1910,7 @@ def xa_ref_rw_binder(p, rtab, tnames, tpset, ctx):
             return [nm, head(r), xa_ref_conj(tail(r), old)]
 
 # Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim.
+# local
 def xa_ref_rw_binders(ps, rtab, tnames, tpset, ctx, acc):
     if (ps is None):
         return reverse(acc)
@@ -1914,6 +1988,7 @@ def xa_ref_ret_pred_form_p(p0, tnames, tpset):
     )
 
 # Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
+# local
 def xa_ref_rw_ret_spec(rawret, rtab, tnames, tpset, ctx):
     r = xa_ref_type_pred(rawret, sym("result"), rtab, tnames, tpset, ctx)
     if (r is None):
@@ -1935,6 +2010,7 @@ def xa_ref_rw_values_slots(slots, idx, rtab, tnames, tpset, ctx, bacc, eacc):
             return xa_ref_rw_values_slots(tail(slots), (idx + 1), rtab, tnames, tpset, ctx, cons(head(r), bacc), cons([sym("ensures"), tail(r)], eacc))
 
 # True when `rawret` is a multi-value `(values T0 ...)` return annotation.
+# local
 def xa_ref_values_ret_p(rawret):
     return (
         (
@@ -1953,6 +2029,7 @@ def xa_ref_values_ret_p(rawret):
 # (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities intact, and wraps the body's
 # writes into refined containers with their element checks (`xa-ref-wr-body`). Its generic type parameters are never
 # aliases.
+# local
 def xa_ref_rw_def(f, rtab, tnames):
     hdr = nth(1, f)
     tps = (nth(2, xa_parse_fn_hdr(hdr, "Function error")) if pairp(hdr) else None)
@@ -1978,6 +2055,7 @@ def xa_ref_rw_def(f, rtab, tnames):
 
 # Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
 # nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+# local
 def xa_ref_promote_fields(fs, tnames, tpset, acc):
     if (fs is None):
         return reverse(acc)
@@ -2000,6 +2078,7 @@ def xa_ref_promote_fields(fs, tnames, tpset, acc):
 # predicate the generated constructor, updater and accessor read. The old grouped field list
 # `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
 # its refined fields are neither skipped nor left unchecked for hygiene.
+# local
 def xa_ref_rw_struct(f, rtab, tnames):
     hdr = nth(1, f)
     tpset = xa_ref_hdr_tpset(hdr)
@@ -2011,6 +2090,7 @@ def xa_ref_rw_struct(f, rtab, tnames):
 
 # True for the grouped field-list syntax, decided exactly as `xa-mac-struct-fields-in-with` unwraps it, with the
 # unit's declared type names standing in for the struct table: one field element that is not itself a field spec.
+# local
 def xa_ref_struct_grouped_p(f, tnames, tpset):
     r2 = tail(tail(f))
     return (
@@ -2044,6 +2124,7 @@ def xa_ref_struct_grouped_p(f, tnames, tpset):
 
 # `xa-mac-field-texpr-p-in` over the unit's declared type names: a type expression, a symbol-headed list, a
 # qualified name or a declared type name.
+# local
 def xa_ref_field_texpr_p(texpr, tnames, tpset):
     if al_truthy(xa_is_type_expr_loop([cons(texpr, None)], None, None, tpset, None, True)):
         return True
@@ -2056,6 +2137,7 @@ def xa_ref_field_texpr_p(texpr, tnames, tpset):
         return None
 
 # Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through.
+# local
 def xa_ref_rw_variant(v, rtab, tnames, tpset, ctx):
     if (pairp(v) is None):
         return v
@@ -2065,6 +2147,7 @@ def xa_ref_rw_variant(v, rtab, tnames, tpset, ctx):
         return cons(head(v), xa_ref_rw_binders(fs, rtab, tnames, tpset, ctx, None))
 
 # Rewrites every variant of a `data` declaration.
+# local
 def xa_ref_rw_vars(vs, rtab, tnames, tpset, ctx, acc):
     if (vs is None):
         return reverse(acc)
@@ -2074,6 +2157,7 @@ def xa_ref_rw_vars(vs, rtab, tnames, tpset, ctx, acc):
         return xa_ref_rw_vars(tail(vs), rtab, tnames, tpset, ctx, cons(xa_ref_rw_variant(head(vs), rtab, tnames, tpset, ctx), acc))
 
 # Rewrites a `data` declaration's variant field specs so ADT constructors inherit their field invariants.
+# local
 def xa_ref_rw_data(f, rtab, tnames):
     hdr = nth(1, f)
     tpset = xa_ref_hdr_tpset(hdr)
@@ -2083,6 +2167,7 @@ def xa_ref_rw_data(f, rtab, tnames):
 # Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
 # existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
 # keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
+# local
 def xa_ref_rw_type_form(f, tnames):
     if ((xa_asm_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
         return f
@@ -2100,6 +2185,7 @@ def xa_ref_rw_type_form(f, tnames):
 
 # Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
 # declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
+# local
 def xa_ref_lam_guard(nm, pred):
     return [
         sym("if"),
@@ -2111,6 +2197,7 @@ def xa_ref_lam_guard(nm, pred):
 # Collects the guard statements of a refined lambda parameter list and the de-refined parameter list itself,
 # returning `(params . guards)`. `tps` are the generic type parameters enclosing the lambda. The reserved element
 # binder of a generated element-check lambda is kept as is: its predicate is the lambda's whole body already.
+# local
 def xa_ref_lam_params(ps, rtab, tnames, tps, pacc, gacc):
     if (ps is None):
         return cons(reverse(pacc), reverse(gacc))
@@ -2128,6 +2215,7 @@ def xa_ref_lam_params(ps, rtab, tnames, tps, pacc, gacc):
 
 # True for a plausible `lambda` parameter list: every entry is a bare symbol or a `(name T [pred])` spec. It
 # keeps a `case` clause keyed on the bare symbol `lambda` from being rewritten as a lambda form.
+# local
 def xa_ref_lam_plist_p(ps):
     if (ps is None):
         return True
@@ -2169,6 +2257,7 @@ def xa_ref_lam_form_p(x):
 
 # Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
 # declared return type at run time.
+# local
 def xa_ref_lam_ret_guard(body, pred):
     return [
         sym("let"),
@@ -2233,6 +2322,7 @@ def xa_ref_rw_lam(x, rtab, tnames, tps):
 
 # Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
 # check under `--check-contracts` and erased to `nil` otherwise.
+# local
 def xa_ref_mk_assert(pred, who, nm):
     return [
         sym("__xa_contract_assert"),
@@ -2304,6 +2394,7 @@ def xa_ref_fold_letstar(rbnds, body, rtab, tnames, tps):
         return xa_ref_fold_letstar(tail(rbnds), nbody, rtab, tnames, tps)
 
 # Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+# local
 def xa_ref_rw_let_form(node, hn, rtab, tnames, tps):
     if ((xa_asm_proper_list_p(node) is None) or
         (xa_list_len(node) < 3) or
@@ -2320,6 +2411,7 @@ def xa_ref_rw_let_form(node, hn, rtab, tnames, tps):
             return cons(head(node), cons(head(r), tail(tail(node))))
 
 # Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
+# local
 def xa_ref_rw_bind_vars(vars, who, rtab, tnames, tps, vacc, gacc):
     if (pairp(vars) is None):
         return cons(reverse(vacc), reverse(gacc))
@@ -2340,6 +2432,7 @@ def xa_ref_rw_bind_vars(vars, who, rtab, tnames, tps, vacc, gacc):
             return xa_ref_rw_bind_vars(tail(vars), who, rtab, tnames, tps, cons(v, vacc), gacc)
 
 # Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+# local
 def xa_ref_rw_bind_form(node, hn, rtab, tnames, tps):
     if ((xa_asm_proper_list_p(node) is None) or
         (xa_list_len(node) < 4) or
@@ -2355,6 +2448,7 @@ def xa_ref_rw_bind_form(node, hn, rtab, tnames, tps):
 
 # Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
 # still short-circuits to `else` and later initializers never see an unvalidated value.
+# local
 def xa_ref_rw_some_bnds(bnds, who, rtab, tnames, tps, bacc, chg):
     if (pairp(bnds) is None):
         return cons(reverse(bacc), chg)
@@ -2388,6 +2482,7 @@ def xa_ref_rw_some_bnds(bnds, who, rtab, tnames, tps, bacc, chg):
             return xa_ref_rw_some_bnds(tail(bnds), who, rtab, tnames, tps, cons(b, bacc), chg)
 
 # Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+# local
 def xa_ref_rw_some_form(node, hn, rtab, tnames, tps):
     if ((xa_asm_proper_list_p(node) is None) or
         (xa_list_len(node) < 3) or
@@ -2405,6 +2500,7 @@ def xa_ref_rw_some_form(node, hn, rtab, tnames, tps):
 # Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
 # after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 # parameters in scope, which a binder's type names as the parameter, never as a refined alias.
+# local
 def xa_ref_lam_fix(node, rtab, tnames, tps):
     if al_truthy(xa_ref_lam_form_p(node)):
         return xa_ref_rw_lam(node, rtab, tnames, tps)
@@ -2429,6 +2525,7 @@ def xa_ref_lam_fix(node, rtab, tnames, tps):
 # had its tail rewritten as a lambda. `tps` are the generic type parameters in scope, opened by the declarations around
 # the tree (`xa-ref-lam-decl`), so `(lambda ((y E)) ...)` in `(def (id E) ...)` reads `E` as the parameter: reading it
 # as a refined alias `E` guarded a type variable with `even-p` in every build. No node of the tree opens any.
+# local
 def xa_ref_lam_eval(x, rtab, tnames, tps, elem, kstk):
     if (pairp(x) is None):
         return xa_ref_lam_cont(x, rtab, tnames, kstk)
@@ -2444,6 +2541,7 @@ def xa_ref_lam_eval(x, rtab, tnames, tps, elem, kstk):
 # Rewrites one form in declaration position, a top-level form or a member of a top-level `impl` / `trait` body: a
 # generic definition, `trait`, parameterized `impl` or generic `struct` / `data` opens its type parameters for
 # everything inside it (`xa-ref-scope-tps`), and the members of an `impl` / `trait` body are declarations in turn.
+# local
 def xa_ref_lam_decl(f, rtab, tnames, tps):
     if (pairp(f) is None):
         return f
@@ -2455,6 +2553,7 @@ def xa_ref_lam_decl(f, rtab, tnames, tps):
             return xa_ref_lam_eval(f, rtab, tnames, ntps, True, None)
 
 # `xa-ref-lam-decl` over every member of an `impl` / `trait` body, an improper tail kept verbatim.
+# local
 def xa_ref_lam_decls(ms, rtab, tnames, tps, acc):
     if pairp(ms):
         return xa_ref_lam_decls(tail(ms), rtab, tnames, tps, cons(xa_ref_lam_decl(head(ms), rtab, tnames, tps), acc))
@@ -2466,6 +2565,7 @@ def xa_ref_lam_decls(ms, rtab, tnames, tps, acc):
 # `,` / `,@` hole. The depth follows `xa-qq-eval`: a nested backquote deepens the template and a hole at a positive
 # depth only shallows it. `vl` marks the rest of a vector literal's element list, whose elements are each a template
 # but whose tail is never itself a hole or a nested form.
+# local
 def xa_ref_qq_eval(x, qd, vl, rtab, tnames, tps, kstk):
     if (pairp(x) is None):
         return xa_ref_lam_cont(x, rtab, tnames, kstk)
@@ -2485,6 +2585,7 @@ def xa_ref_qq_eval(x, qd, vl, rtab, tnames, tps, kstk):
 # cell's tail and frame 1 joins it and, for an element cell, rewrites a completed lambda or typed `let` / `bind`, each
 # carrying the type parameters in scope at its cell and whether it is an element; frame 2 walks a template cell's tail
 # and frame 3 joins a template cell untouched; frame 4 rewraps a hole or a nested backquote around its rebuilt operand.
+# local
 def xa_ref_lam_cont(val, rtab, tnames, kstk):
     if (kstk is None):
         return val
@@ -2508,6 +2609,7 @@ def xa_ref_lam_cont(val, rtab, tnames, kstk):
             return xa_ref_lam_cont([nth(1, fr), val], rtab, tnames, rem)
 
 # Rewrites refined `lambda` binders across every top-level form of the unit, each in declaration position.
+# local
 def xa_ref_rw_lams(forms, rtab, tnames, acc):
     if (forms is None):
         return reverse(acc)
@@ -2516,6 +2618,7 @@ def xa_ref_rw_lams(forms, rtab, tnames, acc):
         return xa_ref_rw_lams(tail(forms), rtab, tnames, cons(xa_ref_lam_decl(head(forms), rtab, tnames, None), acc))
 
 # True for the definition heads whose signature carries refinable parameters and return types.
+# local
 def xa_ref_def_head_p(hn):
     return xa_str_in(hn, "def", "def-", "defun", "defun-local")
 
@@ -2557,6 +2660,7 @@ def xa_ref_spec_maybe_p(ty):
 # Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
 # `?`, `or`, a record field or a container element, or as the compound type heading a two-element `(T pred)` return,
 # `-> ((i64 q (> q 0)) (> result 0))`). Conservatively returns `t` if the node budget is exceeded.
+# local
 def xa_ref_ty_refined_loop(stk, n):
     if (stk is None):
         return None
@@ -2579,11 +2683,13 @@ def xa_ref_ty_refined_loop(stk, n):
             return xa_ref_ty_refined_loop(rem, (n + 1))
 
 # True when raw type `ty` may hold an inline refinement spec at any depth.
+# local
 def xa_ref_ty_refined_p(ty):
     return (xa_ref_ty_refined_loop([ty], 0) if pairp(ty) else None)
 
 # True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
 # without refined aliases still need the pass.
+# local
 def xa_ref_binders_refined_p(ps):
     if (pairp(ps) is None):
         return None
@@ -2614,6 +2720,7 @@ def xa_ref_lam_strip_preds(ps):
     return xa_ref_lam_strip_loop(ps, None)
 
 # Worker of `xa-ref-lam-strip-preds`.
+# local
 def xa_ref_lam_strip_loop(ps, acc):
     if (ps is None):
         return reverse(acc)
@@ -2628,6 +2735,7 @@ def xa_ref_lam_strip_loop(ps, acc):
         return xa_ref_lam_strip_loop(tail(ps), cons(head(ps), acc))
 
 # True when any variant of a `data` form nests an inline refined field spec.
+# local
 def xa_ref_vars_refined_p(vs):
     if (pairp(vs) is None):
         return None
@@ -2637,6 +2745,7 @@ def xa_ref_vars_refined_p(vs):
         return xa_ref_vars_refined_p(tail(vs))
 
 # True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
+# local
 def xa_ref_ret_refined_p(rest):
     sig = xa_split_defun_sig(rest)
     return (xa_ref_ty_refined_p(nth(1, sig)) if al_truthy(nth(0, sig)) else None)
@@ -2671,6 +2780,7 @@ def xa_ref_needs_top_p(forms):
                 return xa_ref_needs_top_p(tail(forms))
 
 # True when a definition form carries an inline refinement on a parameter or on its `->` return.
+# local
 def xa_ref_def_refined_p(f):
     return (
         (
@@ -2686,6 +2796,7 @@ def xa_ref_def_refined_p(f):
 # refinement. Only the desugaring turns it into the contract and base type the trait lowering compares, so an `impl`
 # whose unit had no other refinement syntax failed "must return i64" on `-> (i64 r (> r 0))` in every compiled build
 # while alien-eval ran it.
+# local
 def xa_ref_members_refined_p(ms):
     if (pairp(ms) is None):
         return None
@@ -2702,6 +2813,7 @@ def xa_ref_members_refined_p(ms):
         return xa_ref_members_refined_p(tail(ms))
 
 # True when string `s` contains an ASCII uppercase letter from index `i` onward.
+# local
 def xa_ref_has_upper_p(s, i, n):
     if (i >= n):
         return None
@@ -2712,6 +2824,7 @@ def xa_ref_has_upper_p(s, i, n):
 
 # Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
 # 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
+# local
 def xa_ref_lam_head_kind(c):
     if ((c is None) or (not symbolp(c))):
         return 0
@@ -2747,6 +2860,7 @@ def xa_ref_lam_head_kind(c):
 
 # Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
 # as form heads.
+# local
 def xa_ref_lam_push_spine(xs, rem):
     if (xs is None):
         return rem
@@ -2764,6 +2878,7 @@ def xa_ref_lam_push_spine(xs, rem):
 # element of a node is pushed on its own, never a list tail, which `(list quasiquote (lambda ...))` made read as a
 # quasiquote. Quoted data and vector literals are skipped and a `quasiquote` contributes only its holes' code
 # (`xa-ref-qq-code`); heads are classified without allocating (`xa-ref-lam-head-kind`).
+# local
 def xa_ref_lam_refined_p(stk):
     if (stk is None):
         return None
@@ -2786,6 +2901,7 @@ def xa_ref_lam_refined_p(stk):
 # True when one code node, its head classified by `xa-ref-lam-head-kind` as `hk`, carries an inline refinement the
 # desugaring reads: a `lambda` parameter or `->` return (over a parameter list `xa-ref-lam-form-p` accepts), or a
 # typed binder of a `let` / `let*` / `par-let` binding list or of a `bind` / `mv-let` variable list.
+# local
 def xa_ref_node_refined_p(x, hk):
     if (pairp(tail(x)) is None):
         return None
@@ -2821,6 +2937,7 @@ def xa_ref_node_refined_p(x, hk):
         return None
 
 # True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement.
+# local
 def xa_ref_bnds_refined_p(bs):
     if (pairp(bs) is None):
         return None
@@ -2839,6 +2956,7 @@ def xa_ref_needs_p(forms):
         return True
 
 # Rewrites all top-level declarations of the unit under the resolved refinement table.
+# local
 def xa_ref_rw_top(forms, rtab, tnames, acc):
     if (forms is None):
         return reverse(acc)
@@ -2889,6 +3007,7 @@ def xa_ref_names_alias_loop(stk, rtab, skip):
 
 # Scans one resolved alias level by level, so each level's predicates are checked with that level's own
 # binder exempted; returns the offending alias name or nil.
+# local
 def xa_ref_self_hit_lvs(lvs, fset):
     if (lvs is None):
         return None
@@ -2917,6 +3036,7 @@ def xa_ref_chk_no_self(names, rtab, fset):
             raise RuntimeError(("Type error: refinement predicate of " + (nm + (" may not name the refined type alias " + hit))))
 
 # True for a record alias declaration `(type Name (record ...))`, generic `(type (Name a) ...)` included.
+# local
 def xa_ref_rec_alias_form_p(f):
     return (
         (
@@ -2937,6 +3057,7 @@ def xa_ref_rec_alias_form_p(f):
     )
 
 # Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape.
+# local
 def xa_ref_type_form_name(hdr):
     if (symbolp(hdr) and (not (hdr is None))):
         return xa_ref_low(hdr)
@@ -2956,6 +3077,7 @@ def xa_ref_rec_alias_set(forms, extra):
         return xa_ref_rec_alias_fix(forms, seed, 0)
 
 # The names of the record alias declarations among `forms` added to `acc`.
+# local
 def xa_ref_rec_alias_seed(forms, acc):
     if (forms is None):
         return acc
@@ -2965,6 +3087,7 @@ def xa_ref_rec_alias_seed(forms, acc):
         return xa_ref_rec_alias_seed(tail(forms), acc)
 
 # Adds every alias whose symbol target is in `set` until a pass adds none (at most 64 passes, one per chain link).
+# local
 def xa_ref_rec_alias_fix(forms, set_2, n):
     r = xa_ref_rec_alias_step(forms, set_2, 0)
     if (al_equal(tail(r), 0) or (n > 64)):
@@ -2973,6 +3096,7 @@ def xa_ref_rec_alias_fix(forms, set_2, n):
         return xa_ref_rec_alias_fix(forms, head(r), (n + 1))
 
 # One pass of `xa-ref-rec-alias-fix` as `(set . added-count)`.
+# local
 def xa_ref_rec_alias_step(forms, set_2, added):
     if (forms is None):
         return cons(set_2, added)
@@ -3012,6 +3136,7 @@ def xa_ref_chk_rec_cycles(forms, ratab, ctab, tnames):
 # record (`xa-ref-rec-leaves`), the key and element types of a container (`xa-ref-ctr-elems`), the target of a record,
 # container or parameterized record alias, each alias followed once (`seen`, at most 4096 steps). Predicates are code,
 # never followed (`xa-ref-chk-rec-self` bans a record alias there).
+# local
 def xa_ref_rec_cyc_walk(todo, start, seen, ratab, ctab, tnames, n):
     if ((todo is None) or (n > 4096)):
         return None
@@ -3039,6 +3164,7 @@ def xa_ref_rec_cyc_walk(todo, start, seen, ratab, ctab, tnames, n):
             return xa_ref_rec_cyc_walk(xa_append_fast(nxt, rest), start, xa_avl_put(h, True, seen), ratab, ctab, tnames, (n + 1))
 
 # True when the plain alias chain from `nm` (`(type L2 L)`, at most 16 hops) passes through the alias `start`.
+# local
 def xa_ref_rec_chain_hit_p(nm, start, ratab, n):
     e = xa_sb_get_val(nm, ratab)
     if ((n > 16) or (e is None) or (symbolp(e) is None)):
@@ -3090,6 +3216,7 @@ def xa_ref_rec_self_hit(ts, rset, tn, tps):
 # exactly as the same definition does at top level. `ctps` holds the type parameters of the enclosing
 # parameterized impl, which a member's `(x a)` names as surely as its own generic header. Writes into refined
 # containers in the body get their element checks (`xa-ref-wr-body`).
+# local
 def xa_ref_rw_member_def(f, rtab, tnames, ctps):
     hdr = nth(1, f)
     tps = (nth(2, xa_parse_fn_hdr(hdr, "Function error")) if pairp(hdr) else None)
@@ -3166,6 +3293,7 @@ def xa_ref_rw_trait(f, rtab, tnames, ctps):
     return cons(head(f), cons(nth(1, f), xa_ref_rw_trait_ms(xa_ref_tail(2, f), rtab, tnames, ctps, None)))
 
 # Rewrites each member of a trait body (`xa-ref-rw-trait`); a `:super <spec>` clause and any other entry stay verbatim.
+# local
 def xa_ref_rw_trait_ms(ms, rtab, tnames, ctps, acc):
     if (pairp(ms) is None):
         return xa_rev_prepend(acc, ms)
@@ -3184,6 +3312,7 @@ def xa_ref_rw_trait_ms(ms, rtab, tnames, ctps, acc):
 
 # One default `(def m ((x T) ...) -> R [!cap] body ...)` of a trait with its refinements lowered into leading contract
 # clauses, which the trait parser reads as the method's own contracts (`xa-ref-rw-trait`).
+# local
 def xa_ref_rw_trait_def(f, rtab, tnames, ctps):
     hdr = nth(1, f)
     tps = (nth(2, xa_parse_fn_hdr(hdr, "Function error")) if pairp(hdr) else None)
@@ -3220,6 +3349,7 @@ def xa_ref_rw_trait_sig(m, rtab, tnames, ctps):
 
 # The parameters of a trait method with every refined two-element `(x T)` entry at its base type, consed onto one
 # `(requires pred)` clause per refined entry in order; any other entry stays verbatim for the trait parser.
+# local
 def xa_ref_trait_params(ps, rtab, tnames, tpset, ctx, pacc, racc):
     if (pairp(ps) is None):
         return cons(xa_rev_prepend(pacc, ps), reverse(racc))
@@ -3268,6 +3398,7 @@ def xa_ref_refined_names(forms):
     return xa_ref_refined_names_loop(forms, xa_ref_collect_tnames(forms, None), None)
 
 # Worker of `xa-ref-refined-names` with the unit's declared type names resolved once.
+# local
 def xa_ref_refined_names_loop(forms, tnames, acc):
     if (forms is None):
         return reverse(acc)
@@ -3299,6 +3430,7 @@ def xa_ref_lower_lams(names, src, tnames, acc):
         return xa_ref_lower_lams(tail(names), src, tnames, xa_avl_put(head(names), xa_ref_lower_lvs(xa_sb_get_val(head(names), src), tnames, None), acc))
 
 # `xa-ref-lower-lams` over the `(binder . predicates)` levels of one resolved alias.
+# local
 def xa_ref_lower_lvs(lvs, tnames, acc):
     if (lvs is None):
         return reverse(acc)
@@ -3338,6 +3470,7 @@ def xa_ref_lower_rec(typ, rtab, tnames, tps):
 # `xa-ref-lower-rec` of a type with its `(? ...)` wrappers already peeled: a record's field types and a container's
 # type arguments are lowered in turn, so a spec inside `(:v (vec (i64 p (let (((z Even) p)) t))))` is lowered too
 # (left as written, a `let` or `lambda` binder typed with such a record alias waived `Even`).
+# local
 def xa_ref_lower_rec_core(typ, rtab, tnames, tps):
     if al_truthy(xa_rec_type_p(typ)):
         return cons(head(typ), xa_ref_lower_rec_items(tail(typ), rtab, tnames, tps, None))
@@ -3349,6 +3482,7 @@ def xa_ref_lower_rec_core(typ, rtab, tnames, tps):
         return typ
 
 # `xa-ref-lower-rec` over each type argument of a container annotation (a length index is kept as it is).
+# local
 def xa_ref_lower_rec_list(xs, rtab, tnames, tps, acc):
     if (pairp(xs) is None):
         return xa_rev_prepend(acc, xs)
@@ -3356,6 +3490,7 @@ def xa_ref_lower_rec_list(xs, rtab, tnames, tps, acc):
         return xa_ref_lower_rec_list(tail(xs), rtab, tnames, tps, cons(xa_ref_lower_rec(head(xs), rtab, tnames, tps), acc))
 
 # Lowers the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+# local
 def xa_ref_lower_rec_items(items, rtab, tnames, tps, acc):
     if (pairp(items) is None):
         return xa_rev_prepend(acc, items)
@@ -3405,6 +3540,7 @@ def xa_ref_chk_exported(forms, names, rtab, tn):
         )
 
 # Worker of `xa-ref-chk-exported` over the unit's alias names; a top-level or private alias is exempt.
+# local
 def xa_ref_chk_exported_loop(names, rtab, pm):
     if (names is None):
         return True
@@ -3422,6 +3558,7 @@ def xa_ref_chk_exported_loop(names, rtab, pm):
             return xa_ref_exported_err(nm, hit)
 
 # Raises the diagnostic for exported alias `nm` reaching the private `(name . module)` symbol `hit`.
+# local
 def xa_ref_exported_err(nm, hit):
     pn = head(hit)
     psl = xa_mod_last_slash(pn, 0, -1)
@@ -3433,6 +3570,7 @@ def xa_ref_exported_err(nm, hit):
 # them, so `(type Cfg (record (:port (i64 p (pos-p p)))))` over a `def-` helper `pos-p` failed "symbol pos-p is not
 # exported" in every single-unit build while `--xao-cache` and alien-eval called the private helper from outside the
 # module, and an exported `(type Evens (vec PrivEven))` or `(:v (vec PrivEven))` field went unaudited.
+# local
 def xa_ref_chk_exported_recs(forms, rtab, tn, pm):
     if (forms is None):
         return True
@@ -3453,6 +3591,7 @@ def xa_ref_chk_exported_recs(forms, rtab, tn, pm):
         return xa_ref_chk_exported_recs(tail(forms), rtab, tn, pm)
 
 # True for a `(type Name T)` declaration of a container alias the table of `rtab` keeps (`xa-ref-collect-ctr-aliases`).
+# local
 def xa_ref_ctr_alias_form_p(f, rtab):
     return (
         (
@@ -3517,6 +3656,7 @@ def xa_ref_rec_reach(todo, seen, rtab, tn, tps, acc, n):
             return xa_ref_rec_reach(tail(todo), seen, rtab, tn, tps, acc, (n + 1))
 
 # First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil.
+# local
 def xa_ref_priv_hit(stk, pm):
     if (stk is None):
         return None
@@ -3593,6 +3733,7 @@ def xa_ref_vecset_seal(hn, name):
     raise RuntimeError(("Type error: " + (hn + (" cannot mutate or forge struct/ADT value of type " + (name + ("; use constructor or " + (name + "-with-<field>")))))))
 
 # Declared struct or ADT name of one closed-union member, or nil when the member names no declared type.
+# local
 def xa_ref_union_mem_nm(m, st0):
     nm = (al_sub(m, 7, al_len(m)) if (stringp(m) and al_truthy(xa_ref_prefix_p(m, "struct:"))) else (nth(1, m) if (pairp(m) and al_equal(head(m), "g") and stringp(nth(1, m))) else None))
     if ((nm is None) or (xa_sb_get_val((" ?typmeta:" + nm), st0) is None)):
@@ -3601,12 +3742,14 @@ def xa_ref_union_mem_nm(m, st0):
         return nm
 
 # Node budget of the write-seal type walk, so a pathological type code can never make the seal loop.
+# local
 def xa_ref_seal_lim():
     return 4096
 
 # Direct children of a union-shaped type code: the member list of a closed union `("or" (m ...))`, both
 # sides of the two-sided join `("u" t1 t2)` that `pfold` and friends build, and the inner type of a
 # nullable `("?" t)`. Nil for every other type code, which the struct and ADT paths own.
+# local
 def xa_ref_union_parts(t0):
     if (pairp(t0) is None):
         return None
@@ -3622,6 +3765,7 @@ def xa_ref_union_parts(t0):
 # Seals the first declared struct or ADT reachable through the union wrappers of a written type, opening
 # `("or" ...)`, `("u" t1 t2)` and `("?" ...)` as it goes. A worklist rather than recursion, so a union
 # nested inside a union (a `pfold` accumulator joined with an optional, say) is opened to the same depth.
+# local
 def xa_ref_vecset_seal_stk(stk, hn, st0, n):
     if (stk is None):
         return True
@@ -3641,6 +3785,7 @@ def xa_ref_vecset_or_seal(hn, t0, st0):
 
 # Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
 # instantiation bound to it, or the token unchanged when the alias does not parameterize it.
+# local
 def xa_ta_sub_eff_tok(x, submap):
     if (symbolp(x) is None):
         return x
@@ -3653,6 +3798,7 @@ def xa_ta_sub_eff_tok(x, submap):
 
 # Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
 # argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
+# local
 def xa_ta_sub_eff_list(xs, submap, acc):
     if (pairp(xs) is None):
         return reverse(acc)
@@ -3684,6 +3830,7 @@ def xa_ta_sub_eff(eff, submap):
 # Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` or `__xa_contract_check`
 # marker. The worklist holds element forms only, so a list tail such as the `(quasiquote ...)` of
 # `(list quasiquote (let ...))` is never read as a form and skipped with the marker inside it.
+# local
 def xa_ref_has_assert_p(stk):
     if (stk is None):
         return None
@@ -3707,6 +3854,7 @@ def xa_ref_has_assert_p(stk):
 # `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and
 # every `__xa_contract_check` write-check marker through `xa-ref-lower-check`. `elem` marks an element form: only one
 # is a quoted datum or a marker, never a list tail.
+# local
 def xa_ref_lower_assert_ev(x, check_p, elem, kstk):
     if (pairp(x) is None):
         return xa_ref_lower_assert_cont(x, check_p, kstk)
@@ -3719,6 +3867,7 @@ def xa_ref_lower_assert_ev(x, check_p, elem, kstk):
 
 # Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` and
 # `__xa_contract_check` element nodes.
+# local
 def xa_ref_lower_assert_cont(val, check_p, kstk):
     if (kstk is None):
         return val
@@ -3746,6 +3895,7 @@ def xa_ref_lower_assert_cont(val, check_p, kstk):
 
 # Lowers one `(__xa_contract_check expr var pred msg)` write-check marker: under `--check-contracts` the value is
 # bound once to `var` and returned only when `pred` holds, otherwise the marker erases to `expr` itself.
+# local
 def xa_ref_lower_check(node, check_p):
     if al_truthy(check_p):
         return [

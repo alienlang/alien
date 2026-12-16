@@ -87,7 +87,8 @@ export function xaCapOneMask(c: unknown): unknown {
 }
 
 /** Folds a list of capability names into a combined capability bitmask. */
-export function xaCapsToMaskLoop(caps: unknown, acc: unknown): unknown {
+// local
+function xaCapsToMaskLoop(caps: unknown, acc: unknown): unknown {
   if ((caps === null)) {
     return acc;
   } else {
@@ -119,7 +120,8 @@ export function xaMaskToCaps(mask: unknown): unknown {
 }
 
 /** Inserts a non-nil string into a small deduplicated capability/callee list. */
-export function xaFncapAddCap(c: unknown, acc: unknown): unknown {
+// local
+function xaFncapAddCap(c: unknown, acc: unknown): unknown {
   if ((c === null)) {
     return acc;
   } else if (stringp(c)) {
@@ -145,7 +147,8 @@ export function xaFncapUnionCaps(cs: unknown, acc: unknown): unknown {
 }
 
 /** Separates `"dyn"` from concrete capability names in a function's declared capability list. */
-export function xaFncapSplitDyn(cs: unknown, hasdyn: unknown, acc: unknown): unknown {
+// local
+function xaFncapSplitDyn(cs: unknown, hasdyn: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return cons(hasdyn, reverse(acc));
   } else if (al_equal(head(cs), "dyn")) {
@@ -222,12 +225,14 @@ export function xaFncapPushLetstar(bnds: unknown, bnd: unknown, stk: unknown): u
  * Scan state: (caps_mask calset callist ind effesc escfns esclams pmapfns pmaplams escbis hasu targs evars)
  * Allocates an empty 13-slot capability scan state seeded with initial capability mask `caps0`.
  */
-export function xaFncapStNew(caps0: unknown): unknown {
+// local
+function xaFncapStNew(caps0: unknown): unknown {
   return [caps0, null, null, null, null, null, null, null, null, null, 0n, null, null];
 }
 
 /** Sets a required capability's bit in slot 0 of the capability scan state. */
-export function xaFncapStCap(st: unknown, rc: unknown): unknown {
+// local
+function xaFncapStCap(st: unknown, rc: unknown): unknown {
   if ((rc === null)) {
     return st;
   } else {
@@ -256,7 +261,8 @@ export function xaFncapStCap(st: unknown, rc: unknown): unknown {
 }
 
 /** Bitwise-ORs a capability bitmask directly into slot 0 of the capability scan state. */
-export function xaFncapStMask(st: unknown, mask: unknown): unknown {
+// local
+function xaFncapStMask(st: unknown, mask: unknown): unknown {
   const oldm = nth(0n, st);
   if (al_equal((oldm & mask), mask)) {
     return st;
@@ -280,7 +286,8 @@ export function xaFncapStMask(st: unknown, mask: unknown): unknown {
 }
 
 /** Unions invoked polymorphic effect variable names `evs` into slot 12 (`evars`) of the capability scan state. */
-export function xaFncapStEvars(st: unknown, evs: unknown): unknown {
+// local
+function xaFncapStEvars(st: unknown, evs: unknown): unknown {
   if ((evs === null)) {
     return st;
   } else {
@@ -303,7 +310,8 @@ export function xaFncapStEvars(st: unknown, evs: unknown): unknown {
 }
 
 /** Records a typed-effect call-site argument entry in slot 11 (`targs`) of the capability scan state. */
-export function xaFncapStTarg(st: unknown, item: unknown): unknown {
+// local
+function xaFncapStTarg(st: unknown, item: unknown): unknown {
   return [
     nth(0n, st),
     nth(1n, st),
@@ -322,7 +330,8 @@ export function xaFncapStTarg(st: unknown, item: unknown): unknown {
 }
 
 /** Records a direct user-function call dependency in slots 1–2 of the capability scan state. */
-export function xaFncapStCallee(st: unknown, hn: unknown): unknown {
+// local
+function xaFncapStCallee(st: unknown, hn: unknown): unknown {
   if ((!(xaSbHasP(hn, nth(1n, st)) === null))) {
     return st;
   } else {
@@ -348,7 +357,8 @@ export function xaFncapStCallee(st: unknown, hn: unknown): unknown {
  * Marks slot 3 (`ind`) when a function performs an indirect/dynamic closure call whose target carries no
  * tracked effect; `t` always wins over an earlier effect-tracked `'tracked` marker.
  */
-export function xaFncapStInd(st: unknown): unknown {
+// local
+function xaFncapStInd(st: unknown): unknown {
   if (al_eq(nth(3n, st), true)) {
     return st;
   } else {
@@ -375,7 +385,8 @@ export function xaFncapStInd(st: unknown): unknown {
  * type the effect checker already charges the caller for (a callback read out of an `(Router !e)` field,
  * say), so `!dyn` isolation does not have to cover it even when the module has escaping effectful closures.
  */
-export function xaFncapStIndTracked(st: unknown): unknown {
+// local
+function xaFncapStIndTracked(st: unknown): unknown {
   if ((nth(3n, st) === null)) {
     return [
       nth(0n, st),
@@ -401,7 +412,8 @@ export function xaFncapStIndTracked(st: unknown): unknown {
  * Joins two indirection markers: an untracked call (`t`) wins over an effect-tracked one (`'tracked`),
  * which wins over no indirection at all.
  */
-export function xaFncapIndJoin(a: unknown, b: unknown): unknown {
+// local
+function xaFncapIndJoin(a: unknown, b: unknown): unknown {
   if ((al_eq(a, true) || al_eq(b, true))) {
     return true;
   } else if (((a === null) && (b === null))) {
@@ -414,7 +426,8 @@ export function xaFncapIndJoin(a: unknown, b: unknown): unknown {
 }
 
 /** Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, and `escbis`). */
-export function xaFncapStEscbi(st: unknown, nm: unknown, rc: unknown): unknown {
+// local
+function xaFncapStEscbi(st: unknown, nm: unknown, rc: unknown): unknown {
   const nc = (nth(0n, st) | xaCapOneMask(rc));
   const nb = xaFncapAddCap(nm, nth(9n, st));
   return [
@@ -438,12 +451,14 @@ export function xaFncapStEscbi(st: unknown, nm: unknown, rc: unknown): unknown {
  * Records an effect-carrying parameter or binding escaping as a first-class value: same bookkeeping as
  * `xa-fncap-st-escbi`, but tagged so the `!dyn` diagnostic does not call it an effectful builtin.
  */
-export function xaFncapStEscpv(st: unknown, nm: unknown, rc: unknown): unknown {
+// local
+function xaFncapStEscpv(st: unknown, nm: unknown, rc: unknown): unknown {
   return xaFncapStEscbi(st, (" ?pv " + nm), rc);
 }
 
 /** Records a user function escaping as a first-class value in `escfns` (slot 5) for post-fixpoint effect checks. */
-export function xaFncapStEscfn(st: unknown, nm: unknown): unknown {
+// local
+function xaFncapStEscfn(st: unknown, nm: unknown): unknown {
   const nf = xaFncapAddCap(nm, nth(5n, st));
   return [
     nth(0n, st),
@@ -463,7 +478,8 @@ export function xaFncapStEscfn(st: unknown, nm: unknown): unknown {
 }
 
 /** Records an escaping `lambda` `(bnd body)` in `esclams` (slot 6) for deferred nested effect analysis. */
-export function xaFncapStEsclam(st: unknown, nbnd: unknown, lbody: unknown): unknown {
+// local
+function xaFncapStEsclam(st: unknown, nbnd: unknown, lbody: unknown): unknown {
   return [
     nth(0n, st),
     nth(1n, st),
@@ -485,7 +501,8 @@ export function xaFncapStEsclam(st: unknown, nbnd: unknown, lbody: unknown): unk
  * Records a user function passed as a parallel worker (`pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) for
  * purity verification.
  */
-export function xaFncapStPmapfn(st: unknown, nm: unknown): unknown {
+// local
+function xaFncapStPmapfn(st: unknown, nm: unknown): unknown {
   const np = xaFncapAddCap(nm, nth(7n, st));
   return [
     nth(0n, st),
@@ -505,7 +522,8 @@ export function xaFncapStPmapfn(st: unknown, nm: unknown): unknown {
 }
 
 /** Records an inline lambda passed as a parallel worker in `pmaplams` (slot 8) for worker-purity verification. */
-export function xaFncapStPmaplam(st: unknown, nbnd: unknown, lbody: unknown): unknown {
+// local
+function xaFncapStPmaplam(st: unknown, nbnd: unknown, lbody: unknown): unknown {
   return [
     nth(0n, st),
     nth(1n, st),
@@ -527,7 +545,8 @@ export function xaFncapStPmaplam(st: unknown, nbnd: unknown, lbody: unknown): un
  * Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
  * `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
  */
-export function xaFncapStUniqBit(st: unknown, bit: unknown): unknown {
+// local
+function xaFncapStUniqBit(st: unknown, bit: unknown): unknown {
   const old = nth(10n, st);
   if (((old & bit) === bit)) {
     return st;
@@ -554,7 +573,8 @@ export function xaFncapStUniqBit(st: unknown, bit: unknown): unknown {
  * Sets bit 1 of `hasu` (slot 10) when `__xa_uniq`, `with-arena`, or a `!T` lambda param is encountered to
  * trigger uniqueness checking.
  */
-export function xaFncapStUniq(st: unknown): unknown {
+// local
+function xaFncapStUniq(st: unknown): unknown {
   return xaFncapStUniqBit(st, 1n);
 }
 
@@ -586,7 +606,8 @@ export function xaFncapRawtFnEff(rawt: unknown): unknown {
  * True when a raw union member without an explicit `(fn ... eff)` annotation may still hold an unannotated callable
  * (`any`, bare `fn`/`function`, effect-less `(fn ...)`/`(function ...)`, or a nullable wrapper around one).
  */
-export function xaFncapRawtMayBeFnP(rawt: unknown): unknown {
+// local
+function xaFncapRawtMayBeFnP(rawt: unknown): unknown {
   if ((rawt === null)) {
     return null;
   } else if (symbolp(rawt)) {
@@ -609,7 +630,8 @@ export function xaFncapRawtMayBeFnP(rawt: unknown): unknown {
  * Worker of `xa-fncap-rawt-or-fn-eff` joining the effects of every effect-annotated callable member in a union,
  * returning `nil` (opaque callable) if any member may hold an unannotated callable or if no member carries an effect.
  */
-export function xaFncapRawtOrFnEffLoop(ms: unknown, found: unknown, mask: unknown, evs: unknown): unknown {
+// local
+function xaFncapRawtOrFnEffLoop(ms: unknown, found: unknown, mask: unknown, evs: unknown): unknown {
   if ((pairp(ms) === null)) {
     if (al_truthy(found)) {
       return ["eff", mask, evs];
@@ -633,7 +655,8 @@ export function xaFncapRawtOrFnEffLoop(ms: unknown, found: unknown, mask: unknow
  * Returns the joined effect spec of all effect-annotated `(fn ...)` members of a union annotation, or `nil` when any
  * member is an unannotated callable (`any`/`fn`/effect-less `(fn ...)`) so impure union arms cannot masquerade as pure.
  */
-export function xaFncapRawtOrFnEff(ms: unknown): unknown {
+// local
+function xaFncapRawtOrFnEff(ms: unknown): unknown {
   return xaFncapRawtOrFnEffLoop(ms, null, 0n, null);
 }
 
@@ -644,7 +667,8 @@ export function xaFncapRawtOrFnEff(ms: unknown): unknown {
  * ignoring it, because merely projecting a callback out of such a parameter is not an escape.
  * Binds `nm` to `val` in `bnd`, recording `" ?has_eff_bnd"` whenever `val` carries an effect or tracked status.
  */
-export function xaFncapPutBnd(nm: unknown, val: unknown, bnd: unknown): unknown {
+// local
+function xaFncapPutBnd(nm: unknown, val: unknown, bnd: unknown): unknown {
   if (al_eq(val, true)) {
     return xaAvlPut(nm, true, bnd);
   } else {
@@ -653,7 +677,8 @@ export function xaFncapPutBnd(nm: unknown, val: unknown, bnd: unknown): unknown 
 }
 
 /** Seeds the capability scanner's lexical binding map `bnd` from function parameters with effect-annotated entries marked. */
-export function xaFncapInitBnd(params: unknown, rawps: unknown, acc: unknown): unknown {
+// local
+function xaFncapInitBnd(params: unknown, rawps: unknown, acc: unknown): unknown {
   if ((params === null)) {
     return acc;
   } else {
@@ -671,7 +696,8 @@ export function xaFncapInitBnd(params: unknown, rawps: unknown, acc: unknown): u
  * (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none or when any
  * other slot of it could hold an unannotated callable (`xa-fncap-rawt-calls-eff-p`), which a projection could read.
  */
-export function xaFncapRawtContEff(rawt: unknown): unknown {
+// local
+function xaFncapRawtContEff(rawt: unknown): unknown {
   const pe = xaFncapRawtArgEff(rawt);
   if ((pairp(pe) && (!(nth(2n, pe) === null)) && al_truthy(xaFncapRawtCallsEffP([rawt])))) {
     return ["eff", nth(1n, pe), nth(2n, pe), "cont"];
@@ -684,7 +710,8 @@ export function xaFncapRawtContEff(rawt: unknown): unknown {
  * Extends `bnd` with lambda parameters from `rawps` as plain opaque bindings, never trusting a `(fn ... eff)`
  * annotation on them: nothing verifies what a caller passes to a lambda, so calling one must stay an `ind`/`!dyn` call.
  */
-export function xaFncapBindLamParams(rawps: unknown, bnd: unknown): unknown {
+// local
+function xaFncapBindLamParams(rawps: unknown, bnd: unknown): unknown {
   if ((rawps === null)) {
     return bnd;
   } else {
@@ -703,7 +730,8 @@ export function xaFncapBindLamParams(rawps: unknown, bnd: unknown): unknown {
  * True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
  * `error` parameter shadowing the builtin `error`.
  */
-export function xaFncapStubParamsOkP(ps: unknown): unknown {
+// local
+function xaFncapStubParamsOkP(ps: unknown): unknown {
   if ((ps === null)) {
     return true;
   } else if ((pairp(ps) === null)) {
@@ -728,7 +756,8 @@ export function xaFncapStubParamsOkP(ps: unknown): unknown {
  * contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
  * declared effect annotation stays sound even under `--no-typecheck`.
  */
-export function xaFncapPureErrLamP(val: unknown, bnd: unknown, funs: unknown): unknown {
+// local
+function xaFncapPureErrLamP(val: unknown, bnd: unknown, funs: unknown): unknown {
   return (
     pairp(val)
       ? (
@@ -791,7 +820,8 @@ export function xaFncapPureErrLamP(val: unknown, bnd: unknown, funs: unknown): u
  * RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
  * `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
  */
-export function xaFncapLetBndPeff(b: unknown, notc: unknown, bnd: unknown, funs: unknown): unknown {
+// local
+function xaFncapLetBndPeff(b: unknown, notc: unknown, bnd: unknown, funs: unknown): unknown {
   if (((pairp(b) === null) || (pairp(tail(b)) === null))) {
     return null;
   } else {
@@ -830,7 +860,8 @@ export function xaFncapLetBndPeff(b: unknown, notc: unknown, bnd: unknown, funs:
  * keeps the narrow `xa-fncap-rawt-fn-eff` reading, and a nominal effect argument such as `(Router !e)` is
  * left to the precise generic checker.
  */
-export function xaFncapRawtArgEff(rawt: unknown): unknown {
+// local
+function xaFncapRawtArgEff(rawt: unknown): unknown {
   const direct = xaFncapRawtFnEff(rawt);
   if ((!(direct === null))) {
     return direct;
@@ -852,7 +883,8 @@ export function xaFncapRawtArgEff(rawt: unknown): unknown {
  * describe). Only an effect variable widens the escape rule: a container of concretely effectful callbacks
  * keeps the historical "cannot escape as first-class value without !dyn" treatment.
  */
-export function xaFncapRawtArgEffList(xs: unknown, acc: unknown): unknown {
+// local
+function xaFncapRawtArgEffList(xs: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return acc;
   } else {
@@ -877,7 +909,8 @@ export function xaFncapRawtArgEffList(xs: unknown, acc: unknown): unknown {
  * container's element effect counts only when the callee itself declares every effect variable it names,
  * because only then can the callee propagate that effect to its own caller.
  */
-export function xaFncapParamEff(rawt: unknown, decl: unknown): unknown {
+// local
+function xaFncapParamEff(rawt: unknown, decl: unknown): unknown {
   const direct = xaFncapRawtFnEff(rawt);
   if ((!(direct === null))) {
     return direct;
@@ -892,7 +925,8 @@ export function xaFncapParamEff(rawt: unknown, decl: unknown): unknown {
 }
 
 /** Tests whether every effect variable name in `evs` is declared in `target`. */
-export function xaFncapEvarsAllInP(evs: unknown, target: unknown): unknown {
+// local
+function xaFncapEvarsAllInP(evs: unknown, target: unknown): unknown {
   if ((evs === null)) {
     return true;
   } else if ((stringp(head(evs)) && al_truthy(xaStrInListP(head(evs), target)))) {
@@ -903,7 +937,8 @@ export function xaFncapEvarsAllInP(evs: unknown, target: unknown): unknown {
 }
 
 /** Collect declared effect-parameter indices for a generic function signature. */
-export function xaFncapEffParamsLoop(rawps: unknown, idx: unknown, decl: unknown, acc: unknown): unknown {
+// local
+function xaFncapEffParamsLoop(rawps: unknown, idx: unknown, decl: unknown, acc: unknown): unknown {
   if ((rawps === null)) {
     return reverse(acc);
   } else {
@@ -931,7 +966,8 @@ export function xaFncapCalleeEffParams(callee: unknown, stypes: unknown): unknow
  * A `"cont"` container binding is deliberately NOT returned here: projecting a callback out of a container
  * is not a call of it and not an escape of it, so every caller of this lookup keeps its previous behavior.
  */
-export function xaFncapBndPeff(nm: unknown, bnd: unknown): unknown {
+// local
+function xaFncapBndPeff(nm: unknown, bnd: unknown): unknown {
   const pe = xaFncapBndPeffAny(nm, bnd);
   if (((!(pe === null)) && (xaNthSafe(3n, pe) === null))) {
     return pe;
@@ -944,7 +980,8 @@ export function xaFncapBndPeff(nm: unknown, bnd: unknown): unknown {
  * Same lookup as `xa-fncap-bnd-peff`, but container (`"cont"`) bindings count too: used only to decide
  * whether a dynamic call target is effect-tracked.
  */
-export function xaFncapBndPeffAny(nm: unknown, bnd: unknown): unknown {
+// local
+function xaFncapBndPeffAny(nm: unknown, bnd: unknown): unknown {
   const bh = xaAvlGet(nm, bnd);
   if (((!(bh === null)) && pairp(tail(bh)) && al_equal(head(tail(bh)), "eff"))) {
     return tail(bh);
@@ -957,7 +994,8 @@ export function xaFncapBndPeffAny(nm: unknown, bnd: unknown): unknown {
  * Builtins that read a callback back out of a container: the effect an effect-tracked container publishes
  * travels with the element, so calling that element is still an accounted dynamic call.
  */
-export function xaFncapProjBiP(bn: unknown): unknown {
+// local
+function xaFncapProjBiP(bn: unknown): unknown {
   return xaStrIn(
     bn,
     "car",
@@ -989,7 +1027,8 @@ export function xaFncapProjBiP(bn: unknown): unknown {
  * and an `any` or effect-less slot (`(pair (fn (i64) i64 !e) any)`) charges no effect, so neither makes a dynamic
  * call through the result effect-tracked.
  */
-export function xaFncapFnRetEvarsP(fn: unknown, stypes: unknown): unknown {
+// local
+function xaFncapFnRetEvarsP(fn: unknown, stypes: unknown): unknown {
   const ghit = ((stypes === null) ? null : xaSbGetVal((" ?gfn:" + fn), stypes));
   if ((ghit === null)) {
     return null;
@@ -1048,7 +1087,8 @@ export function xaFncapRawtCallsEffP(stk: unknown): unknown {
 }
 
 /** Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors). */
-export function xaFncapRawtScalarP(s: unknown): unknown {
+// local
+function xaFncapRawtScalarP(s: unknown): unknown {
   return al_or(
     xaStrIn(
       s,
@@ -1105,7 +1145,8 @@ export function xaFncapRawtNomEvars(stk: unknown, acc: unknown): unknown {
  * the argument and charge the caller for it, so a `funcall`/`apply`/`spawn` naming `fn` is an unaccounted
  * dynamic call (`(funcall dispatch io-router req)` would otherwise run the `!io` handler uncharged).
  */
-export function xaFncapFnNomEvarsP(fn: unknown, stypes: unknown): unknown {
+// local
+function xaFncapFnNomEvarsP(fn: unknown, stypes: unknown): unknown {
   const ghit = ((stypes === null) ? null : xaSbGetVal((" ?gfn:" + fn), stypes));
   return (
     al_bool((!(ghit === null))) &&
@@ -1170,7 +1211,8 @@ export function xaFncapEffTrackedP(e: unknown, bnd: unknown, stypes: unknown, de
  * escaping here is not covered by the declared return type's effect variables. Only a function whose return
  * type publishes an effect variable pays for the marker, so the common path allocates nothing.
  */
-export function xaFncapNoret(bnd: unknown, effctx: unknown): unknown {
+// local
+function xaFncapNoret(bnd: unknown, effctx: unknown): unknown {
   if (((xaNthSafe(4n, effctx) === null) || (!(xaSbHasP(" ?noret", bnd) === null)))) {
     return bnd;
   } else {
@@ -1185,7 +1227,8 @@ export function xaFncapNoret(bnd: unknown, effctx: unknown): unknown {
  * `values` is excluded on purpose: nothing here says WHICH component a callback lands in, and C2's
  * `(values (NoBox 0) (vec-set slot 0 f))` hides `f` in the component that publishes no effect.
  */
-export function xaFncapRetCtorP(hn: unknown, bnd: unknown): unknown {
+// local
+function xaFncapRetCtorP(hn: unknown, bnd: unknown): unknown {
   return (
     (xaSbHasP(hn, bnd) === null)
       ? xaStrIn(
@@ -1210,7 +1253,8 @@ export function xaFncapRetCtorP(hn: unknown, bnd: unknown): unknown {
  * Fast-guarded wrapper around `xa-fncap-eff-tracked-p` skipping the walk when neither `bnd` has effect-tracked
  * bindings nor the module declares any return-effect-polymorphic functions.
  */
-export function xaFncapEffTrackedCtxP(rhs: unknown, bnd: unknown, effctx: unknown): unknown {
+// local
+function xaFncapEffTrackedCtxP(rhs: unknown, bnd: unknown, effctx: unknown): unknown {
   const idx = xaNthSafe(6n, effctx);
   if (((!(idx === null)) && (al_at(idx, 3n) === null) && (xaSbHasP(" ?has_eff_bnd", bnd) === null))) {
     return xaTrdynDynmCalleeP(rhs);
@@ -1224,7 +1268,8 @@ export function xaFncapEffTrackedCtxP(rhs: unknown, bnd: unknown, effctx: unknow
  * annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
  * calling the name later stays an accounted dynamic call), else an opaque `t`.
  */
-export function xaFncapLetBndVal(b: unknown, rhs: unknown, bnd: unknown, funs: unknown, effctx: unknown): unknown {
+// local
+function xaFncapLetBndVal(b: unknown, rhs: unknown, bnd: unknown, funs: unknown, effctx: unknown): unknown {
   const pe = xaFncapLetBndPeff(b, xaNthSafe(3n, effctx), bnd, funs);
   if ((!(pe === null))) {
     return pe;
@@ -1236,7 +1281,8 @@ export function xaFncapLetBndVal(b: unknown, rhs: unknown, bnd: unknown, funs: u
 }
 
 /** Verifies every effect variable in `evars` is declared in `effdecl-set` on `curfn`, raising a capability error if missing. */
-export function xaFncapChkEvarsDecl(evars: unknown, effdeclSet: unknown, curfn: unknown, what: unknown): unknown {
+// local
+function xaFncapChkEvarsDecl(evars: unknown, effdeclSet: unknown, curfn: unknown, what: unknown): unknown {
   if ((evars === null)) {
     return true;
   } else if (((!(effdeclSet === null)) && al_truthy(xaSbHasP(head(evars), effdeclSet)))) {
@@ -1247,7 +1293,8 @@ export function xaFncapChkEvarsDecl(evars: unknown, effdeclSet: unknown, curfn: 
 }
 
 /** Formats a capability bitmask as `()`, `!cap`, or `(!c1 !c2 ...)` for effect error diagnostics. */
-export function xaFncapFmtMaskLoop(cs: unknown, acc: unknown): unknown {
+// local
+function xaFncapFmtMaskLoop(cs: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return (acc + ")");
   } else {
@@ -1257,7 +1304,8 @@ export function xaFncapFmtMaskLoop(cs: unknown, acc: unknown): unknown {
 }
 
 /** Formats a capability bitmask into readable surface syntax (`()`, `!io`, `(!io !fs)`). */
-export function xaFncapFmtMask(mask: unknown): unknown {
+// local
+function xaFncapFmtMask(mask: unknown): unknown {
   if (al_equal(mask, 0n)) {
     return "()";
   } else {
@@ -1381,7 +1429,8 @@ export function xaFncapIsInlineLamP(x: unknown): unknown {
  * Identifies parallel worker forms (`pmap`, `pmap-vec`, `pfold`, `__xa_future`, `__xa_par_run`) whose
  * worker must be pure.
  */
-export function xaFncapPureWorkerKindP(kind: unknown): unknown {
+// local
+function xaFncapPureWorkerKindP(kind: unknown): unknown {
   return (
     al_equal(kind, 2n) ||
     (al_equal(kind, 4n) || (al_equal(kind, 5n) || (al_equal(kind, 6n) || al_equal(kind, 7n))))
@@ -1392,7 +1441,8 @@ export function xaFncapPureWorkerKindP(kind: unknown): unknown {
  * Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
  * functions (`stypes`) and recording user fns/lambdas for purity checks.
  */
-export function xaFncapScanPureArg(targ: unknown, kind: unknown, bnd: unknown, funs: unknown, stypes: unknown, st: unknown, sr: unknown): unknown {
+// local
+function xaFncapScanPureArg(targ: unknown, kind: unknown, bnd: unknown, funs: unknown, stypes: unknown, st: unknown, sr: unknown): unknown {
   if ((symbolp(targ) && (xaSbHasP(al_str(targ), bnd) === null))) {
     const tn = al_str(targ);
     if (al_truthy(xaSbHasP(tn, funs))) {
@@ -1446,7 +1496,8 @@ export function xaFncapScanPureArg(targ: unknown, kind: unknown, bnd: unknown, f
 }
 
 /** Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity. */
-export function xaFncapScanParVec(elems: unknown, kind: unknown, bnd: unknown, funs: unknown, stypes: unknown, st: unknown, sr: unknown): unknown {
+// local
+function xaFncapScanParVec(elems: unknown, kind: unknown, bnd: unknown, funs: unknown, stypes: unknown, st: unknown, sr: unknown): unknown {
   if ((elems === null)) {
     return cons(st, sr);
   } else {
@@ -1459,7 +1510,8 @@ export function xaFncapScanParVec(elems: unknown, kind: unknown, bnd: unknown, f
  * Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
  * for caps, indirection, and worker purity.
  */
-export function xaFncapScanHo(kind: unknown, args: unknown, bnd: unknown, rem: unknown, funs: unknown, st: unknown, effctx: unknown): unknown {
+// local
+function xaFncapScanHo(kind: unknown, args: unknown, bnd: unknown, rem: unknown, funs: unknown, st: unknown, effctx: unknown): unknown {
   const st0 = xaFncapStCap(st, xaFncapHoReq(kind));
   const nbd = xaFncapNoret(bnd, effctx);
   if ((pairp(args) === null)) {
@@ -1549,7 +1601,8 @@ export function xaFncapScanHo(kind: unknown, args: unknown, bnd: unknown, rem: u
  * Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
  * container constructor in an effect-checked position first so its elements are checked one by one.
  */
-export function xaFncapScanEffArgs(callee: unknown, args: unknown, idx: unknown, eps: unknown, bnd: unknown, funs: unknown, stypes: unknown, notc: unknown, st: unknown, sr: unknown): unknown {
+// local
+function xaFncapScanEffArgs(callee: unknown, args: unknown, idx: unknown, eps: unknown, bnd: unknown, funs: unknown, stypes: unknown, notc: unknown, st: unknown, sr: unknown): unknown {
   const ex = xaFncapExpandEffArgs(args, idx, eps, bnd, null, null, idx);
   return xaFncapScanEffArgsLoop(callee, head(ex), idx, tail(ex), bnd, funs, stypes, notc, st, sr);
 }
@@ -1561,7 +1614,8 @@ export function xaFncapScanEffArgs(callee: unknown, args: unknown, idx: unknown,
  * elements with no effect entry, so they are still scanned as ordinary arguments. Everything else is
  * passed through unchanged.
  */
-export function xaFncapExpandEffArgs(args: unknown, idx: unknown, eps: unknown, bnd: unknown, aacc: unknown, eacc: unknown, nidx: unknown): unknown {
+// local
+function xaFncapExpandEffArgs(args: unknown, idx: unknown, eps: unknown, bnd: unknown, aacc: unknown, eacc: unknown, nidx: unknown): unknown {
   if ((args === null)) {
     return cons(reverse(aacc), eacc);
   } else {
@@ -1580,7 +1634,8 @@ export function xaFncapExpandEffArgs(args: unknown, idx: unknown, eps: unknown, 
 }
 
 /** Worker of `xa-fncap-scan-eff-args` partitioning already-expanded call arguments into `targs` vs normal */
-export function xaFncapScanEffArgsLoop(callee: unknown, args: unknown, idx: unknown, eps: unknown, bnd: unknown, funs: unknown, stypes: unknown, notc: unknown, st: unknown, sr: unknown): unknown {
+// local
+function xaFncapScanEffArgsLoop(callee: unknown, args: unknown, idx: unknown, eps: unknown, bnd: unknown, funs: unknown, stypes: unknown, notc: unknown, st: unknown, sr: unknown): unknown {
   if ((args === null)) {
     return cons(st, sr);
   } else {
@@ -1648,7 +1703,8 @@ export function xaFncapScanEffArgsLoop(callee: unknown, args: unknown, idx: unkn
  * type carries the callee's effect: `1` for a `list`/`vec` literal (every argument is an element), `2` for
  * a `put`/`map-put` insertion (only the value is), `0` for anything else.
  */
-export function xaFncapContKind(a: unknown, bnd: unknown): unknown {
+// local
+function xaFncapContKind(a: unknown, bnd: unknown): unknown {
   if (((pairp(a) === null) ||
     (symbolp(head(a)) === null) ||
     (xaAsmProperListP(a) === null) ||
@@ -1672,12 +1728,14 @@ export function xaFncapContKind(a: unknown, bnd: unknown): unknown {
  * `(put m k v)`) whose elements land in a parameter whose element type carries the callee's effect, so
  * each element is checked against that effect instead of counting as an unconstrained escape.
  */
-export function xaFncapContainerCtorP(a: unknown, bnd: unknown): unknown {
+// local
+function xaFncapContainerCtorP(a: unknown, bnd: unknown): unknown {
   return al_bool((xaFncapContKind(a, bnd) > 0n));
 }
 
 /** Tags each argument of a `list`/`vec` literal as an element candidate for `xa-fncap-cont-split-loop`. */
-export function xaFncapContItems(xs: unknown, acc: unknown): unknown {
+// local
+function xaFncapContItems(xs: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return reverse(acc);
   } else {
@@ -1691,7 +1749,8 @@ export function xaFncapContItems(xs: unknown, acc: unknown): unknown {
  * `n` bounds the work so a pathological literal cannot blow up the scan; exceeding it gives up (`nil`),
  * which leaves the argument opaque exactly as before this expansion existed.
  */
-export function xaFncapContSplitLoop(stk: unknown, bnd: unknown, elems: unknown, others: unknown, n: unknown): unknown {
+// local
+function xaFncapContSplitLoop(stk: unknown, bnd: unknown, elems: unknown, others: unknown, n: unknown): unknown {
   if ((stk === null)) {
     return cons(reverse(elems), reverse(others));
   } else if ((n > 512n)) {
@@ -1720,7 +1779,8 @@ export function xaFncapContSplitLoop(stk: unknown, bnd: unknown, elems: unknown,
  * containers so `(list (list io-fn))` and `(put (make-map) "k" io-fn)` are checked element by element.
  * Returns `(elems . others)`, or `nil` when the argument is not a container constructor.
  */
-export function xaFncapContSplit(a: unknown, bnd: unknown): unknown {
+// local
+function xaFncapContSplit(a: unknown, bnd: unknown): unknown {
   if ((xaFncapContainerCtorP(a, bnd) === null)) {
     return null;
   } else {
@@ -1733,7 +1793,8 @@ export function xaFncapContSplit(a: unknown, bnd: unknown): unknown {
  * carrying the element effect `pe` of the parameter the container flows into, tagged `"cont"` so the
  * module-wide laundering check can tell a closure built into a container from one passed directly.
  */
-export function xaFncapAllEffEps(xs: unknown, idx: unknown, pe: unknown, acc: unknown): unknown {
+// local
+function xaFncapAllEffEps(xs: unknown, idx: unknown, pe: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else {
@@ -1745,7 +1806,8 @@ export function xaFncapAllEffEps(xs: unknown, idx: unknown, pe: unknown, acc: un
  * Returns `(name . eps)` when the target of a `funcall`/`apply`/`spawn` is an unshadowed user function with
  * effect-typed callback parameters (whose arguments must be checked like a direct call's), else `nil`.
  */
-export function xaFncapCbTarget(args: unknown, bnd: unknown, funs: unknown, stypes: unknown): unknown {
+// local
+function xaFncapCbTarget(args: unknown, bnd: unknown, funs: unknown, stypes: unknown): unknown {
   if ((pairp(args) &&
     symbolp(head(args)) &&
     (!(head(args) === null)) &&
@@ -1770,7 +1832,8 @@ export function xaFncapCbTarget(args: unknown, bnd: unknown, funs: unknown, styp
  * Records an unchecked dynamic (`'dyn`, plus `ind`) argument for every effect-typed parameter at index >= `from`
  * (the ones an `apply`/`spawn` feeds from a runtime list).
  */
-export function xaFncapDynEffParams(callee: unknown, eps: unknown, from: unknown, st: unknown): unknown {
+// local
+function xaFncapDynEffParams(callee: unknown, eps: unknown, from: unknown, st: unknown): unknown {
   if ((eps === null)) {
     return st;
   } else if ((head(head(eps)) >= from)) {
@@ -1785,7 +1848,8 @@ export function xaFncapDynEffParams(callee: unknown, eps: unknown, from: unknown
  * Scans `(funcall F a ...)`, `(apply F a ... xs)` or `(spawn F xs)` for a user function F with effect-typed
  * callback parameters: positional arguments get the direct-call typed-effect checks, list-fed ones count as `'dyn`.
  */
-export function xaFncapScanHoCb(bn: unknown, cbt: unknown, args: unknown, bnd: unknown, rem: unknown, funs: unknown, st: unknown, effctx: unknown): unknown {
+// local
+function xaFncapScanHoCb(bn: unknown, cbt: unknown, args: unknown, bnd: unknown, rem: unknown, funs: unknown, st: unknown, effctx: unknown): unknown {
   const tn = head(cbt);
   const eps = tail(cbt);
   const rest = tail(args);
@@ -1803,7 +1867,8 @@ export function xaFncapScanHoCb(bn: unknown, cbt: unknown, args: unknown, bnd: u
  * Pushes only compound expressions and symbols from `xs` paired with `bnd` onto the capability scan stack,
  * skipping inert literals (numbers, strings, `nil`, `t`, floats).
  */
-export function xaFncapPushExprs(bnd: unknown, acc: unknown, xs: unknown): unknown {
+// local
+function xaFncapPushExprs(bnd: unknown, acc: unknown, xs: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else {
@@ -1813,7 +1878,8 @@ export function xaFncapPushExprs(bnd: unknown, acc: unknown, xs: unknown): unkno
 }
 
 /** Sets `hasu` bit 16 on capability scan state `st` when `nm` names a function with `!unique` parameters in `fidx`. */
-export function xaFncapMarkUqName(st: unknown, nm: unknown, effctx: unknown): unknown {
+// local
+function xaFncapMarkUqName(st: unknown, nm: unknown, effctx: unknown): unknown {
   const idx = xaNthSafe(6n, effctx);
   if (((idx === null) || (al_len(idx) < 5n))) {
     return st;
@@ -1832,7 +1898,8 @@ export function xaFncapMarkUqName(st: unknown, nm: unknown, effctx: unknown): un
 }
 
 /** True when any name in list `nms` matches an entry in string-keyed uniqueness table `up` `(exact-map . low-map)`. */
-export function xaFncapNamesInUpP(nms: unknown, up: unknown): unknown {
+// local
+function xaFncapNamesInUpP(nms: unknown, up: unknown): unknown {
   if ((nms === null)) {
     return null;
   } else {
@@ -1847,7 +1914,8 @@ export function xaFncapNamesInUpP(nms: unknown, up: unknown): unknown {
 }
 
 /** True when any typed-effect argument in `targs` (recursing into `'lamrec`) references a `!unique`-param function in `up`. */
-export function xaFncapTargsInUpP(stk: unknown, up: unknown): unknown {
+// local
+function xaFncapTargsInUpP(stk: unknown, up: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -1871,7 +1939,8 @@ export function xaFncapTargsInUpP(stk: unknown, up: unknown): unknown {
 }
 
 /** Builds a string-keyed `(exact-map . low-map)` of `!unique`-parameter function names from `utbl` for fused scanning. */
-export function xaFncapBuildUpstrLoop(ks: unknown, utbl: unknown, em: unknown, lm: unknown): unknown {
+// local
+function xaFncapBuildUpstrLoop(ks: unknown, utbl: unknown, em: unknown, lm: unknown): unknown {
   if ((ks === null)) {
     if ((al_len(em) === 0n)) {
       return null;
@@ -1907,7 +1976,8 @@ export function xaFncapBuildUpstr(utbl: unknown): unknown {
  * True when capability summary `rec1` needs uniqueness checking (uses `with-arena`/`__xa_uniq`/unique lambda or
  * references any `!unique`-parameter function via calls, escapes, parallel workers, or typed-effect args).
  */
-export function xaFncapRecNeedsUqP(rec1: unknown, fidx: unknown): unknown {
+// local
+function xaFncapRecNeedsUqP(rec1: unknown, fidx: unknown): unknown {
   const h = nth(9n, rec1);
   if ((!((h & 17n) === 0n))) {
     return true;
@@ -1929,7 +1999,8 @@ export function xaFncapRecNeedsUqP(rec1: unknown, fidx: unknown): unknown {
  * Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
  * `extern-c` calls, local effect variables, and callee typed-effect arguments.
  */
-export function xaFncapScanCall(hn: unknown, args: unknown, bnd: unknown, rem: unknown, funs: unknown, st: unknown, effctx: unknown): unknown {
+// local
+function xaFncapScanCall(hn: unknown, args: unknown, bnd: unknown, rem: unknown, funs: unknown, st: unknown, effctx: unknown): unknown {
   const abnd = (
     ((xaNthSafe(4n, effctx) === null) || al_truthy(xaFncapRetCtorP(hn, bnd)))
       ? bnd
@@ -2029,7 +2100,8 @@ export function xaFncapScanCall(hn: unknown, args: unknown, bnd: unknown, rem: u
 }
 
 /** Tests whether symbol name `nm` appears in a list of binding symbols `syms`. */
-export function xaFncapSymInListP(nm: unknown, syms: unknown): unknown {
+// local
+function xaFncapSymInListP(nm: unknown, syms: unknown): unknown {
   if ((syms === null)) {
     return null;
   } else if ((symbolp(head(syms)) && al_equal(al_str(head(syms)), nm))) {
@@ -2040,7 +2112,8 @@ export function xaFncapSymInListP(nm: unknown, syms: unknown): unknown {
 }
 
 /** Counts bindings in `bnds` whose bound variable name equals `nm` to detect duplicate parallel `let` binders. */
-export function xaFncapDupBndP(nm: unknown, bnds: unknown, cnt: unknown): unknown {
+// local
+function xaFncapDupBndP(nm: unknown, bnds: unknown, cnt: unknown): unknown {
   if ((pairp(bnds) === null)) {
     return al_bool((cnt > 1n));
   } else if ((pairp(head(bnds)) &&
@@ -2053,7 +2126,8 @@ export function xaFncapDupBndP(nm: unknown, bnds: unknown, cnt: unknown): unknow
 }
 
 /** Tests whether any parameter spec in a lambda's `rawps` carries an explicit `(fn ... eff)` effect annotation. */
-export function xaFncapLamHasEffParamP(rawps: unknown): unknown {
+// local
+function xaFncapLamHasEffParamP(rawps: unknown): unknown {
   if ((pairp(rawps) === null)) {
     return null;
   } else if ((pairp(head(rawps)) &&
@@ -2066,7 +2140,8 @@ export function xaFncapLamHasEffParamP(rawps: unknown): unknown {
 }
 
 /** Pushes every RHS of a `let` binding list onto the direct-call escape-check stack, returning `'bad` on malformed entries. */
-export function xaFncapDirectPushLetRhss(bnds: unknown, inLam: unknown, stk: unknown): unknown {
+// local
+function xaFncapDirectPushLetRhss(bnds: unknown, inLam: unknown, stk: unknown): unknown {
   if ((bnds === null)) {
     return stk;
   } else if ((pairp(bnds) === null)) {
@@ -2082,7 +2157,8 @@ export function xaFncapDirectPushLetRhss(bnds: unknown, inLam: unknown, stk: unk
 }
 
 /** Checks whether any binding in a `let` binding list shadows `nm`, returning `'bad` on malformed binding lists. */
-export function xaFncapDirectLetShadowsP(bnds: unknown, nm: unknown): unknown {
+// local
+function xaFncapDirectLetShadowsP(bnds: unknown, nm: unknown): unknown {
   if ((bnds === null)) {
     return null;
   } else if ((pairp(bnds) === null)) {
@@ -2097,7 +2173,8 @@ export function xaFncapDirectLetShadowsP(bnds: unknown, nm: unknown): unknown {
 }
 
 /** Sequentially pushes `let*` RHSs (and `body` if `nm` is never shadowed) onto the direct-call escape-check stack. */
-export function xaFncapDirectPushLetstar(bnds: unknown, body: unknown, nm: unknown, inLam: unknown, stk: unknown): unknown {
+// local
+function xaFncapDirectPushLetstar(bnds: unknown, body: unknown, nm: unknown, inLam: unknown, stk: unknown): unknown {
   if ((bnds === null)) {
     return xaPushExprsWith(inLam, stk, body);
   } else if ((pairp(bnds) === null)) {
@@ -2118,7 +2195,8 @@ export function xaFncapDirectPushLetstar(bnds: unknown, body: unknown, nm: unkno
 }
 
 /** Pushes all `cond` clause expressions onto the direct-call escape-check stack, returning `'bad` on malformed clauses. */
-export function xaFncapDirectPushCond(cls: unknown, inLam: unknown, stk: unknown): unknown {
+// local
+function xaFncapDirectPushCond(cls: unknown, inLam: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return stk;
   } else if (((pairp(cls) === null) || (pairp(head(cls)) === null) || (xaAsmProperListP(head(cls)) === null))) {
@@ -2129,7 +2207,8 @@ export function xaFncapDirectPushCond(cls: unknown, inLam: unknown, stk: unknown
 }
 
 /** Pushes all `case` clause bodies (skipping key datums) onto the direct-call escape-check stack, returning `'bad` on malformed clauses. */
-export function xaFncapDirectPushCase(cls: unknown, inLam: unknown, stk: unknown): unknown {
+// local
+function xaFncapDirectPushCase(cls: unknown, inLam: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return stk;
   } else if (((pairp(cls) === null) || (pairp(head(cls)) === null) || (xaAsmProperListP(head(cls)) === null))) {
@@ -2143,7 +2222,8 @@ export function xaFncapDirectPushCase(cls: unknown, inLam: unknown, stk: unknown
  * Explicit-stack escape verifier proving local binding `nm` is never mutated, never captured by any nested `lambda`,
  * and never referenced outside direct same-level call head position `(nm arg ...)`.
  */
-export function xaFncapVarDirectLoop(stk: unknown, nm: unknown): unknown {
+// local
+function xaFncapVarDirectLoop(stk: unknown, nm: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else {
@@ -2304,7 +2384,8 @@ export function xaFncapVarDirectLoop(stk: unknown, nm: unknown): unknown {
  * the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
  * scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
  */
-export function xaFncapScanLetBnds(bnds: unknown, allb: unknown, body: unknown, obnd: unknown, nbnd: unknown, funs: unknown, st: unknown, stk: unknown, effctx: unknown): unknown {
+// local
+function xaFncapScanLetBnds(bnds: unknown, allb: unknown, body: unknown, obnd: unknown, nbnd: unknown, funs: unknown, st: unknown, stk: unknown, effctx: unknown): unknown {
   if ((pairp(bnds) === null)) {
     return [nbnd, st, stk];
   } else {
@@ -2345,7 +2426,8 @@ export function xaFncapScanLetBnds(bnds: unknown, allb: unknown, body: unknown, 
  * Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
  * into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
  */
-export function xaFncapScanLetstarBnds(bnds: unknown, body: unknown, cbnd: unknown, funs: unknown, st: unknown, stk: unknown, effctx: unknown): unknown {
+// local
+function xaFncapScanLetstarBnds(bnds: unknown, body: unknown, cbnd: unknown, funs: unknown, st: unknown, stk: unknown, effctx: unknown): unknown {
   if ((pairp(bnds) === null)) {
     return [cbnd, st, stk];
   } else {
@@ -2386,7 +2468,8 @@ export function xaFncapScanLetstarBnds(bnds: unknown, body: unknown, cbnd: unkno
 }
 
 /** Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`). */
-export function xaFncapPushSeq(bnd: unknown, stk: unknown, exprs: unknown, effctx: unknown): unknown {
+// local
+function xaFncapPushSeq(bnd: unknown, stk: unknown, exprs: unknown, effctx: unknown): unknown {
   if (((xaNthSafe(4n, effctx) === null) || al_truthy(xaSbHasP(" ?noret", bnd)))) {
     return xaPushExprsWith(bnd, stk, exprs);
   } else {
@@ -2398,7 +2481,8 @@ export function xaFncapPushSeq(bnd: unknown, stk: unknown, exprs: unknown, effct
  * Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
  * non-final body expressions are marked outside return position (`?noret`).
  */
-export function xaFncapPushCondRet(cls: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
+// local
+function xaFncapPushCondRet(cls: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
   if ((pairp(cls) === null)) {
     return stk;
   } else {
@@ -2417,7 +2501,8 @@ export function xaFncapPushCondRet(cls: unknown, bnd: unknown, stk: unknown, eff
 }
 
 /** Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`). */
-export function xaFncapPushCaseRet(cls: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
+// local
+function xaFncapPushCaseRet(cls: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
   if ((pairp(cls) === null)) {
     return stk;
   } else {
@@ -2428,7 +2513,8 @@ export function xaFncapPushCaseRet(cls: unknown, bnd: unknown, stk: unknown, eff
 }
 
 /** Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches. */
-export function xaFncapPushIfRet(args: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
+// local
+function xaFncapPushIfRet(args: unknown, bnd: unknown, stk: unknown, effctx: unknown): unknown {
   if ((pairp(args) === null)) {
     return stk;
   } else {
@@ -2450,7 +2536,8 @@ export function xaFncapPushIfRet(args: unknown, bnd: unknown, stk: unknown, effc
 }
 
 /** Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type. */
-export function xaFncapValuesComps(rawret: unknown): unknown {
+// local
+function xaFncapValuesComps(rawret: unknown): unknown {
   if ((pairp(rawret) &&
     al_truthy(xaAsmProperListP(rawret)) &&
     symbolp(head(rawret)) &&
@@ -2466,7 +2553,8 @@ export function xaFncapValuesComps(rawret: unknown): unknown {
  * declared return-type slot publishes an effect variable. C2 hid an effectful callback in the `(vec any)`
  * component of a `(values (Box !e) (vec any))` return, which publishes none and must not be covered.
  */
-export function xaFncapPushValuesLoop(args: unknown, idx: unknown, comps: unknown, bnd: unknown, nbnd: unknown, stk: unknown): unknown {
+// local
+function xaFncapPushValuesLoop(args: unknown, idx: unknown, comps: unknown, bnd: unknown, nbnd: unknown, stk: unknown): unknown {
   if ((pairp(args) === null)) {
     return stk;
   } else {
@@ -2478,7 +2566,8 @@ export function xaFncapPushValuesLoop(args: unknown, idx: unknown, comps: unknow
 }
 
 /** Entry point of `xa-fncap-push-values-loop`, skipped when the function publishes no effect variable at all. */
-export function xaFncapPushValues(args: unknown, bnd: unknown, rem: unknown, effctx: unknown): unknown {
+// local
+function xaFncapPushValues(args: unknown, bnd: unknown, rem: unknown, effctx: unknown): unknown {
   if ((xaNthSafe(4n, effctx) === null)) {
     return xaPushExprsWith(bnd, rem, args);
   } else {
@@ -2687,7 +2776,8 @@ export function xaFncapScanLoop(stk: unknown, funs: unknown, st: unknown, effctx
 }
 
 /** Extracts `'lam` payload `(nbnd lbody)` entries from `targs` onto `acc` for transitive worklist scanning. */
-export function xaFncapTargsLams(targs: unknown, acc: unknown): unknown {
+// local
+function xaFncapTargsLams(targs: unknown, acc: unknown): unknown {
   if ((targs === null)) {
     return acc;
   } else {
@@ -2700,7 +2790,8 @@ export function xaFncapTargsLams(targs: unknown, acc: unknown): unknown {
  * Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
  * a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
  */
-export function xaFncapEscbisMask(escbis: unknown, stypes: unknown, mask: unknown): unknown {
+// local
+function xaFncapEscbisMask(escbis: unknown, stypes: unknown, mask: unknown): unknown {
   if ((escbis === null)) {
     return mask;
   } else {
@@ -2732,7 +2823,8 @@ export function xaFncapAnalyzeLamWork(work: unknown, funs: unknown, caps: unknow
  * container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
  * and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
  */
-export function xaFncapAnalyzeTargsLoop(todo: unknown, funs: unknown, effctx: unknown, ind: unknown, effesc: unknown, escfns: unknown, pmapfns: unknown, pmaplams: unknown, escbis: unknown, hasu: unknown, esclams: unknown, acc: unknown): unknown {
+// local
+function xaFncapAnalyzeTargsLoop(todo: unknown, funs: unknown, effctx: unknown, ind: unknown, effesc: unknown, escfns: unknown, pmapfns: unknown, pmaplams: unknown, escbis: unknown, hasu: unknown, esclams: unknown, acc: unknown): unknown {
   if ((todo === null)) {
     return [ind, pmapfns, pmaplams, hasu, reverse(acc), effesc, escfns, escbis, esclams];
   } else {
@@ -2753,7 +2845,8 @@ export function xaFncapAnalyzeTargsLoop(todo: unknown, funs: unknown, effctx: un
  * Analyzes a list of captured lambdas individually (including nested typed-effect call args) and aggregates
  * their combined capabilities, dependencies, uniqueness flags, and analyzed typed-effect arguments.
  */
-export function xaFncapAnalyzeLams(lams: unknown, funs: unknown, caps: unknown, ind: unknown, callist: unknown, escfns: unknown, pmapfns: unknown, pmaplams: unknown, hasu: unknown, targs: unknown, effctx: unknown, acc: unknown): unknown {
+// local
+function xaFncapAnalyzeLams(lams: unknown, funs: unknown, caps: unknown, ind: unknown, callist: unknown, escfns: unknown, pmapfns: unknown, pmaplams: unknown, hasu: unknown, targs: unknown, effctx: unknown, acc: unknown): unknown {
   if ((lams === null)) {
     return [caps, ind, callist, escfns, pmapfns, pmaplams, hasu, reverse(acc), targs];
   } else {
@@ -2803,7 +2896,8 @@ export function xaFncapHasUnknownExtP(deps: unknown, funs: unknown, globs: unkno
  * Transitively analyzes nested parallel-worker lambdas discovered inside outer parallel workers,
  * preserving all nested typed-effect arguments for capability propagation and checking.
  */
-export function xaFncapCollectPlamsLoop(todo: unknown, funs: unknown, ind: unknown, pmapfns: unknown, pelams: unknown, hasu: unknown, ptargs: unknown, effctx: unknown): unknown {
+// local
+function xaFncapCollectPlamsLoop(todo: unknown, funs: unknown, ind: unknown, pmapfns: unknown, pelams: unknown, hasu: unknown, ptargs: unknown, effctx: unknown): unknown {
   if ((todo === null)) {
     return [ind, pmapfns, pelams, hasu, ptargs];
   } else {
@@ -2817,7 +2911,8 @@ export function xaFncapCollectPlamsLoop(todo: unknown, funs: unknown, ind: unkno
  * only the value the function actually returns is published by its declared return type, so a callback
  * escaping into an earlier statement is not covered by the return type's effect variables.
  */
-export function xaFncapPushBodyLoop(bnd: unknown, nbnd: unknown, exprs: unknown, acc: unknown): unknown {
+// local
+function xaFncapPushBodyLoop(bnd: unknown, nbnd: unknown, exprs: unknown, acc: unknown): unknown {
   if ((pairp(exprs) === null)) {
     return acc;
   } else if ((pairp(tail(exprs)) === null)) {
@@ -2831,7 +2926,8 @@ export function xaFncapPushBodyLoop(bnd: unknown, nbnd: unknown, exprs: unknown,
  * Entry point of `xa-fncap-push-body-loop`, skipped entirely when the function publishes no effect
  * variable in its return type (then no escape is ever covered and the marker would only cost work).
  */
-export function xaFncapPushBody(bnd: unknown, exprs: unknown, effctx: unknown): unknown {
+// local
+function xaFncapPushBody(bnd: unknown, exprs: unknown, effctx: unknown): unknown {
   if ((xaNthSafe(4n, effctx) === null)) {
     return xaPushExprsWith(bnd, null, exprs);
   } else {
@@ -2911,7 +3007,8 @@ export function xaFncapRawtEvars(stk: unknown, acc: unknown): unknown {
 }
 
 /** Early-out predicate testing whether a raw type expression tree contains any `!e` effect variable token. */
-export function xaFncapRawtHasEvarP(stk: unknown): unknown {
+// local
+function xaFncapRawtHasEvarP(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -2932,7 +3029,8 @@ export function xaFncapRawtHasEvarP(stk: unknown): unknown {
 }
 
 /** True when any element of a raw parameter type list is a compound list (only compound types can carry `(fn ... eff)`). */
-export function xaFncapRawpsHasPairP(ps: unknown): unknown {
+// local
+function xaFncapRawpsHasPairP(ps: unknown): unknown {
   if ((ps === null)) {
     return null;
   } else if (pairp(head(ps))) {
@@ -2943,7 +3041,8 @@ export function xaFncapRawpsHasPairP(ps: unknown): unknown {
 }
 
 /** Single pass over `stypes` keys indexing `" ?gfn:"` and `" ?fneffdecl:"` entries and detecting return-effect polymorphism. */
-export function xaFncapIndexStypes(ks: unknown, stypes: unknown, gfn: unknown, fneff: unknown, retp: unknown): unknown {
+// local
+function xaFncapIndexStypes(ks: unknown, stypes: unknown, gfn: unknown, fneff: unknown, retp: unknown): unknown {
   if ((ks === null)) {
     return [gfn, fneff, retp];
   } else {
@@ -2963,7 +3062,8 @@ export function xaFncapIndexStypes(ks: unknown, stypes: unknown, gfn: unknown, f
 }
 
 /** Precomputes effect-annotated parameter lists for every function in `gfn` that declares compound parameter types. */
-export function xaFncapBuildEpm(ks: unknown, gfn: unknown, fneff: unknown, acc: unknown): unknown {
+// local
+function xaFncapBuildEpm(ks: unknown, gfn: unknown, fneff: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else {
@@ -2997,7 +3097,8 @@ export function xaFncapBuildIdx(stypes: unknown, upstr: unknown): unknown {
 }
 
 /** Scans one function into `(rec1 . has5-p)`, or `nil` for extern/bodyless declarations, using precomputed `fidx`. */
-export function xaFncapInitOne(fn: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown): unknown {
+// local
+function xaFncapInitOne(fn: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown): unknown {
   const frec = xaSbGetVal(fn, funs);
   if (((frec === null) || (nth(3n, frec) === null))) {
     return null;
@@ -3046,7 +3147,8 @@ export function xaFncapInitOne(fn: unknown, fncaps: unknown, funs: unknown, glob
 }
 
 /** True when a scanned function summary may need post-typecheck let/lambda annotation stripping. */
-export function xaFncapRecNeedsLaP(rec1: unknown, has5: unknown): unknown {
+// local
+function xaFncapRecNeedsLaP(rec1: unknown, has5: unknown): unknown {
   return (
     al_truthy(has5)
       ? has5
@@ -3061,7 +3163,8 @@ export function xaFncapRecNeedsLaP(rec1: unknown, has5: unknown): unknown {
 }
 
 /** Sequential capability-summary scanner over `names`, collecting `tbl`, `depnames`, `hasu`, and per-feature function sets. */
-export function xaFncapInitInfoSeq(names: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown, tbl: unknown, depnames: unknown, hasu: unknown, uqfns: unknown, lafns: unknown, sqfns: unknown): unknown {
+// local
+function xaFncapInitInfoSeq(names: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown, tbl: unknown, depnames: unknown, hasu: unknown, uqfns: unknown, lafns: unknown, sqfns: unknown): unknown {
   if ((names === null)) {
     return [tbl, reverse(depnames), hasu, uqfns, reverse(lafns), reverse(sqfns)];
   } else {
@@ -3083,7 +3186,8 @@ export function xaFncapInitInfoSeq(names: unknown, fncaps: unknown, funs: unknow
 }
 
 /** Worker loop scanning one slice of function names into IPC-safe `(fn rec1 has5)` or `('deep . fn)` entries. */
-export function xaFncapInitChunkLoop(names: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown, acc: unknown): unknown {
+// local
+function xaFncapInitChunkLoop(names: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else {
@@ -3100,12 +3204,14 @@ export function xaFncapInitChunkLoop(names: unknown, fncaps: unknown, funs: unkn
 }
 
 /** `pmap-vec` worker entry scanning one slice of functions for `xa-fncap-init-info-par`. */
-export function xaFncapInitChunkWorker(task: unknown): unknown {
+// local
+function xaFncapInitChunkWorker(task: unknown): unknown {
   return xaFncapInitChunkLoop(al_at(task, 0n), al_at(task, 1n), al_at(task, 2n), al_at(task, 3n), al_at(task, 4n), al_at(task, 5n), al_at(task, 6n), null);
 }
 
 /** Builds the vector of chunk tasks for parallel `xa-fncap-init-info-par`. */
-export function xaFncapMkInitTasks(chunks: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown, acc: unknown): unknown {
+// local
+function xaFncapMkInitTasks(chunks: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown, acc: unknown): unknown {
   if ((chunks === null)) {
     return xaAirListToVec(reverse(acc));
   } else {
@@ -3114,7 +3220,8 @@ export function xaFncapMkInitTasks(chunks: unknown, fncaps: unknown, funs: unkno
 }
 
 /** Merges one chunk's `(fn rec1 has5)` / `('deep . fn)` records into the capability summary tables in exact order. */
-export function xaFncapMergeInitItems(items: unknown, tbl: unknown, depnames: unknown, hasu: unknown, uqfns: unknown, lafns: unknown, sqfns: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown): unknown {
+// local
+function xaFncapMergeInitItems(items: unknown, tbl: unknown, depnames: unknown, hasu: unknown, uqfns: unknown, lafns: unknown, sqfns: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown): unknown {
   if ((items === null)) {
     return [tbl, depnames, hasu, uqfns, lafns, sqfns];
   } else {
@@ -3145,7 +3252,8 @@ export function xaFncapMergeInitItems(items: unknown, tbl: unknown, depnames: un
 }
 
 /** Merges all parallel chunk vectors from `xa-fncap-init-info-par` in exact chunk order. */
-export function xaFncapMergeInitVec(resVec: unknown, idx: unknown, n: unknown, tbl: unknown, depnames: unknown, hasu: unknown, uqfns: unknown, lafns: unknown, sqfns: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown): unknown {
+// local
+function xaFncapMergeInitVec(resVec: unknown, idx: unknown, n: unknown, tbl: unknown, depnames: unknown, hasu: unknown, uqfns: unknown, lafns: unknown, sqfns: unknown, fncaps: unknown, funs: unknown, globs: unknown, stypes: unknown, notc: unknown, fidx: unknown): unknown {
   if ((idx >= n)) {
     return [tbl, reverse(depnames), hasu, uqfns, reverse(lafns), reverse(sqfns)];
   } else {
@@ -3192,7 +3300,8 @@ export function xaFncapMergeDeps(deps: unknown, info: unknown, globs: unknown, m
 }
 
 /** Explicit-worklist helper computing the transitive capability bitmask of analyzed typed-effect arguments. */
-export function xaFncapTargMaskWork(stk: unknown, info: unknown, globs: unknown, stypes: unknown, acc: unknown): unknown {
+// local
+function xaFncapTargMaskWork(stk: unknown, info: unknown, globs: unknown, stypes: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else {
@@ -3238,7 +3347,8 @@ export function xaFncapTargsHasDynP(stk: unknown): unknown {
 }
 
 /** Explicit-worklist predicate testing whether any typed-effect arg invokes a polymorphic effect var, effect-poly fn, or dynamic call (`ind`). */
-export function xaFncapTargsHasPolyOrIndP(stk: unknown, funs: unknown, info: unknown, globs: unknown, stypes: unknown): unknown {
+// local
+function xaFncapTargsHasPolyOrIndP(stk: unknown, funs: unknown, info: unknown, globs: unknown, stypes: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -3380,7 +3490,8 @@ export function xaFncapTargsContEeP(targs: unknown, encl: unknown, funs: unknown
  * with a value whose type names those variables, so every caller instantiating them with an effectful callable
  * is itself marked by `xa-fncap-targs-cont-ee-p`, the same rule that lets `encl` return such a value at all.
  */
-export function xaFncapTargRepubP(ta: unknown, encl: unknown, funs: unknown, info: unknown, globs: unknown, stypes: unknown): unknown {
+// local
+function xaFncapTargRepubP(ta: unknown, encl: unknown, funs: unknown, info: unknown, globs: unknown, stypes: unknown): unknown {
   const kind = nth(3n, ta);
   const aval = nth(4n, ta);
   const evs = (al_eq(kind, sym("peff")) ? nth(2n, aval) : ((al_eq(kind, sym("lamrec")) &&
@@ -3399,7 +3510,8 @@ export function xaFncapTargRepubP(ta: unknown, encl: unknown, funs: unknown, inf
  * True when `callee`'s declared return type mentions one of the effect variables `evs` that a typed-effect
  * parameter of it carries, so a callable passed at that parameter may be returned or built into the result.
  */
-export function xaFncapRetPubsEvarsP(callee: unknown, evs: unknown, stypes: unknown): unknown {
+// local
+function xaFncapRetPubsEvarsP(callee: unknown, evs: unknown, stypes: unknown): unknown {
   if (((evs === null) || (stypes === null))) {
     return null;
   } else {
@@ -3424,7 +3536,8 @@ export function xaFncapAnyContEeP(names: unknown, funs: unknown, info: unknown, 
 }
 
 /** Runs one inter-procedural capability propagation sweep across functions with dependencies or polymorphic effect calls. */
-export function xaFncapFpStep(names: unknown, fncaps: unknown, info: unknown, globs: unknown, stypes: unknown, changed: unknown): unknown {
+// local
+function xaFncapFpStep(names: unknown, fncaps: unknown, info: unknown, globs: unknown, stypes: unknown, changed: unknown): unknown {
   if ((names === null)) {
     return cons(changed, info);
   } else {
@@ -3473,7 +3586,8 @@ export function xaFncapFpLoop(names: unknown, fncaps: unknown, info: unknown, gl
 }
 
 /** Verifies every capability declared on a function (other than `!dyn`) is permitted by the module's `--caps` allowlist. */
-export function xaFncapChkDeclAllowed(fn: unknown, dcaps: unknown, allowed: unknown): unknown {
+// local
+function xaFncapChkDeclAllowed(fn: unknown, dcaps: unknown, allowed: unknown): unknown {
   if ((dcaps === null)) {
     return true;
   } else {
@@ -3487,7 +3601,8 @@ export function xaFncapChkDeclAllowed(fn: unknown, dcaps: unknown, allowed: unkn
 }
 
 /** Verifies every transitively required capability is declared on the function (enforcing pure-by-default semantics). */
-export function xaFncapChkInfCaps(fn: unknown, icaps: unknown, deffcaps: unknown, hasdecl: unknown, rawstr: unknown): unknown {
+// local
+function xaFncapChkInfCaps(fn: unknown, icaps: unknown, deffcaps: unknown, hasdecl: unknown, rawstr: unknown): unknown {
   if ((icaps === null)) {
     return true;
   } else {
@@ -3579,7 +3694,8 @@ export function xaFncapCheckPmapfns(fn: unknown, pmapfns: unknown, funs: unknown
 }
 
 /** Tests whether any dependency of a lambda is effectful, unknown-extern, or (when `chk-dyn`) carries `!dyn`. */
-export function xaFncapAnyDepEffP(deps: unknown, funs: unknown, info: unknown, globs: unknown, chkDyn: unknown, fncaps: unknown): unknown {
+// local
+function xaFncapAnyDepEffP(deps: unknown, funs: unknown, info: unknown, globs: unknown, chkDyn: unknown, fncaps: unknown): unknown {
   if ((deps === null)) {
     return null;
   } else {
@@ -3599,7 +3715,8 @@ export function xaFncapAnyDepEffP(deps: unknown, funs: unknown, info: unknown, g
  * invokes a polymorphic effect var or passes an unknown external function (excluding plain `'dyn` indirection,
  * which already sets `ind` and is enforced by pass 2 and `xa-fncap-check-pmap-ind`).
  */
-export function xaFncapTargsHasPolyOrUnkP(stk: unknown, funs: unknown, info: unknown, globs: unknown): unknown {
+// local
+function xaFncapTargsHasPolyOrUnkP(stk: unknown, funs: unknown, info: unknown, globs: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -3677,7 +3794,8 @@ export function xaFncapCheckPelams(fn: unknown, pelams: unknown, funs: unknown, 
  * binding recorded by `xa-fncap-st-escpv` reads as one (a struct field carrying both `!e` and a concrete
  * effect is not a builtin), every other entry is an effectful builtin.
  */
-export function xaFncapEscWhat(nm: unknown): unknown {
+// local
+function xaFncapEscWhat(nm: unknown): unknown {
   if (((al_len(nm) > 5n) && al_equal(al_sub(nm, 0n, 5n), " ?pv "))) {
     return ("effect-carrying value " + al_sub(nm, 5n, al_len(nm)));
   } else {
@@ -3827,7 +3945,8 @@ export function xaFncapPass1Loop(names: unknown, fncaps: unknown, funs: unknown,
  * Checks whether any parallel-worker lambda performs an indirect/dynamic closure call, directly or through a callee
  * it calls (`xa-fncap-deps-poly-or-ind-p`).
  */
-export function xaFncapPelamsIndP(pelams: unknown, info: unknown, stypes: unknown): unknown {
+// local
+function xaFncapPelamsIndP(pelams: unknown, info: unknown, stypes: unknown): unknown {
   if ((pelams === null)) {
     return null;
   } else if (al_truthy(nth(1n, head(pelams)))) {
@@ -3846,7 +3965,8 @@ export function xaFncapPelamsIndP(pelams: unknown, info: unknown, stypes: unknow
  * callee's caller. Once effectful closures escape, either can run one inside the worker, which must stay pure. A
  * callee with an untracked dynamic call is left to pass 2, which requires `!dyn` of it (and so purity checks reject it).
  */
-export function xaFncapDepsPolyOrIndP(deps: unknown, info: unknown, stypes: unknown): unknown {
+// local
+function xaFncapDepsPolyOrIndP(deps: unknown, info: unknown, stypes: unknown): unknown {
   if ((deps === null)) {
     return null;
   } else if (al_truthy(xaFncapDepPolyOrIndP(head(deps), info, stypes))) {
@@ -3857,7 +3977,8 @@ export function xaFncapDepsPolyOrIndP(deps: unknown, info: unknown, stypes: unkn
 }
 
 /** One callee of `xa-fncap-deps-poly-or-ind-p`. */
-export function xaFncapDepPolyOrIndP(d: unknown, info: unknown, stypes: unknown): unknown {
+// local
+function xaFncapDepPolyOrIndP(d: unknown, info: unknown, stypes: unknown): unknown {
   const irec = xaSbGetVal(d, info);
   return (
     (al_bool((!(irec === null))) && al_eq(nth(1n, irec), sym("tracked"))) ||
@@ -3873,7 +3994,8 @@ export function xaFncapDepPolyOrIndP(d: unknown, info: unknown, stypes: unknown)
  * or through a direct callee (`xa-fncap-deps-poly-or-ind-p`); a worker with effect-typed callback parameters counts
  * too, since its arguments (list elements, fold accumulators) are unchecked.
  */
-export function xaFncapPmapfnsIndP(pmapfns: unknown, info: unknown, stypes: unknown): unknown {
+// local
+function xaFncapPmapfnsIndP(pmapfns: unknown, info: unknown, stypes: unknown): unknown {
   if ((pmapfns === null)) {
     return null;
   } else {

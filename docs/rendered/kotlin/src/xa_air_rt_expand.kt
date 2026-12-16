@@ -27,7 +27,7 @@ fun xaAirRtSName(x: Any?): Any? {
 }
 
 // Looks up an identifier in the typed Alien-S lexical environment or fails on unbound names.
-fun xaAirRtSBinding(x: Any?, env: Any?): Any? {
+private fun xaAirRtSBinding(x: Any?, env: Any?): Any? {
     val nm = xaAirRtSName(x)
     val entry = xaSbGet(nm, env)
     if (entry == null) {
@@ -38,7 +38,7 @@ fun xaAirRtSBinding(x: Any?, env: Any?): Any? {
 }
 
 // Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
-fun xaAirRtSSlice(x: Any?, env: Any?): Any? {
+private fun xaAirRtSSlice(x: Any?, env: Any?): Any? {
     val b = xaAirRtSBinding(x, env)
     if (pairp(b)) {
         return b
@@ -48,7 +48,7 @@ fun xaAirRtSSlice(x: Any?, env: Any?): Any? {
 }
 
 // Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
-fun xaAirRtSMutSlice(x: Any?, env: Any?): Any? {
+private fun xaAirRtSMutSlice(x: Any?, env: Any?): Any? {
     val b = xaAirRtSBinding(x, env)
     if (pairp(b) && (nth(2L, b)) != null) {
         return b
@@ -58,7 +58,7 @@ fun xaAirRtSMutSlice(x: Any?, env: Any?): Any? {
 }
 
 // Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
-fun xaAirRtSParams(ps: Any?, env: Any?, abiRev: Any?, ptrRev: Any?): Any? {
+private fun xaAirRtSParams(ps: Any?, env: Any?, abiRev: Any?, ptrRev: Any?): Any? {
     if (ps == null) {
         return listOf(env, reverse(abiRev), reverse(ptrRev))
     } else {
@@ -121,7 +121,7 @@ fun xaAirRtSFactAdd(fs: Any?, a: Any?, b: Any?, c: Any?): Any? {
 }
 
 // Scans for an existing (a b c') fact: keeps fs when c' <= c, replaces it when c is tighter, else prepends.
-fun xaAirRtSFactAddLoop(fs: Any?, xs: Any?, a: Any?, b: Any?, c: Any?, acc: Any?): Any? {
+private fun xaAirRtSFactAddLoop(fs: Any?, xs: Any?, a: Any?, b: Any?, c: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return Pair(listOf(a, b, c), fs)
@@ -152,7 +152,7 @@ fun xaAirRtSFactAddAll(fs: Any?, xs: Any?): Any? {
 }
 
 // One Bellman-Ford pass: each fact (a b c) relaxes edge b -> a with weight c; returns (changed . dist).
-fun xaAirRtSRelax(cs: Any?, dist: Any?, changed: Any?): Any? {
+private fun xaAirRtSRelax(cs: Any?, dist: Any?, changed: Any?): Any? {
     if (cs == null) {
         return Pair(changed, dist)
     } else {
@@ -173,7 +173,7 @@ fun xaAirRtSRelax(cs: Any?, dist: Any?, changed: Any?): Any? {
 }
 
 // Repeats relaxation passes until stable; returns nil if a pass still changes after the bound (contradictory facts).
-fun xaAirRtSDistsLoop(fs: Any?, dist: Any?, rounds: Any?): Any? {
+private fun xaAirRtSDistsLoop(fs: Any?, dist: Any?, rounds: Any?): Any? {
     val r = xaAirRtSRelax(fs, dist, null)
     when {
         r.first == null -> {
@@ -189,7 +189,7 @@ fun xaAirRtSDistsLoop(fs: Any?, dist: Any?, rounds: Any?): Any? {
 }
 
 // Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict.
-fun xaAirRtSDists(fs: Any?, src: Any?): Any? {
+private fun xaAirRtSDists(fs: Any?, src: Any?): Any? {
     return xaAirRtSDistsLoop(fs, xaSbPut(src, 0L, emptyMap()), xaListLen(fs))
 }
 
@@ -208,7 +208,7 @@ fun xaAirRtSBound(fs: Any?, a: Any?, b: Any?): Any? {
 }
 
 // Returns true if fs holds a direct fact (a b c') with c' <= c (the common one-step case, no path search).
-fun xaAirRtSDirectP(fs: Any?, a: Any?, b: Any?, c: Any?): Any? {
+private fun xaAirRtSDirectP(fs: Any?, a: Any?, b: Any?, c: Any?): Any? {
     when {
         fs == null -> {
             return null
@@ -233,7 +233,7 @@ fun xaAirRtSProve(fs: Any?, a: Any?, b: Any?, c: Any?): Any? {
 }
 
 // Reverses every fact edge, so distances from x give bounds of x - y instead of y - x.
-fun xaAirRtSRev(fs: Any?, acc: Any?): Any? {
+private fun xaAirRtSRev(fs: Any?, acc: Any?): Any? {
     if (fs == null) {
         return acc
     } else {
@@ -266,14 +266,14 @@ fun xaAirRtSSrcEdges(atoms: Any?, src: Any?, acc: Any?): Any? {
 }
 
 // Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
-fun xaAirRtSFeasibleP(fs: Any?): Any? {
+private fun xaAirRtSFeasibleP(fs: Any?): Any? {
     return (xaAirRtSDists(xaAirRtSSrcEdges(xaAirRtSAtoms(fs, null), "xa-s-src", fs), "xa-s-src")) != null
 }
 
 // Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
 // (x x c) (c < 0: contradictory facts, an unreachable point) moves to rest as (zero zero c), keeping the
 // contradiction without mentioning x.
-fun xaAirRtSSplit(fs: Any?, x: Any?, ins: Any?, outs: Any?, rest: Any?): Any? {
+private fun xaAirRtSSplit(fs: Any?, x: Any?, ins: Any?, outs: Any?, rest: Any?): Any? {
     when {
         fs == null -> {
             return listOf(ins, outs, rest)
@@ -300,7 +300,7 @@ fun xaAirRtSSplit(fs: Any?, x: Any?, ins: Any?, outs: Any?, rest: Any?): Any? {
 }
 
 // Combines one (u x c1) fact with every (x v c2) fact into u - v <= c1 + c2.
-fun xaAirRtSElimPair(`in`: Any?, outs: Any?, fs: Any?): Any? {
+private fun xaAirRtSElimPair(`in`: Any?, outs: Any?, fs: Any?): Any? {
     if (outs == null) {
         return fs
     } else {
@@ -313,7 +313,7 @@ fun xaAirRtSElimPair(`in`: Any?, outs: Any?, fs: Any?): Any? {
 }
 
 // Combines every (u x c1) fact with every (x v c2) fact.
-fun xaAirRtSElimIns(ins: Any?, outs: Any?, fs: Any?): Any? {
+private fun xaAirRtSElimIns(ins: Any?, outs: Any?, fs: Any?): Any? {
     if (ins == null) {
         return fs
     } else {
@@ -346,7 +346,7 @@ fun xaAirRtSSarOfLenP(a: Any?, lenNm: Any?): Any? {
 }
 
 // Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`.
-fun xaAirRtSSarAtomsFor(atoms: Any?, lenNm: Any?, acc: Any?): Any? {
+private fun xaAirRtSSarAtomsFor(atoms: Any?, lenNm: Any?, acc: Any?): Any? {
     if (atoms == null) {
         return acc
     } else {
@@ -360,7 +360,7 @@ fun xaAirRtSSarAtomsFor(atoms: Any?, lenNm: Any?, acc: Any?): Any? {
 }
 
 // Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination).
-fun xaAirRtSElimOne(fs: Any?, x: Any?): Any? {
+private fun xaAirRtSElimOne(fs: Any?, x: Any?): Any? {
     val sp = xaAirRtSSplit(fs, x, null, null, null)
     return xaAirRtSElimIns(nth(0L, sp), nth(1L, sp), nth(2L, sp))
 }
@@ -375,7 +375,7 @@ fun xaAirRtSElimOnes(fs: Any?, xs: Any?): Any? {
 }
 
 // Forgets derived MMIO base-alignment atoms (`xa-s-al4-<len-nm>`, `xa-s-al8-<len-nm>`) for slice length `len-nm`.
-fun xaAirRtSElimMmioAlign(fs: Any?, lenNm: Any?): Any? {
+private fun xaAirRtSElimMmioAlign(fs: Any?, lenNm: Any?): Any? {
     return xaAirRtSElimOnes(fs, listOf("xa-s-al4-" + lenNm, "xa-s-al8-" + lenNm))
 }
 
@@ -393,7 +393,7 @@ fun xaAirRtSElim(fs: Any?, x: Any?): Any? {
 }
 
 // Eliminates every atom named in xs.
-fun xaAirRtSElimAll(fs: Any?, xs: Any?): Any? {
+private fun xaAirRtSElimAll(fs: Any?, xs: Any?): Any? {
     if (xs == null) {
         return fs
     } else {
@@ -403,7 +403,7 @@ fun xaAirRtSElimAll(fs: Any?, xs: Any?): Any? {
 
 // Rewrites facts for x := x + k: (x b c) becomes (x b c+k) and (a x c) becomes (a x c-k); a self-loop
 // (x x c) is unchanged by the shift.
-fun xaAirRtSShift(fs: Any?, x: Any?, k: Any?, acc: Any?): Any? {
+private fun xaAirRtSShift(fs: Any?, x: Any?, k: Any?, acc: Any?): Any? {
     if (fs == null) {
         return acc
     } else {
@@ -436,7 +436,7 @@ fun xaAirRtSShift(fs: Any?, x: Any?, k: Any?, acc: Any?): Any? {
 }
 
 // Returns the larger of two bounds.
-fun xaAirRtSMax(a: Any?, b: Any?): Any? {
+private fun xaAirRtSMax(a: Any?, b: Any?): Any? {
     if (a > b) {
         return a
     } else {
@@ -445,7 +445,7 @@ fun xaAirRtSMax(a: Any?, b: Any?): Any? {
 }
 
 // Adds the join of both paths' bounds of each a - src (a in atoms) to acc.
-fun xaAirRtSJoinDst(atoms: Any?, src: Any?, d1: Any?, d2: Any?, acc: Any?): Any? {
+private fun xaAirRtSJoinDst(atoms: Any?, src: Any?, d1: Any?, d2: Any?, acc: Any?): Any? {
     if (atoms == null) {
         return acc
     } else {
@@ -463,7 +463,7 @@ fun xaAirRtSJoinDst(atoms: Any?, src: Any?, d1: Any?, d2: Any?, acc: Any?): Any?
 }
 
 // Adds joined bounds for every source atom in srcs.
-fun xaAirRtSJoinSrc(srcs: Any?, atoms: Any?, f1: Any?, f2: Any?, acc: Any?): Any? {
+private fun xaAirRtSJoinSrc(srcs: Any?, atoms: Any?, f1: Any?, f2: Any?, acc: Any?): Any? {
     if (srcs == null) {
         return acc
     } else {
@@ -479,7 +479,7 @@ fun xaAirRtSJoinSrc(srcs: Any?, atoms: Any?, f1: Any?, f2: Any?, acc: Any?): Any
 }
 
 // Keeps the atoms of xs that also occur in ys.
-fun xaAirRtSCommon(xs: Any?, ys: Any?, acc: Any?): Any? {
+private fun xaAirRtSCommon(xs: Any?, ys: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return acc
@@ -495,7 +495,7 @@ fun xaAirRtSCommon(xs: Any?, ys: Any?, acc: Any?): Any? {
 
 // Facts holding after either of two paths: every bound derivable on both, at the weaker constant
 // (only atoms mentioned on both paths can be bounded on both; a contradictory path contributes nothing).
-fun xaAirRtSJoin(f1: Any?, f2: Any?): Any? {
+private fun xaAirRtSJoin(f1: Any?, f2: Any?): Any? {
     when {
         f1 == f2 -> {
             return f1
@@ -523,7 +523,7 @@ fun xaAirRtSJoinAll(fss: Any?, fs: Any?): Any? {
 }
 
 // Returns true if the source expression x mentions any symbol in names.
-fun xaAirRtSMentionsP(stk: Any?, names: Any?): Any? {
+private fun xaAirRtSMentionsP(stk: Any?, names: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -566,7 +566,7 @@ fun xaAirRtSAssigned(stk: Any?, acc: Any?): Any? {
 // Returns true if atom p plus constant k stays in i64 range: some fact bounds p away from the end k moves toward.
 // Against zero the bound itself must leave room (k > 0: p <= e needs e <= INT64_MAX - k; k < 0: p >= -e needs
 // e <= 2^63 + k); against another atom y (itself in i64 range) it must keep a margin of |k|.
-fun xaAirRtSRoomP(fs: Any?, p: Any?, k: Any?): Any? {
+private fun xaAirRtSRoomP(fs: Any?, p: Any?, k: Any?): Any? {
     when {
         (p == xaAirRtSZero() || k == 0L) -> {
             return true
@@ -596,7 +596,7 @@ fun xaAirRtSRoomP(fs: Any?, p: Any?, k: Any?): Any? {
 }
 
 // Scans atoms ks for zero bounded by at most zcap in distance map d, or another non-p atom bounded by at most lim.
-fun xaAirRtSRoomKeys(ks: Any?, d: Any?, p: Any?, lim: Any?, zcap: Any?): Any? {
+private fun xaAirRtSRoomKeys(ks: Any?, d: Any?, p: Any?, lim: Any?, zcap: Any?): Any? {
     if (ks == null || d == null) {
         return null
     } else {
@@ -623,7 +623,7 @@ fun xaAirRtSRoomKeys(ks: Any?, d: Any?, p: Any?, lim: Any?, zcap: Any?): Any? {
 }
 
 // Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
-fun xaAirRtSSyms(stk: Any?, acc: Any?): Any? {
+private fun xaAirRtSSyms(stk: Any?, acc: Any?): Any? {
     when {
         stk == null -> {
             return acc
@@ -673,7 +673,7 @@ fun xaAirRtSFlowSyms(stk: Any?, acc: Any?): Any? {
 }
 
 // Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
-fun xaAirRtSValueSyms(stk: Any?, acc: Any?): Any? {
+private fun xaAirRtSValueSyms(stk: Any?, acc: Any?): Any? {
     if (stk == null) {
         return acc
     } else {
@@ -703,7 +703,7 @@ fun xaAirRtSValueSyms(stk: Any?, acc: Any?): Any? {
 }
 
 // Adds the symbols of xs missing from rel; returns (changed . rel).
-fun xaAirRtSRelAdd(xs: Any?, rel: Any?, changed: Any?): Any? {
+private fun xaAirRtSRelAdd(xs: Any?, rel: Any?, changed: Any?): Any? {
     when {
         xs == null -> {
             return Pair(changed, rel)
@@ -718,7 +718,7 @@ fun xaAirRtSRelAdd(xs: Any?, rel: Any?, changed: Any?): Any? {
 }
 
 // Returns true if any symbol of xs is in rel.
-fun xaAirRtSRelAnyP(xs: Any?, rel: Any?): Any? {
+private fun xaAirRtSRelAnyP(xs: Any?, rel: Any?): Any? {
     when {
         xs == null -> {
             return null
@@ -734,7 +734,7 @@ fun xaAirRtSRelAnyP(xs: Any?, rel: Any?): Any? {
 
 // Relevance flows both ways across one assignment or binding of name x to e: a relevant x makes the symbols
 // e may alias relevant, and a relevant one of them makes x relevant (x may alias it). Returns (changed . rel).
-fun xaAirRtSRelFlow(x: Any?, e: Any?, rel: Any?, changed: Any?): Any? {
+private fun xaAirRtSRelFlow(x: Any?, e: Any?, rel: Any?, changed: Any?): Any? {
     val xs = xaAirRtSValueSyms(listOf(e), null)
     when {
         (xaAirRtInListP(x, rel)) != null -> {
@@ -750,7 +750,7 @@ fun xaAirRtSRelFlow(x: Any?, e: Any?, rel: Any?, changed: Any?): Any? {
 }
 
 // Applies the relevance flow rule to every (name i64 init) binding of a let/let* list.
-fun xaAirRtSRelBinds(bs: Any?, rel: Any?, changed: Any?): Any? {
+private fun xaAirRtSRelBinds(bs: Any?, rel: Any?, changed: Any?): Any? {
     when {
         !pairp(bs) -> {
             return Pair(changed, rel)
@@ -863,7 +863,7 @@ fun xaAirRtSRelPass(stk: Any?, rel: Any?, changed: Any?): Any? {
 }
 
 // Repeats relevance passes over the body until no symbol is added.
-fun xaAirRtSRelFix(body: Any?, rel: Any?): Any? {
+private fun xaAirRtSRelFix(body: Any?, rel: Any?): Any? {
     val r = xaAirRtSRelPass(body, rel, null)
     if (r.first != null) {
         return xaAirRtSRelFix(body, r.second)
@@ -875,12 +875,12 @@ fun xaAirRtSRelFix(body: Any?, rel: Any?): Any? {
 // Map of locals that can matter to a bounds proof (by name, flow-insensitively), seeded with the slice
 // parameter names so locals tied to a length count; facts about other locals are never recorded, which keeps
 // the fact graph small and only ever loses precision.
-fun xaAirRtSRelevant(body: Any?, seeds: Any?): Any? {
+private fun xaAirRtSRelevant(body: Any?, seeds: Any?): Any? {
     return xaAirRtSRelMap(xaAirRtSRelFix(body, seeds), emptyMap())
 }
 
 // Symbols of the slice parameters in a typed parameter list (the relevance seeds).
-fun xaAirRtSSliceSyms(ps: Any?, acc: Any?): Any? {
+private fun xaAirRtSSliceSyms(ps: Any?, acc: Any?): Any? {
     when {
         !pairp(ps) -> {
             return acc
@@ -895,7 +895,7 @@ fun xaAirRtSSliceSyms(ps: Any?, acc: Any?): Any? {
 }
 
 // Converts a symbol list into a name-string set.
-fun xaAirRtSRelMap(syms: Any?, m: Any?): Any? {
+private fun xaAirRtSRelMap(syms: Any?, m: Any?): Any? {
     if (syms == null) {
         return m
     } else {
@@ -916,7 +916,7 @@ fun xaAirRtSRelP(a: Any?, env: Any?): Any? {
 }
 
 // Returns k when x is an integer literal usable as a bounds-fact constant (|k| < 2^31), else nil.
-fun xaAirRtSSmallLit(x: Any?): Any? {
+private fun xaAirRtSSmallLit(x: Any?): Any? {
     if (numberp(x) && !f64p(x) && xaAirRtSSmallP(x) != null) {
         return x
     } else {
@@ -925,7 +925,7 @@ fun xaAirRtSSmallLit(x: Any?): Any? {
 }
 
 // Resolves a compile-time `(sizeof S)` or `(offsetof S f)` constant against env's struct-layout table, or nil.
-fun xaAirRtSConstForm(x: Any?, env: Any?): Any? {
+private fun xaAirRtSConstForm(x: Any?, env: Any?): Any? {
     val stbl = xaSbGetVal("xa-s-structs", env)
     when {
         (stbl == null || !pairp(x)) -> {
@@ -962,7 +962,7 @@ fun xaAirRtSConstForm(x: Any?, env: Any?): Any? {
 }
 
 // Returns k when x is an integer literal or struct sizeof/offsetof constant with |k| < 2^31, else nil.
-fun xaAirRtSSmallLitEnv(x: Any?, env: Any?): Any? {
+private fun xaAirRtSSmallLitEnv(x: Any?, env: Any?): Any? {
     val k = xaAirRtSSmallLit(x)
     if (k != null) {
         return k
@@ -977,12 +977,12 @@ fun xaAirRtSSmallLitEnv(x: Any?, env: Any?): Any? {
 }
 
 // Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`.
-fun xaAirRtSSarAtom(k: Any?, lenNm: Any?): Any? {
+private fun xaAirRtSSarAtom(k: Any?, lenNm: Any?): Any? {
     return "xa-s-sar-" + k.toString() + "-" + lenNm
 }
 
 // Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const.
-fun xaAirRtSLinAtom(x: Any?, env: Any?): Any? {
+private fun xaAirRtSLinAtom(x: Any?, env: Any?): Any? {
     val k = xaAirRtSSmallLitEnv(x, env)
     when {
         k != null -> {
@@ -1025,7 +1025,7 @@ fun xaAirRtSLinAtom(x: Any?, env: Any?): Any? {
 
 // Peels `(+ e k)`, `(+ k e)` and `(- e k)` layers off x, pushing each constant (outermost last) onto ks.
 // Returns (innermost-term . constants innermost-first).
-fun xaAirRtSLinPeel(x: Any?, env: Any?, ks: Any?): Any? {
+private fun xaAirRtSLinPeel(x: Any?, env: Any?, ks: Any?): Any? {
     if ((xaAirRtSFormP(x, 3L)) != null && (x.first == "+" || x.first == "-")) {
         val kr = xaAirRtSSmallLitEnv(nth(2L, x), env)
         val kl = if (x.first == "+") xaAirRtSSmallLitEnv(nth(1L, x), env) else null
@@ -1046,7 +1046,7 @@ fun xaAirRtSLinPeel(x: Any?, env: Any?, ks: Any?): Any? {
 }
 
 // Adds the peeled constants innermost-first, requiring each partial sum atom + k to stay in i64 range.
-fun xaAirRtSLinSum(fs: Any?, p: Any?, k: Any?, ks: Any?): Any? {
+private fun xaAirRtSLinSum(fs: Any?, p: Any?, k: Any?, ks: Any?): Any? {
     when {
         ks == null -> {
             return Pair(p, k)
@@ -1063,7 +1063,7 @@ fun xaAirRtSLinSum(fs: Any?, p: Any?, k: Any?, ks: Any?): Any? {
 }
 
 // Returns (atom . k) when expression x equals atom + k without wrapping, or nil when x is not such a linear term.
-fun xaAirRtSLin(x: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSLin(x: Any?, env: Any?, fs: Any?): Any? {
     val pk = xaAirRtSLinPeel(x, env, null)
     val base = xaAirRtSLinAtom(pk.first, env)
     if (base == null) {
@@ -1074,7 +1074,7 @@ fun xaAirRtSLin(x: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Records lin(a) - lin(b) <= c when both sides are linear terms.
-fun xaAirRtSFactLin(fs: Any?, la: Any?, lb: Any?, c: Any?): Any? {
+private fun xaAirRtSFactLin(fs: Any?, la: Any?, lb: Any?, c: Any?): Any? {
     if (la == null || lb == null) {
         return fs
     } else {
@@ -1083,7 +1083,7 @@ fun xaAirRtSFactLin(fs: Any?, la: Any?, lb: Any?, c: Any?): Any? {
 }
 
 // Linear term of x when its atom may carry facts (see xa-air-rt-s-rel-p), else nil.
-fun xaAirRtSRelLin(x: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSRelLin(x: Any?, env: Any?, fs: Any?): Any? {
     val l = xaAirRtSLin(x, env, fs)
     if (l != null && (xaAirRtSRelP(l.first, env)) != null) {
         return l
@@ -1093,12 +1093,12 @@ fun xaAirRtSRelLin(x: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Returns true if linear term l is provably >= 0.
-fun xaAirRtSNonnegP(fs: Any?, l: Any?): Any? {
+private fun xaAirRtSNonnegP(fs: Any?, l: Any?): Any? {
     return (l != null && (xaAirRtSProve(fs, xaAirRtSZero(), l.first, l.second)) != null)
 }
 
 // Adds the facts implied by comparison `(op a b)` evaluating to pol.
-fun xaAirRtSCmpFacts(op: Any?, a: Any?, b: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSCmpFacts(op: Any?, a: Any?, b: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
     when {
         op == ">" -> {
             return xaAirRtSCmpFactsLin("<", b, a, pol, env, fs)
@@ -1119,7 +1119,7 @@ fun xaAirRtSCmpFacts(op: Any?, a: Any?, b: Any?, pol: Any?, env: Any?, fs: Any?)
 }
 
 // Adds the facts of a normalized comparison (op is <, <=, =, !=, u< or u<=) evaluating to pol.
-fun xaAirRtSCmpFactsLin(op: Any?, a: Any?, b: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSCmpFactsLin(op: Any?, a: Any?, b: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
     val fa = xaAirRtSAfterRead(a, env, fs, fs)
     val fs_2 = xaAirRtSAfterRead(b, env, fs, fa)
     val la = xaAirRtSRelLin(a, env, fs_2)
@@ -1206,7 +1206,7 @@ fun xaAirRtSCondFacts(c: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Adds the facts of every operand of an and (pol true) or or (pol false) in evaluation order.
-fun xaAirRtSConjFacts(cs: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSConjFacts(cs: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
     if (cs == null) {
         return fs
     } else {
@@ -1215,7 +1215,7 @@ fun xaAirRtSConjFacts(cs: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Facts after local x takes the value of an if-expression: the join of both arms under their conditions.
-fun xaAirRtSAssignIf(fs: Any?, x: Any?, e: Any?, env: Any?): Any? {
+private fun xaAirRtSAssignIf(fs: Any?, x: Any?, e: Any?, env: Any?): Any? {
     return xaAirRtSJoin(
         xaAirRtSAssign(xaAirRtSCondFacts(nth(1L, e), true, env, fs), x, nth(2L, e), env),
         xaAirRtSAssign(xaAirRtSCondFacts(nth(1L, e), null, env, fs), x, nth(3L, e), env)
@@ -1223,7 +1223,7 @@ fun xaAirRtSAssignIf(fs: Any?, x: Any?, e: Any?, env: Any?): Any? {
 }
 
 // Returns the absolute upper bound of a linear expression, if known against zero.
-fun xaAirRtSUpper(e: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSUpper(e: Any?, env: Any?, fs: Any?): Any? {
     val l = xaAirRtSLin(e, env, fs)
     val hi = if (l == null) null else xaAirRtSBound(fs, l.first, xaAirRtSZero())
     if (hi == null) {
@@ -1234,7 +1234,7 @@ fun xaAirRtSUpper(e: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // A nonnegative AND operand bounds the result above and clears its sign bit.
-fun xaAirRtSMaskUpper(e: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSMaskUpper(e: Any?, env: Any?, fs: Any?): Any? {
     val c = xaAirRtSConstForm(e, env)
     val k = if (numberp(e)) e else c
     val hi = if (k == null) xaAirRtSUpper(e, env, fs) else k
@@ -1248,7 +1248,7 @@ fun xaAirRtSMaskUpper(e: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Bounds directly recognizable unsigned loads, logical shifts, and nonnegative linear expressions.
-fun xaAirRtSUpperAtom(e: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSUpperAtom(e: Any?, env: Any?, fs: Any?): Any? {
     val span = xaAirRtSReadSpan(e, env)
     when {
         span != null -> {
@@ -1275,7 +1275,7 @@ fun xaAirRtSUpperAtom(e: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Combines two bounds, rejecting additions and multiplications that can wrap into the signed range.
-fun xaAirRtSUpperMerge(op: Any?, a: Any?, b: Any?): Any? {
+private fun xaAirRtSUpperMerge(op: Any?, a: Any?, b: Any?): Any? {
     when {
         op == "bit-and" -> {
             when {
@@ -1308,7 +1308,7 @@ fun xaAirRtSUpperMerge(op: Any?, a: Any?, b: Any?): Any? {
 }
 
 // Evaluates bounds in postorder using an explicit stack, keeping Stage-0 recursion tail-only.
-fun xaAirRtSUpperLoop(work: Any?, vals: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSUpperLoop(work: Any?, vals: Any?, env: Any?, fs: Any?): Any? {
     if (work == null) {
         return vals.first
     } else {
@@ -1371,12 +1371,12 @@ fun xaAirRtSUpperLoop(work: Any?, vals: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Returns an absolute upper bound for a nonnegative expression, or nil when it cannot be proved.
-fun xaAirRtSUnsignedUpper(e: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSUnsignedUpper(e: Any?, env: Any?, fs: Any?): Any? {
     return xaAirRtSUpperLoop(listOf(listOf("expr", e)), null, env, fs)
 }
 
 // Returns exponent k (1..30) when c == 2^k, or nil otherwise.
-fun xaAirRtSPow2Shift(c: Any?): Any? {
+private fun xaAirRtSPow2Shift(c: Any?): Any? {
     if (numberp(c) && !f64p(c) && c >= 2L && c <= 1073741824L) {
         val k = xaAirOptU64Pow2Exp(c)
         if (k >= 1L && k <= 30L) {
@@ -1390,7 +1390,7 @@ fun xaAirRtSPow2Shift(c: Any?): Any? {
 }
 
 // Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30.
-fun xaAirRtSScaleExpr(e: Any?, env: Any?): Any? {
+private fun xaAirRtSScaleExpr(e: Any?, env: Any?): Any? {
     if (!((xaAirRtSFormP(e, 3L)) != null)) {
         return null
     } else {
@@ -1428,7 +1428,7 @@ fun xaAirRtSScaleExpr(e: Any?, env: Any?): Any? {
 
 // Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
 // Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
-fun xaAirRtSSarMargin(fs: Any?, lb: Any?, sarAtom: Any?, k: Any?): Any? {
+private fun xaAirRtSSarMargin(fs: Any?, lb: Any?, sarAtom: Any?, k: Any?): Any? {
     if (!((xaAirRtSNonnegP(fs, lb)) != null)) {
         return null
     } else {
@@ -1454,7 +1454,7 @@ fun xaAirRtSSarMargin(fs: Any?, lb: Any?, sarAtom: Any?, k: Any?): Any? {
 }
 
 // Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs.
-fun xaAirRtSSarBoundsLoop(atoms: Any?, pfx: Any?, plen: Any?, fs: Any?, lb: Any?, k: Any?, acc: Any?): Any? {
+private fun xaAirRtSSarBoundsLoop(atoms: Any?, pfx: Any?, plen: Any?, fs: Any?, lb: Any?, k: Any?, acc: Any?): Any? {
     if (atoms == null) {
         return acc
     } else {
@@ -1477,7 +1477,7 @@ fun xaAirRtSSarBoundsLoop(atoms: Any?, pfx: Any?, plen: Any?, fs: Any?, lb: Any?
 }
 
 // Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs.
-fun xaAirRtSSarAddBounds(fs: Any?, x: Any?, bs: Any?): Any? {
+private fun xaAirRtSSarAddBounds(fs: Any?, x: Any?, bs: Any?): Any? {
     if (bs == null) {
         return fs
     } else {
@@ -1491,7 +1491,7 @@ fun xaAirRtSSarAddBounds(fs: Any?, x: Any?, bs: Any?): Any? {
 }
 
 // Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index.
-fun xaAirRtSSarBounds(fs: Any?, e: Any?, env: Any?): Any? {
+private fun xaAirRtSSarBounds(fs: Any?, e: Any?, env: Any?): Any? {
     val sc = xaAirRtSScaleExpr(e, env)
     if (sc == null) {
         return null
@@ -1508,7 +1508,7 @@ fun xaAirRtSSarBounds(fs: Any?, e: Any?, env: Any?): Any? {
 }
 
 // Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound.
-fun xaAirRtSDispSafeP(ks: Any?, cur: Any?, maxDisp: Any?): Any? {
+private fun xaAirRtSDispSafeP(ks: Any?, cur: Any?, maxDisp: Any?): Any? {
     if (ks == null) {
         return true
     } else {
@@ -1522,7 +1522,7 @@ fun xaAirRtSDispSafeP(ks: Any?, cur: Any?, maxDisp: Any?): Any? {
 }
 
 // Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts.
-fun xaAirRtSScaledInboundsP(idx: Any?, n: Any?, w: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSScaledInboundsP(idx: Any?, n: Any?, w: Any?, env: Any?, fs: Any?): Any? {
     val pk = xaAirRtSLinPeel(idx, env, null)
     val sc = xaAirRtSScaleExpr(pk.first, env)
     if (sc == null) {
@@ -1537,7 +1537,7 @@ fun xaAirRtSScaledInboundsP(idx: Any?, n: Any?, w: Any?, env: Any?, fs: Any?): A
 }
 
 // Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals.
-fun xaAirRtSAssign(fs: Any?, x: Any?, e: Any?, env: Any?): Any? {
+private fun xaAirRtSAssign(fs: Any?, x: Any?, e: Any?, env: Any?): Any? {
     when {
         !((xaAirRtSRelP(x, env)) != null) -> {
             return xaAirRtSElim(fs, x)
@@ -1560,7 +1560,7 @@ fun xaAirRtSAssign(fs: Any?, x: Any?, e: Any?, env: Any?): Any? {
 }
 
 // Facts after local x takes the value lin l = (atom . k) (or an unknown value when l is nil).
-fun xaAirRtSAssignLin(fs: Any?, x: Any?, l: Any?): Any? {
+private fun xaAirRtSAssignLin(fs: Any?, x: Any?, l: Any?): Any? {
     when {
         (l == null || (xaAirRtSSumHasP(l.first, x)) != null) -> {
             return xaAirRtSElim(fs, x)
@@ -1607,7 +1607,7 @@ fun xaAirRtSCheckMode(idx: Any?, sl: Any?, w: Any?, env: Any?, fs: Any?): Any? {
 
 // True when linear term l has a derivable upper bound that keeps `l + w` far from i64 overflow, so the single
 // guard `len < idx + w` is exact for a nonnegative index ("bounded" check mode).
-fun xaAirRtSSmallTopP(fs: Any?, l: Any?, w: Any?): Any? {
+private fun xaAirRtSSmallTopP(fs: Any?, l: Any?, w: Any?): Any? {
     val u = xaAirRtSBound(fs, l.first, xaAirRtSZero())
     return (u != null && (u + (l.second + w)) <= 4611686018427387904L)
 }
@@ -1642,7 +1642,7 @@ fun xaAirRtSProvable(fs: Any?, cands: Any?, acc: Any?): Any? {
 }
 
 // Adds candidate invariants relating assigned local x to every atom y the loop leaves unchanged.
-fun xaAirRtSCandsYs(ys: Any?, x: Any?, dfw: Any?, dbw: Any?, assigned: Any?, acc: Any?): Any? {
+private fun xaAirRtSCandsYs(ys: Any?, x: Any?, dfw: Any?, dbw: Any?, assigned: Any?, acc: Any?): Any? {
     if (ys == null) {
         return acc
     } else {
@@ -1662,7 +1662,7 @@ fun xaAirRtSCandsYs(ys: Any?, x: Any?, dfw: Any?, dbw: Any?, assigned: Any?, acc
 }
 
 // Candidate loop invariants: every bound between an assigned local and an atom the loop leaves unchanged.
-fun xaAirRtSLoopCands(xs: Any?, fs: Any?, assigned: Any?, acc: Any?): Any? {
+private fun xaAirRtSLoopCands(xs: Any?, fs: Any?, assigned: Any?, acc: Any?): Any? {
     if (xs == null) {
         return acc
     } else {
@@ -1684,7 +1684,7 @@ fun xaAirRtSLoopCands(xs: Any?, fs: Any?, assigned: Any?, acc: Any?): Any? {
 }
 
 // Drops facts about names from the break-point fact sets recorded since old (they leave a let scope).
-fun xaAirRtSBrkElim(brk: Any?, old: Any?, names: Any?, acc: Any?): Any? {
+private fun xaAirRtSBrkElim(brk: Any?, old: Any?, names: Any?, acc: Any?): Any? {
     if (brk == old || !pairp(brk)) {
         return xaRevPrepend(acc, brk)
     } else {
@@ -1704,7 +1704,7 @@ fun xaAirRtSExpr(x: Any?, want: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Expands and/or operands in order, each under the facts its evaluation implies (and: earlier true, or: earlier false).
-fun xaAirRtSBoolArgs(xs: Any?, pol: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
+private fun xaAirRtSBoolArgs(xs: Any?, pol: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -1852,12 +1852,12 @@ fun xaAirRtSExprType(x: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Returns true if op is a whitelisted total 64-bit unary ALU operator.
-fun xaAirRtSUnopP(op: Any?): Any? {
+private fun xaAirRtSUnopP(op: Any?): Any? {
     return xaAirRtInListP(op, listOf("ctz", "clz", "popcnt", "popcnt-swar", "bswap64", "neg", "bit-not"))
 }
 
 // Returns true if op is a whitelisted binary arithmetic, bitwise, or signed/unsigned comparison operator.
-fun xaAirRtSBinopP(op: Any?): Any? {
+private fun xaAirRtSBinopP(op: Any?): Any? {
     return xaAirRtInListP(
         op,
         listOf(
@@ -1868,7 +1868,7 @@ fun xaAirRtSBinopP(op: Any?): Any? {
 }
 
 // Map a typed Alien-S binary operator symbol to the underlying routine-DSL operator.
-fun xaAirRtSBinopTarget(op: Any?): Any? {
+private fun xaAirRtSBinopTarget(op: Any?): Any? {
     when {
         op == "bit-and" -> {
             return "and"
@@ -1889,12 +1889,12 @@ fun xaAirRtSBinopTarget(op: Any?): Any? {
 }
 
 // Return true if op is one of the 64-bit i64 shift operators (shl, shr, sar).
-fun xaAirRtSShiftP(op: Any?): Any? {
+private fun xaAirRtSShiftP(op: Any?): Any? {
     return xaAirRtInListP(op, listOf("shl", "shr", "sar"))
 }
 
 // Fold constant left shifts to the signed i64 bit pattern; other shifts keep AIR's modulo-64 semantics.
-fun xaAirRtSShiftExpr(op: Any?, a: Any?, b: Any?): Any? {
+private fun xaAirRtSShiftExpr(op: Any?, a: Any?, b: Any?): Any? {
     val n = if (numberp(b)) ((b % 64L) + 64L) % 64L else b
     if (op == "shl" && numberp(a) && numberp(n)) {
         val u = (((a * xaAirH2lPow2ValLoop(n, 1L)) % java.math.BigInteger("18446744073709551616")) + java.math.BigInteger("18446744073709551616")) % java.math.BigInteger("18446744073709551616")
@@ -1905,7 +1905,7 @@ fun xaAirRtSShiftExpr(op: Any?, a: Any?, b: Any?): Any? {
 }
 
 // Materialize a single-bit mask from a boolean without branching. All other conditional arms stay lazy.
-fun xaAirRtSIfValue(c: Any?, a: Any?, b: Any?): Any? {
+private fun xaAirRtSIfValue(c: Any?, a: Any?, b: Any?): Any? {
     if (numberp(a) && numberp(b)) {
         val flip = a == 0L
         val bit = if (flip != null) b else a
@@ -1929,7 +1929,7 @@ fun xaAirRtSIfValue(c: Any?, a: Any?, b: Any?): Any? {
 
 // Finds the tightest strictly smaller exact-equality local `root` in `fs` with `atom == root + d` (`d > 0`)
 // such that `0 <= base-k + d <= max-off`; returns `(root . (+ base-k d))` or `(atom . base-k)`.
-fun xaAirRtSEqRoot(fs: Any?, cur: Any?, atom: Any?, baseK: Any?, maxOff: Any?, env: Any?, bestR: Any?, bestD: Any?): Any? {
+private fun xaAirRtSEqRoot(fs: Any?, cur: Any?, atom: Any?, baseK: Any?, maxOff: Any?, env: Any?, bestR: Any?, bestD: Any?): Any? {
     if (cur == null) {
         if (bestR == null) {
             return Pair(atom, baseK)
@@ -1957,7 +1957,7 @@ fun xaAirRtSEqRoot(fs: Any?, cur: Any?, atom: Any?, baseK: Any?, maxOff: Any?, e
 
 // Splits a proven-in-bounds index expression into `('const . k)` or `(base-sym . off)` (with `0 <= off <= 65544 - w`),
 // canonicalizing linear offsets and exact equality aliases so nearby accesses share one `l.ptr.add` base pointer.
-fun xaAirRtSSplitBaseOff(idxSrc: Any?, extraOff: Any?, w: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSSplitBaseOff(idxSrc: Any?, extraOff: Any?, w: Any?, env: Any?, fs: Any?): Any? {
     val l = xaAirRtSLin(idxSrc, env, fs)
     if (l == null) {
         return null
@@ -1989,7 +1989,7 @@ fun xaAirRtSSplitBaseOff(idxSrc: Any?, extraOff: Any?, w: Any?, env: Any?, fs: A
 }
 
 // Maps byte width 1/2/4/8 to its Alien-S v2 memory type symbol (`i8`/`i16`/`i32`/`i64`).
-fun xaAirRtSMemSym(w: Any?): Any? {
+private fun xaAirRtSMemSym(w: Any?): Any? {
     when {
         w == 1L -> {
             return "i8"
@@ -2007,7 +2007,7 @@ fun xaAirRtSMemSym(w: Any?): Any? {
 }
 
 // Maximum unsigned value for sub-64-bit store widths 1/2/4, or -1 for u64.
-fun xaAirRtSVmax(w: Any?): Any? {
+private fun xaAirRtSVmax(w: Any?): Any? {
     when {
         w == 1L -> {
             return 255L
@@ -2025,7 +2025,7 @@ fun xaAirRtSVmax(w: Any?): Any? {
 }
 
 // Single-node non-recursive check that expression `e` lies in `[0, vmax]` (literals, narrow reads, linear bounds).
-fun xaAirRtSValAtomInRangeP(e: Any?, vmax: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSValAtomInRangeP(e: Any?, vmax: Any?, env: Any?, fs: Any?): Any? {
     when {
         (numberp(e) && !f64p(e)) -> {
             return (e >= 0L && e <= vmax)
@@ -2043,7 +2043,7 @@ fun xaAirRtSValAtomInRangeP(e: Any?, vmax: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Tail-recursive worklist proving every `(expr vmax fs)` obligation in `stk` lies in `[0, vmax]` (`vmax = 2^k - 1`).
-fun xaAirRtSValRangeLoop(stk: Any?, env: Any?, fuel: Any?): Any? {
+private fun xaAirRtSValRangeLoop(stk: Any?, env: Any?, fuel: Any?): Any? {
     when {
         stk == null -> {
             return true
@@ -2120,12 +2120,12 @@ fun xaAirRtSValRangeLoop(stk: Any?, env: Any?, fuel: Any?): Any? {
 }
 
 // True when expression `e` is statically proven to lie in `[0, vmax]` (with `vmax = 2^k - 1`), eliding `l.ugt`.
-fun xaAirRtSValInRangeP(e: Any?, vmax: Any?, env: Any?, fs: Any?, fuel: Any?): Any? {
+private fun xaAirRtSValInRangeP(e: Any?, vmax: Any?, env: Any?, fs: Any?, fuel: Any?): Any? {
     return xaAirRtSValRangeLoop(listOf(listOf(e, vmax, fs)), env, fuel * 4L)
 }
 
 // Emits a proven-in-bounds slice load, sharing `ptr+` base pointers across offsets and direct displacements for constants.
-fun xaAirRtSEmitElidedLoad(w: Any?, extraOff: Any?, sl: Any?, idxSrc: Any?, idx: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSEmitElidedLoad(w: Any?, extraOff: Any?, sl: Any?, idxSrc: Any?, idx: Any?, env: Any?, fs: Any?): Any? {
     val ptr = sl.first
     val slen = nth(1L, sl)
     val ms = xaAirRtSMemSym(w)
@@ -2168,7 +2168,7 @@ fun xaAirRtSEmitElidedLoad(w: Any?, extraOff: Any?, sl: Any?, idxSrc: Any?, idx:
 }
 
 // Emits a proven-in-bounds slice store, sharing `ptr+` base pointers and dropping `l.ugt` when value range is proven.
-fun xaAirRtSEmitElidedStore(w: Any?, extraOff: Any?, sl: Any?, idxSrc: Any?, idx: Any?, valSrc: Any?, `val`: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSEmitElidedStore(w: Any?, extraOff: Any?, sl: Any?, idxSrc: Any?, idx: Any?, valSrc: Any?, `val`: Any?, env: Any?, fs: Any?): Any? {
     val ptr = sl.first
     val slen = nth(1L, sl)
     val ms = xaAirRtSMemSym(w)
@@ -2254,7 +2254,7 @@ fun xaAirRtSMmioAlignedP(sl: Any?, idx: Any?, w: Any?, fs: Any?): Any? {
 }
 
 // Describes a checked read as (slice index span width), or nil for a different expression.
-fun xaAirRtSReadSpan(e: Any?, env: Any?): Any? {
+private fun xaAirRtSReadSpan(e: Any?, env: Any?): Any? {
     when {
         !pairp(e) -> {
             return null
@@ -2312,7 +2312,7 @@ fun xaAirRtSReadSpan(e: Any?, env: Any?): Any? {
 
 // Learns the minimum length and index bounds on the continuation of a checked access.
 // Linearization uses entry facts; the caller ensures neither operand is shadowed in fs.
-fun xaAirRtSAfterAccess(sl: Any?, index: Any?, span: Any?, env: Any?, entry: Any?, fs: Any?): Any? {
+private fun xaAirRtSAfterAccess(sl: Any?, index: Any?, span: Any?, env: Any?, entry: Any?, fs: Any?): Any? {
     val n = symbolToString(nth(1L, sl))
     val z = xaAirRtSZero()
     val idx = xaAirRtSRelLin(index, env, entry)
@@ -2330,7 +2330,7 @@ fun xaAirRtSAfterAccess(sl: Any?, index: Any?, span: Any?, env: Any?, entry: Any
 }
 
 // Worklist walk learning bounds and MMIO alignment from strictly evaluated checked reads (never into if/and/or).
-fun xaAirRtSAfterReadLoop(stk: Any?, env: Any?, entry: Any?, fs: Any?): Any? {
+private fun xaAirRtSAfterReadLoop(stk: Any?, env: Any?, entry: Any?, fs: Any?): Any? {
     if (stk == null) {
         return fs
     } else {
@@ -2386,12 +2386,12 @@ fun xaAirRtSAfterReadLoop(stk: Any?, env: Any?, entry: Any?, fs: Any?): Any? {
 }
 
 // Learn from strictly evaluated checked reads (and MMIO alignment), never from unchecked or conditional subexpressions.
-fun xaAirRtSAfterRead(e: Any?, env: Any?, entry: Any?, fs: Any?): Any? {
+private fun xaAirRtSAfterRead(e: Any?, env: Any?, entry: Any?, fs: Any?): Any? {
     return xaAirRtSAfterReadLoop(listOf(e), env, entry, fs)
 }
 
 // Expands sequential let* scalar bindings left-to-right, returning (bindings env facts names).
-fun xaAirRtSBindings(bs: Any?, env: Any?, fs: Any?, acc: Any?, names: Any?): Any? {
+private fun xaAirRtSBindings(bs: Any?, env: Any?, fs: Any?, acc: Any?, names: Any?): Any? {
     if (bs == null) {
         return listOf(reverse(acc), env, fs, names)
     } else {
@@ -2413,7 +2413,7 @@ fun xaAirRtSBindings(bs: Any?, env: Any?, fs: Any?, acc: Any?, names: Any?): Any
 // Expand parallel let bindings in outer-env, rejecting duplicate names in the same binding list.
 // Initializers expand under the entry facts fs0 (they read the outer scope); fs accumulates the bindings.
 // Returns (bindings body-env facts names); an initializer naming an earlier sibling records no facts.
-fun xaAirRtSLetBindings(bs: Any?, outerEnv: Any?, bodyEnv: Any?, fs0: Any?, fs: Any?, seen: Any?, acc: Any?, syms: Any?): Any? {
+private fun xaAirRtSLetBindings(bs: Any?, outerEnv: Any?, bodyEnv: Any?, fs0: Any?, fs: Any?, seen: Any?, acc: Any?, syms: Any?): Any? {
     if (bs == null) {
         return listOf(reverse(acc), bodyEnv, fs, xaAirRtSSymNames(syms, null))
     } else {
@@ -2438,7 +2438,7 @@ fun xaAirRtSLetBindings(bs: Any?, outerEnv: Any?, bodyEnv: Any?, fs0: Any?, fs: 
 }
 
 // Converts bound symbols to their name strings.
-fun xaAirRtSSymNames(syms: Any?, acc: Any?): Any? {
+private fun xaAirRtSSymNames(syms: Any?, acc: Any?): Any? {
     if (syms == null) {
         return acc
     } else {
@@ -2484,7 +2484,7 @@ fun xaAirRtSStmts(xs: Any?, env: Any?, fs: Any?, brk: Any?, acc: Any?, exits: An
 }
 
 // Expands a let/let* body and leaves its scope: facts about the bound names are forgotten (also at breaks inside).
-fun xaAirRtSScope(head: Any?, b: Any?, body: Any?, brk: Any?): Any? {
+private fun xaAirRtSScope(head: Any?, b: Any?, body: Any?, brk: Any?): Any? {
     val r = xaAirRtSStmts(body, nth(1L, b), nth(2L, b), brk, null, null)
     val names = nth(3L, b)
     return listOf(
@@ -2496,7 +2496,7 @@ fun xaAirRtSScope(head: Any?, b: Any?, body: Any?, brk: Any?): Any? {
 }
 
 // Expands one if arm as a single statement, returning (stmt facts exits brk) like xa-air-rt-s-stmt.
-fun xaAirRtSArm(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
+private fun xaAirRtSArm(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
     val r = xaAirRtSStmts(listOf(x), env, fs, brk, null, null)
     return listOf((nth(0L, r)).first, nth(1L, r), nth(2L, r), nth(3L, r))
 }
@@ -2583,7 +2583,7 @@ fun xaAirRtSRewriteAddCmp(c: Any?, env: Any?, fs: Any?, assigned: Any?): Any? {
 
 // Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
 // `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
-fun xaAirRtSAtomicForm(x: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSAtomicForm(x: Any?, env: Any?, fs: Any?): Any? {
     val op = x.first
     val isLd = op == "atomic-load-acq-u64"
     val sl = if (isLd != null) xaAirRtSSlice(nth(1L, x), env) else xaAirRtSMutSlice(nth(1L, x), env)
@@ -2626,7 +2626,7 @@ fun xaAirRtSAtomicForm(x: Any?, env: Any?, fs: Any?): Any? {
 
 // Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 // Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
-fun xaAirRtSMmioForm(x: Any?, env: Any?, fs: Any?, writeP: Any?): Any? {
+private fun xaAirRtSMmioForm(x: Any?, env: Any?, fs: Any?, writeP: Any?): Any? {
     val op = x.first
     val w = run {
         when {
@@ -2667,7 +2667,7 @@ fun xaAirRtSMmioForm(x: Any?, env: Any?, fs: Any?, writeP: Any?): Any? {
 
 // Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
 // of the innermost while (or is 'none outside loops) and exits is true when control never falls through.
-fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
+private fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
     if (!(pairp(x) && xaAirProperListP(x) != null)) {
         error("Alien-S: expected a statement")
     } else {
@@ -2875,12 +2875,12 @@ fun xaAirRtSStmt(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
 }
 
 // True when x is an integer literal in the i64 range (the only literals xa-air-rt-s-expr-type accepts).
-fun xaAirRtSI64LitP(x: Any?): Any? {
+private fun xaAirRtSI64LitP(x: Any?): Any? {
     return (numberp(x) && !f64p(x) && x >= -9223372036854775808L && x <= 9223372036854775807L)
 }
 
 // True when x is an integer literal or an i64 local: an operand that costs nothing to evaluate and cannot trap.
-fun xaAirRtSBlAtomP(x: Any?, env: Any?): Any? {
+private fun xaAirRtSBlAtomP(x: Any?, env: Any?): Any? {
     when {
         numberp(x) -> {
             return xaAirRtSI64LitP(x)
@@ -2896,7 +2896,7 @@ fun xaAirRtSBlAtomP(x: Any?, env: Any?): Any? {
 }
 
 // True when x is an atom or one total ALU operation over atoms (no slice access or call, so evaluating it never traps).
-fun xaAirRtSBlTermP(x: Any?, env: Any?): Any? {
+private fun xaAirRtSBlTermP(x: Any?, env: Any?): Any? {
     when {
         (xaAirRtSBlAtomP(x, env)) != null -> {
             return true
@@ -2916,7 +2916,7 @@ fun xaAirRtSBlTermP(x: Any?, env: Any?): Any? {
 }
 
 // Worklist check for xa-air-rt-s-bl-cond-p: k counts the comparisons seen so far (at most 4 are eager).
-fun xaAirRtSBlCondLoop(stk: Any?, env: Any?, k: Any?): Any? {
+private fun xaAirRtSBlCondLoop(stk: Any?, env: Any?, k: Any?): Any? {
     when {
         k > 4L -> {
             return null
@@ -2952,12 +2952,12 @@ fun xaAirRtSBlCondLoop(stk: Any?, env: Any?, k: Any?): Any? {
 
 // True when condition c is at most 4 comparisons of trap-free terms joined by and/or/not, so evaluating all of it
 // eagerly (no short circuit) has the same result and no effect.
-fun xaAirRtSBlCondP(c: Any?, env: Any?): Any? {
+private fun xaAirRtSBlCondP(c: Any?, env: Any?): Any? {
     return xaAirRtSBlCondLoop(listOf(c), env, 0L)
 }
 
 // The comparison that holds exactly when `(op a b)` does not.
-fun xaAirRtSNegCmp(op: Any?): Any? {
+private fun xaAirRtSNegCmp(op: Any?): Any? {
     when {
         op == "<" -> {
             return ">="
@@ -2994,7 +2994,7 @@ fun xaAirRtSNegCmp(op: Any?): Any? {
 
 // Expands an eager condition (xa-air-rt-s-bl-cond-p) to an i64 that is 1 when c evaluates to pol and 0 otherwise:
 // each comparison (negated for pol false) becomes a zext bit and and/or become bitwise and/or (De Morgan).
-fun xaAirRtSBlBits(c: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSBlBits(c: Any?, pol: Any?, env: Any?, fs: Any?): Any? {
     val op = c.first
     when {
         op == "not" -> {
@@ -3029,7 +3029,7 @@ fun xaAirRtSBlFold(op: Any?, acc: Any?, xs: Any?): Any? {
 }
 
 // Expands each operand of an eager and/or with xa-air-rt-s-bl-bits.
-fun xaAirRtSBlBitsArgs(xs: Any?, pol: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
+private fun xaAirRtSBlBitsArgs(xs: Any?, pol: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -3038,7 +3038,7 @@ fun xaAirRtSBlBitsArgs(xs: Any?, pol: Any?, env: Any?, fs: Any?, acc: Any?): Any
 }
 
 // Branch-free `(if c a b)` for eager `c`: handles `{0, 2^k}` on all leaves, and `{-1, 1}` / 3-way `(-1, 1, 0)` on module leaves.
-fun xaAirRtSBlIf(c: Any?, a: Any?, b: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSBlIf(c: Any?, a: Any?, b: Any?, env: Any?, fs: Any?): Any? {
     when {
         !((xaAirRtSBlCondP(c, env)) != null) -> {
             return null
@@ -3087,7 +3087,7 @@ fun xaAirRtSBlIf(c: Any?, a: Any?, b: Any?, env: Any?, fs: Any?): Any? {
 
 // Rewrites `(if c (return a))` followed by `(return b)`, for integer literals a/b, into `(return (if c a b))`, which
 // xa-air-rt-s-bl-if can then expand branch-free; other statement lists are returned unchanged.
-fun xaAirRtSBlRetPair(xs: Any?, env: Any?): Any? {
+private fun xaAirRtSBlRetPair(xs: Any?, env: Any?): Any? {
     val s1 = xs.first
     val s2 = if (pairp(xs.second)) xs.second.first else null
     if ((xaAirRtSFormP(s1, 3L)) != null &&
@@ -3106,7 +3106,7 @@ fun xaAirRtSBlRetPair(xs: Any?, env: Any?): Any? {
 }
 
 // True when facts fs prove that eager condition c holds: assuming its negation leaves the facts contradictory.
-fun xaAirRtSProvenP(c: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSProvenP(c: Any?, env: Any?, fs: Any?): Any? {
     return ((xaAirRtSBlCondP(c, env)) != null &&
         !((xaAirRtSFeasibleP(xaAirRtSCondFacts(c, null, env, fs))) != null))
 }
@@ -3133,7 +3133,7 @@ fun xaAirRtSFoldAnd(c: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Keeps each operand of xs not proven by fs, threading every operand's facts left to right.
-fun xaAirRtSFoldAndLoop(xs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
+private fun xaAirRtSFoldAndLoop(xs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -3147,7 +3147,7 @@ fun xaAirRtSFoldAndLoop(xs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
 }
 
 // Counts the residual bounds guards (accesses with a mode other than none) in an expanded statement worklist.
-fun xaAirRtSGuardCount(stk: Any?, k: Any?): Any? {
+private fun xaAirRtSGuardCount(stk: Any?, k: Any?): Any? {
     when {
         stk == null -> {
             return k
@@ -3210,7 +3210,7 @@ private fun xaAirRtSLenInRangeP(fs: Any?, nm: Any?): Any? {
 }
 
 // Length atoms (xa-s-len-NAME symbols) of the slices loop x mentions whose length fs does not prove in `[0, 2^62 - 1]`.
-fun xaAirRtSLoopLens(syms: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
+private fun xaAirRtSLoopLens(syms: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
     if (syms == null) {
         return acc
     } else {
@@ -3247,7 +3247,7 @@ private fun xaAirRtSAddCondBound(c: Any?, env: Any?, fs: Any?, assigned: Any?, l
 }
 
 // Adds `0 <= s <= 2^62 - 1` (`4611686018427387903`) for every symbol in `lens` to `fs`.
-fun xaAirRtSNonnegLens(lens: Any?, fs: Any?): Any? {
+private fun xaAirRtSNonnegLens(lens: Any?, fs: Any?): Any? {
     if (lens == null) {
         return fs
     } else {
@@ -3362,7 +3362,7 @@ private fun xaAirRtSIvsTest(ivs: Any?): Any? {
 }
 
 // True when x is an integer literal or a symbol the loop never assigns (names in assigned).
-fun xaAirRtSInvAtomP(x: Any?, assigned: Any?): Any? {
+private fun xaAirRtSInvAtomP(x: Any?, assigned: Any?): Any? {
     when {
         numberp(x) -> {
             return !f64p(x)
@@ -3378,7 +3378,7 @@ fun xaAirRtSInvAtomP(x: Any?, assigned: Any?): Any? {
 
 // True when routine-DSL x is a total i64 ALU operation of two loop-invariant atoms, at least one a symbol. `and`/`or`
 // are never hoisted: in a loop test they may be the boolean short-circuit forms rather than bitwise ops.
-fun xaAirRtSInvP(x: Any?, assigned: Any?): Any? {
+private fun xaAirRtSInvP(x: Any?, assigned: Any?): Any? {
     return ((xaAirRtSFormP(x, 3L)) != null &&
         (xaAirRtInListP(x.first, listOf("+", "-", "*", "shl", "shr", "sar", "xor"))) != null &&
         (xaAirRtSInvAtomP(nth(1L, x), assigned)) != null &&
@@ -3388,7 +3388,7 @@ fun xaAirRtSInvP(x: Any?, assigned: Any?): Any? {
 
 // Replaces each loop-invariant term (xa-air-rt-s-inv-p) of routine-DSL form x by a fresh local named pfx + K;
 // st is (next-K . reversed let bindings). Returns (x' . st').
-fun xaAirRtSInvTerm(x: Any?, assigned: Any?, pfx: Any?, st: Any?): Any? {
+private fun xaAirRtSInvTerm(x: Any?, assigned: Any?, pfx: Any?, st: Any?): Any? {
     when {
         (xaAirRtSInvP(x, assigned)) != null -> {
             val nm = stringToSymbol(pfx + st.first.toString())
@@ -3405,7 +3405,7 @@ fun xaAirRtSInvTerm(x: Any?, assigned: Any?, pfx: Any?, st: Any?): Any? {
 }
 
 // Applies xa-air-rt-s-inv-term to each operand of a routine-DSL form.
-fun xaAirRtSInvArgs(xs: Any?, assigned: Any?, pfx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaAirRtSInvArgs(xs: Any?, assigned: Any?, pfx: Any?, st: Any?, acc: Any?): Any? {
     if (xs == null) {
         return Pair(reverse(acc), st)
     } else {
@@ -4475,7 +4475,7 @@ private fun xaAirRtSTryUnroll2xG0(x: Any?, env: Any?, env2: Any?, fs: Any?, assi
 }
 
 // Expands a while loop, unrolling tiny constant-trip loops or hoisting invariant test terms and versioning lengths/IVs.
-fun xaAirRtSWhile(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
+private fun xaAirRtSWhile(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
     val ur = xaAirRtSTryUnrollConst(x, env, fs, brk)
     if (ur != null) {
         return ur
@@ -4522,7 +4522,7 @@ fun xaAirRtSWhile(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
 }
 
 // Looks up a declared struct-layout descriptor `(size align field-map)` in env or fails with an error.
-fun xaAirRtSLookupStruct(sname: Any?, env: Any?): Any? {
+private fun xaAirRtSLookupStruct(sname: Any?, env: Any?): Any? {
     val nm = xaAirRtSName(sname)
     val stbl = xaSbGetVal("xa-s-structs", env)
     val e = if (stbl == null) null else xaSbGet(nm, stbl)
@@ -4534,7 +4534,7 @@ fun xaAirRtSLookupStruct(sname: Any?, env: Any?): Any? {
 }
 
 // Looks up a field descriptor `(offset width)` inside a declared struct-layout or fails with an error.
-fun xaAirRtSLookupField(sname: Any?, fname: Any?, env: Any?): Any? {
+private fun xaAirRtSLookupField(sname: Any?, fname: Any?, env: Any?): Any? {
     val sd = xaAirRtSLookupStruct(sname, env)
     val fnm = xaAirRtSName(fname)
     val fe = xaSbGet(fnm, nth(2L, sd))
@@ -4599,7 +4599,7 @@ fun xaAirRtSParseFields(fs: Any?, packedP: Any?, off: Any?, maxa: Any?, fmap: An
 }
 
 // Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
-fun xaAirRtSParseStruct(form: Any?, stbl: Any?): Any? {
+private fun xaAirRtSParseStruct(form: Any?, stbl: Any?): Any? {
     val rest = form.second
     val packedP = (pairp(rest) && symbolp(rest.first) && symbolToString(rest.first) == ":packed")
     val after = if (packedP != null) rest.second else rest
@@ -4620,7 +4620,7 @@ fun xaAirRtSPfxP(s: Any?, pfx: Any?): Any? {
 }
 
 // Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
-fun xaAirRtSModFnName(x: Any?): Any? {
+private fun xaAirRtSModFnName(x: Any?): Any? {
     val nm = xaAirRtSName(x)
     if ((xaAirRtSPfxP(nm, "rt_")) != null ||
         (xaAirRtSPfxP(nm, "_")) != null ||
@@ -4637,7 +4637,7 @@ fun xaAirRtSModFnName(x: Any?): Any? {
 }
 
 // Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature.
-fun xaAirRtSParamKinds(ps: Any?, kindsRev: Any?, nwords: Any?): Any? {
+private fun xaAirRtSParamKinds(ps: Any?, kindsRev: Any?, nwords: Any?): Any? {
     if (ps == null) {
         if (nwords > 6L) {
             error("Alien-S: leaf exceeds 6 flattened ABI parameter words")
@@ -4666,7 +4666,7 @@ fun xaAirRtSParamKinds(ps: Any?, kindsRev: Any?, nwords: Any?): Any? {
 }
 
 // Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint.
-fun xaAirRtSCallArgs(args: Any?, kinds: Any?, env: Any?, fs: Any?, seenSl: Any?, acc: Any?): Any? {
+private fun xaAirRtSCallArgs(args: Any?, kinds: Any?, env: Any?, fs: Any?, seenSl: Any?, acc: Any?): Any? {
     when {
         (args == null && kinds == null) -> {
             return reverse(acc)
@@ -4728,7 +4728,7 @@ fun xaAirRtSParseDefAttrs(tail: Any?): Any? {
 }
 
 // Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present.
-fun xaAirRtSCheckDefAttrs(`as`: Any?, isrP: Any?): Any? {
+private fun xaAirRtSCheckDefAttrs(`as`: Any?, isrP: Any?): Any? {
     if (`as` == null) {
         return isrP
     } else {
@@ -4743,7 +4743,7 @@ fun xaAirRtSCheckDefAttrs(`as`: Any?, isrP: Any?): Any? {
 
 // Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
 // Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
-fun xaAirRtSExpandCallLeaf(callee: Any?, args: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSExpandCallLeaf(callee: Any?, args: Any?, env: Any?, fs: Any?): Any? {
     val cnm = xaAirRtSName(callee)
     val ftbl = xaSbGetVal("xa-s-fns", env)
     val e = if (ftbl == null) null else xaSbGet(cnm, ftbl)
@@ -4761,7 +4761,7 @@ fun xaAirRtSExpandCallLeaf(callee: Any?, args: Any?, env: Any?, fs: Any?): Any? 
 }
 
 // Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization.
-fun xaAirRtSIoOpP(op: Any?): Any? {
+private fun xaAirRtSIoOpP(op: Any?): Any? {
     return (op == "fence-acq" ||
         op == "fence-rel" ||
         op == "fence-seq" ||
@@ -4783,7 +4783,7 @@ fun xaAirRtSIoOpP(op: Any?): Any? {
 }
 
 // Pushes let initializers, not bindings themselves: a variable name is not an operator.
-fun xaAirRtSPushInits(bindings: Any?, stk: Any?): Any? {
+private fun xaAirRtSPushInits(bindings: Any?, stk: Any?): Any? {
     if (!pairp(bindings)) {
         return stk
     } else {
@@ -4834,7 +4834,7 @@ fun xaAirRtSCollectDeps(stk: Any?, callees: Any?, sync: Any?): Any? {
 }
 
 // Queries already-completed callees in dependency order to propagate synchronization transitively.
-fun xaAirRtSSyncCalleeP(callees: Any?, state: Any?): Any? {
+private fun xaAirRtSSyncCalleeP(callees: Any?, state: Any?): Any? {
     when {
         callees == null -> {
             return null
@@ -4849,7 +4849,7 @@ fun xaAirRtSSyncCalleeP(callees: Any?, state: Any?): Any? {
 }
 
 // Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
-fun xaAirRtSDagDfs(stk: Any?, edges: Any?, state: Any?): Any? {
+private fun xaAirRtSDagDfs(stk: Any?, edges: Any?, state: Any?): Any? {
     if (stk == null) {
         return state
     } else {
@@ -4882,7 +4882,7 @@ fun xaAirRtSDagDfs(stk: Any?, edges: Any?, state: Any?): Any? {
 }
 
 // Pushes `(visit . callee)` entries onto the DFS worklist.
-fun xaAirRtSPushVisits(cs: Any?, stk: Any?): Any? {
+private fun xaAirRtSPushVisits(cs: Any?, stk: Any?): Any? {
     if (cs == null) {
         return stk
     } else {
@@ -4891,7 +4891,7 @@ fun xaAirRtSPushVisits(cs: Any?, stk: Any?): Any? {
 }
 
 // Checks every leaf and returns the finalized name-to-sync-mark map.
-fun xaAirRtSCheckDag(names: Any?, edges: Any?, state: Any?): Any? {
+private fun xaAirRtSCheckDag(names: Any?, edges: Any?, state: Any?): Any? {
     if (names == null) {
         return state
     } else {
@@ -4904,7 +4904,7 @@ fun xaAirRtSCheckDag(names: Any?, edges: Any?, state: Any?): Any? {
 }
 
 // Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names)`.
-fun xaAirRtSScanMod(forms: Any?, stbl: Any?, ftbl: Any?, edges: Any?, defs: Any?, names: Any?): Any? {
+private fun xaAirRtSScanMod(forms: Any?, stbl: Any?, ftbl: Any?, edges: Any?, defs: Any?, names: Any?): Any? {
     if (forms == null) {
         return listOf(stbl, ftbl, edges, reverse(defs), reverse(names))
     } else {
@@ -4945,7 +4945,7 @@ fun xaAirRtSScanMod(forms: Any?, stbl: Any?, ftbl: Any?, edges: Any?, defs: Any?
 }
 
 // Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
-fun xaAirRtSExpandIn(form: Any?, stbl: Any?, ftbl: Any?, syncs: Any?): Any? {
+private fun xaAirRtSExpandIn(form: Any?, stbl: Any?, ftbl: Any?, syncs: Any?): Any? {
     if (!(pairp(form) &&
         xaAirProperListP(form) != null &&
         xaListLen(form) >= 6L &&
@@ -4990,7 +4990,7 @@ fun xaAirRtSExpand(form: Any?): Any? {
 }
 
 // Expands all def forms in a scanned module into routine ASTs in declaration order.
-fun xaAirRtSExpandDefs(defs: Any?, stbl: Any?, ftbl: Any?, syncs: Any?, acc: Any?): Any? {
+private fun xaAirRtSExpandDefs(defs: Any?, stbl: Any?, ftbl: Any?, syncs: Any?, acc: Any?): Any? {
     if (defs == null) {
         return reverse(acc)
     } else {
@@ -5158,7 +5158,7 @@ private fun xaAirRtSFuseUrange(cs: Any?, env: Any?, orP: Any?, acc: Any?): Any? 
 
 // Drops operands of a top-level `and` proven true (or `or` proven false) by `fs`, fuses signed range checks on pure
 // `i64` locals into unsigned `(u> e K)` / `(u<= e K)`, and simplifies `(>=|< a (+ b 1))` when `b + 1` cannot overflow.
-fun xaAirRtSFoldCond(c: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSFoldCond(c: Any?, env: Any?, fs: Any?): Any? {
     when {
         (pairp(c) && c.first == "and" && pairp(c.second)) -> {
             val c1 = xaAirRtSFoldAnd(c, env, fs)
@@ -5192,7 +5192,7 @@ fun xaAirRtSFoldCond(c: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Walks `or` operands, skipping any proven false under `fs` and assuming each kept operand false for the rest.
-fun xaAirRtSFoldOrLoop(cs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
+private fun xaAirRtSFoldOrLoop(cs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
     when {
         cs == null -> {
             if (acc.second == null) {
@@ -5221,7 +5221,7 @@ fun xaAirRtSFoldOrLoop(cs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
 // Combines `(or (< a 0) (< b K) rest...)` (`a`, `b` symbols, `1 <= K <= 4096`) into a single sign test
 // `(< (or (or a b) (- b K)) 0)`, sharing `xa-s-lim-0 = (- b K)` when `rest` checks `(> off (- b K))`.
 // Exact for all 64-bit signed `(a, b)` including `INT64_MIN`.
-fun xaAirRtSEmitIfFused(c: Any?, thenS: Any?, elseS: Any?, hasElse: Any?): Any? {
+private fun xaAirRtSEmitIfFused(c: Any?, thenS: Any?, elseS: Any?, hasElse: Any?): Any? {
     when {
         (pairp(c) && c.first == "or" && pairp(c.second) && pairp(c.second.second)) -> {
             val c1 = nth(1L, c)
@@ -5286,7 +5286,7 @@ fun xaAirRtSEmitIfFused(c: Any?, thenS: Any?, elseS: Any?, hasElse: Any?): Any? 
 }
 
 // True when worklist `wl` contains a `(continue)` outside any nested `while` loop (tail-recursive for Stage-0).
-fun xaAirRtSHasContinueP(wl: Any?): Any? {
+private fun xaAirRtSHasContinueP(wl: Any?): Any? {
     when {
         !pairp(wl) -> {
             return null
@@ -5312,7 +5312,7 @@ fun xaAirRtSHasContinueP(wl: Any?): Any? {
 }
 
 // True when symbol `a` is proven equal to symbol `b` in bounds facts `fs` (or syntactically identical).
-fun xaAirRtSSymEqP(a: Any?, b: Any?, fs: Any?): Any? {
+private fun xaAirRtSSymEqP(a: Any?, b: Any?, fs: Any?): Any? {
     return (a == b ||
         (symbolp(a) &&
             symbolp(b) &&
@@ -5377,7 +5377,7 @@ fun xaAirRtSTryInvertVersioned(lens: Any?, slowHoisted: Any?, fastStmt: Any?, fs
 }
 
 // Emit a versioned while loop, preferring bottom-tested single-guard inversion when eligible.
-fun xaAirRtSEmitVersioned(lens: Any?, slow: Any?, fast: Any?, fs: Any?, depth: Any?, assigned: Any?): Any? {
+private fun xaAirRtSEmitVersioned(lens: Any?, slow: Any?, fast: Any?, fs: Any?, depth: Any?, assigned: Any?): Any? {
     val slowH = xaAirRtSHoistWhile(slow, assigned, depth)
     val inv = xaAirRtSTryInvertVersioned(lens, slowH, fast, fs, depth, assigned)
     if (inv != null) {
@@ -5388,7 +5388,7 @@ fun xaAirRtSEmitVersioned(lens: Any?, slow: Any?, fast: Any?, fs: Any?, depth: A
 }
 
 // True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
-fun xaAirRtSIsaExprP(op: Any?): Any? {
+private fun xaAirRtSIsaExprP(op: Any?): Any? {
     return xaAirRtInListP(
         op,
         listOf("x64-in8", "x64-in16", "x64-in32", "x64-rdmsr", "x64-rdtsc", "a64-mrs")
@@ -5396,7 +5396,7 @@ fun xaAirRtSIsaExprP(op: Any?): Any? {
 }
 
 // True when `op` is a void Typed Alien-S ISA statement intrinsic.
-fun xaAirRtSIsaStmtP(op: Any?): Any? {
+private fun xaAirRtSIsaStmtP(op: Any?): Any? {
     return xaAirRtInListP(
         op,
         listOf(
@@ -5408,7 +5408,7 @@ fun xaAirRtSIsaStmtP(op: Any?): Any? {
 }
 
 // True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
-fun xaAirRtSIsaMvP(op: Any?): Any? {
+private fun xaAirRtSIsaMvP(op: Any?): Any? {
     return xaAirRtInListP(
         op,
         listOf(
@@ -5449,7 +5449,7 @@ private fun xaAirRtSIsaArgs(xs: Any?, env: Any?, fs: Any?, acc: Any?): Any? {
 }
 
 // Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
-fun xaAirRtSExpandIsaExpr(x: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSExpandIsaExpr(x: Any?, env: Any?, fs: Any?): Any? {
     val op = x.first
     val n = xaListLen(x)
     when {
@@ -5470,7 +5470,7 @@ fun xaAirRtSExpandIsaExpr(x: Any?, env: Any?, fs: Any?): Any? {
 }
 
 // Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
-fun xaAirRtSExpandIsaStmt(x: Any?, env: Any?, fs: Any?): Any? {
+private fun xaAirRtSExpandIsaStmt(x: Any?, env: Any?, fs: Any?): Any? {
     val op = x.first
     val n = xaListLen(x)
     when {
@@ -5545,7 +5545,7 @@ private fun xaAirRtSMvBinds(bs: Any?, env: Any?, fs: Any?, seen: Any?, acc: Any?
 }
 
 // Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
-fun xaAirRtSExpandLetMv(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
+private fun xaAirRtSExpandLetMv(x: Any?, env: Any?, fs: Any?, brk: Any?): Any? {
     val bsRaw = nth(1L, x)
     val mve = nth(2L, x)
     val body = x.second.second.second

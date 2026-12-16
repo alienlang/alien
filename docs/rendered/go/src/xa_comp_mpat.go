@@ -172,22 +172,26 @@ func xaMpatRecP(p any) any {
 }
 
 // True for a `(: p T)` type pattern.
+// local
 func xaMpatTyP(p any) any {
 	return alEqual(xaMpatHn(p), ":")
 }
 
 // Wraps a compiler-generated pure read so the generic checker types it `any` without typing the read itself:
 // probe reads may touch keys or slots a member of the scrutinee type lacks, and binder types come from markers.
+// local
 func xaMpatMany(e any) any {
 	return []any{alSym("__xa_uniq"), nil, e, nil, []any{alSym("quote"), []any{alSym("__xa_many")}}}
 }
 
 // Builds a 4-slot typing marker `(__xa_uniq nil e nil (quote spec))`.
+// local
 func xaMpatMark(e any, spec any) any {
 	return []any{alSym("__xa_uniq"), nil, e, nil, []any{alSym("quote"), spec}}
 }
 
 // Splits record pattern items into `(items . open-p)`, rejecting an `&open` that is not the last item.
+// local
 func xaMpatRecItems(args any, acc any) any {
 	if (args == nil) {
 		return alCons(reverse(acc), nil)
@@ -205,11 +209,13 @@ func xaMpatRecItems(args any, acc any) any {
 }
 
 // Raises the malformed record field diagnostic for field item `it`.
+// local
 func xaMpatBadField(it any) any {
 	panic(alCat("Match error: malformed record field pattern ", alCat(formatSexp(it), ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)")))
 }
 
 // True for `t` and `nil`, the literal patterns that may never bind.
+// local
 func xaMpatTnilP(x any) any {
 	return alOr(
 		(x == nil),
@@ -225,11 +231,13 @@ func xaMpatTnilP(x any) any {
 }
 
 // Rejects a pun or a defaulted binder that would bind `t` or `nil`.
+// local
 func xaMpatTnilErr(it any, kstr any, nm any) any {
 	panic(alCat("Match error: record pattern pun ", alCat(formatSexp(it), alCat(" cannot bind ", alCat(nm, alCat("; write (", alCat(kstr, " name)")))))))
 }
 
 // Parses the defaulted field `(:k :opt x dflt)`, whose binder slot must be a variable symbol or `_`.
+// local
 func xaMpatParseDflt(it any, kstr any) any {
 	x := nth(2, it)
 	if alTruthy(xaMpatTnilP(x)) {
@@ -247,6 +255,7 @@ func xaMpatParseDflt(it any, kstr any) any {
 
 // Parses one record pattern field into `(key mode sub dflt [pun])` with mode "req", "opt" or "dflt"; a pun's
 // sub-pattern is the binder named after the key, flagged so validation can reject a pun naming a variant.
+// local
 func xaMpatParseField(it any) any {
 	if ((pairp(it) == nil) || (xaAsmProperListP(it) == nil)) {
 		return xaMpatBadField(it)
@@ -276,6 +285,7 @@ func xaMpatParseField(it any) any {
 }
 
 // Parses field items in written order, rejecting a repeated key.
+// local
 func xaMpatParseFields(items any, seen any, acc any) any {
 	if (items == nil) {
 		return reverse(acc)
@@ -297,6 +307,7 @@ func xaMpatParseRec(p any) any {
 }
 
 // Validates a type pattern `(: p T)` and returns `(p . T)`.
+// local
 func xaMpatParseTy(p any) any {
 	if (alTruthy(xaAsmProperListP(p)) && alEqual(xaListLen(p), 3)) {
 		return alCons(nth(1, p), nth(2, p))
@@ -315,6 +326,7 @@ func xaMpatFieldSubs(fs any, acc any) any {
 }
 
 // True when a parsed field list holds a defaulted field.
+// local
 func xaMpatHasDfltP(fs any) any {
 	if (fs == nil) {
 		return nil
@@ -327,6 +339,7 @@ func xaMpatHasDfltP(fs any) any {
 
 // Sub-patterns of a pattern: a record's field patterns (never keys or defaults), a type pattern's inner pattern
 // (never its type), every argument of another compound pattern, and none for literals.
+// local
 func xaMpatKids(p any) any {
 	hn := xaMpatHn(p)
 	if (alEqual(hn, "") || alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
@@ -344,6 +357,7 @@ func xaMpatKids(p any) any {
 
 // Validates every record and type pattern inside a pattern: shapes, keys, defaults only on binders and never
 // under an `or`, and no pun or defaulted binder naming a variant. Frames are `(pattern . under-or-p)`.
+// local
 func xaMpatValidateLoop(stk any, stbl any) any {
 	if (stk == nil) {
 		return true
@@ -370,6 +384,7 @@ func xaMpatValidateLoop(stk any, stbl any) any {
 
 // Rejects a pun or a defaulted binder whose name is a variant: as a pattern symbol it would test the variant
 // instead of binding the field.
+// local
 func xaMpatChkVarBinders(fs any, stbl any) any {
 	if (fs == nil) {
 		return true
@@ -397,6 +412,7 @@ func xaMpatChkVarBinders(fs any, stbl any) any {
 
 // Explicit-stack scan for a record pattern (`want-rec`) or for any record or type pattern; never parses, so it
 // is safe on malformed input.
+// local
 func xaMpatHasLoop(stk any, wantRec any) any {
 	if (stk == nil) {
 		return nil
@@ -431,6 +447,7 @@ func xaMpatRichP(p any) any {
 }
 
 // True when a pattern contains a record pattern at any depth.
+// local
 func xaMpatHasRecP(p any) any {
 	return xaMpatHasLoop([]any{p}, true)
 }
@@ -438,6 +455,7 @@ func xaMpatHasRecP(p any) any {
 // Explicit-stack rewrite of a pattern for the existing scanners. Mode "dup" keeps binders (a record becomes a
 // `vec` pattern over its field sub-patterns, a type pattern its inner pattern); mode "mat" replaces every record
 // and type pattern with a refutable literal, so the ADT matrix never counts them as covering.
+// local
 func xaMpatViewEval(p any, mode any, kstk any) any {
 	hn := xaMpatHn(p)
 	if (alEqual(hn, "") ||
@@ -457,6 +475,7 @@ func xaMpatViewEval(p any, mode any, kstk any) any {
 }
 
 // Starts the rewrite of the items of a compound pattern headed by `hd`.
+// local
 func xaMpatViewList(hd any, items any, mode any, kstk any) any {
 	if (items == nil) {
 		return xaMpatViewCont([]any{hd}, mode, kstk)
@@ -466,6 +485,7 @@ func xaMpatViewList(hd any, items any, mode any, kstk any) any {
 }
 
 // Continuation of `xa-mpat-view-eval`, rebuilding each compound pattern once its items are rewritten.
+// local
 func xaMpatViewCont(val any, mode any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -482,6 +502,7 @@ func xaMpatViewCont(val any, mode any, kstk any) any {
 }
 
 // Rewrites the pattern of every split clause `(pat hasg guard body)` into its legacy view.
+// local
 func xaMpatViewScls(scls any, mode any, acc any) any {
 	if (scls == nil) {
 		return reverse(acc)
@@ -496,6 +517,7 @@ func xaMpatViewScls(scls any, mode any, acc any) any {
 }
 
 // Binder symbols of a pattern in a stable order (first `or` alternative), read from its binder-preserving view.
+// local
 func xaMpatBinders(p any, allowAdt any, stbl any) any {
 	vw := xaMpatViewEval(p, "dup", nil)
 	return xaMacStrsToSyms(
@@ -505,6 +527,7 @@ func xaMpatBinders(p any, allowAdt any, stbl any) any {
 }
 
 // Rebuilds a record field item around a rewritten sub-pattern `s`.
+// local
 func xaMpatFieldItem(f any, s any) any {
 	k := alSym(alHead(f))
 	mode := nth(1, f)
@@ -518,6 +541,7 @@ func xaMpatFieldItem(f any, s any) any {
 }
 
 // Rebuilds record field items from parsed fields and rewritten sub-patterns (same order).
+// local
 func xaMpatFieldItems(fs any, subs any, acc any) any {
 	if (fs == nil) {
 		return reverse(acc)
@@ -531,6 +555,7 @@ func xaMpatFieldItems(fs any, subs any, acc any) any {
 }
 
 // Splits a compound pattern into `(data . kids)`: data is `("gen" hd)`, `(":" hd T)` or `("rec" hd fields open)`.
+// local
 func xaMpatDecompose(p any) any {
 	hn := xaMpatHn(p)
 	if alEqual(hn, ":") {
@@ -545,6 +570,7 @@ func xaMpatDecompose(p any) any {
 }
 
 // Inverse of `xa-mpat-decompose` over rewritten kids.
+// local
 func xaMpatRecompose(data any, kids any) any {
 	kind := alHead(data)
 	if alEqual(kind, ":") {
@@ -558,6 +584,7 @@ func xaMpatRecompose(data any, kids any) any {
 }
 
 // Prepends every alternative of one child to one partial reversed kid list.
+// local
 func xaMpatCrossOne(part any, alts any, acc any) any {
 	if (alts == nil) {
 		return acc
@@ -567,6 +594,7 @@ func xaMpatCrossOne(part any, alts any, acc any) any {
 }
 
 // Cartesian step: extends every partial kid list with every alternative of the next child (capped at 128).
+// local
 func xaMpatCross(parts any, alts any, acc any) any {
 	if (xaListLen(acc) > 128) {
 		panic("Match error: or-pattern expansion exceeds 128 branches")
@@ -578,6 +606,7 @@ func xaMpatCross(parts any, alts any, acc any) any {
 }
 
 // Recomposes every partial kid list into a full pattern.
+// local
 func xaMpatRecomposeAll(data any, parts any, acc any) any {
 	if (parts == nil) {
 		return reverse(acc)
@@ -592,6 +621,7 @@ func xaMpatRecomposeAll(data any, parts any, acc any) any {
 
 // Explicit-stack expansion of a pattern into its `or`-free alternatives, descending only into sub-pattern
 // positions (never types, keys or defaults).
+// local
 func xaMpatAltsEval(p any, kstk any) any {
 	hn := xaMpatHn(p)
 	if (alEqual(hn, "") ||
@@ -619,6 +649,7 @@ func xaMpatAltsEval(p any, kstk any) any {
 }
 
 // Continuation of `xa-mpat-alts-eval` combining child alternatives.
+// local
 func xaMpatAltsCont(val any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -648,11 +679,13 @@ func xaMpatAltsCont(val any, kstk any) any {
 }
 
 // Raises the no-runtime-test diagnostic for a raw type (a type parameter, an unknown name, `values`, ...).
+// local
 func xaMpatUntestable(rt any) any {
 	panic(alCat("Match error: type pattern cannot test ", formatSexp(rt)))
 }
 
 // Shadow-proof 61-bit fixnum test, the `i64` spelling of `xa-inline-type-guard-base`.
+// local
 func xaMpatFixTest(v any) any {
 	return []any{
 		alSym("and"),
@@ -665,6 +698,7 @@ func xaMpatFixTest(v any) any {
 
 // Test for a builtin type name (bare containers test their kind only); nil when `nm` is not a builtin. `bool` is
 // strict everywhere: exactly `t` or `nil`.
+// local
 func xaMpatTtPrim(nm any, v any) any {
 	if alEqual(nm, "any") {
 		return true
@@ -724,6 +758,7 @@ func xaMpatTtPrim(nm any, v any) any {
 }
 
 // Disjunction of the header tests of every variant of a data type record `drec` over symbol `v`.
+// local
 func xaMpatTtVariants(vmeta any, v any, stbl any, gid any, acc any) any {
 	if (vmeta == nil) {
 		return alCons(xaMacMkOr(reverse(acc)), gid)
@@ -745,6 +780,7 @@ func xaMpatTtVariants(vmeta any, v any, stbl any, gid any, acc any) any {
 
 // Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
 // structs), or nil when `nm` names neither.
+// local
 func xaMpatTtNominal(nm any, v any, stbl any, gid any) any {
 	drec := xaSbGetVal(alCat("__data_type:", nm), stbl)
 	shit := xaAvlGet(nm, stbl)
@@ -768,6 +804,7 @@ func xaMpatTtNominal(nm any, v any, stbl any, gid any) any {
 }
 
 // Test of a type name: a declared nominal shadows only `num` / `number`; otherwise builtins first.
+// local
 func xaMpatTtName(rt any, v any, stbl any, gid any) any {
 	nm := stringDowncase(alStr(rt))
 	nom := func() any { if ((xaBuiltinTypeNameP(nm) == nil) || alTruthy(xaNumPrimNameP(nm))) { return xaMpatTtNominal(nm, v, stbl, gid) }; return nil }()
@@ -827,6 +864,7 @@ func xaMpatRefineFormP(rt any) any {
 }
 
 // Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
+// local
 func xaMpatTtRecStart(rt any, v any, stbl any, gid any, kstk any) any {
 	pr := xaRecParse(rt)
 	fr := []any{"rec", v, nth(0, pr), nil, nil, 0, nil, (!(alTruthy(nth(1, pr)))), nil}
@@ -834,6 +872,7 @@ func xaMpatTtRecStart(rt any, v any, stbl any, gid any, kstk any) any {
 }
 
 // Emits the probes of the next record field and evaluates its type test, or finishes the record test.
+// local
 func xaMpatTtRecNext(fr any, stbl any, gid any, kstk any) any {
 	v := nth(1, fr)
 	fields := nth(2, fr)
@@ -863,6 +902,7 @@ func xaMpatTtRecNext(fr any, stbl any, gid any, kstk any) any {
 }
 
 // Closes a record test frame into its final expression.
+// local
 func xaMpatTtRecDone(fr any) any {
 	v := nth(1, fr)
 	conj := nth(3, fr)
@@ -881,6 +921,7 @@ func xaMpatTtRecDone(fr any) any {
 }
 
 // Expected `map-len` of a closed record: `nreq` plus one for each presence flag in `hs` that holds.
+// local
 func xaMpatCountExpr(nreq any, hs any) any {
 	if (hs == nil) {
 		return nreq
@@ -893,6 +934,7 @@ func xaMpatCountExpr(nreq any, hs any) any {
 }
 
 // Explicit-stack builder of the runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`.
+// local
 func xaMpatTtEval(rt any, v any, stbl any, gid any, kstk any) any {
 	if (rt == nil) {
 		return xaMpatTtCont([]any{alSym("__xa_b_null"), v}, stbl, gid, kstk)
@@ -976,6 +1018,7 @@ func xaMpatTtEval(rt any, v any, stbl any, gid any, kstk any) any {
 }
 
 // Continuation of `xa-mpat-tt-eval`: `or` disjunctions, `?` wrappers and record field conjuncts.
+// local
 func xaMpatTtCont(val any, stbl any, gid any, kstk any) any {
 	if (kstk == nil) {
 		return alCons(val, gid)
@@ -1031,17 +1074,20 @@ func xaMpatTypeTest(rt any, v any, stbl any, gid any) any {
 }
 
 // True for the wildcard symbol `_`.
+// local
 func xaMpatWildP(p any) any {
 	return (symbolp(p) && (!(p == nil)) && alEqual(alStr(p), "_"))
 }
 
 // Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+// local
 func xaMpatFsdx(msdx any, kstr any, mode any, pri any, rsum any) any {
 	return xaMpatMark(nil, []any{alSym("__xa_mfld"), msdx, alSym(kstr), mode, pri, rsum})
 }
 
 // Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 // `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
+// local
 func xaMpatPcSlots(kids any, i any, v any, sdx any, rds any, sds any, stk any, steps any, gid any) any {
 	if (kids == nil) {
 		return []any{stk, steps, gid}
@@ -1068,6 +1114,7 @@ func xaMpatPcSlots(kids any, i any, v any, sdx any, rds any, sds any, stk any, s
 }
 
 // Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`.
+// local
 func xaMpatVrefReads(n any, i any, v any, acc any) any {
 	if (n <= 0) {
 		return reverse(acc)
@@ -1077,6 +1124,7 @@ func xaMpatVrefReads(n any, i any, v any, acc any) any {
 }
 
 // Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field.
+// local
 func xaMpatVarSds(n any, i any, vs any, nsdx any, vname any, stbl any, acc any) any {
 	if (n <= 0) {
 		return reverse(acc)
@@ -1097,6 +1145,7 @@ func xaMpatVarSds(n any, i any, vs any, nsdx any, vname any, stbl any, acc any) 
 // value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
 // checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
 // newtype over the nominal); a struct's fields then read that narrowed value.
+// local
 func xaMpatPcNominal(p any, v any, sdx any, apri any, rem any, steps any, gid any, ctx any) any {
 	stbl := nth(3, ctx)
 	hn := xaMpatHn(p)
@@ -1149,6 +1198,7 @@ func xaMpatPcNominal(p any, v any, sdx any, apri any, rem any, steps any, gid an
 }
 
 // True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+// local
 func xaMpatNomInStblP(nm any, stbl any) any {
 	shit := xaAvlGet(nm, stbl)
 	return (pairp(xaSbGetVal(alCat("__data_type:", nm), stbl)) ||
@@ -1160,6 +1210,7 @@ func xaMpatNomInStblP(nm any, stbl any) any {
 
 // Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
 // (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+// local
 func xaMpatRawtNonnilLoop(stk any, stbl any, tps any) any {
 	if (stk == nil) {
 		return true
@@ -1279,12 +1330,14 @@ func xaMpatRawtNonnilLoop(stk any, stbl any, tps any) any {
 }
 
 // True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+// local
 func xaMpatRawtNonnilP(rt any, stbl any) any {
 	return xaMpatRawtNonnilLoop([]any{rt}, stbl, xaSbGetVal("__fn_tparams", stbl))
 }
 
 // True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
 // `map-has` presence test without changing absent vs present-`nil` behavior.
+// local
 func xaMpatRejectsNilP(p any, allowAdt any, stbl any) any {
 	if (p == nil) {
 		return nil
@@ -1331,6 +1384,7 @@ func xaMpatRejectsNilP(p any, allowAdt any, stbl any) any {
 
 // Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
 // non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+// local
 func xaMpatSrtFieldsLoop(items any, acc any) any {
 	if (items == nil) {
 		return reverse(acc)
@@ -1363,6 +1417,7 @@ func xaMpatSrtFieldsLoop(items any, acc any) any {
 }
 
 // Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+// local
 func xaMpatSrtRec(srt any) any {
 	if (alTruthy(xaRecTypeP(srt)) && alTruthy(xaAsmProperListP(srt))) {
 		fs := xaMpatSrtFieldsLoop(alTail(srt), nil)
@@ -1378,6 +1433,7 @@ func xaMpatSrtRec(srt any) any {
 
 // Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
 // `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+// local
 func xaMpatFieldHkind(f any, closed any, top any, ctx any) any {
 	kstr := alHead(f)
 	mode := nth(1, f)
@@ -1415,6 +1471,7 @@ func xaMpatFieldHkind(f any, closed any, top any, ctx any) any {
 }
 
 // Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
+// local
 func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, rsum any, ctx any, items any, hks any, nreq any, gid any) any {
 	if (fs == nil) {
 		return []any{reverse(items), hks, nreq, gid}
@@ -1462,6 +1519,7 @@ func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, rsum any, ctx 
 
 // Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
 // per-field probe items and the closed count test.
+// local
 func xaMpatPcRecord(p any, v any, sdx any, top any, rem any, steps any, gid any, ctx any) any {
 	pr := xaMpatParseRec(p)
 	closed := (!(alTruthy(nth(1, pr))))
@@ -1483,6 +1541,7 @@ func xaMpatPcRecord(p any, v any, sdx any, top any, rem any, steps any, gid any,
 
 // Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
 // defaulted field probes to Phase 2 so failing arms never touch them.
+// local
 func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any {
 	f := nth(1, it)
 	m := nth(2, it)
@@ -1578,6 +1637,7 @@ func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any 
 }
 
 // Compiles one pattern item; returns `(stk steps outs gid)`.
+// local
 func xaMpatPcPat(it any, rem any, steps any, outs any, gid any, ctx any) any {
 	p := nth(1, it)
 	v := nth(2, it)
@@ -1669,6 +1729,7 @@ func xaMpatPcPat(it any, rem any, steps any, outs any, gid any, ctx any) any {
 }
 
 // Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first).
+// local
 func xaMpatPcLoop(stk any, steps any, dflts any, outs any, gid any, ctx any) any {
 	if (stk == nil) {
 		return []any{steps, dflts, outs, gid}
@@ -1695,6 +1756,7 @@ func xaMpatPcLoop(stk any, steps any, dflts any, outs any, gid any, ctx any) any
 
 // Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
 // `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
+// local
 func xaMpatPcDflts(ds any, binds any, outs any, gid any, stbl any) any {
 	if (ds == nil) {
 		return []any{reverse(binds), outs, gid}
@@ -1727,6 +1789,7 @@ func xaMpatPcDflts(ds any, binds any, outs any, gid any, stbl any) any {
 }
 
 // Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
+// local
 func xaMpatProbe(pat any, g any, ctx any, gid any) any {
 	r := xaMpatPcLoop([]any{[]any{0, pat, g, g, true}}, nil, nil, nil, gid, ctx)
 	d := xaMpatPcDflts(reverse(nth(1, r)), nil, nth(2, r), nth(3, r), nth(3, ctx))
@@ -1735,6 +1798,7 @@ func xaMpatProbe(pat any, g any, ctx any, gid any) any {
 
 // Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
 // (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
+// local
 func xaMpatFold(steps any, acc any, fail any) any {
 	if (steps == nil) {
 		return acc
@@ -1765,6 +1829,7 @@ func xaMpatFold(steps any, acc any, fail any) any {
 }
 
 // `(tmp sdx)` an alternative recorded for binder `x`, matched case-insensitively.
+// local
 func xaMpatOutOf(x any, outs any) any {
 	if (outs == nil) {
 		panic(alCat("Match error: or-pattern alternatives must bind identical variables, missing ", alStr(x)))
@@ -1776,6 +1841,7 @@ func xaMpatOutOf(x any, outs any) any {
 }
 
 // Temporaries (and descriptors) of every binder in `vnames` order: returns `(tmps . sdxs)`.
+// local
 func xaMpatOutsFor(vnames any, outs any, tmps any, sdxs any) any {
 	if (vnames == nil) {
 		return alCons(reverse(tmps), reverse(sdxs))
@@ -1786,6 +1852,7 @@ func xaMpatOutsFor(vnames any, outs any, tmps any, sdxs any) any {
 }
 
 // Success and failure results of an alternative's probe for `nv` binders.
+// local
 func xaMpatSucc(nv any, tmps any) any {
 	if alEqual(nv, 0) {
 		return true
@@ -1797,6 +1864,7 @@ func xaMpatSucc(nv any, tmps any) any {
 }
 
 // Failure result matching `xa-mpat-succ`.
+// local
 func xaMpatFail(nv any) any {
 	if ((nv > 0) && (nv <= 7)) {
 		return alCons(alSym("values"), xaMacMkNils((nv + 1), nil))
@@ -1806,6 +1874,7 @@ func xaMpatFail(nv any) any {
 }
 
 // Compiles every alternative into its probe expression; returns `(codes sdx-lists gid)` in order.
+// local
 func xaMpatAltCodes(alts any, vnames any, nv any, ctx any, gid any, codes any, sdxl any) any {
 	if (alts == nil) {
 		return []any{reverse(codes), reverse(sdxl), gid}
@@ -1828,6 +1897,7 @@ func xaMpatAltCodes(alts any, vnames any, nv any, ctx any, gid any, codes any, s
 }
 
 // Fresh gensyms, `n` of them; returns `(syms . gid)`.
+// local
 func xaMpatGensyms(n any, gid any, acc any) any {
 	if (n <= 0) {
 		return alCons(reverse(acc), gid)
@@ -1838,6 +1908,7 @@ func xaMpatGensyms(n any, gid any, acc any) any {
 }
 
 // Chains alternative probes (reversed list) so the first that matches supplies the binder values.
+// local
 func xaMpatChainAlts(rcodes any, nv any, acc any, gid any) any {
 	if (rcodes == nil) {
 		return alCons(acc, gid)
@@ -1877,6 +1948,7 @@ func xaMpatChainAlts(rcodes any, nv any, acc any, gid any) any {
 }
 
 // The i-th descriptor of every alternative, de-duplicated, as an `__xa_msrc` spec.
+// local
 func xaMpatMsrc(sdxl any, i any, acc any) any {
 	if (sdxl == nil) {
 		return alCons(alSym("__xa_msrc"), reverse(acc))
@@ -1891,6 +1963,7 @@ func xaMpatMsrc(sdxl any, i any, acc any) any {
 }
 
 // Binder bindings at the arm site: each binder reads its slot through an `__xa_msrc` typing marker.
+// local
 func xaMpatSiteBinds(vnames any, slots any, sdxl any, i any, acc any) any {
 	if (vnames == nil) {
 		return reverse(acc)
@@ -1906,6 +1979,7 @@ func xaMpatSiteBinds(vnames any, slots any, sdxl any, i any, acc any) any {
 }
 
 // Slot reads of a packed binder vector `pk` (slot 0 is the success flag).
+// local
 func xaMpatPkSlots(n any, pk any, i any, acc any) any {
 	if (i > n) {
 		return reverse(acc)
@@ -1915,6 +1989,7 @@ func xaMpatPkSlots(n any, pk any, i any, acc any) any {
 }
 
 // Symbols occurring in an expression (explicit stack), added to an AVL set.
+// local
 func xaMpatSymsIn(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -1928,6 +2003,7 @@ func xaMpatSymsIn(stk any, acc any) any {
 }
 
 // Keeps the temporaries (newest-first steps) that binders need, transitively; returns binds in order.
+// local
 func xaMpatNeededBinds(steps any, need any, acc any) any {
 	if (steps == nil) {
 		return acc
@@ -1944,6 +2020,7 @@ func xaMpatNeededBinds(steps any, need any, acc any) any {
 }
 
 // Wraps `e` in `let*` over `bnds` when there are any.
+// local
 func xaMpatLetStar(bnds any, e any) any {
 	if (bnds == nil) {
 		return e
@@ -1954,6 +2031,7 @@ func xaMpatLetStar(bnds any, e any) any {
 
 // Record-free single-alternative arm: a pure test, then the binders re-read their positions (pure projections)
 // inside the accepted branch, exactly like an ordinary pattern arm.
+// local
 func xaMpatSimpleArm(alt any, vnames any, hasg any, guard any, body any, next any, ctx any, gid any) any {
 	pr := xaMpatProbe(alt, nth(0, ctx), ctx, gid)
 	ts := xaMpatOutsFor(vnames, nth(2, pr), nil, nil)
@@ -1978,11 +2056,13 @@ func xaMpatSimpleArm(alt any, vnames any, hasg any, guard any, body any, next an
 }
 
 // True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+// local
 func xaMpatTrivialFailP(e any) any {
 	return ((!pairp(e)) || alEqual(e, []any{alSym("__xa_b_error"), "Match failure"}))
 }
 
 // Number of non-trivial `'t` test steps in `steps`.
+// local
 func xaMpatCountTests(steps any, acc any) any {
 	if (steps == nil) {
 		return acc
@@ -1994,6 +2074,7 @@ func xaMpatCountTests(steps any, acc any) any {
 }
 
 // True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+// local
 func xaMpatSmallExprLoop(stk any, n any, lim any) any {
 	if (n > lim) {
 		return nil
@@ -2011,12 +2092,14 @@ func xaMpatSmallExprLoop(stk any, n any, lim any) any {
 }
 
 // True when `e` fits within `lim` AST nodes.
+// local
 func xaMpatSmallExprP(e any, lim any) any {
 	return xaMpatSmallExprLoop([]any{e}, 0, lim)
 }
 
 // Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
 // defaults and binder bindings without `mv-let` / `values` scaffolding.
+// local
 func xaMpatDirectRecArm(alt any, vnames any, body any, next any, ctx any, gid any) any {
 	pr := xaMpatProbe(alt, nth(0, ctx), ctx, gid)
 	ts := xaMpatOutsFor(vnames, nth(2, pr), nil, nil)
@@ -2035,6 +2118,7 @@ func xaMpatDirectRecArm(alt any, vnames any, body any, next any, ctx any, gid an
 }
 
 // Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+// local
 func xaMpatMvWrap(code any, sdxl any, vnames any, nv any, hasg any, guard any, body any, next any, gid any) any {
 	if alEqual(nv, 0) {
 		return alCons([]any{
@@ -2061,6 +2145,7 @@ func xaMpatMvWrap(code any, sdxl any, vnames any, nv any, hasg any, guard any, b
 }
 
 // Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
+// local
 func xaMpatRichArm(pat any, hasg any, guard any, body any, next any, ctx any, gid any) any {
 	allowAdt := nth(2, ctx)
 	stbl := nth(3, ctx)
@@ -2081,6 +2166,7 @@ func xaMpatRichArm(pat any, hasg any, guard any, body any, next any, ctx any, gi
 
 // Arm with records or several alternatives: one probe expression yields the success flag and binder values
 // (`mv-let` up to 7 binders, a packed vector beyond), so nothing is re-probed and no default runs twice.
+// local
 func xaMpatMvArm(alts any, vnames any, nv any, hasg any, guard any, body any, next any, ctx any, gid any) any {
 	ac := xaMpatAltCodes(alts, vnames, nv, ctx, gid, nil, nil)
 	rc := reverse(nth(0, ac))
@@ -2089,11 +2175,13 @@ func xaMpatMvArm(alts any, vnames any, nv any, hasg any, guard any, body any, ne
 }
 
 // True for an irrefutable sub-pattern: a binder or `_`.
+// local
 func xaMpatIrrefP(p any, allowAdt any, stbl any) any {
 	return alOr(xaMpatWildP(p), func() any { return xaMacPatVarSymP(p, allowAdt, stbl) })
 }
 
 // True when every pattern of `ps` is irrefutable.
+// local
 func xaMpatAllIrrefP(ps any, allowAdt any, stbl any) any {
 	if (ps == nil) {
 		return true
@@ -2105,6 +2193,7 @@ func xaMpatAllIrrefP(ps any, allowAdt any, stbl any) any {
 }
 
 // Summary of a literal or quoted atom pattern.
+// local
 func xaMpatSumAtom(p any) any {
 	if (p == nil) {
 		return []any{"nil"}
@@ -2143,6 +2232,7 @@ func xaMpatSumAtom(p any) any {
 }
 
 // Summary of a struct or variant pattern (`args` nil for a nullary variant symbol).
+// local
 func xaMpatSumNominal(hn any, args any, allowAdt any, stbl any) any {
 	shit := xaAvlGet(hn, stbl)
 	vrec := xaSbGetVal(alCat("__data_var:", hn), stbl)
@@ -2156,6 +2246,7 @@ func xaMpatSumNominal(hn any, args any, allowAdt any, stbl any) any {
 }
 
 // Explicit-stack summary builder (records and `or` recurse through frames).
+// local
 func xaMpatSumEval(p any, allowAdt any, stbl any, kstk any) any {
 	hn := xaMpatHn(p)
 	if alTruthy(xaMpatIrrefP(p, allowAdt, stbl)) {
@@ -2220,6 +2311,7 @@ func xaMpatSumEval(p any, allowAdt any, stbl any, kstk any) any {
 }
 
 // Continuation of `xa-mpat-sum-eval`.
+// local
 func xaMpatSumCont(val any, allowAdt any, stbl any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -2253,16 +2345,19 @@ func xaMpatSumCont(val any, allowAdt any, stbl any, kstk any) any {
 }
 
 // Summary of a top-level arm pattern.
+// local
 func xaMpatSummary(p any, allowAdt any, stbl any) any {
 	return xaMpatSumEval(p, allowAdt, stbl, nil)
 }
 
 // Data type of a top-level variant summary (a variant, or an `or` of variants of one data type), else nil.
+// local
 func xaMpatSumData(s any) any {
 	return xaMpatSumDataLoop([]any{s}, nil)
 }
 
 // Worklist of `xa-mpat-sum-data`: every leaf must be a variant summary of the same data type.
+// local
 func xaMpatSumDataLoop(stk any, d any) any {
 	if (stk == nil) {
 		return d
@@ -2280,6 +2375,7 @@ func xaMpatSumDataLoop(stk any, d any) any {
 }
 
 // Distinct data types of top-level variant summaries.
+// local
 func xaMpatSumDatas(sums any, acc any) any {
 	if (sums == nil) {
 		return reverse(acc)
@@ -2293,6 +2389,7 @@ func xaMpatSumDatas(sums any, acc any) any {
 }
 
 // Matrix-view clauses whose top-level summary is a variant arm of data type `d`.
+// local
 func xaMpatDataScls(mscls any, sums any, d any, acc any) any {
 	if (mscls == nil) {
 		return reverse(acc)
@@ -2307,6 +2404,7 @@ func xaMpatDataScls(mscls any, sums any, d any, acc any) any {
 }
 
 // Variants of `vmeta` that the unguarded variant arms `dscls` do not cover (Maranget matrix per variant).
+// local
 func xaMpatMissingVars(vmeta any, drec any, dscls any, stbl any, acc any) any {
 	if (vmeta == nil) {
 		return reverse(acc)
@@ -2333,6 +2431,7 @@ func xaMpatMissingVars(vmeta any, drec any, dscls any, stbl any, acc any) any {
 }
 
 // Per data type of the arms: `(data (variants ...) (uncovered-by-variant-arms ...))`.
+// local
 func xaMpatAdtInfo(datas any, mscls any, sums any, stbl any, acc any) any {
 	if (datas == nil) {
 		return reverse(acc)
@@ -2352,11 +2451,13 @@ func xaMpatAdtInfo(datas any, mscls any, sums any, stbl any, acc any) any {
 }
 
 // True for the synthetic wildcard `__xa_msyn` that `if-match` / `when-match` place in their fallback arm.
+// local
 func xaMpatSynP(p any) any {
 	return (symbolp(p) && (!(p == nil)) && alEqual(alStr(p), "__xa_msyn"))
 }
 
 // Data type of a top-level variant pattern (a variant, a nullary variant symbol or an `or` of them), else nil.
+// local
 func xaMpatTopData(p any, stbl any) any {
 	hn := func() any {
 		if (symbolp(p) && (!(p == nil)) && (!(alEq(p, true)))) {
@@ -2386,6 +2487,7 @@ func xaMpatTopData(p any, stbl any) any {
 }
 
 // Top-level alternatives of a clause pattern: the leaves of nested top-level `or` patterns, else the pattern.
+// local
 func xaMpatTopAlts(stk any, acc any, n any) any {
 	if ((stk == nil) || (n > 4096)) {
 		return reverse(acc)
@@ -2397,6 +2499,7 @@ func xaMpatTopAlts(stk any, acc any, n any) any {
 }
 
 // Scans split clauses for the typed-match triggers; returns `(rich-any rich-top nil-arm datas)`.
+// local
 func xaMpatScanScls(scls any, stbl any, rich any, top any, nilp any, datas any) any {
 	if (scls == nil) {
 		return []any{rich, top, nilp, datas}
@@ -2415,6 +2518,7 @@ func xaMpatScanScls(scls any, stbl any, rich any, top any, nilp any, datas any) 
 }
 
 // Folds the top-level alternatives of one clause into the scan state, then continues with the next clause.
+// local
 func xaMpatScanAlts(scls any, stbl any, rich any, top any, nilp any, datas any, alts any) any {
 	if (alts == nil) {
 		return xaMpatScanScls(scls, stbl, rich, top, nilp, datas)
@@ -2473,6 +2577,7 @@ func xaMpatDesynClauses(clauses any, acc any) any {
 }
 
 // Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
+// local
 func xaMpatRichLoop(rscls any, g any, allowAdt any, stbl any, rinfo any, fcache any, sm any, gid any, acc any) any {
 	if (rscls == nil) {
 		return alCons(acc, gid)
@@ -2501,6 +2606,7 @@ func xaMpatRichLoop(rscls any, g any, allowAdt any, stbl any, rinfo any, fcache 
 }
 
 // Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
+// local
 func xaMpatPriors(scls any, sums any, acc any, out any) any {
 	if (scls == nil) {
 		return reverse(out)
@@ -2516,6 +2622,7 @@ func xaMpatPriors(scls any, sums any, acc any, out any) any {
 
 // One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 // binder arm binds the residual; record and type arms go through the probe compiler.
+// local
 func xaMpatTypedArm(scl any, sum any, pri any, g any, allowAdt any, stbl any, rinfo any, fcache any, sm any, gid any, next any) any {
 	pat := nth(0, scl)
 	hasg := nth(1, scl)
@@ -2550,6 +2657,7 @@ func xaMpatTypedArm(scl any, sum any, pri any, g any, allowAdt any, stbl any, ri
 }
 
 // Typed chain over reversed clauses with their summaries and priors (all reversed).
+// local
 func xaMpatTypedLoop(rscls any, rsums any, rpris any, g any, allowAdt any, stbl any, rinfo any, fcache any, sm any, gid any, acc any) any {
 	if (rscls == nil) {
 		return alCons(acc, gid)
@@ -2585,6 +2693,7 @@ func xaMpatTypedLoop(rscls any, rsums any, rpris any, g any, allowAdt any, stbl 
 }
 
 // Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+// local
 func xaMpatCountRecFields(fs any, firstP any, fset any, cnts any, order any) any {
 	if (fs == nil) {
 		return []any{fset, cnts, order}
@@ -2599,6 +2708,7 @@ func xaMpatCountRecFields(fs any, firstP any, fset any, cnts any, order any) any
 }
 
 // Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+// local
 func xaMpatRunKeyStats(scls any, firstP any, fset any, cnts any, order any) any {
 	if (scls == nil) {
 		return []any{fset, cnts, reverse(order)}
@@ -2610,6 +2720,7 @@ func xaMpatRunKeyStats(scls any, firstP any, fset any, cnts any, order any) any 
 }
 
 // Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+// local
 func xaMpatSelectHoist(order any, fset any, cnts any, lim any, acc any) any {
 	if ((order == nil) || (lim <= 0)) {
 		return reverse(acc)
@@ -2625,6 +2736,7 @@ func xaMpatSelectHoist(order any, fset any, cnts any, lim any, acc any) any {
 }
 
 // Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+// local
 func xaMpatAllocFcache(keys any, g any, mok any, gid any, fcache any, binds any) any {
 	if (keys == nil) {
 		return []any{fcache, reverse(binds), gid}
@@ -2647,6 +2759,7 @@ func xaMpatAllocFcache(keys any, g any, mok any, gid any, fcache any, binds any)
 
 // Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
 // top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+// local
 func xaMpatChunkArms(scls any, sums any, pris any, rScls any, rSums any, rPris any, acc any) any {
 	if (scls == nil) {
 		return xaMpatFlushRun(rScls, rSums, rPris, acc)
@@ -2680,6 +2793,7 @@ func xaMpatChunkArms(scls any, sums any, pris any, rScls any, rSums any, rPris a
 }
 
 // Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+// local
 func xaMpatFlushRun(rScls any, rSums any, rPris any, acc any) any {
 	if (rScls == nil) {
 		return acc
@@ -2696,6 +2810,7 @@ func xaMpatFlushRun(rScls any, rSums any, rPris any, acc any) any {
 }
 
 // Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+// local
 func xaMpatCompileRecRun(ch any, g any, allowAdt any, stbl any, rinfo any, typedP any, gid any, acc any) any {
 	rscls := nth(1, ch)
 	rsums := nth(2, ch)
@@ -2732,6 +2847,7 @@ func xaMpatCompileRecRun(ch any, g any, allowAdt any, stbl any, rinfo any, typed
 }
 
 // Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+// local
 func xaMpatCompileChunks(rchunks any, g any, allowAdt any, stbl any, rinfo any, typedP any, gid any, acc any) any {
 	if (rchunks == nil) {
 		return alCons(acc, gid)
@@ -2773,6 +2889,7 @@ func xaMpatCompileChunks(rchunks any, g any, allowAdt any, stbl any, rinfo any, 
 }
 
 // Summaries of every clause.
+// local
 func xaMpatSummaries(scls any, allowAdt any, stbl any, acc any) any {
 	if (scls == nil) {
 		return reverse(acc)
@@ -2787,6 +2904,7 @@ func xaMpatSummaries(scls any, allowAdt any, stbl any, acc any) any {
 }
 
 // `(pat summary guarded-p synthetic-p)` per arm for the `__xa_mexh` marker.
+// local
 func xaMpatMexhArms(scls any, sums any, synidx any, i any, acc any) any {
 	if (scls == nil) {
 		return reverse(acc)
@@ -2802,6 +2920,7 @@ func xaMpatMexhArms(scls any, sums any, synidx any, i any, acc any) any {
 }
 
 // Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
+// local
 func xaMpatSynSplit(scls any) any {
 	n := xaListLen(scls)
 	if ((n > 0) && alTruthy(xaMpatSynP(alHead(nth((n - 1), scls))))) {
@@ -2851,6 +2970,7 @@ func xaMpatExpandMatch(scrut any, scls0 any, stbl0 any, gid0 any, kind any) any 
 }
 
 // Validates the record and type patterns of every clause.
+// local
 func xaMpatValidateAll(scls any, stbl any) any {
 	if (scls == nil) {
 		return true
@@ -2866,6 +2986,7 @@ func xaMpatBformNameP(s any) any {
 }
 
 // True for a symbol usable as a binder: not `nil`, `t`, `_`, a keyword, reserved internal name, or empty.
+// local
 func xaMpatVarOkP(x any) any {
 	return alAnd(
 		symbolp(x),
@@ -2892,6 +3013,7 @@ func xaMpatVarOkP(x any) any {
 }
 
 // True for a binding entry `(x e)` or `((x T) e)`.
+// local
 func xaMpatBndOkP(b any) any {
 	return alAnd(
 		pairp(b),
@@ -2927,6 +3049,7 @@ func xaMpatBndOkP(b any) any {
 }
 
 // True when every entry of a binding list is well formed.
+// local
 func xaMpatBndsOkP(bs any) any {
 	if (bs == nil) {
 		return true
@@ -2940,6 +3063,7 @@ func xaMpatBndsOkP(bs any) any {
 }
 
 // Normalizes the binding spec of `if-some` / `when-some` into a binding list, or raises the shape diagnostic.
+// local
 func xaMpatSomeBnds(nm any, spec any) any {
 	if (pairp(spec) && symbolp(alHead(spec)) && alTruthy(xaMpatBndOkP(spec))) {
 		return []any{spec}
@@ -2951,12 +3075,14 @@ func xaMpatSomeBnds(nm any, spec any) any {
 }
 
 // Binder of entry `b` as written (`x` or `(x T)`) bound to `e` in a `let` binding.
+// local
 func xaMpatBndAs(b any, e any) any {
 	return []any{alHead(b), e}
 }
 
 // `let` bindings of entries `bs` to gensyms `gs`: every binder reads its gensym through an `__xa_nn` (non-nil)
 // marker, which both the generic checker and Pass B's local inferencer type as the non-`nil` part.
+// local
 func xaMpatSomeBinds(bs any, gs any, acc any) any {
 	if (bs == nil) {
 		return reverse(acc)
@@ -2970,6 +3096,7 @@ func xaMpatSomeBinds(bs any, gs any, acc any) any {
 }
 
 // The `let*` chain of gensyms: g1 = e1, gi = (if (null g{i-1}) nil (let (<b1..b{i-1}>) ei)).
+// local
 func xaMpatSomeChain(bs any, gs any, done any, dgs any, acc any) any {
 	if (bs == nil) {
 		return reverse(acc)
@@ -3071,6 +3198,7 @@ func xaMpatPslotsP(p any) any {
 }
 
 // Pushes record field items as `(item . "f")` frames, first item on top.
+// local
 func xaMpatPushItems(ritems any, rem any) any {
 	if (ritems == nil) {
 		return rem
@@ -3081,6 +3209,7 @@ func xaMpatPushItems(ritems any, rem any) any {
 
 // Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
 // `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
+// local
 func xaMpatPslotItem(it any, rem any, full any) any {
 	if (xaAsmProperListP(it) == nil) {
 		return alCons(nil, rem)
@@ -3099,6 +3228,7 @@ func xaMpatPslotItem(it any, rem any, full any) any {
 
 // Explicit-stack pre-order collection of the type and default slots of a pattern; in `full` mode every maximal
 // record-and-type-free sub-pattern is a `("P" p)` slot (not descended) and every pun a `("B" sym)` slot.
+// local
 func xaMpatPslotsLoop(stk any, acc any, full any) any {
 	if (stk == nil) {
 		return reverse(acc)
@@ -3150,6 +3280,7 @@ func xaMpatPslotsFull(p any) any {
 
 // Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
 // mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
+// local
 func xaMpatPfillItem(it any, vals any, full any) any {
 	if (xaAsmProperListP(it) == nil) {
 		return alCons(it, vals)
@@ -3174,6 +3305,7 @@ func xaMpatPfillItem(it any, vals any, full any) any {
 }
 
 // Rebuilds record items in order; returns `(items . vals)`.
+// local
 func xaMpatPfillItems(items any, vals any, acc any, full any) any {
 	if (items == nil) {
 		return alCons(reverse(acc), vals)
@@ -3184,6 +3316,7 @@ func xaMpatPfillItems(items any, vals any, acc any, full any) any {
 }
 
 // Explicit-stack pattern rebuild consuming new slot values in pre-order; returns `(pattern . vals)`.
+// local
 func xaMpatPfillEval(p any, vals any, kstk any, full any) any {
 	hn := xaMpatHn(p)
 	if (alTruthy(full) && (xaMpatRichP(p) == nil)) {
@@ -3225,6 +3358,7 @@ func xaMpatPfillEval(p any, vals any, kstk any, full any) any {
 }
 
 // Continuation of `xa-mpat-pfill-eval`.
+// local
 func xaMpatPfillCont(val any, vals any, kstk any, full any) any {
 	if (kstk == nil) {
 		return alCons(val, vals)
@@ -3265,6 +3399,7 @@ func xaMpatDfltExprs(p any) any {
 }
 
 // Keeps the values of `("D" e)` slots.
+// local
 func xaMpatDfltExprsLoop(slots any, acc any) any {
 	if (slots == nil) {
 		return reverse(acc)
@@ -3277,6 +3412,7 @@ func xaMpatDfltExprsLoop(slots any, acc any) any {
 
 // Refined-alias marking for `xa-ref-desugar`: wraps the type of every type pattern that names a refined alias in
 // `(__xa_refined T)`, since refined aliases are erased to their base type before the checker sees the pattern.
+// local
 func xaMpatRefMarkSlots(slots any, rtab any, acc any) any {
 	if (slots == nil) {
 		return reverse(acc)
@@ -3292,6 +3428,7 @@ func xaMpatRefMarkSlots(slots any, rtab any, acc any) any {
 }
 
 // True when a raw type mentions a refined alias name of `rtab` (outside quotes).
+// local
 func xaMpatNamesRefinedP(stk any, rtab any) any {
 	if (stk == nil) {
 		return nil
@@ -3309,6 +3446,7 @@ func xaMpatNamesRefinedP(stk any, rtab any) any {
 }
 
 // Marks refined-alias pattern types in the clauses of every `match` in `forms` (explicit-stack tree rebuild).
+// local
 func xaMpatRefMarkEval(e any, rtab any, kstk any) any {
 	if (pairp(e) == nil) {
 		return xaMpatRefMarkCont(e, rtab, kstk)
@@ -3335,6 +3473,7 @@ func xaMpatRefMarkEval(e any, rtab any, kstk any) any {
 }
 
 // Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked.
+// local
 func xaMpatRefMarkCont(val any, rtab any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -3352,6 +3491,7 @@ func xaMpatRefMarkCont(val any, rtab any, kstk any) any {
 }
 
 // Restores the head a marking sentinel stands for.
+// local
 func xaMpatRefUnsentinel(r any) any {
 	if alEq(alHead(r), alSym("__xa_mrm_match")) {
 		return alCons(alSym("match"), alTail(r))
@@ -3365,6 +3505,7 @@ func xaMpatRefUnsentinel(r any) any {
 }
 
 // Marks the patterns of match clauses.
+// local
 func xaMpatRefMarkCls(cls any, rtab any, acc any) any {
 	if (pairp(cls) == nil) {
 		return xaRevPrepend(acc, cls)
@@ -3392,6 +3533,7 @@ func xaMpatRefMark(forms any, rtab any) any {
 
 // `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
 // or in a module body.
+// local
 func xaMpatAliasDefs(stk any, acc any, n any) any {
 	if ((stk == nil) || (n > 1000000)) {
 		return acc
@@ -3429,6 +3571,7 @@ func xaMpatRefClosure(defs any, rtab any, n any) any {
 }
 
 // One closure pass; returns `(rtab . changed-p)`.
+// local
 func xaMpatRefClosureStep(defs any, rtab any, changed any) any {
 	if (defs == nil) {
 		return alCons(rtab, changed)

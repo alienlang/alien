@@ -444,6 +444,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_mod_rw_params(auto ps, auto lex, auto env);
 
 /// Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
+// local
 [[nodiscard]] AlVal xa_mod_alpha_p(auto c) {
   return (((c >= int64_t{65}) && (c <= int64_t{90})) ||
     ((c >= int64_t{97}) && (c <= int64_t{122})) ||
@@ -451,6 +452,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
+// local
 [[nodiscard]] AlVal xa_mod_rest_p(auto c) {
   return al_or(
     xa_mod_alpha_p(c),
@@ -461,6 +463,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
+// local
 [[nodiscard]] AlVal xa_mod_valid_seg_loop(auto s, auto i, auto n) {
   if (i >= n) {
     return true;
@@ -472,6 +475,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
+// local
 [[nodiscard]] AlVal xa_mod_valid_seg_p(auto s) {
   return al_and(
     al_is_str(s),
@@ -497,6 +501,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
+// local
 [[nodiscard]] AlVal xa_mod_valid_name_loop(auto s, auto i, auto n, auto dotstart, auto seg_cnt) {
   if (i >= n) {
     return ((i > dotstart) && (seg_cnt <= int64_t{8}));
@@ -589,6 +594,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
+// local
 [[nodiscard]] AlVal xa_mod_trait_decl_name(auto f, auto mname) {
   const auto hdr = al_if(al_is_pair(al_tail(f)), [&]() { return al_nth(int64_t{1}, f); }, [&]() { return nullptr; });
   if (al_is_pair(hdr) && al_is_sym(al_head(hdr))) {
@@ -632,6 +638,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
 /// method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
 /// operand name no method and are skipped; a malformed method is left for the trait validator to report.
+// local
 [[nodiscard]] AlVal xa_mod_trait_method_names(auto ms, auto mname, auto acc) {
   if (al_is_null(al_is_pair(ms))) {
     return al_reverse(acc);
@@ -664,6 +671,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
+// local
 [[nodiscard]] AlVal xa_mod_trait_exp_map(auto body, auto mname, auto acc) {
   if (al_is_null(body)) {
     return acc;
@@ -690,6 +698,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
 /// declares, while an unexported trait and its methods stay private to the module.
+// local
 [[nodiscard]] AlVal xa_mod_add_trait_exports(auto exps, auto tmap, auto acc) {
   if (al_is_null(exps)) {
     return al_reverse(acc);
@@ -717,6 +726,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
 /// tail so the post-expansion variant validator reports the malformed spec.
+// local
 [[nodiscard]] AlVal xa_mod_add_data_var_defs(auto vname, auto fspecs, auto defmap) {
   if (!al_is_pair(fspecs)) {
     return defmap;
@@ -732,6 +742,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
 /// rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
+// local
 [[nodiscard]] AlVal xa_mod_add_data_vars(auto tname, auto vars, auto defmap, auto adtset, auto mname) {
   if (!al_is_pair(vars)) {
     return al_cons(defmap, adtset);
@@ -757,6 +768,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Collects and validates bare symbol names from an `(export ...)` declaration inside a module.
+// local
 [[nodiscard]] AlVal xa_mod_add_exports_loop(auto syms, auto mname, auto exps) {
   if (al_is_null(syms)) {
     return exps;
@@ -792,6 +804,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
 /// (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
+// local
 [[nodiscard]] AlVal xa_mod_chk_type_name(auto tname, auto mname) {
   if (al_equal(al_len(tname), int64_t{0}) ||
     al_equal(al_at_c<0>(tname), int64_t{33}) ||
@@ -803,6 +816,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+// local
 [[nodiscard]] AlVal xa_mod_sym_list_len(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -817,6 +831,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+// local
 [[nodiscard]] AlVal xa_mod_try_type_hdr(auto hdr) {
   if (al_is_sym(hdr) && (!al_is_null(hdr)) && (!(al_eq(hdr, true)))) {
     return al_cons(al_string_downcase(al_str(hdr)), int64_t{0});
@@ -836,6 +851,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+// local
 [[nodiscard]] AlVal xa_mod_prescan_types_safe(auto body, auto acc) {
   if (al_is_null(body)) {
     return acc;
@@ -863,6 +879,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+// local
 [[nodiscard]] AlVal xa_mod_prescan_exp_syms(auto syms, auto acc) {
   if (al_is_null(syms)) {
     return acc;
@@ -879,6 +896,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Walks a module body collecting all declared export names into an AVL set.
+// local
 [[nodiscard]] AlVal xa_mod_prescan_mod_exports(auto body, auto acc) {
   if (al_is_null(body)) {
     return acc;
@@ -942,6 +960,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+// local
 [[nodiscard]] AlVal xa_mod_scan_imp_opts(auto opts, auto hasas, auto hasonly, auto onlyset) {
   if (al_is_null(al_is_pair(opts))) {
     return al_list(hasas, hasonly, onlyset);
@@ -976,6 +995,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+// local
 [[nodiscard]] AlVal xa_mod_put_imp_tdecls(auto ks, auto typmap, auto hasonly, auto onlyset, auto stbl) {
   if (al_is_null(ks)) {
     return stbl;
@@ -997,6 +1017,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+// local
 [[nodiscard]] AlVal xa_mod_scan_imp_decls(auto impform, auto mod_exptyps, auto decls) {
   if (al_truthy(xa_asm_proper_list_p(impform)) &&
     al_is_pair(al_tail(impform)) &&
@@ -1251,6 +1272,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks.
+// local
 [[nodiscard]] AlVal xa_mod_macro_names(auto body, auto acc) {
   if (al_is_null(body)) {
     return acc;
@@ -1450,6 +1472,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Validates an `:only (...)` import list against the target module's export table.
+// local
 [[nodiscard]] AlVal xa_mod_parse_only_list(auto syms, auto tname, auto expmap, auto onlyset) {
   if (al_is_null(syms)) {
     return onlyset;
@@ -1506,6 +1529,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
 /// isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 /// other imports.
+// local
 [[nodiscard]] AlVal xa_mod_bind_unqual_keys(auto keys, auto tname, auto curmod, auto localdefs, auto unqual, auto macset, auto partial) {
   if (al_is_null(keys)) {
     return unqual;
@@ -1662,6 +1686,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a module exports a declared `struct` or `data` type of the given name.
+// local
 [[nodiscard]] AlVal xa_mod_is_exported_type_p(auto tmod, auto nm, auto modmap) {
   const auto mhit = xa_avl_get(tmod, modmap);
   if (al_is_null(mhit)) {
@@ -1701,6 +1726,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
 /// pattern variable).
+// local
 [[nodiscard]] AlVal xa_mod_is_adt_ctor_p(auto nm, auto unqual, auto env) {
   const auto curmod = al_nth(int64_t{0}, env);
   const auto adtset = al_nth(int64_t{3}, env);
@@ -1806,6 +1832,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting.
+// local
 [[nodiscard]] AlVal xa_mod_rw_type_list(auto xs, auto tpset, auto env, auto kstk) {
   if (al_is_null(xs)) {
     return xa_mod_rw_type_cont(nullptr, tpset, env, kstk);
@@ -1821,6 +1848,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
 /// type parameters.
+// local
 [[nodiscard]] AlVal xa_mod_rw_type_eval(auto texpr, auto tpset, auto env, auto kstk) {
   if (al_is_sym(texpr)) {
     const auto s = al_str(texpr);
@@ -1850,6 +1878,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
 /// types (effect arguments stay as written) through the type scope.
+// local
 [[nodiscard]] AlVal xa_mod_rw_dyn_spec(auto spec, auto tpset, auto env) {
   if (al_is_sym(spec)) {
     return xa_mod_rw_sym(spec, nullptr, nullptr, env);
@@ -1861,6 +1890,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
+// local
 [[nodiscard]] AlVal xa_mod_rw_type_cont(auto val, auto tpset, auto env, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -1931,6 +1961,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
+// local
 [[nodiscard]] AlVal xa_mod_spec_leaf_p(auto stk, auto tpset, auto env, auto n) {
   if (al_is_null(al_is_pair(stk)) || (n > int64_t{4096})) {
     return nullptr;
@@ -1962,6 +1993,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 /// `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
 /// plain type, as before; an improper tail stays verbatim for the record validator.
+// local
 [[nodiscard]] AlVal xa_mod_rw_rec_items(auto items, auto tpset, auto env, auto lex, auto acc) {
   if (al_is_null(al_is_pair(items))) {
     return xa_rev_prepend(acc, items);
@@ -1995,6 +2027,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
 /// call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
+// local
 [[nodiscard]] AlVal xa_mod_rspec_shape_p(auto texpr) {
   return al_and(
     al_is_pair(texpr),
@@ -2072,6 +2105,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Adds each type arity of `src` that the module map `acc` does not already carry.
+// local
 [[nodiscard]] AlVal xa_mod_merge_arities(auto ks, auto src, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -2212,6 +2246,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
 /// refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
+// local
 [[nodiscard]] AlVal xa_mod_wrap_type_p(auto texpr) {
   return al_and(
     al_is_pair(texpr),
@@ -2235,6 +2270,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
+// local
 [[nodiscard]] AlVal xa_mod_rw_wrap_types(auto ts, auto tpset, auto env, auto lex, auto acc) {
   if (al_is_null(al_is_pair(ts))) {
     return al_reverse(acc);
@@ -2250,6 +2286,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
+// local
 [[nodiscard]] AlVal xa_mtp_wrap_types(auto ts, auto tpset, auto mlex, auto env, auto sc, auto acc) {
   if (al_is_null(al_is_pair(ts))) {
     return al_reverse(acc);
@@ -2267,6 +2304,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
 /// `xa-mtp-type` rewrites as one hole.
+// local
 [[nodiscard]] AlVal xa_mtp_no_hole_tail_p(auto xs) {
   if (al_is_null(al_is_pair(xs))) {
     return true;
@@ -2279,6 +2317,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 /// pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
+// local
 [[nodiscard]] AlVal xa_mod_pat_eval(auto pat, auto headp, auto env, auto pvars, auto kstk) {
   if (al_is_null(headp) && al_is_pair(pat) && al_truthy(xa_mpat_rich_p(pat))) {
     return xa_mod_pat_rich(pat, env, pvars, kstk);
@@ -2330,12 +2369,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
 /// as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+// local
 [[nodiscard]] AlVal xa_mod_pat_rich(auto pat, auto env, auto pvars, auto kstk) {
   const auto r = xa_mod_pat_rich_slots(xa_mpat_pslots_full(pat), env, pvars, pvars, nullptr);
   return xa_mod_pat_cont(xa_mpat_pfill_full(pat, al_head(r)), al_tail(r), env, kstk);
 }
 
 /// Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+// local
 [[nodiscard]] AlVal xa_mod_pat_rich_slots(auto slots, auto env, auto lex, auto pvars, auto acc) {
   if (al_is_null(slots)) {
     return al_cons(al_reverse(acc), pvars);
@@ -2384,6 +2425,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
 /// initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+// local
 [[nodiscard]] AlVal xa_mod_rw_bform(auto hd, auto hn, auto args, auto lex, auto env) {
   if (al_truthy(xa_str_in(hn, "if-match", "when-match"))) {
     if (al_is_pair(args) && al_is_pair(al_tail(args))) {
@@ -2414,6 +2456,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// First `n` elements of a list.
+// local
 [[nodiscard]] AlVal xa_list_head_n(auto xs, auto n) {
   return xa_list_head_n_acc(xs, n, nullptr);
 }
@@ -2428,6 +2471,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+// local
 [[nodiscard]] AlVal xa_mod_rw_some_spec(auto spec, auto lex, auto env) {
   if (al_is_pair(spec) && al_is_sym(al_head(spec)) && (!al_is_null(al_head(spec)))) {
     return al_cons(al_cons(al_head(spec), xa_mod_rw_exprs(al_tail(spec), lex, env)), xa_avl_put(al_string_downcase(al_str(al_head(spec))), true, lex));
@@ -2437,6 +2481,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+// local
 [[nodiscard]] AlVal xa_mod_rw_some_ents(auto bs, auto lex, auto env, auto acc) {
   if (al_is_null(al_is_pair(bs))) {
     return al_cons(al_reverse(acc), lex);
@@ -2456,6 +2501,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
+// local
 [[nodiscard]] AlVal xa_mod_pat_list(auto xs, auto env, auto pvars, auto kstk) {
   if (al_is_null(xs)) {
     return xa_mod_pat_cont(nullptr, pvars, env, kstk);
@@ -2471,6 +2517,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables.
+// local
 [[nodiscard]] AlVal xa_mod_pat_cont(auto val, auto pvars, auto env, auto kstk) {
   if (al_is_null(kstk)) {
     return al_cons(val, pvars);
@@ -2517,6 +2564,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack helper rewriting a list of module expressions under the same lexical scope.
+// local
 [[nodiscard]] AlVal xa_mod_rw_expr_list(auto xs, auto lex, auto env, auto kstk) {
   if (al_is_null(xs)) {
     return xa_mod_rw_expr_cont(nullptr, lex, env, kstk);
@@ -2531,6 +2579,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
+// local
 [[nodiscard]] AlVal xa_mod_lex_add_bnds(auto bnds, auto set) {
   if (al_is_null(bnds)) {
     return set;
@@ -2558,6 +2607,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
+// local
 [[nodiscard]] AlVal xa_mod_proper_list_p(auto xs) {
   if (al_is_null(xs)) {
     return true;
@@ -2569,6 +2619,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
+// local
 [[nodiscard]] AlVal xa_mod_all_proper_pairs_p(auto xs) {
   if (al_is_null(xs)) {
     return true;
@@ -2591,6 +2642,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
 /// Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
 /// macro-template flow.
+// local
 [[nodiscard]] AlVal xa_mfl_consume_p(auto hn) {
   return (al_equal(hn, "equal") ||
     al_equal(hn, "eq") ||
@@ -2629,6 +2681,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// results are (parts of) their arguments: the arguments flow when the call's value does
+// local
 [[nodiscard]] AlVal xa_mfl_derive_p(auto hn) {
   return (al_equal(hn, "car") ||
     al_equal(hn, "cdr") ||
@@ -2644,6 +2697,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
+// local
 [[nodiscard]] AlVal xa_mfl_lookup_p(auto hn) {
   return (al_equal(hn, "assoc") ||
     al_equal(hn, "member") ||
@@ -2652,6 +2706,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
+// local
 [[nodiscard]] AlVal xa_mfl_memq(auto x, auto xs) {
   if (al_is_null(xs)) {
     return nullptr;
@@ -2663,6 +2718,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
+// local
 [[nodiscard]] AlVal xa_mfl_name_in_p(auto v, auto fv) {
   return (al_is_sym(v) &&
     (!al_is_null(v)) &&
@@ -2670,6 +2726,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
+// local
 [[nodiscard]] AlVal xa_mfl_names_in_p(auto vs, auto fv) {
   if (al_is_null(al_is_pair(vs))) {
     return nullptr;
@@ -2681,6 +2738,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
+// local
 [[nodiscard]] AlVal xa_mfl_quote_form_p(auto x) {
   return (al_is_pair(x) &&
     al_is_sym(al_head(x)) &&
@@ -2689,6 +2747,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders.
+// local
 [[nodiscard]] AlVal xa_mfl_definer_quote_p(auto x) {
   return al_and(
     xa_mfl_quote_form_p(x),
@@ -2711,11 +2770,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
+// local
 [[nodiscard]] AlVal xa_mfl_sub(auto e, auto fl, auto fv, auto acc) {
   return xa_mfl_expr(e, fl, fv, acc);
 }
 
 /// Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
+// local
 [[nodiscard]] AlVal xa_mfl_list(auto xs, auto fl, auto fv, auto acc) {
   if (al_is_pair(xs)) {
     return xa_mfl_list(al_tail(xs), fl, fv, xa_mfl_sub(al_head(xs), fl, fv, acc));
@@ -2728,11 +2789,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
 /// plain probe, so it is not a template and the helpers building it keep their run-time values
 /// Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
+// local
 [[nodiscard]] AlVal xa_mfl_call_form_p(auto x) {
   return (al_is_pair(x) && al_is_sym(al_head(x)) && (!al_truthy(xa_mfl_quote_form_p(x))));
 }
 
 /// Checks whether any argument to a lookup call is a quoted probe literal.
+// local
 [[nodiscard]] AlVal xa_mfl_any_quote_p(auto xs) {
   if (!al_is_pair(xs)) {
     return nullptr;
@@ -2745,6 +2808,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
 /// probed by quotes.
+// local
 [[nodiscard]] AlVal xa_mfl_lookup_args_in(auto xs, auto fl, auto qp, auto fv, auto acc) {
   if (al_is_pair(xs)) {
     return xa_mfl_lookup_args_in(
@@ -2771,11 +2835,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments.
+// local
 [[nodiscard]] AlVal xa_mfl_lookup_args(auto xs, auto fl, auto fv, auto acc) {
   return xa_mfl_lookup_args_in(xs, fl, xa_mfl_any_quote_p(xs), fv, acc);
 }
 
 /// (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
+// local
 [[nodiscard]] AlVal xa_mfl_list_args(auto xs, auto fv, auto acc) {
   if (al_is_pair(xs) &&
     al_truthy(xa_mfl_definer_quote_p(al_head(xs))) &&
@@ -2798,6 +2864,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
 /// quoted `',x` data).
+// local
 [[nodiscard]] AlVal xa_mfl_qq_loop(auto stk, auto fl, auto fv, auto acc) {
   if (al_is_null(stk)) {
     return acc;
@@ -2853,6 +2920,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing.
+// local
 [[nodiscard]] AlVal xa_mfl_clauses(auto cls, auto fl, auto fv, auto acc) {
   if (al_is_null(al_is_pair(cls))) {
     return acc;
@@ -2876,6 +2944,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns.
+// local
 [[nodiscard]] AlVal xa_mfl_body_clauses(auto cls, auto fl, auto fv, auto acc) {
   if (al_is_null(al_is_pair(cls))) {
     return acc;
@@ -2891,6 +2960,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`.
+// local
 [[nodiscard]] AlVal xa_mfl_let_bnds(auto bnds, auto fv, auto acc) {
   if (al_is_null(al_is_pair(bnds))) {
     return acc;
@@ -2920,6 +2990,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
 /// `list`, and general calls.
+// local
 [[nodiscard]] AlVal xa_mfl_call(auto e, auto hd, auto hn, auto tl, auto fl, auto fv, auto acc) {
   const auto acc1 = al_if((al_truthy(fl) && (!al_is_null(hd))), [&]() { return al_cons(e, al_cons(hn, acc)); }, [&]() { return acc; });
   if (al_truthy(xa_mfl_consume_p(hn))) {
@@ -2944,6 +3015,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
 /// variable/helper names.
+// local
 [[nodiscard]] AlVal xa_mfl_expr(auto e, auto fl, auto fv, auto acc) {
   if (al_is_sym(e)) {
     if (al_truthy(fl) && (!al_is_null(e))) {
@@ -3042,6 +3114,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
+// local
 [[nodiscard]] AlVal xa_mfl_body_loop(auto xs, auto fv, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return acc;
@@ -3054,6 +3127,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
 /// helper functions only when some flowing position names them (name in fv)
+// local
 [[nodiscard]] AlVal xa_mfl_specs(auto forms, auto acc) {
   if (al_is_null(al_is_pair(forms))) {
     return al_reverse(acc);
@@ -3091,6 +3165,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
+// local
 [[nodiscard]] AlVal xa_mfl_has_macro_p(auto specs) {
   if (al_is_null(specs)) {
     return nullptr;
@@ -3102,6 +3177,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`.
+// local
 [[nodiscard]] AlVal xa_mfl_pass(auto specs, auto fv, auto acc) {
   if (al_is_null(specs)) {
     return acc;
@@ -3123,6 +3199,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
+// local
 [[nodiscard]] AlVal xa_mfl_grow(auto acc, auto fv) {
   if (al_is_null(acc)) {
     return fv;
@@ -3134,6 +3211,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
+// local
 [[nodiscard]] AlVal xa_mfl_nodes(auto acc, auto out) {
   if (al_is_null(acc)) {
     return out;
@@ -3145,6 +3223,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module.
+// local
 [[nodiscard]] AlVal xa_mfl_fix(auto specs, auto fv) {
   const auto acc = xa_mfl_pass(specs, fv, nullptr);
   const auto nf = xa_mfl_grow(acc, fv);
@@ -3195,17 +3274,20 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
+// local
 [[nodiscard]] AlVal xa_mtp_hole(auto x, auto mlex, auto env) {
   return al_list(al_head(x), xa_mod_rw_expr(al_nth(int64_t{1}, x), mlex, env));
 }
 
 /// template data / unsupported shapes: nothing is renamed, only unquote holes are processed
+// local
 [[nodiscard]] AlVal xa_mtp_opaque(auto f, auto mlex, auto env) {
   return xa_mod_rw_qq_eval(f, int64_t{0}, mlex, env, nullptr);
 }
 
 /// Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
 /// symbols untouched.
+// local
 [[nodiscard]] AlVal xa_mtp_sym(auto s, auto sc, auto env) {
   const auto nm = al_string_downcase(al_str(s));
   const auto sl = xa_mod_last_slash(nm, int64_t{0}, int64_t{-1});
@@ -3219,6 +3301,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set.
+// local
 [[nodiscard]] AlVal xa_mtp_bind(auto x, auto sc) {
   const auto s = al_if((al_is_pair(x) && al_is_null(xa_mtp_hole_p(x))), [&]() { return al_head(x); }, [&]() { return x; });
   if (al_is_sym(s) && (!al_is_null(s)) && (!(al_equal(al_string_downcase(al_str(s)), "&rest")))) {
@@ -3229,11 +3312,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
+// local
 [[nodiscard]] AlVal xa_mtp_sub(auto f, auto sc, auto mlex, auto env, auto tpset) {
   return xa_mtp_expr_tp(f, sc, mlex, env, tpset);
 }
 
 /// Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
+// local
 [[nodiscard]] AlVal xa_mtp_list_loop(auto xs, auto sc, auto mlex, auto env, auto tpset, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -3254,12 +3339,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Entry point rewriting all elements of a code list inside a macro quasiquote template.
+// local
 [[nodiscard]] AlVal xa_mtp_list(auto xs, auto sc, auto mlex, auto env, auto tpset) {
   return xa_mtp_list_loop(xs, sc, mlex, env, tpset, nullptr);
 }
 
 /// names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
 /// typed pairs (name type [default]) and unquote holes
+// local
 [[nodiscard]] AlVal xa_mtp_params_ok(auto ps) {
   if (al_is_null(ps)) {
     return true;
@@ -3285,6 +3372,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
 /// parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
+// local
 [[nodiscard]] AlVal xa_mtp_type_sym(auto s, auto tpset, auto env) {
   const auto raw = al_str(s);
   if ((al_len(raw) > int64_t{0}) && al_equal(al_at_c<0>(raw), int64_t{33})) {
@@ -3304,6 +3392,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
 /// through `xa-mtp-hole` in the macro's lexical environment.
+// local
 [[nodiscard]] AlVal xa_mtp_type_eval(auto texpr, auto tpset, auto mlex, auto env, auto kstk) {
   if (al_truthy(xa_mtp_hole_p(texpr))) {
     return xa_mtp_type_cont(xa_mtp_hole(texpr, mlex, env), tpset, mlex, env, kstk);
@@ -3323,6 +3412,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
+// local
 [[nodiscard]] AlVal xa_mtp_type_cont(auto val, auto tpset, auto mlex, auto env, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -3357,11 +3447,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
 /// environment while non-hole type names are module-qualified with `tpset` left unprefixed.
+// local
 [[nodiscard]] AlVal xa_mtp_type(auto texpr, auto tpset, auto mlex, auto env) {
   return xa_mtp_type_eval(texpr, tpset, mlex, env, nullptr);
 }
 
 /// Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
+// local
 [[nodiscard]] AlVal xa_mtp_params_scope(auto ps, auto sc) {
   if (al_is_null(al_is_pair(ps)) || al_truthy(xa_mtp_hole_p(ps))) {
     return sc;
@@ -3409,6 +3501,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
+// local
 [[nodiscard]] AlVal xa_mtp_params(auto ps, auto sc, auto mlex, auto env, auto tpset) {
   const auto psc = xa_mtp_params_scope(ps, sc);
   return al_cons(xa_mtp_params_loop(ps, psc, mlex, env, tpset, nullptr), psc);
@@ -3416,6 +3509,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 /// opaque on exotic shapes.
+// local
 [[nodiscard]] AlVal xa_mtp_lambda(auto f, auto sc, auto mlex, auto env, auto tpset) {
   if (al_is_pair(al_tail(f)) && al_truthy(xa_mtp_params_ok(al_nth(int64_t{1}, f)))) {
     const auto pr = xa_mtp_params(al_nth(int64_t{1}, f), sc, mlex, env, tpset);
@@ -3432,6 +3526,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
 /// and whose type parameters are plain symbols.
+// local
 [[nodiscard]] AlVal xa_mtp_def_hdr_ok(auto hdr) {
   if (al_is_sym(hdr)) {
     return (!al_is_null(hdr));
@@ -3461,6 +3556,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
 /// quoted data and unquote holes.
+// local
 [[nodiscard]] AlVal xa_mtp_mentions_result_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -3624,6 +3720,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 /// only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
+// local
 [[nodiscard]] AlVal xa_mtp_contracts_body(auto xs, auto sc, auto mlex, auto env, auto tpset, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -3674,6 +3771,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
 /// header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
 /// body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
+// local
 [[nodiscard]] AlVal xa_mtp_def(auto f, auto sc, auto mlex, auto env, auto tpset) {
   const auto hdr = al_if(al_is_pair(al_tail(f)), [&]() { return al_nth(int64_t{1}, f); }, [&]() { return nullptr; });
   const auto shape_ok = al_and(
@@ -3742,6 +3840,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
 /// scope-aware rewriting.
+// local
 [[nodiscard]] AlVal xa_mtp_bnds_ok(auto bnds) {
   if (al_is_null(bnds)) {
     return true;
@@ -3770,6 +3869,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
 /// sees the binder itself as well (`xa-mod-rw-bnd-pair`).
+// local
 [[nodiscard]] AlVal xa_mtp_bnds_loop(auto bnds, auto sc, auto isstar, auto nsc, auto mlex, auto env, auto tpset, auto acc) {
   if (al_is_null(al_is_pair(bnds))) {
     return al_cons(al_reverse(acc), nsc);
@@ -3840,6 +3940,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
 /// opaque on exotic shapes.
+// local
 [[nodiscard]] AlVal xa_mtp_let(auto f, auto sc, auto mlex, auto env, auto tpset) {
   const auto bnds = al_nth(int64_t{1}, f);
   if (al_is_null(al_is_pair(al_tail(f)))) {
@@ -3856,6 +3957,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
+// local
 [[nodiscard]] AlVal xa_mtp_bind_form(auto f, auto sc, auto mlex, auto env, auto tpset) {
   if (al_is_pair(al_tail(f)) &&
     al_is_pair(al_tail(al_tail(f))) &&
@@ -3868,6 +3970,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
+// local
 [[nodiscard]] AlVal xa_mtp_cond_cls(auto cls, auto sc, auto mlex, auto env, auto tpset, auto acc) {
   if (al_is_null(cls)) {
     return al_reverse(acc);
@@ -3889,6 +3992,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
+// local
 [[nodiscard]] AlVal xa_mtp_case_cls(auto cls, auto sc, auto mlex, auto env, auto tpset, auto acc) {
   if (al_is_null(cls)) {
     return al_reverse(acc);
@@ -3918,6 +4022,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
+// local
 [[nodiscard]] AlVal xa_mtp_pat_has_hole(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -3932,6 +4037,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
 /// `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
+// local
 [[nodiscard]] AlVal xa_mtp_pat_syms(auto stk, auto sc) {
   if (al_is_null(stk)) {
     return sc;
@@ -3979,6 +4085,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
+// local
 [[nodiscard]] AlVal xa_mtp_match_cls(auto cls, auto isrecv, auto sc, auto mlex, auto env, auto tpset, auto acc) {
   if (al_is_null(cls)) {
     return al_reverse(acc);
@@ -4021,6 +4128,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
+// local
 [[nodiscard]] AlVal xa_mtp_call_head(auto s, auto sc, auto env) {
   const auto r = xa_mtp_sym(s, sc, env);
   if (al_is_sym(r) && al_eq(r, s) && (!al_is_null(s))) {
@@ -4036,6 +4144,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+// local
 [[nodiscard]] AlVal xa_mtp_some_form(auto f, auto is_if, auto sc, auto mlex, auto env, auto tpset) {
   if (al_is_null(al_is_pair(al_tail(f)))) {
     return xa_mtp_opaque(f, mlex, env);
@@ -4071,6 +4180,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+// local
 [[nodiscard]] AlVal xa_mtp_ifmatch_form(auto f, auto is_if, auto sc, auto mlex, auto env, auto tpset) {
   if (al_is_null(al_is_pair(al_tail(f))) || al_is_null(al_is_pair(al_tail(al_tail(f))))) {
     return xa_mtp_opaque(f, mlex, env);
@@ -4091,6 +4201,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 /// type annotations and leaving binders, quotes, and decls intact.
+// local
 [[nodiscard]] AlVal xa_mtp_expr_tp(auto f, auto sc, auto mlex, auto env, auto tpset) {
   if (al_is_null(al_is_pair(f))) {
     if (al_is_sym(f) && (!al_is_null(f))) {
@@ -4170,11 +4281,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
+// local
 [[nodiscard]] AlVal xa_mtp_expr(auto f, auto sc, auto mlex, auto env) {
   return xa_mtp_expr_tp(f, sc, mlex, env, nullptr);
 }
 
 /// names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
+// local
 [[nodiscard]] AlVal xa_mtp_def_names(auto stk, auto sc) {
   if (al_is_null(stk)) {
     return sc;
@@ -4203,12 +4316,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
 /// stay use-site local.
+// local
 [[nodiscard]] AlVal xa_mod_tpl_root(auto form, auto mlex, auto env) {
   return xa_mtp_expr(form, xa_mtp_def_names(al_list(form), nullptr), mlex, env);
 }
 
 /// Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
 /// inside vectors never hijack the tail spine.
+// local
 [[nodiscard]] AlVal xa_mod_rw_qq_vec(auto xs, auto depth, auto lex, auto env, auto kstk) {
   if (al_is_null(al_is_pair(xs))) {
     return xa_mod_rw_qq_cont(xs, lex, env, kstk);
@@ -4225,6 +4340,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 /// qualifies depth-0 unquotes.
+// local
 [[nodiscard]] AlVal xa_mod_rw_qq_eval(auto form, auto depth, auto lex, auto env, auto kstk) {
   if (al_is_null(al_is_pair(form))) {
     return xa_mod_rw_qq_cont(form, lex, env, kstk);
@@ -4267,6 +4383,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers.
+// local
 [[nodiscard]] AlVal xa_mod_rw_qq_cont(auto val, auto lex, auto env, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -4300,6 +4417,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
 /// macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
+// local
 [[nodiscard]] AlVal xa_mod_rw_csym(auto s, auto lex, auto env, auto callp) {
   const auto r = xa_mod_rw_sym(s, lex, nullptr, env);
   if (al_truthy(callp) &&
@@ -4323,6 +4441,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
 /// macro-time templates.
+// local
 [[nodiscard]] AlVal xa_mod_rw_expr_eval(auto expr, auto lex, auto env, auto kstk) {
   if (al_is_null(al_is_pair(expr))) {
     if (al_is_sym(expr)) {
@@ -4531,6 +4650,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification.
+// local
 [[nodiscard]] AlVal xa_mod_rw_expr_cond(auto cls, auto lex, auto env, auto kstk) {
   if (al_is_null(cls)) {
     return xa_mod_rw_expr_cont(al_list(al_sym("cond")), lex, env, kstk);
@@ -4545,6 +4665,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal.
+// local
 [[nodiscard]] AlVal xa_mod_rw_expr_casecls(auto cls, auto lex, auto env, auto kstk) {
   if (al_is_null(cls)) {
     return xa_mod_rw_expr_cont(nullptr, lex, env, kstk);
@@ -4560,6 +4681,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope.
+// local
 [[nodiscard]] AlVal xa_mod_rw_expr_matchcls(auto cls, auto isrecv, auto lex, auto env, auto kstk) {
   if (al_is_null(cls)) {
     return xa_mod_rw_expr_cont(nullptr, lex, env, kstk);
@@ -4592,6 +4714,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
 /// and `match` forms.
+// local
 [[nodiscard]] AlVal xa_mod_rw_expr_cont(auto val, auto lex, auto env, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -4779,6 +4902,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
 /// (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
+// local
 [[nodiscard]] AlVal xa_mod_param_lex_loop(auto ps, auto lex) {
   if (!al_is_pair(ps)) {
     return lex;
@@ -4791,6 +4915,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
 /// a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
+// local
 [[nodiscard]] AlVal xa_mod_rw_params_loop(auto ps, auto lex, auto env, auto acc) {
   if (al_is_null(ps)) {
     return al_list(al_reverse(acc), lex);

@@ -16,12 +16,12 @@ fun xaAirRaParcopyStartsWithP(s: Any?, pfx: Any?): Any? {
 }
 
 // Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
-fun xaAirRaParcopyDigitP(cc: Any?): Any? {
+private fun xaAirRaParcopyDigitP(cc: Any?): Any? {
     return (cc >= 48L && cc <= 57L)
 }
 
 // Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
-fun xaAirRaParcopySimdLocP(loc: Any?): Any? {
+private fun xaAirRaParcopySimdLocP(loc: Any?): Any? {
     when {
         pairp(loc) -> {
             return (loc.first == "simd-slot" ||
@@ -41,7 +41,7 @@ fun xaAirRaParcopySimdLocP(loc: Any?): Any? {
 }
 
 // True when the list `xs` has at most `k` elements; walks at most k+1 cells.
-fun xaAirRaLenLeP(xs: Any?, k: Any?): Any? {
+private fun xaAirRaLenLeP(xs: Any?, k: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -57,7 +57,7 @@ fun xaAirRaLenLeP(xs: Any?, k: Any?): Any? {
 
 // xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
 // as the map keys compare, so the verdict and its order are unchanged without hashing every location.
-fun xaAirRaParcopyValidateL(copies: Any?, tmpReg: Any?, seen: Any?): Any? {
+private fun xaAirRaParcopyValidateL(copies: Any?, tmpReg: Any?, seen: Any?): Any? {
     if (copies == null) {
         return null
     } else {
@@ -79,7 +79,7 @@ fun xaAirRaParcopyValidateL(copies: Any?, tmpReg: Any?, seen: Any?): Any? {
 }
 
 // Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
-fun xaAirRaParcopyValidate(copies: Any?, tmpReg: Any?, dsts: Any?): Any? {
+private fun xaAirRaParcopyValidate(copies: Any?, tmpReg: Any?, dsts: Any?): Any? {
     if (copies == null) {
         return null
     } else {
@@ -101,7 +101,7 @@ fun xaAirRaParcopyValidate(copies: Any?, tmpReg: Any?, dsts: Any?): Any? {
 }
 
 // Drops trivial `dst == src` identity moves before parallel-copy scheduling.
-fun xaAirRaParcopyFilterSelf(copies: Any?, acc: Any?): Any? {
+private fun xaAirRaParcopyFilterSelf(copies: Any?, acc: Any?): Any? {
     if (copies == null) {
         return reverse(acc)
     } else {
@@ -113,7 +113,7 @@ fun xaAirRaParcopyFilterSelf(copies: Any?, acc: Any?): Any? {
 // Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 // names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 // first character so general-purpose register names cost one test).
-fun xaAirRaParcopyFpSimdP(loc: Any?): Any? {
+private fun xaAirRaParcopyFpSimdP(loc: Any?): Any? {
     when {
         pairp(loc) -> {
             return xaAirRaParcopySimdLocP(loc)
@@ -150,7 +150,7 @@ fun xaAirRaParcopyFpSimdP(loc: Any?): Any? {
 }
 
 // Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
-fun xaAirRaParcopyHasSimdP(copies: Any?): Any? {
+private fun xaAirRaParcopyHasSimdP(copies: Any?): Any? {
     when {
         copies == null -> {
             return null
@@ -167,7 +167,7 @@ fun xaAirRaParcopyHasSimdP(copies: Any?): Any? {
 
 // Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
 // must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
-fun xaAirRaParcopyHasYmmP(copies: Any?): Any? {
+private fun xaAirRaParcopyHasYmmP(copies: Any?): Any? {
     when {
         copies == null -> {
             return null
@@ -184,7 +184,7 @@ fun xaAirRaParcopyHasYmmP(copies: Any?): Any? {
 }
 
 // Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
-fun xaAirRaParcopySeed(copies: Any?, fpLocs: Any?, fpSimdAcc: Any?, gprAcc: Any?): Any? {
+private fun xaAirRaParcopySeed(copies: Any?, fpLocs: Any?, fpSimdAcc: Any?, gprAcc: Any?): Any? {
     if (copies == null) {
         return listOf(fpLocs, fpSimdAcc, reverse(gprAcc))
     } else {
@@ -205,7 +205,7 @@ fun xaAirRaParcopySeed(copies: Any?, fpLocs: Any?, fpSimdAcc: Any?, gprAcc: Any?
 }
 
 // Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
-fun xaAirRaParcopyExpand(rem: Any?, fpLocs: Any?, fpSimdAcc: Any?, gprAcc: Any?, changed: Any?): Any? {
+private fun xaAirRaParcopyExpand(rem: Any?, fpLocs: Any?, fpSimdAcc: Any?, gprAcc: Any?, changed: Any?): Any? {
     if (rem == null) {
         if (changed != null) {
             return xaAirRaParcopyExpand(reverse(gprAcc), fpLocs, fpSimdAcc, null, null)
@@ -232,7 +232,7 @@ fun xaAirRaParcopyExpand(rem: Any?, fpLocs: Any?, fpSimdAcc: Any?, gprAcc: Any?,
 
 // Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
 // FP/SIMD move no location can join that partition, so the closure is skipped.
-fun xaAirRaParcopyPartition(copies: Any?): Any? {
+private fun xaAirRaParcopyPartition(copies: Any?): Any? {
     val seeded = xaAirRaParcopySeed(copies, emptyMap(), null, null)
     if ((nth(1L, seeded)) == null) {
         return listOf(nth(2L, seeded), null)
@@ -242,7 +242,7 @@ fun xaAirRaParcopyPartition(copies: Any?): Any? {
 }
 
 // Counts how many pending parallel copies still read each source location to find safe overwrite targets.
-fun xaAirRaParcopySrcCounts(rem: Any?, counts: Any?): Any? {
+private fun xaAirRaParcopySrcCounts(rem: Any?, counts: Any?): Any? {
     if (rem == null) {
         return counts
     } else {
@@ -253,7 +253,7 @@ fun xaAirRaParcopySrcCounts(rem: Any?, counts: Any?): Any? {
 }
 
 // Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
-fun xaAirRaParcopyFindReady(rem: Any?, counts: Any?, prevRev: Any?): Any? {
+private fun xaAirRaParcopyFindReady(rem: Any?, counts: Any?, prevRev: Any?): Any? {
     if (rem == null) {
         return null
     } else {
@@ -269,7 +269,7 @@ fun xaAirRaParcopyFindReady(rem: Any?, counts: Any?, prevRev: Any?): Any? {
 
 // xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
 // destination (a zero source count), found by scanning instead of building the count map; same pick and order.
-fun xaAirRaParcopyFindReadyL(rem: Any?, all: Any?, prevRev: Any?): Any? {
+private fun xaAirRaParcopyFindReadyL(rem: Any?, all: Any?, prevRev: Any?): Any? {
     if (rem == null) {
         return null
     } else {
@@ -283,7 +283,7 @@ fun xaAirRaParcopyFindReadyL(rem: Any?, all: Any?, prevRev: Any?): Any? {
 }
 
 // Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
-fun xaAirRaParcopyFindSlotPair(rem: Any?): Any? {
+private fun xaAirRaParcopyFindSlotPair(rem: Any?): Any? {
     when {
         rem == null -> {
             return null
@@ -298,7 +298,7 @@ fun xaAirRaParcopyFindSlotPair(rem: Any?): Any? {
 }
 
 // Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
-fun xaAirRaParcopyRewriteSrc(rem: Any?, oldSrc: Any?, newSrc: Any?, acc: Any?): Any? {
+private fun xaAirRaParcopyRewriteSrc(rem: Any?, oldSrc: Any?, newSrc: Any?, acc: Any?): Any? {
     if (rem == null) {
         return reverse(acc)
     } else {
@@ -313,7 +313,7 @@ fun xaAirRaParcopyRewriteSrc(rem: Any?, oldSrc: Any?, newSrc: Any?, acc: Any?): 
 }
 
 // Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
-fun xaAirRaParcopyEmitMov(dst: Any?, src: Any?, memTmp: Any?, acc: Any?): Any? {
+private fun xaAirRaParcopyEmitMov(dst: Any?, src: Any?, memTmp: Any?, acc: Any?): Any? {
     if (xaAirRaParcopySlotP(dst) != null && xaAirRaParcopySlotP(src) != null) {
         return Pair(listOf("mov", dst, memTmp), Pair(listOf("mov", memTmp, src), acc))
     } else {
@@ -322,7 +322,7 @@ fun xaAirRaParcopyEmitMov(dst: Any?, src: Any?, memTmp: Any?, acc: Any?): Any? {
 }
 
 // The pending copy of `rem` reading location `loc`, or nil.
-fun xaAirRaParcopyReader(rem: Any?, loc: Any?): Any? {
+private fun xaAirRaParcopyReader(rem: Any?, loc: Any?): Any? {
     when {
         rem == null -> {
             return null
@@ -338,7 +338,7 @@ fun xaAirRaParcopyReader(rem: Any?, loc: Any?): Any? {
 
 // True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
 // holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
-fun xaAirRaParcopyCycleM2mP(rem: Any?, p0: Any?, p: Any?, k: Any?): Any? {
+private fun xaAirRaParcopyCycleM2mP(rem: Any?, p0: Any?, p: Any?, k: Any?): Any? {
     val nx = xaAirRaParcopyReader(rem, p.first)
     when {
         (nx == null || k <= 0L) -> {
@@ -360,7 +360,7 @@ fun xaAirRaParcopyCycleM2mP(rem: Any?, p0: Any?, p: Any?, k: Any?): Any? {
 // copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
 // only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
 // `m2m` is 'unknown until the cycle is walked; nil when no register may.
-fun xaAirRaParcopyPickRtmp(rem: Any?, p0: Any?, rtmps: Any?, m2m: Any?): Any? {
+private fun xaAirRaParcopyPickRtmp(rem: Any?, p0: Any?, rtmps: Any?, m2m: Any?): Any? {
     when {
         rtmps == null -> {
             return null
@@ -381,7 +381,7 @@ fun xaAirRaParcopyPickRtmp(rem: Any?, p0: Any?, rtmps: Any?, m2m: Any?): Any? {
 }
 
 // True when a copy of `copies` reads or writes location `loc`.
-fun xaAirRaParcopyTouchesP(copies: Any?, loc: Any?): Any? {
+private fun xaAirRaParcopyTouchesP(copies: Any?, loc: Any?): Any? {
     when {
         copies == null -> {
             return null
@@ -399,7 +399,7 @@ fun xaAirRaParcopyTouchesP(copies: Any?, loc: Any?): Any? {
 // steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
 // and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
 // one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
-fun xaAirRaParcopyLoop(rem: Any?, cycleTmp: Any?, memTmp: Any?, slotCycleTmp: Any?, rtmps: Any?, steps: Any?, maxSteps: Any?, acc: Any?): Any? {
+private fun xaAirRaParcopyLoop(rem: Any?, cycleTmp: Any?, memTmp: Any?, slotCycleTmp: Any?, rtmps: Any?, steps: Any?, maxSteps: Any?, acc: Any?): Any? {
     when {
         rem == null -> {
             return reverse(acc)
@@ -449,7 +449,7 @@ fun xaAirRaParcopyLoop(rem: Any?, cycleTmp: Any?, memTmp: Any?, slotCycleTmp: An
 }
 
 // Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
-fun xaAirRaParcopyRunPart(part: Any?, cycleTmp: Any?, memTmp: Any?, slotCycleTmp: Any?, rtmps: Any?): Any? {
+private fun xaAirRaParcopyRunPart(part: Any?, cycleTmp: Any?, memTmp: Any?, slotCycleTmp: Any?, rtmps: Any?): Any? {
     if (part == null) {
         return null
     } else {
@@ -727,7 +727,7 @@ fun xaAirRaInFlagPostP(pos: Any?, flagRanges: Any?): Any? {
 }
 
 // Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries.
-fun xaAirRaAdvanceFr(pos: Any?, frs: Any?): Any? {
+private fun xaAirRaAdvanceFr(pos: Any?, frs: Any?): Any? {
     if (pairp(frs) && frs.first.second < pos) {
         return xaAirRaAdvanceFr(pos, frs.second)
     } else {
@@ -736,7 +736,7 @@ fun xaAirRaAdvanceFr(pos: Any?, frs: Any?): Any? {
 }
 
 // Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves.
-fun xaAirRaInFlagPreSortedP(pos: Any?, frs: Any?): Any? {
+private fun xaAirRaInFlagPreSortedP(pos: Any?, frs: Any?): Any? {
     if (frs == null) {
         return null
     } else {
@@ -756,7 +756,7 @@ fun xaAirRaInFlagPreSortedP(pos: Any?, frs: Any?): Any? {
 }
 
 // Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves.
-fun xaAirRaInFlagPostSortedP(pos: Any?, frs: Any?): Any? {
+private fun xaAirRaInFlagPostSortedP(pos: Any?, frs: Any?): Any? {
     if (frs == null) {
         return null
     } else {
@@ -778,7 +778,7 @@ fun xaAirRaInFlagPostSortedP(pos: Any?, frs: Any?): Any? {
 // Build compact clobber structure: (vec target call-sp-vec explicit-clob-map)
 // Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
 // for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
-fun xaAirRaClobAddRegs(regs: Any?, pos: Any?, cmap: Any?): Any? {
+private fun xaAirRaClobAddRegs(regs: Any?, pos: Any?, cmap: Any?): Any? {
     if (regs == null) {
         return cmap
     } else {
@@ -789,7 +789,7 @@ fun xaAirRaClobAddRegs(regs: Any?, pos: Any?, cmap: Any?): Any? {
 }
 
 // Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
-fun xaAirRaClobAddExplicit(clobList: Any?, tgtAll: Any?, allPtr: Any?, allPos: Any?, cmap: Any?, posM: Any?): Any? {
+private fun xaAirRaClobAddExplicit(clobList: Any?, tgtAll: Any?, allPtr: Any?, allPos: Any?, cmap: Any?, posM: Any?): Any? {
     if (clobList == null) {
         return listOf(cmap, posM, reverse(allPos))
     } else {
@@ -832,7 +832,7 @@ fun xaAirRaClobAddExplicit(clobList: Any?, tgtAll: Any?, allPtr: Any?, allPos: A
 }
 
 // Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list.
-fun xaAirRaClobFilterSps(sps: Any?, explicitPosM: Any?, acc: Any?): Any? {
+private fun xaAirRaClobFilterSps(sps: Any?, explicitPosM: Any?, acc: Any?): Any? {
     if (sps == null) {
         return reverse(acc)
     } else {
@@ -846,7 +846,7 @@ fun xaAirRaClobFilterSps(sps: Any?, explicitPosM: Any?, acc: Any?): Any? {
 }
 
 // Checks whether an integer list is already strictly ascending after `prev`.
-fun xaAirRaStrictAscLoop(xs: Any?, prev: Any?): Any? {
+private fun xaAirRaStrictAscLoop(xs: Any?, prev: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -879,7 +879,7 @@ fun xaAirRaEnsureIset(xs: Any?): Any? {
 }
 
 // Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector.
-fun xaAirRaClobFinalizeRegs(regs: Any?, cmap: Any?, out: Any?): Any? {
+private fun xaAirRaClobFinalizeRegs(regs: Any?, cmap: Any?, out: Any?): Any? {
     if (regs == null) {
         return out
     } else {
@@ -912,7 +912,7 @@ fun xaAirRaBuildClobMap(target: Any?, safepoints: Any?, calls: Any?, clobList: A
 
 // Groups soft fixed-operand uses `(reg pos . vid)` (latest first) into `reg -> ((pos . vid) ...)` lists in ascending
 // position order.
-fun xaAirRaSoftGroup(evs: Any?, m: Any?): Any? {
+private fun xaAirRaSoftGroup(evs: Any?, m: Any?): Any? {
     if (evs == null) {
         return m
     } else {
@@ -963,7 +963,7 @@ fun xaAirRaRegClobberedP(preg: Any?, s: Any?, e: Any?, clobMap: Any?): Any? {
 
 // Walks crossed positions `ps`: a call or default safepoint (in `csp-v`) clobbers every scratch/FP register (`all-p`),
 // an explicit clobber list only the registers indexed in `ev`.
-fun xaAirRaRegClobberedAtLoop(ps: Any?, allP: Any?, cspV: Any?, ev: Any?): Any? {
+private fun xaAirRaRegClobberedAtLoop(ps: Any?, allP: Any?, cspV: Any?, ev: Any?): Any? {
     when {
         ps == null -> {
             return null
@@ -981,7 +981,7 @@ fun xaAirRaRegClobberedAtLoop(ps: Any?, allP: Any?, cspV: Any?, ev: Any?): Any? 
 }
 
 // True when physical register `preg` is clobbered at any of the positions in `ps`.
-fun xaAirRaRegClobberedAtP(preg: Any?, ps: Any?, clobMap: Any?): Any? {
+private fun xaAirRaRegClobberedAtP(preg: Any?, ps: Any?, clobMap: Any?): Any? {
     if (ps == null) {
         return null
     } else {
@@ -1024,7 +1024,7 @@ fun xaAirRaRangesMeetP(a: Any?, b: Any?): Any? {
 }
 
 // True when ascending range list `a` intersects single closed range `[lo, hi]`.
-fun xaAirRaRangesMeet1P(a: Any?, lo: Any?, hi: Any?): Any? {
+private fun xaAirRaRangesMeet1P(a: Any?, lo: Any?, hi: Any?): Any? {
     when {
         a == null -> {
             return null
@@ -1042,7 +1042,7 @@ fun xaAirRaRangesMeet1P(a: Any?, lo: Any?, hi: Any?): Any? {
 }
 
 // Fast-path occupancy fit check for a single closed range `[lo, hi]`.
-fun xaAirRaLxFits1P(occ: Any?, lo: Any?, hi: Any?): Any? {
+private fun xaAirRaLxFits1P(occ: Any?, lo: Any?, hi: Any?): Any? {
     if (occ == null) {
         return true
     } else {
@@ -1090,7 +1090,7 @@ fun xaAirRaLxFitsP(occ: Any?, rs: Any?, s: Any?): Any? {
 }
 
 // True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits).
-fun xaAirRaLxFitsClassP(occ: Any?, rs: Any?, s: Any?, cls: Any?): Any? {
+private fun xaAirRaLxFitsClassP(occ: Any?, rs: Any?, s: Any?, cls: Any?): Any? {
     when {
         occ == null -> {
             return true
@@ -1108,7 +1108,7 @@ fun xaAirRaLxFitsClassP(occ: Any?, rs: Any?, s: Any?, cls: Any?): Any? {
 
 // True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
 // safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
-fun xaAirRaLxCopyFitsP(occ: Any?, iv: Any?, rs: Any?, s: Any?): Any? {
+private fun xaAirRaLxCopyFitsP(occ: Any?, iv: Any?, rs: Any?, s: Any?): Any? {
     val r = xaAirRaIvCroot(iv)
     return (r != null &&
         iv[4] == null &&
@@ -1117,7 +1117,7 @@ fun xaAirRaLxCopyFitsP(occ: Any?, iv: Any?, rs: Any?, s: Any?): Any? {
 }
 
 // Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
-fun xaAirRaOccLive(occ: Any?, s: Any?, acc: Any?): Any? {
+private fun xaAirRaOccLive(occ: Any?, s: Any?, acc: Any?): Any? {
     when {
         occ == null -> {
             return acc
@@ -1480,13 +1480,13 @@ fun xaAirRaLxSpillHomesOpt(st: Any?, allowGcP: Any?, holeOk: Any?): Any? {
 }
 
 // Adds `delta` to `vid`'s accumulated spill weight in `wm`.
-fun xaAirRaWAdd(vid: Any?, delta: Any?, wm: Any?): Any? {
+private fun xaAirRaWAdd(vid: Any?, delta: Any?, wm: Any?): Any? {
     val cur = wm[vid]
     return (wm + (vid to if (cur == null) delta else cur + delta))
 }
 
 // Adds `delta` spill weight for every operand vreg in `opnds`.
-fun xaAirRaWOpnds(opnds: Any?, delta: Any?, wm: Any?): Any? {
+private fun xaAirRaWOpnds(opnds: Any?, delta: Any?, wm: Any?): Any? {
     if (opnds == null) {
         return wm
     } else {
@@ -1495,7 +1495,7 @@ fun xaAirRaWOpnds(opnds: Any?, delta: Any?, wm: Any?): Any? {
 }
 
 // Adds `delta` spill weight for every vreg ID in `vids`.
-fun xaAirRaWVids(vids: Any?, delta: Any?, wm: Any?): Any? {
+private fun xaAirRaWVids(vids: Any?, delta: Any?, wm: Any?): Any? {
     if (vids == null) {
         return wm
     } else {
@@ -1505,7 +1505,7 @@ fun xaAirRaWVids(vids: Any?, delta: Any?, wm: Any?): Any? {
 
 // Adds `delta` spill weight for source and destination vregs of edge-copy pairs; a self-copy (a loop-invariant value
 // passed back unchanged) emits no move and adds nothing.
-fun xaAirRaWEcPairs(pairs: Any?, delta: Any?, wm: Any?): Any? {
+private fun xaAirRaWEcPairs(pairs: Any?, delta: Any?, wm: Any?): Any? {
     if (pairs == null) {
         return wm
     } else {
@@ -1519,7 +1519,7 @@ fun xaAirRaWEcPairs(pairs: Any?, delta: Any?, wm: Any?): Any? {
 }
 
 // Adds `delta` spill weight across all outgoing edge copies of a block.
-fun xaAirRaWEcs(ecs: Any?, delta: Any?, wm: Any?): Any? {
+private fun xaAirRaWEcs(ecs: Any?, delta: Any?, wm: Any?): Any? {
     if (ecs == null) {
         return wm
     } else {
@@ -1528,7 +1528,7 @@ fun xaAirRaWEcs(ecs: Any?, delta: Any?, wm: Any?): Any? {
 }
 
 // Accumulates per-vreg spill weights across one block's MIR instructions.
-fun xaAirRaWInsts(minsts: Any?, i: Any?, n: Any?, bw: Any?, wm: Any?): Any? {
+private fun xaAirRaWInsts(minsts: Any?, i: Any?, n: Any?, bw: Any?, wm: Any?): Any? {
     if (i >= n) {
         return wm
     } else {
@@ -1790,7 +1790,7 @@ fun xaAirRaIvWeight(vid: Any?, weightM: Any?): Any? {
 }
 
 // Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
-fun xaAirRaOccDroppedMax(occ: Any?, s: Any?, m: Any?): Any? {
+private fun xaAirRaOccDroppedMax(occ: Any?, s: Any?, m: Any?): Any? {
     when {
         occ == null -> {
             return m
@@ -1973,7 +1973,7 @@ fun xaAirRaParamPrefs(params: Any?, vregs: Any?, target: Any?, lay: Any?, gidx: 
 
 // Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 // up to the last annotated interval (left counts the preferences still to place).
-fun xaAirRaAddPrefs(ivs: Any?, prefM: Any?, left: Any?, acc: Any?): Any? {
+private fun xaAirRaAddPrefs(ivs: Any?, prefM: Any?, left: Any?, acc: Any?): Any? {
     if (ivs == null || left <= 0L) {
         return xaRevPrepend(acc, ivs)
     } else {
@@ -1988,7 +1988,7 @@ fun xaAirRaAddPrefs(ivs: Any?, prefM: Any?, left: Any?, acc: Any?): Any? {
 }
 
 // Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
-fun xaAirRaPreferEntryParams(ivs: Any?, mfn: Any?, target: Any?): Any? {
+private fun xaAirRaPreferEntryParams(ivs: Any?, mfn: Any?, target: Any?): Any? {
     val blks = mfn[3]
     val params = if (blks.size > 0L) blks[0][3] else null
     val prefM = if (params == null) null else xaAirRaParamPrefs(params, mfn[2], target, xaAirIntFnLayout(mfn, target), 0L, 0L, emptyMap())
@@ -2005,7 +2005,7 @@ fun xaAirRaPreferEntryParams(ivs: Any?, mfn: Any?, target: Any?): Any? {
 // clobber mask), its soft fixed-operand uses by register index (nil when none), the scratch-pressure prefix counts
 // `rp` (xa-air-ra-raw-pressure, nil when the scratch registers never run short inside a loop) and the copy classes of
 // `ivs` with a raw member (xa-air-ra-lx-raw-copied).
-fun xaAirRaLxContext(target: Any?, clobMap: Any?, allowGcP: Any?, allowRawRootP: Any?, masksP: Any?, rp: Any?, ivs: Any?): Any? {
+private fun xaAirRaLxContext(target: Any?, clobMap: Any?, allowGcP: Any?, allowRawRootP: Any?, masksP: Any?, rp: Any?, ivs: Any?): Any? {
     val names = xaAirRaTgtRegNames(target)
     val idxM = xaAirRaTgtRegIdxMap(target)
     val expM = clobMap[2]
@@ -2030,7 +2030,7 @@ fun xaAirRaLxContext(target: Any?, clobMap: Any?, allowGcP: Any?, allowRawRootP:
 
 // Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 // a member shares its class's register only while the class stays out of the root registers, which raws never use.
-fun xaAirRaLxRawCopied(ivs: Any?, m: Any?): Any? {
+private fun xaAirRaLxRawCopied(ivs: Any?, m: Any?): Any? {
     if (ivs == null) {
         return m
     } else {
@@ -2060,7 +2060,7 @@ fun xaAirRaLxPosMasks(regs: Any?, expM: Any?, idxM: Any?, m: Any?): Any? {
 }
 
 // Adds register bit `bit` at every position of vector `v` from index `k`.
-fun xaAirRaLxPosMasksV(v: Any?, k: Any?, bit: Any?, m: Any?): Any? {
+private fun xaAirRaLxPosMasksV(v: Any?, k: Any?, bit: Any?, m: Any?): Any? {
     if (k >= v.size) {
         return m
     } else {
@@ -2071,7 +2071,7 @@ fun xaAirRaLxPosMasksV(v: Any?, k: Any?, bit: Any?, m: Any?): Any? {
 }
 
 // Vector of the soft fixed-operand `(pos . vid)` lists by register index (registers `names[i..n)`).
-fun xaAirRaLxSoftVec(i: Any?, n: Any?, names: Any?, softM: Any?, acc: Any?): Any? {
+private fun xaAirRaLxSoftVec(i: Any?, n: Any?, names: Any?, softM: Any?, acc: Any?): Any? {
     if (i >= n) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -2102,7 +2102,7 @@ fun xaAirRaLxClobMask(iv: Any?, cx: Any?): Any? {
 
 // Clobber mask over ascending crossed positions `xp` (`csp-v`: call/default-safepoint positions clobbering the caller
 // mask `caller`; `pos-mask`: explicit clobbers by position, or nil).
-fun xaAirRaLxXpMask(xp: Any?, cspV: Any?, posMask: Any?, caller: Any?, acc: Any?): Any? {
+private fun xaAirRaLxXpMask(xp: Any?, cspV: Any?, posMask: Any?, caller: Any?, acc: Any?): Any? {
     if (xp == null) {
         return acc
     } else {
@@ -2114,7 +2114,7 @@ fun xaAirRaLxXpMask(xp: Any?, cspV: Any?, posMask: Any?, caller: Any?, acc: Any?
 }
 
 // Span-only clobber mask: bit i is set when xa-air-ra-reg-clobbered-p holds for register `names[i]` over the span.
-fun xaAirRaLxSpanMask(iv: Any?, clobMap: Any?, names: Any?, i: Any?, acc: Any?): Any? {
+private fun xaAirRaLxSpanMask(iv: Any?, clobMap: Any?, names: Any?, i: Any?, acc: Any?): Any? {
     if (i >= names.size) {
         return acc
     } else {
@@ -2214,7 +2214,7 @@ private fun xaAirRaCopyUi64v(src: Any?, i: Long, n: Long, dst: LongArray): LongA
     }
 }
 
-fun xaAirRaLsStep(iv: Any?, cx: Any?, st: Any?): Any? {
+private fun xaAirRaLsStep(iv: Any?, cx: Any?, st: Any?): Any? {
     val p0 = st[5]
     val pn = if (i64Vecp(p0)) p0.size else p0.size
     return xaAirRaLsLoopU(
@@ -2249,7 +2249,7 @@ private fun xaAirRaRpDiffRs(rs: Any?, dv: LongArray): LongArray {
 // True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
 // (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
 // safepoint.
-fun xaAirRaRpScratchIvP(iv: Any?): Any? {
+private fun xaAirRaRpScratchIvP(iv: Any?): Any? {
     return (iv[2] >= 0L &&
         iv[9] == null &&
         xaAirRaIvCroot(iv) == null &&
@@ -2868,7 +2868,7 @@ private fun xaAirRaLsRun(sortedIvs: Any?, cx: Any?, target: Any?, wst: Any?): An
 }
 
 // Collects the set of all physical registers actually assigned to at least one vreg.
-fun xaAirRaCollectUsedRegsMap(vregs: List<Any?>, i: Long, n: Long, locMap: Map<Any?, Any?>, usedM: XaAirRaStrSet): XaAirRaStrSet {
+private fun xaAirRaCollectUsedRegsMap(vregs: List<Any?>, i: Long, n: Long, locMap: Map<Any?, Any?>, usedM: XaAirRaStrSet): XaAirRaStrSet {
     if (i >= n) {
         return usedM
     } else {
@@ -2883,7 +2883,7 @@ fun xaAirRaCollectUsedRegsMap(vregs: List<Any?>, i: Long, n: Long, locMap: Map<A
 }
 
 // Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
-fun xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStrSet, acc: XaAirRaRegList): XaAirRaRegList {
+private fun xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStrSet, acc: XaAirRaRegList): XaAirRaRegList {
     if (regs == null) {
         return reverse(acc)
     } else {
@@ -2898,7 +2898,7 @@ fun xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStrSet, acc: Xa
 
 // Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
 // !unique: accM: !map
-fun xaAirRaOffsetGcLocMap(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?, accM: Map<Any?, Any?>, accList: Any?): Any? {
+private fun xaAirRaOffsetGcLocMap(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?, accM: Map<Any?, Any?>, accList: Any?): Any? {
     if (i >= n) {
         return Pair(accM, xaAirListToVec(reverse(accList)))
     } else {
@@ -2915,7 +2915,7 @@ fun xaAirRaOffsetGcLocMap(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?, 
 // - Pre-inst: (def dvid (tied use-idx)) where loc(dvid) != loc(uvid) -> (ipos, dvid, 'tied-copy, loc(dvid), loc(uvid), in-fl-pre, 'mov-noflags)
 // - Post-inst: (def dvid (fixed preg)) where loc != preg -> (dpos, dvid, 'fixup-out, loc, preg, in-fl-post, 'mov-noflags)
 // - Post-inst: (def dvid non-fixed) where loc is a slot -> (dpos, dvid, 'spill, loc, 'scratch-tmp, in-fl-post, 'mov-noflags)
-fun xaAirRaLowerUses(uses: Any?, ipos: Any?, locMap: Any?, inFlPre: Any?, acc: Any?): Any? {
+private fun xaAirRaLowerUses(uses: Any?, ipos: Any?, locMap: Any?, inFlPre: Any?, acc: Any?): Any? {
     if (uses == null) {
         return acc
     } else {
@@ -2955,7 +2955,7 @@ fun xaAirRaLowerUses(uses: Any?, ipos: Any?, locMap: Any?, inFlPre: Any?, acc: A
 }
 
 // Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands.
-fun xaAirRaLowerDefs(defs: Any?, uses: Any?, ipos: Any?, locMap: Any?, frCur: Any?, inFlPre: Any?, acc: Any?): Any? {
+private fun xaAirRaLowerDefs(defs: Any?, uses: Any?, ipos: Any?, locMap: Any?, frCur: Any?, inFlPre: Any?, acc: Any?): Any? {
     if (defs == null) {
         return acc
     } else {
@@ -3006,7 +3006,7 @@ fun xaAirRaLowerDefs(defs: Any?, uses: Any?, ipos: Any?, locMap: Any?, frCur: An
 }
 
 // Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
-fun xaAirRaLowerInsts(minsts: Any?, i: Any?, n: Any?, bstart: Any?, locMap: Any?, frCur: Any?, acc: Any?): Any? {
+private fun xaAirRaLowerInsts(minsts: Any?, i: Any?, n: Any?, bstart: Any?, locMap: Any?, frCur: Any?, acc: Any?): Any? {
     if (i >= n) {
         return Pair(acc, frCur)
     } else {
@@ -3024,7 +3024,7 @@ fun xaAirRaLowerInsts(minsts: Any?, i: Any?, n: Any?, bstart: Any?, locMap: Any?
 }
 
 // Runs the post-allocation constraint-lowering pass across all blocks in RPO order.
-fun xaAirRaLowerConstraintsBlks(blks: Any?, ord: Any?, blkSpans: Any?, locMap: Any?, frCur: Any?, acc: Any?): Any? {
+private fun xaAirRaLowerConstraintsBlks(blks: Any?, ord: Any?, blkSpans: Any?, locMap: Any?, frCur: Any?, acc: Any?): Any? {
     if (ord == null) {
         return reverse(acc)
     } else {
@@ -3038,7 +3038,7 @@ fun xaAirRaLowerConstraintsBlks(blks: Any?, ord: Any?, blkSpans: Any?, locMap: A
 }
 
 // Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots
-fun xaAirRaRawLayoutStats(i: Any?, rawNext: Any?, rawSizes: Any?, n16: Any?, n8: Any?): Any? {
+private fun xaAirRaRawLayoutStats(i: Any?, rawNext: Any?, rawSizes: Any?, n16: Any?, n8: Any?): Any? {
     if (i >= rawNext) {
         return Pair(n16, n8)
     } else {
@@ -3053,7 +3053,7 @@ fun xaAirRaRawLayoutStats(i: Any?, rawNext: Any?, rawSizes: Any?, n16: Any?, n8:
 }
 
 // Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`.
-fun xaAirRaMkSavedRootSlots(roots: Any?, idx: Any?, acc: Any?): Any? {
+private fun xaAirRaMkSavedRootSlots(roots: Any?, idx: Any?, acc: Any?): Any? {
     if (roots == null) {
         return reverse(acc)
     } else {
@@ -3065,7 +3065,7 @@ fun xaAirRaMkSavedRootSlots(roots: Any?, idx: Any?, acc: Any?): Any? {
 // - live-locs: ONLY locations of vregs truly live ACROSS ae-pos (inside one of their live ranges) (NEVER res-vids!)
 // - scrub-locs: locations of ALL val vregs born in closing-rid (regardless of linear position!)
 //               not live across ae-pos.
-fun xaAirRaLiveAcrossAeLocs(ivs: Any?, aePos: Any?, locMap: Any?, accM: Any?): Any? {
+private fun xaAirRaLiveAcrossAeLocs(ivs: Any?, aePos: Any?, locMap: Any?, accM: Any?): Any? {
     if (ivs == null) {
         return accM
     } else {
@@ -3141,7 +3141,7 @@ fun xaAirRaBuildScrubPlan(aeList: Any?, ivs: Any?, locMap: Any?, target: Any?, a
 
 // Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
 // Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
-fun xaAirRaFindPosBlkRest(ord: Any?, blkSpans: Any?, pos: Any?): Any? {
+private fun xaAirRaFindPosBlkRest(ord: Any?, blkSpans: Any?, pos: Any?): Any? {
     if (ord == null) {
         return null
     } else {
@@ -3155,7 +3155,7 @@ fun xaAirRaFindPosBlkRest(ord: Any?, blkSpans: Any?, pos: Any?): Any? {
 }
 
 // Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
-fun xaAirRaAeMarkUses(opnds: Any?, pend: Any?, live: Any?): Any? {
+private fun xaAirRaAeMarkUses(opnds: Any?, pend: Any?, live: Any?): Any? {
     if (opnds == null) {
         return listOf(pend, live)
     } else {
@@ -3169,7 +3169,7 @@ fun xaAirRaAeMarkUses(opnds: Any?, pend: Any?, live: Any?): Any? {
 }
 
 // Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
-fun xaAirRaAeKillVids(vids: Any?, pend: Any?): Any? {
+private fun xaAirRaAeKillVids(vids: Any?, pend: Any?): Any? {
     when {
         vids == null -> {
             return pend
@@ -3185,7 +3185,7 @@ fun xaAirRaAeKillVids(vids: Any?, pend: Any?): Any? {
 
 // Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
 // when nothing is pending; returns `(vec pend live steps)`.
-fun xaAirRaAeMscan(minsts: Any?, i: Any?, n: Any?, pend: Any?, live: Any?, steps: Any?): Any? {
+private fun xaAirRaAeMscan(minsts: Any?, i: Any?, n: Any?, pend: Any?, live: Any?, steps: Any?): Any? {
     if (i >= n || pend.size == 0L) {
         return listOf(pend, live, steps)
     } else {
@@ -3197,7 +3197,7 @@ fun xaAirRaAeMscan(minsts: Any?, i: Any?, n: Any?, pend: Any?, live: Any?, steps
 }
 
 // Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
-fun xaAirRaAeMarkEcPairs(pairs: Any?, pend: Any?, live: Any?): Any? {
+private fun xaAirRaAeMarkEcPairs(pairs: Any?, pend: Any?, live: Any?): Any? {
     if (pairs == null) {
         return listOf(pend, live)
     } else {
@@ -3211,7 +3211,7 @@ fun xaAirRaAeMarkEcPairs(pairs: Any?, pend: Any?, live: Any?): Any? {
 }
 
 // Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
-fun xaAirRaAeMarkEcs(ecs: Any?, pend: Any?, live: Any?): Any? {
+private fun xaAirRaAeMarkEcs(ecs: Any?, pend: Any?, live: Any?): Any? {
     if (ecs == null) {
         return listOf(pend, live)
     } else {
@@ -3221,7 +3221,7 @@ fun xaAirRaAeMarkEcs(ecs: Any?, pend: Any?, live: Any?): Any? {
 }
 
 // Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
-fun xaAirRaAeUnseen(ks: Any?, seenB: Any?, acc: Any?): Any? {
+private fun xaAirRaAeUnseen(ks: Any?, seenB: Any?, acc: Any?): Any? {
     when {
         ks == null -> {
             return acc
@@ -3236,7 +3236,7 @@ fun xaAirRaAeUnseen(ks: Any?, seenB: Any?, acc: Any?): Any? {
 }
 
 // Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
-fun xaAirRaAeSeenAdd(ks: Any?, seenB: Any?): Any? {
+private fun xaAirRaAeSeenAdd(ks: Any?, seenB: Any?): Any? {
     if (ks == null) {
         return seenB
     } else {
@@ -3247,7 +3247,7 @@ fun xaAirRaAeSeenAdd(ks: Any?, seenB: Any?): Any? {
 // Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
 // at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
 // `steps` exceeds `budget` (the caller then falls back to the linear-span check).
-fun xaAirRaAePassLoop(blks: Any?, wl: Any?, seen: Any?, live: Any?, ncand: Any?, steps: Any?, budget: Any?): Any? {
+private fun xaAirRaAePassLoop(blks: Any?, wl: Any?, seen: Any?, live: Any?, ncand: Any?, steps: Any?, budget: Any?): Any? {
     when {
         (wl == null || live.size >= ncand) -> {
             return listOf(live, steps)
@@ -3285,7 +3285,7 @@ fun xaAirRaAePassLoop(blks: Any?, wl: Any?, seen: Any?, live: Any?, ncand: Any?,
 }
 
 // Steps the active catch stack through `minsts[i..lim-1]` (before an arena exit) and returns `(cstk . ce-rem)`.
-fun xaAirRaAePostCstkPre(minsts: Any?, i: Any?, lim: Any?, cstk: Any?, ceRem: Any?): Any? {
+private fun xaAirRaAePostCstkPre(minsts: Any?, i: Any?, lim: Any?, cstk: Any?, ceRem: Any?): Any? {
     if (i >= lim) {
         return Pair(cstk, ceRem)
     } else {
@@ -3342,7 +3342,7 @@ fun xaAirRaAePostAbnSuf(minsts: Any?, i: Any?, n: Any?, cstk: Any?, ceRem: Any?,
 
 // Exact successor list reachable strictly after instruction index `i0 - 1` (`h.arena.exit`) in a block carrying
 // abnormal catch edges: all normal successors plus handlers active at calls or catches in `minsts[i0..n-1]`.
-fun xaAirRaAePostSuccs(blk: Any?, inCstk: Any?, i0: Any?): Any? {
+private fun xaAirRaAePostSuccs(blk: Any?, inCstk: Any?, i0: Any?): Any? {
     val minsts = xaAirRaMblkMinsts(blk)
     val n = minsts.size
     val iLim = run {
@@ -3369,7 +3369,7 @@ fun xaAirRaAePostSuccs(blk: Any?, inCstk: Any?, i0: Any?): Any? {
 }
 
 // Adds outgoing edge-copy sources for edges targeting any block in `ps-m` into live map `m`.
-fun xaAirRaAeAddEcs(ecs: Any?, psM: Any?, m: Any?): Any? {
+private fun xaAirRaAeAddEcs(ecs: Any?, psM: Any?, m: Any?): Any? {
     if (ecs == null) {
         return m
     } else {
@@ -3383,7 +3383,7 @@ fun xaAirRaAeAddEcs(ecs: Any?, psM: Any?, m: Any?): Any? {
 }
 
 // Builds the exact live-out map for successors `succs` (excluding each successor's formal block parameters).
-fun xaAirRaAeSuccsLiveOut(succs: Any?, blks: Any?, nblks: Any?, liveIn: Any?, m: Any?): Any? {
+private fun xaAirRaAeSuccsLiveOut(succs: Any?, blks: Any?, nblks: Any?, liveIn: Any?, m: Any?): Any? {
     if (succs == null) {
         return m
     } else {
@@ -3399,7 +3399,7 @@ fun xaAirRaAeSuccsLiveOut(succs: Any?, blks: Any?, nblks: Any?, liveIn: Any?, m:
 }
 
 // Backward live-set scan over `minsts[i..stop]` (from block end down to `stop = i_ae + 1`).
-fun xaAirRaAeBwdScan(minsts: Any?, i: Any?, stop: Any?, live: Any?): Any? {
+private fun xaAirRaAeBwdScan(minsts: Any?, i: Any?, stop: Any?, live: Any?): Any? {
     if (i < stop) {
         return live
     } else {
@@ -3428,7 +3428,7 @@ fun xaAirRaAeExactLiveLocs(blks: Any?, bid: Any?, iAe: Any?, liveIn: Any?, cstkI
 }
 
 // True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
-fun xaAirRaAeAnyAbnP(aeList: Any?, blks: Any?, ordRem: Any?, blkSpans: Any?): Any? {
+private fun xaAirRaAeAnyAbnP(aeList: Any?, blks: Any?, ordRem: Any?, blkSpans: Any?): Any? {
     if (aeList == null) {
         return null
     } else {
@@ -3449,7 +3449,7 @@ fun xaAirRaAeAnyAbnP(aeList: Any?, blks: Any?, ordRem: Any?, blkSpans: Any?): An
 
 // Builds the full-allocator scrub plan when at least one `h.arena.exit` shares a block with abnormal catch edges,
 // using exact post-exit suffix liveness there so dead arena-born roots are scrubbed after an earlier `h.catch.exit`.
-fun xaAirRaBuildScrubPlanAbn(aeList: Any?, blks: Any?, ordRem: Any?, blkSpans: Any?, ivs: Any?, locMap: Any?, target: Any?, liveIn: Any?, cstkIn: Any?, vrepM: Any?, acc: Any?): Any? {
+private fun xaAirRaBuildScrubPlanAbn(aeList: Any?, blks: Any?, ordRem: Any?, blkSpans: Any?, ivs: Any?, locMap: Any?, target: Any?, liveIn: Any?, cstkIn: Any?, vrepM: Any?, acc: Any?): Any? {
     if (aeList == null) {
         return reverse(acc)
     } else {
@@ -3494,7 +3494,7 @@ fun xaAirRaBuildScrubPlanAbn(aeList: Any?, blks: Any?, ordRem: Any?, blkSpans: A
 // One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
 // scans the rest of the exit block from the instruction after the exit, then the reachable CFG (filtering abnormal
 // catch edges that are no longer reachable from the block suffix). Returns `(vec live steps)`, or nil on budget exhaust.
-fun xaAirRaAeLivePass(blks: Any?, aeBid: Any?, aeBs: Any?, aePos: Any?, cands: Any?, cstkIn: Any?, steps: Any?, budget: Any?): Any? {
+private fun xaAirRaAeLivePass(blks: Any?, aeBid: Any?, aeBs: Any?, aePos: Any?, cands: Any?, cstkIn: Any?, steps: Any?, budget: Any?): Any? {
     val blk = blks[aeBid.toInt()]
     val minsts = blk[4]
     val n = minsts.size
@@ -3523,7 +3523,7 @@ fun xaAirRaAeLivePass(blks: Any?, aeBid: Any?, aeBs: Any?, aePos: Any?, cands: A
 }
 
 // Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
-fun xaAirRaAeSpanCands(ivs: Any?, aePos: Any?, locMap: Any?, cands: Any?, locs: Any?): Any? {
+private fun xaAirRaAeSpanCands(ivs: Any?, aePos: Any?, locMap: Any?, cands: Any?, locs: Any?): Any? {
     if (ivs == null) {
         return listOf(cands, locs)
     } else {
@@ -3544,7 +3544,7 @@ fun xaAirRaAeSpanCands(ivs: Any?, aePos: Any?, locMap: Any?, cands: Any?, locs: 
 }
 
 // Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
-fun xaAirRaAeCountInsts(blks: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaAirRaAeCountInsts(blks: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -3626,7 +3626,7 @@ fun xaAirRaParcopyTagLoc(vid: Any?, loc: Any?, vrepM: Any?): Any? {
 }
 
 // Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
-fun xaAirRaMapEcPairs(pairs: Any?, locMap: Any?, vrepM: Any?, acc: Any?): Any? {
+private fun xaAirRaMapEcPairs(pairs: Any?, locMap: Any?, vrepM: Any?, acc: Any?): Any? {
     if (pairs == null) {
         return reverse(acc)
     } else {
@@ -3649,7 +3649,7 @@ fun xaAirRaMapEcPairs(pairs: Any?, locMap: Any?, vrepM: Any?, acc: Any?): Any? {
 }
 
 // Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
-fun xaAirRaResolveBlkEcs(ecs: Any?, bid: Any?, locMap: Any?, vrepM: Any?, tmpReg: Any?, acc: Any?): Any? {
+private fun xaAirRaResolveBlkEcs(ecs: Any?, bid: Any?, locMap: Any?, vrepM: Any?, tmpReg: Any?, acc: Any?): Any? {
     if (ecs == null) {
         return acc
     } else {
@@ -3662,7 +3662,7 @@ fun xaAirRaResolveBlkEcs(ecs: Any?, bid: Any?, locMap: Any?, vrepM: Any?, tmpReg
 }
 
 // Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
-fun xaAirRaResolveAllParcopies(ord: Any?, blks: Any?, locMap: Any?, vrepM: Any?, tmpReg: Any?, acc: Any?): Any? {
+private fun xaAirRaResolveAllParcopies(ord: Any?, blks: Any?, locMap: Any?, vrepM: Any?, tmpReg: Any?, acc: Any?): Any? {
     if (ord == null) {
         return reverse(acc)
     } else {
@@ -3674,7 +3674,7 @@ fun xaAirRaResolveAllParcopies(ord: Any?, blks: Any?, locMap: Any?, vrepM: Any?,
 }
 
 // Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
-fun xaAirRaOffsetGcLocOnly(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?): Any? {
+private fun xaAirRaOffsetGcLocOnly(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?): Any? {
     if (i >= n) {
         return locMap
     } else {
@@ -3695,7 +3695,7 @@ fun xaAirRaOffsetGcLocOnly(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?)
 }
 
 // Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
-fun xaAirRaBuildSimdVrepMap(vregs: Any?, i: Any?, n: Any?, m: Any?): Any? {
+private fun xaAirRaBuildSimdVrepMap(vregs: Any?, i: Any?, n: Any?, m: Any?): Any? {
     if (i >= n) {
         return m
     } else {
@@ -3710,7 +3710,7 @@ fun xaAirRaBuildSimdVrepMap(vregs: Any?, i: Any?, n: Any?, m: Any?): Any? {
 }
 
 // Returns true if any block in `ord` carries parallel edge copies requiring resolution.
-fun xaAirRaHasAnyEcsP(ord: Any?, blks: Any?): Any? {
+private fun xaAirRaHasAnyEcsP(ord: Any?, blks: Any?): Any? {
     when {
         ord == null -> {
             return null
@@ -3735,7 +3735,7 @@ fun xaAirRaBuildVrepMap(vregs: Any?, i: Any?, n: Any?, m: Any?): Any? {
 }
 
 // Cold-safepoint positions strictly inside the linear span (s, e), for span-only (fast allocator) intervals.
-fun xaAirRaSpanCspsLoop(v: Any?, k: Any?, e: Any?, acc: Any?): Any? {
+private fun xaAirRaSpanCspsLoop(v: Any?, k: Any?, e: Any?, acc: Any?): Any? {
     if (k >= v.size || v[k.toInt()] >= e) {
         return reverse(acc)
     } else {
@@ -3744,7 +3744,7 @@ fun xaAirRaSpanCspsLoop(v: Any?, k: Any?, e: Any?, acc: Any?): Any? {
 }
 
 // Cold-safepoint positions an interval with only a linear span (s, e) may be live across.
-fun xaAirRaSpanCsps(cspV: Any?, s: Any?, e: Any?): Any? {
+private fun xaAirRaSpanCsps(cspV: Any?, s: Any?, e: Any?): Any? {
     if (s < 0L) {
         return null
     } else {
@@ -3754,7 +3754,7 @@ fun xaAirRaSpanCsps(cspV: Any?, s: Any?, e: Any?): Any? {
 
 // Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
 // when every position of `ps` is known to be one).
-fun xaAirRaSaveAdd(ps: Any?, cspM: Any?, ent: Any?, m: Any?): Any? {
+private fun xaAirRaSaveAdd(ps: Any?, cspM: Any?, ent: Any?, m: Any?): Any? {
     when {
         ps == null -> {
             return m
@@ -3773,7 +3773,7 @@ fun xaAirRaSaveAdd(ps: Any?, cspM: Any?, ent: Any?, m: Any?): Any? {
 // through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
 // (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
 // set `csp-m` of `csps`, built on first use (nil until then).
-fun xaAirRaSaveGroup(ivs: Any?, csps: Any?, cspM: Any?, cspV: Any?, locMap: Any?, target: Any?, m: Any?): Any? {
+private fun xaAirRaSaveGroup(ivs: Any?, csps: Any?, cspM: Any?, cspV: Any?, locMap: Any?, target: Any?, m: Any?): Any? {
     if (ivs == null) {
         return m
     } else {
@@ -3843,7 +3843,7 @@ fun xaAirRaRangesKeepAcross(ps: Any?, rs: Any?, acc: Any?): Any? {
 // Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 // raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 // never stay in registers across a cold safepoint).
-fun xaAirRaSaveAssign(ents: Any?, countedP: Any?, gcBase: Any?, rawBase: Any?, kv: Any?, kr: Any?, acc: Any?): Any? {
+private fun xaAirRaSaveAssign(ents: Any?, countedP: Any?, gcBase: Any?, rawBase: Any?, kv: Any?, kr: Any?, acc: Any?): Any? {
     if (ents == null) {
         return listOf(reverse(acc), kv, kr)
     } else {
@@ -3882,7 +3882,7 @@ fun xaAirRaSaveAssign(ents: Any?, countedP: Any?, gcBase: Any?, rawBase: Any?, k
 
 // Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 // `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-fun xaAirRaSavePlanLoop(poss: Any?, grp: Any?, countedP: Any?, gcBase: Any?, rawBase: Any?, kg: Any?, kr: Any?, acc: Any?): Any? {
+private fun xaAirRaSavePlanLoop(poss: Any?, grp: Any?, countedP: Any?, gcBase: Any?, rawBase: Any?, kg: Any?, kr: Any?, acc: Any?): Any? {
     if (poss == null) {
         return listOf(reverse(acc), kg, kr)
     } else {
@@ -3907,7 +3907,7 @@ fun xaAirRaSavePlanLoop(poss: Any?, grp: Any?, countedP: Any?, gcBase: Any?, raw
 
 // Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 // first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-fun xaAirRaBuildSavePlan(csps: Any?, ivs: Any?, locMap: Any?, target: Any?, countedP: Any?, gcBase: Any?, rawBase: Any?): Any? {
+private fun xaAirRaBuildSavePlan(csps: Any?, ivs: Any?, locMap: Any?, target: Any?, countedP: Any?, gcBase: Any?, rawBase: Any?): Any? {
     if (csps == null) {
         return listOf(null, 0L, 0L)
     } else {
@@ -3921,7 +3921,7 @@ fun xaAirRaBuildSavePlan(csps: Any?, ivs: Any?, locMap: Any?, target: Any?, coun
 }
 
 // Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
-fun xaAirRaFilterMaskUsed(regs: Any?, idxM: Any?, mask: Any?, acc: Any?): Any? {
+private fun xaAirRaFilterMaskUsed(regs: Any?, idxM: Any?, mask: Any?, acc: Any?): Any? {
     if (regs == null) {
         return reverse(acc)
     } else {
@@ -3945,7 +3945,7 @@ fun xaAirRaFinalizeFrameAndResOpts(mode: Any?, mfn: Any?, target: Any?, order: A
 
 // xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
 // registers from `loc-map`).
-fun xaAirRaFinalizeFrameAndResUsed(mode: Any?, mfn: Any?, target: Any?, order: Any?, ivinfo: Any?, ivs: Any?, locMap: Any?, gcNext: Any?, rawNext: Any?, rawSizes: Any?, skipParcopyP: Any?, needMovesP: Any?, usedMask: Any?): Any? {
+private fun xaAirRaFinalizeFrameAndResUsed(mode: Any?, mfn: Any?, target: Any?, order: Any?, ivinfo: Any?, ivs: Any?, locMap: Any?, gcNext: Any?, rawNext: Any?, rawSizes: Any?, skipParcopyP: Any?, needMovesP: Any?, usedMask: Any?): Any? {
     return xaAirRaFinalizeFrameAndResLive(
         mode, mfn, target, order, ivinfo, ivs, locMap, gcNext, rawNext, rawSizes,
         skipParcopyP, needMovesP, usedMask, null
@@ -3953,7 +3953,7 @@ fun xaAirRaFinalizeFrameAndResUsed(mode: Any?, mfn: Any?, target: Any?, order: A
 }
 
 // Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks.
-fun xaAirRaFinalizeFrameAndResLive(mode: Any?, mfn: Any?, target: Any?, order: Any?, ivinfo: Any?, ivs: Any?, locMap: Any?, gcNext: Any?, rawNext: Any?, rawSizes: Any?, skipParcopyP: Any?, needMovesP: Any?, usedMask: Any?, liveIn: Any?): Any? {
+private fun xaAirRaFinalizeFrameAndResLive(mode: Any?, mfn: Any?, target: Any?, order: Any?, ivinfo: Any?, ivs: Any?, locMap: Any?, gcNext: Any?, rawNext: Any?, rawSizes: Any?, skipParcopyP: Any?, needMovesP: Any?, usedMask: Any?, liveIn: Any?): Any? {
     val vregs = mfn[2]
     val nv = vregs.size
     val blks = mfn[3]
@@ -4109,7 +4109,7 @@ fun xaAirRaFinalizeFrameAndResLive(mode: Any?, mfn: Any?, target: Any?, order: A
 }
 
 // Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
-fun xaAirRaScanAllocasInsts(insts: Any?, i: Any?, n: Any?, tot: Any?, offsM: Any?): Any? {
+private fun xaAirRaScanAllocasInsts(insts: Any?, i: Any?, n: Any?, tot: Any?, offsM: Any?): Any? {
     if (i >= n) {
         return Pair(tot, offsM)
     } else {
@@ -4134,7 +4134,7 @@ fun xaAirRaScanAllocasInsts(insts: Any?, i: Any?, n: Any?, tot: Any?, offsM: Any
 }
 
 // Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
-fun xaAirRaScanAllocasBlks(blocks: Any?, b: Any?, nb: Any?, tot: Any?, offsM: Any?): Any? {
+private fun xaAirRaScanAllocasBlks(blocks: Any?, b: Any?, nb: Any?, tot: Any?, offsM: Any?): Any? {
     if (b >= nb) {
         return Pair(tot, offsM)
     } else {
@@ -4152,7 +4152,7 @@ fun xaAirRaScanAllocas(fn: Any?): Any? {
 }
 
 // Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
-fun xaAirRaSingleBlkP(mfn: Any?): Any? {
+private fun xaAirRaSingleBlkP(mfn: Any?): Any? {
     val blks = mfn[3]
     if (!(blks.size == 1L)) {
         return null
@@ -4163,7 +4163,7 @@ fun xaAirRaSingleBlkP(mfn: Any?): Any? {
 }
 
 // Returns true if a call has any overflow/unfixed use operand requiring backend staging slots.
-fun xaAirRaUsesHasUnfixedP(uses: Any?): Any? {
+private fun xaAirRaUsesHasUnfixedP(uses: Any?): Any? {
     if (uses == null) {
         return null
     } else {
@@ -4177,7 +4177,7 @@ fun xaAirRaUsesHasUnfixedP(uses: Any?): Any? {
 }
 
 // Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints).
-fun xaAirRaInstsMayStageP(minsts: Any?, i: Any?, n: Any?): Any? {
+private fun xaAirRaInstsMayStageP(minsts: Any?, i: Any?, n: Any?): Any? {
     if (i >= n) {
         return null
     } else {
@@ -4202,7 +4202,7 @@ fun xaAirRaInstsMayStageP(minsts: Any?, i: Any?, n: Any?): Any? {
 }
 
 // Scans all MIR blocks to detect whether any instruction requires backend argument/call staging.
-fun xaAirRaBlksMayStageP(blks: Any?, i: Any?, n: Any?): Any? {
+private fun xaAirRaBlksMayStageP(blks: Any?, i: Any?, n: Any?): Any? {
     if (i >= n) {
         return null
     } else {
@@ -4216,13 +4216,13 @@ fun xaAirRaBlksMayStageP(blks: Any?, i: Any?, n: Any?): Any? {
 }
 
 // Returns true if the MIR function contains ops that may stage through root-reserved areas.
-fun xaAirRaMfnMayStageP(mfn: Any?): Any? {
+private fun xaAirRaMfnMayStageP(mfn: Any?): Any? {
     val blks = mfn[3]
     return xaAirRaBlksMayStageP(blks, 0L, blks.size)
 }
 
 // True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
-fun xaAirRaMinstsNoLiveInP(minsts: Any?, i: Any?, n: Any?, defs: Any?): Any? {
+private fun xaAirRaMinstsNoLiveInP(minsts: Any?, i: Any?, n: Any?, defs: Any?): Any? {
     if (i >= n) {
         return true
     } else {
@@ -4236,7 +4236,7 @@ fun xaAirRaMinstsNoLiveInP(minsts: Any?, i: Any?, n: Any?, defs: Any?): Any? {
 }
 
 // True when every operand's vreg is in the `defs` set.
-fun xaAirRaOpndsDefinedP(opnds: Any?, defs: Any?): Any? {
+private fun xaAirRaOpndsDefinedP(opnds: Any?, defs: Any?): Any? {
     when {
         opnds == null -> {
             return true
@@ -4261,7 +4261,7 @@ fun xaAirRaOpndsAddDefs(opnds: Any?, defs: Any?): Any? {
 
 // A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
 // never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
-fun xaAirRaSinkableExitP(blk: Any?, bid: Any?, coldV: Any?): Any? {
+private fun xaAirRaSinkableExitP(blk: Any?, bid: Any?, coldV: Any?): Any? {
     return (!(bid == 0L) &&
         blk[5] == null &&
         blk[3] == null &&
@@ -4274,7 +4274,7 @@ fun xaAirRaSinkableExitP(blk: Any?, bid: Any?, coldV: Any?): Any? {
 }
 
 // Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
-fun xaAirRaSinkExitsLoop(ord: Any?, blks: Any?, coldV: Any?, keep: Any?, sink: Any?): Any? {
+private fun xaAirRaSinkExitsLoop(ord: Any?, blks: Any?, coldV: Any?, keep: Any?, sink: Any?): Any? {
     if (ord == null) {
         if (sink == null) {
             return reverse(keep)
@@ -4316,7 +4316,7 @@ fun xaAirRaLinOrder(mfn: Any?): Any? {
 
 // Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
 // (from every block's successor list).
-fun xaAirRaUniquePredsLoop(blks: Any?, i: Any?, n: Any?, want: Any?, m: Any?): Any? {
+private fun xaAirRaUniquePredsLoop(blks: Any?, i: Any?, n: Any?, want: Any?, m: Any?): Any? {
     if (i >= n) {
         return m
     } else {
@@ -4332,7 +4332,7 @@ fun xaAirRaUniquePredsLoop(blks: Any?, i: Any?, n: Any?, want: Any?, m: Any?): A
 
 // Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
 // distinct predecessor turns the entry into -1).
-fun xaAirRaUniquePredsSuccs(succs: Any?, p: Any?, n: Any?, want: Any?, m: Any?): Any? {
+private fun xaAirRaUniquePredsSuccs(succs: Any?, p: Any?, n: Any?, want: Any?, m: Any?): Any? {
     if (succs == null) {
         return m
     } else {
@@ -4366,7 +4366,7 @@ fun xaAirRaUniquePredsSuccs(succs: Any?, p: Any?, n: Any?, want: Any?, m: Any?):
 
 // The blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap` exits
 // without successors, parameters or handler role), consed onto `acc`.
-fun xaAirRaTrapCands(ord: Any?, blks: Any?, coldV: Any?, acc: Any?): Any? {
+private fun xaAirRaTrapCands(ord: Any?, blks: Any?, coldV: Any?, acc: Any?): Any? {
     if (ord == null) {
         return acc
     } else {
@@ -4397,7 +4397,7 @@ fun xaAirRaTrapCands(ord: Any?, blks: Any?, coldV: Any?, acc: Any?): Any? {
 
 // A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
 // no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
-fun xaAirRaHoistableTrapP(blk: Any?, bid: Any?, preds: Any?, coldV: Any?): Any? {
+private fun xaAirRaHoistableTrapP(blk: Any?, bid: Any?, preds: Any?, coldV: Any?): Any? {
     val minsts = blk[4]
     val nm = minsts.size
     val tm = if (nm > 0L) minsts[(nm - 1L).toInt()] else null
@@ -4416,7 +4416,7 @@ fun xaAirRaHoistableTrapP(blk: Any?, bid: Any?, preds: Any?, coldV: Any?): Any? 
 }
 
 // True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
-fun xaAirRaMinstsFlagP(minsts: Any?, i: Any?, n: Any?, mask: Any?): Any? {
+private fun xaAirRaMinstsFlagP(minsts: Any?, i: Any?, n: Any?, mask: Any?): Any? {
     when {
         i >= n -> {
             return null
@@ -4433,7 +4433,7 @@ fun xaAirRaMinstsFlagP(minsts: Any?, i: Any?, n: Any?, mask: Any?): Any? {
 // Hoisted trap blocks of `ord` as `(vec k hs ps pm)`: their count `k`, their block set `hs`, the block set `ps` of the
 // predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
 // block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
-fun xaAirRaTrapHoistMap(ord: Any?, blks: Any?, want: Any?, preds: Any?, coldV: Any?, hs: Any?, ps: Any?, pm: Any?, k: Any?): Any? {
+private fun xaAirRaTrapHoistMap(ord: Any?, blks: Any?, want: Any?, preds: Any?, coldV: Any?, hs: Any?, ps: Any?, pm: Any?, k: Any?): Any? {
     if (ord == null) {
         return listOf(k, hs, ps, pm)
     } else {
@@ -4460,7 +4460,7 @@ fun xaAirRaTrapHoistMap(ord: Any?, blks: Any?, want: Any?, preds: Any?, coldV: A
 
 // Rebuilds the block order without the hoisted traps (block set `hs`), placing each predecessor's traps (`pm`, keyed
 // by the block set `ps`) right after it.
-fun xaAirRaHoistTrapsLoop(ord: Any?, hs: Any?, ps: Any?, pm: Any?, acc: Any?): Any? {
+private fun xaAirRaHoistTrapsLoop(ord: Any?, hs: Any?, ps: Any?, pm: Any?, acc: Any?): Any? {
     if (ord == null) {
         return reverse(acc)
     } else {
@@ -4629,7 +4629,7 @@ private fun xaAirRaRematMulPairP(op: Any?, args: Any?, ins2: Any?): Any? {
 
 // Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
 // unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
-fun xaAirRaRematScanInsts(insts: Any?, i: Long, n: Long, tname: Any?, defs: Any?, bad: Any?): Any? {
+private fun xaAirRaRematScanInsts(insts: Any?, i: Long, n: Long, tname: Any?, defs: Any?, bad: Any?): Any? {
     if (i >= n) {
         return listOf(defs, bad)
     } else {
@@ -4668,7 +4668,7 @@ fun xaAirRaRematScanInsts(insts: Any?, i: Long, n: Long, tname: Any?, defs: Any?
 }
 
 // Variable names mentioned by `len-of` facts.
-fun xaAirRaRematFactVars(facts: Any?, acc: Any?): Any? {
+private fun xaAirRaRematFactVars(facts: Any?, acc: Any?): Any? {
     when {
         facts == null -> {
             return acc
@@ -4683,7 +4683,7 @@ fun xaAirRaRematFactVars(facts: Any?, acc: Any?): Any? {
 }
 
 // Variable names referenced directly by an operand list.
-fun xaAirRaRematArgVars(args: Any?, acc: Any?): Any? {
+private fun xaAirRaRematArgVars(args: Any?, acc: Any?): Any? {
     when {
         args == null -> {
             return acc
@@ -4698,7 +4698,7 @@ fun xaAirRaRematArgVars(args: Any?, acc: Any?): Any? {
 }
 
 // Adds two name lists to the must-not-split set.
-fun xaAirRaRematMarkBad(xs: Any?, ys: Any?, bad: Any?): Any? {
+private fun xaAirRaRematMarkBad(xs: Any?, ys: Any?, bad: Any?): Any? {
     when {
         xs != null -> {
             return xaAirRaRematMarkBad(xs.second, ys, (bad + (xs.first to true)))
@@ -4744,7 +4744,7 @@ fun xaAirRaRematSpilled(vregs: Any?, i: Long, n: Long, locMap: Any?, defs: Any?,
 }
 
 // Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
-fun xaAirRaRematSubstVars(args: Any?, cm: Any?, acc: Any?): Any? {
+private fun xaAirRaRematSubstVars(args: Any?, cm: Any?, acc: Any?): Any? {
     if (args == null) {
         return reverse(acc)
     } else {
@@ -4758,7 +4758,7 @@ fun xaAirRaRematSubstVars(args: Any?, cm: Any?, acc: Any?): Any? {
 }
 
 // Rewrites a `blk-ref` operand's edge arguments through the clone map.
-fun xaAirRaRematSubstBlkref(r: Any?, cm: Any?): Any? {
+private fun xaAirRaRematSubstBlkref(r: Any?, cm: Any?): Any? {
     if (pairp(r) && r.first == "blk-ref") {
         return listOf("blk-ref", nth(1L, r), xaAirRaRematSubstVars(nth(2L, r), cm, null))
     } else {
@@ -4767,7 +4767,7 @@ fun xaAirRaRematSubstBlkref(r: Any?, cm: Any?): Any? {
 }
 
 // Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
-fun xaAirRaRematSubstArgs(args: Any?, cm: Any?, acc: Any?): Any? {
+private fun xaAirRaRematSubstArgs(args: Any?, cm: Any?, acc: Any?): Any? {
     if (args == null) {
         return reverse(acc)
     } else {
@@ -4797,7 +4797,7 @@ fun xaAirRaRematSubstArgs(args: Any?, cm: Any?, acc: Any?): Any? {
 
 // For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
 // list) and returns `(acc clone-map taken)`.
-fun xaAirRaRematClones(vns: Any?, split: Any?, defs: Any?, valtbl: Any?, taken: Any?, acc: Any?, cm: Any?): Any? {
+private fun xaAirRaRematClones(vns: Any?, split: Any?, defs: Any?, valtbl: Any?, taken: Any?, acc: Any?, cm: Any?): Any? {
     when {
         vns == null -> {
             return listOf(acc, cm, taken)
@@ -4831,7 +4831,7 @@ fun xaAirRaRematClones(vns: Any?, split: Any?, defs: Any?, valtbl: Any?, taken: 
 }
 
 // Fresh clone name `vn_rmK` absent from the value table and from names already taken.
-fun xaAirRaRematFresh(vn: Any?, k: Long, valtbl: Any?, taken: Any?): Any? {
+private fun xaAirRaRematFresh(vn: Any?, k: Long, valtbl: Any?, taken: Any?): Any? {
     val cand = vn + "_rm" + k.toString()
     if (valtbl.containsKey(cand) || taken.containsKey(cand)) {
         return xaAirRaRematFresh(vn, k + 1L, valtbl, taken)
@@ -4868,7 +4868,7 @@ fun xaAirRaRematAllVars(args: Any?, acc: Any?): Any? {
 
 // Splits one block: drops the split constants' original definitions and clones them before every use.
 // Returns `(new-insts-vec new-term taken)`.
-fun xaAirRaRematBlkInsts(insts: Any?, i: Long, n: Long, term: Any?, split: Any?, defs: Any?, valtbl: Any?, taken: Any?, acc: Any?): Any? {
+private fun xaAirRaRematBlkInsts(insts: Any?, i: Long, n: Long, term: Any?, split: Any?, defs: Any?, valtbl: Any?, taken: Any?, acc: Any?): Any? {
     if (i >= n) {
         val r = xaAirRaRematClones(
             xaAirRaRematAllVars(xaAirTermArgs(term), null),
@@ -4934,7 +4934,7 @@ fun xaAirRaRematBlkInsts(insts: Any?, i: Long, n: Long, term: Any?, split: Any?,
 }
 
 // Splits every block of a function.
-fun xaAirRaRematBlks(blocks: Any?, b: Long, nb: Long, split: Any?, defs: Any?, valtbl: Any?, taken: Any?, acc: Any?): Any? {
+private fun xaAirRaRematBlks(blocks: Any?, b: Long, nb: Long, split: Any?, defs: Any?, valtbl: Any?, taken: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -5014,12 +5014,12 @@ fun xaAirRaRematFn(airFn: Any?, mfn: Any?, raRes: Any?, target: Any?): Any? {
 }
 
 // Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time).
-fun xaAirRaRematVregsPerSlot(): Long {
+private fun xaAirRaRematVregsPerSlot(): Long {
     return 48L
 }
 
 // True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
-fun xaAirRaRematAnyValSlotP(vregs: Any?, i: Long, n: Long, locMap: Any?): Any? {
+private fun xaAirRaRematAnyValSlotP(vregs: Any?, i: Long, n: Long, locMap: Any?): Any? {
     when {
         i >= n -> {
             return null
@@ -5045,7 +5045,7 @@ fun xaAirRaRematBetterP(ra0: Any?, ra1: Any?): Any? {
 // True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
 // root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
 // `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
-fun xaAirRaRematSpOpP(op: Any?): Any? {
+private fun xaAirRaRematSpOpP(op: Any?): Any? {
     when {
         op.size < 4L -> {
             return null

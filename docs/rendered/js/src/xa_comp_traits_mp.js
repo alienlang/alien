@@ -85,6 +85,7 @@ function xaTrmpTrecSmaps(trec) {
 }
 
 /** Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait. */
+// local
 function xaTrmpIdentSmaps(ss, acc) {
   if ((pairp(ss) === null)) {
     return reverse(acc);
@@ -125,6 +126,7 @@ function xaTrmpKwP(x) {
 }
 
 /** Tests whether a datum is the `:type` keyword that heads an associated type entry. */
+// local
 function xaTrmpTypeKwP(x) {
   return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(al_str(x)), ":type")));
 }
@@ -135,6 +137,7 @@ function xaTrmpAssocEntryP(e) {
 }
 
 /** Position of a string in a list, or -1. */
+// local
 function xaTrmpIndexOf(s, xs, i) {
   if ((pairp(xs) === null)) {
     return -1n;
@@ -146,6 +149,7 @@ function xaTrmpIndexOf(s, xs, i) {
 }
 
 /** Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index). */
+// local
 function xaTrmpPick(xs, is, acc) {
   if ((pairp(is) === null)) {
     return reverse(acc);
@@ -280,6 +284,7 @@ function xaTrmpHasAssocP(xs) {
 }
 
 /** Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`. */
+// local
 function xaTrmpNonidentSuperP(xs, tp) {
   if (((
     pairp(xs)
@@ -297,6 +302,7 @@ function xaTrmpNonidentSuperP(xs, tp) {
  * Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
  * with its own diagnostics, when the declaring trait has one parameter).
  */
+// local
 function xaTrmpNonidentLoop(es, tp) {
   if ((pairp(es) === null)) {
     return null;
@@ -377,6 +383,7 @@ function xaTrmpSuperNamesClose(work, ctx) {
 }
 
 /** Breadth-first walk of `xa-trmp-super-names-close`. */
+// local
 function xaTrmpSncLoop(work, ctx, seen, acc, n) {
   if (((pairp(work) === null) || (n > xaTrSuperCap()))) {
     return reverse(acc);
@@ -389,6 +396,7 @@ function xaTrmpSncLoop(work, ctx, seen, acc, n) {
 }
 
 /** Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat. */
+// local
 function xaTrmpSuperEntries(es, disp, low, tps, ctx, acc) {
   if ((pairp(es) === null)) {
     return reverse(acc);
@@ -399,6 +407,7 @@ function xaTrmpSuperEntries(es, disp, low, tps, ctx, acc) {
 }
 
 /** Tests whether an index-mapped supertrait entry is already in a list. */
+// local
 function xaTrmpEntryMemberP(e, es) {
   if ((pairp(es) === null)) {
     return null;
@@ -410,6 +419,7 @@ function xaTrmpEntryMemberP(e, es) {
 }
 
 /** Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0. */
+// local
 function xaTrmpIdentNames(sm, n, acc) {
   if (((pairp(sm) === null) || (n > 1n))) {
     return reverse(acc);
@@ -531,6 +541,7 @@ function xaTrmpMethodDets(recs, tps, disp, ctx, acc) {
  * Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
  * the return type mentions it, and the Section 2.9 diagnostic when neither does.
  */
+// local
 function xaTrmpDetsOf(tps, ps, ret, mdisp, disp, ctx, acc) {
   if ((tps === null)) {
     return reverse(acc);
@@ -547,6 +558,7 @@ function xaTrmpDetsOf(tps, ps, ret, mdisp, disp, ctx, acc) {
 }
 
 /** Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1. */
+// local
 function xaTrmpParamMention(ps, tp, i, ctx) {
   if ((pairp(ps) === null)) {
     return -1n;
@@ -558,11 +570,13 @@ function xaTrmpParamMention(ps, tp, i, ctx) {
 }
 
 /** Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection. */
+// local
 function xaTrmpMentionsP(ty, tp, ctx) {
   return xaTrmpMentionsLoop([ty], tp, ctx);
 }
 
 /** Explicit-stack walk of `xa-trmp-mentions-p`. */
+// local
 function xaTrmpMentionsLoop(stk, tp, ctx) {
   if ((stk === null)) {
     return null;
@@ -680,6 +694,7 @@ function xaTrmpChkRecTargets(f, ctx) {
 }
 
 /** Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test. */
+// local
 function xaTrmpChkRecTargetsLoop(tys, ivs, ctx) {
   if ((pairp(tys) === null)) {
     return true;
@@ -697,6 +712,7 @@ function xaTrmpChkRecTargetsLoop(tys, ivs, ctx) {
  * Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
  * here and reported by the impl's own validation.
  */
+// local
 function xaTrmpRecIvars(xs, acc) {
   if ((pairp(xs) === null)) {
     return reverse(acc);
@@ -769,6 +785,7 @@ function xaTrmpAllInP(xs, ys) {
 }
 
 /** Parses every target position of an impl into patterns. */
+// local
 function xaTrmpParsePatterns(tys, ivs, tdisp, tydisp, ctx, acc) {
   if ((pairp(tys) === null)) {
     return reverse(acc);
@@ -778,6 +795,7 @@ function xaTrmpParsePatterns(tys, ivs, tdisp, tydisp, ctx, acc) {
 }
 
 /** Impl variables a list of patterns mentions, in order and with repeats. */
+// local
 function xaTrmpPatternVars(pats, acc) {
   if ((pats === null)) {
     return reverse(acc);
@@ -802,6 +820,7 @@ function xaTrmpChkLinear(vs, seen, tdisp) {
 }
 
 /** Every declared impl variable must occur in the target, which is what binds it at an instance. */
+// local
 function xaTrmpChkUsed(ivs, vs, tdisp) {
   if ((ivs === null)) {
     return true;
@@ -824,6 +843,7 @@ function xaTrmpChkAnchor(pats, tdisp) {
 }
 
 /** Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`. */
+// local
 function xaTrmpPatternComp(p) {
   if (al_eq(head(p), sym("c"))) {
     return xaTrTyComp(nth(1n, p));
@@ -851,6 +871,7 @@ function xaTrmpPatternsComp(pats, acc) {
  * Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
  * constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
  */
+// local
 function xaTrmpPatOverlapP(p, q) {
   if ((al_eq(head(p), sym("v")) || al_eq(head(q), sym("v")))) {
     return true;
@@ -905,6 +926,7 @@ function xaTrmpNoteIp(tlow, pats, tydisp, ctx) {
  * bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
  * projections the substitution exposes (this impl's own bindings first, then every registered impl).
  */
+// local
 function xaTrmpImplEnv(tps, targets, tlow, pats, binds, ctx) {
   return xaAvlPut(" ?norm", [ctx, tlow, pats, binds], xaTrBindTyArgs(tps, targets, null));
 }
@@ -980,6 +1002,7 @@ function xaTrmpLowerImpl(f, ctx) {
  * `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
  * and a note for the supertrait check that runs once the whole top level is lowered.
  */
+// local
 function xaTrmpRegImpl(info, trec, ctx) {
   const tlow = nth(0n, info);
   const pats = nth(2n, info);
@@ -1038,6 +1061,7 @@ function xaTrmpNotes(ctx) {
  * Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
  * resolves its still-undetermined trait calls against.
  */
+// local
 function xaTrmpNoteDc(ds, cl, ctx) {
   if ((ds === null)) {
     return ctx;
@@ -1051,11 +1075,13 @@ function xaTrmpNoteDc(ds, cl, ctx) {
  * Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
  * supertrait closure of both, as `((trait-low . args) ...)`.
  */
+// local
 function xaTrmpConsOf(self, ivars, ctx) {
   return xaTrmpCloseCons(cons(self, xaTrmpUnaryCons(ivars, null)), ctx);
 }
 
 /** Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations. */
+// local
 function xaTrmpUnaryCons(cps, acc) {
   if ((cps === null)) {
     return reverse(acc);
@@ -1065,6 +1091,7 @@ function xaTrmpUnaryCons(cps, acc) {
 }
 
 /** Pushes `(trait-low var)` for each trait of one variable's bound list. */
+// local
 function xaTrmpUnaryCons1(v, ts, acc) {
   if ((ts === null)) {
     return acc;
@@ -1077,11 +1104,13 @@ function xaTrmpUnaryCons1(v, ts, acc) {
  * Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
  * bounded by `xa-tr-super-cap`.
  */
+// local
 function xaTrmpCloseCons(cs, ctx) {
   return xaTrmpCloseLoop(cs, ctx, null, null, 0n);
 }
 
 /** Work-list walk of `xa-trmp-close-cons`. */
+// local
 function xaTrmpCloseLoop(work, ctx, seen, acc, n) {
   if (((work === null) || (n > xaTrSuperCap()))) {
     return reverse(acc);
@@ -1096,11 +1125,13 @@ function xaTrmpCloseLoop(work, ctx, seen, acc, n) {
 }
 
 /** Key of one constraint: its trait and the structural keys of its arguments. */
+// local
 function xaTrmpConKey(c) {
   return xaTrK2(head(c), formatSexp(xaTrmpKeys(tail(c), null)));
 }
 
 /** The supertrait constraints one constraint's arguments induce through a trait's index maps. */
+// local
 function xaTrmpSuperInsts(sm, args, acc) {
   if ((sm === null)) {
     return reverse(acc);
@@ -1126,6 +1157,7 @@ function xaTrmpChkSupers(notes, ctx) {
  * Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
  * on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
  */
+// local
 function xaTrmpChkAssocBounds(assocs, info, ctx) {
   if ((pairp(assocs) === null)) {
     return true;
@@ -1142,6 +1174,7 @@ function xaTrmpChkAssocBounds(assocs, info, ctx) {
 }
 
 /** The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil. */
+// local
 function xaTrmpFirstUnmet(trs, ty, cps, ctx) {
   if ((pairp(trs) === null)) {
     return null;
@@ -1157,6 +1190,7 @@ function xaTrmpFirstUnmet(trs, ty, cps, ctx) {
  * constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
  * constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
  */
+// local
 function xaTrmpSuperOkP(slow, req, info, ctx) {
   if ((nth(5n, info) === null)) {
     return xaTrmpHasImplP(slow, req, ctx, 0n);
@@ -1173,6 +1207,7 @@ function xaTrmpSuperOkP(slow, req, info, ctx) {
  * Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
  * variable is bound to, under the requiring impl's own constraints `cps`.
  */
+// local
 function xaTrmpEntailPcps(scps, env, cps, ctx) {
   if ((pairp(scps) === null)) {
     return true;
@@ -1187,6 +1222,7 @@ function xaTrmpEntailPcps(scps, env, cps, ctx) {
  * Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
  * (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
  */
+// local
 function xaTrmpEntailTy(need, ty, cps, ctx) {
   const nm = ((symbolp(ty) && (!(ty === null))) ? stringDowncase(al_str(ty)) : null);
   if ((ty === null)) {
@@ -1201,6 +1237,7 @@ function xaTrmpEntailTy(need, ty, cps, ctx) {
 }
 
 /** Tests whether a type mentions a variable some constraint entry of `cps` declares. */
+// local
 function xaTrmpMentionsCpsP(ty, cps) {
   if ((pairp(cps) === null)) {
     return null;
@@ -1229,6 +1266,7 @@ function xaTrmpTyMentionsP(stk, nm) {
 }
 
 /** Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits. */
+// local
 function xaTrmpChkSuperList(sm, info, ctx) {
   if ((sm === null)) {
     return true;
@@ -1302,6 +1340,7 @@ function xaTrmpMatchPimpl(tys, pps) {
 }
 
 /** Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene). */
+// local
 function xaTrmpWild() {
   return sym("__xat_w");
 }
@@ -1334,6 +1373,7 @@ function xaTrmpWantClear(tps) {
  * Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
  * variable can never be captured by a callee parameter of the same name.
  */
+// local
 function xaTrmpWantHyg(ty, tpset) {
   if ((ty === null)) {
     return ty;
@@ -1351,6 +1391,7 @@ function xaTrmpWantHyg(ty, tpset) {
 }
 
 /** Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion. */
+// local
 function xaTrmpWantHyg1(ty, tpset) {
   return xaTrmpWantHyg(ty, tpset);
 }
@@ -1359,6 +1400,7 @@ function xaTrmpWantHyg1(ty, tpset) {
  * Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
  * bare container name.
  */
+// local
 function xaTrmpWildP(ty) {
   return (
     (ty === null)
@@ -1376,6 +1418,7 @@ function xaTrmpWildP(ty) {
 }
 
 /** Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one. */
+// local
 function xaTrmpPtys(ps, acc) {
   if ((pairp(ps) === null)) {
     return reverse(acc);
@@ -1435,6 +1478,7 @@ function xaTrmpWantCtor(hn0, n, w0, ctx) {
 }
 
 /** Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value. */
+// local
 function xaTrmpMapWants(v, n, i, acc) {
   if ((i >= n)) {
     return reverse(acc);
@@ -1447,6 +1491,7 @@ function xaTrmpMapWants(v, n, i, acc) {
  * Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
  * with the owner's type parameters bound from the expected type and any other left as the wildcard.
  */
+// local
 function xaTrmpWantFields(hn, w, ctx) {
   const h = al_or(xaAvlGet(("mkf:" + hn), ctx), () => xaAvlGet(("vf:" + hn), ctx));
   if (((h === null) || (xaTrmpWantOwnerP(head(tail(h)), w) === null))) {
@@ -1462,6 +1507,7 @@ function xaTrmpWantFields(hn, w, ctx) {
  * Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
  * expected type (a union, another struct) never lends the constructor its arguments.
  */
+// local
 function xaTrmpWantOwnerP(owner, w) {
   const wh = ((symbolp(w) && (!(w === null))) ? w : ((pairp(w) && symbolp(head(w)) && (!(head(w) === null))) ? head(w) : null));
   return (al_truthy(wh) ? al_equal(stringDowncase(al_str(wh)), owner) : null);
@@ -1477,6 +1523,7 @@ function xaTrmpUnopt(w) {
 }
 
 /** Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`. */
+// local
 function xaTrmpWantHygList(tys, env, tpset, acc) {
   if ((pairp(tys) === null)) {
     return reverse(acc);
@@ -1498,6 +1545,7 @@ function xaTrmpNoteFields(key, owner, tvs, fields, ctx) {
  * Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
  * may also list positional types.
  */
+// local
 function xaTrmpFieldTys(fs, tvs, adt, ctx, acc) {
   if ((pairp(fs) === null)) {
     return reverse(acc);
@@ -1519,6 +1567,7 @@ function xaTrmpFieldTys(fs, tvs, adt, ctx, acc) {
  * Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
  * rather than a field named `list`.
  */
+// local
 function xaTrmpFieldTyHeadP(h, ctx) {
   return (
     symbolp(h)
@@ -1555,6 +1604,7 @@ function xaTrmpRwArgsW(xs, dts, tpset, ienv, env, tps, ctx, st, acc, tacc) {
  * Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
  * bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
  */
+// local
 function xaTrmpWantHygUnbound(ty, tpset, ienv) {
   if ((ty === null)) {
     return ty;
@@ -1573,6 +1623,7 @@ function xaTrmpWantHygUnbound(ty, tpset, ienv) {
 }
 
 /** Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion. */
+// local
 function xaTrmpWantHygUnbound1(ty, tpset, ienv) {
   return xaTrmpWantHygUnbound(ty, tpset, ienv);
 }
@@ -1629,6 +1680,7 @@ function xaTrmpMatch(pat, ty, tpset, env, ctx) {
 }
 
 /** Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs. */
+// local
 function xaTrmpMatchLoop(stk, tpset, env, ctx) {
   if ((stk === null)) {
     return env;
@@ -1669,6 +1721,7 @@ function xaTrmpMatchLoop(stk, tpset, env, ctx) {
 }
 
 /** One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name. */
+// local
 function xaTrmpMatchSym(pat, ty, rem, tpset, env, ctx) {
   const s = stringDowncase(al_str(pat));
   const h = (al_truthy(xaSbHasP(s, tpset)) ? xaAvlGet(s, env) : null);
@@ -1710,6 +1763,7 @@ function xaTrmpRecPairs(pat, ty, strict) {
 }
 
 /** Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`. */
+// local
 function xaTrmpRecPairsLoop(pfs, tfs, strict, n, acc) {
   if ((pfs === null)) {
     return cons(n, reverse(acc));
@@ -1729,6 +1783,7 @@ function xaTrmpRecPairsLoop(pfs, tfs, strict, n, acc) {
  * Matches every argument of a call against its declared parameter type, failing at the first contradiction with
  * the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
  */
+// local
 function xaTrmpMatchArgs(ps, tys, tpset, env, mdisp, i, ctx) {
   if (((pairp(ps) === null) || (pairp(tys) === null))) {
     return env;
@@ -1746,6 +1801,7 @@ function xaTrmpMatchArgs(ps, tys, tpset, env, mdisp, i, ctx) {
  * Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
  * binds nothing (the typechecker reports it).
  */
+// local
 function xaTrmpMatchWant(ret, want, tpset, env, ctx) {
   if (((want === null) || (ret === null))) {
     return env;
@@ -1761,11 +1817,13 @@ function xaTrmpMatchWant(ret, want, tpset, env, ctx) {
 }
 
 /** Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table). */
+// local
 function xaTrmpOptTyP(ty) {
   return (pairp(ty) && (symbolp(head(ty)) && (al_equal(al_str(head(ty)), "?") && pairp(tail(ty)))));
 }
 
 /** Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order. */
+// local
 function xaTrmpUnbound(tps, env, acc) {
   if ((tps === null)) {
     return reverse(acc);
@@ -1798,6 +1856,7 @@ function xaTrmpScopeResolve(tlow, ttps, env, tps) {
 }
 
 /** Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key). */
+// local
 function xaTrmpScopeHits(tlow, ttps, env, cs, acc) {
   if ((cs === null)) {
     return acc;
@@ -1811,6 +1870,7 @@ function xaTrmpScopeHits(tlow, ttps, env, cs, acc) {
 }
 
 /** Tests whether a constraint (by key) is in a list. */
+// local
 function xaTrmpConInP(c, cs) {
   if ((cs === null)) {
     return null;
@@ -1822,6 +1882,7 @@ function xaTrmpConInP(c, cs) {
 }
 
 /** Tests whether every parameter `env` binds agrees with the constraint argument in its position. */
+// local
 function xaTrmpAgreeP(ttps, args, env) {
   if ((ttps === null)) {
     return true;
@@ -1842,6 +1903,7 @@ function xaTrmpAgreeP(ttps, args, env) {
 }
 
 /** Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one. */
+// local
 function xaTrmpTupleOf(ttps, env, tdisp, mdisp) {
   const ub = xaTrmpUnbound(ttps, env, null);
   if (pairp(ub)) {
@@ -1871,6 +1933,7 @@ function xaTrmpCurFn(tps) {
 }
 
 /** Tests whether a type tuple mentions a type variable of the definition being rewritten. */
+// local
 function xaTrmpTupleOpenP(tys, tps) {
   if ((tys === null)) {
     return null;
@@ -1882,6 +1945,7 @@ function xaTrmpTupleOpenP(tys, tps) {
 }
 
 /** Display of a constraint `(Trait T ...)`. */
+// local
 function xaTrmpConShow(tdisp, tys) {
   return formatSexp(cons(stringToSymbol(tdisp), tys));
 }
@@ -1920,6 +1984,7 @@ function xaTrmpEntailedP(tlow, tys, tps, ctx, d) {
 }
 
 /** Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type. */
+// local
 function xaTrmpEntailTcps(cps, env, tps, ctx, d) {
   if ((pairp(cps) === null)) {
     return true;
@@ -1931,6 +1996,7 @@ function xaTrmpEntailTcps(cps, env, tps, ctx, d) {
 }
 
 /** Each trait of a list entailed for one type inside a template. */
+// local
 function xaTrmpEntailTraits(trs, ty, tps, ctx, d) {
   if ((pairp(trs) === null)) {
     return true;
@@ -1942,6 +2008,7 @@ function xaTrmpEntailTraits(trs, ty, tps, ctx, d) {
 }
 
 /** Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion. */
+// local
 function xaTrmpEntailedP1(tlow, tys, tps, ctx, d) {
   return xaTrmpEntailedP(tlow, tys, tps, ctx, d);
 }
@@ -1951,6 +2018,7 @@ function xaTrmpEntailedP1(tlow, tys, tps, ctx, d) {
  * the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
  * constraints is entailed in turn at the type arguments it binds.
  */
+// local
 function xaTrmpEntailUnary(tlow, ty, tps, ctx, d) {
   const head_2 = ((pairp(ty) && al_truthy(xaAsmProperListP(ty))) ? xaTrTyHead(ty) : null);
   const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + xaTrK2(tlow, head_2)), ctx));
@@ -1969,6 +2037,7 @@ function xaTrmpEntailUnary(tlow, ty, tps, ctx, d) {
 }
 
 /** Checks the projection-typed parameters of a resolved call once every trait parameter is bound. */
+// local
 function xaTrmpChkProjArgs(ps, tys, env, tps, ctx, mdisp, i) {
   if (((pairp(ps) === null) || (pairp(tys) === null))) {
     return true;
@@ -1988,6 +2057,7 @@ function xaTrmpChkProjArgs(ps, tys, env, tps, ctx, mdisp, i) {
 }
 
 /** Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed. */
+// local
 function xaTrmpInstPtys(ps, env, tps, ctx, acc) {
   if ((pairp(ps) === null)) {
     return reverse(acc);
@@ -2048,6 +2118,7 @@ function xaTrmpRwMethod(hn, args, tys, tps, ctx, st) {
  * to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
  * an open type erased to `any`), or is rejected at compile time.
  */
+// local
 function xaTrmpRwOpenLive(hn, args, tlow, tdisp, trec, tuple_2, rty, tps, ctx, st, mdisp) {
   const pm = xaTrmpMatchPimpl(tuple_2, xaTrmpPpOf(tlow, ctx));
   const env = (
@@ -2067,6 +2138,7 @@ function xaTrmpRwOpenLive(hn, args, tlow, tdisp, trec, tuple_2, rty, tps, ctx, s
  * variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
  * its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
  */
+// local
 function xaTrmpEraseEnv(pats, ivars, tys, env, tps) {
   if (al_truthy(xaTrmpOpenCP(pats, tys, tps))) {
     return sym("fail");
@@ -2076,6 +2148,7 @@ function xaTrmpEraseEnv(pats, ivars, tys, env, tps) {
 }
 
 /** Tests whether some concrete pattern position of a match meets an open type. */
+// local
 function xaTrmpOpenCP(pats, tys, tps) {
   if (((pats === null) || (pairp(tys) === null))) {
     return null;
@@ -2087,6 +2160,7 @@ function xaTrmpOpenCP(pats, tys, tps) {
 }
 
 /** Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints. */
+// local
 function xaTrmpEraseLoop(ivars, env, tps) {
   if ((ivars === null)) {
     return env;
@@ -2104,6 +2178,7 @@ function xaTrmpEraseLoop(ivars, env, tps) {
 }
 
 /** Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols). */
+// local
 function xaTrmpPatsInst(pats, env, acc) {
   if ((pats === null)) {
     return reverse(acc);
@@ -2145,6 +2220,7 @@ function xaTrmpStubCall(mrec, ptys, rty, args) {
  * Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
  * parameterized impl (element constraints and supertrait obligations checked per instance).
  */
+// local
 function xaTrmpRwConc(hn, args, tlow, tdisp, trec, tuple_2, rty, ctx, st) {
   const ident = xaTrmpTupleIdent(tuple_2);
   const im = ((ident === null) ? null : xaAvlGet(("im:" + xaTrK3(tlow, ident, hn)), ctx));
@@ -2208,6 +2284,7 @@ function xaTrmpHasImplP(tlow, tys, ctx, d) {
 }
 
 /** Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at. */
+// local
 function xaTrmpChkConcSupers(sm, tuple_2, tdisp, ctx) {
   if ((sm === null)) {
     return true;
@@ -2248,6 +2325,7 @@ function xaTrmpEqConP(c) {
  * variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
  * equality constraints as `(projection . type)`.
  */
+// local
 function xaTrmpWhereCons(cs, fname, alltp, ctx, un, mu, eqs) {
   if ((pairp(cs) === null)) {
     return [reverse(un), reverse(mu), reverse(eqs)];
@@ -2302,6 +2380,7 @@ function xaTrmpWhereCons(cs, fname, alltp, ctx, un, mu, eqs) {
 }
 
 /** Header type variables a constraint list mentions (anywhere in its arguments). */
+// local
 function xaTrmpConsVars(cs, alltp, acc) {
   if ((cs === null)) {
     return acc;
@@ -2311,6 +2390,7 @@ function xaTrmpConsVars(cs, alltp, acc) {
 }
 
 /** Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates). */
+// local
 function xaTrmpVarsIn(stk, alltp, acc) {
   if ((stk === null)) {
     return acc;
@@ -2329,6 +2409,7 @@ function xaTrmpVarsIn(stk, alltp, acc) {
  * mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
  * specialization is keyed by.
  */
+// local
 function xaTrmpMergeCps(alltp, cps0, un, mvars, acc) {
   if ((alltp === null)) {
     return reverse(acc);
@@ -2345,6 +2426,7 @@ function xaTrmpMergeCps(alltp, cps0, un, mvars, acc) {
 }
 
 /** Trait names the unary `:where` constraints give one variable. */
+// local
 function xaTrmpUnTraits(v, un, acc) {
   if ((un === null)) {
     return reverse(acc);
@@ -2374,6 +2456,7 @@ function xaTrmpChkHdrDetermined(alltp, ptys, ret, fname, ctx) {
  * Projection entailment of a signature: every projection over header variables needs a constraint (with its
  * supertrait closure) of the trait owning the associated type at the same arguments.
  */
+// local
 function xaTrmpChkProjEntail(stk, cl, alltp, ctx) {
   if ((stk === null)) {
     return true;
@@ -2393,6 +2476,7 @@ function xaTrmpChkProjEntail(stk, cl, alltp, ctx) {
 }
 
 /** Rejects a projection in a signature outside a trait-constrained scope (a plain definition). */
+// local
 function xaTrmpChkNoProj(ptys, ret, fname, ctx) {
   const p = xaTrmpFirstProj([ptys, ret], ctx);
   if ((p === null)) {
@@ -2403,6 +2487,7 @@ function xaTrmpChkNoProj(ptys, ret, fname, ctx) {
 }
 
 /** First projection inside a list of type expressions, or nil. */
+// local
 function xaTrmpFirstProj(stk, ctx) {
   if ((stk === null)) {
     return null;
@@ -2430,6 +2515,7 @@ function xaTrmpGenericCons(hdr, fname, alltp, cps0, ps, ret, ctx) {
 }
 
 /** Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types. */
+// local
 function xaTrmpGenericCons1(hdr, fname, alltp, cps0, ps, ret, ctx) {
   const wc = xaTrmpWhereCons((pairp(hdr) ? xaTrmpSplitWhere(tail(hdr)) : null), fname, alltp, ctx, null, null, null);
   const mu = nth(1n, wc);
@@ -2449,6 +2535,7 @@ function xaTrmpGenericCons1(hdr, fname, alltp, cps0, ps, ret, ctx) {
 }
 
 /** Both sides of every equality constraint, as one list of types. */
+// local
 function xaTrmpEqTypes(eqs, acc) {
   if ((eqs === null)) {
     return acc;
@@ -2479,6 +2566,7 @@ function xaTrmpValuesWant(bnds) {
 }
 
 /** Marks each element of a type list `"nil"` when absent, for the all-typed test. */
+// local
 function xaTrmpNilMarks(ts, acc) {
   if ((ts === null)) {
     return acc;
@@ -2488,6 +2576,7 @@ function xaTrmpNilMarks(ts, acc) {
 }
 
 /** Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`. */
+// local
 function xaTrmpRwKeep(xs, env, tps, ctx, st, acc, tacc) {
   if ((pairp(xs) === null)) {
     return [reverse(acc), reverse(tacc), st];
@@ -2501,6 +2590,7 @@ function xaTrmpRwKeep(xs, env, tps, ctx, st, acc, tacc) {
  * Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
  * equality constraints), failing at the first contradiction.
  */
+// local
 function xaTrmpMatchGargs(ps, tys, tpset, env, fname, i, ctx) {
   if (((pairp(ps) === null) || (pairp(tys) === null))) {
     return env;
@@ -2520,12 +2610,14 @@ function xaTrmpMatchGargs(ps, tys, tpset, env, fname, i, ctx) {
  * inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
  * constraint must hold after projection normalization.
  */
+// local
 function xaTrmpChkGcons(mu, eqs, benv, tps, ctx, fname) {
   const _m = xaTrmpChkGconsMu(mu, benv, tps, ctx);
   return xaTrmpChkGconsEq(eqs, benv, tps, ctx, fname);
 }
 
 /** Multi-parameter constraint loop of `xa-trmp-chk-gcons`. */
+// local
 function xaTrmpChkGconsMu(mu, benv, tps, ctx) {
   if ((mu === null)) {
     return true;
@@ -2539,6 +2631,7 @@ function xaTrmpChkGconsMu(mu, benv, tps, ctx) {
 }
 
 /** Instantiates each type of a list at `benv` and fixes its projections. */
+// local
 function xaTrmpFixList(tys, benv, tps, ctx, acc) {
   if ((pairp(tys) === null)) {
     return reverse(acc);
@@ -2548,6 +2641,7 @@ function xaTrmpFixList(tys, benv, tps, ctx, acc) {
 }
 
 /** Equality constraint loop of `xa-trmp-chk-gcons`. */
+// local
 function xaTrmpChkGconsEq(eqs, benv, tps, ctx, fname) {
   if ((eqs === null)) {
     return true;
@@ -2564,6 +2658,7 @@ function xaTrmpChkGconsEq(eqs, benv, tps, ctx, fname) {
 }
 
 /** True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`. */
+// local
 function xaTrmpSkolemsBoundP(stk, tps) {
   if ((stk === null)) {
     return true;
@@ -2674,6 +2769,7 @@ function xaTrmpRwGeneric(hn, args, tys, tps, ctx, st) {
  * Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
  * fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
  */
+// local
 function xaTrmpRetOnlySet(alltp, ptys, ctx, acc) {
   if ((alltp === null)) {
     return acc;
@@ -2688,6 +2784,7 @@ function xaTrmpRetOnlySet(alltp, ptys, ctx, acc) {
  * Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
  * and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
  */
+// local
 function xaTrmpScopeCons(fnlow, g, ctx) {
   const dc = xaAvlGet(("dc:" + fnlow), ctx);
   return xaTrmpCloseCons(xaAppendFast(
@@ -2697,6 +2794,7 @@ function xaTrmpScopeCons(fnlow, g, ctx) {
 }
 
 /** Puts one entry into a mode map only when its value is non-nil. */
+// local
 function xaTrmpPutSome(k, v, tps) {
   if ((v === null)) {
     return tps;
@@ -2715,6 +2813,7 @@ function xaTrmpDefTps(fnlow, tps, ctx) {
 }
 
 /** Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads. */
+// local
 function xaTrmpEqKeys(eqs, tps, ctx, acc) {
   if ((eqs === null)) {
     return reverse(acc);
@@ -2757,6 +2856,7 @@ function xaTrmpChkTps(fnlow, g, tps0, ctx) {
  * check copy declares a synthetic parameter for a projection a called method returns without the template ever
  * writing it.
  */
+// local
 function xaTrmpConsProjs(cs, ctx, acc) {
   if ((pairp(cs) === null)) {
     return acc;
@@ -2767,6 +2867,7 @@ function xaTrmpConsProjs(cs, ctx, acc) {
 }
 
 /** `(assoc . args)` for each associated type declaration of a list. */
+// local
 function xaTrmpAssocApps(as, args, acc) {
   if ((pairp(as) === null)) {
     return acc;
@@ -2776,6 +2877,7 @@ function xaTrmpAssocApps(as, args, acc) {
 }
 
 /** Right-hand sides of equality constraints `((projection . T) ...)`. */
+// local
 function xaTrmpEqRhs(eqs, acc) {
   if ((pairp(eqs) === null)) {
     return acc;
@@ -2785,6 +2887,7 @@ function xaTrmpEqRhs(eqs, acc) {
 }
 
 /** Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`). */
+// local
 function xaTrmpNormList(tys, tps, ctx, acc) {
   if ((tys === null)) {
     return reverse(acc);
@@ -2807,6 +2910,7 @@ function xaTrmpNormProt(ty, tps, ctx) {
 }
 
 /** Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler). */
+// local
 function xaTrmpTvPfx() {
   return "__xat_tv_";
 }
@@ -2815,6 +2919,7 @@ function xaTrmpTvPfx() {
  * Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
  * declared type and is kept.
  */
+// local
 function xaTrmpTvHide(ty, tps) {
   if ((ty === null)) {
     return ty;
@@ -2837,11 +2942,13 @@ function xaTrmpTvHide(ty, tps) {
 }
 
 /** Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion. */
+// local
 function xaTrmpTvHide1(ty, tps) {
   return xaTrmpTvHide(ty, tps);
 }
 
 /** Restores every placeholder of `xa-trmp-tv-hide` to its type parameter. */
+// local
 function xaTrmpTvUnhide(ty) {
   if ((ty === null)) {
     return ty;
@@ -2861,6 +2968,7 @@ function xaTrmpTvUnhide(ty) {
 }
 
 /** Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion. */
+// local
 function xaTrmpTvUnhide1(ty) {
   return xaTrmpTvUnhide(ty);
 }
@@ -2900,6 +3008,7 @@ function xaTrmpSpecTps(fnlow, g, tyenv, tps0, ctx) {
 }
 
 /** Instantiates the arguments of each constraint of a list at a substitution. */
+// local
 function xaTrmpSubstCons(cs, env, acc) {
   if ((cs === null)) {
     return reverse(acc);
@@ -2909,6 +3018,7 @@ function xaTrmpSubstCons(cs, env, acc) {
 }
 
 /** Substitutes every type of a list. */
+// local
 function xaTrmpSubstAll(tys, env, acc) {
   if ((pairp(tys) === null)) {
     return reverse(acc);
@@ -2935,6 +3045,7 @@ function xaTrmpMeta2Trait(tlow, trec) {
 }
 
 /** Method tuples of a meta2 trait record (the contract slot always present). */
+// local
 function xaTrmpMeta2Methods(recs, acc) {
   if ((recs === null)) {
     return reverse(acc);
@@ -2945,6 +3056,7 @@ function xaTrmpMeta2Methods(recs, acc) {
 }
 
 /** Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record. */
+// local
 function xaTrmpMeta2Assocs(as, acc) {
   if ((as === null)) {
     return reverse(acc);
@@ -2954,6 +3066,7 @@ function xaTrmpMeta2Assocs(as, acc) {
 }
 
 /** Names of the methods of a trait that carry a default body. */
+// local
 function xaTrmpDefaulted(recs, acc) {
   if ((recs === null)) {
     return reverse(acc);
@@ -3037,6 +3150,7 @@ function xaTrmpMeta2Impl(f, ctx) {
  * A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
  * helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
  */
+// local
 function xaTrmpIfaceInhMethods(ms, tlow, comp, pimpl, ctx) {
   const r = (al_truthy(pimpl) ? null : xaTrmpTrec(tlow, ctx));
   if ((r === null)) {
@@ -3157,6 +3271,7 @@ function xaTrmpInhStubs(f, h, tf) {
 }
 
 /** Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name. */
+// local
 function xaTrmpBindEnv(bs, env) {
   if ((bs === null)) {
     return env;
@@ -3170,6 +3285,7 @@ function xaTrmpBindEnv(bs, env) {
 }
 
 /** One `def` per default member of a trait body the impl does not define. */
+// local
 function xaTrmpInhStubLoop(ms, have, tlow, comp, env, sg, acc) {
   if ((pairp(ms) === null)) {
     return reverse(acc);
@@ -3230,6 +3346,7 @@ function xaTrmpIfacePats(tys, ivs, acc) {
 }
 
 /** Mangled component of published patterns, the parameterized-impl naming contract. */
+// local
 function xaTrmpIfacePcomp(pats, acc) {
   if ((pats === null)) {
     return acc;
@@ -3336,6 +3453,7 @@ function xaTrmpSeedTrait2(f, ctx) {
 }
 
 /** Method records of a seeded meta2 trait. */
+// local
 function xaTrmpSeedMethods2(ms, tps, acc) {
   if ((ms === null)) {
     return reverse(acc);
@@ -3360,6 +3478,7 @@ function xaTrmpSeedMethods2(ms, tps, acc) {
 }
 
 /** Associated type declarations of a seeded meta2 trait. */
+// local
 function xaTrmpSeedAssocs(as, acc) {
   if ((as === null)) {
     return reverse(acc);
@@ -3369,6 +3488,7 @@ function xaTrmpSeedAssocs(as, acc) {
 }
 
 /** Internal pattern of one published pattern. */
+// local
 function xaTrmpUnpubPat(p) {
   if (stringp(p)) {
     return [sym("c"), stringToSymbol(p)];
@@ -3380,6 +3500,7 @@ function xaTrmpUnpubPat(p) {
 }
 
 /** Internal patterns of a published pattern list. */
+// local
 function xaTrmpUnpubPats(ps, acc) {
   if ((ps === null)) {
     return reverse(acc);
@@ -3389,6 +3510,7 @@ function xaTrmpUnpubPats(ps, acc) {
 }
 
 /** Target type expression one published pattern stands for (display and component computation). */
+// local
 function xaTrmpPatType(p) {
   if (stringp(p)) {
     return stringToSymbol(p);
@@ -3400,6 +3522,7 @@ function xaTrmpPatType(p) {
 }
 
 /** Display tuple of published patterns. */
+// local
 function xaTrmpPatTypes(ps, acc) {
   if ((ps === null)) {
     return reverse(acc);
@@ -3458,6 +3581,7 @@ function xaTrmpSuperSpecNames(sp, acc) {
 }
 
 /** Names of each applied header of a supertrait list. */
+// local
 function xaTrmpSuperSpecList(es, acc) {
   if ((pairp(es) === null)) {
     return acc;
@@ -3481,6 +3605,7 @@ function xaTrmpSeedNoteOld(f, trec, ctx) {
 }
 
 /** `((var trait-disp ...) ...)` declarations of a seeded parameterized impl. */
+// local
 function xaTrmpSeedIvars(es, acc) {
   if ((es === null)) {
     return reverse(acc);
@@ -3490,6 +3615,7 @@ function xaTrmpSeedIvars(es, acc) {
 }
 
 /** `((assoc . type) ...)` bindings of a seeded impl. */
+// local
 function xaTrmpSeedBinds(es, acc) {
   if ((es === null)) {
     return reverse(acc);
@@ -3502,6 +3628,7 @@ function xaTrmpSeedBinds(es, acc) {
  * Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
  * (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
  */
+// local
 function xaTrmpChkNotSeeded(rec, tdisp, tlow, ctx) {
   if ((nth(4n, rec) === null)) {
     const why = xaTrxuPimplRefusal(tlow, xaTrmpPatternsComp(nth(0n, rec), null), ctx);
@@ -3519,6 +3646,7 @@ function xaTrmpChkNotSeeded(rec, tdisp, tlow, ctx) {
  * Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
  * published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
  */
+// local
 function xaTrmpChkSeededDefaults(dl, seen, tdisp, tlow, ctx) {
   if ((pairp(dl) === null)) {
     return true;

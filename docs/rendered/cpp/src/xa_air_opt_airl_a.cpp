@@ -1745,10 +1745,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto orig = al_vec_ref(insts, i);
     const auto ins = al_if((al_len(subst) == int64_t{0}), [&]() { return orig; }, [&]() { return xa_air_opt_subst_inst(orig, subst); });
     const auto sub_chg = (!(al_eq(ins, orig)));
-    const auto dsts = xa_air_inst_dsts(ins);
-    const auto iop = xa_air_inst_op(ins);
-    const auto iargs = xa_air_inst_args(ins);
-    const auto d0 = al_if(al_is_pair(dsts), [&]() { return xa_air_v_dst_name(al_head(dsts)); }, [&]() { return nullptr; });
+    const auto iv = al_is_vec(ins);
+    const auto dsts = al_if(al_truthy(iv), [&]() { return al_at_c<1>(ins); }, [&]() { return al_nth(int64_t{1}, ins); });
+    const auto iop = al_if(al_truthy(iv), [&]() { return al_at_c<2>(ins); }, [&]() { return al_nth(int64_t{2}, ins); });
+    const auto iargs = al_if(al_truthy(iv), [&]() { return al_at_c<3>(ins); }, [&]() { return al_nth(int64_t{3}, ins); });
+    const auto d0 = al_if(al_is_pair(dsts), [&]() { return al_head(al_head(dsts)); }, [&]() { return nullptr; });
     const auto fit61_m = al_nth(int64_t{0}, ext);
     const auto alloc_m = al_nth(int64_t{1}, ext);
     const auto fstore_m = al_nth(int64_t{2}, ext);
@@ -1771,9 +1772,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         chg,
         iop,
         iargs,
-        xa_air_inst_facts(ins),
-        xa_air_inst_src(ins),
-        xa_air_inst_attrs(ins),
+        al_if(al_truthy(iv), [&]() { return al_at_c<4>(ins); }, [&]() { return al_nth(int64_t{4}, ins); }),
+        al_if(al_truthy(iv), [&]() { return al_at_c<5>(ins); }, [&]() { return al_nth(int64_t{5}, ins); }),
+        al_if(al_truthy(iv), [&]() { return al_at_c<6>(ins); }, [&]() { return al_nth(int64_t{6}, ins); }),
         ins,
         sub_chg,
         fit61_m,

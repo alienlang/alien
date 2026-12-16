@@ -11,7 +11,7 @@ private func xaChkI32Lbl(_ n: Int64, _ lbl: Any?) -> Any? {
 }
 
 /// Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
-func xaMemTailLen(_ base: Int64, _ disp: Int64) -> Int64 {
+private func xaMemTailLen(_ base: Int64, _ disp: Int64) -> Int64 {
     let bl = base & 7
     let sib = (bl == 4 ? 1 : 0)
     if (disp == 0 && !(bl == 5)) {
@@ -34,7 +34,7 @@ func xaIdxDisp(_ ins: [Any]) -> Int64 {
 }
 
 /// Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
-func xaIdxDispTailLen(_ base: Int64, _ disp: Int64) -> Int64 {
+private func xaIdxDispTailLen(_ base: Int64, _ disp: Int64) -> Int64 {
     let bl = base & 7
     if (disp == 0 && !(bl == 5)) {
         return 2
@@ -66,7 +66,7 @@ func xaAlign64Pad(_ n: Int64) -> Int64 {
 }
 
 /// Padding of an `align32` (191) or `align64` (267): explicit byte count `(op n)` from a relaxer, else pad of pos.
-func xaAlignOpPad(_ ins: Any?, _ pos: Int64, _ mask: Int64) -> Int64 {
+private func xaAlignOpPad(_ ins: Any?, _ pos: Int64, _ mask: Int64) -> Int64 {
     if pairp(ins.1) {
         return nth(1, ins)
     } else {
@@ -317,7 +317,7 @@ func xaMovriSize(_ dst: Any?, _ imm: Any?) -> Any? {
 }
 
 /// Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32.
-func xaTestriSize(_ dst: Any?, _ imm: Any?) -> Any? {
+private func xaTestriSize(_ dst: Any?, _ imm: Any?) -> Any? {
     if (imm >= 0 && imm <= 127) {
         return xaTestri8Size(dst)
     } else {
@@ -326,7 +326,7 @@ func xaTestriSize(_ dst: Any?, _ imm: Any?) -> Any? {
 }
 
 /// Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
-func xaTestri8Size(_ dst: Any?) -> Any? {
+private func xaTestri8Size(_ dst: Any?) -> Any? {
     if dst == 0 {
         return 2
     } else if dst <= 3 {
@@ -337,7 +337,7 @@ func xaTestri8Size(_ dst: Any?) -> Any? {
 }
 
 /// Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
-func xaImm8Or32Size(_ imm: Any?) -> Any? {
+private func xaImm8Or32Size(_ imm: Any?) -> Any? {
     if xaI8Fits(imm) != nil {
         return 4
     } else {
@@ -357,7 +357,7 @@ func xaAluriSize(_ dst: Any?, _ imm: Any?) -> Any? {
 }
 
 /// x86 has an implicit-one immediate shift encoding that omits the count byte.
-func xaShiftriSize(_ cnt: Any?) -> Any? {
+private func xaShiftriSize(_ cnt: Any?) -> Any? {
     if cnt == 1 {
         return 3
     } else {
@@ -366,7 +366,7 @@ func xaShiftriSize(_ cnt: Any?) -> Any? {
 }
 
 /// Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
-func xaAluRrOpcode(_ op: Any?) -> Any? {
+private func xaAluRrOpcode(_ op: Any?) -> Any? {
     switch op {
     case 23:
         return 1
@@ -392,7 +392,7 @@ func xaAluRrOpcode(_ op: Any?) -> Any? {
 }
 
 /// Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
-func xaAluRiExt(_ op: Any?) -> Any? {
+private func xaAluRiExt(_ op: Any?) -> Any? {
     switch op {
     case 11:
         return 0
@@ -410,7 +410,7 @@ func xaAluRiExt(_ op: Any?) -> Any? {
 }
 
 /// Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
-func xaUnaryExt(_ op: Any?) -> Any? {
+private func xaUnaryExt(_ op: Any?) -> Any? {
     switch op {
     case 62:
         return 2
@@ -428,7 +428,7 @@ func xaUnaryExt(_ op: Any?) -> Any? {
 }
 
 /// Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
-func xaShiftExt(_ op: Any?) -> Any? {
+private func xaShiftExt(_ op: Any?) -> Any? {
     switch op {
     case 34:
         return 4
@@ -440,7 +440,7 @@ func xaShiftExt(_ op: Any?) -> Any? {
 }
 
 /// Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
-func xaAlistGetVal(_ k: Any?, _ xs: Any?) -> Any? {
+private func xaAlistGetVal(_ k: Any?, _ xs: Any?) -> Any? {
     if xs == nil {
         return nil
     } else {
@@ -493,12 +493,12 @@ func xaPushAsciiRaw(_ s: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
-func xaEncRrWord(_ opc: Int64, _ dst: Int64, _ src: Int64) -> Int64 {
+private func xaEncRrWord(_ opc: Int64, _ dst: Int64, _ src: Int64) -> Int64 {
     return 216172782126366792 | (((src >= 8 ? 4 : 0)) | (((dst >= 8 ? 1 : 0)) | ((opc << 8) | (((src & 7) << 19) | ((dst & 7) << 16)))))
 }
 
 /// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
-func xaEncMovrrRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovrrRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     return (xaEncRrWord(137, dst, src), acc)
 }
 
@@ -1115,7 +1115,7 @@ private func xaEncInstRawHigh(_ ins: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: A
 
 /// Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 /// Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
-func xaEncFenceRaw(_ k: Any?, _ acc: Any?) -> Any? {
+private func xaEncFenceRaw(_ k: Any?, _ acc: Any?) -> Any? {
     if k == 0 {
         return (xaPk3(15, 174, 232), acc)
     } else if k == 1 {
@@ -1413,12 +1413,12 @@ func xaGasAvx2Int(_ op: Any?, _ ins: Any?) -> Any? {
 }
 
 /// Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
-func xaEncGsbaseRaw(_ ext: Any?, _ r: Any?, _ acc: Any?) -> Any? {
+private func xaEncGsbaseRaw(_ ext: Any?, _ r: Any?, _ acc: Any?) -> Any? {
     return (xaPk5(243, xaRexB(xaRegHi(r)), 15, 174, xaModrm(3, ext, xaRegLo(r))), acc)
 }
 
 /// Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
-func xaEncJmpsRawTo(_ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
+private func xaEncJmpsRawTo(_ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
     let dst = xaLookupLabel(lbl, lbls)
     let nxt = vaddr + 2
     let rel = dst - nxt
@@ -1430,7 +1430,7 @@ func xaEncJmpsRawTo(_ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> An
 }
 
 /// Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
-func xaEncJccsRaw(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
+private func xaEncJccsRaw(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
     let ccnum = xaCcCode(cc)
     let dst = xaLookupLabel(lbl, lbls)
     let nxt = vaddr + 2
@@ -1444,7 +1444,7 @@ func xaEncJccsRaw(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: A
 }
 
 /// Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
-func xaEncRel5Dst(_ opc: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
+private func xaEncRel5Dst(_ opc: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
     let nxt = vaddr + 5
     let rel = xaChkI32Lbl(dst - nxt, lbl)
     return (360287970189639680 | (opc | ((rel & 4294967295) << 8)), acc)
@@ -1456,7 +1456,7 @@ func xaEncRel5Raw(_ opc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: 
 }
 
 /// Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address.
-func xaEncJccDst(_ cc: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
+private func xaEncJccDst(_ cc: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
     let ccnum = xaCcCode(cc)
     let nxt = vaddr + 6
     let rel = xaChkI32Lbl(dst - nxt, lbl)
@@ -1469,7 +1469,7 @@ func xaEncJccRaw(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: An
 }
 
 /// Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
-func xaEncMovrr32Raw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovrr32Raw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let r = xaRegHi(src)
     let b = xaRegHi(dst)
     let mrm = xaModrm(3, xaRegLo(src), xaRegLo(dst))
@@ -1481,7 +1481,7 @@ func xaEncMovrr32Raw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Emit a 32-bit XOR with only the REX bits needed to address extended registers.
-func xaEncXorrr32Raw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncXorrr32Raw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let r = xaRegHi(src)
     let b = xaRegHi(dst)
     let mrm = xaModrm(3, xaRegLo(src), xaRegLo(dst))
@@ -1503,7 +1503,7 @@ func xaChkReg16(_ r: Any?, _ what: Any?) -> Any? {
 
 /// 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
 /// Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
-func xaEncRor32Raw(_ dst: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
+private func xaEncRor32Raw(_ dst: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(dst, "ror-ri32")
     let mrm = xaModrm(3, 1, xaRegLo(d))
     let c = xaChkShift(cnt)
@@ -1526,7 +1526,7 @@ func xaEncRor64Raw(_ dst: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
-func xaEncBswap32Raw(_ dst: Any?, _ acc: Any?) -> Any? {
+private func xaEncBswap32Raw(_ dst: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(dst, "bswap32")
     if xaRegHi(d) == 1 {
         return (xaPk3(65, 15, 200 + xaRegLo(d)), acc)
@@ -1536,13 +1536,13 @@ func xaEncBswap32Raw(_ dst: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
-func xaEncBswap64Raw(_ dst: Any?, _ acc: Any?) -> Any? {
+private func xaEncBswap64Raw(_ dst: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(dst, "bswap64")
     return (xaPk3(72 + xaRegHi(d), 15, 200 + xaRegLo(d)), acc)
 }
 
 /// mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
-func xaEncMemop32Raw(_ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMemop32Raw(_ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let rr = xaChkReg16(r, "mov r32,[m]")
     let bb = xaChkReg16(base, "mov r32,[m]")
     if (xaRegHi(rr) == 0 && xaRegHi(bb) == 0) {
@@ -1553,7 +1553,7 @@ func xaEncMemop32Raw(_ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: 
 }
 
 /// Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi.
-func xaEncMemop32Nr(_ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMemop32Nr(_ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let rl = xaRegLo(r)
     let bl = xaRegLo(base)
     let hassib = bl == 4
@@ -1580,7 +1580,7 @@ func xaEncMemop32Nr(_ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: A
 }
 
 /// Validate that a 32-bit rotate immediate lies in 0..31 before encoding.
-func xaChkShift(_ n: Any?) -> Any? {
+private func xaChkShift(_ n: Any?) -> Any? {
     if (n >= 0 && n <= 31) {
         return n
     } else {
@@ -1589,14 +1589,14 @@ func xaChkShift(_ n: Any?) -> Any? {
 }
 
 /// Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
-func xaEncShiftclRaw(_ ext: Any?, _ dst: Any?, _ acc: Any?) -> Any? {
+private func xaEncShiftclRaw(_ ext: Any?, _ dst: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, 0, 0, xaRegHi(dst))
     let mrm = xaModrm(3, ext, xaRegLo(dst))
     return (xaPk3(rex, 211, mrm), acc)
 }
 
 /// Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
-func xaEncPushpopRaw(_ baseop: Any?, _ r: Any?, _ acc: Any?) -> Any? {
+private func xaEncPushpopRaw(_ baseop: Any?, _ r: Any?, _ acc: Any?) -> Any? {
     let opb = baseop + xaRegLo(r)
     if xaRegHi(r) == 1 {
         return (xaPk2(65, opb), acc)
@@ -1615,7 +1615,7 @@ func xaEncPushiRaw(_ imm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
-func xaEncRegffRaw(_ ext: Any?, _ r: Any?, _ acc: Any?) -> Any? {
+private func xaEncRegffRaw(_ ext: Any?, _ r: Any?, _ acc: Any?) -> Any? {
     let mrm = xaModrm(3, ext, xaRegLo(r))
     if xaRegHi(r) == 1 {
         return (xaPk3(65, 255, mrm), acc)
@@ -1625,7 +1625,7 @@ func xaEncRegffRaw(_ ext: Any?, _ r: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
-func xaEncCmovccRaw(_ cc: Any?, _ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncCmovccRaw(_ cc: Any?, _ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
     let opc2 = 64 + xaCcCode(cc)
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src))
@@ -1644,7 +1644,7 @@ func xaEncImulrriRaw(_ dst: Any?, _ src: Any?, _ imm: Any?, _ acc: Any?) -> Any?
 }
 
 /// Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts.
-func xaEncBsfRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncBsfRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src))
     return (xaPk4(rex, 15, 188, mrm), acc)
@@ -1652,21 +1652,21 @@ func xaEncBsfRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
 
 /// Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
 /// so the backend only selects it for an `l.ctz` operand proven nonzero.
-func xaEncTzcntRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncTzcntRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src))
     return (xaPk5(243, rex, 15, 188, mrm), acc)
 }
 
 /// Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
-func xaEncBsrRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncBsrRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src))
     return (xaPk4(rex, 15, 189, mrm), acc)
 }
 
 /// Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd).
-func xaEncPfxRexwXrRaw(_ pfx: Any?, _ opc2: Any?, _ xmm: Any?, _ gpr: Any?, _ acc: Any?) -> Any? {
+private func xaEncPfxRexwXrRaw(_ pfx: Any?, _ opc2: Any?, _ xmm: Any?, _ gpr: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(xmm), 0, xaRegHi(gpr))
     let mrm = xaModrm(3, xaRegLo(xmm), xaRegLo(gpr))
     return (xaPk5(pfx, rex, 15, opc2, mrm), acc)
@@ -1685,12 +1685,12 @@ func xaEncPfxXmemRaw(_ pfx: Any?, _ opc2: Any?, _ xmm: Any?, _ base: Any?, _ dis
 }
 
 /// Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
-func xaEncMovdquxmRaw(_ xmm: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovdquxmRaw(_ xmm: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     return xaEncPfxXmemRaw(243, 111, xmm, base, disp, acc)
 }
 
 /// Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
-func xaEncXxRaw(_ pfx: Any?, _ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
+private func xaEncXxRaw(_ pfx: Any?, _ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(xdst, "xx")
     let s = xaChkReg16(xsrc, "xx")
     let dhi = xaRegHi(d)
@@ -1704,7 +1704,7 @@ func xaEncXxRaw(_ pfx: Any?, _ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: An
 }
 
 /// Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
-func xaChkU8(_ n: Any?, _ what: Any?) -> Any? {
+private func xaChkU8(_ n: Any?, _ what: Any?) -> Any? {
     if (numberp(n) && !f64p(n) && n >= 0 && n <= 255) {
         return n
     } else {
@@ -1713,7 +1713,7 @@ func xaChkU8(_ n: Any?, _ what: Any?) -> Any? {
 }
 
 /// Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
-func xaEncXxiRaw(_ pfx: Any?, _ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
+private func xaEncXxiRaw(_ pfx: Any?, _ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(xdst, "xxi")
     let s = xaChkReg16(xsrc, "xxi")
     let ib = xaChkU8(imm8, "xxi")
@@ -1728,7 +1728,7 @@ func xaEncXxiRaw(_ pfx: Any?, _ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: 
 }
 
 /// Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
-func xaEncPfx0f38XxRaw(_ pfx: Any?, _ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
+private func xaEncPfx0f38XxRaw(_ pfx: Any?, _ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(xdst, "pfx-0f38")
     let s = xaChkReg16(xsrc, "pfx-0f38")
     let dhi = xaRegHi(d)
@@ -1742,7 +1742,7 @@ func xaEncPfx0f38XxRaw(_ pfx: Any?, _ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ 
 }
 
 /// Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
-func xaEncPfx0f3aXxiRaw(_ pfx: Any?, _ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
+private func xaEncPfx0f3aXxiRaw(_ pfx: Any?, _ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(xdst, "pfx-0f3a")
     let s = xaChkReg16(xsrc, "pfx-0f3a")
     let ib = xaChkU8(imm8, "pfx-0f3a")
@@ -1757,7 +1757,7 @@ func xaEncPfx0f3aXxiRaw(_ pfx: Any?, _ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _
 }
 
 /// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
-func xaEnc0f38XxRaw(_ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
+private func xaEnc0f38XxRaw(_ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(xdst, "0f38-xx")
     let s = xaChkReg16(xsrc, "0f38-xx")
     let dhi = xaRegHi(d)
@@ -1771,7 +1771,7 @@ func xaEnc0f38XxRaw(_ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> An
 }
 
 /// Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
-func xaEnc0f3aXxiRaw(_ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
+private func xaEnc0f3aXxiRaw(_ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(xdst, "0f3a-xxi")
     let s = xaChkReg16(xsrc, "0f3a-xxi")
     let ib = xaChkU8(imm8, "0f3a-xxi")
@@ -1786,7 +1786,7 @@ func xaEnc0f3aXxiRaw(_ opc3: Any?, _ xdst: Any?, _ xsrc: Any?, _ imm8: Any?, _ a
 }
 
 /// Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
-func xaEnc0fXxRaw(_ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
+private func xaEnc0fXxRaw(_ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(xdst, "0f-xx")
     let s = xaChkReg16(xsrc, "0f-xx")
     let dhi = xaRegHi(d)
@@ -1800,7 +1800,7 @@ func xaEnc0fXxRaw(_ opc2: Any?, _ xdst: Any?, _ xsrc: Any?, _ acc: Any?) -> Any?
 }
 
 /// Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
-func xaEncPmovmskbRaw(_ gpr: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
+private func xaEncPmovmskbRaw(_ gpr: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
     let ghi = xaRegHi(gpr)
     let xhi = xaRegHi(xsrc)
     let mrm = xaModrm(3, xaRegLo(gpr), xaRegLo(xsrc))
@@ -1812,29 +1812,29 @@ func xaEncPmovmskbRaw(_ gpr: Any?, _ xsrc: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM).
-func xaEncCvttsd2siRaw(_ gpr: Any?, _ xmm: Any?, _ acc: Any?) -> Any? {
+private func xaEncCvttsd2siRaw(_ gpr: Any?, _ xmm: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(gpr), 0, xaRegHi(xmm))
     let mrm = xaModrm(3, xaRegLo(gpr), xaRegLo(xmm))
     return (xaPk5(242, rex, 15, 44, mrm), acc)
 }
 
 /// Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
-func xaVexB1(_ r: Any?, _ b: Any?, _ m5: Any?) -> Any? {
+private func xaVexB1(_ r: Any?, _ b: Any?, _ m5: Any?) -> Any? {
     return (((1 - r) << 7) | 64) | (((1 - b) << 5) | m5)
 }
 
 /// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
-func xaVexB2Pp(_ w: Any?, _ vreg: Any?, _ l: Any?, _ pp: Any?) -> Any? {
+private func xaVexB2Pp(_ w: Any?, _ vreg: Any?, _ l: Any?, _ pp: Any?) -> Any? {
     return (w << 7) | (((15 - (vreg & 15)) << 3) | ((l << 2) | pp))
 }
 
 /// Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
-func xaVexB2(_ w: Any?, _ vreg: Any?) -> Any? {
+private func xaVexB2(_ w: Any?, _ vreg: Any?) -> Any? {
     return xaVexB2Pp(w, vreg, 1, 1)
 }
 
 /// Encode a 3-operand VEX register instruction with the selected vector length.
-func xaEncVexRrrPpRaw(_ m5: Any?, _ pp: Any?, _ w: Any?, _ l: Any?, _ opc: Any?, _ dst: Any?, _ src1: Any?, _ src2: Any?, _ acc: Any?) -> Any? {
+private func xaEncVexRrrPpRaw(_ m5: Any?, _ pp: Any?, _ w: Any?, _ l: Any?, _ opc: Any?, _ dst: Any?, _ src1: Any?, _ src2: Any?, _ acc: Any?) -> Any? {
     let b1 = xaVexB1(xaRegHi(dst), xaRegHi(src2), m5)
     let b2 = xaVexB2Pp(w, src1, l, pp)
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src2))
@@ -1842,17 +1842,17 @@ func xaEncVexRrrPpRaw(_ m5: Any?, _ pp: Any?, _ w: Any?, _ l: Any?, _ opc: Any?,
 }
 
 /// Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
-func xaEncVexYyyPpRaw(_ m5: Any?, _ pp: Any?, _ w: Any?, _ opc: Any?, _ ydst: Any?, _ ysrc1: Any?, _ ysrc2: Any?, _ acc: Any?) -> Any? {
+private func xaEncVexYyyPpRaw(_ m5: Any?, _ pp: Any?, _ w: Any?, _ opc: Any?, _ ydst: Any?, _ ysrc1: Any?, _ ysrc2: Any?, _ acc: Any?) -> Any? {
     return xaEncVexRrrPpRaw(m5, pp, w, 1, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 /// Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
-func xaEncVexYyyRaw(_ m5: Any?, _ w: Any?, _ opc: Any?, _ ydst: Any?, _ ysrc1: Any?, _ ysrc2: Any?, _ acc: Any?) -> Any? {
+private func xaEncVexYyyRaw(_ m5: Any?, _ w: Any?, _ opc: Any?, _ ydst: Any?, _ ysrc1: Any?, _ ysrc2: Any?, _ acc: Any?) -> Any? {
     return xaEncVexYyyPpRaw(m5, 1, w, opc, ydst, ysrc1, ysrc2, acc)
 }
 
 /// Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
-func xaEncVexYmemPpRaw(_ m5: Any?, _ pp: Any?, _ opc: Any?, _ yreg: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncVexYmemPpRaw(_ m5: Any?, _ pp: Any?, _ opc: Any?, _ yreg: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let b1 = xaVexB1(xaRegHi(yreg), xaRegHi(base), m5)
     let b2 = xaVexB2Pp(0, 0, 1, pp)
     let a1 = (xaPk4(196, b1, b2, opc), acc)
@@ -1860,12 +1860,12 @@ func xaEncVexYmemPpRaw(_ m5: Any?, _ pp: Any?, _ opc: Any?, _ yreg: Any?, _ base
 }
 
 /// Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1).
-func xaEncVexYmemRaw(_ m5: Any?, _ opc: Any?, _ yreg: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncVexYmemRaw(_ m5: Any?, _ opc: Any?, _ yreg: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     return xaEncVexYmemPpRaw(m5, 1, opc, yreg, base, disp, acc)
 }
 
 /// Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
-func xaEncVexYyPpRaw(_ m5: Any?, _ pp: Any?, _ opc: Any?, _ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncVexYyPpRaw(_ m5: Any?, _ pp: Any?, _ opc: Any?, _ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let b1 = xaVexB1(xaRegHi(dst), xaRegHi(src), m5)
     let b2 = xaVexB2Pp(0, 0, 1, pp)
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src))
@@ -1873,7 +1873,7 @@ func xaEncVexYyPpRaw(_ m5: Any?, _ pp: Any?, _ opc: Any?, _ dst: Any?, _ src: An
 }
 
 /// Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
-func xaEncFpxRaw(_ op: Any?, _ ins: Any?, _ acc: Any?) -> Any? {
+private func xaEncFpxRaw(_ op: Any?, _ ins: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(nth(1, ins), "fpx")
     let s = nth(2, ins)
     let u = nth(3, ins)
@@ -1944,7 +1944,7 @@ func xaEncFpxRaw(_ op: Any?, _ ins: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
-func xaEncVextractf128Raw(_ xdst: Any?, _ ysrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
+private func xaEncVextractf128Raw(_ xdst: Any?, _ ysrc: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
     let b1 = xaVexB1(xaRegHi(ysrc), xaRegHi(xdst), 3)
     let b2 = xaVexB2(0, 0)
     let mrm = xaModrm(3, xaRegLo(ysrc), xaRegLo(xdst))
@@ -1952,13 +1952,13 @@ func xaEncVextractf128Raw(_ xdst: Any?, _ ysrc: Any?, _ imm8: Any?, _ acc: Any?)
 }
 
 /// Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
-func xaEncAlurrRaw(_ ins: Any?, _ op: Any?, _ acc: Any?) -> Any? {
+private func xaEncAlurrRaw(_ ins: Any?, _ op: Any?, _ acc: Any?) -> Any? {
     let operands = ins.1
     return (xaEncRrWord(xaAluRrOpcode(op), operands.0, operands.1.0), acc)
 }
 
 /// Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
-func xaEncRipopDst(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
+private func xaEncRipopDst(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
     let rex = xaRexW1(xaRegHi(r), 0)
     let mrm = xaModrm(0, xaRegLo(r), 5)
     let nxt = vaddr + 7
@@ -1972,7 +1972,7 @@ func xaEncRipopRaw(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: A
 }
 
 /// Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
-func xaEncMovdquXripDst(_ xmm: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovdquXripDst(_ xmm: Any?, _ lbl: Any?, _ dst: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
     let x = xaChkReg16(xmm, "movdqu-xrip")
     let hi = xaRegHi(x)
     let mrm = xaModrm(0, xaRegLo(x), 5)
@@ -2015,7 +2015,7 @@ func xaEncMovriRaw(_ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
-func xaEncMovriU32(_ hi: Any?, _ dlo: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovriU32(_ hi: Any?, _ dlo: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let opb = 184 + dlo
     if hi == 1 {
         return (xaPk2U32(65, opb, imm), acc)
@@ -2025,7 +2025,7 @@ func xaEncMovriU32(_ hi: Any?, _ dlo: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling.
-func xaEncMemopRaw(_ w: Any?, _ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMemopRaw(_ w: Any?, _ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(w, xaRegHi(r), 0, xaRegHi(base))
     let rl = xaRegLo(r)
     let bl = xaRegLo(base)
@@ -2040,7 +2040,7 @@ func xaEncMemopRaw(_ w: Any?, _ opc: Any?, _ r: Any?, _ base: Any?, _ disp: Any?
 }
 
 /// Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
-func xaEncMem0Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ acc: Any?) -> Any? {
+private func xaEncMem0Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ acc: Any?) -> Any? {
     if hassib != nil {
         return (xaPk4(rex, opc, mrm, 36), acc)
     } else {
@@ -2049,7 +2049,7 @@ func xaEncMem0Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ acc: 
 }
 
 /// Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
-func xaEncMem8Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMem8Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     if hassib != nil {
         return (xaPk5(rex, opc, mrm, 36, disp), acc)
     } else {
@@ -2058,7 +2058,7 @@ func xaEncMem8Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ disp:
 }
 
 /// Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
-func xaEncMem32Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMem32Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let d32 = xaChkI32(disp, "mem32")
     if hassib != nil {
         return (xaPk1U32(36, d32), (xaPk3(rex, opc, mrm), acc))
@@ -2068,14 +2068,14 @@ func xaEncMem32Raw(_ rex: Any?, _ opc: Any?, _ mrm: Any?, _ hassib: Any?, _ disp
 }
 
 /// Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM).
-func xaEncPopcntRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncPopcntRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src))
     return (xaPk5(243, rex, 15, 184, mrm), acc)
 }
 
 /// Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32).
-func xaEncGsopRaw(_ opc: Any?, _ r: Any?, _ off: Any?, _ acc: Any?) -> Any? {
+private func xaEncGsopRaw(_ opc: Any?, _ r: Any?, _ off: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(r), 0, 0)
     let mrm = xaModrm(0, xaRegLo(r), 4)
     let a1 = (xaPk5(101, rex, opc, mrm, 37), acc)
@@ -2083,7 +2083,7 @@ func xaEncGsopRaw(_ opc: Any?, _ r: Any?, _ off: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
-func xaEncMemTail0Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ acc: Any?) -> Any? {
+private func xaEncMemTail0Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ acc: Any?) -> Any? {
     let mrm = xaModrm(0, rl, bl)
     if hassib != nil {
         return (xaPk2(mrm, 36), acc)
@@ -2093,7 +2093,7 @@ func xaEncMemTail0Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ acc: Any?) -> An
 }
 
 /// Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
-func xaEncMemTail8Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMemTail8Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let mrm = xaModrm(1, rl, bl)
     if hassib != nil {
         return (xaPk3(mrm, 36, disp), acc)
@@ -2103,7 +2103,7 @@ func xaEncMemTail8Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ disp: Any?, _ ac
 }
 
 /// Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
-func xaEncMemTail32Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMemTail32Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let d32 = xaChkI32(disp, "mem-tail32")
     let mrm = xaModrm(2, rl, bl)
     if hassib != nil {
@@ -2114,7 +2114,7 @@ func xaEncMemTail32Raw(_ rl: Any?, _ bl: Any?, _ hassib: Any?, _ disp: Any?, _ a
 }
 
 /// Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
-func xaEncMemTailRaw(_ rl: Any?, _ bl: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMemTailRaw(_ rl: Any?, _ bl: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let hassib = bl == 4
     if (disp == 0 && !(bl == 5)) {
         return xaEncMemTail0Raw(rl, bl, hassib, acc)
@@ -2126,7 +2126,7 @@ func xaEncMemTailRaw(_ rl: Any?, _ bl: Any?, _ disp: Any?, _ acc: Any?) -> Any? 
 }
 
 /// Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1).
-func xaEncLock0fRaw(_ opc2: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncLock0fRaw(_ opc2: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(r), 0, xaRegHi(base))
     let rl = xaRegLo(r)
     let bl = xaRegLo(base)
@@ -2135,7 +2135,7 @@ func xaEncLock0fRaw(_ opc2: Any?, _ r: Any?, _ base: Any?, _ disp: Any?, _ acc: 
 }
 
 /// Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail).
-func xaEncLockxchgRaw(_ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncLockxchgRaw(_ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(r), 0, xaRegHi(base))
     let rl = xaRegLo(r)
     let bl = xaRegLo(base)
@@ -2144,7 +2144,7 @@ func xaEncLockxchgRaw(_ r: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any
 }
 
 /// Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
-func xaEncMovxRmRaw(_ opc2: Any?, _ rd: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovxRmRaw(_ opc2: Any?, _ rd: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let r = xaChkReg16(rd, "movx-rm")
     let b = xaChkReg16(base, "movx-rm")
     let rex = xaRex(1, xaRegHi(r), 0, xaRegHi(b))
@@ -2153,7 +2153,7 @@ func xaEncMovxRmRaw(_ opc2: Any?, _ rd: Any?, _ base: Any?, _ disp: Any?, _ acc:
 }
 
 /// Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
-func xaEncMovzxIdxDispRaw(_ opc2: Any?, _ r: Any?, _ base: Any?, _ idx: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovzxIdxDispRaw(_ opc2: Any?, _ r: Any?, _ base: Any?, _ idx: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     if idx == 4 {
         fatalError("x86-64 SIB index cannot be rsp (reg 4)")
     } else {
@@ -2174,7 +2174,7 @@ func xaEncMovzxIdxDispRaw(_ opc2: Any?, _ r: Any?, _ base: Any?, _ idx: Any?, _ 
 }
 
 /// Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
-func xaEncIdxopDispRaw(_ w: Any?, _ opc: Any?, _ r: Any?, _ base: Any?, _ idx: Any?, _ sc: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncIdxopDispRaw(_ w: Any?, _ opc: Any?, _ r: Any?, _ base: Any?, _ idx: Any?, _ sc: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     if idx == 4 {
         fatalError("x86-64 SIB index cannot be rsp (reg 4)")
     } else {
@@ -2198,14 +2198,14 @@ func xaEncIdxopDispRaw(_ w: Any?, _ opc: Any?, _ r: Any?, _ base: Any?, _ idx: A
 /// Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
 /// store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
 /// a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
-func xaXidxSize(_ ins: Any?) -> Any? {
+private func xaXidxSize(_ ins: Any?) -> Any? {
     return ((((ins.0 >= 210 && nth(6, ins) >= 2) || nth(1, ins) >= 8 || nth(2, ins) >= 8 || nth(3, ins) >= 8) ? 4 : 3)) + xaIdxDispTailLen((ins.0 == 211 ? nth(1, ins) : nth(2, ins)), nth(4, ins))
 }
 
 /// Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
 /// 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
 /// rsp index is rejected and r12 is a legal index.
-func xaEncPfxXidxRaw(_ pfx: Any?, _ opc2: Any?, _ xmm: Any?, _ base: Any?, _ idx: Any?, _ sc: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncPfxXidxRaw(_ pfx: Any?, _ opc2: Any?, _ xmm: Any?, _ base: Any?, _ idx: Any?, _ sc: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let x = xaChkReg16(xmm, "pfx-xidx")
     let b = xaChkReg16(base, "pfx-xidx")
     let i = xaChkSibIdx(idx, sc)
@@ -2221,7 +2221,7 @@ func xaEncPfxXidxRaw(_ pfx: Any?, _ opc2: Any?, _ xmm: Any?, _ base: Any?, _ idx
 }
 
 /// Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
-func xaChkSibIdx(_ idx: Any?, _ sc: Any?) -> Any? {
+private func xaChkSibIdx(_ idx: Any?, _ sc: Any?) -> Any? {
     let i = xaChkReg16(idx, "sib-index")
     if i == 4 {
         fatalError("x86-64 SIB index cannot be rsp (reg 4)")
@@ -2234,7 +2234,7 @@ func xaChkSibIdx(_ idx: Any?, _ sc: Any?) -> Any? {
 
 /// Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
 /// rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
-func xaEncSibTailRaw(_ rl: Any?, _ b: Any?, _ i: Any?, _ sc: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaEncSibTailRaw(_ rl: Any?, _ b: Any?, _ i: Any?, _ sc: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let bl = xaRegLo(b)
     let sib = ((sc * 64) + (xaRegLo(i) * 8)) + xaRegLo(b)
     if (disp == 0 && !(bl == 5)) {
@@ -2293,7 +2293,7 @@ func xaEncVsibRaw(_ ins: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
-func xaEncSetccRaw(_ cc: Any?, _ dst: Any?, _ acc: Any?) -> Any? {
+private func xaEncSetccRaw(_ cc: Any?, _ dst: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(dst, "setcc")
     let opc2 = 144 + xaCcCode(cc)
     let mrm = xaModrm(3, 0, xaRegLo(d))
@@ -2307,7 +2307,7 @@ func xaEncSetccRaw(_ cc: Any?, _ dst: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15.
-func xaEncMovzxRbRaw(_ dst: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovzxRbRaw(_ dst: Any?, _ acc: Any?) -> Any? {
     let d = xaChkReg16(dst, "movzx-rb")
     let dl = xaRegLo(d)
     let mrm = xaModrm(3, dl, dl)
@@ -2321,7 +2321,7 @@ func xaEncMovzxRbRaw(_ dst: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32).
-func xaEncMovMi64Raw(_ base: Any?, _ disp: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovMi64Raw(_ base: Any?, _ disp: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let b = xaChkReg16(base, "mov-mi64")
     let i32 = xaChkI32(imm, "mov-mi64")
     let rex = xaRex(1, 0, 0, xaRegHi(b))
@@ -2332,7 +2332,7 @@ func xaEncMovMi64Raw(_ base: Any?, _ disp: Any?, _ imm: Any?, _ acc: Any?) -> An
 }
 
 /// Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
-func xaEncMovMr16Raw(_ base: Any?, _ disp: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovMr16Raw(_ base: Any?, _ disp: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
     let b = xaChkReg16(base, "mov-mr16")
     let r = xaChkReg16(rs, "mov-mr16")
     let rhi = xaRegHi(r)
@@ -2342,7 +2342,7 @@ func xaEncMovMr16Raw(_ base: Any?, _ disp: Any?, _ rs: Any?, _ acc: Any?) -> Any
 }
 
 /// Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63).
-func xaEncMovsxRrRaw(_ wty: Any?, _ rd: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovsxRrRaw(_ wty: Any?, _ rd: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
     let r = xaChkReg16(rd, "movsx-rr")
     let s = xaChkReg16(rs, "movsx-rr")
     let rex = xaRex(1, xaRegHi(r), 0, xaRegHi(s))
@@ -2360,7 +2360,7 @@ func xaEncMovsxRrRaw(_ wty: Any?, _ rd: Any?, _ rs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
-func xaEncMovGsi64Raw(_ off: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovGsi64Raw(_ off: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let o32 = xaChkI32(off, "mov-gsi64-off")
     let i32 = xaChkI32(imm, "mov-gsi64-imm")
     let __th_1 = acc
@@ -2370,14 +2370,14 @@ func xaEncMovGsi64Raw(_ off: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
-func xaEncImulrrRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaEncImulrrRaw(_ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(dst), 0, xaRegHi(src))
     let mrm = xaModrm(3, xaRegLo(dst), xaRegLo(src))
     return (xaPk4(rex, 15, 175, mrm), acc)
 }
 
 /// Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
-func xaEncShiftrRaw(_ op: Any?, _ dst: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
+private func xaEncShiftrRaw(_ op: Any?, _ dst: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, 0, 0, xaRegHi(dst))
     let mrm = xaModrm(3, xaShiftExt(op), xaRegLo(dst))
     if cnt == 1 {
@@ -2388,14 +2388,14 @@ func xaEncShiftrRaw(_ op: Any?, _ dst: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
-func xaEncUnaryRaw(_ op: Any?, _ dst: Any?, _ acc: Any?) -> Any? {
+private func xaEncUnaryRaw(_ op: Any?, _ dst: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, 0, 0, xaRegHi(dst))
     let mrm = xaModrm(3, xaUnaryExt(op), xaRegLo(dst))
     return (xaPk3(rex, 247, mrm), acc)
 }
 
 /// Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
-func xaEncDiv32Raw(_ dst: Any?, _ acc: Any?) -> Any? {
+private func xaEncDiv32Raw(_ dst: Any?, _ acc: Any?) -> Any? {
     let mrm = xaModrm(3, 6, xaRegLo(dst))
     if dst >= 8 {
         return (xaPk3(65, 247, mrm), acc)
@@ -2405,7 +2405,7 @@ func xaEncDiv32Raw(_ dst: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
-func xaEncTestriRaw(_ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaEncTestriRaw(_ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     if (imm >= 0 && imm <= 127) {
         return xaEncTestri8Raw(dst, imm, acc)
     } else {
@@ -2429,7 +2429,7 @@ func xaEncTestri8Raw(_ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
-func xaEncAluriRaw(_ op: Any?, _ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaEncAluriRaw(_ op: Any?, _ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, 0, 0, xaRegHi(dst))
     let ext = xaAluRiExt(op)
     let mrm = xaModrm(3, ext, xaRegLo(dst))
@@ -2486,7 +2486,7 @@ func xaPass1Data(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ tbl: Any?) -> Any?
 }
 
 /// Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
-func xaPushDataU64Raw(_ n: Any?, _ acc: Any?) -> Any? {
+private func xaPushDataU64Raw(_ n: Any?, _ acc: Any?) -> Any? {
     if n == 0 {
         return (-8, acc)
     } else if (n >= -1152921504606846976 && n <= 1152921504606846975) {
@@ -2531,7 +2531,7 @@ func xaPass2RawLoop(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ lbls: Any?, _ a
 }
 
 /// Round a byte offset up to the next 4096-byte Linux ELF page boundary.
-func xaPageAlign(_ n: Any?) -> Any? {
+private func xaPageAlign(_ n: Any?) -> Any? {
     let rem = n % 4096
     if rem == 0 {
         return n
@@ -2542,7 +2542,7 @@ func xaPageAlign(_ n: Any?) -> Any? {
 }
 
 /// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
-func xaPushElfEhdrPhnumRaw(_ entry: Any?, _ phnum: Any?, _ acc: Any?) -> Any? {
+private func xaPushElfEhdrPhnumRaw(_ entry: Any?, _ phnum: Any?, _ acc: Any?) -> Any? {
     let __th_1 = acc
     let __th_2 = (xaPk4(127, 69, 76, 70), __th_1)
     let __th_3 = (xaPk4(2, 1, 1, 0), __th_2)
@@ -2558,7 +2558,7 @@ func xaPushElfEhdrPhnumRaw(_ entry: Any?, _ phnum: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
-func xaPushElfEhdrRaw(_ entry: Any?, _ acc: Any?) -> Any? {
+private func xaPushElfEhdrRaw(_ entry: Any?, _ acc: Any?) -> Any? {
     return xaPushElfEhdrPhnumRaw(entry, 2, acc)
 }
 
@@ -2624,7 +2624,7 @@ func xaPushElfPhdrRaw(_ flags: Any?, _ off: Any?, _ vaddr: Any?, _ filesz: Any?,
 }
 
 /// Return the non-negative magnitude of an integer for branch-relaxation distance bounds.
-func xaAbsVal(_ n: Any?) -> Any? {
+private func xaAbsVal(_ n: Any?) -> Any? {
     if n < 0 {
         return 0 - n
     } else {
@@ -2633,7 +2633,7 @@ func xaAbsVal(_ n: Any?) -> Any? {
 }
 
 /// Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
-func xaPass1AlignLoop(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ acnt: Any?, _ tbl: Any?) -> Any? {
+private func xaPass1AlignLoop(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ acnt: Any?, _ tbl: Any?) -> Any? {
     if insts == nil {
         return (pos, tbl)
     } else {
@@ -2673,7 +2673,7 @@ func xaCanShortBrP(_ lbl: Any?, _ va: Any?, _ acnt: Any?, _ tbl: Any?, _ nearSiz
 }
 
 /// Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
-func xaRelaxPass1Loop(_ insts: Any?, _ oldp: Any?, _ newp: Any?, _ vbase: Any?, _ acnt: Any?, _ tbla: Any?, _ tbl1: Any?, _ acc: Any?) -> Any? {
+private func xaRelaxPass1Loop(_ insts: Any?, _ oldp: Any?, _ newp: Any?, _ vbase: Any?, _ acnt: Any?, _ tbla: Any?, _ tbl1: Any?, _ acc: Any?) -> Any? {
     if insts == nil {
         return [newp, tbl1, reverse(acc)]
     } else {
@@ -2732,14 +2732,14 @@ func xaRelaxPass1Loop(_ insts: Any?, _ oldp: Any?, _ newp: Any?, _ vbase: Any?, 
 }
 
 /// Track old vs relaxed 16-byte alignment padding deltas during branch relaxation.
-func xaRelaxP1Align16(_ ins: Any?, _ rem: Any?, _ oldp: Any?, _ newp: Any?, _ vbase: Any?, _ acnt: Any?, _ tbla: Any?, _ tbl1: Any?, _ acc: Any?) -> Any? {
+private func xaRelaxP1Align16(_ ins: Any?, _ rem: Any?, _ oldp: Any?, _ newp: Any?, _ vbase: Any?, _ acnt: Any?, _ tbla: Any?, _ tbl1: Any?, _ acc: Any?) -> Any? {
     let osz = xaAlign16Pad(oldp)
     let nsz = xaAlign16Pad(newp)
     return xaRelaxPass1Loop(rem, oldp + osz, newp + nsz, vbase, acnt + 1, tbla, tbl1, (ins, acc))
 }
 
 /// Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
-func xaRelaxP1Align8(_ ins: Any?, _ rem: Any?, _ oldp: Any?, _ newp: Any?, _ vbase: Any?, _ acnt: Any?, _ tbla: Any?, _ tbl1: Any?, _ acc: Any?) -> Any? {
+private func xaRelaxP1Align8(_ ins: Any?, _ rem: Any?, _ oldp: Any?, _ newp: Any?, _ vbase: Any?, _ acnt: Any?, _ tbla: Any?, _ tbl1: Any?, _ acc: Any?) -> Any? {
     let osz = xaAlign8Pad(oldp)
     let nsz = xaAlign8Pad(newp)
     return xaRelaxPass1Loop(rem, oldp + osz, newp + nsz, vbase, acnt + 1, tbla, tbl1, (ins, acc))
@@ -2846,7 +2846,7 @@ func xaStreamNew(_ startpos: Any?, _ seedtbl: Any?) -> Any? {
 }
 
 /// Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
-func xaStreamPushRel5(_ opc: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
+private func xaStreamPushRel5(_ opc: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
     let pfx = xaPk1(opc)
     let a1 = (pfx, acc)
     let nxt = vaddr + 5
@@ -2855,7 +2855,7 @@ func xaStreamPushRel5(_ opc: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> A
 }
 
 /// Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
-func xaStreamEncRel5(_ opc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
+private func xaStreamEncRel5(_ opc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
     let dst = xaLblGetVal(lbl, lbls)
     if dst == nil {
         return xaStreamPushRel5(opc, lbl, vaddr, acc)
@@ -2865,7 +2865,7 @@ func xaStreamEncRel5(_ opc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ ac
 }
 
 /// Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder.
-func xaStreamPushJcc(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
+private func xaStreamPushJcc(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
     let ccnum = xaCcCode(cc)
     let opc2 = 128 + ccnum
     let pfx = xaPk2(15, opc2)
@@ -2876,7 +2876,7 @@ func xaStreamPushJcc(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> Any
 }
 
 /// Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
-func xaStreamEncJcc(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
+private func xaStreamEncJcc(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
     let dst = xaLblGetVal(lbl, lbls)
     if dst == nil {
         return xaStreamPushJcc(cc, lbl, vaddr, acc)
@@ -2886,7 +2886,7 @@ func xaStreamEncJcc(_ cc: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc:
 }
 
 /// Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder.
-func xaStreamPushRipop(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
+private func xaStreamPushRipop(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc: Any?) -> Any? {
     let rex = xaRexW1(xaRegHi(r), 0)
     let mrm = xaModrm(0, xaRegLo(r), 5)
     let pfx = 216172782113783808 | (rex | ((opc << 8) | (mrm << 16)))
@@ -2897,7 +2897,7 @@ func xaStreamPushRipop(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ vaddr: Any?, _ acc
 }
 
 /// Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
-func xaStreamEncRipop(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
+private func xaStreamEncRipop(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
     let dst = xaLblGetVal(lbl, lbls)
     if dst == nil {
         return xaStreamPushRipop(opc, r, lbl, vaddr, acc)
@@ -2907,7 +2907,7 @@ func xaStreamEncRipop(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls
 }
 
 /// Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
-func xaStreamEncMovdquXrip(_ xmm: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
+private func xaStreamEncMovdquXrip(_ xmm: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?, _ acc: Any?) -> Any? {
     let dst = xaLblGetVal(lbl, lbls)
     if dst == nil {
         let x = xaChkReg16(xmm, "movdqu-xrip")
@@ -2923,7 +2923,7 @@ func xaStreamEncMovdquXrip(_ xmm: Any?, _ lbl: Any?, _ vaddr: Any?, _ lbls: Any?
 
 /// Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 /// cons pair) for allocation-free short-branch checks.
-func xaPackPosAcnt(_ pos: Any?, _ acnt: Any?) -> Any? {
+private func xaPackPosAcnt(_ pos: Any?, _ acnt: Any?) -> Any? {
     if (pos >= 0 && pos < 1099511627776 && acnt >= 0 && acnt < 1048576) {
         return (pos << 20) | acnt
     } else {
@@ -2932,7 +2932,7 @@ func xaPackPosAcnt(_ pos: Any?, _ acnt: Any?) -> Any? {
 }
 
 /// Apply the same rel8 bound to the compact streaming label table.
-func xaCanShortBrPosP(_ lbl: Any?, _ pos: Any?, _ acnt: Any?, _ tbl: Any?, _ nearSize: Any?) -> Any? {
+private func xaCanShortBrPosP(_ lbl: Any?, _ pos: Any?, _ acnt: Any?, _ tbl: Any?, _ nearSize: Any?) -> Any? {
     let info = xaLblGetVal(lbl, tbl)
     if info == nil {
         return nil
@@ -3219,7 +3219,7 @@ func xaRelaxFnEvents(_ evts: Any?, _ newp: Any?, _ vbase: Any?, _ tbla: Any?, _ 
 }
 
 /// Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
-func xaStreamFnEncInst(_ ins: Any?, _ vaddr: Any?, _ gtbl: Any?, _ ltbl: Any?, _ acc: Any?) -> Any? {
+private func xaStreamFnEncInst(_ ins: Any?, _ vaddr: Any?, _ gtbl: Any?, _ ltbl: Any?, _ acc: Any?) -> Any? {
     let op = ins.0
     switch op {
     case 7:
@@ -3772,7 +3772,7 @@ func xaAlignReqMask(_ insts: Any?, _ m: Int64) -> Int64 {
 }
 
 /// Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
-func xaStreamFnPass2(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ gtbl: Any?, _ ltbl: Any?, _ brflags: Any?, _ acc: Any?) -> Any? {
+private func xaStreamFnPass2(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ gtbl: Any?, _ ltbl: Any?, _ brflags: Any?, _ acc: Any?) -> Any? {
     if ((vbase & 63) == 0 || (vbase & xaAlignReqMask(insts, 15)) == 0) {
         return xaStreamFnPass2Loop(insts, vbase + pos, gtbl, ltbl, brflags, acc)
     } else {
@@ -3830,7 +3830,7 @@ func xaStreamAddFnIr(_ insts: Any?, _ vbase: Any?, _ sst: Any?) -> Any? {
 
 /// Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 /// `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
-func xaStreamResolveRelsRev(_ rrels: Any?, _ last: Any?, _ cvbase: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaStreamResolveRelsRev(_ rrels: Any?, _ last: Any?, _ cvbase: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     if rrels == nil {
         return i64VecFromList(acc)
     } else {
@@ -3855,7 +3855,7 @@ func xaStreamResolveRelsRev(_ rrels: Any?, _ last: Any?, _ cvbase: Any?, _ tbl: 
 }
 
 /// Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches.
-func xaStreamResolveRels(_ rels: Any?, _ last: Any?, _ cvbase: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaStreamResolveRels(_ rels: Any?, _ last: Any?, _ cvbase: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     if rels == nil {
         return i64VecFromList(nil)
     } else if tbl == nil {
@@ -3866,7 +3866,7 @@ func xaStreamResolveRels(_ rels: Any?, _ last: Any?, _ cvbase: Any?, _ tbl: Any?
 }
 
 /// Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
-func xaStreamResolveChunk(_ el: Any?, _ tbl: Any?) -> Any? {
+private func xaStreamResolveChunk(_ el: Any?, _ tbl: Any?) -> Any? {
     let pvec = el[0]
     let plen = el[1]
     let rels = el[2]
@@ -3876,7 +3876,7 @@ func xaStreamResolveChunk(_ el: Any?, _ tbl: Any?) -> Any? {
 }
 
 /// Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk.
-func xaStreamResolveRef(_ el: Any?, _ rem: Any?, _ tbl: Any?, _ out: Any?) -> Any? {
+private func xaStreamResolveRef(_ el: Any?, _ rem: Any?, _ tbl: Any?, _ out: Any?) -> Any? {
     let lbl = el.0
     let dst = xaLookupLabel(lbl, tbl)
     let nxt = el.1
@@ -3887,13 +3887,13 @@ func xaStreamResolveRef(_ el: Any?, _ rem: Any?, _ tbl: Any?, _ out: Any?) -> An
 
 /// Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
 /// `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
-func xaStreamResolveChunkTask(_ task: Any?) -> Any? {
+private func xaStreamResolveChunkTask(_ task: Any?) -> Any? {
     let el = task.0
     return xaStreamResolveRels(el[2], el[1] - 1, el[3], task.1, nil)
 }
 
 /// Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
-func xaStreamCollectVecTasks(_ revacc: Any?, _ tbl: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
+private func xaStreamCollectVecTasks(_ revacc: Any?, _ tbl: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
     if revacc == nil {
         return (cnt, acc)
     } else {
@@ -3907,7 +3907,7 @@ func xaStreamCollectVecTasks(_ revacc: Any?, _ tbl: Any?, _ cnt: Any?, _ acc: An
 }
 
 /// Convert a list of tasks into a vector for `pmap-vec`.
-func xaStreamTasksToVec(_ xs: Any?) -> Any? {
+private func xaStreamTasksToVec(_ xs: Any?) -> Any? {
     if xs == nil {
         return []
     } else {
@@ -3917,7 +3917,7 @@ func xaStreamTasksToVec(_ xs: Any?) -> Any? {
 
 /// Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
 /// patching scalar rel32 refs.
-func xaStreamResolveParLoop(_ revacc: Any?, _ tbl: Any?, _ resVec: Any?, _ vidx: Any?, _ out: Any?) -> Any? {
+private func xaStreamResolveParLoop(_ revacc: Any?, _ tbl: Any?, _ resVec: Any?, _ vidx: Any?, _ out: Any?) -> Any? {
     if revacc == nil {
         return out
     } else {
@@ -3938,7 +3938,7 @@ func xaStreamResolveParLoop(_ revacc: Any?, _ tbl: Any?, _ resVec: Any?, _ vidx:
 }
 
 /// Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
-func xaStreamResolveAll(_ revacc: Any?, _ tbl: Any?, _ out: Any?) -> Any? {
+private func xaStreamResolveAll(_ revacc: Any?, _ tbl: Any?, _ out: Any?) -> Any? {
     let vc = xaStreamCollectVecTasks(revacc, tbl, 0, nil)
     let cnt = vc.0
     if cnt >= 4 {
@@ -4120,7 +4120,7 @@ func xaStreamFinishJit(_ sst: Any?, _ udata: Any?, _ jitvbase: Any?) -> Any? {
 }
 
 /// Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
-func xaPkHexLoop(_ val: Int64, _ cnt: Int64, _ acc: XaIrStrList) -> String {
+private func xaPkHexLoop(_ val: Int64, _ cnt: Int64, _ acc: XaIrStrList) -> String {
     if cnt <= 0 {
         return xaJoinRev(acc)
     } else {
@@ -4131,7 +4131,7 @@ func xaPkHexLoop(_ val: Int64, _ cnt: Int64, _ acc: XaIrStrList) -> String {
 }
 
 /// Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
-func xaPvecChunkHexLoop(_ pvec: [Int64], _ plen: Int64, _ rvec: [Int64], _ rlen: Int64, _ pi: Int64, _ ri: Int64, _ acc: XaIrStrList) -> String {
+private func xaPvecChunkHexLoop(_ pvec: [Int64], _ plen: Int64, _ rvec: [Int64], _ rlen: Int64, _ pi: Int64, _ ri: Int64, _ acc: XaIrStrList) -> String {
     if pi >= plen {
         return xaJoinRev(acc)
     } else {
@@ -4144,7 +4144,7 @@ func xaPvecChunkHexLoop(_ pvec: [Int64], _ plen: Int64, _ rvec: [Int64], _ rlen:
 }
 
 /// Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
-func xaChunkToHex(_ ch: Any?) -> String {
+private func xaChunkToHex(_ ch: Any?) -> String {
     if stringp(ch) {
         return xaHexAscii(ch)
     } else if vecp(ch) {
@@ -4170,7 +4170,7 @@ func xaChunksToHexLoop(_ xs: [Any], _ acc: XaIrStrList) -> String {
 
 /// Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
 /// within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
-func xaChunksToHexSafeLoop(_ xs: [Any], _ tot: Int64, _ acc: XaIrStrList) -> Any? {
+private func xaChunksToHexSafeLoop(_ xs: [Any], _ tot: Int64, _ acc: XaIrStrList) -> Any? {
     if xs == nil {
         if tot <= 67108864 {
             return xaJoinRev(acc)
@@ -4306,7 +4306,7 @@ func xaObjX64Pass1(_ insts: Any?, _ pos: Any?, _ lmap: Any?, _ revOrd: Any?) -> 
 }
 
 /// Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
-func xaObjX64NextNondotOff(_ ord: Any?, _ secEnd: Any?) -> Any? {
+private func xaObjX64NextNondotOff(_ ord: Any?, _ secEnd: Any?) -> Any? {
     if ord == nil {
         return secEnd
     } else if (!stringp(ord.0.0) || xaObjDotLblP(ord.0.0) != nil) {
@@ -4623,7 +4623,7 @@ func xaObjX64OptGet(_ opts: Any?, _ key: Any?, _ defval: Any?) -> Any? {
 }
 
 /// Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
-func xaObjX64ApplySymNames(_ syms: Any?, _ nameM: Any?, _ acc: Any?) -> Any? {
+private func xaObjX64ApplySymNames(_ syms: Any?, _ nameM: Any?, _ acc: Any?) -> Any? {
     if syms == nil {
         return reverse(acc)
     } else {
@@ -4720,7 +4720,7 @@ func xaEmitX64ObjBundle(_ codeInsts: Any?, _ dataInsts: Any?, _ bssSize: Any?, _
 }
 
 /// Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
-func xaEncR15opRaw(_ opc: Any?, _ r: Any?, _ off: Any?, _ acc: Any?) -> Any? {
+private func xaEncR15opRaw(_ opc: Any?, _ r: Any?, _ off: Any?, _ acc: Any?) -> Any? {
     let rex = xaRex(1, xaRegHi(r), 0, 1)
     let mrm = xaModrm(2, xaRegLo(r), 7)
     let d32 = xaChkI32(off, "tc-r15-offset")
@@ -4728,7 +4728,7 @@ func xaEncR15opRaw(_ opc: Any?, _ r: Any?, _ off: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
-func xaEncMovR15i64Raw(_ off: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaEncMovR15i64Raw(_ off: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let o32 = xaChkI32(off, "tc-r15-imm-off")
     let i32 = xaChkI32(imm, "tc-r15-imm-val")
     let __th_1 = acc
@@ -4799,7 +4799,7 @@ func xaObjX64Pass1Opts(_ insts: Any?, _ pos: Any?, _ lmap: Any?, _ revOrd: Any?,
 
 /// Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
 /// are resolved in place).
-func xaObjX64Pass2CodeOpts(_ insts: Any?, _ pos: Any?, _ textM: Any?, _ dataM: Any?, _ bssM: Any?, _ extM: Any?, _ bytesAcc: Any?, _ relsAcc: Any?, _ tcR15P: Any?, _ win64P: Any?) -> Any? {
+private func xaObjX64Pass2CodeOpts(_ insts: Any?, _ pos: Any?, _ textM: Any?, _ dataM: Any?, _ bssM: Any?, _ extM: Any?, _ bytesAcc: Any?, _ relsAcc: Any?, _ tcR15P: Any?, _ win64P: Any?) -> Any? {
     if insts == nil {
         return (bytesAcc, reverse(relsAcc))
     } else {
@@ -4900,13 +4900,13 @@ func xaObjX64Pass2CodeOpts(_ insts: Any?, _ pos: Any?, _ textM: Any?, _ dataM: A
 }
 
 /// Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
-func xaObjX64Win64NonvolP(_ r: Any?) -> Any? {
+private func xaObjX64Win64NonvolP(_ r: Any?) -> Any? {
     return (r == 3 || r == 5 || r == 6 || r == 7 || r == 12 || r == 13 || r == 14 || r == 15)
 }
 
 /// Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
 /// ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
-func xaObjX64UnwPreOkP(_ ins: Any?) -> Any? {
+private func xaObjX64UnwPreOkP(_ ins: Any?) -> Any? {
     let op = ins.0
     switch op {
     case 19:
@@ -4942,7 +4942,7 @@ func xaObjX64UnwFpClose(_ fn: Any?, _ ops: Any?, _ pro: Any?, _ nk: Any?) -> Any
 
 /// Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
 /// (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
-func xaObjX64UnwDropAllocs(_ fn: Any?, _ ops: Any?, _ k: Any?) -> Any? {
+private func xaObjX64UnwDropAllocs(_ fn: Any?, _ ops: Any?, _ k: Any?) -> Any? {
     if k <= 0 {
         return ops
     } else if ops.0.0 == "alloc" {
@@ -4955,7 +4955,7 @@ func xaObjX64UnwDropAllocs(_ fn: Any?, _ ops: Any?, _ k: Any?) -> Any? {
 /// Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
 /// left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
 /// prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
-func xaObjX64UnwChkCutoff(_ fn: Any?, _ mode: Any?, _ insts: Any?) -> Any? {
+private func xaObjX64UnwChkCutoff(_ fn: Any?, _ mode: Any?, _ insts: Any?) -> Any? {
     if mode == "fppush" {
         return xaObjX64UnwChkTailPushes(fn, insts)
     } else if (mode == "nofp" && pairp(insts) && xaObjX64UnwPrologOpP(insts.0) != nil) {
@@ -4966,7 +4966,7 @@ func xaObjX64UnwChkCutoff(_ fn: Any?, _ mode: Any?, _ insts: Any?) -> Any? {
 }
 
 /// Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
-func xaObjX64UnwChkTailPushes(_ fn: Any?, _ insts: Any?) -> Any? {
+private func xaObjX64UnwChkTailPushes(_ fn: Any?, _ insts: Any?) -> Any? {
     if insts == nil {
         return true
     } else if insts.0.0 == 20 {
@@ -4981,7 +4981,7 @@ func xaObjX64UnwChkTailPushes(_ fn: Any?, _ insts: Any?) -> Any? {
 }
 
 /// True for a nofp prologue insn or Win64 stack probe before sub rsp (push, probe 182, sub rsp 8k, mov/lea rbp, xmm save).
-func xaObjX64UnwPrologOpP(_ ins: Any?) -> Any? {
+private func xaObjX64UnwPrologOpP(_ ins: Any?) -> Any? {
     let op = ins.0
     return (op == 18 ||
         op == 20 ||
@@ -4993,7 +4993,7 @@ func xaObjX64UnwPrologOpP(_ ins: Any?) -> Any? {
 }
 
 /// Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
-func xaObjX64UnwFinal(_ fn: Any?, _ mode: Any?, _ ops: Any?, _ pro: Any?, _ nk: Any?) -> Any? {
+private func xaObjX64UnwFinal(_ fn: Any?, _ mode: Any?, _ ops: Any?, _ pro: Any?, _ nk: Any?) -> Any? {
     if mode == "fppush" {
         return xaObjX64UnwFpClose(fn, ops, pro, nk)
     } else {
@@ -5011,7 +5011,7 @@ func xaObjX64UnwEmit(_ fn: Any?, _ start: Any?, _ pos: Any?, _ pro: Any?, _ ops:
 }
 
 /// Rewrite a reversed op list so every op applies at offset 0 (continuation label reusing preceding frame, e.g. rt_try_catch).
-func xaObjX64UnwZeroOffs(_ ops: Any?, _ acc: Any?) -> Any? {
+private func xaObjX64UnwZeroOffs(_ ops: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return reverse(acc)
     } else {
@@ -5272,7 +5272,7 @@ func xaObjX64CollectUnwind(_ insts: Any?, _ pos: Any?, _ tcR15P: Any?, _ fn: Any
 }
 
 /// Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
-func xaObjX64Win64Probes(_ k: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaObjX64Win64Probes(_ k: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if k > n {
         if (n & 4095) == 0 {
             return acc

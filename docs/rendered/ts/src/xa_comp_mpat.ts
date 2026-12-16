@@ -61,7 +61,8 @@ export function xaMpatRecP(p: unknown): unknown {
 }
 
 /** True for a `(: p T)` type pattern. */
-export function xaMpatTyP(p: unknown): unknown {
+// local
+function xaMpatTyP(p: unknown): unknown {
   return al_equal(xaMpatHn(p), ":");
 }
 
@@ -69,17 +70,20 @@ export function xaMpatTyP(p: unknown): unknown {
  * Wraps a compiler-generated pure read so the generic checker types it `any` without typing the read itself:
  * probe reads may touch keys or slots a member of the scrutinee type lacks, and binder types come from markers.
  */
-export function xaMpatMany(e: unknown): unknown {
+// local
+function xaMpatMany(e: unknown): unknown {
   return [sym("__xa_uniq"), null, e, null, [sym("quote"), [sym("__xa_many")]]];
 }
 
 /** Builds a 4-slot typing marker `(__xa_uniq nil e nil (quote spec))`. */
-export function xaMpatMark(e: unknown, spec: unknown): unknown {
+// local
+function xaMpatMark(e: unknown, spec: unknown): unknown {
   return [sym("__xa_uniq"), null, e, null, [sym("quote"), spec]];
 }
 
 /** Splits record pattern items into `(items . open-p)`, rejecting an `&open` that is not the last item. */
-export function xaMpatRecItems(args: unknown, acc: unknown): unknown {
+// local
+function xaMpatRecItems(args: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return cons(reverse(acc), null);
   } else if ((pairp(args) === null)) {
@@ -96,12 +100,14 @@ export function xaMpatRecItems(args: unknown, acc: unknown): unknown {
 }
 
 /** Raises the malformed record field diagnostic for field item `it`. */
-export function xaMpatBadField(it: unknown): unknown {
+// local
+function xaMpatBadField(it: unknown): unknown {
   throw new Error(("Match error: malformed record field pattern " + (formatSexp(it) + ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)")));
 }
 
 /** True for `t` and `nil`, the literal patterns that may never bind. */
-export function xaMpatTnilP(x: unknown): unknown {
+// local
+function xaMpatTnilP(x: unknown): unknown {
   return (
     (x === null)
       ? true
@@ -110,12 +116,14 @@ export function xaMpatTnilP(x: unknown): unknown {
 }
 
 /** Rejects a pun or a defaulted binder that would bind `t` or `nil`. */
-export function xaMpatTnilErr(it: unknown, kstr: unknown, nm: unknown): unknown {
+// local
+function xaMpatTnilErr(it: unknown, kstr: unknown, nm: unknown): unknown {
   throw new Error(("Match error: record pattern pun " + (formatSexp(it) + (" cannot bind " + (nm + ("; write (" + (kstr + " name)")))))));
 }
 
 /** Parses the defaulted field `(:k :opt x dflt)`, whose binder slot must be a variable symbol or `_`. */
-export function xaMpatParseDflt(it: unknown, kstr: unknown): unknown {
+// local
+function xaMpatParseDflt(it: unknown, kstr: unknown): unknown {
   const x = nth(2n, it);
   if (al_truthy(xaMpatTnilP(x))) {
     return xaMpatTnilErr(it, kstr, ((x === null) ? "nil" : stringDowncase(al_str(x))));
@@ -130,7 +138,8 @@ export function xaMpatParseDflt(it: unknown, kstr: unknown): unknown {
  * Parses one record pattern field into `(key mode sub dflt [pun])` with mode "req", "opt" or "dflt"; a pun's
  * sub-pattern is the binder named after the key, flagged so validation can reject a pun naming a variant.
  */
-export function xaMpatParseField(it: unknown): unknown {
+// local
+function xaMpatParseField(it: unknown): unknown {
   if (((pairp(it) === null) || (xaAsmProperListP(it) === null))) {
     return xaMpatBadField(it);
   } else {
@@ -159,7 +168,8 @@ export function xaMpatParseField(it: unknown): unknown {
 }
 
 /** Parses field items in written order, rejecting a repeated key. */
-export function xaMpatParseFields(items: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaMpatParseFields(items: unknown, seen: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return reverse(acc);
   } else {
@@ -180,7 +190,8 @@ export function xaMpatParseRec(p: unknown): unknown {
 }
 
 /** Validates a type pattern `(: p T)` and returns `(p . T)`. */
-export function xaMpatParseTy(p: unknown): unknown {
+// local
+function xaMpatParseTy(p: unknown): unknown {
   if ((al_truthy(xaAsmProperListP(p)) && al_equal(xaListLen(p), 3n))) {
     return cons(nth(1n, p), nth(2n, p));
   } else {
@@ -198,7 +209,8 @@ export function xaMpatFieldSubs(fs: unknown, acc: unknown): unknown {
 }
 
 /** True when a parsed field list holds a defaulted field. */
-export function xaMpatHasDfltP(fs: unknown): unknown {
+// local
+function xaMpatHasDfltP(fs: unknown): unknown {
   if ((fs === null)) {
     return null;
   } else if (al_equal(nth(1n, head(fs)), "dflt")) {
@@ -212,7 +224,8 @@ export function xaMpatHasDfltP(fs: unknown): unknown {
  * Sub-patterns of a pattern: a record's field patterns (never keys or defaults), a type pattern's inner pattern
  * (never its type), every argument of another compound pattern, and none for literals.
  */
-export function xaMpatKids(p: unknown): unknown {
+// local
+function xaMpatKids(p: unknown): unknown {
   const hn = xaMpatHn(p);
   if ((al_equal(hn, "") || al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
     return null;
@@ -231,7 +244,8 @@ export function xaMpatKids(p: unknown): unknown {
  * Validates every record and type pattern inside a pattern: shapes, keys, defaults only on binders and never
  * under an `or`, and no pun or defaulted binder naming a variant. Frames are `(pattern . under-or-p)`.
  */
-export function xaMpatValidateLoop(stk: unknown, stbl: unknown): unknown {
+// local
+function xaMpatValidateLoop(stk: unknown, stbl: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else {
@@ -259,7 +273,8 @@ export function xaMpatValidateLoop(stk: unknown, stbl: unknown): unknown {
  * Rejects a pun or a defaulted binder whose name is a variant: as a pattern symbol it would test the variant
  * instead of binding the field.
  */
-export function xaMpatChkVarBinders(fs: unknown, stbl: unknown): unknown {
+// local
+function xaMpatChkVarBinders(fs: unknown, stbl: unknown): unknown {
   if ((fs === null)) {
     return true;
   } else if (al_truthy((() => {
@@ -291,7 +306,8 @@ export function xaMpatChkVarBinders(fs: unknown, stbl: unknown): unknown {
  * Explicit-stack scan for a record pattern (`want-rec`) or for any record or type pattern; never parses, so it
  * is safe on malformed input.
  */
-export function xaMpatHasLoop(stk: unknown, wantRec: unknown): unknown {
+// local
+function xaMpatHasLoop(stk: unknown, wantRec: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -322,7 +338,8 @@ export function xaMpatRichP(p: unknown): unknown {
 }
 
 /** True when a pattern contains a record pattern at any depth. */
-export function xaMpatHasRecP(p: unknown): unknown {
+// local
+function xaMpatHasRecP(p: unknown): unknown {
   return xaMpatHasLoop([p], true);
 }
 
@@ -331,7 +348,8 @@ export function xaMpatHasRecP(p: unknown): unknown {
  * `vec` pattern over its field sub-patterns, a type pattern its inner pattern); mode "mat" replaces every record
  * and type pattern with a refutable literal, so the ADT matrix never counts them as covering.
  */
-export function xaMpatViewEval(p: unknown, mode: unknown, kstk: unknown): unknown {
+// local
+function xaMpatViewEval(p: unknown, mode: unknown, kstk: unknown): unknown {
   const hn = xaMpatHn(p);
   if ((al_equal(hn, "") ||
     al_equal(hn, "quote") ||
@@ -350,7 +368,8 @@ export function xaMpatViewEval(p: unknown, mode: unknown, kstk: unknown): unknow
 }
 
 /** Starts the rewrite of the items of a compound pattern headed by `hd`. */
-export function xaMpatViewList(hd: unknown, items: unknown, mode: unknown, kstk: unknown): unknown {
+// local
+function xaMpatViewList(hd: unknown, items: unknown, mode: unknown, kstk: unknown): unknown {
   if ((items === null)) {
     return xaMpatViewCont([hd], mode, kstk);
   } else {
@@ -359,7 +378,8 @@ export function xaMpatViewList(hd: unknown, items: unknown, mode: unknown, kstk:
 }
 
 /** Continuation of `xa-mpat-view-eval`, rebuilding each compound pattern once its items are rewritten. */
-export function xaMpatViewCont(val: unknown, mode: unknown, kstk: unknown): unknown {
+// local
+function xaMpatViewCont(val: unknown, mode: unknown, kstk: unknown): unknown {
   if ((kstk === null)) {
     return val;
   } else {
@@ -375,7 +395,8 @@ export function xaMpatViewCont(val: unknown, mode: unknown, kstk: unknown): unkn
 }
 
 /** Rewrites the pattern of every split clause `(pat hasg guard body)` into its legacy view. */
-export function xaMpatViewScls(scls: unknown, mode: unknown, acc: unknown): unknown {
+// local
+function xaMpatViewScls(scls: unknown, mode: unknown, acc: unknown): unknown {
   if ((scls === null)) {
     return reverse(acc);
   } else {
@@ -385,7 +406,8 @@ export function xaMpatViewScls(scls: unknown, mode: unknown, acc: unknown): unkn
 }
 
 /** Binder symbols of a pattern in a stable order (first `or` alternative), read from its binder-preserving view. */
-export function xaMpatBinders(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
+// local
+function xaMpatBinders(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
   const vw = xaMpatViewEval(p, "dup", null);
   return xaMacStrsToSyms(
     reverse(xaMacAvlValsStk([xaMacPatFlatVarsLoop([vw], allowAdt, stbl, null)], null)),
@@ -394,7 +416,8 @@ export function xaMpatBinders(p: unknown, allowAdt: unknown, stbl: unknown): unk
 }
 
 /** Rebuilds a record field item around a rewritten sub-pattern `s`. */
-export function xaMpatFieldItem(f: unknown, s: unknown): unknown {
+// local
+function xaMpatFieldItem(f: unknown, s: unknown): unknown {
   const k = stringToSymbol(head(f));
   const mode = nth(1n, f);
   if (al_equal(mode, "req")) {
@@ -407,7 +430,8 @@ export function xaMpatFieldItem(f: unknown, s: unknown): unknown {
 }
 
 /** Rebuilds record field items from parsed fields and rewritten sub-patterns (same order). */
-export function xaMpatFieldItems(fs: unknown, subs: unknown, acc: unknown): unknown {
+// local
+function xaMpatFieldItems(fs: unknown, subs: unknown, acc: unknown): unknown {
   if ((fs === null)) {
     return reverse(acc);
   } else {
@@ -416,7 +440,8 @@ export function xaMpatFieldItems(fs: unknown, subs: unknown, acc: unknown): unkn
 }
 
 /** Splits a compound pattern into `(data . kids)`: data is `("gen" hd)`, `(":" hd T)` or `("rec" hd fields open)`. */
-export function xaMpatDecompose(p: unknown): unknown {
+// local
+function xaMpatDecompose(p: unknown): unknown {
   const hn = xaMpatHn(p);
   if (al_equal(hn, ":")) {
     const pt = xaMpatParseTy(p);
@@ -430,7 +455,8 @@ export function xaMpatDecompose(p: unknown): unknown {
 }
 
 /** Inverse of `xa-mpat-decompose` over rewritten kids. */
-export function xaMpatRecompose(data: unknown, kids: unknown): unknown {
+// local
+function xaMpatRecompose(data: unknown, kids: unknown): unknown {
   const kind = head(data);
   if (al_equal(kind, ":")) {
     return [nth(1n, data), head(kids), nth(2n, data)];
@@ -443,7 +469,8 @@ export function xaMpatRecompose(data: unknown, kids: unknown): unknown {
 }
 
 /** Prepends every alternative of one child to one partial reversed kid list. */
-export function xaMpatCrossOne(part: unknown, alts: unknown, acc: unknown): unknown {
+// local
+function xaMpatCrossOne(part: unknown, alts: unknown, acc: unknown): unknown {
   if ((alts === null)) {
     return acc;
   } else {
@@ -452,7 +479,8 @@ export function xaMpatCrossOne(part: unknown, alts: unknown, acc: unknown): unkn
 }
 
 /** Cartesian step: extends every partial kid list with every alternative of the next child (capped at 128). */
-export function xaMpatCross(parts: unknown, alts: unknown, acc: unknown): unknown {
+// local
+function xaMpatCross(parts: unknown, alts: unknown, acc: unknown): unknown {
   if ((xaListLen(acc) > 128n)) {
     throw new Error("Match error: or-pattern expansion exceeds 128 branches");
   } else if ((parts === null)) {
@@ -463,7 +491,8 @@ export function xaMpatCross(parts: unknown, alts: unknown, acc: unknown): unknow
 }
 
 /** Recomposes every partial kid list into a full pattern. */
-export function xaMpatRecomposeAll(data: unknown, parts: unknown, acc: unknown): unknown {
+// local
+function xaMpatRecomposeAll(data: unknown, parts: unknown, acc: unknown): unknown {
   if ((parts === null)) {
     return reverse(acc);
   } else {
@@ -475,7 +504,8 @@ export function xaMpatRecomposeAll(data: unknown, parts: unknown, acc: unknown):
  * Explicit-stack expansion of a pattern into its `or`-free alternatives, descending only into sub-pattern
  * positions (never types, keys or defaults).
  */
-export function xaMpatAltsEval(p: unknown, kstk: unknown): unknown {
+// local
+function xaMpatAltsEval(p: unknown, kstk: unknown): unknown {
   const hn = xaMpatHn(p);
   if ((al_equal(hn, "") ||
     al_equal(hn, "quote") ||
@@ -499,7 +529,8 @@ export function xaMpatAltsEval(p: unknown, kstk: unknown): unknown {
 }
 
 /** Continuation of `xa-mpat-alts-eval` combining child alternatives. */
-export function xaMpatAltsCont(val: unknown, kstk: unknown): unknown {
+// local
+function xaMpatAltsCont(val: unknown, kstk: unknown): unknown {
   if ((kstk === null)) {
     return val;
   } else {
@@ -528,12 +559,14 @@ export function xaMpatAltsCont(val: unknown, kstk: unknown): unknown {
 }
 
 /** Raises the no-runtime-test diagnostic for a raw type (a type parameter, an unknown name, `values`, ...). */
-export function xaMpatUntestable(rt: unknown): unknown {
+// local
+function xaMpatUntestable(rt: unknown): unknown {
   throw new Error(("Match error: type pattern cannot test " + formatSexp(rt)));
 }
 
 /** Shadow-proof 61-bit fixnum test, the `i64` spelling of `xa-inline-type-guard-base`. */
-export function xaMpatFixTest(v: unknown): unknown {
+// local
+function xaMpatFixTest(v: unknown): unknown {
   return [
     sym("and"),
     [sym("__xa_b_numberp"), v],
@@ -547,7 +580,8 @@ export function xaMpatFixTest(v: unknown): unknown {
  * Test for a builtin type name (bare containers test their kind only); nil when `nm` is not a builtin. `bool` is
  * strict everywhere: exactly `t` or `nil`.
  */
-export function xaMpatTtPrim(nm: unknown, v: unknown): unknown {
+// local
+function xaMpatTtPrim(nm: unknown, v: unknown): unknown {
   if (al_equal(nm, "any")) {
     return true;
   } else if (al_truthy(xaStrIn(nm, "i64", "fixnum"))) {
@@ -598,7 +632,8 @@ export function xaMpatTtPrim(nm: unknown, v: unknown): unknown {
 }
 
 /** Disjunction of the header tests of every variant of a data type record `drec` over symbol `v`. */
-export function xaMpatTtVariants(vmeta: unknown, v: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
+// local
+function xaMpatTtVariants(vmeta: unknown, v: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
   if ((vmeta === null)) {
     return cons(xaMacMkOr(reverse(acc)), gid);
   } else {
@@ -614,7 +649,8 @@ export function xaMpatTtVariants(vmeta: unknown, v: unknown, stbl: unknown, gid:
  * Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
  * structs), or nil when `nm` names neither.
  */
-export function xaMpatTtNominal(nm: unknown, v: unknown, stbl: unknown, gid: unknown): unknown {
+// local
+function xaMpatTtNominal(nm: unknown, v: unknown, stbl: unknown, gid: unknown): unknown {
   const drec = xaSbGetVal(("__data_type:" + nm), stbl);
   const shit = xaAvlGet(nm, stbl);
   if (pairp(drec)) {
@@ -637,7 +673,8 @@ export function xaMpatTtNominal(nm: unknown, v: unknown, stbl: unknown, gid: unk
 }
 
 /** Test of a type name: a declared nominal shadows only `num` / `number`; otherwise builtins first. */
-export function xaMpatTtName(rt: unknown, v: unknown, stbl: unknown, gid: unknown): unknown {
+// local
+function xaMpatTtName(rt: unknown, v: unknown, stbl: unknown, gid: unknown): unknown {
   const nm = stringDowncase(al_str(rt));
   const nom = (
     ((xaBuiltinTypeNameP(nm) === null) || al_truthy(xaNumPrimNameP(nm)))
@@ -689,14 +726,16 @@ export function xaMpatRefineFormP(rt: unknown): unknown {
 }
 
 /** Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`. */
-export function xaMpatTtRecStart(rt: unknown, v: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
+// local
+function xaMpatTtRecStart(rt: unknown, v: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
   const pr = xaRecParse(rt);
   const fr = ["rec", v, nth(0n, pr), null, null, 0n, null, al_bool((!(al_truthy(nth(1n, pr))))), null];
   return xaMpatTtRecNext(fr, stbl, gid, kstk);
 }
 
 /** Emits the probes of the next record field and evaluates its type test, or finishes the record test. */
-export function xaMpatTtRecNext(fr: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
+// local
+function xaMpatTtRecNext(fr: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
   const v = nth(1n, fr);
   const fields = nth(2n, fr);
   if ((fields === null)) {
@@ -728,7 +767,8 @@ export function xaMpatTtRecNext(fr: unknown, stbl: unknown, gid: unknown, kstk: 
 }
 
 /** Closes a record test frame into its final expression. */
-export function xaMpatTtRecDone(fr: unknown): unknown {
+// local
+function xaMpatTtRecDone(fr: unknown): unknown {
   const v = nth(1n, fr);
   const conj = nth(3n, fr);
   const cnt = xaMpatCountExpr(nth(5n, fr), nth(6n, fr));
@@ -746,7 +786,8 @@ export function xaMpatTtRecDone(fr: unknown): unknown {
 }
 
 /** Expected `map-len` of a closed record: `nreq` plus one for each presence flag in `hs` that holds. */
-export function xaMpatCountExpr(nreq: unknown, hs: unknown): unknown {
+// local
+function xaMpatCountExpr(nreq: unknown, hs: unknown): unknown {
   if ((hs === null)) {
     return nreq;
   } else {
@@ -755,7 +796,8 @@ export function xaMpatCountExpr(nreq: unknown, hs: unknown): unknown {
 }
 
 /** Explicit-stack builder of the runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`. */
-export function xaMpatTtEval(rt: unknown, v: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
+// local
+function xaMpatTtEval(rt: unknown, v: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
   if ((rt === null)) {
     return xaMpatTtCont([sym("__xa_b_null"), v], stbl, gid, kstk);
   } else if ((symbolp(rt) && al_truthy(xaTrdynNameP(stringDowncase(al_str(rt)))))) {
@@ -825,7 +867,8 @@ export function xaMpatTtEval(rt: unknown, v: unknown, stbl: unknown, gid: unknow
 }
 
 /** Continuation of `xa-mpat-tt-eval`: `or` disjunctions, `?` wrappers and record field conjuncts. */
-export function xaMpatTtCont(val: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
+// local
+function xaMpatTtCont(val: unknown, stbl: unknown, gid: unknown, kstk: unknown): unknown {
   if ((kstk === null)) {
     return cons(val, gid);
   } else {
@@ -861,12 +904,14 @@ export function xaMpatTypeTest(rt: unknown, v: unknown, stbl: unknown, gid: unkn
 }
 
 /** True for the wildcard symbol `_`. */
-export function xaMpatWildP(p: unknown): unknown {
+// local
+function xaMpatWildP(p: unknown): unknown {
   return (symbolp(p) && (al_bool((!(p === null))) && al_equal(al_str(p), "_")));
 }
 
 /** Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`. */
-export function xaMpatFsdx(msdx: unknown, kstr: unknown, mode: unknown, pri: unknown, rsum: unknown): unknown {
+// local
+function xaMpatFsdx(msdx: unknown, kstr: unknown, mode: unknown, pri: unknown, rsum: unknown): unknown {
   return xaMpatMark(null, [sym("__xa_mfld"), msdx, stringToSymbol(kstr), mode, pri, rsum]);
 }
 
@@ -874,7 +919,8 @@ export function xaMpatFsdx(msdx: unknown, kstr: unknown, mode: unknown, pri: unk
  * Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
  * `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
  */
-export function xaMpatPcSlots(kids: unknown, i: unknown, v: unknown, sdx: unknown, rds: unknown, sds: unknown, stk: unknown, steps: unknown, gid: unknown): unknown {
+// local
+function xaMpatPcSlots(kids: unknown, i: unknown, v: unknown, sdx: unknown, rds: unknown, sds: unknown, stk: unknown, steps: unknown, gid: unknown): unknown {
   if ((kids === null)) {
     return [stk, steps, gid];
   } else {
@@ -890,7 +936,8 @@ export function xaMpatPcSlots(kids: unknown, i: unknown, v: unknown, sdx: unknow
 }
 
 /** Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`. */
-export function xaMpatVrefReads(n: unknown, i: unknown, v: unknown, acc: unknown): unknown {
+// local
+function xaMpatVrefReads(n: unknown, i: unknown, v: unknown, acc: unknown): unknown {
   if ((n <= 0n)) {
     return reverse(acc);
   } else {
@@ -899,7 +946,8 @@ export function xaMpatVrefReads(n: unknown, i: unknown, v: unknown, acc: unknown
 }
 
 /** Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field. */
-export function xaMpatVarSds(n: unknown, i: unknown, vs: unknown, nsdx: unknown, vname: unknown, stbl: unknown, acc: unknown): unknown {
+// local
+function xaMpatVarSds(n: unknown, i: unknown, vs: unknown, nsdx: unknown, vname: unknown, stbl: unknown, acc: unknown): unknown {
   if ((n <= 0n)) {
     return reverse(acc);
   } else {
@@ -913,7 +961,8 @@ export function xaMpatVarSds(n: unknown, i: unknown, vs: unknown, nsdx: unknown,
  * checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
  * newtype over the nominal); a struct's fields then read that narrowed value.
  */
-export function xaMpatPcNominal(p: unknown, v: unknown, sdx: unknown, apri: unknown, rem: unknown, steps: unknown, gid: unknown, ctx: unknown): unknown {
+// local
+function xaMpatPcNominal(p: unknown, v: unknown, sdx: unknown, apri: unknown, rem: unknown, steps: unknown, gid: unknown, ctx: unknown): unknown {
   const stbl = nth(3n, ctx);
   const hn = xaMpatHn(p);
   const args = tail(p);
@@ -939,7 +988,8 @@ export function xaMpatPcNominal(p: unknown, v: unknown, sdx: unknown, apri: unkn
 }
 
 /** True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`. */
-export function xaMpatNomInStblP(nm: unknown, stbl: unknown): unknown {
+// local
+function xaMpatNomInStblP(nm: unknown, stbl: unknown): unknown {
   const shit = xaAvlGet(nm, stbl);
   return (
     pairp(xaSbGetVal(("__data_type:" + nm), stbl)) ||
@@ -954,7 +1004,8 @@ export function xaMpatNomInStblP(nm: unknown, stbl: unknown): unknown {
  * Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
  * (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
  */
-export function xaMpatRawtNonnilLoop(stk: unknown, stbl: unknown, tps: unknown): unknown {
+// local
+function xaMpatRawtNonnilLoop(stk: unknown, stbl: unknown, tps: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else {
@@ -1073,7 +1124,8 @@ export function xaMpatRawtNonnilLoop(stk: unknown, stbl: unknown, tps: unknown):
 }
 
 /** True when every runtime value passing raw type `rt`'s guard is provably non-`nil`. */
-export function xaMpatRawtNonnilP(rt: unknown, stbl: unknown): unknown {
+// local
+function xaMpatRawtNonnilP(rt: unknown, stbl: unknown): unknown {
   return xaMpatRawtNonnilLoop([rt], stbl, xaSbGetVal("__fn_tparams", stbl));
 }
 
@@ -1081,7 +1133,8 @@ export function xaMpatRawtNonnilP(rt: unknown, stbl: unknown): unknown {
  * True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
  * `map-has` presence test without changing absent vs present-`nil` behavior.
  */
-export function xaMpatRejectsNilP(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
+// local
+function xaMpatRejectsNilP(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
   if ((p === null)) {
     return null;
   } else if ((al_eq(p, true) || stringp(p) || numberp(p) || f64p(p))) {
@@ -1130,7 +1183,8 @@ export function xaMpatRejectsNilP(p: unknown, allowAdt: unknown, stbl: unknown):
  * Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
  * non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
  */
-export function xaMpatSrtFieldsLoop(items: unknown, acc: unknown): unknown {
+// local
+function xaMpatSrtFieldsLoop(items: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return reverse(acc);
   } else if ((!pairp(items))) {
@@ -1162,7 +1216,8 @@ export function xaMpatSrtFieldsLoop(items: unknown, acc: unknown): unknown {
 }
 
 /** Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil. */
-export function xaMpatSrtRec(srt: unknown): unknown {
+// local
+function xaMpatSrtRec(srt: unknown): unknown {
   if ((al_truthy(xaRecTypeP(srt)) && al_truthy(xaAsmProperListP(srt)))) {
     const fs = xaMpatSrtFieldsLoop(tail(srt), null);
     if (((!(fs === null)) || (tail(srt) === null) || al_truthy(xaRecSymIsP(head(tail(srt)), "&open")))) {
@@ -1179,7 +1234,8 @@ export function xaMpatSrtRec(srt: unknown): unknown {
  * Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
  * `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
  */
-export function xaMpatFieldHkind(f: unknown, closed: unknown, top: unknown, ctx: unknown): unknown {
+// local
+function xaMpatFieldHkind(f: unknown, closed: unknown, top: unknown, ctx: unknown): unknown {
   const kstr = head(f);
   const mode = nth(1n, f);
   const rinfo = (al_truthy(top) ? nth(4n, ctx) : null);
@@ -1216,7 +1272,8 @@ export function xaMpatFieldHkind(f: unknown, closed: unknown, top: unknown, ctx:
 }
 
 /** Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order. */
-export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unknown, closed: unknown, rsum: unknown, ctx: unknown, items: unknown, hks: unknown, nreq: unknown, gid: unknown): unknown {
+// local
+function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unknown, closed: unknown, rsum: unknown, ctx: unknown, items: unknown, hks: unknown, nreq: unknown, gid: unknown): unknown {
   if ((fs === null)) {
     return [reverse(items), hks, nreq, gid];
   } else {
@@ -1249,7 +1306,8 @@ export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unkn
  * Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
  * per-field probe items and the closed count test.
  */
-export function xaMpatPcRecord(p: unknown, v: unknown, sdx: unknown, top: unknown, rem: unknown, steps: unknown, gid: unknown, ctx: unknown): unknown {
+// local
+function xaMpatPcRecord(p: unknown, v: unknown, sdx: unknown, top: unknown, rem: unknown, steps: unknown, gid: unknown, ctx: unknown): unknown {
   const pr = xaMpatParseRec(p);
   const closed = al_bool((!(al_truthy(nth(1n, pr)))));
   const rsum = xaMpatSummary(p, nth(2n, ctx), nth(3n, ctx));
@@ -1264,7 +1322,8 @@ export function xaMpatPcRecord(p: unknown, v: unknown, sdx: unknown, top: unknow
  * Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
  * defaulted field probes to Phase 2 so failing arms never touch them.
  */
-export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: unknown, gid: unknown, ctx: unknown): unknown {
+// local
+function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: unknown, gid: unknown, ctx: unknown): unknown {
   const f = nth(1n, it);
   const m = nth(2n, it);
   const msdx = nth(3n, it);
@@ -1355,7 +1414,8 @@ export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: 
 }
 
 /** Compiles one pattern item; returns `(stk steps outs gid)`. */
-export function xaMpatPcPat(it: unknown, rem: unknown, steps: unknown, outs: unknown, gid: unknown, ctx: unknown): unknown {
+// local
+function xaMpatPcPat(it: unknown, rem: unknown, steps: unknown, outs: unknown, gid: unknown, ctx: unknown): unknown {
   const p = nth(1n, it);
   const v = nth(2n, it);
   const sdx = nth(3n, it);
@@ -1412,7 +1472,8 @@ export function xaMpatPcPat(it: unknown, rem: unknown, steps: unknown, outs: unk
 }
 
 /** Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first). */
-export function xaMpatPcLoop(stk: unknown, steps: unknown, dflts: unknown, outs: unknown, gid: unknown, ctx: unknown): unknown {
+// local
+function xaMpatPcLoop(stk: unknown, steps: unknown, dflts: unknown, outs: unknown, gid: unknown, ctx: unknown): unknown {
   if ((stk === null)) {
     return [steps, dflts, outs, gid];
   } else {
@@ -1440,7 +1501,8 @@ export function xaMpatPcLoop(stk: unknown, steps: unknown, dflts: unknown, outs:
  * Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
  * `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
  */
-export function xaMpatPcDflts(ds: unknown, binds: unknown, outs: unknown, gid: unknown, stbl: unknown): unknown {
+// local
+function xaMpatPcDflts(ds: unknown, binds: unknown, outs: unknown, gid: unknown, stbl: unknown): unknown {
   if ((ds === null)) {
     return [reverse(binds), outs, gid];
   } else {
@@ -1467,7 +1529,8 @@ export function xaMpatPcDflts(ds: unknown, binds: unknown, outs: unknown, gid: u
 }
 
 /** Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`. */
-export function xaMpatProbe(pat: unknown, g: unknown, ctx: unknown, gid: unknown): unknown {
+// local
+function xaMpatProbe(pat: unknown, g: unknown, ctx: unknown, gid: unknown): unknown {
   const r = xaMpatPcLoop([[0n, pat, g, g, true]], null, null, null, gid, ctx);
   const d = xaMpatPcDflts(reverse(nth(1n, r)), null, nth(2n, r), nth(3n, r), nth(3n, ctx));
   return [nth(0n, r), nth(0n, d), nth(1n, d), nth(2n, d)];
@@ -1477,7 +1540,8 @@ export function xaMpatProbe(pat: unknown, g: unknown, ctx: unknown, gid: unknown
  * Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
  * (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
  */
-export function xaMpatFold(steps: unknown, acc: unknown, fail: unknown): unknown {
+// local
+function xaMpatFold(steps: unknown, acc: unknown, fail: unknown): unknown {
   if ((steps === null)) {
     return acc;
   } else if (al_eq(head(head(steps)), sym("b"))) {
@@ -1489,7 +1553,8 @@ export function xaMpatFold(steps: unknown, acc: unknown, fail: unknown): unknown
 }
 
 /** `(tmp sdx)` an alternative recorded for binder `x`, matched case-insensitively. */
-export function xaMpatOutOf(x: unknown, outs: unknown): unknown {
+// local
+function xaMpatOutOf(x: unknown, outs: unknown): unknown {
   if ((outs === null)) {
     throw new Error(("Match error: or-pattern alternatives must bind identical variables, missing " + al_str(x)));
   } else if (al_equal(stringDowncase(al_str(head(head(outs)))), stringDowncase(al_str(x)))) {
@@ -1500,7 +1565,8 @@ export function xaMpatOutOf(x: unknown, outs: unknown): unknown {
 }
 
 /** Temporaries (and descriptors) of every binder in `vnames` order: returns `(tmps . sdxs)`. */
-export function xaMpatOutsFor(vnames: unknown, outs: unknown, tmps: unknown, sdxs: unknown): unknown {
+// local
+function xaMpatOutsFor(vnames: unknown, outs: unknown, tmps: unknown, sdxs: unknown): unknown {
   if ((vnames === null)) {
     return cons(reverse(tmps), reverse(sdxs));
   } else {
@@ -1510,7 +1576,8 @@ export function xaMpatOutsFor(vnames: unknown, outs: unknown, tmps: unknown, sdx
 }
 
 /** Success and failure results of an alternative's probe for `nv` binders. */
-export function xaMpatSucc(nv: unknown, tmps: unknown): unknown {
+// local
+function xaMpatSucc(nv: unknown, tmps: unknown): unknown {
   if (al_equal(nv, 0n)) {
     return true;
   } else if ((nv <= 7n)) {
@@ -1521,7 +1588,8 @@ export function xaMpatSucc(nv: unknown, tmps: unknown): unknown {
 }
 
 /** Failure result matching `xa-mpat-succ`. */
-export function xaMpatFail(nv: unknown): unknown {
+// local
+function xaMpatFail(nv: unknown): unknown {
   if (((nv > 0n) && (nv <= 7n))) {
     return cons(sym("values"), xaMacMkNils((nv + 1n), null));
   } else {
@@ -1530,7 +1598,8 @@ export function xaMpatFail(nv: unknown): unknown {
 }
 
 /** Compiles every alternative into its probe expression; returns `(codes sdx-lists gid)` in order. */
-export function xaMpatAltCodes(alts: unknown, vnames: unknown, nv: unknown, ctx: unknown, gid: unknown, codes: unknown, sdxl: unknown): unknown {
+// local
+function xaMpatAltCodes(alts: unknown, vnames: unknown, nv: unknown, ctx: unknown, gid: unknown, codes: unknown, sdxl: unknown): unknown {
   if ((alts === null)) {
     return [reverse(codes), reverse(sdxl), gid];
   } else {
@@ -1544,7 +1613,8 @@ export function xaMpatAltCodes(alts: unknown, vnames: unknown, nv: unknown, ctx:
 }
 
 /** Fresh gensyms, `n` of them; returns `(syms . gid)`. */
-export function xaMpatGensyms(n: unknown, gid: unknown, acc: unknown): unknown {
+// local
+function xaMpatGensyms(n: unknown, gid: unknown, acc: unknown): unknown {
   if ((n <= 0n)) {
     return cons(reverse(acc), gid);
   } else {
@@ -1554,7 +1624,8 @@ export function xaMpatGensyms(n: unknown, gid: unknown, acc: unknown): unknown {
 }
 
 /** Chains alternative probes (reversed list) so the first that matches supplies the binder values. */
-export function xaMpatChainAlts(rcodes: unknown, nv: unknown, acc: unknown, gid: unknown): unknown {
+// local
+function xaMpatChainAlts(rcodes: unknown, nv: unknown, acc: unknown, gid: unknown): unknown {
   if ((rcodes === null)) {
     return cons(acc, gid);
   } else {
@@ -1579,7 +1650,8 @@ export function xaMpatChainAlts(rcodes: unknown, nv: unknown, acc: unknown, gid:
 }
 
 /** The i-th descriptor of every alternative, de-duplicated, as an `__xa_msrc` spec. */
-export function xaMpatMsrc(sdxl: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaMpatMsrc(sdxl: unknown, i: unknown, acc: unknown): unknown {
   if ((sdxl === null)) {
     return cons(sym("__xa_msrc"), reverse(acc));
   } else {
@@ -1589,7 +1661,8 @@ export function xaMpatMsrc(sdxl: unknown, i: unknown, acc: unknown): unknown {
 }
 
 /** Binder bindings at the arm site: each binder reads its slot through an `__xa_msrc` typing marker. */
-export function xaMpatSiteBinds(vnames: unknown, slots: unknown, sdxl: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaMpatSiteBinds(vnames: unknown, slots: unknown, sdxl: unknown, i: unknown, acc: unknown): unknown {
   if ((vnames === null)) {
     return reverse(acc);
   } else {
@@ -1598,7 +1671,8 @@ export function xaMpatSiteBinds(vnames: unknown, slots: unknown, sdxl: unknown, 
 }
 
 /** Slot reads of a packed binder vector `pk` (slot 0 is the success flag). */
-export function xaMpatPkSlots(n: unknown, pk: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaMpatPkSlots(n: unknown, pk: unknown, i: unknown, acc: unknown): unknown {
   if ((i > n)) {
     return reverse(acc);
   } else {
@@ -1607,7 +1681,8 @@ export function xaMpatPkSlots(n: unknown, pk: unknown, i: unknown, acc: unknown)
 }
 
 /** Symbols occurring in an expression (explicit stack), added to an AVL set. */
-export function xaMpatSymsIn(stk: unknown, acc: unknown): unknown {
+// local
+function xaMpatSymsIn(stk: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else if (pairp(head(stk))) {
@@ -1620,7 +1695,8 @@ export function xaMpatSymsIn(stk: unknown, acc: unknown): unknown {
 }
 
 /** Keeps the temporaries (newest-first steps) that binders need, transitively; returns binds in order. */
-export function xaMpatNeededBinds(steps: unknown, need: unknown, acc: unknown): unknown {
+// local
+function xaMpatNeededBinds(steps: unknown, need: unknown, acc: unknown): unknown {
   if ((steps === null)) {
     return acc;
   } else if ((al_eq(head(head(steps)), sym("b")) && al_truthy(xaSbHasP(al_str(nth(1n, head(steps))), need)))) {
@@ -1631,7 +1707,8 @@ export function xaMpatNeededBinds(steps: unknown, need: unknown, acc: unknown): 
 }
 
 /** Wraps `e` in `let*` over `bnds` when there are any. */
-export function xaMpatLetStar(bnds: unknown, e: unknown): unknown {
+// local
+function xaMpatLetStar(bnds: unknown, e: unknown): unknown {
   if ((bnds === null)) {
     return e;
   } else {
@@ -1643,7 +1720,8 @@ export function xaMpatLetStar(bnds: unknown, e: unknown): unknown {
  * Record-free single-alternative arm: a pure test, then the binders re-read their positions (pure projections)
  * inside the accepted branch, exactly like an ordinary pattern arm.
  */
-export function xaMpatSimpleArm(alt: unknown, vnames: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
+// local
+function xaMpatSimpleArm(alt: unknown, vnames: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
   const pr = xaMpatProbe(alt, nth(0n, ctx), ctx, gid);
   const ts = xaMpatOutsFor(vnames, nth(2n, pr), null, null);
   const tst = xaMpatFold(nth(0n, pr), true, null);
@@ -1660,12 +1738,14 @@ export function xaMpatSimpleArm(alt: unknown, vnames: unknown, hasg: unknown, gu
 }
 
 /** True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat. */
-export function xaMpatTrivialFailP(e: unknown): unknown {
+// local
+function xaMpatTrivialFailP(e: unknown): unknown {
   return (al_bool((!pairp(e))) || al_equal(e, [sym("__xa_b_error"), "Match failure"]));
 }
 
 /** Number of non-trivial `'t` test steps in `steps`. */
-export function xaMpatCountTests(steps: unknown, acc: unknown): unknown {
+// local
+function xaMpatCountTests(steps: unknown, acc: unknown): unknown {
   if ((steps === null)) {
     return acc;
   } else if ((al_eq(head(head(steps)), true) && (!(al_eq(nth(1n, head(steps)), true))))) {
@@ -1676,7 +1756,8 @@ export function xaMpatCountTests(steps: unknown, acc: unknown): unknown {
 }
 
 /** True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat). */
-export function xaMpatSmallExprLoop(stk: unknown, n: unknown, lim: unknown): unknown {
+// local
+function xaMpatSmallExprLoop(stk: unknown, n: unknown, lim: unknown): unknown {
   if ((n > lim)) {
     return null;
   } else if ((stk === null)) {
@@ -1689,7 +1770,8 @@ export function xaMpatSmallExprLoop(stk: unknown, n: unknown, lim: unknown): unk
 }
 
 /** True when `e` fits within `lim` AST nodes. */
-export function xaMpatSmallExprP(e: unknown, lim: unknown): unknown {
+// local
+function xaMpatSmallExprP(e: unknown, lim: unknown): unknown {
   return xaMpatSmallExprLoop([e], 0n, lim);
 }
 
@@ -1697,7 +1779,8 @@ export function xaMpatSmallExprP(e: unknown, lim: unknown): unknown {
  * Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
  * defaults and binder bindings without `mv-let` / `values` scaffolding.
  */
-export function xaMpatDirectRecArm(alt: unknown, vnames: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
+// local
+function xaMpatDirectRecArm(alt: unknown, vnames: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
   const pr = xaMpatProbe(alt, nth(0n, ctx), ctx, gid);
   const ts = xaMpatOutsFor(vnames, nth(2n, pr), null, null);
   if ((xaMpatCountTests(nth(0n, pr), 0n) <= 4n)) {
@@ -1715,7 +1798,8 @@ export function xaMpatDirectRecArm(alt: unknown, vnames: unknown, body: unknown,
 }
 
 /** Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression. */
-export function xaMpatMvWrap(code: unknown, sdxl: unknown, vnames: unknown, nv: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, gid: unknown): unknown {
+// local
+function xaMpatMvWrap(code: unknown, sdxl: unknown, vnames: unknown, nv: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, gid: unknown): unknown {
   if (al_equal(nv, 0n)) {
     return cons([sym("if"), (al_truthy(hasg) ? [sym("if"), code, guard, null] : code), body, next], gid);
   } else if ((nv <= 7n)) {
@@ -1735,7 +1819,8 @@ export function xaMpatMvWrap(code: unknown, sdxl: unknown, vnames: unknown, nv: 
 }
 
 /** Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`. */
-export function xaMpatRichArm(pat: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
+// local
+function xaMpatRichArm(pat: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
   const allowAdt = nth(2n, ctx);
   const stbl = nth(3n, ctx);
   const _v = xaMpatValidateLoop([cons(pat, null)], stbl);
@@ -1757,7 +1842,8 @@ export function xaMpatRichArm(pat: unknown, hasg: unknown, guard: unknown, body:
  * Arm with records or several alternatives: one probe expression yields the success flag and binder values
  * (`mv-let` up to 7 binders, a packed vector beyond), so nothing is re-probed and no default runs twice.
  */
-export function xaMpatMvArm(alts: unknown, vnames: unknown, nv: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
+// local
+function xaMpatMvArm(alts: unknown, vnames: unknown, nv: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
   const ac = xaMpatAltCodes(alts, vnames, nv, ctx, gid, null, null);
   const rc = reverse(nth(0n, ac));
   const ch = xaMpatChainAlts(tail(rc), nv, head(rc), nth(2n, ac));
@@ -1765,12 +1851,14 @@ export function xaMpatMvArm(alts: unknown, vnames: unknown, nv: unknown, hasg: u
 }
 
 /** True for an irrefutable sub-pattern: a binder or `_`. */
-export function xaMpatIrrefP(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
+// local
+function xaMpatIrrefP(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
   return al_or(xaMpatWildP(p), () => xaMacPatVarSymP(p, allowAdt, stbl));
 }
 
 /** True when every pattern of `ps` is irrefutable. */
-export function xaMpatAllIrrefP(ps: unknown, allowAdt: unknown, stbl: unknown): unknown {
+// local
+function xaMpatAllIrrefP(ps: unknown, allowAdt: unknown, stbl: unknown): unknown {
   if ((ps === null)) {
     return true;
   } else if (al_truthy(xaMpatIrrefP(head(ps), allowAdt, stbl))) {
@@ -1781,7 +1869,8 @@ export function xaMpatAllIrrefP(ps: unknown, allowAdt: unknown, stbl: unknown): 
 }
 
 /** Summary of a literal or quoted atom pattern. */
-export function xaMpatSumAtom(p: unknown): unknown {
+// local
+function xaMpatSumAtom(p: unknown): unknown {
   if ((p === null)) {
     return ["nil"];
   } else if (al_eq(p, true)) {
@@ -1819,7 +1908,8 @@ export function xaMpatSumAtom(p: unknown): unknown {
 }
 
 /** Summary of a struct or variant pattern (`args` nil for a nullary variant symbol). */
-export function xaMpatSumNominal(hn: unknown, args: unknown, allowAdt: unknown, stbl: unknown): unknown {
+// local
+function xaMpatSumNominal(hn: unknown, args: unknown, allowAdt: unknown, stbl: unknown): unknown {
   const shit = xaAvlGet(hn, stbl);
   const vrec = xaSbGetVal(("__data_var:" + hn), stbl);
   if ((!(shit === null))) {
@@ -1832,7 +1922,8 @@ export function xaMpatSumNominal(hn: unknown, args: unknown, allowAdt: unknown, 
 }
 
 /** Explicit-stack summary builder (records and `or` recurse through frames). */
-export function xaMpatSumEval(p: unknown, allowAdt: unknown, stbl: unknown, kstk: unknown): unknown {
+// local
+function xaMpatSumEval(p: unknown, allowAdt: unknown, stbl: unknown, kstk: unknown): unknown {
   const hn = xaMpatHn(p);
   if (al_truthy(xaMpatIrrefP(p, allowAdt, stbl))) {
     return xaMpatSumCont(["w"], allowAdt, stbl, kstk);
@@ -1876,7 +1967,8 @@ export function xaMpatSumEval(p: unknown, allowAdt: unknown, stbl: unknown, kstk
 }
 
 /** Continuation of `xa-mpat-sum-eval`. */
-export function xaMpatSumCont(val: unknown, allowAdt: unknown, stbl: unknown, kstk: unknown): unknown {
+// local
+function xaMpatSumCont(val: unknown, allowAdt: unknown, stbl: unknown, kstk: unknown): unknown {
   if ((kstk === null)) {
     return val;
   } else {
@@ -1904,17 +1996,20 @@ export function xaMpatSumCont(val: unknown, allowAdt: unknown, stbl: unknown, ks
 }
 
 /** Summary of a top-level arm pattern. */
-export function xaMpatSummary(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
+// local
+function xaMpatSummary(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
   return xaMpatSumEval(p, allowAdt, stbl, null);
 }
 
 /** Data type of a top-level variant summary (a variant, or an `or` of variants of one data type), else nil. */
-export function xaMpatSumData(s: unknown): unknown {
+// local
+function xaMpatSumData(s: unknown): unknown {
   return xaMpatSumDataLoop([s], null);
 }
 
 /** Worklist of `xa-mpat-sum-data`: every leaf must be a variant summary of the same data type. */
-export function xaMpatSumDataLoop(stk: unknown, d: unknown): unknown {
+// local
+function xaMpatSumDataLoop(stk: unknown, d: unknown): unknown {
   if ((stk === null)) {
     return d;
   } else if (al_equal(head(head(stk)), "var")) {
@@ -1931,7 +2026,8 @@ export function xaMpatSumDataLoop(stk: unknown, d: unknown): unknown {
 }
 
 /** Distinct data types of top-level variant summaries. */
-export function xaMpatSumDatas(sums: unknown, acc: unknown): unknown {
+// local
+function xaMpatSumDatas(sums: unknown, acc: unknown): unknown {
   if ((sums === null)) {
     return reverse(acc);
   } else {
@@ -1941,7 +2037,8 @@ export function xaMpatSumDatas(sums: unknown, acc: unknown): unknown {
 }
 
 /** Matrix-view clauses whose top-level summary is a variant arm of data type `d`. */
-export function xaMpatDataScls(mscls: unknown, sums: unknown, d: unknown, acc: unknown): unknown {
+// local
+function xaMpatDataScls(mscls: unknown, sums: unknown, d: unknown, acc: unknown): unknown {
   if ((mscls === null)) {
     return reverse(acc);
   } else {
@@ -1950,7 +2047,8 @@ export function xaMpatDataScls(mscls: unknown, sums: unknown, d: unknown, acc: u
 }
 
 /** Variants of `vmeta` that the unguarded variant arms `dscls` do not cover (Maranget matrix per variant). */
-export function xaMpatMissingVars(vmeta: unknown, drec: unknown, dscls: unknown, stbl: unknown, acc: unknown): unknown {
+// local
+function xaMpatMissingVars(vmeta: unknown, drec: unknown, dscls: unknown, stbl: unknown, acc: unknown): unknown {
   if ((vmeta === null)) {
     return reverse(acc);
   } else {
@@ -1965,7 +2063,8 @@ export function xaMpatMissingVars(vmeta: unknown, drec: unknown, dscls: unknown,
 }
 
 /** Per data type of the arms: `(data (variants ...) (uncovered-by-variant-arms ...))`. */
-export function xaMpatAdtInfo(datas: unknown, mscls: unknown, sums: unknown, stbl: unknown, acc: unknown): unknown {
+// local
+function xaMpatAdtInfo(datas: unknown, mscls: unknown, sums: unknown, stbl: unknown, acc: unknown): unknown {
   if ((datas === null)) {
     return reverse(acc);
   } else {
@@ -1978,12 +2077,14 @@ export function xaMpatAdtInfo(datas: unknown, mscls: unknown, sums: unknown, stb
 }
 
 /** True for the synthetic wildcard `__xa_msyn` that `if-match` / `when-match` place in their fallback arm. */
-export function xaMpatSynP(p: unknown): unknown {
+// local
+function xaMpatSynP(p: unknown): unknown {
   return (symbolp(p) && (al_bool((!(p === null))) && al_equal(al_str(p), "__xa_msyn")));
 }
 
 /** Data type of a top-level variant pattern (a variant, a nullary variant symbol or an `or` of them), else nil. */
-export function xaMpatTopData(p: unknown, stbl: unknown): unknown {
+// local
+function xaMpatTopData(p: unknown, stbl: unknown): unknown {
   const hn = ((symbolp(p) && (!(p === null)) && (!(al_eq(p, true)))) ? stringDowncase(al_str(p)) : (al_truthy(xaMpatRecP(p)) ? "" : xaMpatHn(p)));
   if (al_equal(hn, "or")) {
     if (pairp(tail(p))) {
@@ -2004,7 +2105,8 @@ export function xaMpatTopData(p: unknown, stbl: unknown): unknown {
 }
 
 /** Top-level alternatives of a clause pattern: the leaves of nested top-level `or` patterns, else the pattern. */
-export function xaMpatTopAlts(stk: unknown, acc: unknown, n: unknown): unknown {
+// local
+function xaMpatTopAlts(stk: unknown, acc: unknown, n: unknown): unknown {
   if (((stk === null) || (n > 4096n))) {
     return reverse(acc);
   } else if ((al_equal(xaMpatHn(head(stk)), "or") && al_truthy(xaAsmProperListP(tail(head(stk)))))) {
@@ -2015,7 +2117,8 @@ export function xaMpatTopAlts(stk: unknown, acc: unknown, n: unknown): unknown {
 }
 
 /** Scans split clauses for the typed-match triggers; returns `(rich-any rich-top nil-arm datas)`. */
-export function xaMpatScanScls(scls: unknown, stbl: unknown, rich: unknown, top: unknown, nilp: unknown, datas: unknown): unknown {
+// local
+function xaMpatScanScls(scls: unknown, stbl: unknown, rich: unknown, top: unknown, nilp: unknown, datas: unknown): unknown {
   if ((scls === null)) {
     return [rich, top, nilp, datas];
   } else {
@@ -2025,7 +2128,8 @@ export function xaMpatScanScls(scls: unknown, stbl: unknown, rich: unknown, top:
 }
 
 /** Folds the top-level alternatives of one clause into the scan state, then continues with the next clause. */
-export function xaMpatScanAlts(scls: unknown, stbl: unknown, rich: unknown, top: unknown, nilp: unknown, datas: unknown, alts: unknown): unknown {
+// local
+function xaMpatScanAlts(scls: unknown, stbl: unknown, rich: unknown, top: unknown, nilp: unknown, datas: unknown, alts: unknown): unknown {
   if ((alts === null)) {
     return xaMpatScanScls(scls, stbl, rich, top, nilp, datas);
   } else {
@@ -2074,7 +2178,8 @@ export function xaMpatDesynClauses(clauses: unknown, acc: unknown): unknown {
 }
 
 /** Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before. */
-export function xaMpatRichLoop(rscls: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, acc: unknown): unknown {
+// local
+function xaMpatRichLoop(rscls: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, acc: unknown): unknown {
   if ((rscls === null)) {
     return cons(acc, gid);
   } else {
@@ -2092,7 +2197,8 @@ export function xaMpatRichLoop(rscls: unknown, g: unknown, allowAdt: unknown, st
 }
 
 /** Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list). */
-export function xaMpatPriors(scls: unknown, sums: unknown, acc: unknown, out: unknown): unknown {
+// local
+function xaMpatPriors(scls: unknown, sums: unknown, acc: unknown, out: unknown): unknown {
   if ((scls === null)) {
     return reverse(out);
   } else {
@@ -2104,7 +2210,8 @@ export function xaMpatPriors(scls: unknown, sums: unknown, acc: unknown, out: un
  * One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
  * binder arm binds the residual; record and type arms go through the probe compiler.
  */
-export function xaMpatTypedArm(scl: unknown, sum_2: unknown, pri: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, next: unknown): unknown {
+// local
+function xaMpatTypedArm(scl: unknown, sum_2: unknown, pri: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, next: unknown): unknown {
   const pat = nth(0n, scl);
   const hasg = nth(1n, scl);
   const guard = nth(2n, scl);
@@ -2140,7 +2247,8 @@ export function xaMpatTypedArm(scl: unknown, sum_2: unknown, pri: unknown, g: un
 }
 
 /** Typed chain over reversed clauses with their summaries and priors (all reversed). */
-export function xaMpatTypedLoop(rscls: unknown, rsums: unknown, rpris: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, acc: unknown): unknown {
+// local
+function xaMpatTypedLoop(rscls: unknown, rsums: unknown, rpris: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, acc: unknown): unknown {
   if ((rscls === null)) {
     return cons(acc, gid);
   } else {
@@ -2151,7 +2259,8 @@ export function xaMpatTypedLoop(rscls: unknown, rsums: unknown, rpris: unknown, 
 }
 
 /** Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting. */
-export function xaMpatCountRecFields(fs: unknown, firstP: unknown, fset: unknown, cnts: unknown, order: unknown): unknown {
+// local
+function xaMpatCountRecFields(fs: unknown, firstP: unknown, fset: unknown, cnts: unknown, order: unknown): unknown {
   if ((fs === null)) {
     return [fset, cnts, order];
   } else {
@@ -2165,7 +2274,8 @@ export function xaMpatCountRecFields(fs: unknown, firstP: unknown, fset: unknown
 }
 
 /** Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order). */
-export function xaMpatRunKeyStats(scls: unknown, firstP: unknown, fset: unknown, cnts: unknown, order: unknown): unknown {
+// local
+function xaMpatRunKeyStats(scls: unknown, firstP: unknown, fset: unknown, cnts: unknown, order: unknown): unknown {
   if ((scls === null)) {
     return [fset, cnts, reverse(order)];
   } else {
@@ -2176,7 +2286,8 @@ export function xaMpatRunKeyStats(scls: unknown, firstP: unknown, fset: unknown,
 }
 
 /** Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms). */
-export function xaMpatSelectHoist(order: unknown, fset: unknown, cnts: unknown, lim: unknown, acc: unknown): unknown {
+// local
+function xaMpatSelectHoist(order: unknown, fset: unknown, cnts: unknown, lim: unknown, acc: unknown): unknown {
   if (((order === null) || (lim <= 0n))) {
     return reverse(acc);
   } else {
@@ -2191,7 +2302,8 @@ export function xaMpatSelectHoist(order: unknown, fset: unknown, cnts: unknown, 
 }
 
 /** Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order. */
-export function xaMpatAllocFcache(keys: unknown, g: unknown, mok: unknown, gid: unknown, fcache: unknown, binds: unknown): unknown {
+// local
+function xaMpatAllocFcache(keys: unknown, g: unknown, mok: unknown, gid: unknown, fcache: unknown, binds: unknown): unknown {
   if ((keys === null)) {
     return [fcache, reverse(binds), gid];
   } else {
@@ -2208,7 +2320,8 @@ export function xaMpatAllocFcache(keys: unknown, g: unknown, mok: unknown, gid: 
  * Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
  * top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
  */
-export function xaMpatChunkArms(scls: unknown, sums: unknown, pris: unknown, rScls: unknown, rSums: unknown, rPris: unknown, acc: unknown): unknown {
+// local
+function xaMpatChunkArms(scls: unknown, sums: unknown, pris: unknown, rScls: unknown, rSums: unknown, rPris: unknown, acc: unknown): unknown {
   if ((scls === null)) {
     return xaMpatFlushRun(rScls, rSums, rPris, acc);
   } else if (al_truthy(xaMpatRecP(nth(0n, head(scls))))) {
@@ -2228,7 +2341,8 @@ export function xaMpatChunkArms(scls: unknown, sums: unknown, pris: unknown, rSc
 }
 
 /** Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`). */
-export function xaMpatFlushRun(rScls: unknown, rSums: unknown, rPris: unknown, acc: unknown): unknown {
+// local
+function xaMpatFlushRun(rScls: unknown, rSums: unknown, rPris: unknown, acc: unknown): unknown {
   if ((rScls === null)) {
     return acc;
   } else if ((tail(rScls) === null)) {
@@ -2247,7 +2361,8 @@ export function xaMpatFlushRun(rScls: unknown, rSums: unknown, rPris: unknown, a
 }
 
 /** Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key. */
-export function xaMpatCompileRecRun(ch: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, typedP: unknown, gid: unknown, acc: unknown): unknown {
+// local
+function xaMpatCompileRecRun(ch: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, typedP: unknown, gid: unknown, acc: unknown): unknown {
   const rscls = nth(1n, ch);
   const rsums = nth(2n, ch);
   const rpris = nth(3n, ch);
@@ -2270,7 +2385,8 @@ export function xaMpatCompileRecRun(ch: unknown, g: unknown, allowAdt: unknown, 
 }
 
 /** Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms. */
-export function xaMpatCompileChunks(rchunks: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, typedP: unknown, gid: unknown, acc: unknown): unknown {
+// local
+function xaMpatCompileChunks(rchunks: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, typedP: unknown, gid: unknown, acc: unknown): unknown {
   if ((rchunks === null)) {
     return cons(acc, gid);
   } else {
@@ -2303,7 +2419,8 @@ export function xaMpatCompileChunks(rchunks: unknown, g: unknown, allowAdt: unkn
 }
 
 /** Summaries of every clause. */
-export function xaMpatSummaries(scls: unknown, allowAdt: unknown, stbl: unknown, acc: unknown): unknown {
+// local
+function xaMpatSummaries(scls: unknown, allowAdt: unknown, stbl: unknown, acc: unknown): unknown {
   if ((scls === null)) {
     return reverse(acc);
   } else {
@@ -2312,7 +2429,8 @@ export function xaMpatSummaries(scls: unknown, allowAdt: unknown, stbl: unknown,
 }
 
 /** `(pat summary guarded-p synthetic-p)` per arm for the `__xa_mexh` marker. */
-export function xaMpatMexhArms(scls: unknown, sums: unknown, synidx: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaMpatMexhArms(scls: unknown, sums: unknown, synidx: unknown, i: unknown, acc: unknown): unknown {
   if ((scls === null)) {
     return reverse(acc);
   } else {
@@ -2321,7 +2439,8 @@ export function xaMpatMexhArms(scls: unknown, sums: unknown, synidx: unknown, i:
 }
 
 /** Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`. */
-export function xaMpatSynSplit(scls: unknown): unknown {
+// local
+function xaMpatSynSplit(scls: unknown): unknown {
   const n = xaListLen(scls);
   if (((n > 0n) && al_truthy(xaMpatSynP(head(nth((n - 1n), scls)))))) {
     return cons((n - 1n), xaMpatDesynClauses(scls, null));
@@ -2361,7 +2480,8 @@ export function xaMpatExpandMatch(scrut: unknown, scls0: unknown, stbl0: unknown
 }
 
 /** Validates the record and type patterns of every clause. */
-export function xaMpatValidateAll(scls: unknown, stbl: unknown): unknown {
+// local
+function xaMpatValidateAll(scls: unknown, stbl: unknown): unknown {
   if ((scls === null)) {
     return true;
   } else {
@@ -2376,7 +2496,8 @@ export function xaMpatBformNameP(s: unknown): unknown {
 }
 
 /** True for a symbol usable as a binder: not `nil`, `t`, `_`, a keyword, reserved internal name, or empty. */
-export function xaMpatVarOkP(x: unknown): unknown {
+// local
+function xaMpatVarOkP(x: unknown): unknown {
   return (
     symbolp(x)
       ? (
@@ -2405,7 +2526,8 @@ export function xaMpatVarOkP(x: unknown): unknown {
 }
 
 /** True for a binding entry `(x e)` or `((x T) e)`. */
-export function xaMpatBndOkP(b: unknown): unknown {
+// local
+function xaMpatBndOkP(b: unknown): unknown {
   return (
     pairp(b)
       ? (
@@ -2433,7 +2555,8 @@ export function xaMpatBndOkP(b: unknown): unknown {
 }
 
 /** True when every entry of a binding list is well formed. */
-export function xaMpatBndsOkP(bs: unknown): unknown {
+// local
+function xaMpatBndsOkP(bs: unknown): unknown {
   if ((bs === null)) {
     return true;
   } else if ((pairp(bs) === null)) {
@@ -2446,7 +2569,8 @@ export function xaMpatBndsOkP(bs: unknown): unknown {
 }
 
 /** Normalizes the binding spec of `if-some` / `when-some` into a binding list, or raises the shape diagnostic. */
-export function xaMpatSomeBnds(nm: unknown, spec: unknown): unknown {
+// local
+function xaMpatSomeBnds(nm: unknown, spec: unknown): unknown {
   if ((pairp(spec) && symbolp(head(spec)) && al_truthy(xaMpatBndOkP(spec)))) {
     return [spec];
   } else if ((pairp(spec) && pairp(head(spec)) && al_truthy(xaMpatBndsOkP(spec)))) {
@@ -2457,7 +2581,8 @@ export function xaMpatSomeBnds(nm: unknown, spec: unknown): unknown {
 }
 
 /** Binder of entry `b` as written (`x` or `(x T)`) bound to `e` in a `let` binding. */
-export function xaMpatBndAs(b: unknown, e: unknown): unknown {
+// local
+function xaMpatBndAs(b: unknown, e: unknown): unknown {
   return [head(b), e];
 }
 
@@ -2465,7 +2590,8 @@ export function xaMpatBndAs(b: unknown, e: unknown): unknown {
  * `let` bindings of entries `bs` to gensyms `gs`: every binder reads its gensym through an `__xa_nn` (non-nil)
  * marker, which both the generic checker and Pass B's local inferencer type as the non-`nil` part.
  */
-export function xaMpatSomeBinds(bs: unknown, gs: unknown, acc: unknown): unknown {
+// local
+function xaMpatSomeBinds(bs: unknown, gs: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return reverse(acc);
   } else {
@@ -2474,7 +2600,8 @@ export function xaMpatSomeBinds(bs: unknown, gs: unknown, acc: unknown): unknown
 }
 
 /** The `let*` chain of gensyms: g1 = e1, gi = (if (null g{i-1}) nil (let (<b1..b{i-1}>) ei)). */
-export function xaMpatSomeChain(bs: unknown, gs: unknown, done: unknown, dgs: unknown, acc: unknown): unknown {
+// local
+function xaMpatSomeChain(bs: unknown, gs: unknown, done: unknown, dgs: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return reverse(acc);
   } else {
@@ -2565,7 +2692,8 @@ export function xaMpatPslotsP(p: unknown): unknown {
 }
 
 /** Pushes record field items as `(item . "f")` frames, first item on top. */
-export function xaMpatPushItems(ritems: unknown, rem: unknown): unknown {
+// local
+function xaMpatPushItems(ritems: unknown, rem: unknown): unknown {
   if ((ritems === null)) {
     return rem;
   } else {
@@ -2577,7 +2705,8 @@ export function xaMpatPushItems(ritems: unknown, rem: unknown): unknown {
  * Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
  * `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
  */
-export function xaMpatPslotItem(it: unknown, rem: unknown, full: unknown): unknown {
+// local
+function xaMpatPslotItem(it: unknown, rem: unknown, full: unknown): unknown {
   if ((xaAsmProperListP(it) === null)) {
     return cons(null, rem);
   } else if (al_equal(xaListLen(it), 4n)) {
@@ -2597,7 +2726,8 @@ export function xaMpatPslotItem(it: unknown, rem: unknown, full: unknown): unkno
  * Explicit-stack pre-order collection of the type and default slots of a pattern; in `full` mode every maximal
  * record-and-type-free sub-pattern is a `("P" p)` slot (not descended) and every pun a `("B" sym)` slot.
  */
-export function xaMpatPslotsLoop(stk: unknown, acc: unknown, full: unknown): unknown {
+// local
+function xaMpatPslotsLoop(stk: unknown, acc: unknown, full: unknown): unknown {
   if ((stk === null)) {
     return reverse(acc);
   } else {
@@ -2650,7 +2780,8 @@ export function xaMpatPslotsFull(p: unknown): unknown {
  * Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
  * mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
  */
-export function xaMpatPfillItem(it: unknown, vals: unknown, full: unknown): unknown {
+// local
+function xaMpatPfillItem(it: unknown, vals: unknown, full: unknown): unknown {
   if ((xaAsmProperListP(it) === null)) {
     return cons(it, vals);
   } else if (al_equal(xaListLen(it), 4n)) {
@@ -2674,7 +2805,8 @@ export function xaMpatPfillItem(it: unknown, vals: unknown, full: unknown): unkn
 }
 
 /** Rebuilds record items in order; returns `(items . vals)`. */
-export function xaMpatPfillItems(items: unknown, vals: unknown, acc: unknown, full: unknown): unknown {
+// local
+function xaMpatPfillItems(items: unknown, vals: unknown, acc: unknown, full: unknown): unknown {
   if ((items === null)) {
     return cons(reverse(acc), vals);
   } else {
@@ -2684,7 +2816,8 @@ export function xaMpatPfillItems(items: unknown, vals: unknown, acc: unknown, fu
 }
 
 /** Explicit-stack pattern rebuild consuming new slot values in pre-order; returns `(pattern . vals)`. */
-export function xaMpatPfillEval(p: unknown, vals: unknown, kstk: unknown, full: unknown): unknown {
+// local
+function xaMpatPfillEval(p: unknown, vals: unknown, kstk: unknown, full: unknown): unknown {
   const hn = xaMpatHn(p);
   if ((al_truthy(full) && (xaMpatRichP(p) === null))) {
     return xaMpatPfillCont(head(vals), tail(vals), kstk, full);
@@ -2711,7 +2844,8 @@ export function xaMpatPfillEval(p: unknown, vals: unknown, kstk: unknown, full: 
 }
 
 /** Continuation of `xa-mpat-pfill-eval`. */
-export function xaMpatPfillCont(val: unknown, vals: unknown, kstk: unknown, full: unknown): unknown {
+// local
+function xaMpatPfillCont(val: unknown, vals: unknown, kstk: unknown, full: unknown): unknown {
   if ((kstk === null)) {
     return cons(val, vals);
   } else {
@@ -2751,7 +2885,8 @@ export function xaMpatDfltExprs(p: unknown): unknown {
 }
 
 /** Keeps the values of `("D" e)` slots. */
-export function xaMpatDfltExprsLoop(slots: unknown, acc: unknown): unknown {
+// local
+function xaMpatDfltExprsLoop(slots: unknown, acc: unknown): unknown {
   if ((slots === null)) {
     return reverse(acc);
   } else if (al_equal(head(head(slots)), "D")) {
@@ -2765,7 +2900,8 @@ export function xaMpatDfltExprsLoop(slots: unknown, acc: unknown): unknown {
  * Refined-alias marking for `xa-ref-desugar`: wraps the type of every type pattern that names a refined alias in
  * `(__xa_refined T)`, since refined aliases are erased to their base type before the checker sees the pattern.
  */
-export function xaMpatRefMarkSlots(slots: unknown, rtab: unknown, acc: unknown): unknown {
+// local
+function xaMpatRefMarkSlots(slots: unknown, rtab: unknown, acc: unknown): unknown {
   if ((slots === null)) {
     return reverse(acc);
   } else {
@@ -2783,7 +2919,8 @@ export function xaMpatRefMarkSlots(slots: unknown, rtab: unknown, acc: unknown):
 }
 
 /** True when a raw type mentions a refined alias name of `rtab` (outside quotes). */
-export function xaMpatNamesRefinedP(stk: unknown, rtab: unknown): unknown {
+// local
+function xaMpatNamesRefinedP(stk: unknown, rtab: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((symbolp(head(stk)) &&
@@ -2800,7 +2937,8 @@ export function xaMpatNamesRefinedP(stk: unknown, rtab: unknown): unknown {
 }
 
 /** Marks refined-alias pattern types in the clauses of every `match` in `forms` (explicit-stack tree rebuild). */
-export function xaMpatRefMarkEval(e: unknown, rtab: unknown, kstk: unknown): unknown {
+// local
+function xaMpatRefMarkEval(e: unknown, rtab: unknown, kstk: unknown): unknown {
   if ((pairp(e) === null)) {
     return xaMpatRefMarkCont(e, rtab, kstk);
   } else if (al_equal(xaMpatHn(e), "quote")) {
@@ -2828,7 +2966,8 @@ export function xaMpatRefMarkEval(e: unknown, rtab: unknown, kstk: unknown): unk
 }
 
 /** Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked. */
-export function xaMpatRefMarkCont(val: unknown, rtab: unknown, kstk: unknown): unknown {
+// local
+function xaMpatRefMarkCont(val: unknown, rtab: unknown, kstk: unknown): unknown {
   if ((kstk === null)) {
     return val;
   } else {
@@ -2845,7 +2984,8 @@ export function xaMpatRefMarkCont(val: unknown, rtab: unknown, kstk: unknown): u
 }
 
 /** Restores the head a marking sentinel stands for. */
-export function xaMpatRefUnsentinel(r: unknown): unknown {
+// local
+function xaMpatRefUnsentinel(r: unknown): unknown {
   if (al_eq(head(r), sym("__xa_mrm_match"))) {
     return cons(sym("match"), tail(r));
   } else if (al_eq(head(r), sym("__xa_mrm_if_match"))) {
@@ -2858,7 +2998,8 @@ export function xaMpatRefUnsentinel(r: unknown): unknown {
 }
 
 /** Marks the patterns of match clauses. */
-export function xaMpatRefMarkCls(cls: unknown, rtab: unknown, acc: unknown): unknown {
+// local
+function xaMpatRefMarkCls(cls: unknown, rtab: unknown, acc: unknown): unknown {
   if ((pairp(cls) === null)) {
     return xaRevPrepend(acc, cls);
   } else if ((pairp(head(cls)) && al_truthy(xaMpatPslotsP(head(head(cls)))))) {
@@ -2885,7 +3026,8 @@ export function xaMpatRefMark(forms: unknown, rtab: unknown): unknown {
  * `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
  * or in a module body.
  */
-export function xaMpatAliasDefs(stk: unknown, acc: unknown, n: unknown): unknown {
+// local
+function xaMpatAliasDefs(stk: unknown, acc: unknown, n: unknown): unknown {
   if (((stk === null) || (n > 1000000n))) {
     return acc;
   } else {
@@ -2918,7 +3060,8 @@ export function xaMpatRefClosure(defs: unknown, rtab: unknown, n: unknown): unkn
 }
 
 /** One closure pass; returns `(rtab . changed-p)`. */
-export function xaMpatRefClosureStep(defs: unknown, rtab: unknown, changed: unknown): unknown {
+// local
+function xaMpatRefClosureStep(defs: unknown, rtab: unknown, changed: unknown): unknown {
   if ((defs === null)) {
     return cons(rtab, changed);
   } else if (((xaAvlGet(head(head(defs)), rtab) === null) &&
