@@ -132,6 +132,7 @@
          (css-unescape-go s (escape-end s i n) n
            (push-utf8 sb (if (or (fx= v 0) (and (fx>= v 55296) (fx<= v 57343)) (fx> v 1114111)) 65533 v)))))
       ((escape-at? s i n) (css-unescape-go s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
+      ((fx>= (fx+ i 1) n) (strbuf-to-str (push-utf8 sb 65533)))
       ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10)) (css-unescape-go s (fx+ i 3) n sb))
       (t (css-unescape-go s (fx+ i 2) n sb))))
 
@@ -274,7 +275,10 @@
           nil
           (simple-spec-sel? s (fx+ i 1) n)))))
 
-  ;; Pure CSS Selectors Level 4 specificity scanner (bounded depth <= 8; handles #id, .class, [attr], :pseudo, ::pseudo, :where/:is/:not).
+  ;; True when byte b can precede a CSS type selector in `spec-l4-arm`.
+  (def- type-sel-prev? ((b i64)) -> bool (or (ws? b) (fx= b 62) (fx= b 43) (fx= b 126) (fx= b 40) (fx= b 44)))
+
+  ;; Pure CSS Selectors Level 4 specificity scanner (bounded depth <= 8; handles escapes, #id, .class, [attr], :pseudo, ::pseudo, :where/:is/:not).
   (def- spec-l4-arm ((s str) (i i64) (end i64) (a i64) (b i64) (c i64) (in-where bool) (dep i64)) -> i64
     (if (or (fx>= i end) (fx> dep 8))
       (spec-key a b c)
@@ -286,31 +290,38 @@
            (let ((rb (find-close-br s (fx+ i 1) end)))
              (spec-l4-arm s (if (fx< rb 0) end (fx+ rb 1)) end a (if in-where b (fx+ b 1)) c in-where dep)))
           ((fx= ch 35)
-           (spec-l4-arm s (sel-name-end s (fx+ i 1) end) end (if in-where a (fx+ a 1)) b c in-where dep))
+           (spec-l4-arm s (ident-end s (fx+ i 1) end) end (if in-where a (fx+ a 1)) b c in-where dep))
           ((fx= ch 46)
-           (spec-l4-arm s (sel-name-end s (fx+ i 1) end) end a (if in-where b (fx+ b 1)) c in-where dep))
+           (spec-l4-arm s (ident-end s (fx+ i 1) end) end a (if in-where b (fx+ b 1)) c in-where dep))
           ((fx= ch 58)
            (if (and (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 58))
-             (spec-l4-arm s (sel-name-end s (fx+ i 2) end) end a b (if in-where c (fx+ c 1)) in-where dep)
-             (let* ((ne (sel-name-end s (fx+ i 1) end))
+             (spec-l4-arm s (ident-end s (fx+ i 2) end) end a b (if in-where c (fx+ c 1)) in-where dep)
+             (let* ((ne (ident-end s (fx+ i 1) end))
                     (nm (bytes-ascii-downcase (sub s (fx+ i 1) ne))))
-               (if (and (fx< ne end) (fx= (byte s ne) 40))
-                 (let ((rp (find-close-p s (fx+ ne 1) end 1)))
-                   (cond
-                     ((equal nm "where") (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a b c in-where dep))
-                     ((or (equal nm "is") (equal nm "not") (equal nm "has"))
-                      (let* ((sub-sc (if (fx>= dep 8) 0 (spec-l4-list s (fx+ ne 1) (if (fx< rp 0) end rp) 0 (fx+ dep 1))))
-                             (sa (fx/ sub-sc 1000000000000))
-                             (sb (fxmod (fx/ sub-sc 1000000) 1000000))
-                             (sc0 (fxmod sub-sc 1000000)))
-                        (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end
-                          (if in-where a (fx+ a sa)) (if in-where b (fx+ b sb)) (if in-where c (fx+ c sc0)) in-where dep)))
-                     (t (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a (if in-where b (fx+ b 1)) c in-where dep))))
-                 (spec-l4-arm s ne end a (if in-where b (fx+ b 1)) c in-where dep)))))
-          ((and (or (fx= i 0) (ws? (byte s (fx- i 1))) (fx= (byte s (fx- i 1)) 62)
-                    (fx= (byte s (fx- i 1)) 43) (fx= (byte s (fx- i 1)) 126) (fx= (byte s (fx- i 1)) 40) (fx= (byte s (fx- i 1)) 44))
+               (cond
+                 ((and (fx< ne end) (fx= (byte s ne) 40))
+                  (let ((rp (find-close-p s (fx+ ne 1) end 1)))
+                    (cond
+                      ((equal nm "where") (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a b c in-where dep))
+                      ((or (equal nm "is") (equal nm "not") (equal nm "has"))
+                       (let* ((sub-sc (if (fx>= dep 8) 0 (spec-l4-list s (fx+ ne 1) (if (fx< rp 0) end rp) 0 (fx+ dep 1))))
+                              (sa (fx/ sub-sc 1000000000000))
+                              (sb (fxmod (fx/ sub-sc 1000000) 1000000))
+                              (sc0 (fxmod sub-sc 1000000)))
+                         (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end
+                           (if in-where a (fx+ a sa)) (if in-where b (fx+ b sb)) (if in-where c (fx+ c sc0)) in-where dep)))
+                      (t (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a (if in-where b (fx+ b 1)) c in-where dep)))))
+                 ((or (equal nm "before") (equal nm "after") (equal nm "first-line") (equal nm "first-letter"))
+                  (spec-l4-arm s ne end a b (if in-where c (fx+ c 1)) in-where dep))
+                 (t
+                  (spec-l4-arm s ne end a (if in-where b (fx+ b 1)) c in-where dep))))))
+          ((escape-at? s i end)
+           (if (or (fx= i 0) (type-sel-prev? (byte s (fx- i 1))))
+             (spec-l4-arm s (ident-end s i end) end a b (if in-where c (fx+ c 1)) in-where dep)
+             (spec-l4-arm s (escape-end s i end) end a b c in-where dep)))
+          ((and (or (fx= i 0) (type-sel-prev? (byte s (fx- i 1))))
                 (or (and (fx>= ch 97) (fx<= ch 122)) (and (fx>= ch 65) (fx<= ch 90))))
-           (spec-l4-arm s (sel-name-end s i end) end a b (if in-where c (fx+ c 1)) in-where dep))
+           (spec-l4-arm s (ident-end s i end) end a b (if in-where c (fx+ c 1)) in-where dep))
           (t (spec-l4-arm s (fx+ i 1) end a b c in-where dep))))))
 
   (def- find-close-br ((s str) (i i64) (end i64)) -> i64
@@ -444,6 +455,17 @@
            ((or (fx= b 41) (fx= b 93) (fx= b 125)) (decl-seg-end s (fx+ i 1) end (if (fx> depth 0) (fx- depth 1) 0)))
            (t (decl-seg-end s (atom-end s i end) end depth)))))))
 
+  ;; Strip trailing `!important` (allowing CSS whitespace between `!` and `important` per CSS Syntax 3) from s[a, b).
+  (def- split-important ((s str) (a i64) (b i64)) -> (pair str bool)
+    (let ((vn (fx- b a)))
+      (if (and (fx>= vn 10) (_cu/ci-match? s (fx- b 9) "important" 0 9))
+        (let ((bp (fx- (trim-r s (fx- b 9)) 1)))
+          (if (and (fx>= bp a) (fx= (byte s bp) 33))
+            (let ((ve (trim-r s bp)))
+              (cons (if (fx>= a ve) "" (sub s a ve)) t))
+            (cons (if (fx>= a b) "" (sub s a b)) nil)))
+        (cons (if (fx>= a b) "" (sub s a b)) nil))))
+
   ;; Parse semicolon-separated declarations directly from s[i, end) with zero intermediate substring list.
   ;; Fast cold declaration splitter without URL extraction (used by forgiving stylesheet & inline CSS).
   (def- parse-decls-fast ((s str) (i i64) (end i64) (decls (list CssDecl))) -> (list CssDecl)
@@ -455,13 +477,12 @@
         (if (fx<= col 0)
           (parse-decls-fast s (fx+ seg-e 1) end decls)
           (let* ((prop (fast-lo (trim (sub seg 0 col))))
-                 (raw-v (trim (sub seg (fx+ col 1) (len seg))))
-                 (vn (len raw-v))
-                 (imp? (and (fx>= vn 10) (equal (fast-lo (sub raw-v (fx- vn 10) vn)) "!important")))
-                 (val (if imp? (trim (sub raw-v 0 (fx- vn 10))) raw-v)))
+                 (va (trim-l seg (fx+ col 1) (len seg)))
+                 (vb (trim-r seg (len seg)))
+                 (sp (split-important seg va vb)))
             (if (fx= (len prop) 0)
               (parse-decls-fast s (fx+ seg-e 1) end decls)
-              (parse-decls-fast s (fx+ seg-e 1) end (cons (make-cssdecl prop val imp?) decls))))))))
+              (parse-decls-fast s (fx+ seg-e 1) end (cons (make-cssdecl prop (car sp) (cdr sp)) decls))))))))
 
   (def- parse-decls-slice ((s str) (i i64) (end i64) (decls (list CssDecl)) (urls (list str))) -> (pair (list CssDecl) (list str))
     (if (fx>= i end)
@@ -482,11 +503,9 @@
                (let* ((pe (trim-r s col))
                       (prop (fast-lo (sub s a pe)))
                       (va (trim-l s (fx+ col 1) b))
-                      (vn (fx- b va))
-                      (has-bang (and (fx>= vn 10) (fx>= (find-b s va b 33) 0)))
-                      (imp (and has-bang (equal (bytes-ascii-downcase (sub s (fx- b 10) b)) "!important")))
-                      (ve (if imp (trim-r s (fx- b 10)) b))
-                      (val (if (fx>= va ve) "" (sub s va ve)))
+                      (sp (split-important s va b))
+                      (val (car sp))
+                      (imp (cdr sp))
                       (us (if (fx< (bytes-find-byte val 0 40) 0) nil (extract-all-urls val))))
                  (parse-decls-slice s nxt end (cons (make-cssdecl prop val imp) decls)
                                     (if (null us) urls (append (reverse us) urls)))))))))))
@@ -637,7 +656,7 @@
         ((or (equal nm "hover") (equal nm "any-hover")) (media-pick v "hover" "none"))
         ((or (equal nm "pointer") (equal nm "any-pointer")) (if (equal v "coarse") 0 (media-pick v "fine" "none")))
         ((equal nm "orientation")
-         (cond ((equal v "landscape") (b3 (fx>= vw-px 720))) ((equal v "portrait") (b3 (fx< vw-px 720))) (t -1)))
+         (cond ((equal v "landscape") (b3 (fx> vw-px 720))) ((equal v "portrait") (b3 (fx<= vw-px 720))) (t -1)))
         ((equal nm "prefers-reduced-motion") (media-pick v "no-preference" "reduce"))
         ((equal nm "prefers-contrast")
          (if (or (equal v "more") (equal v "high") (equal v "forced") (equal v "less")) 0 (media-pick v "no-preference" "")))
@@ -1237,19 +1256,29 @@
   ;; Clamp to [0, 255].
   (def- c255 ((x i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x 255) 255) (t x)))
 
-  ;; One rgb() channel token in 0..255 (`128`, `50%`).
-  (def- rgb-chan ((tok str)) -> i64
-    (let* ((nv (num-milli tok 0 (len tok))) (v (car nv)) (e (cdr nv)))
+  ;; Parse an rgb() (mul=1) or alpha (mul=255) channel token in 0..255 (`128`, `0.5`, `50%`), or -1 on invalid syntax.
+  (def- color-chan ((tok str) (mul i64)) -> i64
+    (let* ((n (len tok)) (nv (num-milli tok 0 n)) (v (car nv)) (e (cdr nv)))
       (cond ((fx= e 0) -1)
-            ((and (fx< e (len tok)) (fx= (byte tok e) 37)) (c255 (fx/ (fx* v 255) 100000)))
-            (t (c255 (fx/ v 1000))))))
+            ((fx= e n) (c255 (fx/ (fx+ (fx* v mul) 500) 1000)))
+            ((and (fx= (fx+ e 1) n) (fx= (byte tok e) 37)) (c255 (fx/ (fx+ (fx* v 255) 50000) 100000)))
+            (t -1))))
 
-  ;; Alpha channel token in 0..255 (`0.5`, `50%`).
-  (def- alpha-chan ((tok str)) -> i64
-    (let* ((nv (num-milli tok 0 (len tok))) (v (car nv)) (e (cdr nv)))
-      (cond ((fx= e 0) 255)
-            ((and (fx< e (len tok)) (fx= (byte tok e) 37)) (c255 (fx/ (fx* v 255) 100000)))
-            (t (c255 (fx/ (fx* v 255) 1000))))))
+  ;; Parse CSS Color 4 hue angle (`<number>`, `deg`, `turn`, `grad`, `rad`) into [0, 359] degrees, or -1 if invalid.
+  (def- hsl-hue-deg ((tok str)) -> i64
+    (let* ((n (len tok)) (nv (num-milli tok 0 n)) (v (car nv)) (e (cdr nv)) (u (sub tok e n)))
+      (if (fx= e 0) -1
+        (let ((deg (cond ((or (fx= (len u) 0) (equal u "deg")) (fx/ (fx+ v 500) 1000))
+                         ((equal u "turn") (fx/ (fx+ (fx* v 360) 500) 1000))
+                         ((equal u "grad") (fx/ (fx+ (fx* v 9) 5000) 10000))
+                         ((equal u "rad") (fx/ (fx+ (fx* v 57296) 500000) 1000000))
+                         (t -999999))))
+          (if (fx= deg -999999) -1 (let ((hm (fxmod deg 360))) (if (fx< hm 0) (fx+ hm 360) hm)))))))
+
+  ;; Parse an hsl() saturation or lightness token (`50%` or `50`) into [0, 1000], or -1 if invalid.
+  (def- hsl-pct ((tok str)) -> i64
+    (let* ((n (len tok)) (nv (num-milli tok 0 n)) (e (cdr nv)))
+      (if (and (fx> e 0) (or (fx= e n) (and (fx= (fx+ e 1) n) (fx= (byte tok e) 37)))) (clamp1000 (fx/ (car nv) 100)) -1)))
 
   ;; Split the arguments of rgb()/rgba()/hsl() on commas, slashes and whitespace.
   (def- color-args ((s str) (i i64) (n i64) (st0 i64) (acc (list str))) -> (list str)
@@ -1293,21 +1322,23 @@
 
   (def- rgb-pack-go ((as (list str)) (rem i64) (acc i64)) -> i64
     (if (or (fx<= rem 0) (null as)) acc
-      (let ((c (rgb-chan (car as))))
+      (let ((c (color-chan (car as) 1)))
         (if (fx< c 0) -1 (rgb-pack-go (cdr as) (fx- rem 1) (fxor (fxshl acc 8) c))))))
+
+  ;; Extract 3 or 4 arguments from a functional color `fn(...)` prefix `s[0, n)`, or nil when malformed.
+  (def- color-fn-args ((s str) (n i64)) -> (list str)
+    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (byte s (fx- n 1)) 41))) nil
+      (let ((lp (find-b s 0 n 40)))
+        (if (fx< lp 0) nil
+          (let* ((as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)) (k (len as)))
+            (if (or (fx= k 3) (fx= k 4)) as nil))))))
 
   ;; Decode an `rgb(...)` / `rgba(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1 if malformed or out of bounds.
   (def css-rgb-rgba ((s str) (n i64)) -> i64
-    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (byte s (fx- n 1)) 41)))
-      -1
-      (let ((lp (find-b s 0 n 40)))
-        (if (fx< lp 0)
-          -1
-          (let ((as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
-            (if (fx< (len as) 3) -1
-              (let ((rgb (rgb-pack-go as 3 0))
-                    (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
-                (if (fx< rgb 0) -1 (fxor (fxshl rgb 8) a)))))))))
+    (let ((as (color-fn-args s n)))
+      (if (null as) -1
+        (let ((rgb (rgb-pack-go as 3 0)) (a (if (fx= (len as) 4) (color-chan (at as 3) 255) 255)))
+          (if (or (fx< rgb 0) (fx< a 0)) -1 (fxor (fxshl rgb 8) a))))))
 
   (def- hsl-pack-go ((ks (list i64)) (h i64) (sa i64) (li i64) (acc i64)) -> i64
     (if (null ks) acc
@@ -1317,23 +1348,12 @@
 
   ;; Decode an `hsl(...)` / `hsla(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1 if malformed or out of bounds.
   (def css-hsl-rgba ((s str) (n i64)) -> i64
-    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (byte s (fx- n 1)) 41)))
-      -1
-      (let ((lp (find-b s 0 n 40)))
-        (if (fx< lp 0)
-          -1
-          (let ((as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
-            (if (fx< (len as) 3) -1
-              (let* ((hnv (num-milli (at as 0) 0 (len (at as 0))))
-                     (snv (num-milli (at as 1) 0 (len (at as 1))))
-                     (lnv (num-milli (at as 2) 0 (len (at as 2)))))
-                (if (or (fx= (cdr hnv) 0) (fx= (cdr snv) 0) (fx= (cdr lnv) 0)) -1
-                  (let* ((hm (fxmod (fx/ (car hnv) 1000) 360))
-                         (h (if (fx< hm 0) (fx+ hm 360) hm))
-                         (sa (clamp1000 (fx/ (car snv) 100)))
-                         (li (clamp1000 (fx/ (car lnv) 100)))
-                         (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
-                    (fxor (fxshl (hsl-pack-go (list 0 8 4) h sa li 0) 8) a))))))))))
+    (let ((as (color-fn-args s n)))
+      (if (null as) -1
+        (let ((h (hsl-hue-deg (at as 0))) (sa (hsl-pct (at as 1))) (li (hsl-pct (at as 2)))
+              (a (if (fx= (len as) 4) (color-chan (at as 3) 255) 255)))
+          (if (or (fx< h 0) (fx< sa 0) (fx< li 0) (fx< a 0)) -1
+            (fxor (fxshl (hsl-pack-go (list 0 8 4) h sa li 0) 8) a))))))
 
   ;; Packed 0xRRGGBBAA of any CSS color value (named, #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla()), or -1.
   (def css-color-rgba ((raw str)) -> i64
@@ -1358,33 +1378,44 @@
          (css-hsl-rgba s n))
         (t (named-color s)))))))
 
-  ;; Index of the last top-level descendant/child/sibling combinator in a selector, or -1.
+  ;; Index of the last top-level descendant/child/sibling combinator in a selector (quote- and escape-aware), or -1.
   (def- last-combinator ((s str) (i i64) (n i64) (depth i64) (best i64)) -> i64
     (if (fx>= i n)
       best
       (let ((b (byte s i)))
         (cond
+          ((or (fx= b 34) (fx= b 39)) (last-combinator s (skip-css-string s (fx+ i 1) n b) n depth best))
+          ((escape-at? s i n) (last-combinator s (escape-end s i n) n depth best))
           ((or (fx= b 40) (fx= b 91)) (last-combinator s (fx+ i 1) n (fx+ depth 1) best))
           ((or (fx= b 41) (fx= b 93)) (last-combinator s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) best))
           ((and (fx= depth 0) (or (ws? b) (fx= b 62) (fx= b 43) (fx= b 126))) (last-combinator s (fx+ i 1) n depth i))
           (t (last-combinator s (fx+ i 1) n depth best))))))
 
-  ;; End of the simple-selector name starting at i (letters, digits, `-`, `_`).
-  (def- sel-name-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (_cu/ident-byte? (byte s i))) (sel-name-end s (fx+ i 1) n) i))
+  ;; Unescape CSS identifier slice s[a, e) (zero-alloc when no backslash is present).
+  (def- unesc-slice ((s str) (a i64) (e i64)) -> str
+    (if (fx< (find-b s a e 92) 0) (sub s a e) (css-unescape-go s a e (strbuf-new (fx- e a)))))
+
+  ;; Scan rightmost compound s[i, n) up to first unescaped `[` or `:` for the first unescaped `#id` or `.class` index.
+  (def- bucket-scan ((s str) (i i64) (n i64) (hs i64) (ds i64)) -> (pair i64 i64)
+    (if (fx>= i n) (cons hs ds)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 91) (fx= b 58)) (cons hs ds))
+          ((escape-at? s i n) (bucket-scan s (escape-end s i n) n hs ds))
+          ((fx= b 35) (bucket-scan s (ident-end s (fx+ i 1) n) n (if (fx< hs 0) i hs) ds))
+          ((fx= b 46) (bucket-scan s (ident-end s (fx+ i 1) n) n hs (if (fx< ds 0) i ds)))
+          (t (bucket-scan s (fx+ i 1) n hs ds))))))
 
   ;; Index bucket of a selector's rightmost compound, a necessary condition for any element it matches: `#id`, `.class` (first class), `t:tag`, or `*` (universal / attribute-only / pseudo-only compounds).
   (def css-rule-bucket-key ((sel str)) -> str
     (let* ((s (trim sel)) (n (len s))
            (c0 (fx+ (last-combinator s 0 n 0 -1) 1))
-           (hs (find-b s c0 n 35)) (ds (find-b s c0 n 46))
-           (lb (find-b s c0 n 91)) (cl (find-b s c0 n 58))
-           (cut (cond ((and (fx>= lb 0) (fx>= cl 0)) (if (fx< lb cl) lb cl)) ((fx>= lb 0) lb) ((fx>= cl 0) cl) (t n)))
-           (hs1 (if (fx< hs cut) hs -1)) (ds1 (if (fx< ds cut) ds -1)))
+           (pr (bucket-scan s c0 n -1 -1)) (hs1 (car pr)) (ds1 (cdr pr)))
       (cond
-        ((fx>= hs1 0) (cat "#" (sub s (fx+ hs1 1) (sel-name-end s (fx+ hs1 1) n))))
-        ((fx>= ds1 0) (cat "." (sub s (fx+ ds1 1) (sel-name-end s (fx+ ds1 1) n))))
-        ((and (fx< c0 n) (_cu/name-start? (byte s c0))) (cat "t:" (bytes-ascii-downcase (sub s c0 (sel-name-end s c0 n)))))
+        ((fx>= hs1 0) (cat "#" (unesc-slice s (fx+ hs1 1) (ident-end s (fx+ hs1 1) n))))
+        ((fx>= ds1 0) (cat "." (unesc-slice s (fx+ ds1 1) (ident-end s (fx+ ds1 1) n))))
+        ((and (fx< c0 n) (or (_cu/name-start? (byte s c0)) (escape-at? s c0 n)))
+         (cat "t:" (bytes-ascii-downcase (unesc-slice s c0 (ident-end s c0 n)))))
         (t "*"))))
 
   (def css-cascade-decls-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
