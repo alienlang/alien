@@ -186,7 +186,7 @@ private func xaAcrCCompileUserFnsSeq(_ funcs: Any?, _ fnLblMap: Any?, _ dataMap:
             o2P,
             preemptP,
             target,
-            xaStreamAddFnIr(ir, 4194304, sst),
+            xaStreamAddFnIrFused(ir, 4194304, sst),
             xaAcrCMaxFrame(mf, ir)
         )
     }

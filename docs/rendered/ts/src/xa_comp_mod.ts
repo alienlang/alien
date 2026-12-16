@@ -1046,7 +1046,7 @@ export function xaInitParQuotesLoop(quos: unknown, slot: unknown, o2p: unknown, 
     const a1 = xaInitEmitQvalDst(qv, 0n, slot, qenv, null);
     const a2 = cons([17n, qlbl, 0n], a1);
     const ir = reverse(a2);
-    const nsst = xaStreamAddFnIrNorm(ir, head(csst), 0n, nth(1n, csst), nth(2n, csst));
+    const nsst = xaStreamAddFnIrNorm(ir, head(csst), 0n, nth(1n, csst), nth(2n, csst), null);
     return xaInitParQuotesLoop(tail(quos), slot, o2p, qenv, nsst);
   }
 }
@@ -1107,7 +1107,7 @@ export function xaInitStreamSeqQuotes(quos: unknown, slot: unknown, qenv: unknow
     const qlbl = xaInitQenvLbl("xq_", head(ent), al_at(qenv, 3n));
     const a1 = xaInitEmitQvalDst(tail(ent), 0n, slot, qenv, null);
     const ir = reverse(cons([17n, qlbl, 0n], a1));
-    const nsst = xaStreamAddFnIrNorm(ir, head(sst), vbase, nth(1n, sst), nth(2n, sst));
+    const nsst = xaStreamAddFnIrNorm(ir, head(sst), vbase, nth(1n, sst), nth(2n, sst), null);
     return xaInitStreamSeqQuotes(tail(quos), slot, qenv, vbase, nsst);
   }
 }
@@ -2291,14 +2291,27 @@ export function xaParStreamFn(insts0: unknown, sst: unknown, sdefs: unknown): un
   const pos = head(sst);
   const gtbl = nth(1n, sst);
   const acc = nth(2n, sst);
-  const p1 = xaStreamPass1AlignFn(insts, pos, 0n, null, 0n);
+  const fuseP = xaStreamNoShortBrP(insts);
+  const p1 = xaStreamPass1AlignFn(insts, pos, 0n, null, 0n, fuseP);
   if ((p1 === null)) {
-    const out = xaStreamAddFnIr(insts, 0n, sst);
-    return cons(out, xaParCollectStrDefs(insts, nth(1n, out), sdefs));
+    const ninsts = xaNormInsts(insts);
+    const out = xaStreamAddFnIrFused(ninsts, 0n, sst);
+    return cons(out, xaParCollectStrDefs(ninsts, nth(1n, out), sdefs));
   } else {
     const nlbls = nth(3n, p1);
     if ((nlbls === 0n)) {
-      return cons([head(p1), gtbl, xaStreamFnPass2Loop(insts, pos, gtbl, null, null, acc)], sdefs);
+      return cons(
+        [
+          head(p1),
+          gtbl,
+          (
+            al_truthy(fuseP)
+              ? xaStreamFnPass2Loop(insts, pos, gtbl, null, null, acc)
+              : xaStreamFnPass2Unaligned(insts, pos, 0n, gtbl, null, null, acc, null)
+          )
+        ],
+        sdefs
+      );
     } else {
       const evts = reverse(nth(2n, p1));
       const usemap = al_bool((nlbls > 8n));
@@ -2316,7 +2329,11 @@ export function xaParStreamFn(insts0: unknown, sst: unknown, sdefs: unknown): un
           })()
       );
       const g1 = nth(1n, lay);
-      const a1 = xaStreamFnPass2Loop(insts, pos, g1, nth(2n, lay), nth(3n, lay), acc);
+      const a1 = (
+        al_truthy(fuseP)
+          ? xaStreamFnPass2Loop(insts, pos, g1, nth(2n, lay), nth(3n, lay), acc)
+          : xaStreamFnPass2Unaligned(insts, pos, 0n, g1, nth(2n, lay), nth(3n, lay), acc, null)
+      );
       return cons([head(lay), g1, a1], xaParAddEventDefs(evts, g1, sdefs));
     }
   }

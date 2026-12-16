@@ -201,7 +201,7 @@ def xa_acr_c_compile_user_fns_seq(funcs, fn_lbl_map, data_map, cmod, o2_p, preem
     else:
         r = xa_acr_c_compile_one(head(funcs), fn_lbl_map, data_map, cmod, o2_p, preempt_p, target)
         ir = head(r)
-        return xa_acr_c_compile_user_fns_seq(tail(funcs), fn_lbl_map, data_map, tail(r), o2_p, preempt_p, target, xa_stream_add_fn_ir(ir, 4194304, sst), xa_acr_c_max_frame(mf, ir))
+        return xa_acr_c_compile_user_fns_seq(tail(funcs), fn_lbl_map, data_map, tail(r), o2_p, preempt_p, target, xa_stream_add_fn_ir_fused(ir, 4194304, sst), xa_acr_c_max_frame(mf, ir))
 
 # Compile, verify post-RA CFG, and stream one parallel worker's chunk of ACR user functions.
 # local

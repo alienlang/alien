@@ -1030,7 +1030,7 @@ pub fn xa_init_par_quotes_loop(quos: Val, slot: Val, o2p: Val, qenv: Val, csst: 
         let a1 = xa_init_emit_qval_dst(qv, 0, slot, qenv, None);
         let a2 = cons(vec![17, qlbl, 0], a1);
         let ir = reverse(a2);
-        let nsst = xa_stream_add_fn_ir_norm(ir, head(csst), 0, nth(1, csst), nth(2, csst));
+        let nsst = xa_stream_add_fn_ir_norm(ir, head(csst), 0, nth(1, csst), nth(2, csst), None);
         xa_init_par_quotes_loop(tail(quos), slot, o2p, qenv, nsst)
     }
 }
@@ -1091,7 +1091,7 @@ pub fn xa_init_stream_seq_quotes(quos: Val, slot: Val, qenv: Val, vbase: Val, ss
         let qlbl = xa_init_qenv_lbl("xq_", head(ent), al_at(qenv, 3));
         let a1 = xa_init_emit_qval_dst(tail(ent), 0, slot, qenv, None);
         let ir = reverse(cons(vec![17, qlbl, 0], a1));
-        let nsst = xa_stream_add_fn_ir_norm(ir, head(sst), vbase, nth(1, sst), nth(2, sst));
+        let nsst = xa_stream_add_fn_ir_norm(ir, head(sst), vbase, nth(1, sst), nth(2, sst), None);
         xa_init_stream_seq_quotes(tail(quos), slot, qenv, vbase, nsst)
     }
 }
@@ -2310,14 +2310,27 @@ pub fn xa_par_stream_fn(insts0: Val, sst: Val, sdefs: Val) -> Val {
     let pos = head(sst);
     let gtbl = nth(1, sst);
     let acc = nth(2, sst);
-    let p1 = xa_stream_pass1_align_fn(insts, pos, 0, None, 0);
+    let fuse_p = xa_stream_no_short_br_p(insts);
+    let p1 = xa_stream_pass1_align_fn(insts, pos, 0, None, 0, fuse_p);
     if p1.is_none() {
-        let out = xa_stream_add_fn_ir(insts, 0, sst);
-        cons(out, xa_par_collect_str_defs(insts, nth(1, out), sdefs))
+        let ninsts = xa_norm_insts(insts);
+        let out = xa_stream_add_fn_ir_fused(ninsts, 0, sst);
+        cons(out, xa_par_collect_str_defs(ninsts, nth(1, out), sdefs))
     } else {
         let nlbls = nth(3, p1);
         if (nlbls == 0) {
-            cons(vec![head(p1), gtbl, xa_stream_fn_pass2_loop(insts, pos, gtbl, None, None, acc)], sdefs)
+            cons(
+                vec![
+                    head(p1),
+                    gtbl,
+                    if al_truthy(&(fuse_p)) {
+                        xa_stream_fn_pass2_loop(insts, pos, gtbl, None, None, acc)
+                    } else {
+                        xa_stream_fn_pass2_unaligned(insts, pos, 0, gtbl, None, None, acc, None)
+                    }
+                ],
+                sdefs
+            )
         } else {
             let evts = reverse(nth(2, p1));
             let usemap = (nlbls > 8);
@@ -2339,7 +2352,11 @@ pub fn xa_par_stream_fn(insts0: Val, sst: Val, sdefs: Val) -> Val {
                 }
             };
             let g1 = nth(1, lay);
-            let a1 = xa_stream_fn_pass2_loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc);
+            let a1 = if al_truthy(&(fuse_p)) {
+                xa_stream_fn_pass2_loop(insts, pos, g1, nth(2, lay), nth(3, lay), acc)
+            } else {
+                xa_stream_fn_pass2_unaligned(insts, pos, 0, g1, nth(2, lay), nth(3, lay), acc, None)
+            };
             cons(vec![head(lay), g1, a1], xa_par_add_event_defs(evts, g1, sdefs))
         }
     }
