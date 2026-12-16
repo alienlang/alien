@@ -3838,7 +3838,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Mark every 8-byte aligned frame word in `[w..hi)` (`w < 0`, `w >= -1000`) as shifted in `so` (`8000+w -> 1`).
 // local
 [[nodiscard]] AlVal xav_a64_sa_sh_mark_span(auto so, int64_t w, int64_t hi) {
-  if ((w >= hi) || (w >= int64_t{0})) {
+  if ((w >= hi) || (w >= int64_t{0}) || (w < int64_t{-1000})) {
     return so;
   } else {
     return xav_a64_sa_sh_mark_span(
