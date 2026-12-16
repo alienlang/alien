@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 229 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6802,7 +6802,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   );
   const auto o2_p = [&]() -> AlVal {
-    if (al_truthy(sz_p)) {
+    if (al_truthy(sz_p) && al_truthy(xa_air_v_has_attr_p(fattrs, "tgt-wasm"))) {
+      return al_sym("size-wasm");
+    } else if (al_truthy(sz_p)) {
       return al_sym("size");
     } else if (al_truthy(xa_air_v_has_attr_p(fattrs, "loop-opt"))) {
       return true;
@@ -6950,6 +6952,84 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged");
   const auto fns = xa_air_l_fix_effects_opts(fns1, priv_p);
   return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)));
+}
+
+/// True when H->L lowering is in Wasm32 `--wasm-compact` size mode (slot 14 = `'size-wasm`).
+[[nodiscard]] AlVal xa_air_h2l_st_sz_wasm_p(auto st) {
+  return al_eq(al_at_c<14>(al_at_c<5>(st)), al_sym("size-wasm"));
+}
+
+/// Check vec/struct family subtags `(104 120 152)` in two steps: `(hdr & 232) == 104` covers both 104 and 120,
+/// followed by `(hdr & 248) == 152`, eliminating one basic block and branch on every `(h.is (kind vec) x)`.
+[[nodiscard]] AlVal xa_air_h2l_emit_subtag_vec(auto hdrv, auto jblk, auto src, auto st) {
+  const auto m1r = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.and",
+    al_list(al_list(al_sym("var"), hdrv), al_list(al_sym("imm-i"), int64_t{232})),
+    st
+  );
+  const auto c1r = xa_air_h2l_emit_fresh(
+    "b1",
+    "l.eq",
+    al_list(al_list(al_sym("var"), al_head(m1r)), al_list(al_sym("imm-i"), int64_t{104})),
+    al_tail(m1r)
+  );
+  const auto brn = xa_air_h2l_fresh_blk(al_tail(c1r));
+  const auto st1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_tail(brn);
+    [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_close_blk(
+      xa_air_h2l_br_term(
+        al_head(c1r),
+        jblk,
+        al_list(al_head(c1r)),
+        al_head(brn),
+        nullptr,
+        src
+      ),
+      _x_th_1
+    );
+    return xa_air_h2l_open_blk(al_head(brn), nullptr, nullptr, _x_th_2);
+  }();
+  const auto m2r = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.and",
+    al_list(al_list(al_sym("var"), hdrv), al_list(al_sym("imm-i"), int64_t{248})),
+    st1
+  );
+  const auto c2r = xa_air_h2l_emit_fresh(
+    "b1",
+    "l.eq",
+    al_list(al_list(al_sym("var"), al_head(m2r)), al_list(al_sym("imm-i"), int64_t{152})),
+    al_tail(m2r)
+  );
+  return xa_air_h2l_close_blk(
+    xa_air_h2l_jump_term(jblk, al_list(al_head(c2r)), src),
+    al_tail(c2r)
+  );
+}
+
+/// Size-compact direct `call.rt` lowering for unproven generic numeric comparisons (`rt_b_lt`/`le`/`gt`/`ge`/`num_eq`).
+[[nodiscard]] AlVal xa_air_h2l_emit_gen_cmp_rt(auto rt_lbl, auto a_op, auto b_op, auto dst, auto st) {
+  const auto srr = xa_air_h2l_emit_fresh(
+    "val",
+    "call.rt",
+    al_list(al_list(al_sym("imm-sym"), rt_lbl), a_op, b_op),
+    st
+  );
+  const auto swr = xa_air_h2l_emit_fresh(
+    "i64",
+    "l.val.bits",
+    al_list(al_list(al_sym("var"), al_head(srr))),
+    al_tail(srr)
+  );
+  return xa_air_h2l_emit_dst(
+    dst,
+    "b1",
+    "l.ne",
+    al_list(al_list(al_sym("var"), al_head(swr)), al_list(al_sym("imm-i"), int64_t{7})),
+    nullptr,
+    al_tail(swr)
+  );
 }
 
 /// Public API: lower module forms to AIR-H, verify, legalize to AIR-L, and verify the resulting AIR-L module.

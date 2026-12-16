@@ -2929,7 +2929,7 @@ export function xaObjPrepLmodFpc(forms: unknown, td: unknown, libP: unknown, pfx
   const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
   const lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
   const cmod0b = xaCmodUpd(cmod0, _data, lamDacc);
-  const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
+  const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b);
   return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
 }
 

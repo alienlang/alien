@@ -2805,7 +2805,9 @@ def xa_be_wasm_gd_const_ret_key(b):
             else None
         )
         if ((rnm is None) or
-            ((not al_equal(rnm, "rt_b_cons")) and (not al_truthy(string_eq_at(rnm, 0, "rt_alloc_vec"))))):
+            ((not al_equal(rnm, "rt_b_cons")) and
+                (not al_equal(rnm, "rt_b_vec2")) and
+                (not al_truthy(string_eq_at(rnm, 0, "rt_alloc_vec"))))):
             return None
         else:
             ak = xa_be_wasm_gd_join_const_args(tail(la), cm, "")

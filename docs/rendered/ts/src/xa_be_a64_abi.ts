@@ -537,6 +537,7 @@ export function xaBeA64RtFixedArity1(rtName: unknown): unknown {
           al_equal(rtName, "rt_b_vecp"))) {
           return 1n;
         } else if ((al_equal(rtName, "rt_b_cons") ||
+          al_equal(rtName, "rt_b_vec2") ||
           al_equal(rtName, "rt_b_fxor") ||
           al_equal(rtName, "rt_b_pmap") ||
           al_equal(rtName, "rt_b_send"))) {

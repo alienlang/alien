@@ -920,7 +920,7 @@
              (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs0 fn-lbl-map0 0))
              (lam-dacc (xa-air-emit-lam-clos-loop lfuncs0 fn-lbl-map top-fn (xa-cmod-xcmfuns cmod0) (xa-cmod-xcmdata cmod0)))
              (cmod0b (xa-be-a64-cmod-set-data cmod0 lam-dacc))
-             (cmod0p (xa-air-preintern-data-loop mod-data cmod0b))
+             (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b))
              (lfuncs (if (null prof-real)
                        lfuncs0
                        (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0p) top-fn nil)))

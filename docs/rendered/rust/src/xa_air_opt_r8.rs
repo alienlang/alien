@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6002,6 +6002,211 @@ pub fn xa_air_rt_s_while_nonzero_trip(wh: Val, if_st: Val, entry_fs: Val, fs2: V
                     xa_air_rt_s_sum3_after_while(nth(1, wh), tail(tail(wh)), assigned, efs1, f3)
                 }
             }
+        }
+    }
+}
+
+/// True when any instruction in `is[i..n)` is a region, catch, or `h.case` op (disables trap dedup).
+// local
+fn xa_air_dt_unsafe_insts_p(is: Val, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let op = (xa_air_inst_op(al_vec_ref(is, i))).to_string();
+        if ((op == "h.arena.enter") ||
+            (op == "h.arena.exit") ||
+            (op == "h.catch.enter") ||
+            (op == "h.catch.exit") ||
+            (op == "h.case")) {
+            true
+        } else {
+            xa_air_dt_unsafe_insts_p(is, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// True when function blocks `blks[bi..nb)` contain handlers, regions, or `h.case` (disables trap block dedup).
+pub fn xa_air_dt_unsafe_p(blks: Val, bi: i64, nb: i64) -> Val {
+    if (bi >= nb) {
+        None
+    } else {
+        let b = al_vec_ref(blks, bi);
+        let is = xa_air_blk_insts(b);
+        if (al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler"))) ||
+            (vecp(is) && al_truthy(&(xa_air_dt_unsafe_insts_p(is, 0, is.len()))))) {
+            true
+        } else {
+            xa_air_dt_unsafe_p(blks, al_wrap((bi + 1)), nb)
+        }
+    }
+}
+
+/// Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
+// local
+fn xa_air_dt_blk_key(b: Val) -> Val {
+    let ps = xa_air_blk_params(b);
+    let is = xa_air_blk_insts(b);
+    let ni = (if vecp(is) { is.len() } else { 0 });
+    let tm = xa_air_blk_term(b);
+    if tm.is_none() {
+        None
+    } else {
+        let top = xa_air_term_op(tm).to_string();
+        let ta = xa_air_term_args(tm);
+        if ps.is_none() {
+            if ((ni == 0) && (top == "unreachable")) {
+                "unr"
+            } else if ((ni == 0) &&
+                (top == "trap") &&
+                (xa_list_len(ta) == 1) &&
+                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym"))) {
+                concat("t0:", xa_air_v_op_arg1(head(ta)).to_string())
+            } else if ((ni == 0) &&
+                (top == "trap") &&
+                (xa_list_len(ta) == 2) &&
+                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) &&
+                (xa_air_v_op_arg1(head(ta)).to_string() == "user") &&
+                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("imm-data"))) {
+                concat("u1:", (xa_air_v_op_arg1(nth(1, ta))).to_string())
+            } else if ((ni == 1) &&
+                (top == "trap") &&
+                (xa_list_len(ta) == 2) &&
+                al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) &&
+                (xa_air_v_op_arg1(head(ta)).to_string() == "user") &&
+                al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var"))) {
+                let i0 = is[0];
+                let ds = xa_air_inst_dsts(i0);
+                let ia = xa_air_inst_args(i0);
+                if ((xa_air_inst_op(i0).to_string() == "h.const") &&
+                    pairp(ds) &&
+                    tail(ds).is_none() &&
+                    (nth(0, head(ds)) == xa_air_v_op_arg1(nth(1, ta))) &&
+                    (xa_list_len(ia) == 1) &&
+                    al_eq(xa_air_v_op_tag(head(ia)), sym("imm-data"))) {
+                    concat("u1:", xa_air_v_op_arg1(head(ia)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (pairp(ps) &&
+            tail(ps).is_none() &&
+            ((nth(1, head(ps))).to_string() == "val") &&
+            xa_air_v_param_facts(head(ps)).is_none() &&
+            (ni == 0) &&
+            (top == "trap") &&
+            (xa_list_len(ta) == 2) &&
+            al_eq(xa_air_v_op_tag(head(ta)), sym("imm-sym")) &&
+            (xa_air_v_op_arg1(head(ta)).to_string() == "i64") &&
+            al_eq(xa_air_v_op_tag(nth(1, ta)), sym("var")) &&
+            (xa_air_v_op_arg1(nth(1, ta)) == nth(0, head(ps)))) {
+            "i64p"
+        } else {
+            None
+        }
+    }
+}
+
+/// Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical.
+// local
+fn xa_air_dt_scan(blks: Val, bi: i64, seen: Val, redir: Val) -> Val {
+    if (bi <= 0) {
+        redir
+    } else {
+        let b = al_vec_ref(blks, bi);
+        let k = xa_air_dt_blk_key(b);
+        if k.is_none() {
+            xa_air_dt_scan(blks, al_wrap((bi - 1)), seen, redir)
+        } else {
+            let bn = xa_air_blk_name(b);
+            let c = seen.get(k);
+            if c.is_none() {
+                xa_air_dt_scan(blks, al_wrap((bi - 1)), map_put(seen, k, bn), redir)
+            } else {
+                xa_air_dt_scan(blks, al_wrap((bi - 1)), seen, map_put(redir, bn, c))
+            }
+        }
+    }
+}
+
+/// Rewrite `'blk-ref` and `'sw-arm` targets inside terminator operand list `ops` via `redir`.
+// local
+fn xa_air_dt_rw_ops(ops: Val, redir: Val, acc: Val, chg: Val) -> Val {
+    if ops.is_none() {
+        if al_truthy(&(chg)) {
+            reverse(acc)
+        } else {
+            None
+        }
+    } else {
+        let o = head(ops);
+        let tg = (if pairp(o) { head(o) } else { None });
+        if al_eq(tg, sym("blk-ref")) {
+            let nt = redir.get(nth(1, o));
+            if nt.is_none() {
+                xa_air_dt_rw_ops(tail(ops), redir, cons(o, acc), chg)
+            } else {
+                xa_air_dt_rw_ops(tail(ops), redir, cons(vec![sym("blk-ref"), nt, nth(2, o)], acc), true)
+            }
+        } else if al_eq(tg, sym("sw-arm")) {
+            let br = nth(2, o);
+            let nt = redir.get(nth(1, br));
+            if nt.is_none() {
+                xa_air_dt_rw_ops(tail(ops), redir, cons(o, acc), chg)
+            } else {
+                xa_air_dt_rw_ops(tail(ops), redir, cons(vec![sym("sw-arm"), nth(1, o), vec![sym("blk-ref"), nt, nth(2, br)]], acc), true)
+            }
+        } else {
+            xa_air_dt_rw_ops(tail(ops), redir, cons(o, acc), chg)
+        }
+    }
+}
+
+/// Drop redirected trap blocks and rewrite remaining terminator targets across `blks[bi..nb)`.
+// local
+fn xa_air_dt_apply(blks: Val, bi: i64, nb: i64, redir: Val, acc: Val) -> Val {
+    if (bi >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let b = al_vec_ref(blks, bi);
+        let bn = xa_air_blk_name(b);
+        if redir.contains_key(bn) {
+            xa_air_dt_apply(blks, al_wrap((bi + 1)), nb, redir, acc)
+        } else {
+            let tm = xa_air_blk_term(b);
+            let na = (if tm.is_none() { None } else { xa_air_dt_rw_ops(xa_air_term_args(tm), redir, None, None) });
+            let nb1 = if na.is_none() {
+                b
+            } else {
+                xa_air_mk_blk(
+                    xa_air_blk_id(b),
+                    bn,
+                    xa_air_blk_params(b),
+                    xa_air_blk_insts(b),
+                    xa_air_mk_term(xa_air_term_op(tm), na, xa_air_term_src(tm), xa_air_term_attrs(tm)),
+                    xa_air_blk_attrs(b)
+                )
+            };
+            xa_air_dt_apply(blks, al_wrap((bi + 1)), nb, redir, cons(nb1, acc))
+        }
+    }
+}
+
+/// Deduplicate identical cold trap blocks (zero-arg traps, const-message user errors, parameterized i64 traps)
+/// in region/handler-free AIR-L functions after inlining and CFG optimizations (`-Os` and Wasm32).
+/// Intentionally merges equivalent cold traps across distinct source locations; debug attribution uses the survivor.
+pub fn xa_air_opt_dedup_traps_fn(fn_: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = (if vecp(blks) { blks.len() } else { 0 });
+    if ((nb <= 2) || al_truthy(&(xa_air_dt_unsafe_p(blks, 0, nb)))) {
+        fn_
+    } else {
+        let redir = xa_air_dt_scan(blks, al_wrap((nb - 1)), HashMap::new(), HashMap::new());
+        if (redir.len() == 0) {
+            fn_
+        } else {
+            xa_air_opt_rebuild_fn(fn_, xa_air_dt_apply(blks, 0, nb, redir, None))
         }
     }
 }

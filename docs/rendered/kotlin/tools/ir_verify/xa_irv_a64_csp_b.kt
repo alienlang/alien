@@ -4399,8 +4399,8 @@ private fun xavA64CspFvCallArity(tgt: String, par: Map<Any?, Any?>): Long {
         (member(
             tgt,
             listOf(
-                "rt_b_cons", "rt_b_eq", "rt_b_equal", "rt_b_f64_add", "rt_b_f64_sub",
-                "rt_b_f64_mul", "rt_b_f64_div"
+                "rt_b_cons", "rt_b_vec2", "rt_b_eq", "rt_b_equal", "rt_b_f64_add",
+                "rt_b_f64_sub", "rt_b_f64_mul", "rt_b_f64_div"
             )
         )) != null -> {
             return 2L

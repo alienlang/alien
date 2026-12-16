@@ -428,6 +428,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				alEqual(rtName, "rt_b_vecp")) {
 				return 1
 			} else if (alEqual(rtName, "rt_b_cons") ||
+				alEqual(rtName, "rt_b_vec2") ||
 				alEqual(rtName, "rt_b_fxor") ||
 				alEqual(rtName, "rt_b_pmap") ||
 				alEqual(rtName, "rt_b_send")) {

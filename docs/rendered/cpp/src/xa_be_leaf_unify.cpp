@@ -2634,10 +2634,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// R12 passes to a fixpoint (at most fuel passes), each over the candidates of the current ref; an R12g pass starts with
-/// an explicit `R12w` analysis refresh (a script step, so the replay refreshes at the same point), because R12g's
-/// distributions keep the cached analysis within a pass, and a g fixpoint that ends with an R12g step after its last
-/// `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes with one more `R12w`, budget or not, so the
-/// later rules never read an analysis older than the last R12g step.
+/// an explicit `R12w` analysis refresh when a prior `R12g` step has not yet been refreshed (a script step, so the replay
+/// refreshes at the same point), because R12g's distributions keep the cached analysis within a pass, and a g fixpoint
+/// that ends with an R12g step after its last `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes
+/// with one more `R12w`, budget or not, so the later rules never read an analysis older than the last R12g step.
 [[nodiscard]] AlVal xa_be_leaf_ub_r12_fix(auto s, auto rnd, auto fuel, auto g) {
   const auto cs = [&]() -> AlVal {
     if (al_nth(int64_t{3}, s) <= int64_t{0}) {
@@ -2652,7 +2652,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   }();
   const auto s0 = [&]() -> AlVal {
-    if (al_truthy(g) && al_truthy(cs)) {
+    if (al_truthy(g) &&
+      al_truthy(cs) &&
+      al_truthy(xa_be_leaf_ub_r12w_pending_p(al_nth(int64_t{1}, s)))) {
       return xa_be_leaf_ub_try(
         al_list(al_nth(int64_t{0}, s), al_nth(int64_t{1}, s), nullptr, al_nth(int64_t{3}, s)),
         al_list(rnd, al_sym("r12w"))

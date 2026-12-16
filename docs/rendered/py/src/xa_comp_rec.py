@@ -4306,7 +4306,7 @@ def xa_air_fns_x64_tgt_p(fns):
 # Post-PTW AIR-L cleanup, R1/R2 loop-tail polish, witness re-check, and proven `rt_b_str`/`rt_b_equal` specialization.
 def xa_air_opt_l_fn_post_ro(fn, ro_fns):
     f0 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn, ro_fns)))))
-    return xa_be_wasm_spec_str_fn(
+    f8 = xa_be_wasm_spec_str_fn(
         (
             xa_air_wproof_l_check(f0)
             if ((not al_truthy(xa_air_opt_loop_enabled_p(f0))) or al_truthy(xa_air_ptw_cold_wrap_p(f0)))
@@ -4348,6 +4348,12 @@ def xa_air_opt_l_fn_post_ro(fn, ro_fns):
             )(xa_air_opt_r1_sar3_fn(xa_air_opt_r1_dedup_phi_fn(f0)))
         )
     )
+    fa8 = xa_air_fn_attrs(f8)
+    if (al_truthy(xa_air_v_has_attr_p(fa8, "opt-size")) or
+        al_truthy(xa_air_v_has_attr_p(fa8, "tgt-wasm"))):
+        return xa_air_opt_dedup_traps_fn(f8)
+    else:
+        return f8
 
 def xa_air_opt_l_fn_post(fn):
     return xa_air_opt_l_fn_post_ro(fn, None)

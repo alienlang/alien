@@ -3078,6 +3078,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_local_get(int64_t{1}, _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_cons_slow", mc), mc, _x_th_5);
     return xa_obj_wasm_end(_x_th_6);
+  } else if (al_equal(nm, "rt_b_vec2")) {
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_if(int64_t{64}, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_local_get(int64_t{0}, _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_local_get(int64_t{1}, _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_be_wasm_rcall(xa_be_wasm_fidx("rt_vec2_slow", mc), mc, _x_th_5);
+    return xa_obj_wasm_end(_x_th_6);
   } else if (al_equal(nm, "rt_alloc_slow")) {
     [[maybe_unused]] const auto _x_th_1 = acc;
     [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_global_get(xa_be_wasm_g_gc_stress(), _x_th_1);

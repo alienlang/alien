@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5611,6 +5611,213 @@ export function xaAirRtSWhileNonzeroTrip(wh: unknown, ifSt: unknown, entryFs: un
           return xaAirRtSSum3AfterWhile(nth(1n, wh), tail(tail(wh)), assigned, efs1, f3);
         }
       }
+    }
+  }
+}
+
+/** True when any instruction in `is[i..n)` is a region, catch, or `h.case` op (disables trap dedup). */
+// local
+function xaAirDtUnsafeInstsP(is: unknown, i: bigint, n: bigint): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op = al_str(xaAirInstOp(al_vec_ref(is, i)));
+    if ((al_equal(op, "h.arena.enter") ||
+      al_equal(op, "h.arena.exit") ||
+      al_equal(op, "h.catch.enter") ||
+      al_equal(op, "h.catch.exit") ||
+      al_equal(op, "h.case"))) {
+      return true;
+    } else {
+      return xaAirDtUnsafeInstsP(is, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** True when function blocks `blks[bi..nb)` contain handlers, regions, or `h.case` (disables trap block dedup). */
+export function xaAirDtUnsafeP(blks: unknown, bi: bigint, nb: bigint): unknown {
+  if ((bi >= nb)) {
+    return null;
+  } else {
+    const b = al_vec_ref(blks, bi);
+    const is = xaAirBlkInsts(b);
+    if ((al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler")) ||
+      (vecp(is) && al_truthy(xaAirDtUnsafeInstsP(is, 0n, al_len(is)))))) {
+      return true;
+    } else {
+      return xaAirDtUnsafeP(blks, al_wrap((bi + 1n)), nb);
+    }
+  }
+}
+
+/** Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap). */
+// local
+function xaAirDtBlkKey(b: unknown): unknown {
+  const ps = xaAirBlkParams(b);
+  const is = xaAirBlkInsts(b);
+  const ni = (vecp(is) ? al_len(is) : 0n);
+  const tm = xaAirBlkTerm(b);
+  if ((tm === null)) {
+    return null;
+  } else {
+    const top = al_str(xaAirTermOp(tm));
+    const ta = xaAirTermArgs(tm);
+    if ((ps === null)) {
+      if (((ni === 0n) && al_equal(top, "unreachable"))) {
+        return "unr";
+      } else if (((ni === 0n) &&
+        al_equal(top, "trap") &&
+        (xaListLen(ta) === 1n) &&
+        al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")))) {
+        return ("t0:" + al_str(xaAirVOpArg1(head(ta))));
+      } else if (((ni === 0n) &&
+        al_equal(top, "trap") &&
+        (xaListLen(ta) === 2n) &&
+        al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")) &&
+        al_equal(al_str(xaAirVOpArg1(head(ta))), "user") &&
+        al_eq(xaAirVOpTag(nth(1n, ta)), sym("imm-data")))) {
+        return ("u1:" + al_str(xaAirVOpArg1(nth(1n, ta))));
+      } else if (((ni === 1n) &&
+        al_equal(top, "trap") &&
+        (xaListLen(ta) === 2n) &&
+        al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")) &&
+        al_equal(al_str(xaAirVOpArg1(head(ta))), "user") &&
+        al_eq(xaAirVOpTag(nth(1n, ta)), sym("var")))) {
+        const i0 = al_vec_ref(is, 0n);
+        const ds = xaAirInstDsts(i0);
+        const ia = xaAirInstArgs(i0);
+        if ((al_equal(al_str(xaAirInstOp(i0)), "h.const") &&
+          pairp(ds) &&
+          (tail(ds) === null) &&
+          al_equal(nth(0n, head(ds)), xaAirVOpArg1(nth(1n, ta))) &&
+          (xaListLen(ia) === 1n) &&
+          al_eq(xaAirVOpTag(head(ia)), sym("imm-data")))) {
+          return ("u1:" + al_str(xaAirVOpArg1(head(ia))));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if ((pairp(ps) &&
+      (tail(ps) === null) &&
+      al_equal(al_str(nth(1n, head(ps))), "val") &&
+      (xaAirVParamFacts(head(ps)) === null) &&
+      (ni === 0n) &&
+      al_equal(top, "trap") &&
+      (xaListLen(ta) === 2n) &&
+      al_eq(xaAirVOpTag(head(ta)), sym("imm-sym")) &&
+      al_equal(al_str(xaAirVOpArg1(head(ta))), "i64") &&
+      al_eq(xaAirVOpTag(nth(1n, ta)), sym("var")) &&
+      al_equal(xaAirVOpArg1(nth(1n, ta)), nth(0n, head(ps))))) {
+      return "i64p";
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Build redirect map `dup-bname -> canon-bname` scanning `blks` backward so highest-index cold copy stays canonical. */
+// local
+function xaAirDtScan(blks: unknown, bi: bigint, seen: unknown, redir: unknown): unknown {
+  if ((bi <= 0n)) {
+    return redir;
+  } else {
+    const b = al_vec_ref(blks, bi);
+    const k = xaAirDtBlkKey(b);
+    if ((k === null)) {
+      return xaAirDtScan(blks, al_wrap((bi - 1n)), seen, redir);
+    } else {
+      const bn = xaAirBlkName(b);
+      const c = (seen.get(k) ?? null);
+      if ((c === null)) {
+        return xaAirDtScan(blks, al_wrap((bi - 1n)), mapPut(seen, k, bn), redir);
+      } else {
+        return xaAirDtScan(blks, al_wrap((bi - 1n)), seen, mapPut(redir, bn, c));
+      }
+    }
+  }
+}
+
+/** Rewrite `'blk-ref` and `'sw-arm` targets inside terminator operand list `ops` via `redir`. */
+// local
+function xaAirDtRwOps(ops: unknown, redir: unknown, acc: unknown, chg: unknown): unknown {
+  if ((ops === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return null;
+    }
+  } else {
+    const o = head(ops);
+    const tg = (pairp(o) ? head(o) : null);
+    if (al_eq(tg, sym("blk-ref"))) {
+      const nt = (redir.get(nth(1n, o)) ?? null);
+      if ((nt === null)) {
+        return xaAirDtRwOps(tail(ops), redir, cons(o, acc), chg);
+      } else {
+        return xaAirDtRwOps(tail(ops), redir, cons([sym("blk-ref"), nt, nth(2n, o)], acc), true);
+      }
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      const br = nth(2n, o);
+      const nt = (redir.get(nth(1n, br)) ?? null);
+      if ((nt === null)) {
+        return xaAirDtRwOps(tail(ops), redir, cons(o, acc), chg);
+      } else {
+        return xaAirDtRwOps(tail(ops), redir, cons([sym("sw-arm"), nth(1n, o), [sym("blk-ref"), nt, nth(2n, br)]], acc), true);
+      }
+    } else {
+      return xaAirDtRwOps(tail(ops), redir, cons(o, acc), chg);
+    }
+  }
+}
+
+/** Drop redirected trap blocks and rewrite remaining terminator targets across `blks[bi..nb)`. */
+// local
+function xaAirDtApply(blks: unknown, bi: bigint, nb: bigint, redir: unknown, acc: unknown): unknown {
+  if ((bi >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const b = al_vec_ref(blks, bi);
+    const bn = xaAirBlkName(b);
+    if (redir.has(bn)) {
+      return xaAirDtApply(blks, al_wrap((bi + 1n)), nb, redir, acc);
+    } else {
+      const tm = xaAirBlkTerm(b);
+      const na = ((tm === null) ? null : xaAirDtRwOps(xaAirTermArgs(tm), redir, null, null));
+      const nb1 = (
+        (na === null)
+          ? b
+          : xaAirMkBlk(
+            xaAirBlkId(b),
+            bn,
+            xaAirBlkParams(b),
+            xaAirBlkInsts(b),
+            xaAirMkTerm(xaAirTermOp(tm), na, xaAirTermSrc(tm), xaAirTermAttrs(tm)),
+            xaAirBlkAttrs(b)
+          )
+      );
+      return xaAirDtApply(blks, al_wrap((bi + 1n)), nb, redir, cons(nb1, acc));
+    }
+  }
+}
+
+/**
+ * Deduplicate identical cold trap blocks (zero-arg traps, const-message user errors, parameterized i64 traps)
+ * in region/handler-free AIR-L functions after inlining and CFG optimizations (`-Os` and Wasm32).
+ * Intentionally merges equivalent cold traps across distinct source locations; debug attribution uses the survivor.
+ */
+export function xaAirOptDedupTrapsFn(fn: unknown): unknown {
+  const blks = xaAirFnBlocks(fn);
+  const nb = (vecp(blks) ? al_len(blks) : 0n);
+  if (((nb <= 2n) || al_truthy(xaAirDtUnsafeP(blks, 0n, nb)))) {
+    return fn;
+  } else {
+    const redir = xaAirDtScan(blks, al_wrap((nb - 1n)), new Map(), new Map());
+    if ((al_len(redir) === 0n)) {
+      return fn;
+    } else {
+      return xaAirOptRebuildFn(fn, xaAirDtApply(blks, 0n, nb, redir, null));
     }
   }
 }

@@ -5317,10 +5317,12 @@ fun xaAirM4bOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
         val q1 = if (!(loopP != null) || q1a == q0) q1a else xaAirOptLDemandedMaskFn(xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(q1a)))
         if (!(loopP != null)) {
             val q5 = xaAirOptBrSelectFn(xaAirOptSbBatchFn(q1))
-            if (xaAirWproofCallsOf(q5) == null) {
-                return q5
+            val q5b = if (xaAirWproofCallsOf(q5) == null) q5 else xaAirWproofLCheck(q5)
+            val fa = xaAirFnAttrs(q5b)
+            if ((xaAirVHasAttrP(fa, "opt-size")) != null || (xaAirVHasAttrP(fa, "tgt-wasm")) != null) {
+                return xaAirOptDedupTrapsFn(q5b)
             } else {
-                return xaAirWproofLCheck(q5)
+                return q5b
             }
         } else {
             val q6 = xaAirOptR1DedupPhiFn(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(q1))))
@@ -5352,7 +5354,13 @@ fun xaAirM4bOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
                 }
             }
             val q18 = xaAirOptR1SinkColdFn(q17b)
-            return xaBeWasmSpecStrFn(if (xaAirWproofCallsOf(q18) == null) q18 else xaAirWproofLCheck(q18))
+            val q19 = xaBeWasmSpecStrFn(if (xaAirWproofCallsOf(q18) == null) q18 else xaAirWproofLCheck(q18))
+            val fa19 = xaAirFnAttrs(q19)
+            if ((xaAirVHasAttrP(fa19, "opt-size")) != null || (xaAirVHasAttrP(fa19, "tgt-wasm")) != null) {
+                return xaAirOptDedupTrapsFn(q19)
+            } else {
+                return q19
+            }
         }
     }
 }

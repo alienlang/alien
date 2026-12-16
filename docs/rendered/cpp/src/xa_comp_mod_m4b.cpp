@@ -6969,10 +6969,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto q1 = al_if(((!al_truthy(loop_p)) || al_eq(q1a, q0)), [&]() { return q1a; }, [&]() { return xa_air_opt_l_demanded_mask_fn(xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(q1a))); });
     if (!al_truthy(loop_p)) {
       const auto q5 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(q1));
-      if (al_is_null(xa_air_wproof_calls_of(q5))) {
-        return q5;
+      const auto q5b = al_if(al_is_null(xa_air_wproof_calls_of(q5)), [&]() { return q5; }, [&]() { return xa_air_wproof_l_check(q5); });
+      const auto fa = xa_air_fn_attrs(q5b);
+      if (al_truthy(xa_air_v_has_attr_p(fa, "opt-size")) ||
+        al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm"))) {
+        return xa_air_opt_dedup_traps_fn(q5b);
       } else {
-        return xa_air_wproof_l_check(q5);
+        return q5b;
       }
     } else {
       const auto q6 = xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(q1))));
@@ -7004,7 +7007,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }
       }();
       const auto q18 = xa_air_opt_r1_sink_cold_fn(q17b);
-      return xa_be_wasm_spec_str_fn(al_if(al_is_null(xa_air_wproof_calls_of(q18)), [&]() { return q18; }, [&]() { return xa_air_wproof_l_check(q18); }));
+      const auto q19 = xa_be_wasm_spec_str_fn(al_if(al_is_null(xa_air_wproof_calls_of(q18)), [&]() { return q18; }, [&]() { return xa_air_wproof_l_check(q18); }));
+      const auto fa19 = xa_air_fn_attrs(q19);
+      if (al_truthy(xa_air_v_has_attr_p(fa19, "opt-size")) ||
+        al_truthy(xa_air_v_has_attr_p(fa19, "tgt-wasm"))) {
+        return xa_air_opt_dedup_traps_fn(q19);
+      } else {
+        return q19;
+      }
     }
   }
 }

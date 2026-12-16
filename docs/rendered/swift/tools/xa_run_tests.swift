@@ -3493,6 +3493,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "wave-s6-size-opt",
+            "",
+            [
+                repo,
+                needCd,
+                "waves6",
+                xrtAlnScript(repo, "tests/compiler/wave_s6_size_opt_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "p3-a64-static-quote",
             "",
             [

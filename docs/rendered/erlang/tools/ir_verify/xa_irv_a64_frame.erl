@@ -1852,6 +1852,7 @@ xav_a64_rt_mv_clr_p(Lbl) ->
                                                 98 -> ((Lbl =:= "rt_b_vec_ref") orelse
                                                     (Lbl =:= "rt_b_at") orelse
                                                     (Lbl =:= "rt_b_cons") orelse
+                                                    (Lbl =:= "rt_b_vec2") orelse
                                                     (Lbl =:= "rt_b_equal") orelse
                                                     (Lbl =:= "rt_b_str_eq") orelse
                                                     (Lbl =:= "rt_b_bytes_skip_ws") orelse

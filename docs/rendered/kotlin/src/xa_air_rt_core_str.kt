@@ -2895,6 +2895,56 @@ private fun xaAirRtCoreVecIoPart1(): Any? {
         ),
         listOf(
             "routine",
+            "rt_vec2_slow",
+            listOf(listOf("a", "val"), listOf("b", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("p", "i64", listOf("call", "rt_alloc", 32L)),
+                    listOf("pp", "ptr", listOf("i64->ptr", "p"))
+                ),
+                listOf("store", "i64", "pp", 0L, 8296L),
+                listOf("store", "i64", "pp", 8L, 2L),
+                listOf("store", "val", "pp", 16L, "a"),
+                listOf("store", "val", "pp", 24L, "b"),
+                listOf("ret", listOf("i64->val", listOf("or", "p", 5L)))
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_b_vec2",
+            listOf(listOf("a", "val"), listOf("b", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let*",
+                listOf(listOf("cur", "i64", listOf("hp-get")), listOf("nxt", "i64", listOf("+", "cur", 32L))),
+                listOf(
+                    "if",
+                    listOf("u<=", "nxt", listOf("hl-get")),
+                    listOf(
+                        "progn",
+                        listOf("hp-set", "nxt"),
+                        listOf(
+                            "let",
+                            listOf(listOf("pp", "ptr", listOf("i64->ptr", "cur"))),
+                            listOf("store", "i64", "pp", 0L, 8296L),
+                            listOf("store", "i64", "pp", 8L, 2L),
+                            listOf("store", "val", "pp", 16L, "a"),
+                            listOf("store", "val", "pp", 24L, "b"),
+                            listOf("ret", listOf("i64->val", listOf("or", "cur", 5L)))
+                        )
+                    ),
+                    listOf("tailcall", "rt_vec2_slow", "a", "b")
+                )
+            )
+        ),
+        listOf(
+            "routine",
             "rt_b_vec_len",
             listOf(listOf("v", "val")),
             "->",

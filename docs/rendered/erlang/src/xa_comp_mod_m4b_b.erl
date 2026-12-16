@@ -511,7 +511,10 @@ xa_air_m4b_stage1_user_mt_fpc(Forms, CapsStr, Shk, Pure, O2, MtOpts, PreemptP, F
             Lmod_1 = xa_air_opt_compile_hmod(nil, Hmod),
             Lfuncs_1 = xa_air_mod_funcs(Lmod_1),
             FnLblMap_1 = xa_air_reg_lifted_lams_loop(Lfuncs_1, FnLblMap0, 0),
-            Cmod0b_1 = xa_air_preintern_data_loop(ModData_1, xa_air_emit_lam_clos(Lfuncs_1, FnLblMap_1, TopFn, Cmod0)),
+            Cmod0b_1 = xa_air_preintern_data_loop(
+                xa_air_mod_data(Lmod_1),
+                xa_air_emit_lam_clos(Lfuncs_1, FnLblMap_1, TopFn, Cmod0)
+            ),
             [FnLblMap_1, Cmod0b_1, DataMap_1, Lmod_1]
     end,
     FnLblMap_2 = al_nth(0, ResPr),
@@ -1581,7 +1584,11 @@ xa_air_m4b_finish_unified_jit(Cmodp, TopFn, UserTasks, TopTask, KUser, IdBase, C
         true -> Cmod1a;
         false -> xa_air_merge_chunk_cmod(TopCres, Cmod1a)
     end,
-    Cmod1 = xa_cmod_upd(Cmod1b, ':id', (IdBase + ((RtOff + 5) * 10000000))),
+    Cmod1 = xa_air_m4b_shake_cmod_lits(
+        xa_cmod_upd(Cmod1b, ':id', (IdBase + ((RtOff + 5) * 10000000))),
+        al_cdr(Fpr),
+        TopCres
+    ),
     Sst3 = al_cdr(Fpr),
     Iq = xa_air_m4b_compile_init_program_qs(Cmod1, TopFn, Sst3),
     Ipr = al_car(Iq),
@@ -1874,11 +1881,12 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
                         true
                     ),
                     Cmod1a = xa_cmod_upd(al_car(Fpr), ':code', nil),
-                    Cmod1 = case (TopCres =:= nil orelse TopCres =:= []) of
+                    Cmod1b = case (TopCres =:= nil orelse TopCres =:= []) of
                         true -> Cmod1a;
                         false -> xa_air_merge_chunk_cmod(TopCres, Cmod1a)
                     end,
                     Sst3 = al_cdr(Fpr),
+                    Cmod1 = xa_air_m4b_shake_cmod_lits(Cmod1b, Sst3, TopCres),
                     Iq = xa_air_m4b_compile_init_program_qs(Cmod1, TopFn, Sst3),
                     Ipr = al_car(Iq),
                     Modf = al_car(Ipr),
@@ -2780,11 +2788,12 @@ xa_compile_air_m4b_cmod_elf_plan(Cmod0, Prof, Chk) ->
                             true
                         ),
                         Cmod1a = xa_cmod_upd(al_car(Fpr), ':code', nil),
-                        Cmod1 = case (TopCres =:= nil orelse TopCres =:= []) of
+                        Cmod1b = case (TopCres =:= nil orelse TopCres =:= []) of
                             true -> Cmod1a;
                             false -> xa_air_merge_chunk_cmod(TopCres, Cmod1a)
                         end,
                         Sst3 = al_cdr(Fpr),
+                        Cmod1 = xa_air_m4b_shake_cmod_lits(Cmod1b, Sst3, TopCres),
                         Iq = xa_air_m4b_compile_init_program_qs(Cmod1, TopFn, Sst3),
                         Ipr = al_car(Iq),
                         Modf = al_car(Ipr),
@@ -2869,7 +2878,10 @@ xa_air_m4b_finish_hmod_chk(Cmod0, TopFn, Prof, InlineP, NoInl, Hmod, VerifyIr, C
     Lmod0 = al_car(OptRes),
     Lfuncs0 = xa_air_mod_funcs(Lmod0),
     FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs0, FnLblMap0, 0),
-    Cmod0b = xa_air_preintern_data_loop(ModData, xa_air_emit_lam_clos(Lfuncs0, FnLblMap, TopFn, Cmod0)),
+    Cmod0b = xa_air_preintern_data_loop(
+        xa_air_mod_data(Lmod0),
+        xa_air_emit_lam_clos(Lfuncs0, FnLblMap, TopFn, Cmod0)
+    ),
     Lmod0b = case (Prof =:= nil orelse Prof =:= []) of
         true -> Lmod0;
         false ->
@@ -3146,7 +3158,10 @@ xa_dump_air_m4b_image_to(Forms, ElfPath, DumpPath, O2) ->
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
     Lfuncs = xa_air_mod_funcs(Lmod),
     FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
-    Cmod0b = xa_air_preintern_data_loop(ModData, xa_air_emit_lam_clos(Lfuncs, FnLblMap, TopFn, Cmod0)),
+    Cmod0b = xa_air_preintern_data_loop(
+        xa_air_mod_data(Lmod),
+        xa_air_emit_lam_clos(Lfuncs, FnLblMap, TopFn, Cmod0)
+    ),
     _Verify = xa_air_m4b_verify_user(Lmod),
     BcloRefs0 = xa_air_rt_collect_bclo_refs(Lmod, Cmod0b),
     BcloTbl = xa_air_rt_bclo_table(),

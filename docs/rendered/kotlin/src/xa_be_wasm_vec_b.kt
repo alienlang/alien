@@ -3002,7 +3002,10 @@ private fun xaBeWasmGdConstRetKey(b: Any?): Any? {
                     null
                 }
             }
-            if (rnm == null || (!(rnm == "rt_b_cons") && !((stringEqAt(rnm, 0L, "rt_alloc_vec")) != null))) {
+            if (rnm == null ||
+                (!(rnm == "rt_b_cons") &&
+                    !(rnm == "rt_b_vec2") &&
+                    !((stringEqAt(rnm, 0L, "rt_alloc_vec")) != null))) {
                 return null
             } else {
                 val ak = xaBeWasmGdJoinConstArgs(la.second, cm, "")

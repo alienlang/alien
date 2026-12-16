@@ -1946,6 +1946,14 @@ func xaBeWasmAllocPro(_ nm: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
         let __th_5 = xaObjWasmLocalGet(1, __th_4)
         let __th_6 = xaBeWasmRcall(xaBeWasmFidx("rt_cons_slow", mc), mc, __th_5)
         return xaObjWasmEnd(__th_6)
+    } else if nm == "rt_b_vec2" {
+        let __th_1 = acc
+        let __th_2 = xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1)
+        let __th_3 = xaObjWasmIf(64, __th_2)
+        let __th_4 = xaObjWasmLocalGet(0, __th_3)
+        let __th_5 = xaObjWasmLocalGet(1, __th_4)
+        let __th_6 = xaBeWasmRcall(xaBeWasmFidx("rt_vec2_slow", mc), mc, __th_5)
+        return xaObjWasmEnd(__th_6)
     } else if nm == "rt_alloc_slow" {
         let __th_1 = acc
         let __th_2 = xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1)

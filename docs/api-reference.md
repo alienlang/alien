@@ -206,15 +206,15 @@ The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-15-ma
 
 These **12** 1-token defaults are statically specialized when operand types are known (eliminating dispatch overhead and enabling guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse on `!T` unique handles) and fall back to dynamic dispatch on `any`.
 
-- **[`len`](../src/xa_air_rt_core_str.aln#L1136):**
+- **[`len`](../src/xa_air_rt_core_str.aln#L1161):**
   - **Signature:** `(len x)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`).
-- **[`at`](../src/xa_air_rt_core_str.aln#L1149):**
+- **[`at`](../src/xa_air_rt_core_str.aln#L1174):**
   - **Signature:** `(at coll idx)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Indexed element read on `str` (byte code), `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`, `tuple`, and `str`. On `(tuple T1 ... TN)` with a constant integer index `k` (including negative `k`), types the result as `Tk` and rejects out-of-bounds indices at compile time. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`).
-- **[`put`](../src/xa_air_rt_core_str.aln#L1164):**
+- **[`put`](../src/xa_air_rt_core_str.aln#L1189):**
   - **Signature:** `(put coll k v)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Functional update returning a new collection for `map`, `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On `(tuple T1 ... TN)` with a constant integer index `k`, checks `v` against `Tk`, rejects out-of-bounds indices statically, and preserves the tuple type. On an affine unique `!T` handle, can use guarded in-place [`rt_fbip_*`](../src/xa_air_rt_w1_data_pvec.aln#L379) reuse. Statically rejected on `(pvec T)` (use `pvec-set`).
@@ -487,7 +487,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
-- **[`format-sexp`](../src/xa_air_rt_core_str.aln#L1202):**
+- **[`format-sexp`](../src/xa_air_rt_core_str.aln#L1227):**
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
@@ -511,11 +511,11 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
-- **[`print`](../src/xa_air_rt_core_str.aln#L1264):**
+- **[`print`](../src/xa_air_rt_core_str.aln#L1289):**
   - **Signature:** `(print x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stdout.
-- **[`print-err`](../src/xa_air_rt_core_str.aln#L1267):**
+- **[`print-err`](../src/xa_air_rt_core_str.aln#L1292):**
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
@@ -527,7 +527,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
-- **[`error`](../src/xa_air_rt_core_str.aln#L1293):**
+- **[`error`](../src/xa_air_rt_core_str.aln#L1318):**
   - **Signature:** `(error msg ...)`
   - **Cap:** `pure`
   - **Description:** Abort execution with a `LispError` diagnostic (trappable by `xa-try` or sandbox). The message joins every argument with single spaces (strings verbatim, other values as `format-sexp` prints them), caught or uncaught, on every backend: `(xa-try (lambda () (error "bad" 2)))` returns `#(err "bad 2")`, and an argument-free `(error)` reports `error`. Inside `xa-jit-sandbox` a message with a compound heap argument is reported as `Sandbox runtime error`.
@@ -565,15 +565,15 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vecp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a flat vector (narrows `(? T)` / `any`).
-- **[`vec-len`](../src/xa_air_rt_core_str.aln#L978):**
+- **[`vec-len`](../src/xa_air_rt_core_str.aln#L1003):**
   - **Signature:** `(vec-len v)`
   - **Cap:** `pure`
   - **Description:** Number of elements in flat vector or tuple `v`.
-- **[`vec-ref`](../src/xa_air_rt_core_str.aln#L1011):**
+- **[`vec-ref`](../src/xa_air_rt_core_str.aln#L1036):**
   - **Signature:** `(vec-ref v i)`
   - **Cap:** `pure`
   - **Description:** Indexed read on flat vector or tuple `v` (accepts negative indices; infers exact slot type `Tk` and checks bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
-- **[`vec-set`](../src/xa_air_rt_core_str.aln#L1115):**
+- **[`vec-set`](../src/xa_air_rt_core_str.aln#L1140):**
   - **Signature:** `(vec-set v i val)`
   - **Cap:** `pure`
   - **Description:** Functional update on flat vector or tuple `v` (in-place FBIP on `(!vec T)`; checks `val` against `Tk` and bounds statically on `(tuple ...)` with constant `i`; statically rejected on `(pvec T)`).
@@ -2215,7 +2215,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings.
-- **[`sys-time-ns`](../src/xa_air_rt_core_str.aln#L1314):**
+- **[`sys-time-ns`](../src/xa_air_rt_core_str.aln#L1339):**
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.

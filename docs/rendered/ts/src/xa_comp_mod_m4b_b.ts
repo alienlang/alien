@@ -457,7 +457,7 @@ export function xaAirM4bStage1UserMtFpc(forms: unknown, capsStr: unknown, shk: u
         const lmod = xaAirOptCompileHmod(null, hmod);
         const lfuncs = xaAirModFuncs(lmod);
         const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
-        const cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0));
+        const cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0));
         return [fnLblMap, cmod0b, dataMap, lmod];
       })()
   );
@@ -1408,7 +1408,11 @@ export function xaAirM4bFinishUnifiedJit(cmodp: unknown, topFn: unknown, userTas
   const topCres = (al_truthy(hasTop) ? al_at(resVec, kUser) : null);
   const cmod1a = xaCmodUpd(head(fpr), _code, null);
   const cmod1b = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
-  const cmod1 = xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5n) * 10000000n)));
+  const cmod1 = xaAirM4bShakeCmodLits(
+    xaCmodUpd(cmod1b, _id, (idBase + ((rtOff + 5n) * 10000000n))),
+    tail(fpr),
+    topCres
+  );
   const sst3 = tail(fpr);
   const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
   const ipr = head(iq);
@@ -1598,8 +1602,9 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
         true
       );
       const cmod1a = xaCmodUpd(head(fpr), _code, null);
-      const cmod1 = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
+      const cmod1b = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
       const sst3 = tail(fpr);
+      const cmod1 = xaAirM4bShakeCmodLits(cmod1b, sst3, topCres);
       const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
       const ipr = head(iq);
       const modf = head(ipr);
@@ -2335,8 +2340,9 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
           true
         );
         const cmod1a = xaCmodUpd(head(fpr), _code, null);
-        const cmod1 = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
+        const cmod1b = ((topCres === null) ? cmod1a : xaAirMergeChunkCmod(topCres, cmod1a));
         const sst3 = tail(fpr);
+        const cmod1 = xaAirM4bShakeCmodLits(cmod1b, sst3, topCres);
         const iq = xaAirM4bCompileInitProgramQs(cmod1, topFn, sst3);
         const ipr = head(iq);
         const modf = head(ipr);
@@ -2403,7 +2409,7 @@ function xaAirM4bFinishHmodChk(cmod0: unknown, topFn: unknown, prof: unknown, in
   const lmod0 = head(optRes);
   const lfuncs0 = xaAirModFuncs(lmod0);
   const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0n);
-  const cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0));
+  const cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod0), xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0));
   const lmod0b = (
     (prof === null)
       ? lmod0
@@ -2641,7 +2647,7 @@ export function xaDumpAirM4bImageTo(forms: unknown, elfPath: unknown, dumpPath: 
   const lmod = xaAirOptCompileHmod(null, hmod);
   const lfuncs = xaAirModFuncs(lmod);
   const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
-  const cmod0b = xaAirPreinternDataLoop(modData, xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0));
+  const cmod0b = xaAirPreinternDataLoop(xaAirModData(lmod), xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0));
   const _verify = xaAirM4bVerifyUser(lmod);
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
   const bcloTbl = xaAirRtBcloTable();

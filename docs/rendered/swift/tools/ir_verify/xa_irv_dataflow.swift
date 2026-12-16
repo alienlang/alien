@@ -1798,6 +1798,7 @@ func xavRripNonfxLblP(_ lbl: Any?) -> Any? {
 func xavRtNonfxRetP(_ tgt: Any?) -> Any? {
     return (stringp(tgt) &&
         (tgt == "rt_b_cons" ||
+            tgt == "rt_b_vec2" ||
             tgt == "rt_alloc_clo" ||
             tgt == "rt_make_clo" ||
             tgt == "rt_b_vec" ||

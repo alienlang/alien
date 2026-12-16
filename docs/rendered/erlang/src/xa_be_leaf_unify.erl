@@ -1668,16 +1668,18 @@ xa_be_leaf_ub_r12_shr_read_p(Ref, Os) ->
     end.
 
 %% R12 passes to a fixpoint (at most fuel passes), each over the candidates of the current ref; an R12g pass starts with
-%% an explicit `R12w` analysis refresh (a script step, so the replay refreshes at the same point), because R12g's
-%% distributions keep the cached analysis within a pass, and a g fixpoint that ends with an R12g step after its last
-%% `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes with one more `R12w`, budget or not, so the
-%% later rules never read an analysis older than the last R12g step.
+%% an explicit `R12w` analysis refresh when a prior `R12g` step has not yet been refreshed (a script step, so the replay
+%% refreshes at the same point), because R12g's distributions keep the cached analysis within a pass, and a g fixpoint
+%% that ends with an R12g step after its last `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes
+%% with one more `R12w`, budget or not, so the later rules never read an analysis older than the last R12g step.
 xa_be_leaf_ub_r12_fix(S, Rnd, Fuel, G) ->
     Cs = case (al_nth(3, S) =< 0) of
         true -> nil;
         false -> xa_be_leaf_ub_r12_cands(al_nth(0, S), maps:get("order", al_nth(0, S), nil), nil, G)
     end,
-    S0 = case (al_truthy(G) andalso al_truthy(Cs)) of
+    S0 = case (al_truthy(G) andalso
+        al_truthy(Cs) andalso
+        al_truthy(xa_be_leaf_ub_r12w_pending_p(al_nth(1, S)))) of
         true -> xa_be_leaf_ub_try([al_nth(0, S), al_nth(1, S), nil, al_nth(3, S)], [Rnd, r12w]);
         false -> [al_nth(0, S), al_nth(1, S), nil, al_nth(3, S)]
     end,

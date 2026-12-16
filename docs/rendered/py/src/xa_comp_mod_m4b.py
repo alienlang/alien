@@ -4561,10 +4561,13 @@ def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
         )
         if (not al_truthy(loop_p)):
             q5 = xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(q1))
-            if (xa_air_wproof_calls_of(q5) is None):
-                return q5
+            q5b = (q5 if (xa_air_wproof_calls_of(q5) is None) else xa_air_wproof_l_check(q5))
+            fa = xa_air_fn_attrs(q5b)
+            if (al_truthy(xa_air_v_has_attr_p(fa, "opt-size")) or
+                al_truthy(xa_air_v_has_attr_p(fa, "tgt-wasm"))):
+                return xa_air_opt_dedup_traps_fn(q5b)
             else:
-                return xa_air_wproof_l_check(q5)
+                return q5b
         else:
             q6 = xa_air_opt_r1_dedup_phi_fn(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(q1))))
             qblks = xa_air_fn_blocks(q6)
@@ -4603,7 +4606,13 @@ def xa_air_m4b_opt_l_fn_post_ro(fn, ro_fns):
                     )
             )(xa_air_fn_attrs(q17))
             q18 = xa_air_opt_r1_sink_cold_fn(q17b)
-            return xa_be_wasm_spec_str_fn((q18 if (xa_air_wproof_calls_of(q18) is None) else xa_air_wproof_l_check(q18)))
+            q19 = xa_be_wasm_spec_str_fn((q18 if (xa_air_wproof_calls_of(q18) is None) else xa_air_wproof_l_check(q18)))
+            fa19 = xa_air_fn_attrs(q19)
+            if (al_truthy(xa_air_v_has_attr_p(fa19, "opt-size")) or
+                al_truthy(xa_air_v_has_attr_p(fa19, "tgt-wasm"))):
+                return xa_air_opt_dedup_traps_fn(q19)
+            else:
+                return q19
 
 # Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
 def xa_air_m4b_opt_l_fn(fn0):

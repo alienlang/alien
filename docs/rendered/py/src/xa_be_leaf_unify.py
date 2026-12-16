@@ -1281,10 +1281,10 @@ def xa_be_leaf_ub_r12_shr_read_p(ref, os):
         return xa_be_leaf_ub_r12_shr_read_p(ref, tail(os))
 
 # R12 passes to a fixpoint (at most fuel passes), each over the candidates of the current ref; an R12g pass starts with
-# an explicit `R12w` analysis refresh (a script step, so the replay refreshes at the same point), because R12g's
-# distributions keep the cached analysis within a pass, and a g fixpoint that ends with an R12g step after its last
-# `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes with one more `R12w`, budget or not, so the
-# later rules never read an analysis older than the last R12g step.
+# an explicit `R12w` analysis refresh when a prior `R12g` step has not yet been refreshed (a script step, so the replay
+# refreshes at the same point), because R12g's distributions keep the cached analysis within a pass, and a g fixpoint
+# that ends with an R12g step after its last `R12w` (stopped by fuel or budget, or by a pass with no candidates) closes
+# with one more `R12w`, budget or not, so the later rules never read an analysis older than the last R12g step.
 def xa_be_leaf_ub_r12_fix(s, rnd, fuel, g):
     cs = (
         None
@@ -1293,7 +1293,7 @@ def xa_be_leaf_ub_r12_fix(s, rnd, fuel, g):
     )
     s0 = (
         xa_be_leaf_ub_try([nth(0, s), nth(1, s), None, nth(3, s)], [rnd, sym("r12w")])
-        if (al_truthy(g) and al_truthy(cs))
+        if (al_truthy(g) and al_truthy(cs) and al_truthy(xa_be_leaf_ub_r12w_pending_p(nth(1, s))))
         else [nth(0, s), nth(1, s), None, nth(3, s)]
     )
     s1 = (
