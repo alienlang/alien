@@ -6286,7 +6286,6 @@ xa_air_rt_w1d_ecc_straus() ->
             [['$x7', sb, gp, u2p, u1p, hw]],
             '->',
             nil,
-            [attrs, noguard],
             [
                 'let*',
                 [

@@ -1011,11 +1011,52 @@ function xaAirRtW1dModexpEntryRoutines(): unknown {
   return [
     [
       sym("routine"),
+      "rt_w1d_crypto_stk_chk",
+      [[sym("need"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("impl"),
+        [
+          sym("wasm32"),
+          [
+            sym("if"),
+            [sym("u<="), [sym("call"), "rt_wasm_shadow_avail"], sym("need")],
+            [sym("call-void"), "rt_sb_stack_err"]
+          ]
+        ],
+        [
+          sym("portable"),
+          [
+            sym("let"),
+            [
+              [sym("slim"), sym("i64"), [sym("tc-load"), sym("stack-limit")]],
+              [sym("fp"), sym("i64"), [sym("fp-get")]]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("!="), sym("slim"), 0n],
+                [
+                  sym("or"),
+                  [sym("u<="), sym("fp"), sym("slim")],
+                  [sym("u<="), [sym("-"), sym("fp"), sym("slim")], sym("need")]
+                ]
+              ],
+              [sym("call-void"), "rt_sb_stack_err"]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_w1d_modexp_raw",
       [[sym("ob"), sym("i64")], [sym("oe"), sym("i64")], [sym("om"), sym("i64")], [sym("oo"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard")],
       [
         sym("let*"),
         [
@@ -1188,7 +1229,7 @@ function xaAirRtW1dModexpEntryRoutines(): unknown {
       null,
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard"), sym("noinline")],
+      [sym("attrs"), sym("noinline")],
       [
         sym("let"),
         [[sym("buf"), sym("ptr"), [sym("alloca"), 14336n]]],
@@ -1301,6 +1342,7 @@ function xaAirRtW1dModexpEntryRoutines(): unknown {
               ]
             ]
           ],
+          [sym("call-void"), "rt_w1d_crypto_stk_chk", 18432n],
           [
             sym("if"),
             [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
@@ -2529,7 +2571,7 @@ function xaAirRtW1dP384MulpOps(): unknown {
       null,
       sym("->"),
       null,
-      [sym("attrs"), sym("noguard"), sym("noinline")],
+      [sym("attrs"), sym("noinline")],
       [
         sym("let"),
         [[sym("buf"), sym("ptr"), [sym("alloca"), 7168n]]],
@@ -3249,6 +3291,11 @@ function xaAirRtW1dEccVmRun(): unknown {
               ]
             ],
             [sym("progn"), [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_ecc_bad"]], [sym("ret"), 0n]]
+          ],
+          [
+            sym("if"),
+            [sym("<"), sym("u_lo"), sym("r_hi")],
+            [sym("call-void"), "rt_w1d_crypto_stk_chk", 9216n]
           ]
         ],
         [sym("ret"), 1n]

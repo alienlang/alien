@@ -498,13 +498,14 @@ function xaBeWasmResolveBody(rev, amap, thunks, out) {
 function xaBeWasmIntrinsicSigs(m) {
   const __th_1 = m;
   const __th_2 = xaSbPut("rt_wasm_memory_size", ["i64"], __th_1);
-  const __th_3 = xaSbPut("rt_wasm_memory_grow", ["i64"], __th_2);
-  const __th_4 = xaSbPut("rt_wasm_host_write", ["i64"], __th_3);
-  const __th_5 = xaSbPut("rt_wasm_host_read", ["i64"], __th_4);
-  const __th_6 = xaSbPut("rt_wasm_host_exit", null, __th_5);
-  const __th_7 = xaSbPut("rt_wasm_clock_ns", ["i64"], __th_6);
-  const __th_8 = xaSbPut("rt_wasm_wall_ns", ["i64"], __th_7);
-  return xaSbPut("rt_wasm_stack_trap", null, __th_8);
+  const __th_3 = xaSbPut("rt_wasm_shadow_avail", ["i64"], __th_2);
+  const __th_4 = xaSbPut("rt_wasm_memory_grow", ["i64"], __th_3);
+  const __th_5 = xaSbPut("rt_wasm_host_write", ["i64"], __th_4);
+  const __th_6 = xaSbPut("rt_wasm_host_read", ["i64"], __th_5);
+  const __th_7 = xaSbPut("rt_wasm_host_exit", null, __th_6);
+  const __th_8 = xaSbPut("rt_wasm_clock_ns", ["i64"], __th_7);
+  const __th_9 = xaSbPut("rt_wasm_wall_ns", ["i64"], __th_8);
+  return xaSbPut("rt_wasm_stack_trap", null, __th_9);
 }
 
 /** Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers. */
@@ -2235,7 +2236,7 @@ function xaBeWasmCompactSpecs() {
 function xaBeWasmStubSpecs() {
   return xaAppendFast(
     xaBeWasmCompactSpecs(),
-    xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
+    xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
   );
 }
 
@@ -2362,7 +2363,15 @@ function xaBeWasmStubBody(nm, mc) {
       [126n],
       xaBeWasmAsm(null, msize(), op(173n), i64(16n), op(134n), i64(4096n), op(125n), ltee(0n), gget(xaBeWasmGMemlim()), op(82n), if_(64n), lget(0n), gset(xaBeWasmGMemlim()), xaBeWasmSyncLims([1n, 2n, 4n, 8n, 16n]), end())
     ]
-  ), "rt_wasm_leaf_cold"([null, xaBeWasmLeafColdBody(mc)]), else_(xaBeWasmCompactStubBody(nm, mc)));
+  ), "rt_wasm_leaf_cold"([null, xaBeWasmLeafColdBody(mc)]), "rt_wasm_shadow_avail"(
+    (() => {
+      const soft = xaBeWasmShadowSoftMc(mc);
+      return [
+        [126n],
+        xaBeWasmAsm(null, gget(xaBeWasmGSsp()), ltee(0n), i64(soft), op(125n), i64(0n), lget(0n), i64(soft), op(86n), select())
+      ];
+    })()
+  ), else_(xaBeWasmCompactStubBody(nm, mc)));
 }
 
 /** Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16). */

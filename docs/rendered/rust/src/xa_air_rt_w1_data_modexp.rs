@@ -1028,6 +1028,47 @@ fn xa_air_rt_w1d_modexp_prep_routines() -> Val {
 fn xa_air_rt_w1d_modexp_entry_routines() -> Val {
     vec![vec![
         sym("routine"),
+        "rt_w1d_crypto_stk_chk",
+        vec![vec![sym("need"), sym("i64")]],
+        sym("->"),
+        None,
+        vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("impl"),
+            vec![
+                sym("wasm32"),
+                vec![
+                    sym("if"),
+                    vec![sym("u<="), vec![sym("call"), "rt_wasm_shadow_avail"], sym("need")],
+                    vec![sym("call-void"), "rt_sb_stack_err"]
+                ]
+            ],
+            vec![
+                sym("portable"),
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("slim"), sym("i64"), vec![sym("tc-load"), sym("stack-limit")]],
+                        vec![sym("fp"), sym("i64"), vec![sym("fp-get")]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("slim"), 0],
+                            vec![
+                                sym("or"),
+                                vec![sym("u<="), sym("fp"), sym("slim")],
+                                vec![sym("u<="), vec![sym("-"), sym("fp"), sym("slim")], sym("need")]
+                            ]
+                        ],
+                        vec![sym("call-void"), "rt_sb_stack_err"]
+                    ]
+                ]
+            ]
+        ]
+    ], vec![
+        sym("routine"),
         "rt_w1d_modexp_raw",
         vec![
             vec![sym("ob"), sym("i64")],
@@ -1037,7 +1078,6 @@ fn xa_air_rt_w1d_modexp_entry_routines() -> Val {
         ],
         sym("->"),
         None,
-        vec![sym("attrs"), sym("noguard")],
         vec![
             sym("let*"),
             vec![
@@ -1259,7 +1299,7 @@ fn xa_air_rt_w1d_modexp_entry_routines() -> Val {
         None,
         sym("->"),
         None,
-        vec![sym("attrs"), sym("noguard"), sym("noinline")],
+        vec![sym("attrs"), sym("noinline")],
         vec![
             sym("let"),
             vec![vec![sym("buf"), sym("ptr"), vec![sym("alloca"), 14336]]],
@@ -1383,6 +1423,7 @@ fn xa_air_rt_w1d_modexp_entry_routines() -> Val {
                         ]
                     ]
                 ],
+                vec![sym("call-void"), "rt_w1d_crypto_stk_chk", 18432],
                 vec![
                     sym("if"),
                     vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
@@ -2758,7 +2799,7 @@ fn xa_air_rt_w1d_p384_mulp_ops() -> Val {
         None,
         sym("->"),
         None,
-        vec![sym("attrs"), sym("noguard"), sym("noinline")],
+        vec![sym("attrs"), sym("noinline")],
         vec![
             sym("let"),
             vec![vec![sym("buf"), sym("ptr"), vec![sym("alloca"), 7168]]],
@@ -3545,6 +3586,11 @@ fn xa_air_rt_w1d_ecc_vm_run() -> Val {
                         vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_ecc_bad"]],
                         vec![sym("ret"), 0]
                     ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("<"), sym("u_lo"), sym("r_hi")],
+                    vec![sym("call-void"), "rt_w1d_crypto_stk_chk", 9216]
                 ]
             ],
             vec![sym("ret"), 1]

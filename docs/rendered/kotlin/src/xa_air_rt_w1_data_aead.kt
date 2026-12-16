@@ -7983,7 +7983,7 @@ private fun xaAirRtW1dEccStraus(): Any? {
             listOf("i64->ptr", listOf("+", "sb", 672L)),
             32L
         )
-    ), listOf("routine", "rt_w1d_ecc_p256_straus", listOf(listOf("\$x7", "sb", "gp", "u2p", "u1p", "hw")), "->", null, listOf("attrs", "noguard"), listOf(
+    ), listOf("routine", "rt_w1d_ecc_p256_straus", listOf(listOf("\$x7", "sb", "gp", "u2p", "u1p", "hw")), "->", null, listOf(
         "let*",
         listOf(
             listOf("wq", "ptr", listOf("alloca", 2064L)),

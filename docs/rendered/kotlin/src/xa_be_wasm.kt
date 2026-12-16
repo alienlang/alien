@@ -521,13 +521,14 @@ fun xaBeWasmResolveBody(rev: Any?, amap: Any?, thunks: Any?, out: Any?): Any? {
 fun xaBeWasmIntrinsicSigs(m: Any?): Any? {
     val __th_1 = m
     val __th_2 = xaSbPut("rt_wasm_memory_size", listOf("i64"), __th_1)
-    val __th_3 = xaSbPut("rt_wasm_memory_grow", listOf("i64"), __th_2)
-    val __th_4 = xaSbPut("rt_wasm_host_write", listOf("i64"), __th_3)
-    val __th_5 = xaSbPut("rt_wasm_host_read", listOf("i64"), __th_4)
-    val __th_6 = xaSbPut("rt_wasm_host_exit", null, __th_5)
-    val __th_7 = xaSbPut("rt_wasm_clock_ns", listOf("i64"), __th_6)
-    val __th_8 = xaSbPut("rt_wasm_wall_ns", listOf("i64"), __th_7)
-    return xaSbPut("rt_wasm_stack_trap", null, __th_8)
+    val __th_3 = xaSbPut("rt_wasm_shadow_avail", listOf("i64"), __th_2)
+    val __th_4 = xaSbPut("rt_wasm_memory_grow", listOf("i64"), __th_3)
+    val __th_5 = xaSbPut("rt_wasm_host_write", listOf("i64"), __th_4)
+    val __th_6 = xaSbPut("rt_wasm_host_read", listOf("i64"), __th_5)
+    val __th_7 = xaSbPut("rt_wasm_host_exit", null, __th_6)
+    val __th_8 = xaSbPut("rt_wasm_clock_ns", listOf("i64"), __th_7)
+    val __th_9 = xaSbPut("rt_wasm_wall_ns", listOf("i64"), __th_8)
+    return xaSbPut("rt_wasm_stack_trap", null, __th_9)
 }
 
 // Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -2334,7 +2335,7 @@ fun xaBeWasmCompactSpecs(): Any? {
 fun xaBeWasmStubSpecs(): Any? {
     return xaAppendFast(
         xaBeWasmCompactSpecs(),
-        xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- ")
+        xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 ")
     )
 }
 
@@ -2751,6 +2752,26 @@ fun xaBeWasmStubBody(nm: Any?, mc: Any?): Any? {
             )
         ),
         "rt_wasm_leaf_cold"(listOf(null, xaBeWasmLeafColdBody(mc))),
+        "rt_wasm_shadow_avail"(
+            run {
+                val soft = xaBeWasmShadowSoftMc(mc)
+                listOf(
+                    listOf(126L),
+                    xaBeWasmAsm(
+                        null,
+                        gget(xaBeWasmGSsp()),
+                        ltee(0L),
+                        i64(soft),
+                        op(125L),
+                        i64(0L),
+                        lget(0L),
+                        i64(soft),
+                        op(86L),
+                        select()
+                    )
+                )
+            }
+        ),
         `else`(xaBeWasmCompactStubBody(nm, mc))
     )
 }
