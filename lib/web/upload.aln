@@ -445,18 +445,51 @@
       (t (cons 3 0))))
 
   ;; Classify the bytes after a "--boundary" ending at after: (1 . k) a part follows at k (optional transport padding
-  ;; then CRLF), (2 . 0) the close delimiter "--", (0 . 0) more input is needed, or (3 . 0) a malformed terminator.
+  ;; then CRLF), (2 . k) the close delimiter "--" ending at k, (0 . 0) more input is needed, or (3 . 0) malformed.
   (def- delim-tail ((buf str) (after i64) (n i64)) -> (pair i64 i64)
     (cond
       ((fx>= after n) (cons 0 0))
       ((fx= (byte buf after) 45)
        (cond
          ((fx>= (fx+ after 1) n) (cons 0 0))
-         ((fx= (byte buf (fx+ after 1)) 45) (cons 2 0))
+         ((fx= (byte buf (fx+ after 1)) 45) (cons 2 (fx+ after 2)))
          (t (cons 3 0))))
       (t (pad-scan buf after n after))))
 
-  ;; Apply a delim-tail outcome found in the preamble: enter the first part's headers, finish on the close delimiter,
+  ;; Scan optional RFC 2046 transport-padding (SP/HTAB, <= 256 bytes total) and optional CRLF after "--boundary--":
+  ;; returns #(0 next-pos pad) when awaiting more bytes or EOF, #(1 next-pos pad) on CRLF, or #(3 0 pad) when malformed.
+  (def- close-tail-scan ((buf str) (j i64) (n i64) (pad-seen i64)) -> (tuple i64 i64 i64)
+    (cond
+      ((fx> pad-seen 256) (vec 3 0 pad-seen))
+      ((fx>= j n) (vec 0 j pad-seen))
+      ((or (fx= (byte buf j) 32) (fx= (byte buf j) 9))
+       (close-tail-scan buf (fx+ j 1) n (fx+ pad-seen 1)))
+      ((fx= (byte buf j) 13)
+       (cond
+         ((fx>= (fx+ j 1) n) (vec 0 j pad-seen))
+         ((fx= (byte buf (fx+ j 1)) 10) (vec 1 (fx+ j 2) pad-seen))
+         (t (vec 3 0 pad-seen))))
+      (t (vec 3 0 pad-seen))))
+
+  ;; Advance StateCloseTail (4): require only RFC 2046 transport-padding followed by CRLF or EOF after "--boundary--".
+  (def- advance-close-tail ((st MultipartStream)) -> (res/Result (pair bool MultipartStream) MultipartErr)
+    (let* ((buf (multipartstream-buf st))
+           (pos (multipartstream-pos st))
+           (n (len buf))
+           (res (close-tail-scan buf pos n (multipartstream-cur-bytes st)))
+           (kind (at res 0)))
+      (cond
+        ((fx= kind 0)
+         (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 4
+                             buf (at res 1) (multipartstream-total-bytes st)
+                             (multipartstream-part-count st) "" "" "" nil (at res 2) (multipartstream-parts st)))))
+        ((fx= kind 1)
+         (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 3
+                             "" 0 (multipartstream-total-bytes st)
+                             (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
+        (t (err-400 "multipart: malformed close boundary terminator")))))
+
+  ;; Apply a delim-tail outcome found in the preamble: enter the first part's headers, validate the close delimiter tail,
   ;; wait for more input, or fail with a 400 naming where the malformed terminator was seen.
   (def- preamble-step ((st MultipartStream) (tail (pair i64 i64)) (where str))
     -> (res/Result (pair bool MultipartStream) MultipartErr)
@@ -469,9 +502,9 @@
                            buf (cdr tail) (multipartstream-total-bytes st)
                            (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
         ((fx= kind 2)
-         (res/Ok (cons nil (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 3
-                             "" 0 (multipartstream-total-bytes st)
-                             (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
+         (res/Ok (cons t (make-multipartstream (multipartstream-cfg st) (multipartstream-boundary st) 4
+                           buf (cdr tail) (multipartstream-total-bytes st)
+                           (multipartstream-part-count st) "" "" "" nil 0 (multipartstream-parts st)))))
         (t (err-400 (cat "multipart: malformed " where " boundary terminator"))))))
 
   ;; Advance StatePreamble (0) looking for initial --boundary (optional transport padding) CRLF or --boundary--.
@@ -574,7 +607,7 @@
                  ((fx= (car tail) 1)
                   (res/Ok (cons t (finish-part st (sub buf pos idx) 1 buf (cdr tail)))))
                  ((fx= (car tail) 2)
-                  (res/Ok (cons nil (finish-part st (sub buf pos idx) 3 "" 0))))
+                  (res/Ok (cons t (finish-part st (sub buf pos idx) 4 buf (cdr tail)))))
                  (t (err-400 "multipart: malformed boundary terminator after part")))))))
         ((fx> (fx- n pos) dlen)
          (let* ((flush-end (fx- n dlen))
@@ -620,6 +653,10 @@
          (match (advance-body st)
            ((res/Err e) (res/Err e))
            ((res/Ok pr) (if (car pr) (stream-advance (cdr pr)) (res/Ok (compact-stream (cdr pr)))))))
+        ((fx= s 4)
+         (match (advance-close-tail st)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (if (car pr) (stream-advance (cdr pr)) (res/Ok (compact-stream (cdr pr)))))))
         (t (res/Ok (compact-stream st))))))
 
   ;; Feed an arbitrary byte chunk into an active MultipartStream, failing closed on limit or syntax violations.
@@ -647,11 +684,17 @@
                           (multipartstream-cur-bytes st) (multipartstream-parts st))))
                (stream-advance st1))))))))
 
-  ;; Finalize a MultipartStream and return parsed parts in order, failing closed if closing boundary was never seen.
+  ;; Finalize a MultipartStream and return parsed parts in order, failing closed if closing boundary was never seen
+  ;; or ended with an incomplete bare CR terminator.
   (def multipart-stream-finish ((st MultipartStream)) -> (res/Result (list MultipartPart) MultipartErr)
-    (if (fx= (multipartstream-state st) 3)
-      (res/Ok (reverse (multipartstream-parts st)))
-      (err-400 "multipart: truncated stream or missing closing boundary")))
+    (let ((s (multipartstream-state st)))
+      (cond
+        ((fx= s 3) (res/Ok (reverse (multipartstream-parts st))))
+        ((fx= s 4)
+         (if (fx= (len (multipartstream-buf st)) 0)
+           (res/Ok (reverse (multipartstream-parts st)))
+           (err-400 "multipart: malformed close boundary terminator")))
+        (t (err-400 "multipart: truncated stream or missing closing boundary")))))
 
   ;; Parse a complete multipart/form-data payload in one shot using the identical bounded streaming engine.
   (def multipart-parse ((cfg MultipartCfg) (boundary str) (body str)) -> (res/Result (list MultipartPart) MultipartErr)
