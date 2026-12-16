@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 110 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -186,73 +186,22 @@ export function xaAirRtFullMergedForms(): unknown {
 }
 
 /** Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map. */
+// local
+function xaAirRtAddTrampFlat(s: unknown, i: bigint, n: bigint, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const sp = stringFind(s, " ", i);
+    const co = stringFind(s, ":", i);
+    const nm = al_sub(s, i, co);
+    const ar = stringToNumber(al_sub(s, al_wrap((co + 1n)), sp));
+    return xaAirRtAddTrampFlat(s, al_wrap((sp + 1n)), n, xaSbPut(nm, [nm, null, ar], m));
+  }
+}
+
 export function xaAirRtAddTrampLbls(m: unknown): unknown {
-  const __th_1 = m;
-  const __th_2 = xaSbPut("rt_gc_entry", ["rt_gc_entry", null, 0n], __th_1);
-  const __th_3 = xaSbPut("rt_call_clo", ["rt_call_clo", null, 3n], __th_2);
-  const __th_4 = xaSbPut("rt_call_clo_vec", ["rt_call_clo_vec", null, 2n], __th_3);
-  const __th_5 = xaSbPut("rt_b_xa_try", ["rt_b_xa_try", null, 1n], __th_4);
-  const __th_6 = xaSbPut("rt_unwind_return", ["rt_unwind_return", null, 1n], __th_5);
-  const __th_7 = xaSbPut("rt_clone_thread", ["rt_clone_thread", null, 4n], __th_6);
-  const __th_8 = xaSbPut("rt_jit_invoke_tramp", ["rt_jit_invoke_tramp", null, 7n], __th_7);
-  const __th_9 = xaSbPut("rt_sb_longjmp", ["rt_sb_longjmp", null, 1n], __th_8);
-  const __th_10 = xaSbPut("rt_lib_run_init_on_tc", ["rt_lib_run_init_on_tc", null, 1n], __th_9);
-  const __th_11 = xaSbPut("xa_init_program", ["xa_init_program", null, 0n], __th_10);
-  const __th_12 = xaSbPut("rt_sha256_blocks_shani", ["rt_sha256_blocks_shani", null, 3n], __th_11);
-  const __th_13 = xaSbPut("rt_crc32c_hw", ["rt_crc32c_hw", null, 3n], __th_12);
-  const __th_14 = xaSbPut("rt_x64_detect_avx2_fma", ["rt_x64_detect_avx2_fma", null, 0n], __th_13);
-  const __th_15 = xaSbPut("rt_x64_detect_avx512vl_dq", ["rt_x64_detect_avx512vl_dq", null, 0n], __th_14);
-  const __th_16 = xaSbPut("rt_x64_detect_sse41", ["rt_x64_detect_sse41", null, 0n], __th_15);
-  const __th_17 = xaSbPut("rt_x64_detect_sha_ni", ["rt_x64_detect_sha_ni", null, 0n], __th_16);
-  const __th_18 = xaSbPut("rt_aead_hw_probe", ["rt_aead_hw_probe", null, 1n], __th_17);
-  const __th_19 = xaSbPut("rt_aead_aes128_ecb_hw", ["rt_aead_aes128_ecb_hw", null, 1n], __th_18);
-  const __th_20 = xaSbPut("rt_aead_aes_ecb_hw", ["rt_aead_aes_ecb_hw", null, 1n], __th_19);
-  const __th_21 = xaSbPut("rt_aead_aes128_cbcmac_hw", ["rt_aead_aes128_cbcmac_hw", null, 1n], __th_20);
-  const __th_22 = xaSbPut("rt_aead_aes128_ctr_hw", ["rt_aead_aes128_ctr_hw", null, 1n], __th_21);
-  const __th_23 = xaSbPut("rt_aead_aes128_gcm_hw", ["rt_aead_aes128_gcm_hw", null, 1n], __th_22);
-  const __th_24 = xaSbPut("rt_aead_aes256_gcm_hw", ["rt_aead_aes256_gcm_hw", null, 1n], __th_23);
-  const __th_25 = xaSbPut("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", null, 1n], __th_24);
-  const __th_26 = xaSbPut("rt_aead_chacha20_avx512", ["rt_aead_chacha20_avx512", null, 1n], __th_25);
-  const __th_27 = xaSbPut("rt_aead_aes256_gcm_siv_hw", ["rt_aead_aes256_gcm_siv_hw", null, 1n], __th_26);
-  const __th_28 = xaSbPut("rt_argon2_fill_block_avx512", ["rt_argon2_fill_block_avx512", null, 4n], __th_27);
-  const __th_29 = xaSbPut("rt_argon2_fill_block_avx2", ["rt_argon2_fill_block_avx2", null, 4n], __th_28);
-  const __th_30 = xaSbPut("rt_sha512_hw_probe", ["rt_sha512_hw_probe", null, 1n], __th_29);
-  const __th_31 = xaSbPut("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", null, 4n], __th_30);
-  const __th_32 = xaSbPut("rt_sha512_blocks_avx512", ["rt_sha512_blocks_avx512", null, 4n], __th_31);
-  const __th_33 = xaSbPut("rt_pqc_hw_probe", ["rt_pqc_hw_probe", null, 1n], __th_32);
-  const __th_34 = xaSbPut("rt_keccak4x_hw", ["rt_keccak4x_hw", null, 2n], __th_33);
-  const __th_35 = xaSbPut("rt_keccak1x_hw", ["rt_keccak1x_hw", null, 2n], __th_34);
-  const __th_36 = xaSbPut("rt_keccak1x_avx512", ["rt_keccak1x_avx512", null, 2n], __th_35);
-  const __th_37 = xaSbPut("rt_keccak1x_absorb_avx512", ["rt_keccak1x_absorb_avx512", null, 5n], __th_36);
-  const __th_38 = xaSbPut("rt_pqmul_avx2", ["rt_pqmul_avx2", null, 6n], __th_37);
-  const __th_39 = xaSbPut("rt_ntt_avx2", ["rt_ntt_avx2", null, 4n], __th_38);
-  const __th_40 = xaSbPut("rt_ecc_hw_probe", ["rt_ecc_hw_probe", null, 1n], __th_39);
-  const __th_41 = xaSbPut("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", null, 3n], __th_40);
-  const __th_42 = xaSbPut("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", null, 3n], __th_41);
-  const __th_43 = xaSbPut("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", null, 3n], __th_42);
-  const __th_44 = xaSbPut("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", null, 3n], __th_43);
-  const __th_45 = xaSbPut("rt_fe25519_add_hw", ["rt_fe25519_add_hw", null, 3n], __th_44);
-  const __th_46 = xaSbPut("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", null, 3n], __th_45);
-  const __th_47 = xaSbPut("rt_p256_add_hw", ["rt_p256_add_hw", null, 3n], __th_46);
-  const __th_48 = xaSbPut("rt_p256_sub_hw", ["rt_p256_sub_hw", null, 3n], __th_47);
-  const __th_49 = xaSbPut("rt_p256_dbl_hw", ["rt_p256_dbl_hw", null, 2n], __th_48);
-  const __th_50 = xaSbPut("rt_p256_madd_hw", ["rt_p256_madd_hw", null, 4n], __th_49);
-  const __th_51 = xaSbPut("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", null, 3n], __th_50);
-  const __th_52 = xaSbPut("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", null, 4n], __th_51);
-  const __th_53 = xaSbPut("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", null, 5n], __th_52);
-  const __th_54 = xaSbPut("rt_p384_mont_mul_hw", ["rt_p384_mont_mul_hw", null, 3n], __th_53);
-  const __th_55 = xaSbPut("rt_p384_mont_sq_hw", ["rt_p384_mont_sq_hw", null, 3n], __th_54);
-  const __th_56 = xaSbPut("rt_p384_add_hw", ["rt_p384_add_hw", null, 3n], __th_55);
-  const __th_57 = xaSbPut("rt_p384_sub_hw", ["rt_p384_sub_hw", null, 3n], __th_56);
-  const __th_58 = xaSbPut("rt_p384_lookup_hw", ["rt_p384_lookup_hw", null, 4n], __th_57);
-  const __th_59 = xaSbPut("rt_modexp_hw_probe", ["rt_modexp_hw_probe", null, 1n], __th_58);
-  const __th_60 = xaSbPut("rt_mont_mul_hw", ["rt_mont_mul_hw", null, 6n], __th_59);
-  const __th_61 = xaSbPut("rt_mont_sqr_hw", ["rt_mont_sqr_hw", null, 6n], __th_60);
-  const __th_62 = xaSbPut("rt_mont_gather_hw", ["rt_mont_gather_hw", null, 4n], __th_61);
-  const __th_63 = xaSbPut("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", null, 4n], __th_62);
-  const __th_64 = xaSbPut("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", null, 1n], __th_63);
-  const __th_65 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", null, 5n], __th_64);
-  return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", null, 5n], __th_65);
+  const s = "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 ";
+  return xaAirRtAddTrampFlat(s, 0n, al_len(s), m);
 }
 
 /** True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked). */
@@ -387,567 +336,44 @@ export function xaAirRtBcloAddSpecs(specs: unknown, m: unknown): unknown {
 
 /** First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency). */
 // local
+function xaAirRtBcloAddFlat(s: unknown, i: bigint, n: bigint, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const sp = stringFind(s, " ", i);
+    const c1 = stringFind(s, ":", i);
+    const sfx = al_sub(s, i, c1);
+    const c2 = stringFind(s, ":", al_wrap((c1 + 1n)));
+    const has2 = (al_bool((c2 >= 0n)) && al_bool((c2 < sp)));
+    const as = al_sub(s, al_wrap((c1 + 1n)), (al_truthy(has2) ? c2 : sp));
+    const ar = (al_equal(as, "v") ? -1n : stringToNumber(as));
+    const flbl = (
+      (!al_truthy(has2))
+        ? ("rt_b_" + sfx)
+        : (() => {
+          const f2 = al_sub(s, al_wrap((c2 + 1n)), sp);
+          if (al_equal(f2, "R")) {
+            return ("rt_" + sfx);
+          } else {
+            return f2;
+          }
+        })()
+    );
+    return xaAirRtBcloAddFlat(s, al_wrap((sp + 1n)), n, xaSbPut(("rt_clo_" + sfx), [flbl, ar], m));
+  }
+}
+
+// local
 function xaAirRtBcloTableA(): unknown {
-  const m0 = xaAirRtBcloAddSpecs([
-    ["cons", 2n],
-    ["car", 1n],
-    ["cdr", 1n],
-    ["cadr", 1n],
-    ["cddr", 1n],
-    ["caar", 1n],
-    ["cdar", 1n],
-    ["list", -1n],
-    ["null", 1n],
-    ["not", 1n],
-    ["pairp", 1n],
-    ["symbolp", 1n],
-    ["stringp", 1n],
-    ["numberp", 1n],
-    ["functionp", 1n],
-    ["eq", 2n],
-    ["equal", 2n],
-    ["append", -1n],
-    ["reverse", 1n],
-    ["length", 1n],
-    ["nth", 2n],
-    ["elt", 2n],
-    ["assoc", 2n],
-    ["member", 2n],
-    ["add", -1n],
-    ["sub", -1n],
-    ["mul", -1n],
-    ["div", 2n, "rt_div2"],
-    ["mod", 2n, "rt_mod2"],
-    ["lt", 2n],
-    ["gt", 2n],
-    ["le", 2n],
-    ["ge", 2n],
-    ["num_eq", 2n],
-    ["string_length", 1n],
-    ["string_ref", 2n],
-    ["substring", 3n],
-    ["string_append", -1n],
-    ["string_downcase", 1n],
-    ["char_code", 1n],
-    ["string_to_symbol", 1n],
-    ["symbol_to_string", 1n],
-    ["string_to_number", 1n],
-    ["number_to_string", 1n],
-    ["funcall", -1n],
-    ["apply", -1n],
-    ["read_file", 1n],
-    ["write_file", 2n],
-    ["write_stdout", 1n],
-    ["read_line", 0n],
-    ["cli_args", 0n],
-    ["format_sexp", 1n],
-    ["format_program", 1n],
-    ["parse_lisp", 1n],
-    ["print", -1n],
-    ["print_err", -1n],
-    ["xa_try", 1n],
-    ["error", -1n],
-    ["vec", -1n],
-    ["vec_ref", 2n],
-    ["vec_set", 3n],
-    ["vec_len", 1n],
-    ["vecp", 1n],
-    ["make_map", 0n],
-    ["map", -1n, "rt_b_map_new"],
-    ["map_get", 2n],
-    ["map_put", 3n],
-    ["map_has", 2n],
-    ["map_del", 2n],
-    ["map_len", 1n],
-    ["map_keys", 1n],
-    ["mapp", 1n],
-    ["bytes_byte", 1n],
-    ["bytes_u32", 1n],
-    ["bytes_u64", 1n],
-    ["bytes_concat", 1n],
-    ["bytes_patch_u32", 3n],
-    ["bytes_write_file", 3n],
-    ["spawn", 2n],
-    ["self", 0n],
-    ["pidp", 1n],
-    ["send", 2n],
-    ["recv", 0n],
-    ["recv_timeout", 1n],
-    ["recv_mbox_raw", 1n],
-    ["recv_deadline", 1n],
-    ["recv_stash_put", 1n],
-    ["recv_stash_take", 0n],
-    ["monitor", 1n],
-    ["node_listen", 2n],
-    ["node_connect", 3n],
-    ["make_pid", 2n],
-    ["char_code_at", 2n],
-    ["string_eq_at", 3n],
-    ["string_find", 3n],
-    ["string_join", 2n],
-    ["xa_jit_call", 3n],
-    ["xa_jit_sandbox", -1n],
-    ["fx_add", 2n],
-    ["fx_sub", -1n, "rt_b_fx_sub_v"],
-    ["fx_mul", 2n],
-    ["fx_div", 2n],
-    ["fx_mod", 2n],
-    ["fx_lt", 2n],
-    ["fx_gt", 2n],
-    ["fx_le", 2n],
-    ["fx_ge", 2n],
-    ["fx_eq", 2n],
-    ["fxand", 2n],
-    ["fxor", 2n],
-    ["fxxor", 2n],
-    ["fxshl", 2n],
-    ["fxshr", 2n],
-    ["sys_argv", 0n],
-    ["sys_stat", 1n],
-    ["sys_lstat", 1n],
-    ["sys_readlink", 1n],
-    ["sys_getcwd", 0n],
-    ["append_file", 2n],
-    ["sys_mkdir", 1n],
-    ["sys_rename", 2n],
-    ["sys_unlink", 1n],
-    ["sys_time_ns", 0n],
-    ["sys_wall_seconds", 0n],
-    ["sys_readdir", 1n],
-    ["sys_exec", 2n],
-    ["proc_spawn", 1n],
-    ["proc_write", 2n],
-    ["proc_read_line", 1n],
-    ["proc_wait", 1n],
-    ["bytes_u32_at", 2n],
-    ["bytes_u64_at", 2n],
-    ["mmap_file", 1n],
-    ["f64_vec_axpy", 3n],
-    ["xa_jit_sandbox_stats", -1n],
-    ["unix_listen", 1n],
-    ["unix_accept", 1n],
-    ["unix_connect", 1n],
-    ["unix_read_line_bounded", 3n],
-    ["unix_read_line", 1n],
-    ["unix_write_bounded", 3n],
-    ["unix_write", 2n],
-    ["unix_close", 1n],
-    ["write_elf_raw", 2n],
-    ["shm_ring_attach", 1n],
-    ["shm_ring_call", 3n],
-    ["shm_ring_close", 1n]
-  ], new Map());
-  return xaAirRtBcloAddSpecs([
-    ["bytes_skip_ws", 2n],
-    ["bytes_scan_atom", 2n],
-    ["bytes_find_byte", 3n],
-    ["bytes_find_non_ascii", 2n],
-    ["bytes_find_html_special", 2n],
-    ["bytes_find_byte_in", 4n],
-    ["bytes_find_json_special", 3n],
-    ["bytes_skip_json_ws", 3n],
-    ["strbuf_new", 1n],
-    ["strbufp", 1n],
-    ["strbuf_len", 1n],
-    ["strbuf_to_str", 1n],
-    ["strbuf_clear", 1n],
-    ["strbuf_push_byte", 2n],
-    ["strbuf_push_str", 2n],
-    ["strbuf_push_i64", 2n],
-    ["strbuf_push_slice", 4n],
-    ["strbuf_push_backref", 3n],
-    ["bytes_i64_at", 2n],
-    ["slice", 3n],
-    ["slicep", 1n],
-    ["slice_len", 1n],
-    ["slice_ref", 2n],
-    ["slice_to_string", 1n],
-    ["slice_to_symbol", 1n],
-    ["slice_eq", 2n],
-    ["map_from_pairs", 1n],
-    ["map_merge", 2n],
-    ["map_fold", 3n],
-    ["f64_vec_from_list", 1n],
-    ["f64_vec_len", 1n],
-    ["f64_vec_ref", 2n],
-    ["f64_vec_dot", 2n],
-    ["f64", 1n],
-    ["f64_to_int", 1n],
-    ["f64_to_str", 1n],
-    ["f64p", 1n],
-    ["f64_add", 2n],
-    ["f64_sub", 2n],
-    ["f64_mul", 2n],
-    ["f64_div", 2n],
-    ["f64_sqrt", 1n],
-    ["f64_floor", 1n],
-    ["f64_ceil", 1n],
-    ["f64_trunc", 1n],
-    ["f64_lt", 2n],
-    ["f64_gt", 2n],
-    ["f64_eq", 2n],
-    ["pmap", 2n],
-    ["len", 1n],
-    ["at", 2n],
-    ["put", 3n],
-    ["str", 1n],
-    ["sym", 1n],
-    ["int", 1n],
-    ["i64_vecp", 1n],
-    ["i64_vec_len", 1n],
-    ["i64_vec_make", 2n],
-    ["i64_vec_from_list", 1n],
-    ["i64_vec_ref", 2n],
-    ["i64_vec_set", 3n],
-    ["i64_vec_sum", 1n],
-    ["f64_vec_add", 2n],
-    ["f64_vec_mul", 2n],
-    ["f64_vec_scale", 2n],
-    ["f64_vec_sum", 1n],
-    ["f64_vec_set", 3n],
-    ["f32_vec_make", 2n],
-    ["f32_vec_from_list", 1n],
-    ["f32_vecp", 1n],
-    ["f64_vecp", 1n],
-    ["f32_vec_len", 1n],
-    ["f32_vec_ref", 2n],
-    ["f32_vec_set", 3n],
-    ["f32_vec_dot", 2n],
-    ["f32_vec_add", 2n],
-    ["f32_vec_scale", 2n],
-    ["f32_vec_sum", 1n],
-    ["i32_vec_make", 2n],
-    ["i32_vec_from_list", 1n],
-    ["i32_vecp", 1n],
-    ["i32_vec_len", 1n],
-    ["i32_vec_ref", 2n],
-    ["i32_vec_set", 3n],
-    ["i32_vec_add", 2n],
-    ["i32_vec_dot", 2n],
-    ["i32_vec_sum", 1n],
-    ["i32_vec_argon2_fill_block", 7n],
-    ["i32_vec_vp8l_xform", 6n],
-    ["i32_vec_jpeg_idct8x8", 5n],
-    ["i64_vec_jpeg_fdct8x8", 7n],
-    ["u8_vec_make", 2n],
-    ["u8_vec_from_list", 1n],
-    ["u8_vecp", 1n],
-    ["u8_vec_len", 1n],
-    ["u8_vec_ref", 2n],
-    ["u8_vec_set", 3n],
-    ["u8_vec_find", 3n],
-    ["u8_vec_copy_str", 3n],
-    ["u8_vec_copy_str_2d", 5n],
-    ["u8_vec_blit_2d", 8n],
-    ["u8_vec_u16_at", 2n],
-    ["u8_vec_u32_at", 2n],
-    ["u8_vec_u56_at", 2n],
-    ["u8_vec_set_u16", 3n],
-    ["u8_vec_set_u32", 3n],
-    ["u8_vec_set_u56", 3n],
-    ["u8_vec_copy", 5n],
-    ["u8_vec_fill", 4n],
-    ["u8_vec_eq_range", 5n],
-    ["u8_vec_byte_op", 8n],
-    ["u8_vec_lut256", 6n],
-    ["u8_vec_swizzle4", 6n],
-    ["u8_vec_deinterleave", 7n],
-    ["u8_vec_interleave", 7n],
-    ["u8_vec_macc_u8", 8n],
-    ["u8_vec_resample_h", 8n],
-    ["u8_vec_resample_v16", 8n],
-    ["u8_vec_png_unfilter_row", 9n],
-    ["u8_vec_vp8_lpf", 6n],
-    ["u8_vec_sum", 1n],
-    ["pmap_vec", 2n],
-    ["pfold", 4n],
-    ["par_run", 1n],
-    ["future", 1n],
-    ["force", 1n],
-    ["futurep", 1n],
-    ["sha256", 1n],
-    ["hmac_sha256", 2n],
-    ["xa_jit_sandbox_isolated", -1n]
-  ], m0);
+  const s = "cons:2 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 list:v null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 functionp:1 eq:2 equal:2 append:v reverse:1 length:1 nth:2 elt:2 assoc:2 member:2 add:v sub:v mul:v div:2:rt_div2 mod:2:rt_mod2 lt:2 gt:2 le:2 ge:2 num_eq:2 string_length:1 string_ref:2 substring:3 string_append:v string_downcase:1 char_code:1 string_to_symbol:1 symbol_to_string:1 string_to_number:1 number_to_string:1 funcall:v apply:v read_file:1 write_file:2 write_stdout:1 read_line:0 cli_args:0 format_sexp:1 format_program:1 parse_lisp:1 print:v print_err:v xa_try:1 error:v vec:v vec_ref:2 vec_set:3 vec_len:1 vecp:1 make_map:0 map:v:rt_b_map_new map_get:2 map_put:3 map_has:2 map_del:2 map_len:1 map_keys:1 mapp:1 bytes_byte:1 bytes_u32:1 bytes_u64:1 bytes_concat:1 bytes_patch_u32:3 bytes_write_file:3 spawn:2 self:0 pidp:1 send:2 recv:0 recv_timeout:1 recv_mbox_raw:1 recv_deadline:1 recv_stash_put:1 recv_stash_take:0 monitor:1 node_listen:2 node_connect:3 make_pid:2 char_code_at:2 string_eq_at:3 string_find:3 string_join:2 xa_jit_call:3 xa_jit_sandbox:v fx_add:2 fx_sub:v:rt_b_fx_sub_v fx_mul:2 fx_div:2 fx_mod:2 fx_lt:2 fx_gt:2 fx_le:2 fx_ge:2 fx_eq:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 sys_argv:0 sys_stat:1 sys_lstat:1 sys_readlink:1 sys_getcwd:0 append_file:2 sys_mkdir:1 sys_rename:2 sys_unlink:1 sys_time_ns:0 sys_wall_seconds:0 sys_readdir:1 sys_exec:2 proc_spawn:1 proc_write:2 proc_read_line:1 proc_wait:1 bytes_u32_at:2 bytes_u64_at:2 mmap_file:1 f64_vec_axpy:3 xa_jit_sandbox_stats:v unix_listen:1 unix_accept:1 unix_connect:1 unix_read_line_bounded:3 unix_read_line:1 unix_write_bounded:3 unix_write:2 unix_close:1 write_elf_raw:2 shm_ring_attach:1 shm_ring_call:3 shm_ring_close:1 bytes_skip_ws:2 bytes_scan_atom:2 bytes_find_byte:3 bytes_find_non_ascii:2 bytes_find_html_special:2 bytes_find_byte_in:4 bytes_find_json_special:3 bytes_skip_json_ws:3 strbuf_new:1 strbufp:1 strbuf_len:1 strbuf_to_str:1 strbuf_clear:1 strbuf_push_byte:2 strbuf_push_str:2 strbuf_push_i64:2 strbuf_push_slice:4 strbuf_push_backref:3 bytes_i64_at:2 slice:3 slicep:1 slice_len:1 slice_ref:2 slice_to_string:1 slice_to_symbol:1 slice_eq:2 map_from_pairs:1 map_merge:2 map_fold:3 f64_vec_from_list:1 f64_vec_len:1 f64_vec_ref:2 f64_vec_dot:2 f64:1 f64_to_int:1 f64_to_str:1 f64p:1 f64_add:2 f64_sub:2 f64_mul:2 f64_div:2 f64_sqrt:1 f64_floor:1 f64_ceil:1 f64_trunc:1 f64_lt:2 f64_gt:2 f64_eq:2 pmap:2 len:1 at:2 put:3 str:1 sym:1 int:1 i64_vecp:1 i64_vec_len:1 i64_vec_make:2 i64_vec_from_list:1 i64_vec_ref:2 i64_vec_set:3 i64_vec_sum:1 f64_vec_add:2 f64_vec_mul:2 f64_vec_scale:2 f64_vec_sum:1 f64_vec_set:3 f32_vec_make:2 f32_vec_from_list:1 f32_vecp:1 f64_vecp:1 f32_vec_len:1 f32_vec_ref:2 f32_vec_set:3 f32_vec_dot:2 f32_vec_add:2 f32_vec_scale:2 f32_vec_sum:1 i32_vec_make:2 i32_vec_from_list:1 i32_vecp:1 i32_vec_len:1 i32_vec_ref:2 i32_vec_set:3 i32_vec_add:2 i32_vec_dot:2 i32_vec_sum:1 i32_vec_argon2_fill_block:7 i32_vec_vp8l_xform:6 i32_vec_jpeg_idct8x8:5 i64_vec_jpeg_fdct8x8:7 u8_vec_make:2 u8_vec_from_list:1 u8_vecp:1 u8_vec_len:1 u8_vec_ref:2 u8_vec_set:3 u8_vec_find:3 u8_vec_copy_str:3 u8_vec_copy_str_2d:5 u8_vec_blit_2d:8 u8_vec_u16_at:2 u8_vec_u32_at:2 u8_vec_u56_at:2 u8_vec_set_u16:3 u8_vec_set_u32:3 u8_vec_set_u56:3 u8_vec_copy:5 u8_vec_fill:4 u8_vec_eq_range:5 u8_vec_byte_op:8 u8_vec_lut256:6 u8_vec_swizzle4:6 u8_vec_deinterleave:7 u8_vec_interleave:7 u8_vec_macc_u8:8 u8_vec_resample_h:8 u8_vec_resample_v16:8 u8_vec_png_unfilter_row:9 u8_vec_vp8_lpf:6 u8_vec_sum:1 pmap_vec:2 pfold:4 par_run:1 future:1 force:1 futurep:1 sha256:1 hmac_sha256:2 xa_jit_sandbox_isolated:v ";
+  return xaAirRtBcloAddFlat(s, 0n, al_len(s), new Map());
 }
 
 /** Second half of the builtin-closure descriptor map (FFI, fd/uring, SIMD kernels, crypto, word and vecx builtins). */
 // local
 function xaAirRtBcloTableB(m1: unknown): unknown {
-  const __th_1 = m1;
-  const __th_2 = xaAirRtBcloAddSpecs([
-    ["ffi_ptr_add", 2n, "rt_ffi_ptr_add"],
-    ["ffi_read_bytes", 2n, "rt_ffi_read_bytes"],
-    ["ffi_read_bytes_into", 3n, "rt_ffi_read_bytes_into"],
-    ["ffi_write_bytes", 3n, "rt_ffi_write_bytes"],
-    ["ffi_crc32c", 2n, "rt_ffi_crc32c"],
-    ["ffi_xxh64", 3n, "rt_ffi_xxh64"],
-    ["ffi_find_byte", 4n, "rt_ffi_find_byte"],
-    ["ffi_read_str", 2n, "rt_ffi_read_str"],
-    ["ffi_read_cstr", 2n, "rt_ffi_read_cstr"],
-    ["ffi_read_i64", 2n, "rt_ffi_read_i64"],
-    ["ffi_read_i64_fx", 2n, "rt_ffi_read_i64_fx"],
-    ["ffi_write_i64", 3n, "rt_ffi_write_i64"],
-    ["ffi_read_i32", 2n, "rt_ffi_read_i32"],
-    ["ffi_read_u32", 2n, "rt_ffi_read_u32"],
-    ["ffi_write_i32", 3n, "rt_ffi_write_i32"],
-    ["ffi_read_f64", 2n, "rt_ffi_read_f64"],
-    ["ffi_read_f32", 2n, "rt_ffi_read_f32"],
-    ["ffi_write_f64", 3n, "rt_ffi_write_f64"],
-    ["ffi_write_f32", 3n, "rt_ffi_write_f32"],
-    ["ffi_read_u32_be", 2n, "rt_ffi_read_u32_be"],
-    ["ffi_write_u32_be", 3n, "rt_ffi_write_u32_be"],
-    ["ffi_read_u64_be", 2n, "rt_ffi_read_u64_be"],
-    ["ffi_write_u64_be", 3n, "rt_ffi_write_u64_be"],
-    ["ffi_read_u8", 2n, "rt_ffi_read_u8"],
-    ["ffi_write_u8", 3n, "rt_ffi_write_u8"],
-    ["ffi_memcpy", 3n, "rt_ffi_memcpy"],
-    ["ffi_memset", 3n, "rt_ffi_memset"],
-    ["ffi_find_json_special", 3n, "rt_ffi_find_json_special"],
-    ["ffi_skip_json_ws", 3n, "rt_ffi_skip_json_ws"],
-    ["ffi_span_eq", 3n, "rt_ffi_span_eq"],
-    ["ffi_copy_at", 5n, "rt_ffi_copy_at"],
-    ["ffi_scan_copy_json_str", 6n, "rt_ffi_scan_copy_json_str"],
-    ["ffi_parse_i64_to", 5n, "rt_ffi_parse_i64_to"],
-    ["ffi_parse_f64_to", 5n, "rt_ffi_parse_f64_to"],
-    ["ffi_memeq", 5n, "rt_ffi_memeq"],
-    ["ffi_read_leb128_to", 5n, "rt_ffi_read_leb128_to"],
-    ["ffi_read_zigzag_to", 5n, "rt_ffi_read_zigzag_to"],
-    ["ffi_read_zigzag_array", 5n, "rt_ffi_read_zigzag_array"],
-    ["ffi_write_leb128", 4n, "rt_ffi_write_leb128"],
-    ["ffi_write_zigzag", 4n, "rt_ffi_write_zigzag"],
-    ["ffi_write_zigzag_from", 5n, "rt_ffi_write_zigzag_from"],
-    ["ffi_write_zigzag_array", 5n, "rt_ffi_write_zigzag_array"],
-    ["ffi_write_i64_dec", 4n, "rt_ffi_write_i64_dec"],
-    ["ffi_read_f64_vec", 2n, "rt_ffi_read_f64_vec"],
-    ["ffi_read_f64_vec_into", 3n, "rt_ffi_read_f64_vec_into"],
-    ["ffi_write_f64_vec", 3n, "rt_ffi_write_f64_vec"],
-    ["ffi_read_i64_vec", 2n, "rt_ffi_read_i64_vec"],
-    ["ffi_write_i64_vec", 3n, "rt_ffi_write_i64_vec"],
-    ["ffi_read_i32_vec", 2n, "rt_ffi_read_i32_vec"],
-    ["ffi_read_i32_vec_into", 3n, "rt_ffi_read_i32_vec_into"],
-    ["ffi_write_i32_vec", 3n, "rt_ffi_write_i32_vec"],
-    ["ffi_f64_dot_ptr", 3n, "rt_ffi_f64_dot_ptr"],
-    ["ffi_f64_dot_norm_ptr", 3n, "rt_ffi_f64_dot_norm_ptr"],
-    ["ffi_alloc_buf", 1n, "rt_ffi_alloc_buf"],
-    ["ffi_free_buf", 2n, "rt_ffi_free_buf"],
-    ["ffi_state_get", 0n, "rt_ffi_state_get"],
-    ["ffi_state_set", 1n, "rt_ffi_state_set"],
-    ["ffi_handle_new", 1n, "rt_ffi_handle_new"],
-    ["ffi_handle_get", 1n, "rt_ffi_handle_get"],
-    ["ffi_handle_set", 2n, "rt_ffi_handle_set"],
-    ["ffi_handle_take", 1n, "rt_ffi_handle_take"],
-    ["ffi_handle_put", 2n, "rt_ffi_handle_put"],
-    ["ffi_handle_poison", 1n, "rt_ffi_handle_poison"],
-    ["ffi_handle_free", 1n, "rt_ffi_handle_free"],
-    ["ffi_handle_valid_p", 1n, "rt_ffi_handle_valid_p"],
-    ["ffi_ext_bytes_wrap", 1n, "rt_ffi_ext_bytes_wrap"],
-    ["ext_bytes_p", 1n, "rt_ext_bytes_p"],
-    ["ext_bytes_from_str", 1n, "rt_ext_bytes_from_str"],
-    ["ext_bytes_len", 1n, "rt_ext_bytes_len"],
-    ["mut_bytes_p", 1n, "rt_mut_bytes_p"],
-    ["mut_bytes_len", 1n, "rt_mut_bytes_len"],
-    ["mut_bytes_u8_at", 2n, "rt_mut_bytes_u8_at"],
-    ["mut_bytes_u16_at", 2n, "rt_mut_bytes_u16_at"],
-    ["mut_bytes_u32_at", 2n, "rt_mut_bytes_u32_at"],
-    ["mut_bytes_i64_at", 2n, "rt_mut_bytes_i64_at"],
-    ["mut_bytes_set_u8", 3n, "rt_mut_bytes_set_u8"],
-    ["mut_bytes_set_u16", 3n, "rt_mut_bytes_set_u16"],
-    ["mut_bytes_set_u32", 3n, "rt_mut_bytes_set_u32"],
-    ["mut_bytes_set_i64", 3n, "rt_mut_bytes_set_i64"],
-    ["mut_bytes_fill", 4n, "rt_mut_bytes_fill"],
-    ["mut_bytes_copy_from", 5n, "rt_mut_bytes_copy_from"],
-    ["mut_bytes_swizzle4", 6n, "rt_mut_bytes_swizzle4"],
-    ["mut_bytes_color_conv", 9n, "rt_mut_bytes_color_conv"],
-    ["mut_bytes_png_unfilter", 9n, "rt_mut_bytes_png_unfilter"],
-    ["mut_bytes_yuv420_to_rgba", 9n, "rt_mut_bytes_yuv420_to_rgba"],
-    ["ext_bytes_u8_at", 2n, "rt_ext_bytes_u8_at"],
-    ["ext_bytes_u16_at", 2n, "rt_ext_bytes_u16_at"],
-    ["ext_bytes_u32_at", 2n, "rt_ext_bytes_u32_at"],
-    ["ext_bytes_i64_at", 2n, "rt_ext_bytes_i64_at"],
-    ["ext_bytes_u64_at", 2n, "rt_ext_bytes_u64_at"],
-    ["ext_bytes_slice", 3n, "rt_ext_bytes_slice"],
-    ["ext_bytes_to_str", 3n, "rt_ext_bytes_to_str"],
-    ["ext_bytes_crc32c", 4n, "rt_ext_bytes_crc32c"],
-    ["ext_bytes_eq", 2n, "rt_ext_bytes_eq"],
-    ["ext_bytes_eq_str_at", 3n, "rt_ext_bytes_eq_str_at"],
-    ["ext_bytes_cmp_str_range", 4n, "rt_ext_bytes_cmp_str_range"],
-    ["ext_bytes_f32_dot_at", 4n, "rt_ext_bytes_f32_dot_at"],
-    ["ext_bytes_f32_l2_at", 4n, "rt_ext_bytes_f32_l2_at"],
-    ["ext_bytes_f32_certify_slab", 5n, "rt_b_ext_bytes_f32_certify_slab"],
-    ["ffi_secret_alloc", 1n, "rt_ffi_secret_alloc"],
-    ["ffi_zeroize", 2n, "rt_ffi_zeroize"],
-    ["ffi_aes128_gcm_seal", 12n, "rt_ffi_zc_aes128_gcm_seal"],
-    ["ffi_aes128_gcm_open", 12n, "rt_ffi_zc_aes128_gcm_open"],
-    ["ffi_aes256_gcm_seal", 12n, "rt_ffi_zc_aes256_gcm_seal"],
-    ["ffi_aes256_gcm_open", 12n, "rt_ffi_zc_aes256_gcm_open"],
-    ["ffi_chacha20_poly1305_seal", 12n, "rt_ffi_zc_chacha20_poly1305_seal"],
-    ["ffi_chacha20_poly1305_open", 12n, "rt_ffi_zc_chacha20_poly1305_open"],
-    ["ffi_sha256", 4n, "rt_ffi_zc_sha256"],
-    ["ffi_hmac_sha256", 6n, "rt_ffi_zc_hmac_sha256"],
-    ["sys_fd_read_ptr", 3n],
-    ["sys_fd_read_exact_ptr", 3n],
-    ["sys_fd_write_ptr", 3n],
-    ["sys_fd_read_bytes", 2n],
-    ["sys_fd_write_bytes", 4n]
-  ], __th_1);
-  const __th_3 = xaAirRtBcloAddSpecs([
-    ["fd_open", 3n],
-    ["fd_close", 1n],
-    ["fd_size", 1n],
-    ["fd_pread", 3n],
-    ["fd_pwrite", 3n],
-    ["fd_write_append", 2n],
-    ["fd_pread_u8", 3n],
-    ["fd_pwrite_u8", 5n],
-    ["fd_fdatasync", 1n],
-    ["fd_ftruncate", 2n],
-    ["fd_fallocate", 3n],
-    ["fd_fallocate_keep_size", 3n],
-    ["fd_pwrite_u8_slice", 5n, "rt_b_fd_pwrite_u8"],
-    ["crc32c_u8_vec", 4n],
-    ["crc32c_str", 4n],
-    ["crc32_ieee_u8_vec", 4n],
-    ["crc32_ieee_str", 4n],
-    ["adler32_update", 4n],
-    ["adler32_combine", 3n],
-    ["fd_fsync_dir", 1n],
-    ["fd_flock", 2n],
-    ["fd_mmap_ro", 3n],
-    ["fd_munmap", 1n],
-    ["fd_mmap_len", 1n],
-    ["fd_mmap_read_u8", 3n],
-    ["fd_mmap_read_i64", 2n],
-    ["fd_mmap_read_i64_vec", 3n],
-    ["fd_mmap_read_f64_vec", 3n],
-    ["fd_mmap_read_i32_vec", 3n],
-    ["fd_mmap_read_f32_vec", 3n],
-    ["bytes_crc32c", 3n],
-    ["bytes_to_i64_vec", 3n],
-    ["bytes_to_f64_vec", 3n],
-    ["bytes_to_i32_vec", 3n],
-    ["bytes_to_f32_vec", 3n],
-    ["bytes_from_tvec", 3n],
-    ["i32_vec_filter_range", 5n],
-    ["f64_vec_filter_sel", 5n],
-    ["i32_vec_hist", 4n],
-    ["f64_vec_scatter_add", 5n],
-    ["i64_vec_radix_part8", 4n],
-    ["i32_vec_pack_cond", 7n],
-    ["i64_vec_count_distinct_sel", 2n],
-    ["i64_vec_hash_sum", 4n],
-    ["f64_vec_mul_add1", 3n],
-    ["f64_vec_scatter_add2", 6n],
-    ["i32_vec_filter_sel", 4n],
-    ["f64_vec_dot_sel", 3n],
-    ["i32_vec_mask_range", 5n],
-    ["f64_vec_mask_filter", 6n],
-    ["f64_vec_mask_dot", 4n],
-    ["f32_vec_dot_batch", 8n],
-    ["f32_vec_dot_rows", 7n],
-    ["f32_vec_dot_at", 5n],
-    ["ext_bytes_f32_dot_batch", 9n],
-    ["ext_bytes_f32_beam_search", 4n],
-    ["f64_beam_reset", 4n],
-    ["f64_beam_merge", 7n],
-    ["f64_beam_pop", 2n],
-    ["f64_beam_sort", 3n],
-    ["f32_vec_rng_select", 10n],
-    ["f32_beam_step", 10n],
-    ["f32_beam_search", 10n],
-    ["u8_vec_hamming_rows", 6n],
-    ["u8_vec_adc_rows", 6n],
-    ["uring_probe", 0n],
-    ["uring_batch_pwrite_sync", 4n],
-    ["uring_batch_pread_u8", 3n],
-    ["uring_open", 1n],
-    ["uring_close", 1n],
-    ["uring_ring_pwrite_sync", 5n],
-    ["uring_ring_pread_u8", 4n]
-  ], __th_2);
-  const __th_4 = xaAirRtBcloAddSpecs([
-    ["bytes_u16_at", 2n],
-    ["bytes_u56_at", 2n],
-    ["bytes_u16be_at", 2n],
-    ["bytes_u32be_at", 2n],
-    ["fxmulhi", 2n],
-    ["strbuf_push_u16", 2n],
-    ["strbuf_push_u32", 2n],
-    ["strbuf_push_u56", 2n],
-    ["strbuf_push_u64", 2n],
-    ["bytes_f64_at", 2n],
-    ["bytes_f32_at", 2n],
-    ["bytes_f64be_at", 2n],
-    ["f64_vec_make", 2n],
-    ["vec_make", 2n],
-    ["bytes_ascii_upcase", 1n],
-    ["bytes_ascii_downcase", 1n],
-    ["bytes_xxh32", 4n],
-    ["bytes_xxh64", 4n],
-    ["bytes_xxh64_low", 4n],
-    ["bytes_aes128_ecb_block", 2n],
-    ["bytes_aes256_ecb_block", 2n],
-    ["bytes_aes128_ecb_decrypt_block", 2n],
-    ["bytes_aes256_ecb_decrypt_block", 2n],
-    ["bytes_aes128_cbc_mac", 3n],
-    ["bytes_aes128_ctr32be", 3n],
-    ["bytes_aes128_gcm_seal", 4n],
-    ["bytes_aes128_gcm_open", 4n],
-    ["bytes_aes256_gcm_seal", 4n],
-    ["bytes_aes256_gcm_open", 4n],
-    ["bytes_aes128_gcm_seal_iv", 4n],
-    ["bytes_aes128_gcm_open_iv", 4n],
-    ["bytes_aes256_gcm_seal_iv", 4n],
-    ["bytes_aes256_gcm_open_iv", 4n],
-    ["bytes_chacha20_poly1305_seal", 4n],
-    ["bytes_chacha20_poly1305_open", 4n],
-    ["secret_slot_from_ffi", 2n],
-    ["secret_slot_aead_seal_into", 7n],
-    ["secret_slot_aead_open_into", 7n],
-    ["secret_slot_quic_1rtt_seal_into", 8n],
-    ["secret_slot_quic_1rtt_open_into", 7n],
-    ["bytes_sha256_midstate", 1n],
-    ["bytes_sha256_from_midstate", 5n],
-    ["bytes_sha256_slice", 4n],
-    ["bytes_sha512", 1n],
-    ["bytes_sha384", 1n],
-    ["bytes_sha1", 1n],
-    ["bytes_hmac_sha1", 2n],
-    ["bytes_hmac_sha256_init", 1n],
-    ["bytes_hmac_sha256_mac", 2n],
-    ["bytes_blake2b", 3n],
-    ["bytes_blake2b_param", 5n],
-    ["bytes_modexp_ct", 3n],
-    ["bytes_keccak_f1600", 1n],
-    ["bytes_keccak_absorb", 3n],
-    ["bytes_keccak_sponge", 4n],
-    ["i64_vec_ntt", 4n],
-    ["bytes_keccak_f1600_4x", 1n],
-    ["bytes_keccak_xof4x", 4n],
-    ["i64_vec_pqmul", 4n],
-    ["i64_vec_ecc", 4n],
-    ["strbuf_push_f64", 2n],
-    ["strbuf_push_f32", 2n],
-    ["f64_to_bits", 1n],
-    ["bits_to_f64", 1n],
-    ["i64_popcnt", 1n],
-    ["i64_ctz", 1n],
-    ["i64_clz", 1n],
-    ["f64_fma", 3n],
-    ["f32_fma", 3n],
-    ["f16_bits_to_f32", 1n],
-    ["f32_to_f16_bits", 1n],
-    ["vecx_append", 2n],
-    ["vecx_push", 2n],
-    ["vecx_sub", 3n],
-    ["vecx_take", 2n],
-    ["vecx_drop", 2n],
-    ["vecx_tail", 1n],
-    ["i32_vec_simd_batch", 5n],
-    ["i32_vec_cms3_add", 5n],
-    ["i32_vec_cms3_sum", 4n]
-  ], __th_3);
-  return xaAirRtBcloAddSpecs(xaWordU64BcloSpecs(), __th_4);
+  const s = "ffi_ptr_add:2:R ffi_read_bytes:2:R ffi_read_bytes_into:3:R ffi_write_bytes:3:R ffi_crc32c:2:R ffi_xxh64:3:R ffi_find_byte:4:R ffi_read_str:2:R ffi_read_cstr:2:R ffi_read_i64:2:R ffi_read_i64_fx:2:R ffi_write_i64:3:R ffi_read_i32:2:R ffi_read_u32:2:R ffi_write_i32:3:R ffi_read_f64:2:R ffi_read_f32:2:R ffi_write_f64:3:R ffi_write_f32:3:R ffi_read_u32_be:2:R ffi_write_u32_be:3:R ffi_read_u64_be:2:R ffi_write_u64_be:3:R ffi_read_u8:2:R ffi_write_u8:3:R ffi_memcpy:3:R ffi_memset:3:R ffi_find_json_special:3:R ffi_skip_json_ws:3:R ffi_span_eq:3:R ffi_copy_at:5:R ffi_scan_copy_json_str:6:R ffi_parse_i64_to:5:R ffi_parse_f64_to:5:R ffi_memeq:5:R ffi_read_leb128_to:5:R ffi_read_zigzag_to:5:R ffi_read_zigzag_array:5:R ffi_write_leb128:4:R ffi_write_zigzag:4:R ffi_write_zigzag_from:5:R ffi_write_zigzag_array:5:R ffi_write_i64_dec:4:R ffi_read_f64_vec:2:R ffi_read_f64_vec_into:3:R ffi_write_f64_vec:3:R ffi_read_i64_vec:2:R ffi_write_i64_vec:3:R ffi_read_i32_vec:2:R ffi_read_i32_vec_into:3:R ffi_write_i32_vec:3:R ffi_f64_dot_ptr:3:R ffi_f64_dot_norm_ptr:3:R ffi_alloc_buf:1:R ffi_free_buf:2:R ffi_state_get:0:R ffi_state_set:1:R ffi_handle_new:1:R ffi_handle_get:1:R ffi_handle_set:2:R ffi_handle_take:1:R ffi_handle_put:2:R ffi_handle_poison:1:R ffi_handle_free:1:R ffi_handle_valid_p:1:R ffi_ext_bytes_wrap:1:R ext_bytes_p:1:R ext_bytes_from_str:1:R ext_bytes_len:1:R mut_bytes_p:1:R mut_bytes_len:1:R mut_bytes_u8_at:2:R mut_bytes_u16_at:2:R mut_bytes_u32_at:2:R mut_bytes_i64_at:2:R mut_bytes_set_u8:3:R mut_bytes_set_u16:3:R mut_bytes_set_u32:3:R mut_bytes_set_i64:3:R mut_bytes_fill:4:R mut_bytes_copy_from:5:R mut_bytes_swizzle4:6:R mut_bytes_color_conv:9:R mut_bytes_png_unfilter:9:R mut_bytes_yuv420_to_rgba:9:R ext_bytes_u8_at:2:R ext_bytes_u16_at:2:R ext_bytes_u32_at:2:R ext_bytes_i64_at:2:R ext_bytes_u64_at:2:R ext_bytes_slice:3:R ext_bytes_to_str:3:R ext_bytes_crc32c:4:R ext_bytes_eq:2:R ext_bytes_eq_str_at:3:R ext_bytes_cmp_str_range:4:R ext_bytes_f32_dot_at:4:R ext_bytes_f32_l2_at:4:R ext_bytes_f32_certify_slab:5 ffi_secret_alloc:1:R ffi_zeroize:2:R ffi_aes128_gcm_seal:12:rt_ffi_zc_aes128_gcm_seal ffi_aes128_gcm_open:12:rt_ffi_zc_aes128_gcm_open ffi_aes256_gcm_seal:12:rt_ffi_zc_aes256_gcm_seal ffi_aes256_gcm_open:12:rt_ffi_zc_aes256_gcm_open ffi_chacha20_poly1305_seal:12:rt_ffi_zc_chacha20_poly1305_seal ffi_chacha20_poly1305_open:12:rt_ffi_zc_chacha20_poly1305_open ffi_sha256:4:rt_ffi_zc_sha256 ffi_hmac_sha256:6:rt_ffi_zc_hmac_sha256 sys_fd_read_ptr:3 sys_fd_read_exact_ptr:3 sys_fd_write_ptr:3 sys_fd_read_bytes:2 sys_fd_write_bytes:4 fd_open:3 fd_close:1 fd_size:1 fd_pread:3 fd_pwrite:3 fd_write_append:2 fd_pread_u8:3 fd_pwrite_u8:5 fd_fdatasync:1 fd_ftruncate:2 fd_fallocate:3 fd_fallocate_keep_size:3 fd_pwrite_u8_slice:5:rt_b_fd_pwrite_u8 crc32c_u8_vec:4 crc32c_str:4 crc32_ieee_u8_vec:4 crc32_ieee_str:4 adler32_update:4 adler32_combine:3 fd_fsync_dir:1 fd_flock:2 fd_mmap_ro:3 fd_munmap:1 fd_mmap_len:1 fd_mmap_read_u8:3 fd_mmap_read_i64:2 fd_mmap_read_i64_vec:3 fd_mmap_read_f64_vec:3 fd_mmap_read_i32_vec:3 fd_mmap_read_f32_vec:3 bytes_crc32c:3 bytes_to_i64_vec:3 bytes_to_f64_vec:3 bytes_to_i32_vec:3 bytes_to_f32_vec:3 bytes_from_tvec:3 i32_vec_filter_range:5 f64_vec_filter_sel:5 i32_vec_hist:4 f64_vec_scatter_add:5 i64_vec_radix_part8:4 i32_vec_pack_cond:7 i64_vec_count_distinct_sel:2 i64_vec_hash_sum:4 f64_vec_mul_add1:3 f64_vec_scatter_add2:6 i32_vec_filter_sel:4 f64_vec_dot_sel:3 i32_vec_mask_range:5 f64_vec_mask_filter:6 f64_vec_mask_dot:4 f32_vec_dot_batch:8 f32_vec_dot_rows:7 f32_vec_dot_at:5 ext_bytes_f32_dot_batch:9 ext_bytes_f32_beam_search:4 f64_beam_reset:4 f64_beam_merge:7 f64_beam_pop:2 f64_beam_sort:3 f32_vec_rng_select:10 f32_beam_step:10 f32_beam_search:10 u8_vec_hamming_rows:6 u8_vec_adc_rows:6 uring_probe:0 uring_batch_pwrite_sync:4 uring_batch_pread_u8:3 uring_open:1 uring_close:1 uring_ring_pwrite_sync:5 uring_ring_pread_u8:4 bytes_u16_at:2 bytes_u56_at:2 bytes_u16be_at:2 bytes_u32be_at:2 fxmulhi:2 strbuf_push_u16:2 strbuf_push_u32:2 strbuf_push_u56:2 strbuf_push_u64:2 bytes_f64_at:2 bytes_f32_at:2 bytes_f64be_at:2 f64_vec_make:2 vec_make:2 bytes_ascii_upcase:1 bytes_ascii_downcase:1 bytes_xxh32:4 bytes_xxh64:4 bytes_xxh64_low:4 bytes_aes128_ecb_block:2 bytes_aes256_ecb_block:2 bytes_aes128_ecb_decrypt_block:2 bytes_aes256_ecb_decrypt_block:2 bytes_aes128_cbc_mac:3 bytes_aes128_ctr32be:3 bytes_aes128_gcm_seal:4 bytes_aes128_gcm_open:4 bytes_aes256_gcm_seal:4 bytes_aes256_gcm_open:4 bytes_aes128_gcm_seal_iv:4 bytes_aes128_gcm_open_iv:4 bytes_aes256_gcm_seal_iv:4 bytes_aes256_gcm_open_iv:4 bytes_chacha20_poly1305_seal:4 bytes_chacha20_poly1305_open:4 secret_slot_from_ffi:2 secret_slot_aead_seal_into:7 secret_slot_aead_open_into:7 secret_slot_quic_1rtt_seal_into:8 secret_slot_quic_1rtt_open_into:7 bytes_sha256_midstate:1 bytes_sha256_from_midstate:5 bytes_sha256_slice:4 bytes_sha512:1 bytes_sha384:1 bytes_sha1:1 bytes_hmac_sha1:2 bytes_hmac_sha256_init:1 bytes_hmac_sha256_mac:2 bytes_blake2b:3 bytes_blake2b_param:5 bytes_modexp_ct:3 bytes_keccak_f1600:1 bytes_keccak_absorb:3 bytes_keccak_sponge:4 i64_vec_ntt:4 bytes_keccak_f1600_4x:1 bytes_keccak_xof4x:4 i64_vec_pqmul:4 i64_vec_ecc:4 strbuf_push_f64:2 strbuf_push_f32:2 f64_to_bits:1 bits_to_f64:1 i64_popcnt:1 i64_ctz:1 i64_clz:1 f64_fma:3 f32_fma:3 f16_bits_to_f32:1 f32_to_f16_bits:1 vecx_append:2 vecx_push:2 vecx_sub:3 vecx_take:2 vecx_drop:2 vecx_tail:1 i32_vec_simd_batch:5 i32_vec_cms3_add:5 i32_vec_cms3_sum:4 ";
+  return xaAirRtBcloAddSpecs(xaWordU64BcloSpecs(), xaAirRtBcloAddFlat(s, 0n, al_len(s), m1));
 }
 
 /** Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand. */

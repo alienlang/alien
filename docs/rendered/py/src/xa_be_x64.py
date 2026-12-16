@@ -2892,7 +2892,7 @@ def xa_be_x64_load_const_reg(op, reg, box_int_p, data_map, st):
                     cm1 = xa_be_x64_emit_raw_str_data(lbl, payload, nth(2, st1))
                     return xa_be_x64_emit([15, reg, lbl], [nth(0, st1), nth(1, st1), cm1])
                 elif (pairp(payload) or vecp(payload)):
-                    lp = xa_be_x64_new_data_lbl("xbx_dr_", st)
+                    lp = xa_be_x64_new_data_lbl(("xbx_dr_" if al_truthy(xa_air_raw_data_ro_p(a1)) else "xbx_dm_"), st)
                     lbl = head(lp)
                     st1 = tail(lp)
                     bs = xa_be_x64_vec_to_list(payload)

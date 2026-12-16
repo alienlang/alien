@@ -1387,7 +1387,7 @@ private func xaObjX64EmitBundleWithTmpl(_ codeInsts: Any?, _ dataInsts: Any?, _ 
     let bssSyms = xaAppendFast(bssR.1, xaObjX64MkSecSyms(rtBssLabels, "bss", bssSize, "obj", nil))
     let extM = xaObjX64StrSet(extSyms, [:])
     let textSyms = xaObjX64MkSecSyms(textOrd, "text", textSz, "func", nil)
-    let dataSyms = xaObjX64MkSecSyms(dataOrd, "data", dataSz, "obj", nil)
+    let dataSyms = xaObjX64DataDefs(ndata, dataM, nil, nil)
     let localDefs = append(textSyms, append(dataSyms, bssSyms))
     let symM = xaObjX64SymMap(localDefs, [:])
     let gdefsResolved = xaObjX64ResolveGlobals(globalDefs, symM, nil)
@@ -1778,21 +1778,23 @@ private func xaObjFinishX64Tmpl(_ cmod0: Any?, _ topFn: Any?, _ libP: Any?, _ li
         ("rt-bss-labels", rtBssLabels),
         ("target", tgtDesc)
     ]
-    let bundle = xaObjLeafAttach(
-        xaObjX64EmitBundleWithTmpl(
+    let bundle = xaObjMarkRoOk(
+        xaObjLeafAttach(
+            xaObjX64EmitBundleWithTmpl(
+                ncode,
+                ndata,
+                cadr(rtSplit),
+                gdefs,
+                extSyms,
+                bopts,
+                rtPos,
+                rtSdefs,
+                rtCacc
+            ),
             ncode,
-            ndata,
-            cadr(rtSplit),
-            gdefs,
-            extSyms,
-            bopts,
-            rtPos,
-            rtSdefs,
-            rtCacc
-        ),
-        ncode,
-        "x86-64",
-        (libP != nil ? expCsyms : nil)
+            "x86-64",
+            (libP != nil ? expCsyms : nil)
+        )
     )
     return xaObjEmitElfWithDbg(bundle, modf, tgtDesc)
 }
@@ -2077,11 +2079,13 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
                 ("win64", win64P),
                 ("target", tgtDesc)
             ]
-            let bundle = xaObjLeafAttach(
-                xaEmitX64ObjBundleOpts(ncode, ndata, cadr(rtSplit), gdefs, extSyms, bopts),
-                ncode,
-                "x86-64",
-                (libP != nil ? expCsyms : nil)
+            let bundle = xaObjMarkRoOk(
+                xaObjLeafAttach(
+                    xaEmitX64ObjBundleOpts(ncode, ndata, cadr(rtSplit), gdefs, extSyms, bopts),
+                    ncode,
+                    "x86-64",
+                    (libP != nil ? expCsyms : nil)
+                )
             )
             if (tgtDesc != nil && xaTgtCoffP(tgtDesc) != nil) {
                 let dbg = (xaListLen(tgtDesc) > 8 ? nth(8, tgtDesc) : nil)
@@ -2504,11 +2508,13 @@ func xaObjA64BuildBundle(_ ir: Any?, _ libP: Any?, _ libPfx: Any?, _ minos: Any?
         ("sdk", xaObjParseVer(sdk)),
         ("bss-lbls", nth(4, ir))
     ]
-    let bundle = xaObjLeafAttach(
-        xaBeA64EmitObjBundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), nil, tgtDesc, opts),
-        nth(0, ir),
-        "aarch64",
-        xaBeLeafGmExports(nth(3, ir), libP, libPfx)
+    let bundle = xaObjMarkRoOk(
+        xaObjLeafAttach(
+            xaBeA64EmitObjBundle(nth(0, ir), nth(1, ir), nth(2, ir), nth(3, ir), nil, tgtDesc, opts),
+            nth(0, ir),
+            "aarch64",
+            xaBeLeafGmExports(nth(3, ir), libP, libPfx)
+        )
     )
     let _xchk = xaObjCheckExts(xaObjBExts(bundle), xaObjAllowedExtsTd(exts, tgtDesc))
     return bundle

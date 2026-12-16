@@ -2223,7 +2223,10 @@ func xaBeA64LoadConstReg(op any, reg any, boxIntP any, dataMap any, st any) any 
 					cm1 := xaBeA64EmitRawStrData(lbl, payload, nth(2, st1))
 					return xaBeA64Emit([]any{alSym("adr-lbl"), reg, lbl}, []any{nth(0, st1), nth(1, st1), cm1})
 				} else if (pairp(payload) || vecp(payload)) {
-					lp := xaBeA64NewDataLbl("xba_dr_", st)
+					lp := xaBeA64NewDataLbl(
+						func() any { if alTruthy(xaAirRawDataRoP(a1)) { return "xba_dr_" }; return "xba_dm_" }(),
+						st,
+					)
 					lbl := alHead(lp)
 					st1 := alTail(lp)
 					bs := xaBeA64VecToList(payload)

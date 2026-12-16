@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 25 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2548,6 +2548,24 @@ fn xat_irvp_bi_pairs(todo: Val, acc: Val) -> Val {
     }
 }
 
+/// Parse `"sfx:arity[:flbl] "` entries from a flat `xa-air-rt-bclo-table-{a,b}` string into `"rt_clo_<sfx>"` keys.
+// local
+fn xat_irvp_bclo_flat(s: Val, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let sp = string_find(s, " ", i);
+        let end = (if (sp < 0) { n } else { sp });
+        let co = string_find(s, ":", i);
+        let acc1 = if ((co > i) && (co < end)) {
+            map_put(acc, concat("rt_clo_", (&s[i..co] /* approximate: byte-string sub, panics off a UTF-8 boundary */)), true)
+        } else {
+            acc
+        };
+        xat_irvp_bclo_flat(s, al_wrap((end + 1)), n, acc1)
+    }
+}
+
 /// Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
 // local
 fn xat_irvp_bclo_descs(todo: Val, acc: Val) -> Val {
@@ -2556,7 +2574,9 @@ fn xat_irvp_bclo_descs(todo: Val, acc: Val) -> Val {
     } else {
         let x = head(todo);
         let r = tail(todo);
-        if (!pairp(x)) {
+        if (stringp(x) && (string_find(x, ":", 0) >= 0) && (string_find(x, " ", 0) >= 0)) {
+            xat_irvp_bclo_descs(r, xat_irvp_bclo_flat(x, 0, x.len(), acc))
+        } else if (!pairp(x)) {
             xat_irvp_bclo_descs(r, acc)
         } else {
             let acc1 = if (stringp(head(x)) && pairp(tail(x)) && numberp(head(tail(x)))) {

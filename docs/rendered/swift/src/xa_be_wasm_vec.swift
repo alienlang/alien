@@ -704,6 +704,7 @@ private func xaBeWasmBuildTailRev(_ mod: Any?, _ refFinal: Any?) -> Any? {
 private func xaBeWasmImmLblP(_ nm: Any?) -> Any? {
     return (stringp(nm) &&
         ((stringEqAt(nm, 0, "xstr_")) != nil ||
+            (stringEqAt(nm, 0, "xsymp_")) != nil ||
             (stringEqAt(nm, 0, "xsymn_")) != nil ||
             (stringEqAt(nm, 0, "xbign_")) != nil ||
             (stringEqAt(nm, 0, "xen_")) != nil ||

@@ -3774,6 +3774,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
     ),
     xrt_mk_job(
         'temp-cmd',
+        "rodata-const-section",
+        "",
+        al_vec([
+            Repo,
+            NeedCd,
+            "rodata",
+            xrt_aln_script(Repo, "tests/compiler/rodata_const_section_test.aln", nil),
+            EnvS
+        ])
+    ),
+    xrt_mk_job(
+        'temp-cmd',
         "p3-a64-static-quote",
         "",
         al_vec([

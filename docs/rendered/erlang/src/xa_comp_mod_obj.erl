@@ -1610,7 +1610,7 @@ xa_obj_x64_emit_bundle_with_tmpl(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtS
     BssSyms = xa_append_fast(al_cdr(BssR), xa_obj_x64_mk_sec_syms(RtBssLabels, bss, BssSize, obj, nil)),
     ExtM = xa_obj_x64_str_set(ExtSyms, #{}),
     TextSyms = xa_obj_x64_mk_sec_syms(TextOrd, text, TextSz, func, nil),
-    DataSyms = xa_obj_x64_mk_sec_syms(DataOrd, data, DataSz, obj, nil),
+    DataSyms = xa_obj_x64_data_defs(Ndata, DataM, nil, nil),
     LocalDefs = (TextSyms ++ (DataSyms ++ BssSyms)),
     SymM = xa_obj_x64_sym_map(LocalDefs, #{}),
     GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),
@@ -2196,24 +2196,26 @@ xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, B
         al_cons('rt-bss-labels', RtBssLabels),
         al_cons(target, TgtDesc)
     ],
-    Bundle = xa_obj_leaf_attach(
-        xa_obj_x64_emit_bundle_with_tmpl(
+    Bundle = xa_obj_mark_ro_ok(
+        xa_obj_leaf_attach(
+            xa_obj_x64_emit_bundle_with_tmpl(
+                Ncode,
+                Ndata,
+                al_car(al_cdr(RtSplit)),
+                Gdefs,
+                ExtSyms,
+                Bopts,
+                RtPos,
+                RtSdefs,
+                RtCacc
+            ),
             Ncode,
-            Ndata,
-            al_car(al_cdr(RtSplit)),
-            Gdefs,
-            ExtSyms,
-            Bopts,
-            RtPos,
-            RtSdefs,
-            RtCacc
-        ),
-        Ncode,
-        "x86-64",
-        case al_truthy(LibP) of
-            true -> ExpCsyms;
-            false -> nil
-        end
+            "x86-64",
+            case al_truthy(LibP) of
+                true -> ExpCsyms;
+                false -> nil
+            end
+        )
     ),
     xa_obj_emit_elf_with_dbg(Bundle, Modf, TgtDesc).
 
@@ -2614,14 +2616,16 @@ end, ObjAlts)
                         al_cons(win64, Win64P),
                         al_cons(target, TgtDesc)
                     ],
-                    Bundle = xa_obj_leaf_attach(
-                        xa_emit_x64_obj_bundle_opts(Ncode, Ndata, al_car(al_cdr(RtSplit)), Gdefs, ExtSyms, Bopts),
-                        Ncode,
-                        "x86-64",
-                        case al_truthy(LibP) of
-                            true -> ExpCsyms;
-                            false -> nil
-                        end
+                    Bundle = xa_obj_mark_ro_ok(
+                        xa_obj_leaf_attach(
+                            xa_emit_x64_obj_bundle_opts(Ncode, Ndata, al_car(al_cdr(RtSplit)), Gdefs, ExtSyms, Bopts),
+                            Ncode,
+                            "x86-64",
+                            case al_truthy(LibP) of
+                                true -> ExpCsyms;
+                                false -> nil
+                            end
+                        )
                     ),
                     case ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso al_truthy(xa_tgt_coff_p(TgtDesc))) of
                         true ->
@@ -3209,19 +3213,21 @@ xa_obj_a64_build_bundle(Ir, LibP, LibPfx, Minos, Sdk, Exts, TgtDesc) ->
         al_cons(sdk, xa_obj_parse_ver(Sdk)),
         al_cons('bss-lbls', al_nth(4, Ir))
     ],
-    Bundle = xa_obj_leaf_attach(
-        xa_be_a64_emit_obj_bundle(
+    Bundle = xa_obj_mark_ro_ok(
+        xa_obj_leaf_attach(
+            xa_be_a64_emit_obj_bundle(
+                al_nth(0, Ir),
+                al_nth(1, Ir),
+                al_nth(2, Ir),
+                al_nth(3, Ir),
+                nil,
+                TgtDesc,
+                Opts
+            ),
             al_nth(0, Ir),
-            al_nth(1, Ir),
-            al_nth(2, Ir),
-            al_nth(3, Ir),
-            nil,
-            TgtDesc,
-            Opts
-        ),
-        al_nth(0, Ir),
-        "aarch64",
-        xa_be_leaf_gm_exports(al_nth(3, Ir), LibP, LibPfx)
+            "aarch64",
+            xa_be_leaf_gm_exports(al_nth(3, Ir), LibP, LibPfx)
+        )
     ),
     _Xchk = xa_obj_check_exts(xa_obj_b_exts(Bundle), xa_obj_allowed_exts_td(Exts, TgtDesc)),
     Bundle.

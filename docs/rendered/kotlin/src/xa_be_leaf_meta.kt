@@ -410,7 +410,7 @@ fun xaObjLeafAppleEmit(pb: Any?, td: Any?): Any? {
             return xaObjElfEmit(pb)
         }
         m == "manifest" -> {
-            return xaObjLeafManifest(pb)
+            return xaObjLeafManifest(xaObjSplitRodataBundle(xaObjPruneBssBundle(pb)).second)
         }
         else -> {
             return xaObjMachoEmit(pb)

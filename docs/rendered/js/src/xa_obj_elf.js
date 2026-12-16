@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 136 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 167 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -481,7 +481,7 @@ function xaObjElfAlign(n, align) {
   return (al_wrap((n + mask)) & al_wrap((0n - align)));
 }
 
-/** Map logical section symbol (text, data, bss) to its ELF64 section header index (1, 2, 3). */
+/** Map logical section symbol (text, data, bss, rodata) to its ELF64 section header index (1, 2, 3, 4). */
 function xaObjElfSecShndx(sec) {
   if ((al_eq(sec, sym("text")) || al_equal(sec, "text"))) {
     return 1n;
@@ -489,6 +489,8 @@ function xaObjElfSecShndx(sec) {
     return 2n;
   } else if ((al_eq(sec, sym("bss")) || al_equal(sec, "bss"))) {
     return 3n;
+  } else if ((al_eq(sec, sym("rodata")) || al_equal(sec, "rodata"))) {
+    return 4n;
   } else {
     throw new Error(("xa-obj-elf-emit: invalid section " + al_str(sec)));
   }
@@ -1013,9 +1015,1028 @@ function xaObjPruneBssBundle(bundle) {
   }
 }
 
+/** Pad `xs` to length `n` with `nil` and set field `n` to `v`. */
+// local
+function xaObjSetField(xs, n, v, i, acc) {
+  if ((i === n)) {
+    return xaRevPrepend(acc, cons(v, (pairp(xs) ? tail(xs) : null)));
+  } else if ((xs === null)) {
+    return xaObjSetField(null, n, v, al_wrap((i + 1n)), cons(null, acc));
+  } else {
+    return xaObjSetField(tail(xs), n, v, al_wrap((i + 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Mark a compiler-lowered ObjBundle (field 18 = `'ro-split-ok`) as obeying Alien's whole-bundle `.data` layout contract. */
+function xaObjMarkRoOk(b) {
+  return xaObjSetField(b, 18n, sym("ro-split-ok"), 0n, null);
+}
+
+/** Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0. */
+// local
+function xaObjX64DataPayloadSz(insts, acc) {
+  if ((insts === null)) {
+    return acc;
+  } else if ((!pairp(head(insts)))) {
+    return 0n;
+  } else {
+    const ins = head(insts);
+    switch (head(ins)) {
+      case 0n:
+      case 50n:
+      case 51n:
+      {
+        return acc;
+      }
+      case 46n:
+      case 47n:
+      {
+        return xaObjX64DataPayloadSz(tail(insts), al_wrap((acc + 8n)));
+      }
+      case 48n:
+      {
+        return xaObjX64DataPayloadSz(tail(insts), al_wrap((acc + al_len(nth(1n, ins)))));
+      }
+      case 49n:
+      {
+        const n = nth(1n, ins);
+        if ((numberp(n) && (!f64p(n)) && (n >= 0n))) {
+          return xaObjX64DataPayloadSz(tail(insts), al_wrap((acc + n)));
+        } else {
+          return 0n;
+        }
+      }
+      default:
+      {
+        return 0n;
+      }
+    }
+  }
+}
+
+/** Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0). */
+// local
+function xaObjX64FlushDgrp(grp, psz, acc) {
+  if ((grp === null)) {
+    return acc;
+  } else {
+    const nm = head(head(grp));
+    const off = tail(head(grp));
+    return xaObjX64FlushDgrp(tail(grp), psz, cons([nm, sym("data"), off, (al_truthy(xaObjDotLblP(nm)) ? 0n : psz), sym("obj")], acc));
+  }
+}
+
+/** Derive exact x86-64 `.data` symbol definitions and producer-emitted payload extents directly from normalized `ndata`. */
+function xaObjX64DataDefs(insts, dataM, grp, acc) {
+  if ((insts === null)) {
+    return reverse(((grp === null) ? acc : xaObjX64FlushDgrp(reverse(grp), 0n, acc)));
+  } else {
+    const ins = head(insts);
+    if ((pairp(ins) && (head(ins) === 0n))) {
+      const nm = nth(1n, ins);
+      if ((!stringp(nm))) {
+        return xaObjX64DataDefs(tail(insts), dataM, grp, acc);
+      } else {
+        const off = (dataM.get(nm) ?? null);
+        if ((!numberp(off))) {
+          throw new Error(("undef " + nm));
+        } else {
+          return xaObjX64DataDefs(tail(insts), dataM, cons(cons(nm, off), grp), acc);
+        }
+      }
+    } else if ((grp === null)) {
+      return xaObjX64DataDefs(tail(insts), dataM, null, acc);
+    } else {
+      return xaObjX64DataDefs(tail(insts), dataM, null, xaObjX64FlushDgrp(reverse(grp), xaObjX64DataPayloadSz(insts, 0n), acc));
+    }
+  }
+}
+
+/** Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`). */
+function xaAirRawDataRoP(nm) {
+  return (
+    stringp(nm) &&
+    (
+      al_equal(nm, "rt_d_aes_rcon") ||
+      (
+        al_equal(nm, "rt_d_bit32") ||
+        (
+          al_equal(nm, "rt_d_blake2b_iv") ||
+          (
+            al_equal(nm, "rt_d_byte_strs") ||
+            (
+              al_equal(nm, "rt_d_crc32c_s8") ||
+              (
+                al_equal(nm, "rt_d_empty_map_raw") ||
+                (
+                  al_equal(nm, "rt_d_f64_pow10") ||
+                  (
+                    al_equal(nm, "rt_d_hmac_consts") ||
+                    (
+                      al_equal(nm, "rt_d_keccak_rc") ||
+                      (
+                        al_equal(nm, "rt_d_lut_delim") ||
+                        (
+                          al_equal(nm, "rt_d_lut_ws") ||
+                          (
+                            al_equal(nm, "rt_d_mask8_idx") ||
+                            (
+                              al_equal(nm, "rt_d_mldsa_zeta") ||
+                              (
+                                al_equal(nm, "rt_d_mlkem_zeta") ||
+                                (
+                                  al_equal(nm, "rt_d_pow10_16") ||
+                                  (
+                                    al_equal(nm, "rt_d_pq_mul_zeta") ||
+                                    (
+                                      al_equal(nm, "rt_d_pq_ntt_aux") ||
+                                      (
+                                        al_equal(nm, "rt_d_ryu_binv") ||
+                                        (
+                                          al_equal(nm, "rt_d_ryu_bsp") ||
+                                          (
+                                            al_equal(nm, "rt_d_ryu_cinv") ||
+                                            (
+                                              al_equal(nm, "rt_d_ryu_csp") ||
+                                              (
+                                                al_equal(nm, "rt_d_ryu_p5") ||
+                                                (
+                                                  al_equal(nm, "rt_d_ryu_pow10_u64") ||
+                                                  (
+                                                    al_equal(nm, "rt_d_sha1_iv") ||
+                                                    (
+                                                      al_equal(nm, "rt_d_sha384_iv") ||
+                                                      (
+                                                        al_equal(nm, "rt_d_sha512_iv") ||
+                                                        (
+                                                          al_equal(nm, "rt_d_sha512_k") ||
+                                                          (
+                                                            al_equal(nm, "rt_d_sha_h0") ||
+                                                            (
+                                                              al_equal(nm, "rt_d_sha_k") ||
+                                                              (
+                                                                al_equal(nm, "rt_d_sha_k64") ||
+                                                                (
+                                                                  al_equal(nm, "rt_d_simd_atom_k") ||
+                                                                  (
+                                                                    al_equal(nm, "rt_d_simd_delim") ||
+                                                                    (
+                                                                      al_equal(nm, "rt_d_simd_hmask") ||
+                                                                      (
+                                                                        al_equal(nm, "rt_d_simd_html") ||
+                                                                        (
+                                                                          al_equal(nm, "rt_d_simd_ws") ||
+                                                                          (
+                                                                            al_equal(nm, "rt_d_w1f_crc32_ieee_s8") ||
+                                                                            (
+                                                                              al_equal(nm, "rt_d_w1f_crc32_ieee_t0") ||
+                                                                              (
+                                                                                al_equal(nm, "rt_d_w1f_crc32c_tab") ||
+                                                                                (
+                                                                                  al_equal(nm, "rt_d_w1n_i100_strs") ||
+                                                                                  (
+                                                                                    al_equal(nm, "rt_d_w1n_p5div") ||
+                                                                                    (
+                                                                                      al_equal(nm, "rt_d_w1n_ryu_hot_inv") ||
+                                                                                      (
+                                                                                        al_equal(nm, "rt_d_w1n_ryu_hot_pos") ||
+                                                                                        (
+                                                                                          al_equal(nm, "rt_d_w1r5_qrecip") ||
+                                                                                          (
+                                                                                            al_equal(nm, "rt_d_w1s_pl_delim") ||
+                                                                                            (
+                                                                                              al_equal(nm, "rt_d_w2p_lc256") ||
+                                                                                              (
+                                                                                                al_equal(nm, "rt_d_w2p_mask8") ||
+                                                                                                (
+                                                                                                  al_equal(nm, "rt_d_w2p_nsec_lbl_c") ||
+                                                                                                  (
+                                                                                                    al_equal(nm, "rt_d_w2p_nsec_lbl_s") ||
+                                                                                                    (
+                                                                                                      al_equal(nm, "rt_d_w2p_nsec_magic") ||
+                                                                                                      (
+                                                                                                        al_equal(nm, "acr_d_down_error") ||
+                                                                                                        (
+                                                                                                          al_equal(nm, "acr_d_down_normal") ||
+                                                                                                          (
+                                                                                                            al_equal(nm, "acr_d_node_lbl_c") ||
+                                                                                                            (
+                                                                                                              al_equal(nm, "acr_d_node_lbl_s") ||
+                                                                                                              (al_equal(nm, "acr_d_node_magic") || al_equal(nm, "acr_d_probe_bytes"))
+                                                                                                            )
+                                                                                                          )
+                                                                                                        )
+                                                                                                      )
+                                                                                                    )
+                                                                                                  )
+                                                                                                )
+                                                                                              )
+                                                                                            )
+                                                                                          )
+                                                                                        )
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
+                                                                              )
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when a symbol/reloc section tag denotes `.rodata`. */
+function xaObjRodataSecP(sec) {
+  return (al_eq(sec, sym("rodata")) || al_equal(sec, "rodata"));
+}
+
+/** Strict read-only symbol classifier: 0 (mutable/unlisted), 1 (1B), 2 (preserve align), 8 (8B), or 16 (16B). */
+// local
+function xaObjRoSymCls(nm) {
+  if ((!stringp(nm))) {
+    return 0n;
+  } else {
+    const n = al_len(nm);
+    if ((((n >= 6n) &&
+        (al_truthy(stringEqAt(nm, 0n, "xsymp_")) ||
+          al_truthy(stringEqAt(nm, 0n, "xsymn_")) ||
+          al_truthy(stringEqAt(nm, 0n, "xbign_")) ||
+          al_truthy(stringEqAt(nm, 0n, "rt_js_")))) ||
+      ((n >= 4n) && al_truthy(stringEqAt(nm, 0n, "xen_"))) ||
+      ((n >= 7n) && al_truthy(stringEqAt(nm, 0n, "m4b_fl_"))) ||
+      ((n >= 8n) &&
+        (al_truthy(stringEqAt(nm, 0n, "m4b_str_")) ||
+          al_truthy(stringEqAt(nm, 0n, "m4b_env_")) ||
+          al_truthy(stringEqAt(nm, 0n, "a64_str_")))) ||
+      ((n >= 9n) && al_truthy(stringEqAt(nm, 0n, "m4b_cstr_"))))) {
+      return 1n;
+    } else if ((((n >= 10n) && al_truthy(stringEqAt(nm, 0n, "m4b_shani_"))) ||
+      (al_equal(nm, "a64_sha256_k64") ||
+        al_equal(nm, "Lr5pf_shuf") ||
+        al_equal(nm, "Lr5v_lpf_consts") ||
+        al_equal(nm, "Lr5vf_fl16") ||
+        al_equal(nm, "Lr5v_ntu_tab")))) {
+      return 16n;
+    } else if ((((n >= 5n) && al_truthy(stringEqAt(nm, 0n, "xstr_"))) ||
+      ((n >= 8n) &&
+        (al_truthy(stringEqAt(nm, 0n, "xbx_dfk_")) ||
+          al_truthy(stringEqAt(nm, 0n, "xba_dfk_")) ||
+          al_truthy(stringEqAt(nm, 0n, "m4b_msg_")))) ||
+      ((n >= 9n) &&
+        (al_truthy(stringEqAt(nm, 0n, "xbx_df64_")) ||
+          al_truthy(stringEqAt(nm, 0n, "xba_df64_")) ||
+          al_truthy(stringEqAt(nm, 0n, "xbx_vb16_")))) ||
+      ((n >= 10n) && al_truthy(stringEqAt(nm, 0n, "a64_d_msg_"))) ||
+      al_equal(nm, "rt_str_empty"))) {
+      return 8n;
+    } else if (((n >= 7n) &&
+      (al_truthy(stringEqAt(nm, 0n, "xbx_dr_")) || al_truthy(stringEqAt(nm, 0n, "xba_dr_"))))) {
+      return 2n;
+    } else {
+      return 0n;
+    }
+  }
+}
+
+/** Maximum required alignment across all alias symbols sharing a `.rodata` span at `orig-off`. */
+// local
+function xaObjRoSpanAlign(nms, origOff, cur) {
+  if ((nms === null)) {
+    return cur;
+  } else {
+    const oa = (((origOff & 15n) === 0n) ? 16n : (((origOff & 7n) === 0n) ? 8n : (((origOff & 3n) === 0n) ? 4n : (((origOff & 1n) === 0n) ? 2n : 1n))));
+    const c = xaObjRoSymCls(head(nms));
+    const a = ((c === 1n) ? 1n : ((c === 16n) ? 16n : ((c === 8n) ? ((oa > 8n) ? oa : 8n) : oa)));
+    return xaObjRoSpanAlign(tail(nms), origOff, ((a > cur) ? a : cur));
+  }
+}
+
+/** Scan local-defs for `'data` offset groups `off -> (non-ro-p . names)`, `sym-off-m`, max declared end `sz-end-m`, and `end-p`. */
+// local
+function xaObjRoScanLocals(defs, dataSz, offM, symOffM, szEndM, offs, anyRo, endP) {
+  if ((defs === null)) {
+    if (al_truthy(anyRo)) {
+      return [offM, symOffM, szEndM, offs, endP];
+    } else {
+      return null;
+    }
+  } else {
+    const d = head(defs);
+    const nm = xaObjSymName(d);
+    const sec = xaObjSymSec(d);
+    const off = xaObjSymOff(d);
+    const sz = xaObjSymSize(d);
+    if (al_truthy(xaObjRodataSecP(sec))) {
+      return null;
+    } else if ((!(al_eq(sec, sym("data")) || al_equal(sec, "data")))) {
+      return xaObjRoScanLocals(tail(defs), dataSz, offM, symOffM, szEndM, offs, anyRo, endP);
+    } else if (((!stringp(nm)) ||
+      (!numberp(off)) ||
+      f64p(off) ||
+      (!numberp(sz)) ||
+      f64p(sz) ||
+      (off < 0n) ||
+      (off > dataSz) ||
+      (sz < 0n) ||
+      ((off + sz) > dataSz))) {
+      return null;
+    } else if ((symOffM.has(nm) && (!((symOffM.get(nm) ?? null) === off)))) {
+      return null;
+    } else if ((off === dataSz)) {
+      return xaObjRoScanLocals(tail(defs), dataSz, offM, mapPut(symOffM, nm, off), szEndM, offs, anyRo, true);
+    } else {
+      const roP = (al_bool((xaObjRoSymCls(nm) > 0n)) && al_bool((sz > 0n)));
+      const prev = (offM.get(off) ?? null);
+      const nonRo = ((!al_truthy(roP)) ? true : (pairp(prev) ? head(prev) : null));
+      const nms = cons(nm, (pairp(prev) ? tail(prev) : null));
+      const offs1 = (pairp(prev) ? offs : cons(off, offs));
+      const pe = (szEndM.get(off) ?? null);
+      const ee = ((sz > 0n) ? al_wrap((off + sz)) : 0n);
+      const se1 = (((ee > 0n) && ((pe === null) || (ee > pe))) ? mapPut(szEndM, off, ee) : szEndM);
+      return xaObjRoScanLocals(tail(defs), dataSz, mapPut(offM, off, cons(nonRo, nms)), mapPut(symOffM, nm, off), se1, offs1, (al_truthy(anyRo) ? anyRo : roP), endP);
+    }
+  }
+}
+
+/** Pin `'data` global-defs and index global names into `rng-m` for boundary-range pinning. */
+// local
+function xaObjRoScanGlobals(gdefs, dataSz, offM, offs, endP, rngM) {
+  if ((gdefs === null)) {
+    return [offM, offs, endP, rngM];
+  } else {
+    const d = head(gdefs);
+    const nm = xaObjSymName(d);
+    const sec = xaObjSymSec(d);
+    const off = xaObjSymOff(d);
+    const sz = xaObjSymSize(d);
+    if (al_truthy(xaObjRodataSecP(sec))) {
+      return null;
+    } else if ((!(al_eq(sec, sym("data")) || al_equal(sec, "data")))) {
+      return xaObjRoScanGlobals(tail(gdefs), dataSz, offM, offs, endP, rngM);
+    } else if (((!stringp(nm)) ||
+      (!numberp(off)) ||
+      f64p(off) ||
+      (!numberp(sz)) ||
+      f64p(sz) ||
+      (off < 0n) ||
+      (off > dataSz) ||
+      (sz < 0n) ||
+      ((off + sz) > dataSz))) {
+      return null;
+    } else if ((rngM.has(nm) && (!((rngM.get(nm) ?? null) === off)))) {
+      return null;
+    } else if ((off === dataSz)) {
+      return xaObjRoScanGlobals(tail(gdefs), dataSz, offM, offs, true, mapPut(rngM, nm, off));
+    } else {
+      const prev = (offM.get(off) ?? null);
+      const nms = (pairp(prev) ? tail(prev) : null);
+      return xaObjRoScanGlobals(tail(gdefs), dataSz, mapPut(offM, off, cons(true, nms)), (pairp(prev) ? offs : cons(off, offs)), endP, mapPut(rngM, nm, off));
+    }
+  }
+}
+
+/** Build contiguous spans `#(off nxt ro-ok names)` over `[0, data-sz)` requiring certified `de > off`; unlabeled `[de, nxt)` stays in `.data`. */
+// local
+function xaObjRoBuildSpans(offs, dataSz, offM, szEndM, endM, acc) {
+  if ((offs === null)) {
+    return cons(reverse(acc), endM);
+  } else {
+    const off = head(offs);
+    const nxt = (pairp(tail(offs)) ? head(tail(offs)) : dataSz);
+    const grp = (offM.get(off) ?? null);
+    const ro0 = (pairp(grp) && (al_bool((!al_truthy(head(grp)))) && pairp(tail(grp))));
+    const nms = (pairp(grp) ? tail(grp) : null);
+    const de = (al_truthy(ro0) ? (szEndM.get(off) ?? null) : null);
+    const hasExt = (numberp(de) && al_bool((de > off)));
+    if ((al_truthy(ro0) && al_truthy(hasExt) && (de < nxt))) {
+      return xaObjRoBuildSpans(tail(offs), dataSz, offM, szEndM, mapPut(mapPut(endM, off, de), de, nxt), cons([de, nxt, null, null], cons([off, de, true, nms], acc)));
+    } else {
+      return xaObjRoBuildSpans(tail(offs), dataSz, offM, szEndM, mapPut(endM, off, nxt), cons([off, nxt, (al_truthy(ro0) ? hasExt : null), nms], acc));
+    }
+  }
+}
+
+/** Collect sorted ascending `.data` reloc site offsets with bounds check, or `'bad`. */
+// local
+function xaObjRoDrelOffs(drelocs, dataSz, acc) {
+  if ((drelocs === null)) {
+    return xaObjElfSortInts(acc);
+  } else {
+    const off = xaObjDrOff(head(drelocs));
+    if (((!numberp(off)) || f64p(off) || (off < 0n) || ((off + 8n) > dataSz))) {
+      return sym("bad");
+    } else {
+      return xaObjRoDrelOffs(tail(drelocs), dataSz, cons(off, acc));
+    }
+  }
+}
+
+/** Collect pinned `[off, off + sz)` intervals for `'data` symbols spanning past `nxt`. */
+// local
+function xaObjRoPinSyms(defs, endM, dataSz, pins) {
+  if ((defs === null)) {
+    return pins;
+  } else {
+    const d = head(defs);
+    const sec = xaObjSymSec(d);
+    if ((!(al_eq(sec, sym("data")) || al_equal(sec, "data")))) {
+      return xaObjRoPinSyms(tail(defs), endM, dataSz, pins);
+    } else {
+      const off = xaObjSymOff(d);
+      const sz = xaObjSymSize(d);
+      const nxt = ((off < dataSz) ? (endM.get(off) ?? null) : dataSz);
+      return xaObjRoPinSyms(tail(defs), endM, dataSz, (((sz > 0n) && (al_wrap((off + sz)) > nxt)) ? cons(cons(off, al_wrap((off + sz))), pins) : pins));
+    }
+  }
+}
+
+/** Pin `[start, end)` for one strict `(s1 s2 e1 e2)` boundary marker pair in `rng-m`; fails closed on unmatched side. */
+// local
+function xaObjRoPinOne(s1, s2, e1, e2, rngM, pins) {
+  if (al_eq(pins, sym("bad"))) {
+    return sym("bad");
+  } else {
+    const hs1 = al_bool(rngM.has(s1));
+    const hs2 = (stringp(s2) && al_bool(rngM.has(s2)));
+    const hs = (al_truthy(hs1) ? hs1 : hs2);
+    const he1 = al_bool(rngM.has(e1));
+    const he2 = (stringp(e2) && al_bool(rngM.has(e2)));
+    const he = (al_truthy(he1) ? he1 : he2);
+    if (((!al_truthy(hs)) && (!al_truthy(he)))) {
+      return pins;
+    } else if (((!al_truthy(hs)) || (!al_truthy(he)))) {
+      return sym("bad");
+    } else {
+      const os1 = (al_truthy(hs1) ? (rngM.get(s1) ?? null) : null);
+      const os2 = (al_truthy(hs2) ? (rngM.get(s2) ?? null) : null);
+      const so = ((al_truthy(hs1) && al_truthy(hs2)) ? ((os1 < os2) ? os1 : os2) : (al_truthy(hs1) ? os1 : os2));
+      const oe1 = (al_truthy(he1) ? (rngM.get(e1) ?? null) : null);
+      const oe2 = (al_truthy(he2) ? (rngM.get(e2) ?? null) : null);
+      const eo = ((al_truthy(he1) && al_truthy(he2)) ? ((oe1 > oe2) ? oe1 : oe2) : (al_truthy(he1) ? oe1 : oe2));
+      if ((so > eo)) {
+        return sym("bad");
+      } else if ((so < eo)) {
+        return cons(cons(so, eo), pins);
+      } else {
+        return pins;
+      }
+    }
+  }
+}
+
+/** Byte access width for a `.text` reloc (`+w` load, `-w` store, `1` addr-only, `0` unknown/fail-closed). */
+// local
+function xaObjRoTrelW(r, ts) {
+  const rk = xaObjTrKind(r);
+  const off = xaObjTrOff(r);
+  const d = ((al_eq(rk, sym("x64-pc32")) || al_equal(rk, "x64-pc32")) ? 0n : ((al_eq(rk, sym("a64-adrp")) ||
+    al_equal(rk, "a64-adrp") ||
+    al_eq(rk, sym("a64-add-lo12")) ||
+    al_equal(rk, "a64-add-lo12")) ? 1n : ((al_eq(rk, sym("a64-ldst128-lo12")) || al_equal(rk, "a64-ldst128-lo12")) ? 16n : ((al_eq(rk, sym("a64-ldst64-lo12")) || al_equal(rk, "a64-ldst64-lo12")) ? 8n : ((al_eq(rk, sym("a64-ldst32-lo12")) || al_equal(rk, "a64-ldst32-lo12")) ? 4n : ((al_eq(rk, sym("a64-ldst16-lo12")) || al_equal(rk, "a64-ldst16-lo12")) ? 2n : ((al_eq(rk, sym("a64-ldst8-lo12")) || al_equal(rk, "a64-ldst8-lo12")) ? 9n : -1n)))))));
+  if ((d < 0n)) {
+    return 0n;
+  } else if ((d === 0n)) {
+    if (((!stringp(ts)) ||
+      (!numberp(off)) ||
+      f64p(off) ||
+      (off < 3n) ||
+      (al_wrap((off + 4n)) > al_len(ts)))) {
+      return 0n;
+    } else {
+      const b1 = al_at(ts, al_wrap((off - 1n)));
+      const b2 = al_at(ts, al_wrap((off - 2n)));
+      const b3 = al_at(ts, al_wrap((off - 3n)));
+      if ((!((b1 & 199n) === 5n))) {
+        return 0n;
+      } else if (((b2 === 141n) && ((b3 === 72n) || (b3 === 76n)))) {
+        return 1n;
+      } else if (((b2 === 139n) && ((b3 === 72n) || (b3 === 76n)))) {
+        return 8n;
+      } else if (((b2 === 137n) && ((b3 === 72n) || (b3 === 76n)))) {
+        return -8n;
+      } else if (((b2 === 111n) &&
+        (b3 === 15n) &&
+        (off >= 4n) &&
+        ((al_at(ts, al_wrap((off - 4n))) === 243n) ||
+          ((off >= 5n) &&
+            (al_at(ts, al_wrap((off - 4n))) === 68n) &&
+            (al_at(ts, al_wrap((off - 5n))) === 243n))))) {
+        return 16n;
+      } else {
+        return 0n;
+      }
+    }
+  } else if ((d === 1n)) {
+    return 1n;
+  } else {
+    const w = ((d === 9n) ? 1n : d);
+    if (((!stringp(ts)) ||
+      (!numberp(off)) ||
+      f64p(off) ||
+      (off < 0n) ||
+      (!((off & 3n) === 0n)) ||
+      (al_wrap((off + 4n)) > al_len(ts)))) {
+      return 0n;
+    } else {
+      const b2 = al_at(ts, al_wrap((off + 2n)));
+      const b3 = al_at(ts, al_wrap((off + 3n)));
+      const opc = (b2 >> 6n);
+      if (((w === 16n) && (b3 === 61n))) {
+        if ((opc === 3n)) {
+          return 16n;
+        } else if ((opc === 2n)) {
+          return -16n;
+        } else {
+          return 0n;
+        }
+      } else if (((w === 8n) && ((b3 === 249n) || (b3 === 253n)))) {
+        if ((opc === 0n)) {
+          return -8n;
+        } else if ((opc === 1n)) {
+          return 8n;
+        } else {
+          return 0n;
+        }
+      } else if (((w === 4n) && ((b3 === 185n) || (b3 === 189n)))) {
+        if ((opc === 0n)) {
+          return -4n;
+        } else if (((opc === 1n) || ((b3 === 185n) && (opc === 2n)))) {
+          return 4n;
+        } else {
+          return 0n;
+        }
+      } else if (((w === 2n) && ((b3 === 121n) || (b3 === 125n)))) {
+        if ((opc === 0n)) {
+          return -2n;
+        } else if (((opc === 1n) || ((b3 === 121n) && (opc >= 2n)))) {
+          return 2n;
+        } else {
+          return 0n;
+        }
+      } else if (((w === 1n) && ((b3 === 57n) || (b3 === 61n)))) {
+        if ((opc === 0n)) {
+          return -1n;
+        } else if (((opc === 1n) || ((b3 === 57n) && (opc >= 2n)))) {
+          return 1n;
+        } else {
+          return 0n;
+        }
+      } else {
+        return 0n;
+      }
+    }
+  }
+}
+
+/** Collect out-of-span/write `'data` reloc pins (checking full load/store access width) and mark mod-16 offsets in `mod16-m`. */
+// local
+function xaObjRoPinRels(rels, isTrel, ts, symOffM, endM, dataSz, pins, mod16M) {
+  if ((rels === null)) {
+    return cons(pins, mod16M);
+  } else {
+    const r = head(rels);
+    const skind = (al_truthy(isTrel) ? xaObjTrSkind(r) : xaObjDrSkind(r));
+    if ((!(al_eq(skind, sym("data")) || al_equal(skind, "data")))) {
+      return xaObjRoPinRels(tail(rels), isTrel, ts, symOffM, endM, dataSz, pins, mod16M);
+    } else {
+      const sname = (al_truthy(isTrel) ? xaObjTrSname(r) : xaObjDrSname(r));
+      const add = (al_truthy(isTrel) ? xaObjTrAddend(r) : xaObjDrAddend(r));
+      const soff = (symOffM.get(sname) ?? null);
+      const rawW = (al_truthy(isTrel) ? xaObjRoTrelW(r, ts) : 1n);
+      if (((soff === null) ||
+        (rawW === 0n) ||
+        (!numberp(add)) ||
+        f64p(add) ||
+        (add < -2147483648n) ||
+        (add > 2147483647n))) {
+        return sym("bad");
+      } else {
+        const send = ((soff < dataSz) ? (endM.get(soff) ?? null) : dataSz);
+        const slen = al_wrap((send - soff));
+        const wrP = al_bool((rawW < 0n));
+        const accW = (al_truthy(wrP) ? al_wrap((0n - rawW)) : rawW);
+        const m1 = (((!(add === 0n)) || ((!al_truthy(wrP)) && (accW > 1n))) ? mapPut(mod16M, soff, true) : mod16M);
+        if (((!al_truthy(wrP)) &&
+          (((add === 0n) && (accW === 1n)) || ((add >= 0n) && (al_wrap((add + accW)) <= slen))))) {
+          return xaObjRoPinRels(tail(rels), isTrel, ts, symOffM, endM, dataSz, pins, m1);
+        } else {
+          const tgt = al_wrap((soff + add));
+          const lo0 = ((tgt < soff) ? tgt : soff);
+          const lo = ((lo0 < 0n) ? 0n : lo0);
+          const hi0 = al_wrap((tgt + accW));
+          const hi1 = ((hi0 > send) ? hi0 : send);
+          const hi = ((hi1 > dataSz) ? dataSz : hi1);
+          return xaObjRoPinRels(tail(rels), isTrel, ts, symOffM, endM, dataSz, ((lo < hi) ? cons(cons(lo, hi), pins) : pins), m1);
+        }
+      }
+    }
+  }
+}
+
+/** Merge two ascending `(lo . hi)` pin interval lists. */
+// local
+function xaObjRoMergePins(a, b, acc) {
+  if ((a === null)) {
+    return xaRevPrepend(acc, b);
+  } else if ((b === null)) {
+    return xaRevPrepend(acc, a);
+  } else if ((head(head(a)) <= head(head(b)))) {
+    return xaObjRoMergePins(tail(a), b, cons(head(a), acc));
+  } else {
+    return xaObjRoMergePins(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Pairwise merge pass over sorted `(lo . hi)` pin interval runs. */
+// local
+function xaObjRoMergePinRuns(runs, acc) {
+  if ((runs === null)) {
+    return reverse(acc);
+  } else if ((tail(runs) === null)) {
+    return reverse(cons(head(runs), acc));
+  } else {
+    return xaObjRoMergePinRuns(tail(tail(runs)), cons(xaObjRoMergePins(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Bottom-up O(P log P) merge sort of `(lo . hi)` pin intervals ascending by `lo`. */
+// local
+function xaObjRoSortPins(runs) {
+  if ((runs === null)) {
+    return null;
+  } else if ((tail(runs) === null)) {
+    return head(runs);
+  } else {
+    return xaObjRoSortPins(xaObjRoMergePinRuns(runs, null));
+  }
+}
+
+/** True when `nms` contains any `xsymp_` (or `xsymn_` when `pfx-only` is nil) packed symbol-table label. */
+// local
+function xaObjRoSymrunNmsP(nms, pfxOnly) {
+  if ((nms === null)) {
+    return null;
+  } else if ((stringp(head(nms)) &&
+    (al_len(head(nms)) >= 6n) &&
+    al_truthy(stringEqAt(head(nms), 0n, "xsymp_")))) {
+    return true;
+  } else if (((!al_truthy(pfxOnly)) &&
+    stringp(head(nms)) &&
+    (al_len(head(nms)) >= 6n) &&
+    al_truthy(stringEqAt(head(nms), 0n, "xsymn_")))) {
+    return true;
+  } else {
+    return xaObjRoSymrunNmsP(tail(nms), pfxOnly);
+  }
+}
+
+/** Find `[lo, hi)` bounding the packed `xsymp_*..xsymn_*` run when `xsymp_` is present (`nil` otherwise). */
+// local
+function xaObjRoSymrunBounds(spans, hasP, lo, hi) {
+  if ((spans === null)) {
+    if ((al_truthy(hasP) && (lo >= 0n) && (lo < hi))) {
+      return cons(lo, hi);
+    } else {
+      return null;
+    }
+  } else {
+    const sp = head(spans);
+    const off = al_at(sp, 0n);
+    const nxt = al_at(sp, 1n);
+    const nms = al_at(sp, 3n);
+    const isP = xaObjRoSymrunNmsP(nms, true);
+    const isS = (al_truthy(isP) ? isP : xaObjRoSymrunNmsP(nms, null));
+    return xaObjRoSymrunBounds(tail(spans), (al_truthy(hasP) ? hasP : isP), ((al_truthy(isS) && ((lo < 0n) || (off < lo))) ? off : lo), ((al_truthy(isS) && (nxt > hi)) ? nxt : hi));
+  }
+}
+
+/** True when every span intersecting `[lo, hi)` moves atomically to `.rodata` with 0 inter-span alignment padding. */
+// local
+function xaObjRoSymrunOkP(spans, lo, hi, droffs, pins, pinHi, mod16M, firstP) {
+  if ((spans === null)) {
+    return true;
+  } else {
+    const sp = head(spans);
+    const off = al_at(sp, 0n);
+    const nxt = al_at(sp, 1n);
+    const ro0 = al_at(sp, 2n);
+    const nms = al_at(sp, 3n);
+    const dr1 = xaObjRoAdvDroffs(droffs, off);
+    const ap = xaObjRoAdvPins(pins, nxt, pinHi);
+    const pins1 = head(ap);
+    const pinHi1 = tail(ap);
+    if ((nxt <= lo)) {
+      return xaObjRoSymrunOkP(tail(spans), lo, hi, dr1, pins1, pinHi1, mod16M, firstP);
+    } else if ((off >= hi)) {
+      return true;
+    } else if ((al_truthy(ro0) &&
+      (!(pairp(dr1) && (head(dr1) < nxt))) &&
+      (!(pinHi1 > off)) &&
+      (al_truthy(firstP) || ((!mod16M.has(off)) && (xaObjRoSpanAlign(nms, off, 1n) === 1n))))) {
+      return xaObjRoSymrunOkP(tail(spans), lo, hi, dr1, pins1, pinHi1, mod16M, null);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Advance sorted ascending `(lo . hi)` pin intervals with `lo < nxt`, updating running `pin-hi`. */
+// local
+function xaObjRoAdvPins(pins, nxt, pinHi) {
+  if ((pairp(pins) && (head(head(pins)) < nxt))) {
+    const hi = tail(head(pins));
+    return xaObjRoAdvPins(tail(pins), nxt, ((hi > pinHi) ? hi : pinHi));
+  } else {
+    return cons(pins, pinHi);
+  }
+}
+
+/** Advance sorted ascending `.data` relocation site offsets past entries ending at or before `off`. */
+// local
+function xaObjRoAdvDroffs(droffs, off) {
+  if ((pairp(droffs) && (al_wrap((head(droffs) + 8n)) <= off))) {
+    return xaObjRoAdvDroffs(tail(droffs), off);
+  } else {
+    return droffs;
+  }
+}
+
+/** Partition spans into `.rodata` and `.data` chunks in one O(N + R + P) sweep with mod-16 congruence & required alignment. */
+// local
+function xaObjRoPartition(spans, dataStr, droffs, pins, pinHi, mod16M, roPos, daPos, roCh, daCh, movedM, keptM, keptIvs, endP, dataSz) {
+  if ((spans === null)) {
+    const endPad = (al_truthy(endP) ? (al_wrap((al_wrap(((dataSz & 15n) - (daPos & 15n))) + 16n)) & 15n) : 0n);
+    const daCh1 = ((endPad > 0n) ? cons(xaObjElfZerosStr(endPad), daCh) : daCh);
+    return [
+      ((roCh === null) ? "" : bytesConcat(reverse(roCh))),
+      ((daCh1 === null) ? "" : bytesConcat(reverse(daCh1))),
+      al_wrap((daPos + endPad)),
+      movedM,
+      keptM,
+      vec(...reverse(keptIvs))
+    ];
+  } else {
+    const sp = head(spans);
+    const off = al_at(sp, 0n);
+    const nxt = al_at(sp, 1n);
+    const ro0 = al_at(sp, 2n);
+    const nms = al_at(sp, 3n);
+    const dr1 = xaObjRoAdvDroffs(droffs, off);
+    const ap = xaObjRoAdvPins(pins, nxt, pinHi);
+    const pins1 = head(ap);
+    const pinHi1 = tail(ap);
+    const slen = al_wrap((nxt - off));
+    const slice = al_sub(dataStr, off, nxt);
+    const moveP = (
+      al_truthy(ro0)
+        ? (al_bool((!(pairp(dr1) && (head(dr1) < nxt)))) && al_bool((!(pinHi1 > off))))
+        : null
+    );
+    if (al_truthy(moveP)) {
+      const roAl = (
+        mod16M.has(off)
+          ? al_wrap((roPos + (al_wrap((al_wrap(((off & 15n) - (roPos & 15n))) + 16n)) & 15n)))
+          : xaObjElfAlign(roPos, xaObjRoSpanAlign(nms, off, 1n))
+      );
+      const pad = al_wrap((roAl - roPos));
+      const ch1 = ((pad > 0n) ? cons(slice, cons(xaObjElfZerosStr(pad), roCh)) : cons(slice, roCh));
+      return xaObjRoPartition(tail(spans), dataStr, dr1, pins1, pinHi1, mod16M, al_wrap((roAl + slen)), daPos, ch1, daCh, mapPut(movedM, off, roAl), keptM, keptIvs, endP, dataSz);
+    } else {
+      const pad = (al_wrap((al_wrap(((off & 15n) - (daPos & 15n))) + 16n)) & 15n);
+      const daAl = al_wrap((daPos + pad));
+      const ch1 = ((pad > 0n) ? cons(slice, cons(xaObjElfZerosStr(pad), daCh)) : cons(slice, daCh));
+      return xaObjRoPartition(tail(spans), dataStr, dr1, pins1, pinHi1, mod16M, roPos, al_wrap((daAl + slen)), roCh, ch1, movedM, mapPut(keptM, off, daAl), cons([off, nxt, daAl], keptIvs), endP, dataSz);
+    }
+  }
+}
+
+/** Rewrite `'data` symbol definitions to `'rodata` or remapped `'data` offsets and collect moved symbol names. */
+// local
+function xaObjRoRemapSyms(defs, dataSz, daSz, movedM, keptM, roSet, acc) {
+  if ((defs === null)) {
+    return cons(reverse(acc), roSet);
+  } else {
+    const d = head(defs);
+    const sec = xaObjSymSec(d);
+    if ((!(al_eq(sec, sym("data")) || al_equal(sec, "data")))) {
+      return xaObjRoRemapSyms(tail(defs), dataSz, daSz, movedM, keptM, roSet, cons(d, acc));
+    } else {
+      const nm = xaObjSymName(d);
+      const off = xaObjSymOff(d);
+      const sz = xaObjSymSize(d);
+      const tail_2 = xaObjBssDrop(d, 4n);
+      if ((off === dataSz)) {
+        return xaObjRoRemapSyms(tail(defs), dataSz, daSz, movedM, keptM, roSet, cons(cons(nm, cons(sym("data"), cons(daSz, cons(0n, tail_2)))), acc));
+      } else if (movedM.has(off)) {
+        return xaObjRoRemapSyms(tail(defs), dataSz, daSz, movedM, keptM, mapPut(roSet, nm, true), cons(cons(nm, cons(sym("rodata"), cons((movedM.get(off) ?? null), cons(sz, tail_2)))), acc));
+      } else {
+        return xaObjRoRemapSyms(tail(defs), dataSz, daSz, movedM, keptM, roSet, cons(cons(nm, cons(sym("data"), cons((keptM.get(off) ?? null), cons(sz, tail_2)))), acc));
+      }
+    }
+  }
+}
+
+/** Rewrite `.text` relocation section kinds from `'data` -> `'rodata` for moved targets. */
+// local
+function xaObjRoRemapTrels(trels, roSet, acc) {
+  if ((trels === null)) {
+    return reverse(acc);
+  } else {
+    const r = head(trels);
+    const skind = xaObjTrSkind(r);
+    const sname = xaObjTrSname(r);
+    return xaObjRoRemapTrels(tail(trels), roSet, cons(
+      (
+        ((al_eq(skind, sym("data")) || al_equal(skind, "data")) && roSet.has(sname))
+          ? xaObjMkTreloc(xaObjTrOff(r), xaObjTrKind(r), sym("rodata"), sname, xaObjTrAddend(r), xaObjTrNextoff(r))
+          : r
+      ),
+      acc
+    ));
+  }
+}
+
+/** Binary search `kept-ivs` (`#(orig-off orig-nxt new-da-off)`) for the kept `.data` span containing `off`. */
+// local
+function xaObjRoFindIv(ivs, off, lo, hi) {
+  if ((lo > hi)) {
+    throw new Error(("ro-split: unmapped drel " + al_str(off)));
+  } else {
+    const mid = (al_wrap((lo + hi)) >> 1n);
+    const iv = al_at(ivs, mid);
+    if ((off < al_at(iv, 0n))) {
+      return xaObjRoFindIv(ivs, off, lo, al_wrap((mid - 1n)));
+    } else if ((off >= al_at(iv, 1n))) {
+      return xaObjRoFindIv(ivs, off, al_wrap((mid + 1n)), hi);
+    } else {
+      return iv;
+    }
+  }
+}
+
+/** Remap `.data` relocation site offsets into compacted `.data` and update moved target `skind` to `'rodata`. */
+// local
+function xaObjRoRemapDrels(drels, keptIvs, nIvs, roSet, acc) {
+  if ((drels === null)) {
+    return reverse(acc);
+  } else {
+    const r = head(drels);
+    const off = xaObjDrOff(r);
+    const iv = xaObjRoFindIv(keptIvs, off, 0n, al_wrap((nIvs - 1n)));
+    const noff = al_wrap((al_at(iv, 2n) + al_wrap((off - al_at(iv, 0n)))));
+    const skind = xaObjDrSkind(r);
+    const sname = xaObjDrSname(r);
+    const nskind = (
+      ((al_eq(skind, sym("data")) || al_equal(skind, "data")) && roSet.has(sname))
+        ? sym("rodata")
+        : skind
+    );
+    return xaObjRoRemapDrels(tail(drels), keptIvs, nIvs, roSet, cons(xaObjMkDreloc(noff, nskind, sname, xaObjDrAddend(r)), acc));
+  }
+}
+
+/**
+ * Partition provably immutable, relocation-free static data into `(rodata-str . new-bundle)` for ELF64/Mach-O64/PE-COFF
+ * in O(N log N + D log K + P log P); one-shot pass requiring whole-bundle `'ro-split-ok` (field 18) from trusted lowering.
+ */
+function xaObjSplitRodataBundle(bundle) {
+  const dataStr = xaObjElfPayloadStr(xaObjBData(bundle));
+  const dataSz = al_len(dataStr);
+  if (((dataSz <= 0n) ||
+    (!((xaListLen(bundle) > 18n) && al_eq(nth(18n, bundle), sym("ro-split-ok")))))) {
+    return cons("", bundle);
+  } else {
+    const locals = xaObjBLocals(bundle);
+    const globals = xaObjBGlobals(bundle);
+    const trelocs = xaObjBTrelocs(bundle);
+    const drelocs = xaObjBDrelocs(bundle);
+    const sc = xaObjRoScanLocals(locals, dataSz, new Map(), new Map(), new Map(), null, null, null);
+    if ((sc === null)) {
+      return cons("", bundle);
+    } else {
+      const gc = xaObjRoScanGlobals(globals, dataSz, nth(0n, sc), nth(3n, sc), nth(4n, sc), nth(1n, sc));
+      if ((gc === null)) {
+        return cons("", bundle);
+      } else {
+        const offs0 = xaObjElfSortInts(nth(1n, gc));
+        const offs = ((pairp(offs0) && (head(offs0) > 0n)) ? cons(0n, offs0) : offs0);
+        const spRes = xaObjRoBuildSpans(offs, dataSz, nth(0n, gc), nth(2n, sc), new Map(), null);
+        const spans = head(spRes);
+        const endM = tail(spRes);
+        const droffs = xaObjRoDrelOffs(drelocs, dataSz, null);
+        const symOffM = nth(1n, sc);
+        const p0 = (
+          al_eq(droffs, sym("bad"))
+            ? sym("bad")
+            : (() => {
+              const rm = nth(3n, gc);
+              const ps = xaObjRoPinSyms(globals, endM, dataSz, xaObjRoPinSyms(locals, endM, dataSz, null));
+              const __th_1 = ps;
+              const __th_2 = xaObjRoPinOne("rt_static_roots_start", "a64_static_roots_start", "rt_static_roots_end", null, rm, __th_1);
+              const __th_3 = xaObjRoPinOne("xa_user_globals_start", null, "xa_user_globals_end", null, rm, __th_2);
+              const __th_4 = xaObjRoPinOne("xa_const_globals_start", null, "xa_const_globals_end", null, rm, __th_3);
+              const __th_5 = xaObjRoPinOne("xa_mut_globals_start", null, "xa_mut_globals_end", null, rm, __th_4);
+              return xaObjRoPinOne("rt_cli_argc", null, "rt_peer_lock", "rt_semi_size", rm, __th_5);
+            })()
+        );
+        const textStr = ((trelocs === null) ? "" : xaObjElfPayloadStr(xaObjBText(bundle)));
+        const r1 = (
+          al_eq(p0, sym("bad"))
+            ? sym("bad")
+            : xaObjRoPinRels(trelocs, true, textStr, symOffM, endM, dataSz, p0, new Map())
+        );
+        const r2 = (
+          al_eq(r1, sym("bad"))
+            ? sym("bad")
+            : xaObjRoPinRels(drelocs, null, "", symOffM, endM, dataSz, head(r1), tail(r1))
+        );
+        if (al_eq(r2, sym("bad"))) {
+          return cons("", bundle);
+        } else {
+          const pins0 = xaObjRoSortPins(xaObjElfSingletons(head(r2), null));
+          const sr = xaObjRoSymrunBounds(spans, null, -1n, 0n);
+          const pins = (
+            (pairp(sr) &&
+              (!(al_truthy(xaObjRoSymrunOkP(spans, head(sr), tail(sr), droffs, pins0, 0n, tail(r2), true)))))
+              ? xaObjRoSortPins(xaObjElfSingletons(cons(sr, head(r2)), null))
+              : pins0
+          );
+          const pr = xaObjRoPartition(spans, dataStr, droffs, pins, 0n, tail(r2), 0n, 0n, null, null, new Map(), new Map(), null, nth(2n, gc), dataSz);
+          const roStr = nth(0n, pr);
+          const daStr = nth(1n, pr);
+          if ((al_len(roStr) === 0n)) {
+            return cons("", bundle);
+          } else {
+            const daSz = nth(2n, pr);
+            const movedM = nth(3n, pr);
+            const keptM = nth(4n, pr);
+            const keptIvs = nth(5n, pr);
+            const lr = xaObjRoRemapSyms(locals, dataSz, daSz, movedM, keptM, new Map(), null);
+            const gr = xaObjRoRemapSyms(globals, dataSz, daSz, movedM, keptM, tail(lr), null);
+            const roSet = tail(gr);
+            const trels1 = xaObjRoRemapTrels(trelocs, roSet, null);
+            const drels1 = ((drelocs === null) ? null : xaObjRoRemapDrels(drelocs, keptIvs, al_len(keptIvs), roSet, null));
+            const tail0 = xaObjBssDrop(bundle, 15n);
+            const nb = xaAppendFast(
+              xaObjMkBundle(xaObjBArch(bundle), xaObjBOs(bundle), xaObjBFmt(bundle), xaObjBLibP(bundle), xaObjBLibPfx(bundle), xaObjBMinos(bundle), xaObjBSdk(bundle), xaObjBText(bundle), daStr, xaObjBBss(bundle), trels1, drels1, head(lr), head(gr), xaObjBExts(bundle)),
+              (
+                pairp(tail0)
+                  ? cons(
+                    head(tail0),
+                    (
+                      pairp(tail(tail0))
+                        ? cons(head(tail(tail0)), (pairp(tail(tail(tail0))) ? [head(tail(tail(tail0)))] : null))
+                        : null
+                    )
+                  )
+                  : null
+              )
+            );
+            return cons(roStr, nb);
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`). */
 // local
-function xaObjElfBuildShstr(textSecName, leafP) {
+function xaObjElfBuildShstr(textSecName, roP, leafP) {
   const rtName = (".rela" + textSecName);
   const oText = 1n;
   const oData = al_wrap((oText + al_wrap((al_len(textSecName) + 1n))));
@@ -1026,7 +2047,9 @@ function xaObjElfBuildShstr(textSecName, leafP) {
   const oStr = al_wrap((oSym + 8n));
   const oShstr = al_wrap((oStr + 8n));
   const oGnu = al_wrap((oShstr + 10n));
-  const shstrRev = (() => {
+  const oRo = al_wrap((oGnu + 16n));
+  const oLeaf = (al_truthy(roP) ? al_wrap((oRo + 8n)) : oRo);
+  const r0 = (() => {
     const __th_1 = [0n];
     const __th_2 = xaObjElfPushCstr(textSecName, __th_1);
     const __th_3 = xaObjElfPushCstr(".data", __th_2);
@@ -1038,9 +2061,10 @@ function xaObjElfBuildShstr(textSecName, leafP) {
     const __th_9 = xaObjElfPushCstr(".shstrtab", __th_8);
     return xaObjElfPushCstr(".note.GNU-stack", __th_9);
   })();
-  const oLeaf = al_wrap((oGnu + 16n));
-  const shstrStr = xaObjElfBlistStrLoop(reverse((al_truthy(leafP) ? xaObjElfPushCstr(".note.alien.leaf", shstrRev) : shstrRev)), null, 0n, null);
-  return [shstrStr, oText, oData, oBss, oRt, oRd, oSym, oStr, oShstr, oGnu, oLeaf];
+  const r1 = (al_truthy(roP) ? xaObjElfPushCstr(".rodata", r0) : r0);
+  const r2 = (al_truthy(leafP) ? xaObjElfPushCstr(".note.alien.leaf", r1) : r1);
+  const shstrStr = xaObjElfBlistStrLoop(reverse(r2), null, 0n, null);
+  return [shstrStr, oText, oData, oBss, oRt, oRd, oSym, oStr, oShstr, oGnu, oLeaf, oRo];
 }
 
 /** Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map)` from `bundle`, defaulting to `(".text" 64 nil)`. */
@@ -1054,21 +2078,25 @@ function xaObjElfTailMeta(bundle) {
   return [sec, al, szm];
 }
 
-/** Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics. */
+/** Map ELF64 section index (1, 2, 3, 4) back to its logical section name for mismatch diagnostics. */
 // local
 function xaObjElfShndxName(shndx) {
   if ((shndx === 1n)) {
     return "text";
   } else if ((shndx === 2n)) {
     return "data";
-  } else {
+  } else if ((shndx === 3n)) {
     return "bss";
+  } else if ((shndx === 4n)) {
+    return "rodata";
+  } else {
+    return al_str(shndx);
   }
 }
 
 /** Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets. */
 // local
-function xaObjElfIndexLocalsFast(defs, textSz, dataSz, bssSz, m, foffs) {
+function xaObjElfIndexLocalsFast(defs, textSz, dataSz, bssSz, roSz, m, foffs) {
   if ((defs === null)) {
     return cons(m, foffs);
   } else {
@@ -1082,9 +2110,11 @@ function xaObjElfIndexLocalsFast(defs, textSz, dataSz, bssSz, m, foffs) {
     const sz = head(r3);
     const kind = head(tail(r3));
     const shndx = xaObjElfSecShndx(sec);
-    const lim = ((shndx === 1n) ? textSz : ((shndx === 2n) ? dataSz : bssSz));
+    const lim = ((shndx === 1n) ? textSz : ((shndx === 2n) ? dataSz : ((shndx === 3n) ? bssSz : roSz)));
     if ((xaObjSymNameValidP(nm) === null)) {
       throw new Error("xa-obj-elf-emit: local symbol name must be non-empty and contain no NUL bytes");
+    } else if (((shndx === 4n) && (roSz <= 0n))) {
+      throw new Error(("xa-obj-elf-emit: rodata symbol without .rodata payload: " + nm));
     } else if (((off < 0n) || (off > lim) || (sz < 0n) || ((off + sz) > lim))) {
       throw new Error(("xa-obj-elf-emit: local symbol out of section bounds: " + nm));
     } else {
@@ -1095,14 +2125,14 @@ function xaObjElfIndexLocalsFast(defs, textSz, dataSz, bssSz, m, foffs) {
           ? cons(off, foffs)
           : foffs
       );
-      return xaObjElfIndexLocalsFast(tail(defs), textSz, dataSz, bssSz, mapPut(m, nm, cons(shndx, off)), foffs1);
+      return xaObjElfIndexLocalsFast(tail(defs), textSz, dataSz, bssSz, roSz, mapPut(m, nm, cons(shndx, off)), foffs1);
     }
   }
 }
 
 /** Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`. */
 // local
-function xaObjElfCheckGlobalsFast(defs, textSz, dataSz, bssSz, seen, foffs) {
+function xaObjElfCheckGlobalsFast(defs, textSz, dataSz, bssSz, roSz, seen, foffs) {
   if ((defs === null)) {
     return cons(seen, foffs);
   } else {
@@ -1116,11 +2146,13 @@ function xaObjElfCheckGlobalsFast(defs, textSz, dataSz, bssSz, seen, foffs) {
     const sz = head(r3);
     const kind = head(tail(r3));
     const shndx = xaObjElfSecShndx(sec);
-    const lim = ((shndx === 1n) ? textSz : ((shndx === 2n) ? dataSz : bssSz));
+    const lim = ((shndx === 1n) ? textSz : ((shndx === 2n) ? dataSz : ((shndx === 3n) ? bssSz : roSz)));
     if ((xaObjSymNameValidP(nm) === null)) {
       throw new Error("xa-obj-elf-emit: global symbol name must be non-empty and contain no NUL bytes");
     } else if (seen.has(nm)) {
       throw new Error(("xa-obj-elf-emit: duplicate global symbol: " + nm));
+    } else if (((shndx === 4n) && (roSz <= 0n))) {
+      throw new Error(("xa-obj-elf-emit: rodata global symbol without .rodata payload: " + nm));
     } else if (((off < 0n) || (off > lim) || (sz < 0n) || ((off + sz) > lim))) {
       throw new Error(("xa-obj-elf-emit: global symbol out of section bounds: " + nm));
     } else {
@@ -1131,7 +2163,7 @@ function xaObjElfCheckGlobalsFast(defs, textSz, dataSz, bssSz, seen, foffs) {
           ? cons(off, foffs)
           : foffs
       );
-      return xaObjElfCheckGlobalsFast(tail(defs), textSz, dataSz, bssSz, mapPut(seen, nm, true), foffs1);
+      return xaObjElfCheckGlobalsFast(tail(defs), textSz, dataSz, bssSz, roSz, mapPut(seen, nm, true), foffs1);
     }
   }
 }
@@ -1365,7 +2397,12 @@ function xaObjElfEmitDrelocsFast(drelocs, rtypeS, dataSz, localM, extIdxM, blk, 
  * Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
  */
 function xaObjElfEmit(bundle0) {
-  const bundle = xaObjPruneBssBundle(bundle0);
+  const rsp = xaObjSplitRodataBundle(xaObjPruneBssBundle(bundle0));
+  const roStr = head(rsp);
+  const roSz = al_len(roStr);
+  const hasRo = al_bool((roSz > 0n));
+  const roD = (al_truthy(hasRo) ? 1n : 0n);
+  const bundle = tail(rsp);
   const tmeta = xaObjElfTailMeta(bundle);
   const textSecName = nth(0n, tmeta);
   const textAlign = nth(1n, tmeta);
@@ -1387,21 +2424,25 @@ function xaObjElfEmit(bundle0) {
   const textSz = al_len(textStr);
   const dataSz = al_len(dataStr);
   const _ = (
-    ((bssSz < 0n) || (textSz > 2147483647n) || (dataSz > 2147483647n) || (bssSz > 2147483647n))
+    ((bssSz < 0n) ||
+      (textSz > 2147483647n) ||
+      (dataSz > 2147483647n) ||
+      (roSz > 2147483647n) ||
+      (bssSz > 2147483647n))
       ? (() => { throw new Error("xa-obj-elf-emit: section size exceeds small-PIC 2 GiB limit"); })()
       : true
   );
   const extSyms = xaObjElfSortUniqueStrs(rawExts, null);
-  const gpair = xaObjElfCheckGlobalsFast(globalDefs, textSz, dataSz, bssSz, new Map(), null);
+  const gpair = xaObjElfCheckGlobalsFast(globalDefs, textSz, dataSz, bssSz, roSz, new Map(), null);
   const gseen = head(gpair);
-  const lpair = xaObjElfIndexLocalsFast(localDefs, textSz, dataSz, bssSz, new Map(), tail(gpair));
+  const lpair = xaObjElfIndexLocalsFast(localDefs, textSz, dataSz, bssSz, roSz, new Map(), tail(gpair));
   const localM = head(lpair);
   const __2 = xaObjElfCheckExts(extSyms, gseen);
   const nxt = xaObjElfNextMap(xaObjElfSortInts(tail(lpair)), textSz, new Map());
   const nul = bytesByte(0n);
   const z8 = bytesU64(0n);
   const z4 = bytesU32(0n);
-  const sym0Blk = [
+  const sym0Base = [
     z8,
     z8,
     bytesU32(196611n),
@@ -1419,8 +2460,10 @@ function xaObjElfEmit(bundle0) {
     z4,
     z4
   ];
-  const locR = xaObjElfEmitSymsFast(localDefs, 0n, gseen, nxt, explicitSzM, true, new Map(), 1n, [nul], 1n, null, sym0Blk, 4n, null, 0n, nul);
-  const firstGlobal = al_wrap((4n + head(locR)));
+  const sym0Blk = (al_truthy(hasRo) ? cons(z8, cons(z8, cons(bytesU32(262147n), cons(z4, sym0Base)))) : sym0Base);
+  const headN = al_wrap((4n + roD));
+  const locR = xaObjElfEmitSymsFast(localDefs, 0n, gseen, nxt, explicitSzM, true, new Map(), 1n, [nul], 1n, null, sym0Blk, headN, null, 0n, nul);
+  const firstGlobal = al_wrap((headN + head(locR)));
   const globR = xaObjElfEmitSymsFast(globalDefs, 1n, gseen, nxt, explicitSzM, null, nth(1n, locR), nth(2n, locR), nth(3n, locR), nth(4n, locR), nth(5n, locR), nth(6n, locR), nth(7n, locR), nth(8n, locR), 0n, nul);
   const extStart = al_wrap((firstGlobal + head(globR)));
   const extR = xaObjElfEmitExtsFast(extSyms, extStart, new Map(), nth(1n, globR), nth(2n, globR), nth(3n, globR), nth(4n, globR), nth(5n, globR), nth(6n, globR), nth(7n, globR), nth(8n, globR), nul);
@@ -1445,7 +2488,7 @@ function xaObjElfEmit(bundle0) {
       return xaObjLeafElfNote(m);
     }
   })();
-  const shs = xaObjElfBuildShstr(textSecName, al_bool((!(leafNote === null))));
+  const shs = xaObjElfBuildShstr(textSecName, hasRo, al_bool((!(leafNote === null))));
   const shstrStr = nth(0n, shs);
   const shstrSz = al_len(shstrStr);
   const _uchk = (
@@ -1463,9 +2506,12 @@ function xaObjElfEmit(bundle0) {
   const dataOff = xaObjElfAlign(al_wrap((textOff + textSz)), 16n);
   const padText = al_wrap((dataOff - al_wrap((textOff + textSz))));
   const afterData = al_wrap((dataOff + dataSz));
-  const bssOff = xaObjElfAlign(afterData, 16n);
-  const rtOff = xaObjElfAlign(afterData, 8n);
-  const padRt = al_wrap((rtOff - afterData));
+  const roOff = (al_truthy(hasRo) ? xaObjElfAlign(afterData, 16n) : afterData);
+  const padRo = al_wrap((roOff - afterData));
+  const afterRo = al_wrap((roOff + roSz));
+  const bssOff = xaObjElfAlign(afterRo, 16n);
+  const rtOff = xaObjElfAlign(afterRo, 8n);
+  const padRt = al_wrap((rtOff - afterRo));
   const rdOff = al_wrap((rtOff + rtSz));
   const symOff = al_wrap((rdOff + rdSz));
   const strOff = al_wrap((symOff + symSz));
@@ -1475,20 +2521,32 @@ function xaObjElfEmit(bundle0) {
   const leafEnd = ((leafNote === null) ? gnustackOff : al_wrap((leafOff + al_len(leafNote))));
   const shdrOff = xaObjElfAlign(leafEnd, 8n);
   const padShdr = al_wrap((shdrOff - leafEnd));
-  const ehdrStr = xaObjElfBlistStrLoop(reverse(xaObjElfPushEhdr(eMachine, shdrOff, ((leafNote === null) ? 10n : 11n), 8n, null)), null, 0n, null);
-  const shdrRev = (() => {
+  const shSym = al_wrap((6n + roD));
+  const shStr = al_wrap((7n + roD));
+  const shShstr = al_wrap((8n + roD));
+  const shnum = al_wrap((al_wrap((10n + roD)) + ((leafNote === null) ? 0n : 1n)));
+  const ehdrStr = xaObjElfBlistStrLoop(reverse(xaObjElfPushEhdr(eMachine, shdrOff, shnum, shShstr, null)), null, 0n, null);
+  const sh0 = (() => {
     const __th_1 = null;
     const __th_2 = xaObjElfPushShdr(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, __th_1);
     const __th_3 = xaObjElfPushShdr(nth(1n, shs), 1n, 6n, 0n, textOff, textSz, 0n, 0n, textAlign, 0n, __th_2);
     const __th_4 = xaObjElfPushShdr(nth(2n, shs), 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_3);
-    const __th_5 = xaObjElfPushShdr(nth(3n, shs), 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_4);
-    const __th_6 = xaObjElfPushShdr(nth(4n, shs), 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_5);
-    const __th_7 = xaObjElfPushShdr(nth(5n, shs), 4n, 64n, 0n, rdOff, rdSz, 6n, 2n, 8n, 24n, __th_6);
-    const __th_8 = xaObjElfPushShdr(nth(6n, shs), 2n, 0n, 0n, symOff, symSz, 7n, firstGlobal, 8n, 24n, __th_7);
-    const __th_9 = xaObjElfPushShdr(nth(7n, shs), 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_8);
-    const __th_10 = xaObjElfPushShdr(nth(8n, shs), 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_9);
-    const __th_11 = xaObjElfPushShdr(nth(9n, shs), 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_10);
-    return xaBeLeafElfNoteShdr(leafNote, nth(10n, shs), leafOff, __th_11);
+    return xaObjElfPushShdr(nth(3n, shs), 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_4);
+  })();
+  const sh1 = (
+    al_truthy(hasRo)
+      ? xaObjElfPushShdr(nth(11n, shs), 1n, 2n, 0n, roOff, roSz, 0n, 0n, 16n, 0n, sh0)
+      : sh0
+  );
+  const shdrRev = (() => {
+    const __th_1 = sh1;
+    const __th_2 = xaObjElfPushShdr(nth(4n, shs), 4n, 64n, 0n, rtOff, rtSz, shSym, 1n, 8n, 24n, __th_1);
+    const __th_3 = xaObjElfPushShdr(nth(5n, shs), 4n, 64n, 0n, rdOff, rdSz, shSym, 2n, 8n, 24n, __th_2);
+    const __th_4 = xaObjElfPushShdr(nth(6n, shs), 2n, 0n, 0n, symOff, symSz, shStr, firstGlobal, 8n, 24n, __th_3);
+    const __th_5 = xaObjElfPushShdr(nth(7n, shs), 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_4);
+    const __th_6 = xaObjElfPushShdr(nth(8n, shs), 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_5);
+    const __th_7 = xaObjElfPushShdr(nth(9n, shs), 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_6);
+    return xaBeLeafElfNoteShdr(leafNote, nth(10n, shs), leafOff, __th_7);
   })();
   const shdrStr = xaObjElfBlistStrLoop(reverse(shdrRev), null, 0n, null);
   return bytesConcat(
@@ -1498,6 +2556,8 @@ function xaObjElfEmit(bundle0) {
       textStr,
       xaObjElfZerosStr(padText),
       dataStr,
+      xaObjElfZerosStr(padRo),
+      roStr,
       xaObjElfZerosStr(padRt),
       rtStr,
       rdStr,

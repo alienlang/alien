@@ -2315,7 +2315,7 @@ fun xaBeA64LoadConstReg(op: Any?, reg: Any?, boxIntP: Any?, dataMap: Any?, st: A
                                 return xaBeA64Emit(listOf("adr-lbl", reg, lbl), listOf(nth(0L, st1), nth(1L, st1), cm1))
                             }
                             (pairp(payload) || vecp(payload)) -> {
-                                val lp = xaBeA64NewDataLbl("xba_dr_", st)
+                                val lp = xaBeA64NewDataLbl(if (xaAirRawDataRoP(a1) != null) "xba_dr_" else "xba_dm_", st)
                                 val lbl = lp.first
                                 val st1 = lp.second
                                 val bs = xaBeA64VecToList(payload)

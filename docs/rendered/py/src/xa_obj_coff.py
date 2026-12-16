@@ -352,10 +352,12 @@ def xa_obj_coff_build_unwind_loop(entries, xrev, xoff, prev, poff, prel_rev):
         __th_4 = cons([al_wrap((poff + 8)), 8, 3], __th_3)
         return xa_obj_coff_build_unwind_loop(tail(entries), x2, al_wrap((xoff + uinfo_sz)), p1, al_wrap((poff + 12)), __th_4)
 
-# Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+# Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 def xa_obj_coff_sec_num(sec):
     if (al_eq(sec, sym("text")) or al_equal(sec, "text")):
         return 1
+    elif (al_eq(sec, sym("rodata")) or al_equal(sec, "rodata")):
+        return 2
     elif (al_eq(sec, sym("data")) or al_equal(sec, "data")):
         return 3
     elif (al_eq(sec, sym("bss")) or al_equal(sec, "bss")):
@@ -363,10 +365,12 @@ def xa_obj_coff_sec_num(sec):
     else:
         raise RuntimeError(("xa-obj-coff-emit: unknown section kind: " + str(sec)))
 
-# Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+# Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 def xa_obj_coff_sec_sym_idx(sec):
     if (al_eq(sec, sym("text")) or al_equal(sec, "text")):
         return 0
+    elif (al_eq(sec, sym("rodata")) or al_equal(sec, "rodata")):
+        return 2
     elif (al_eq(sec, sym("data")) or al_equal(sec, "data")):
         return 4
     elif (al_eq(sec, sym("bss")) or al_equal(sec, "bss")):
@@ -374,11 +378,13 @@ def xa_obj_coff_sec_sym_idx(sec):
     else:
         raise RuntimeError(("xa-obj-coff-emit: unknown section kind: " + str(sec)))
 
-# Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
+# Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
 # local
-def xa_obj_coff_sec_sz(sec, text_sz, data_sz, bss_sz):
+def xa_obj_coff_sec_sz(sec, text_sz, ro_sz, data_sz, bss_sz):
     if (al_eq(sec, sym("text")) or al_equal(sec, "text")):
         return text_sz
+    elif (al_eq(sec, sym("rodata")) or al_equal(sec, "rodata")):
+        return ro_sz
     elif (al_eq(sec, sym("data")) or al_equal(sec, "data")):
         return data_sz
     elif (al_eq(sec, sym("bss")) or al_equal(sec, "bss")):
@@ -388,17 +394,19 @@ def xa_obj_coff_sec_sz(sec, text_sz, data_sz, bss_sz):
 
 # Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
 # local
-def xa_obj_coff_check_syms(syms, text_sz, data_sz, bss_sz, dup_p, seen):
+def xa_obj_coff_check_syms(syms, text_sz, ro_sz, data_sz, bss_sz, dup_p, seen):
     if (syms is None):
         return seen
     else:
         s = head(syms)
         nm = xa_obj_sym_name(s)
-        lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(s), text_sz, data_sz, bss_sz)
+        lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(s), text_sz, ro_sz, data_sz, bss_sz)
         off = xa_obj_sym_off(s)
         sz = xa_obj_sym_size(s)
         if (xa_obj_sym_name_valid_p(nm) is None):
             raise RuntimeError("xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes")
+        elif (al_truthy(xa_obj_rodata_sec_p(xa_obj_sym_sec(s))) and (ro_sz <= 0)):
+            raise RuntimeError(("xa-obj-coff-emit: rodata symbol without .rdata payload: " + nm))
         elif (al_truthy(dup_p) and (nm in seen)):
             raise RuntimeError(("xa-obj-coff-emit: duplicate global symbol: " + nm))
         elif ((not numberp(off)) or
@@ -411,7 +419,7 @@ def xa_obj_coff_check_syms(syms, text_sz, data_sz, bss_sz, dup_p, seen):
             ((off + sz) > lim)):
             raise RuntimeError(("xa-obj-coff-emit: symbol out of section bounds: " + nm))
         else:
-            return xa_obj_coff_check_syms(tail(syms), text_sz, data_sz, bss_sz, dup_p, (map_put(seen, nm, True) if al_truthy(dup_p) else seen))
+            return xa_obj_coff_check_syms(tail(syms), text_sz, ro_sz, data_sz, bss_sz, dup_p, (map_put(seen, nm, True) if al_truthy(dup_p) else seen))
 
 # Build a map of symbol-name -> t from global symbol definition records.
 def xa_obj_coff_global_set(gdefs, m):
@@ -571,13 +579,14 @@ def xa_obj_coff_reloc_tbl_sz(nrels):
     else:
         return al_wrap(((al_wrap((nrels + 1)) if (nrels >= 65535) else nrels) * 10))
 
-# Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-# list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-# `dsecs` is nil or not.
+# Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+# payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+# and `.pdata` section bytes identical whether `dsecs` is nil or not.
 # local
-def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
+def xa_obj_coff_emit_with_dsecs(bundle, ro_str, dsecs):
     text_payload = xa_obj_b_text(bundle)
     text_sz = xa_obj_coff_payload_len(text_payload)
+    ro_sz = al_len(ro_str)
     data_payload = xa_obj_b_data(bundle)
     data_sz = xa_obj_coff_payload_len(data_payload)
     bss_sz = xa_obj_b_bss(bundle)
@@ -586,6 +595,7 @@ def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
         if ((not numberp(bss_sz)) or
             (bss_sz < 0) or
             (text_sz > 2147483647) or
+            (ro_sz > 2147483647) or
             (data_sz > 2147483647) or
             (bss_sz > 2147483647))
         else True
@@ -606,8 +616,8 @@ def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
     np_rels = xa_list_len(prelocs)
     ndw = xa_list_len(dsecs)
     nsec = al_wrap((6 + ndw))
-    _lchk = xa_obj_coff_check_syms(locals_in, text_sz, data_sz, bss_sz, None, {})
-    gset = xa_obj_coff_check_syms(globals_in, text_sz, data_sz, bss_sz, True, {})
+    _lchk = xa_obj_coff_check_syms(locals_in, text_sz, ro_sz, data_sz, bss_sz, None, {})
+    gset = xa_obj_coff_check_syms(globals_in, text_sz, ro_sz, data_sz, bss_sz, True, {})
     local_m = xa_obj_coff_index_locals(locals_in, {})
     flocals = xa_obj_coff_filter_locals(locals_in, gset, None)
     nt_rels = xa_list_len(trelocs_in)
@@ -615,7 +625,7 @@ def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
     sr0 = xa_obj_coff_push_sym(".text", 0, 1, 0, 3, 1, None, 4, None)
     sa0 = xa_obj_coff_push_aux_sec(text_sz, nt_rels, 1, nth(0, sr0))
     sr1 = xa_obj_coff_push_sym(".rdata", 0, 2, 0, 3, 1, nth(1, sr0), nth(2, sr0), sa0)
-    sa1 = xa_obj_coff_push_aux_sec(0, 0, 2, nth(0, sr1))
+    sa1 = xa_obj_coff_push_aux_sec(ro_sz, 0, 2, nth(0, sr1))
     sr2 = xa_obj_coff_push_sym(".data", 0, 3, 0, 3, 1, nth(1, sr1), nth(2, sr1), sa1)
     sa2 = xa_obj_coff_push_aux_sec(data_sz, nd_rels, 3, nth(0, sr2))
     sr3 = xa_obj_coff_push_sym(".bss", 0, 4, 0, 3, 1, nth(1, sr2), nth(2, sr2), sa2)
@@ -646,8 +656,12 @@ def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
     after_text = al_wrap((hdr_end + text_sz))
     trel_ptr = (after_text if (nt_rels > 0) else 0)
     after_trel = al_wrap((after_text + xa_obj_coff_reloc_tbl_sz(nt_rels)))
-    data_off = xa_obj_elf_align(after_trel, 4)
-    pad_data = al_wrap((data_off - after_trel))
+    rdata_off = (xa_obj_elf_align(after_trel, 16) if (ro_sz > 0) else after_trel)
+    pad_rdata = al_wrap((rdata_off - after_trel))
+    rdata_ptr = (rdata_off if (ro_sz > 0) else 0)
+    after_rdata = al_wrap((rdata_off + ro_sz))
+    data_off = xa_obj_elf_align(after_rdata, 4)
+    pad_data = al_wrap((data_off - after_rdata))
     data_ptr = (data_off if (data_sz > 0) else 0)
     after_data = al_wrap((data_off + data_sz))
     drel_ptr = (after_data if (nd_rels > 0) else 0)
@@ -714,18 +728,24 @@ def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
                                                                                                                                                                         lambda __th_21:
                                                                                                                                                                             (
                                                                                                                                                                                 lambda __th_22:
-                                                                                                                                                                                    xa_obj_elf_push_bytes_list(reverse(str_rev), __th_22)
-                                                                                                                                                                            )(xa_obj_elf_push_u32(str_sz, __th_21))
-                                                                                                                                                                    )(xa_obj_elf_push_bytes_list(sym_bytes, __th_20))
-                                                                                                                                                            )(xa_obj_coff_push_dw_bodies(dsecs, dw_lays, __th_19))
-                                                                                                                                                    )(xa_obj_coff_push_reloc_tbl(prelocs, np_rels, __th_18))
-                                                                                                                                            )(xa_obj_elf_push_bytes_list(pdata_bytes, __th_17))
-                                                                                                                                    )(xa_gcd_zeros(pad_pdata, __th_16))
-                                                                                                                            )(xa_obj_elf_push_bytes_list(xdata_bytes, __th_15))
-                                                                                                                    )(xa_gcd_zeros(pad_xdata, __th_14))
-                                                                                                            )(xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, __th_13))
-                                                                                                    )(xa_obj_coff_push_payload_patched(data_payload, dpatch_m, __th_12))
-                                                                                            )(xa_gcd_zeros(pad_data, __th_11))
+                                                                                                                                                                                    (
+                                                                                                                                                                                        lambda __th_23:
+                                                                                                                                                                                            (
+                                                                                                                                                                                                lambda __th_24:
+                                                                                                                                                                                                    xa_obj_elf_push_bytes_list(reverse(str_rev), __th_24)
+                                                                                                                                                                                            )(xa_obj_elf_push_u32(str_sz, __th_23))
+                                                                                                                                                                                    )(xa_obj_elf_push_bytes_list(sym_bytes, __th_22))
+                                                                                                                                                                            )(xa_obj_coff_push_dw_bodies(dsecs, dw_lays, __th_21))
+                                                                                                                                                                    )(xa_obj_coff_push_reloc_tbl(prelocs, np_rels, __th_20))
+                                                                                                                                                            )(xa_obj_elf_push_bytes_list(pdata_bytes, __th_19))
+                                                                                                                                                    )(xa_gcd_zeros(pad_pdata, __th_18))
+                                                                                                                                            )(xa_obj_elf_push_bytes_list(xdata_bytes, __th_17))
+                                                                                                                                    )(xa_gcd_zeros(pad_xdata, __th_16))
+                                                                                                                            )(xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, __th_15))
+                                                                                                                    )(xa_obj_coff_push_payload_patched(data_payload, dpatch_m, __th_14))
+                                                                                                            )(xa_gcd_zeros(pad_data, __th_13))
+                                                                                                    )(xa_obj_coff_push_payload_patched(ro_str, {}, __th_12))
+                                                                                            )(xa_gcd_zeros(pad_rdata, __th_11))
                                                                                     )(xa_obj_coff_push_reloc_tbl(trelocs, nt_rels, __th_10))
                                                                             )(xa_obj_coff_push_payload_patched(text_payload, tpatch_m, __th_9))
                                                                     )(xa_obj_coff_push_dw_shdrs(dw_shnames, dw_lays, __th_8))
@@ -733,7 +753,7 @@ def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
                                                     )(xa_obj_coff_push_shdr(".xdata", xdata_sz, xdata_ptr, 0, 0, 1076887616, __th_6))
                                             )(xa_obj_coff_push_shdr(".bss", bss_sz, 0, 0, 0, 3226468480, __th_5))
                                     )(xa_obj_coff_push_shdr(".data", data_sz, data_ptr, drel_ptr, nd_rels, 3226468416, __th_4))
-                            )(xa_obj_coff_push_shdr(".rdata", 0, 0, 0, 0, 1077936192, __th_3))
+                            )(xa_obj_coff_push_shdr(".rdata", ro_sz, rdata_ptr, 0, 0, 1078984768, __th_3))
                     )(xa_obj_coff_push_shdr(".text", text_sz, text_ptr, trel_ptr, nt_rels, 1617952800, __th_2))
             )(xa_obj_coff_push_fhdr(nsec, sym_ptr, nsyms, __th_1))
     )(None)
@@ -741,8 +761,8 @@ def xa_obj_coff_emit_with_dsecs(bundle, dsecs):
 
 # Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 def xa_obj_coff_emit(bundle0):
-    b = xa_obj_prune_bss_bundle(bundle0)
-    return xa_obj_coff_emit_with_dsecs(b, xa_obj_leaf_coff_dsecs(b, None))
+    rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0))
+    return xa_obj_coff_emit_with_dsecs(tail(rsp), head(rsp), xa_obj_leaf_coff_dsecs(tail(rsp), None))
 
 # Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
 # `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
@@ -898,13 +918,13 @@ def xa_obj_coff_proc_dw_rels(rels, sec_sz, patch_m, acc):
         )
         return xa_obj_coff_proc_dw_rels(tail(rels), sec_sz, pm1, cons([off, sidx, rtype], acc))
 
-# Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+# Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 # and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 # Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 # local
 # !caps: (!fs-ro !try)
-def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, extra):
-    bs = xa_dwo_m_bundle_syms(append(locals, globals), data_s, {}, {}, None)
+def xa_obj_coff_build_dwarf(text_s, data_s, ro_s, locals, globals, dbg, extra):
+    bs = xa_dwo_m_bundle_syms(append(locals, globals), data_s, ro_s, {}, {}, None)
     lmap = al_at(bs, 0)
     usrcs = nth(1, dbg)
     rsrcs = nth(2, dbg)
@@ -1044,12 +1064,14 @@ def xa_obj_coff_push_dw_bodies(dsecs, lays, acc):
         return xa_obj_coff_push_dw_bodies(tail(dsecs), tail(lays), __th_4)
 
 # Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-# `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+# `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 # !caps: (!fs-ro !try)
 def xa_obj_coff_emit_dbg(bundle0, dbg, extra):
-    bundle = xa_obj_prune_bss_bundle(bundle0)
-    dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, extra)
-    return xa_obj_coff_emit_with_dsecs(bundle, xa_obj_leaf_coff_dsecs(bundle, dsecs))
+    rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(bundle0))
+    ro_str = head(rsp)
+    bundle = tail(rsp)
+    dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), ro_str, xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, extra)
+    return xa_obj_coff_emit_with_dsecs(bundle, ro_str, xa_obj_leaf_coff_dsecs(bundle, dsecs))
 
 # True when any FFI parameter descriptor in `params` has C type `"f64"`.
 def xa_be_leaf_has_f64_p(params):

@@ -370,81 +370,94 @@ end * 2)))),
             )
     end.
 
-%% Map logical section symbol (text/data/bss) to COFF section number (1=.text, 3=.data, 4=.bss).
+%% Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 xa_obj_coff_sec_num(Sec) ->
     case ((Sec =:= text) orelse (Sec =:= "text")) of
         true -> 1;
-        false -> case ((Sec =:= data) orelse (Sec =:= "data")) of
-            true -> 3;
-            false -> case ((Sec =:= bss) orelse (Sec =:= "bss")) of
-                true -> 4;
-                false -> error(("xa-obj-coff-emit: unknown section kind: " ++ al_str(Sec)))
+        false -> case ((Sec =:= rodata) orelse (Sec =:= "rodata")) of
+            true -> 2;
+            false -> case ((Sec =:= data) orelse (Sec =:= "data")) of
+                true -> 3;
+                false -> case ((Sec =:= bss) orelse (Sec =:= "bss")) of
+                    true -> 4;
+                    false -> error(("xa-obj-coff-emit: unknown section kind: " ++ al_str(Sec)))
+                end
             end
         end
     end.
 
-%% Map logical section symbol (text/data/bss) to its COFF section symbol table index (0, 4, 6).
+%% Map logical section symbol (text/rodata/data/bss) to its COFF section symbol table index (0, 2, 4, 6).
 xa_obj_coff_sec_sym_idx(Sec) ->
     case ((Sec =:= text) orelse (Sec =:= "text")) of
         true -> 0;
-        false -> case ((Sec =:= data) orelse (Sec =:= "data")) of
-            true -> 4;
-            false -> case ((Sec =:= bss) orelse (Sec =:= "bss")) of
-                true -> 6;
-                false -> error(("xa-obj-coff-emit: unknown section kind: " ++ al_str(Sec)))
+        false -> case ((Sec =:= rodata) orelse (Sec =:= "rodata")) of
+            true -> 2;
+            false -> case ((Sec =:= data) orelse (Sec =:= "data")) of
+                true -> 4;
+                false -> case ((Sec =:= bss) orelse (Sec =:= "bss")) of
+                    true -> 6;
+                    false -> error(("xa-obj-coff-emit: unknown section kind: " ++ al_str(Sec)))
+                end
             end
         end
     end.
 
-%% Return the byte length of logical section `sec` (text/data/bss), failing closed on unknown section kinds.
+%% Return the byte length of logical section `sec` (text/rodata/data/bss), failing closed on unknown section kinds.
 % local
-xa_obj_coff_sec_sz(Sec, TextSz, DataSz, BssSz) ->
+xa_obj_coff_sec_sz(Sec, TextSz, RoSz, DataSz, BssSz) ->
     case ((Sec =:= text) orelse (Sec =:= "text")) of
         true -> TextSz;
-        false -> case ((Sec =:= data) orelse (Sec =:= "data")) of
-            true -> DataSz;
-            false -> case ((Sec =:= bss) orelse (Sec =:= "bss")) of
-                true -> BssSz;
-                false -> error(("xa-obj-coff-emit: unknown section kind: " ++ al_str(Sec)))
+        false -> case ((Sec =:= rodata) orelse (Sec =:= "rodata")) of
+            true -> RoSz;
+            false -> case ((Sec =:= data) orelse (Sec =:= "data")) of
+                true -> DataSz;
+                false -> case ((Sec =:= bss) orelse (Sec =:= "bss")) of
+                    true -> BssSz;
+                    false -> error(("xa-obj-coff-emit: unknown section kind: " ++ al_str(Sec)))
+                end
             end
         end
     end.
 
 %% Validate defined symbol names, section kinds, offset/size bounds, and (when `dup-p`) duplicate global names.
 % local
-xa_obj_coff_check_syms(Syms, TextSz, DataSz, BssSz, DupP, Seen) ->
+xa_obj_coff_check_syms(Syms, TextSz, RoSz, DataSz, BssSz, DupP, Seen) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> Seen;
         false ->
             S = al_car(Syms),
             Nm = xa_obj_sym_name(S),
-            Lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(S), TextSz, DataSz, BssSz),
+            Lim = xa_obj_coff_sec_sz(xa_obj_sym_sec(S), TextSz, RoSz, DataSz, BssSz),
             Off = xa_obj_sym_off(S),
             Sz = xa_obj_sym_size(S),
             case al_null(xa_obj_sym_name_valid_p(Nm)) of
                 true -> error("xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes");
-                false -> case (al_truthy(DupP) andalso maps:is_key(Nm, Seen)) of
-                    true -> error(("xa-obj-coff-emit: duplicate global symbol: " ++ Nm));
-                    false -> case ((not is_number(Off)) orelse
-                        is_float(Off) orelse
-                        (Off < 0) orelse
-                        (Off > Lim) orelse
-                        (not is_number(Sz)) orelse
-                        is_float(Sz) orelse
-                        (Sz < 0) orelse
-                        ((Off + Sz) > Lim)) of
-                        true -> error(("xa-obj-coff-emit: symbol out of section bounds: " ++ Nm));
-                        false -> xa_obj_coff_check_syms(
-                            al_cdr(Syms),
-                            TextSz,
-                            DataSz,
-                            BssSz,
-                            DupP,
-                            case al_truthy(DupP) of
-                                true -> al_put(Seen, Nm, true);
-                                false -> Seen
-                            end
-                        )
+                false -> case (al_truthy(xa_obj_rodata_sec_p(xa_obj_sym_sec(S))) andalso (RoSz =< 0)) of
+                    true -> error(("xa-obj-coff-emit: rodata symbol without .rdata payload: " ++ Nm));
+                    false -> case (al_truthy(DupP) andalso maps:is_key(Nm, Seen)) of
+                        true -> error(("xa-obj-coff-emit: duplicate global symbol: " ++ Nm));
+                        false -> case ((not is_number(Off)) orelse
+                            is_float(Off) orelse
+                            (Off < 0) orelse
+                            (Off > Lim) orelse
+                            (not is_number(Sz)) orelse
+                            is_float(Sz) orelse
+                            (Sz < 0) orelse
+                            ((Off + Sz) > Lim)) of
+                            true -> error(("xa-obj-coff-emit: symbol out of section bounds: " ++ Nm));
+                            false -> xa_obj_coff_check_syms(
+                                al_cdr(Syms),
+                                TextSz,
+                                RoSz,
+                                DataSz,
+                                BssSz,
+                                DupP,
+                                case al_truthy(DupP) of
+                                    true -> al_put(Seen, Nm, true);
+                                    false -> Seen
+                                end
+                            )
+                        end
                     end
                 end
             end
@@ -683,19 +696,21 @@ xa_obj_coff_reloc_tbl_sz(Nrels) ->
 end * 10))
     end.
 
-%% Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
-%% list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
-%% `dsecs` is nil or not.
+%% Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
+%% payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
+%% and `.pdata` section bytes identical whether `dsecs` is nil or not.
 % local
-xa_obj_coff_emit_with_dsecs(Bundle, Dsecs) ->
+xa_obj_coff_emit_with_dsecs(Bundle, RoStr, Dsecs) ->
     TextPayload = xa_obj_b_text(Bundle),
     TextSz = xa_obj_coff_payload_len(TextPayload),
+    RoSz = al_len(RoStr),
     DataPayload = xa_obj_b_data(Bundle),
     DataSz = xa_obj_coff_payload_len(DataPayload),
     BssSz = xa_obj_b_bss(Bundle),
     _Schk = case ((not is_number(BssSz)) orelse
         (BssSz < 0) orelse
         (TextSz > 2147483647) orelse
+        (RoSz > 2147483647) orelse
         (DataSz > 2147483647) orelse
         (BssSz > 2147483647)) of
         true -> error("xa-obj-coff-emit: section size out of 32-bit COFF range");
@@ -720,8 +735,8 @@ xa_obj_coff_emit_with_dsecs(Bundle, Dsecs) ->
     NpRels = xa_list_len(Prelocs),
     Ndw = xa_list_len(Dsecs),
     Nsec = al_wrap((6 + Ndw)),
-    _Lchk = xa_obj_coff_check_syms(LocalsIn, TextSz, DataSz, BssSz, nil, #{}),
-    Gset = xa_obj_coff_check_syms(GlobalsIn, TextSz, DataSz, BssSz, true, #{}),
+    _Lchk = xa_obj_coff_check_syms(LocalsIn, TextSz, RoSz, DataSz, BssSz, nil, #{}),
+    Gset = xa_obj_coff_check_syms(GlobalsIn, TextSz, RoSz, DataSz, BssSz, true, #{}),
     LocalM = xa_obj_coff_index_locals(LocalsIn, #{}),
     Flocals = xa_obj_coff_filter_locals(LocalsIn, Gset, nil),
     NtRels = xa_list_len(TrelocsIn),
@@ -729,7 +744,7 @@ xa_obj_coff_emit_with_dsecs(Bundle, Dsecs) ->
     Sr0 = xa_obj_coff_push_sym(".text", 0, 1, 0, 3, 1, nil, 4, nil),
     Sa0 = xa_obj_coff_push_aux_sec(TextSz, NtRels, 1, al_nth(0, Sr0)),
     Sr1 = xa_obj_coff_push_sym(".rdata", 0, 2, 0, 3, 1, al_nth(1, Sr0), al_nth(2, Sr0), Sa0),
-    Sa1 = xa_obj_coff_push_aux_sec(0, 0, 2, al_nth(0, Sr1)),
+    Sa1 = xa_obj_coff_push_aux_sec(RoSz, 0, 2, al_nth(0, Sr1)),
     Sr2 = xa_obj_coff_push_sym(".data", 0, 3, 0, 3, 1, al_nth(1, Sr1), al_nth(2, Sr1), Sa1),
     Sa2 = xa_obj_coff_push_aux_sec(DataSz, NdRels, 3, al_nth(0, Sr2)),
     Sr3 = xa_obj_coff_push_sym(".bss", 0, 4, 0, 3, 1, al_nth(1, Sr2), al_nth(2, Sr2), Sa2),
@@ -773,8 +788,18 @@ xa_obj_coff_emit_with_dsecs(Bundle, Dsecs) ->
         false -> 0
     end,
     AfterTrel = al_wrap((AfterText + xa_obj_coff_reloc_tbl_sz(NtRels))),
-    DataOff = xa_obj_elf_align(AfterTrel, 4),
-    PadData = al_wrap((DataOff - AfterTrel)),
+    RdataOff = case (RoSz > 0) of
+        true -> xa_obj_elf_align(AfterTrel, 16);
+        false -> AfterTrel
+    end,
+    PadRdata = al_wrap((RdataOff - AfterTrel)),
+    RdataPtr = case (RoSz > 0) of
+        true -> RdataOff;
+        false -> 0
+    end,
+    AfterRdata = al_wrap((RdataOff + RoSz)),
+    DataOff = xa_obj_elf_align(AfterRdata, 4),
+    PadData = al_wrap((DataOff - AfterRdata)),
     DataPtr = case (DataSz > 0) of
         true -> DataOff;
         false -> 0
@@ -815,7 +840,7 @@ xa_obj_coff_emit_with_dsecs(Bundle, Dsecs) ->
         _Th1 = nil,
         _Th2 = xa_obj_coff_push_fhdr(Nsec, SymPtr, Nsyms, _Th1),
         _Th3 = xa_obj_coff_push_shdr(".text", TextSz, TextPtr, TrelPtr, NtRels, 1617952800, _Th2),
-        _Th4 = xa_obj_coff_push_shdr(".rdata", 0, 0, 0, 0, 1077936192, _Th3),
+        _Th4 = xa_obj_coff_push_shdr(".rdata", RoSz, RdataPtr, 0, 0, 1078984768, _Th3),
         _Th5 = xa_obj_coff_push_shdr(".data", DataSz, DataPtr, DrelPtr, NdRels, 3226468416, _Th4),
         _Th6 = xa_obj_coff_push_shdr(".bss", BssSz, 0, 0, 0, 3226468480, _Th5),
         _Th7 = xa_obj_coff_push_shdr(".xdata", XdataSz, XdataPtr, 0, 0, 1076887616, _Th6),
@@ -823,25 +848,27 @@ xa_obj_coff_emit_with_dsecs(Bundle, Dsecs) ->
         _Th9 = xa_obj_coff_push_dw_shdrs(DwShnames, DwLays, _Th8),
         _Th10 = xa_obj_coff_push_payload_patched(TextPayload, TpatchM, _Th9),
         _Th11 = xa_obj_coff_push_reloc_tbl(Trelocs, NtRels, _Th10),
-        _Th12 = xa_gcd_zeros(PadData, _Th11),
-        _Th13 = xa_obj_coff_push_payload_patched(DataPayload, DpatchM, _Th12),
-        _Th14 = xa_obj_coff_push_reloc_tbl(Drelocs, NdRels, _Th13),
-        _Th15 = xa_gcd_zeros(PadXdata, _Th14),
-        _Th16 = xa_obj_elf_push_bytes_list(XdataBytes, _Th15),
-        _Th17 = xa_gcd_zeros(PadPdata, _Th16),
-        _Th18 = xa_obj_elf_push_bytes_list(PdataBytes, _Th17),
-        _Th19 = xa_obj_coff_push_reloc_tbl(Prelocs, NpRels, _Th18),
-        _Th20 = xa_obj_coff_push_dw_bodies(Dsecs, DwLays, _Th19),
-        _Th21 = xa_obj_elf_push_bytes_list(SymBytes, _Th20),
-        _Th22 = xa_obj_elf_push_u32(StrSz, _Th21),
-        xa_obj_elf_push_bytes_list(lists:reverse(StrRev), _Th22)
+        _Th12 = xa_gcd_zeros(PadRdata, _Th11),
+        _Th13 = xa_obj_coff_push_payload_patched(RoStr, #{}, _Th12),
+        _Th14 = xa_gcd_zeros(PadData, _Th13),
+        _Th15 = xa_obj_coff_push_payload_patched(DataPayload, DpatchM, _Th14),
+        _Th16 = xa_obj_coff_push_reloc_tbl(Drelocs, NdRels, _Th15),
+        _Th17 = xa_gcd_zeros(PadXdata, _Th16),
+        _Th18 = xa_obj_elf_push_bytes_list(XdataBytes, _Th17),
+        _Th19 = xa_gcd_zeros(PadPdata, _Th18),
+        _Th20 = xa_obj_elf_push_bytes_list(PdataBytes, _Th19),
+        _Th21 = xa_obj_coff_push_reloc_tbl(Prelocs, NpRels, _Th20),
+        _Th22 = xa_obj_coff_push_dw_bodies(Dsecs, DwLays, _Th21),
+        _Th23 = xa_obj_elf_push_bytes_list(SymBytes, _Th22),
+        _Th24 = xa_obj_elf_push_u32(StrSz, _Th23),
+        xa_obj_elf_push_bytes_list(lists:reverse(StrRev), _Th24)
     end,
     lists:reverse(OutRev).
 
 %% Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 xa_obj_coff_emit(Bundle0) ->
-    B = xa_obj_prune_bss_bundle(Bundle0),
-    xa_obj_coff_emit_with_dsecs(B, xa_obj_leaf_coff_dsecs(B, nil)).
+    Rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(Bundle0)),
+    xa_obj_coff_emit_with_dsecs(al_cdr(Rsp), al_car(Rsp), xa_obj_leaf_coff_dsecs(al_cdr(Rsp), nil)).
 
 %% Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
 %% `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
@@ -1013,13 +1040,13 @@ xa_obj_coff_proc_dw_rels(Rels, SecSz, PatchM, Acc) ->
             xa_obj_coff_proc_dw_rels(al_cdr(Rels), SecSz, Pm1, al_cons([Off, Sidx, Rtype], Acc))
     end.
 
-%% Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+%% Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 %% and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
 %% Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 % local
 % !caps: (!fs-ro !try)
-xa_obj_coff_build_dwarf(TextS, DataS, Locals, Globals, Dbg, Extra) ->
-    Bs = xa_dwo_m_bundle_syms((Locals ++ Globals), DataS, #{}, #{}, nil),
+xa_obj_coff_build_dwarf(TextS, DataS, RoS, Locals, Globals, Dbg, Extra) ->
+    Bs = xa_dwo_m_bundle_syms((Locals ++ Globals), DataS, RoS, #{}, #{}, nil),
     Lmap = al_at(Bs, 0),
     Usrcs = al_nth(1, Dbg),
     Rsrcs = al_nth(2, Dbg),
@@ -1203,19 +1230,22 @@ xa_obj_coff_push_dw_bodies(Dsecs, Lays, Acc) ->
     end.
 
 %% Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
-%% `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+%% `.text`/`.rdata`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 % !caps: (!fs-ro !try)
 xa_obj_coff_emit_dbg(Bundle0, Dbg, Extra) ->
-    Bundle = xa_obj_prune_bss_bundle(Bundle0),
+    Rsp = xa_obj_split_rodata_bundle(xa_obj_prune_bss_bundle(Bundle0)),
+    RoStr = al_car(Rsp),
+    Bundle = al_cdr(Rsp),
     Dsecs = xa_obj_coff_build_dwarf(
         xa_obj_coff_as_str(xa_obj_b_text(Bundle)),
         xa_obj_coff_as_str(xa_obj_b_data(Bundle)),
+        RoStr,
         xa_obj_b_locals(Bundle),
         xa_obj_b_globals(Bundle),
         Dbg,
         Extra
     ),
-    xa_obj_coff_emit_with_dsecs(Bundle, xa_obj_leaf_coff_dsecs(Bundle, Dsecs)).
+    xa_obj_coff_emit_with_dsecs(Bundle, RoStr, xa_obj_leaf_coff_dsecs(Bundle, Dsecs)).
 
 %% True when any FFI parameter descriptor in `params` has C type `"f64"`.
 xa_be_leaf_has_f64_p(Params) ->

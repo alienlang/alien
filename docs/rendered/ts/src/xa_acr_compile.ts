@@ -2873,20 +2873,22 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       );
       return cons(
         xaObjElfEmit(
-          xaEmitX64ObjBundleOpts(
-            ncode,
-            ndata,
-            head(tail(rtSplit)),
-            gdefs,
-            extSyms,
-            [
-              cons(sym("lib-p"), libP),
-              cons(sym("lib-pfx"), pfx),
-              cons(sym("rt-bss-labels"), rtBssLabels),
-              cons(sym("tc-r15"), true),
-              cons(sym("win64"), null),
-              cons(sym("target"), td1)
-            ]
+          xaObjMarkRoOk(
+            xaEmitX64ObjBundleOpts(
+              ncode,
+              ndata,
+              head(tail(rtSplit)),
+              gdefs,
+              extSyms,
+              [
+                cons(sym("lib-p"), libP),
+                cons(sym("lib-pfx"), pfx),
+                cons(sym("rt-bss-labels"), rtBssLabels),
+                cons(sym("tc-r15"), true),
+                cons(sym("win64"), null),
+                cons(sym("target"), td1)
+              ]
+            )
           )
         ),
         ffi

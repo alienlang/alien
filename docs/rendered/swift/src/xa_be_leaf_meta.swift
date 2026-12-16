@@ -347,7 +347,7 @@ func xaObjLeafAppleEmit(_ pb: Any?, _ td: Any?) -> Any? {
     if m == "elf" {
         return xaObjElfEmit(pb)
     } else if m == "manifest" {
-        return xaObjLeafManifest(pb)
+        return xaObjLeafManifest(xaObjSplitRodataBundle(xaObjPruneBssBundle(pb)).1)
     } else {
         return xaObjMachoEmit(pb)
     }
