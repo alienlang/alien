@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 15 structs | 90 effectful]
+// [Alien pure view (cpp) | 155 fns, 16 structs | 91 effectful]
 // effects: spawn=11
 
 #include <any>
@@ -267,14 +267,10 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
 }
-template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
-    if (y == 0) throw std::runtime_error("modulo by zero");
-    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
-    const int64_t m = x % y;
-    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -422,6 +418,11 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
     if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
     else return AlVal{};
   } else { return al_at(c, static_cast<int64_t>(I)); }
+}
+template <typename C> inline auto al_vec_from_list(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
+  else { (void)xs; return std::vector<AlVal>{}; }
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -752,10 +753,23 @@ struct NodeStop {};
 
 using RaftNodeControl = std::variant<NodeRpc, NodeClient, NodeInspect, NodeVoters, NodeCompact, NodeStoreDone, NodeTick, NodeCrash, NodeRestart, NodeStop>;
 
-/// Both mailbox hops can carry an inline AppendEntries reply unchanged.
-using RaftNodeMsg = AlVal /* RaftNodeControl | rw::Packedappend */;
+/// Flat single-key client 'put request shared across client -> router -> leader hops without nested wrappers.
+struct FastPut {
+  AlPid<RaftReplyMsg> reply_to;
+  int64_t ref;
+  int64_t target;
+  std::string key;
+  std::string val;
+};
 
-/// The router holds either format during reordering; this wrapper never goes on the wire.
+[[nodiscard]] inline FastPut make_fastput(AlPid<RaftReplyMsg> reply_to, int64_t ref, int64_t target, std::string key, std::string val) {
+  return FastPut{std::move(reply_to), std::move(ref), std::move(target), std::move(key), std::move(val)};
+}
+
+/// Both mailbox hops can carry an inline AppendEntries reply, flat put AppendEntries, or flat client put unchanged.
+using RaftNodeMsg = AlVal /* RaftNodeControl | rw::Packedappend | rw::Fastputappend | FastPut */;
+
+/// The router holds any wire format during reordering; this wrapper never goes on the wire.
 struct TransportRpc {
   RaftRpc rpc;
 };
@@ -764,7 +778,11 @@ struct TransportPacked {
   rw::Packedappend packed;
 };
 
-using RaftTransport = std::variant<TransportRpc, TransportPacked>;
+struct TransportPut {
+  rw::Fastputappend put;
+};
+
+using RaftTransport = std::variant<TransportRpc, TransportPacked, TransportPut>;
 
 /// Messages accepted by a replica's private heartbeat ticker actor.
 struct TickStop {};
@@ -880,8 +898,8 @@ struct RouterStop {
 
 using RaftRouterControl = std::variant<RouterAttach, RouterRpc, RouterRole, RouterVoters, RouterNewRef, RouterClient, RouterInspect, RouterNodeVoters, RouterGetVoters, RouterSpawnNode, RouterLeader, RouterPartition, RouterHeal, RouterAlive, RouterSnapshot, RouterChaos, RouterStats, RouterStoreDone, RouterStop>;
 
-/// Packed replies carry the two routing ids alongside the reply itself.
-using RaftRouterMsg = AlVal /* RaftRouterControl | rw::Packedappend */;
+/// Packed replies, flat put AppendEntries, and flat client puts share both router hops unchanged.
+using RaftRouterMsg = AlVal /* RaftRouterControl | rw::Packedappend | rw::Fastputappend | FastPut */;
 
 /// Opaque handle to a running Raft transport router and its replica actors.
 struct RaftCluster {
@@ -926,6 +944,8 @@ struct RaftNodeRt {
   int64_t round;
   std::unordered_map<int64_t, int64_t> acked;
   std::unordered_map<int64_t, RaftPendWrite> pend_w;
+  int64_t pend_idx;
+  std::optional<RaftPendWrite> pend_one;
   std::vector<RaftPendRead> pend_r;
   bool down;
   int64_t idle;
@@ -938,14 +958,18 @@ struct RaftNodeRt {
   int64_t store_seq;
 };
 
-[[nodiscard]] inline RaftNodeRt make_raftnodert(RaftNodeState st, int64_t n, AlPid<RaftRouterMsg> router, std::unordered_map<int64_t, bool> votes, int64_t leader_hint, int64_t round, std::unordered_map<int64_t, int64_t> acked, std::unordered_map<int64_t, RaftPendWrite> pend_w, std::vector<RaftPendRead> pend_r, bool down, int64_t idle, int64_t leader_idle, std::optional<AlPid<RaftTickMsg>> ticker, std::vector<int64_t> voters, std::vector<int64_t> snap_voters, int64_t config_index, std::optional<AlPid<rs::Raftstoremsg>> store, int64_t store_seq) {
-  return RaftNodeRt{std::move(st), std::move(n), std::move(router), std::move(votes), std::move(leader_hint), std::move(round), std::move(acked), std::move(pend_w), std::move(pend_r), std::move(down), std::move(idle), std::move(leader_idle), std::move(ticker), std::move(voters), std::move(snap_voters), std::move(config_index), std::move(store), std::move(store_seq)};
+[[nodiscard]] inline RaftNodeRt make_raftnodert(RaftNodeState st, int64_t n, AlPid<RaftRouterMsg> router, std::unordered_map<int64_t, bool> votes, int64_t leader_hint, int64_t round, std::unordered_map<int64_t, int64_t> acked, std::unordered_map<int64_t, RaftPendWrite> pend_w, int64_t pend_idx, std::optional<RaftPendWrite> pend_one, std::vector<RaftPendRead> pend_r, bool down, int64_t idle, int64_t leader_idle, std::optional<AlPid<RaftTickMsg>> ticker, std::vector<int64_t> voters, std::vector<int64_t> snap_voters, int64_t config_index, std::optional<AlPid<rs::Raftstoremsg>> store, int64_t store_seq) {
+  return RaftNodeRt{std::move(st), std::move(n), std::move(router), std::move(votes), std::move(leader_hint), std::move(round), std::move(acked), std::move(pend_w), std::move(pend_idx), std::move(pend_one), std::move(pend_r), std::move(down), std::move(idle), std::move(leader_idle), std::move(ticker), std::move(voters), std::move(snap_voters), std::move(config_index), std::move(store), std::move(store_seq)};
 }
 
-/// Transport router state: replica pids, dynamic voters, immutable init-voters, liveness, discovery, storage, chaos.
+/// Transport router state: replica pids, dense fast-path table, dynamic voters, liveness, discovery, storage, chaos.
 struct RaftRouterSt {
   int64_t n;
   std::unordered_map<int64_t, AlPid<RaftNodeMsg>> nodes;
+  std::vector<std::optional<AlPid<RaftNodeMsg>>> node_vec;
+  int64_t alive_mask;
+  std::optional<AlPid<RaftNodeMsg>> leader_pid;
+  bool no_chaos;
   std::vector<int64_t> voters;
   std::vector<int64_t> init_voters;
   std::optional<AlPid<rs::Raftstoremsg>> store;
@@ -968,12 +992,13 @@ struct RaftRouterSt {
   int64_t stat_reord;
 };
 
-[[nodiscard]] inline RaftRouterSt make_raftrouterst(int64_t n, std::unordered_map<int64_t, AlPid<RaftNodeMsg>> nodes, std::vector<int64_t> voters, std::vector<int64_t> init_voters, std::optional<AlPid<rs::Raftstoremsg>> store, std::unordered_map<int64_t, int64_t> groups, std::unordered_map<int64_t, bool> alive, std::unordered_map<int64_t, int64_t> terms, std::unordered_map<int64_t, RaftRole> roles, int64_t cached_leader, int64_t next_ref, int64_t drop_every, int64_t dup_every, int64_t reorder_every, int64_t counter_offset, int64_t held_from, int64_t held_to, std::optional<RaftTransport> held, int64_t stat_fwd, int64_t stat_drop, int64_t stat_dup, int64_t stat_reord) {
-  return RaftRouterSt{std::move(n), std::move(nodes), std::move(voters), std::move(init_voters), std::move(store), std::move(groups), std::move(alive), std::move(terms), std::move(roles), std::move(cached_leader), std::move(next_ref), std::move(drop_every), std::move(dup_every), std::move(reorder_every), std::move(counter_offset), std::move(held_from), std::move(held_to), std::move(held), std::move(stat_fwd), std::move(stat_drop), std::move(stat_dup), std::move(stat_reord)};
+[[nodiscard]] inline RaftRouterSt make_raftrouterst(int64_t n, std::unordered_map<int64_t, AlPid<RaftNodeMsg>> nodes, std::vector<std::optional<AlPid<RaftNodeMsg>>> node_vec, int64_t alive_mask, std::optional<AlPid<RaftNodeMsg>> leader_pid, bool no_chaos, std::vector<int64_t> voters, std::vector<int64_t> init_voters, std::optional<AlPid<rs::Raftstoremsg>> store, std::unordered_map<int64_t, int64_t> groups, std::unordered_map<int64_t, bool> alive, std::unordered_map<int64_t, int64_t> terms, std::unordered_map<int64_t, RaftRole> roles, int64_t cached_leader, int64_t next_ref, int64_t drop_every, int64_t dup_every, int64_t reorder_every, int64_t counter_offset, int64_t held_from, int64_t held_to, std::optional<RaftTransport> held, int64_t stat_fwd, int64_t stat_drop, int64_t stat_dup, int64_t stat_reord) {
+  return RaftRouterSt{std::move(n), std::move(nodes), std::move(node_vec), std::move(alive_mask), std::move(leader_pid), std::move(no_chaos), std::move(voters), std::move(init_voters), std::move(store), std::move(groups), std::move(alive), std::move(terms), std::move(roles), std::move(cached_leader), std::move(next_ref), std::move(drop_every), std::move(dup_every), std::move(reorder_every), std::move(counter_offset), std::move(held_from), std::move(held_to), std::move(held), std::move(stat_fwd), std::move(stat_drop), std::move(stat_dup), std::move(stat_reord)};
 }
 
 struct RaftLogEntry;
 struct RaftNodeState;
+struct FastPut;
 struct RaftCluster;
 struct RaftPendWrite;
 struct RaftPendRead;
@@ -983,10 +1008,9 @@ struct RaftRouterSt;
 [[nodiscard]] RaftNodeState become_leader_voters(RaftNodeState st, std::vector<int64_t> vs);
 [[nodiscard]] RaftNodeState append_reply_voters(RaftNodeState st, int64_t peer, int64_t reply_term, bool success, int64_t match_idx, std::vector<int64_t> vs);
 [[nodiscard]] RaftNodeState snapshot_reply_voters(RaftNodeState st, int64_t peer, int64_t reply_term, bool success, int64_t snap_index, std::vector<int64_t> vs);
-[[nodiscard]] int64_t count_acked_voters(std::vector<int64_t> vs, int64_t self_id, std::unordered_map<int64_t, int64_t> acked, int64_t round, int64_t acc);
 [[nodiscard]] AlSym node_loop(RaftNodeRt rt);
-[[nodiscard]] std::unordered_map<int64_t, bool> alive_all(int64_t id, int64_t n, std::unordered_map<int64_t, bool> acc);
 [[nodiscard]] bool sleep_ms(int64_t ms);
+[[nodiscard]] bool result_bool(std::optional<RaftResult> res);
 [[nodiscard]] int64_t raft_await_leader(RaftCluster cluster, int64_t timeout_ms);
 
 /// Thread a struct through a sequence of (setter-fn value) updates in left-to-right order.
@@ -1048,13 +1072,9 @@ struct RaftRouterSt;
 }
 
 /// Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
-/// so replicas rarely split votes.
 // local
 [[nodiscard]] int64_t election_ticks(RaftNodeState st, int64_t n, bool has_store) {
-  const auto slots = ((n > int64_t{0}) ? n : int64_t{1});
-  const auto r0 = al_mod((st.id & int64_t{1152921504606846975LL}), slots);
-  const auto r1 = al_mod((st.term & int64_t{1152921504606846975LL}), slots);
-  return al_fx_add(rw::min_election_ticks_for(has_store), al_fx_mul(rw::election_stagger_for(has_store), al_mod(al_fx_add(r0, al_fx_mul(int64_t{3}, r1)), slots)));
+  return rw::election_ticks_calc(st.id, st.term, n, has_store);
 }
 
 /// Return true when votes form a strict majority of total replicas without 61-bit multiply overflow.
@@ -1261,26 +1281,6 @@ struct RaftRouterSt;
   }
 }
 
-/// Apply one replicated key/value command atomically, returning updated map and CAS status.
-// local
-[[nodiscard]] std::pair<std::unordered_map<std::string, std::string>, bool> apply_command_res(std::unordered_map<std::string, std::string> kv, RaftCommand cmd) {
-  const auto tag = al_at_c<0>(cmd);
-  const auto key = al_at_c<1>(cmd);
-  if (al_eq(tag, al_sym("put"))) {
-    return std::pair<std::unordered_map<std::string, std::string>, bool>{al_put(kv, key, al_at_c<2>(cmd)), true};
-  } else if (al_eq(tag, al_sym("del"))) {
-    return std::pair<std::unordered_map<std::string, std::string>, bool>{al_if(al_has(kv, key), [&]() { return al_del(kv, key); }, [&]() { return kv; }), true};
-  } else if (al_eq(tag, al_sym("cas"))) {
-    if (al_has(kv, key) && al_equal(al_get(kv, key), al_at_c<2>(cmd))) {
-      return std::pair<std::unordered_map<std::string, std::string>, bool>{al_put(kv, key, al_at_c<3>(cmd)), true};
-    } else {
-      return std::pair<std::unordered_map<std::string, std::string>, bool>{kv, nullptr};
-    }
-  } else {
-    return std::pair<std::unordered_map<std::string, std::string>, bool>{kv, true};
-  }
-}
-
 /// Advance the application cursor and its KV image in one state allocation.
 // local
 [[nodiscard]] RaftNodeState st_with_applied(RaftNodeState st, int64_t idx, std::unordered_map<std::string, std::string> kv) {
@@ -1312,7 +1312,7 @@ struct RaftRouterSt;
   if (al_is_null(e)) {
     return std::pair<RaftNodeState, std::vector<std::pair<int64_t, bool>>>{st, results};
   } else {
-    const auto res = apply_command_res(st.kv, e.cmd);
+    const auto res = rw::apply_command_res(st.kv, e.cmd);
     return apply_collect(
       st_with_applied(st, idx, al_head(res)),
       collect,
@@ -1368,20 +1368,39 @@ struct RaftRouterSt;
   }
 }
 
+/// Append a prebuilt entry on a leader in one state allocation, updating log, tail, next-index and match-index.
+// local
+[[nodiscard]] RaftNodeState st_leader_append(RaftNodeState st, RaftLogEntry e) {
+  const auto idx = e.index;
+  const auto id = st.id;
+  return make_raftnodestate(
+    id,
+    st.term,
+    st.role,
+    st.voted_for,
+    al_put(st.log, idx, e),
+    idx,
+    e.term,
+    st.commit_index,
+    st.last_applied,
+    st.snapshot_index,
+    st.snapshot_term,
+    st.snapshot_kv,
+    st.kv,
+    al_put(st.next_index, id, al_fx_add(idx, int64_t{1})),
+    al_put(st.match_index, id, idx),
+    st.alive
+  );
+}
+
 /// Append a client command at last-index + 1 in the leader's current term (O(log n), wrap-safe).
 [[nodiscard]] RaftNodeState raft_client_append(RaftNodeState st, RaftCommand cmd) {
   if (st.last_index >= int64_t{1152921504606846973LL}) {
     return st;
   } else {
-    const auto idx = al_fx_add(st.last_index, int64_t{1});
-    const auto id = st.id;
-    const auto st1 = st_append(st, make_raftlogentry(st.term, idx, cmd));
-    return raftnodestate_with_match_index(
-      raftnodestate_with_next_index(
-        st1,
-        al_put(st1.next_index, id, al_fx_add(idx, int64_t{1}))
-      ),
-      al_put(st1.match_index, id, idx)
+    return st_leader_append(
+      st,
+      make_raftlogentry(st.term, al_fx_add(st.last_index, int64_t{1}), cmd)
     );
   }
 }
@@ -1593,29 +1612,6 @@ struct RaftRouterSt;
   return (al_eq(st.role, al_sym("leader")) && (raft_term_at(st, st.commit_index) == st.term));
 }
 
-/// True when command cmd is a Raft §6 membership configuration entry.
-// local
-[[nodiscard]] bool config_cmd_p(RaftCommand cmd) {
-  const auto tag = al_at_c<0>(cmd);
-  return (al_eq(tag, al_sym("cfg-add")) || al_eq(tag, al_sym("cfg-rem")));
-}
-
-/// Apply one config entry to voter list vs.
-// local
-[[nodiscard]] std::vector<int64_t> apply_cfg_cmd(std::vector<int64_t> vs, RaftCommand cmd) {
-  const auto tag = al_at_c<0>(cmd);
-  const auto nid = rs::parse_node_id(al_at_c<1>(cmd));
-  if (nid < int64_t{0}) {
-    return vs;
-  } else if (al_eq(tag, al_sym("cfg-add"))) {
-    return rs::voters_add(vs, nid);
-  } else if (al_eq(tag, al_sym("cfg-rem"))) {
-    return rs::voters_rem(vs, nid);
-  } else {
-    return vs;
-  }
-}
-
 /// Replay configuration changes in chronological order, retaining the latest config index.
 // local
 [[nodiscard]] std::pair<std::vector<int64_t>, int64_t> replay_config(std::vector<RaftLogEntry> es, std::vector<int64_t> vs, int64_t cidx) {
@@ -1624,8 +1620,8 @@ struct RaftRouterSt;
   } else {
     const auto e = al_head(es);
     const auto cmd = e.cmd;
-    if (config_cmd_p(cmd)) {
-      return replay_config(al_tail(es), apply_cfg_cmd(vs, cmd), e.index);
+    if (al_truthy(rw::config_cmd_p(cmd))) {
+      return replay_config(al_tail(es), rw::apply_cfg_cmd(vs, cmd), e.index);
     } else {
       return replay_config(al_tail(es), vs, cidx);
     }
@@ -1699,54 +1695,6 @@ struct RaftRouterSt;
   }();
   (void)(al_send(back, NodeStoreDone{tok, rep}));
   return al_sym("done");
-}
-
-/// One-shot proxy for StoreInitNode.
-// local
-// effects: !actors
-[[nodiscard]] AlSym proxy_init(AlPid<rs::Raftstoremsg> store, int64_t nid, std::vector<int64_t> vs, AlPid<RaftNodeMsg> back, int64_t tok) {
-  (void)(al_send(store, rs::storeinitnode(nid, vs, al_self())));
-  return store_await_forward(back, tok);
-}
-
-/// One-shot proxy for StoreSaveMeta.
-// local
-// effects: !actors
-[[nodiscard]] AlSym proxy_meta(AlPid<rs::Raftstoremsg> store, int64_t nid, int64_t term, std::optional<int64_t> vf, std::vector<int64_t> vs, std::vector<int64_t> base_vs, AlPid<RaftNodeMsg> back, int64_t tok) {
-  (void)(al_send(store, rs::storesavemeta(nid, term, vf, vs, base_vs, al_self())));
-  return store_await_forward(back, tok);
-}
-
-/// One-shot proxy for StoreAppend.
-// local
-// effects: !actors
-[[nodiscard]] AlSym proxy_append(AlPid<rs::Raftstoremsg> store, int64_t nid, std::vector<rs::Walentry> es, AlPid<RaftNodeMsg> back, int64_t tok) {
-  (void)(al_send(store, rs::storeappend(nid, es, al_self())));
-  return store_await_forward(back, tok);
-}
-
-/// One-shot proxy for StoreTruncate.
-// local
-// effects: !actors
-[[nodiscard]] AlSym proxy_trunc(AlPid<rs::Raftstoremsg> store, int64_t nid, int64_t keep, AlPid<RaftNodeMsg> back, int64_t tok) {
-  (void)(al_send(store, rs::storetruncate(nid, keep, al_self())));
-  return store_await_forward(back, tok);
-}
-
-/// One-shot proxy for StoreSaveSnap.
-// local
-// effects: !actors
-[[nodiscard]] AlSym proxy_snap(AlPid<rs::Raftstoremsg> store, int64_t nid, int64_t term, std::optional<int64_t> vf, std::vector<int64_t> vs, int64_t sidx, int64_t sterm, std::vector<int64_t> svs, std::unordered_map<std::string, std::string> skv, std::vector<rs::Walentry> rem, AlPid<RaftNodeMsg> back, int64_t tok) {
-  (void)(al_send(store, rs::storesavesnap(nid, term, vf, vs, sidx, sterm, svs, skv, rem, al_self())));
-  return store_await_forward(back, tok);
-}
-
-/// One-shot proxy for StoreCloseNode.
-// local
-// effects: !actors
-[[nodiscard]] AlSym proxy_close(AlPid<rs::Raftstoremsg> store, int64_t nid, AlPid<RaftNodeMsg> back, int64_t tok) {
-  (void)(al_send(store, rs::storeclosenode(nid, al_self())));
-  return store_await_forward(back, tok);
 }
 
 /// One-shot proxy for StoreShutdown used by the router on cluster stop.
@@ -1836,7 +1784,16 @@ struct RaftRouterSt;
   } else {
     const auto st = rt.st;
     const auto tok = al_fx_add(rt.store_seq, int64_t{1});
-    (void)(al_spawn(proxy_meta, al_list(store, st.id, st.term, st.voted_for, rt.voters, rt.snap_voters, al_self(), tok)));
+    const auto me = al_self();
+    const auto nid = st.id;
+    const auto term = st.term;
+    const auto vf = st.voted_for;
+    const auto vs = rt.voters;
+    const auto svs = rt.snap_voters;
+    (void)(al_spawn([=]() -> AlVal {
+      (void)(al_send(store, rs::storesavemeta(nid, term, vf, vs, svs, al_self())));
+      return store_await_forward(me, tok);
+    }, nullptr));
     return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(rt, tok), store_ack_ok(await_node_store(tok))};
   }
 }
@@ -1850,7 +1807,13 @@ struct RaftRouterSt;
     return std::pair<RaftNodeRt, bool>{rt, true};
   } else {
     const auto tok = al_fx_add(rt.store_seq, int64_t{1});
-    (void)(al_spawn(proxy_append, al_list(store, rt.st.id, entries_to_wal(es, {}), al_self(), tok)));
+    const auto nid = rt.st.id;
+    const auto ws = entries_to_wal(es, {});
+    const auto me = al_self();
+    (void)(al_spawn([=]() -> AlVal {
+      (void)(al_send(store, rs::storeappend(nid, ws, al_self())));
+      return store_await_forward(me, tok);
+    }, nullptr));
     return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(rt, tok), store_ack_ok(await_node_store(tok))};
   }
 }
@@ -1864,7 +1827,12 @@ struct RaftRouterSt;
     return std::pair<RaftNodeRt, bool>{rt, true};
   } else {
     const auto tok = al_fx_add(rt.store_seq, int64_t{1});
-    (void)(al_spawn(proxy_trunc, al_list(store, rt.st.id, keep_idx, al_self(), tok)));
+    const auto nid = rt.st.id;
+    const auto me = al_self();
+    (void)(al_spawn([=]() -> AlVal {
+      (void)(al_send(store, rs::storetruncate(nid, keep_idx, al_self())));
+      return store_await_forward(me, tok);
+    }, nullptr));
     return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(rt, tok), store_ack_ok(await_node_store(tok))};
   }
 }
@@ -1879,21 +1847,20 @@ struct RaftRouterSt;
   } else {
     const auto st = rt.st;
     const auto tok = al_fx_add(rt.store_seq, int64_t{1});
+    const auto me = al_self();
+    const auto nid = st.id;
+    const auto term = st.term;
+    const auto vf = st.voted_for;
+    const auto vs = rt.voters;
+    const auto sidx = st.snapshot_index;
+    const auto sterm = st.snapshot_term;
+    const auto svs = rt.snap_voters;
+    const auto skv = st.snapshot_kv;
     const auto rem = entries_to_wal(raft_log_entries(st), {});
-    (void)(al_spawn(proxy_snap, al_list(
-      store,
-      st.id,
-      st.term,
-      st.voted_for,
-      rt.voters,
-      st.snapshot_index,
-      st.snapshot_term,
-      rt.snap_voters,
-      st.snapshot_kv,
-      rem,
-      al_self(),
-      tok
-    )));
+    (void)(al_spawn([=]() -> AlVal {
+      (void)(al_send(store, rs::storesavesnap(nid, term, vf, vs, sidx, sterm, svs, skv, rem, al_self())));
+      return store_await_forward(me, tok);
+    }, nullptr));
     return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(rt, tok), store_ack_ok(await_node_store(tok))};
   }
 }
@@ -1907,7 +1874,12 @@ struct RaftRouterSt;
     return rt;
   } else {
     const auto tok = al_fx_add(rt.store_seq, int64_t{1});
-    (void)(al_spawn(proxy_close, al_list(store, rt.st.id, al_self(), tok)));
+    const auto nid = rt.st.id;
+    const auto me = al_self();
+    (void)(al_spawn([=]() -> AlVal {
+      (void)(al_send(store, rs::storeclosenode(nid, al_self())));
+      return store_await_forward(me, tok);
+    }, nullptr));
     (void)(await_node_store(tok));
     return raftnodert_with_store_seq(rt, tok);
   }
@@ -1921,11 +1893,15 @@ struct RaftRouterSt;
   if (al_is_null(store)) {
     return std::pair<RaftNodeRt, bool>{rt, true};
   } else {
-    const auto st0 = rt.st;
-    const auto nid = st0.id;
+    const auto nid = rt.st.id;
     const auto tok = al_fx_add(rt.store_seq, int64_t{1});
     const auto rt0 = raftnodert_with_store_seq(rt, tok);
-    (void)(al_spawn(proxy_init, al_list(store, nid, rt0.snap_voters, al_self(), tok)));
+    const auto svs0 = rt0.snap_voters;
+    const auto me = al_self();
+    (void)(al_spawn([=]() -> AlVal {
+      (void)(al_send(store, rs::storeinitnode(nid, svs0, al_self())));
+      return store_await_forward(me, tok);
+    }, nullptr));
     (void)(await_node_store(tok));
     if (false) {
       const auto entries = wal_to_entries(rs::raftrecovered_entries(rec), {});
@@ -1970,25 +1946,6 @@ struct RaftRouterSt;
   }
 }
 
-/// Count voters in vs whose match-index is at least idx (leader counts itself only if in vs).
-// local
-[[nodiscard]] int64_t count_replicated_voters(std::vector<int64_t> vs, int64_t idx, int64_t leader_id, int64_t leader_last, std::unordered_map<int64_t, int64_t> match_map, int64_t acc) {
-  if (al_list_empty(vs)) {
-    return acc;
-  } else {
-    const auto id = al_head(vs);
-    const auto mi = al_if((id == leader_id), [&]() { return leader_last; }, [&]() { return al_map_get_or(match_map, id, int64_t{0}); });
-    return count_replicated_voters(
-      al_tail(vs),
-      idx,
-      leader_id,
-      leader_last,
-      match_map,
-      al_if((mi >= idx), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
-    );
-  }
-}
-
 /// Scan current-term entries downward from start-idx for the highest majority-replicated index over vs.
 // local
 [[nodiscard]] int64_t find_figure8_commit_voters(RaftNodeState st, std::vector<int64_t> vs, int64_t cur_term, int64_t cur_commit, int64_t idx) {
@@ -1997,7 +1954,7 @@ struct RaftRouterSt;
   } else if (!(raft_term_at(st, idx) == cur_term)) {
     return cur_commit;
   } else if (raft_majority(
-    count_replicated_voters(vs, idx, st.id, st.last_index, st.match_index, int64_t{0}),
+    rw::count_replicated_voters(vs, idx, st.id, st.last_index, st.match_index, int64_t{0}),
     al_len(vs)
   )) {
     return idx;
@@ -2022,25 +1979,10 @@ struct RaftRouterSt;
   }
 }
 
-/// Initialize leader next-index and match-index maps for every voter in vs.
-// local
-[[nodiscard]] std::pair<std::unordered_map<int64_t, int64_t>, std::unordered_map<int64_t, int64_t>> init_leader_maps_voters(std::vector<int64_t> vs, int64_t next_val, std::unordered_map<int64_t, int64_t> ni, std::unordered_map<int64_t, int64_t> mi) {
-  if (al_list_empty(vs)) {
-    return std::pair<std::unordered_map<int64_t, int64_t>, std::unordered_map<int64_t, int64_t>>{ni, mi};
-  } else {
-    return init_leader_maps_voters(
-      al_tail(vs),
-      next_val,
-      al_put(ni, al_head(vs), next_val),
-      al_put(mi, al_head(vs), int64_t{0})
-    );
-  }
-}
-
 /// Promote candidate to leader over dynamic voter set vs and append current-term no-op.
 // local
 [[nodiscard]] RaftNodeState become_leader_voters(RaftNodeState st, std::vector<int64_t> vs) {
-  const auto maps = init_leader_maps_voters(vs, al_fx_add(st.last_index, int64_t{1}), {}, {});
+  const auto maps = rw::init_leader_maps_voters(vs, al_fx_add(st.last_index, int64_t{1}), AlMap{}, AlMap{});
   const auto st1 = raftnodestate_with_match_index(
     raftnodestate_with_next_index(
       raftnodestate_with_role(st, al_sym("leader")),
@@ -2051,7 +1993,7 @@ struct RaftRouterSt;
   return raft_client_append(st1, std::make_tuple(al_sym("noop"), "", "", ""));
 }
 
-/// AppendEntriesReply core using dynamic voter set vs.
+/// AppendEntriesReply core using dynamic voter set vs (single state allocation on the common success path).
 // local
 [[nodiscard]] RaftNodeState append_reply_voters(RaftNodeState st, int64_t peer, int64_t reply_term, bool success, int64_t match_idx, std::vector<int64_t> vs) {
   if (reply_term >= int64_t{1152921504606846974LL}) {
@@ -2061,21 +2003,56 @@ struct RaftRouterSt;
   } else if ((!(al_eq(st.role, al_sym("leader")))) || (reply_term < st.term)) {
     return st;
   } else if (success) {
-    const auto old_match = al_map_get_or(st.match_index, peer, int64_t{0});
+    const auto mi_map = st.match_index;
+    const auto old_match = al_map_get_or(mi_map, peer, int64_t{0});
     const auto new_match = al_if((match_idx > old_match), [&]() { return match_idx; }, [&]() { return old_match; });
-    const auto capped = al_if((new_match > st.last_index), [&]() { return st.last_index; }, [&]() { return new_match; });
-    const auto st1 = raftnodestate_with_match_index(
-      raftnodestate_with_next_index(
-        st,
-        al_put(st.next_index, peer, al_fx_add(capped, int64_t{1}))
-      ),
-      al_put(st.match_index, peer, capped)
+    const auto last = st.last_index;
+    const auto capped = al_if((new_match > last), [&]() { return last; }, [&]() { return new_match; });
+    const auto ni1 = al_put(st.next_index, peer, al_fx_add(capped, int64_t{1}));
+    const auto mi1 = al_put(mi_map, peer, capped);
+    const auto cur_c = st.commit_index;
+    const auto new_c = [&]() -> AlVal {
+      if ((capped > old_match) && (capped > cur_c)) {
+        const auto cur_t = st.term;
+        const auto id = st.id;
+        const auto nv = al_len(vs);
+        if ((nv == int64_t{3}) &&
+          (!(peer == id)) &&
+          (raft_term_at(st, capped) == cur_t) &&
+          al_truthy(rs::voters_has(vs, id)) &&
+          al_truthy(rs::voters_has(vs, peer))) {
+          return capped;
+        } else {
+          return find_figure8_commit_voters(
+            raftnodestate_with_match_index(st, mi1),
+            vs,
+            cur_t,
+            cur_c,
+            capped
+          );
+        }
+      } else {
+        return cur_c;
+      }
+    }();
+    return make_raftnodestate(
+      st.id,
+      st.term,
+      st.role,
+      st.voted_for,
+      st.log,
+      last,
+      st.last_term,
+      new_c,
+      st.last_applied,
+      st.snapshot_index,
+      st.snapshot_term,
+      st.snapshot_kv,
+      st.kv,
+      ni1,
+      mi1,
+      st.alive
     );
-    if ((capped > old_match) && (capped > st1.commit_index)) {
-      return advance_commit_voters(st1, vs, capped);
-    } else {
-      return st1;
-    }
   } else {
     const auto old_next = al_map_get_or(st.next_index, peer, al_fx_add(st.last_index, int64_t{1}));
     const auto floor = al_fx_add(al_map_get_or(st.match_index, peer, int64_t{0}), int64_t{1});
@@ -2123,20 +2100,6 @@ struct RaftRouterSt;
     } else {
       return st1;
     }
-  }
-}
-
-/// Count votes granted by members of vs.
-// local
-[[nodiscard]] int64_t count_votes_voters(std::vector<int64_t> vs, std::unordered_map<int64_t, bool> votes, int64_t acc) {
-  if (al_list_empty(vs)) {
-    return acc;
-  } else {
-    return count_votes_voters(
-      al_tail(vs),
-      votes,
-      al_if(al_truthy(al_map_get_or(votes, al_head(vs), nullptr)), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
-    );
   }
 }
 
@@ -2277,7 +2240,7 @@ struct RaftRouterSt;
   const auto st = rt.st;
   const auto vs = rt.voters;
   if (al_eq(st.role, al_sym("candidate")) &&
-    raft_majority(count_votes_voters(vs, rt.votes, int64_t{0}), al_len(vs))) {
+    raft_majority(rw::count_votes_voters(vs, rt.votes, int64_t{0}), al_len(vs))) {
     const auto st1 = become_leader_voters(st, vs);
     const auto noop_entries = al_if((st1.last_index > st.last_index), [&]() { return al_list(al_get(st1.log, st1.last_index)); }, [&]() { return nullptr; });
     const auto rt1 = set_st(
@@ -2341,7 +2304,7 @@ struct RaftRouterSt;
     return rt1;
   } else {
     const auto vs = rt1.voters;
-    const auto cnt = count_acked_voters(vs, rt1.st.id, rt1.acked, round, int64_t{0});
+    const auto cnt = rw::count_acked_voters(vs, rt1.st.id, rt1.acked, round, int64_t{0});
     if (raft_majority(cnt, al_len(vs))) {
       return raftnodert_with_leader_idle(rt1, int64_t{0});
     } else {
@@ -2696,7 +2659,7 @@ struct RaftRouterSt;
         return st0;
       }
     }();
-    const auto vs1 = apply_cfg_cmd(vs, cmd);
+    const auto vs1 = rw::apply_cfg_cmd(vs, cmd);
     const auto entry = al_get(st1.log, idx);
     const auto pw = make_raftpendwrite(st1.term, reply_to, ref);
     const auto rt1 = set_st(
@@ -2722,6 +2685,201 @@ struct RaftRouterSt;
   }
 }
 
+/// Replicate a freshly appended single 'put entry to caught-up voters using FastPutAppend (fallback to RpcAppendReq).
+// local
+// effects: !actors
+[[nodiscard]] bool broadcast_put_fast(RaftNodeRt rt, std::vector<int64_t> peers, int64_t last, int64_t prev, int64_t prev_term, RaftLogEntry entry, std::string key, std::string val) {
+  if (al_list_empty(peers)) {
+    return true;
+  } else {
+    const auto peer = al_head(peers);
+    const auto st = rt.st;
+    const auto id = st.id;
+    if (peer == id) {
+      return broadcast_put_fast(rt, al_tail(peers), last, prev, prev_term, entry, key, val);
+    } else {
+      const auto raw_ni = al_map_get_or(st.next_index, peer, al_fx_add(last, int64_t{1}));
+      const auto ni = al_if((raw_ni > al_fx_add(last, int64_t{1})), [&]() { return al_fx_add(last, int64_t{1}); }, [&]() { return raw_ni; });
+      if (ni == last) {
+        const auto fpa = rw::pack_put_append(
+          id,
+          peer,
+          st.term,
+          prev,
+          prev_term,
+          st.commit_index,
+          rt.round,
+          key,
+          val
+        );
+        if (al_is_null(fpa)) {
+          (void)(rt_send(
+            rt,
+            peer,
+            RpcAppendReq{st.term, prev, prev_term, std::vector<RaftLogEntry>{entry}, st.commit_index, rt.round}
+          ));
+        } else {
+          (void)(al_send(rt.router, fpa));
+          (void)(true);
+        }
+      } else {
+        (void)(true);
+      }
+      return broadcast_put_fast(rt, al_tail(peers), last, prev, prev_term, entry, key, val);
+    }
+  }
+}
+
+/// Update follower log, tail, commit, last-applied, and kv in one state allocation.
+// local
+[[nodiscard]] RaftNodeState st_follower_append(RaftNodeState st, std::unordered_map<int64_t, RaftLogEntry> log, int64_t idx, int64_t term, int64_t ci, int64_t la, std::unordered_map<std::string, std::string> kv) {
+  return make_raftnodestate(
+    st.id,
+    term,
+    al_sym("follower"),
+    st.voted_for,
+    log,
+    idx,
+    term,
+    ci,
+    la,
+    st.snapshot_index,
+    st.snapshot_term,
+    st.snapshot_kv,
+    kv,
+    st.next_index,
+    st.match_index,
+    st.alive
+  );
+}
+
+/// Handle one flat single-entry 'put AppendEntries on a follower, fusing append + single apply on the common path.
+// local
+// effects: !actors
+[[nodiscard]] RaftNodeRt node_handle_put_append(RaftNodeRt rt, rw::Fastputappend fpa) {
+  const auto a = rw::fastputappend_a(fpa);
+  const auto b = rw::fastputappend_b(fpa);
+  const auto c = rw::fastputappend_c(fpa);
+  const auto from = rw::fpa_from(a);
+  const auto term = rw::fpa_term(a);
+  const auto prev = rw::fpa_prev(b);
+  const auto round = rw::fpa_round(b);
+  const auto lc = rw::fpa_commit(c);
+  const auto prev_term = rw::fpa_prev_term(c);
+  const auto key = rw::fastputappend_key(fpa);
+  const auto val = rw::fastputappend_val(fpa);
+  const auto idx = al_fx_add(prev, int64_t{1});
+  const auto st = rt.st;
+  const auto entry = make_raftlogentry(term, idx, std::vector<AlVal>{al_sym("put"), key, val, ""});
+  if (al_is_null(rt.store) &&
+    al_eq(st.role, al_sym("follower")) &&
+    (term == st.term) &&
+    (prev == st.last_index) &&
+    (prev_term == st.last_term) &&
+    (prev >= st.snapshot_index) &&
+    (idx < int64_t{1152921504606846974LL})) {
+    const auto log1 = al_put(st.log, idx, entry);
+    const auto old_c = st.commit_index;
+    const auto cand = al_if((lc < idx), [&]() { return lc; }, [&]() { return idx; });
+    const auto new_c = al_if((cand > old_c), [&]() { return cand; }, [&]() { return old_c; });
+    const auto la = st.last_applied;
+    const auto st1 = [&]() -> AlVal {
+      if (new_c <= la) {
+        return st_follower_append(st, log1, idx, term, new_c, la, st.kv);
+      } else if (new_c == al_fx_add(la, int64_t{1})) {
+        const auto pe = al_get(log1, new_c);
+        const auto kv1 = al_if(al_is_null(pe), [&]() { return st.kv; }, [&]() { return al_head(rw::apply_command_res(st.kv, pe.cmd)); });
+        return st_follower_append(st, log1, idx, term, new_c, new_c, kv1);
+      } else {
+        return raft_apply_committed(st_follower_append(st, log1, idx, term, new_c, la, st.kv));
+      }
+    }();
+    const auto rt1 = raftnodert_with_st(rt, st1);
+    (void)(send_append_reply(rt1, from, true, idx, round));
+    return reset_leader_contact(rt1, from);
+  } else {
+    return node_handle_rpc(
+      rt,
+      from,
+      RpcAppendReq{term, prev, prev_term, std::vector<RaftLogEntry>{entry}, lc, round}
+    );
+  }
+}
+
+/// Attach a leader pending write to the fast single slot when empty, else spill into the pend-w map.
+// local
+[[nodiscard]] RaftNodeRt record_pend_write(RaftNodeRt rt, RaftNodeState st1, int64_t idx, RaftPendWrite pw) {
+  if ((rt.pend_idx == int64_t{0}) && (al_len(rt.pend_w) == int64_t{0})) {
+    return make_raftnodert(
+      st1,
+      rt.n,
+      rt.router,
+      rt.votes,
+      rt.leader_hint,
+      rt.round,
+      rt.acked,
+      rt.pend_w,
+      idx,
+      pw,
+      rt.pend_r,
+      rt.down,
+      rt.idle,
+      rt.leader_idle,
+      rt.ticker,
+      rt.voters,
+      rt.snap_voters,
+      rt.config_index,
+      rt.store,
+      rt.store_seq
+    );
+  } else {
+    return raftnodert_with_pend_w(raftnodert_with_st(rt, st1), al_put(rt.pend_w, idx, pw));
+  }
+}
+
+/// Handle a flat client 'put on the leader without ClientWrite / RaftCommand wrapper overhead.
+// local
+// effects: !actors
+[[nodiscard]] RaftNodeRt node_handle_put(RaftNodeRt rt, FastPut fp) {
+  const auto st = rt.st;
+  const auto reply_to = fp.reply_to;
+  const auto ref_2 = fp.ref;
+  if (!(al_eq(st.role, al_sym("leader")))) {
+    (void)(al_send(reply_to, RaftReply{ref_2, ResNotLeader{rt.leader_hint}}));
+    return rt;
+  } else if (!raft_read_ready(st)) {
+    (void)(al_send(reply_to, RaftReply{ref_2, ResNotReady{}}));
+    return rt;
+  } else if (st.last_index >= int64_t{1152921504606846973LL}) {
+    (void)(al_send(reply_to, RaftReply{ref_2, ResBool{false}}));
+    return rt;
+  } else {
+    const auto prev = st.last_index;
+    const auto prev_term = st.last_term;
+    const auto idx = al_fx_add(prev, int64_t{1});
+    const auto term = st.term;
+    const auto key = fp.key;
+    const auto val = fp.val;
+    const auto entry = make_raftlogentry(term, idx, std::vector<AlVal>{al_sym("put"), key, val, ""});
+    const auto st1 = st_leader_append(st, entry);
+    const auto rt0 = record_pend_write(rt, st1, idx, make_raftpendwrite(term, reply_to, ref_2));
+    if (al_is_null(rt.store)) {
+      (void)(broadcast_put_fast(rt0, rt0.voters, idx, prev, prev_term, entry, key, val));
+      return rt0;
+    } else {
+      const auto pr = persist_append(rt0, std::vector<RaftLogEntry>{entry});
+      if (!al_truthy(al_tail(pr))) {
+        (void)(al_send(reply_to, RaftReply{ref_2, ResBool{false}}));
+        return raftnodert_with_store_seq(rt, al_head(pr).store_seq);
+      } else {
+        const auto rt1 = al_head(pr);
+        (void)(broadcast_put_fast(rt1, rt1.voters, idx, prev, prev_term, entry, key, val));
+        return rt1;
+      }
+    }
+  }
+}
+
 /// Accept a client write, membership change, or ReadIndex read on the leader, or redirect.
 // local
 // effects: !actors
@@ -2740,17 +2898,15 @@ struct RaftRouterSt;
       } else if (st.last_index >= int64_t{1152921504606846973LL}) {
         (void)(al_send(reply_to, RaftReply{ref, ResBool{false}}));
         return rt;
-      } else if (config_cmd_p(cmd)) {
+      } else if (al_truthy(rw::config_cmd_p(cmd))) {
         return handle_config_write(rt, reply_to, ref, cmd);
       } else {
-        const auto st1 = raft_client_append(st, cmd);
-        const auto idx = st1.last_index;
-        const auto entry = al_get(st1.log, idx);
-        const auto pw = make_raftpendwrite(st1.term, reply_to, ref);
-        const auto pr = persist_append(
-          raftnodert_with_pend_w(raftnodert_with_st(rt, st1), al_put(rt.pend_w, idx, pw)),
-          std::vector<RaftLogEntry>{entry}
-        );
+        const auto idx = al_fx_add(st.last_index, int64_t{1});
+        const auto term = st.term;
+        const auto entry = make_raftlogentry(term, idx, cmd);
+        const auto st1 = st_leader_append(st, entry);
+        const auto rt0 = record_pend_write(rt, st1, idx, make_raftpendwrite(term, reply_to, ref));
+        const auto pr = al_if(al_is_null(rt.store), [&]() { return al_cons(rt0, true); }, [&]() { return persist_append(rt0, std::vector<RaftLogEntry>{entry}); });
         if (!al_truthy(al_tail(pr))) {
           (void)(al_send(reply_to, RaftReply{ref, ResBool{false}}));
           return raftnodert_with_store_seq(rt, al_head(pr).store_seq);
@@ -2763,16 +2919,22 @@ struct RaftRouterSt;
     }
     if (const auto* xar_v = std::get_if<ClientRead>(&xar_m)) {
       const auto key = xar_v->key;
-      const auto round = al_fx_add(rt.round, int64_t{1});
-      const auto pr = make_raftpendread(round, reply_to, ref, key);
+      const auto pr = make_raftpendread(al_fx_add(rt.round, int64_t{1}), reply_to, ref, key);
       return leader_round(raftnodert_with_pend_r(rt, al_cons(pr, rt.pend_r)));
     }
     return {};
   }
 }
 
-/// Reply to pending writes whose indices were just applied, confirming only entries whose
-/// committed term matches the term in which the client's command was appended.
+/// Answer one pending write if its committed term matches the term in which it was appended.
+// local
+// effects: !actors
+[[nodiscard]] bool reply_pend_write(RaftPendWrite pw, bool ok, int64_t entry_term) {
+  (void)(al_send(pw.reply_to, al_if((ok && (entry_term == pw.term)), [&]() { return al_cons(al_sym("raft-write-ok"), pw.ref); }, [&]() { return RaftReply{pw.ref, ResBool{false}}; })));
+  return true;
+}
+
+/// Reply to pending writes whose indices were just applied, handling both the fast single slot and pend-w map.
 // local
 // effects: !actors
 [[nodiscard]] RaftNodeRt answer_writes(RaftNodeRt rt, std::vector<std::pair<int64_t, bool>> results) {
@@ -2781,13 +2943,23 @@ struct RaftRouterSt;
   } else {
     const auto idx = al_head(al_head(results));
     const auto ok = al_tail(al_head(results));
-    const auto pend = rt.pend_w;
-    const auto pw = al_get(pend, idx);
-    if (al_is_null(pw)) {
-      return answer_writes(rt, al_tail(results));
+    const auto pidx = rt.pend_idx;
+    const auto pone = rt.pend_one;
+    if ((idx == pidx) && (!al_is_null(pone))) {
+      (void)(reply_pend_write(pone, al_truthy(ok), raft_term_at(rt.st, idx)));
+      return answer_writes(
+        raftnodert_with_pend_one(raftnodert_with_pend_idx(rt, int64_t{0}), nullptr),
+        al_tail(results)
+      );
     } else {
-      (void)(al_send(pw.reply_to, al_if((al_truthy(ok) && (raft_term_at(rt.st, idx) == pw.term)), [&]() { return al_cons(al_sym("raft-write-ok"), pw.ref); }, [&]() { return RaftReply{pw.ref, ResBool{false}}; })));
-      return answer_writes(raftnodert_with_pend_w(rt, al_del(pend, idx)), al_tail(results));
+      const auto pend = rt.pend_w;
+      const auto pw = al_get(pend, idx);
+      if (al_is_null(pw)) {
+        return answer_writes(rt, al_tail(results));
+      } else {
+        (void)(reply_pend_write(pw, al_truthy(ok), raft_term_at(rt.st, idx)));
+        return answer_writes(raftnodert_with_pend_w(rt, al_del(pend, idx)), al_tail(results));
+      }
     }
   }
 }
@@ -2818,23 +2990,6 @@ struct RaftRouterSt;
   }
 }
 
-/// Count voters in vs (self included if in vs) that acknowledged a heartbeat round >= round.
-// local
-[[nodiscard]] int64_t count_acked_voters(std::vector<int64_t> vs, int64_t self_id, std::unordered_map<int64_t, int64_t> acked, int64_t round, int64_t acc) {
-  if (al_list_empty(vs)) {
-    return acc;
-  } else {
-    const auto id = al_head(vs);
-    return count_acked_voters(
-      al_tail(vs),
-      self_id,
-      acked,
-      round,
-      al_if(((id == self_id) || (al_map_get_or(acked, id, int64_t{0}) >= round)), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
-    );
-  }
-}
-
 /// Serve every pending read whose heartbeat round reached a quorum once the ReadIndex gate holds.
 // local
 // effects: !actors
@@ -2846,7 +3001,7 @@ struct RaftRouterSt;
     const auto st = rt.st;
     const auto vs = rt.voters;
     const auto ready = (raft_read_ready(st) &&
-      raft_majority(count_acked_voters(vs, st.id, rt.acked, pr.round, int64_t{0}), al_len(vs)));
+      raft_majority(rw::count_acked_voters(vs, st.id, rt.acked, pr.round, int64_t{0}), rt.n));
     if (al_truthy(ready)) {
       const auto kv = st.kv;
       const auto key = pr.key;
@@ -2891,6 +3046,56 @@ struct RaftRouterSt;
   }
 }
 
+/// Apply committed entries and answer pending writes, fast-pathing a single committed entry matching pend-one.
+// local
+// effects: !actors
+[[nodiscard]] RaftNodeRt apply_and_answer(RaftNodeRt rt, RaftNodeState st) {
+  const auto ci = st.commit_index;
+  const auto la = st.last_applied;
+  const auto pidx = rt.pend_idx;
+  const auto pone = rt.pend_one;
+  if ((ci == al_fx_add(la, int64_t{1})) && (pidx == ci) && (!al_is_null(pone))) {
+    const auto e = al_get(st.log, ci);
+    if (al_is_null(e)) {
+      return raftnodert_with_st(rt, st);
+    } else {
+      const auto res = rw::apply_command_res(st.kv, e.cmd);
+      const auto st1 = st_with_applied(st, ci, al_head(res));
+      (void)(reply_pend_write(pone, al_truthy(al_tail(res)), e.term));
+      return make_raftnodert(
+        st1,
+        rt.n,
+        rt.router,
+        rt.votes,
+        rt.leader_hint,
+        rt.round,
+        rt.acked,
+        rt.pend_w,
+        int64_t{0},
+        nullptr,
+        rt.pend_r,
+        rt.down,
+        rt.idle,
+        rt.leader_idle,
+        rt.ticker,
+        rt.voters,
+        rt.snap_voters,
+        rt.config_index,
+        rt.store,
+        rt.store_seq
+      );
+    }
+  } else {
+    const auto need_res = ((!al_is_null(pone)) || (al_len(rt.pend_w) > int64_t{0}));
+    const auto ap = apply_collect(st, al_truthy(need_res), {});
+    if (al_truthy(need_res)) {
+      return answer_writes(raftnodert_with_st(rt, al_head(ap)), al_tail(ap));
+    } else {
+      return raftnodert_with_st(rt, al_head(ap));
+    }
+  }
+}
+
 /// After each event: commit (for 1-voter clusters), apply commits, step down on self-removal,
 /// answer/fail pending calls, auto-compact, and announce term/role changes.
 // local
@@ -2898,11 +3103,10 @@ struct RaftRouterSt;
 [[nodiscard]] RaftNodeRt node_progress(RaftNodeState old, RaftNodeRt rt) {
   const auto st0 = rt.st;
   const auto vs = rt.voters;
-  const auto st = al_if(((al_len(vs) == int64_t{1}) && al_truthy(rs::voters_has(vs, st0.id))), [&]() { return advance_commit_voters(st0, vs, st0.last_index); }, [&]() { return st0; });
+  const auto st = al_if(((rt.n == int64_t{1}) && al_truthy(rs::voters_has(vs, st0.id))), [&]() { return advance_commit_voters(st0, vs, st0.last_index); }, [&]() { return st0; });
   const auto rt1 = [&]() -> AlVal {
     if (st.commit_index > st.last_applied) {
-      const auto ap = apply_collect(st, (al_len(rt.pend_w) > int64_t{0}), {});
-      return answer_writes(raftnodert_with_st(rt, al_head(ap)), al_tail(ap));
+      return apply_and_answer(rt, st);
     } else if (al_eq(st, st0)) {
       return rt;
     } else {
@@ -2910,7 +3114,8 @@ struct RaftRouterSt;
     }
   }();
   const auto st1 = rt1.st;
-  const auto self_removed = (al_eq(st1.role, al_sym("leader")) &&
+  const auto self_removed = ((rt1.config_index > int64_t{0}) &&
+    al_eq(st1.role, al_sym("leader")) &&
     (!(al_truthy(rs::voters_has(rt1.voters, st1.id)))) &&
     (st1.commit_index >= rt1.config_index));
   const auto rt1b = al_if(al_truthy(self_removed), [&]() { return raftnodert_with_st(rt1, raftnodestate_with_role(st1, al_sym("follower"))); }, [&]() { return rt1; });
@@ -2922,12 +3127,26 @@ struct RaftRouterSt;
       } else {
         return answer_reads(rt1b, rt1b.pend_r, {});
       }
-    } else if ((al_len(rt1b.pend_w) == int64_t{0}) && al_is_null(rt1b.pend_r)) {
+    } else if (al_is_null(rt1b.pend_one) &&
+      (al_len(rt1b.pend_w) == int64_t{0}) &&
+      al_is_null(rt1b.pend_r)) {
       return rt1b;
     } else {
+      {
+        const auto po = rt1b.pend_one;
+        if (!al_is_null(po)) {
+          (void)(al_send(po.reply_to, RaftReply{po.ref, ResBool{false}}));
+        }
+      }
       (void)(fail_writes(al_map_keys(rt1b.pend_w), rt1b.pend_w));
       (void)(fail_reads(rt1b.pend_r));
-      return raftnodert_with_pend_r(raftnodert_with_pend_w(rt1b, AlMap{}), nullptr);
+      return set_st(
+        rt1b,
+        raftnodert_with_pend_idx(int64_t{0}),
+        raftnodert_with_pend_one(nullptr),
+        raftnodert_with_pend_w(AlMap{}),
+        raftnodert_with_pend_r(nullptr)
+      );
     }
   }();
   const auto st2 = rt2.st;
@@ -2947,15 +3166,15 @@ struct RaftRouterSt;
   const auto st = rt.st;
   const auto st1 = raftnodestate_with_alive(raftnodestate_with_role(st, al_sym("follower")), nullptr);
   const auto rt1 = persist_close(
-    raftnodert_with_down(
-      raftnodert_with_pend_r(
-        raftnodert_with_pend_w(
-          raftnodert_with_votes(raftnodert_with_st(rt, st1), AlMap{}),
-          AlMap{}
-        ),
-        nullptr
-      ),
-      true
+    set_st(
+      rt,
+      raftnodert_with_st(st1),
+      raftnodert_with_votes(AlMap{}),
+      raftnodert_with_pend_idx(int64_t{0}),
+      raftnodert_with_pend_one(nullptr),
+      raftnodert_with_pend_w(AlMap{}),
+      raftnodert_with_pend_r(nullptr),
+      raftnodert_with_down(true)
     )
   );
   (void)(announce(rt1));
@@ -3113,25 +3332,6 @@ struct RaftRouterSt;
     (void)(al_send(reply_to, RaftReply{ref_2, ResBool{false}}));
     return node_down_loop(rt);
   }
-  if (const auto* xar_v = al_get_if<NodeRpc>(xar_msg)) {
-    (void)xar_v;
-    return node_down_loop(rt);
-  }
-  if (al_is_pair(xar_msg) && true && true) {
-    return node_down_loop(rt);
-  }
-  if (const auto* xar_v = al_get_if<NodeClient>(xar_msg)) {
-    (void)xar_v;
-    return node_down_loop(rt);
-  }
-  if (const auto* xar_v = al_get_if<NodeStoreDone>(xar_msg)) {
-    (void)xar_v;
-    return node_down_loop(rt);
-  }
-  if (const auto* xar_v = al_get_if<NodeTick>(xar_msg)) {
-    (void)xar_v;
-    return node_down_loop(rt);
-  }
   if (const auto* xar_v = al_get_if<NodeCrash>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref_2 = xar_v->ref;
@@ -3142,7 +3342,7 @@ struct RaftRouterSt;
     (void)xar_v;
     return stop_ticker(rt);
   }
-  return {};
+  return node_down_loop(rt);
 }
 
 /// Autonomous replica actor loop handling RPCs, client calls, timers, and fault injection.
@@ -3151,11 +3351,6 @@ struct RaftRouterSt;
 [[nodiscard]] AlSym node_loop(RaftNodeRt rt) {
   const auto old = rt.st;
   const auto xar_msg = al_recv(); // recv-match
-  if (const auto* xar_v = al_get_if<NodeRpc>(xar_msg)) {
-    const auto from = xar_v->from;
-    const auto rpc = xar_v->rpc;
-    return node_loop(node_progress(old, node_handle_rpc(rt, from, rpc)));
-  }
   if (al_is_pair(xar_msg) && true && true) {
     const auto a = al_head(xar_msg);
     const auto b = al_tail(xar_msg);
@@ -3176,6 +3371,26 @@ struct RaftRouterSt;
     } else {
       return node_loop(rt);
     }
+  }
+  if (false) {
+    if (rw::fpa_to(a) == old.id) {
+      return node_loop(node_progress(old, node_handle_put_append(rt, rw::make_fastputappend(a, b, c, k, v))));
+    } else {
+      return node_loop(rt);
+    }
+  }
+  if (const auto* xar_v = al_get_if<FastPut>(xar_msg)) {
+    const auto r = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto tgt = xar_v->target;
+    const auto k = xar_v->key;
+    const auto v = xar_v->val;
+    return node_loop(node_progress(old, node_handle_put(rt, make_fastput(r, ref_2, tgt, k, v))));
+  }
+  if (const auto* xar_v = al_get_if<NodeRpc>(xar_msg)) {
+    const auto from = xar_v->from;
+    const auto rpc = xar_v->rpc;
+    return node_loop(node_progress(old, node_handle_rpc(rt, from, rpc)));
   }
   if (const auto* xar_v = al_get_if<NodeClient>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3259,6 +3474,8 @@ struct RaftRouterSt;
       int64_t{0},
       AlMap{},
       AlMap{},
+      int64_t{0},
+      nullptr,
       nullptr,
       nullptr,
       int64_t{0},
@@ -3272,7 +3489,10 @@ struct RaftRouterSt;
     );
     return al_spawn(node_start, al_list(rt));
   }();
-  al_assert((al_truthy(raftnodecontrol) || al_truthy(rw::packedappend)), "ensures");
+  al_assert((al_truthy(raftnodecontrol) ||
+  al_truthy(rw::packedappend) ||
+  al_truthy(rw::fastputappend) ||
+  al_truthy(fastput)), "ensures");
   return result_2;
 }
 
@@ -3353,12 +3573,36 @@ struct RaftRouterSt;
   }
 }
 
-/// Recompute and cache the discovered majority-backed leader id after topology/role/voter changes.
+/// Build a dense pid vector for node ids 0..k-1 (capped at 64) for O(1) router dispatch.
+// local
+[[nodiscard]] std::vector<std::optional<AlPid<RaftNodeMsg>>> build_node_vec(std::unordered_map<int64_t, AlPid<RaftNodeMsg>> nodes, int64_t i, int64_t k, std::vector<std::optional<AlPid<RaftNodeMsg>>> acc) {
+  if (i >= k) {
+    return al_vec_from_list(al_reverse(acc));
+  } else {
+    return build_node_vec(
+      nodes,
+      al_fx_add(i, int64_t{1}),
+      k,
+      al_cons(al_map_get_or(nodes, i, nullptr), acc)
+    );
+  }
+}
+
+/// Recompute cached leader id and pid plus zero-chaos fast-path flag after topology/role/voter/chaos changes.
 // local
 [[nodiscard]] RaftRouterSt router_refresh_leader(RaftRouterSt rs) {
-  return raftrouterst_with_cached_leader(
+  const auto lid = router_best_leader_voters(rs, rs.voters, int64_t{-1}, int64_t{-1});
+  const auto lpid = al_if((lid >= int64_t{0}), [&]() { return al_map_get_or(rs.nodes, lid, nullptr); }, [&]() { return nullptr; });
+  const auto nc = ((rs.drop_every == int64_t{0}) &&
+    (rs.dup_every == int64_t{0}) &&
+    (rs.reorder_every == int64_t{0}) &&
+    al_is_null(rs.held) &&
+    (al_len(rs.groups) == int64_t{0}));
+  return set_st(
     rs,
-    router_best_leader_voters(rs, rs.voters, int64_t{-1}, int64_t{-1})
+    raftrouterst_with_cached_leader(lid),
+    raftrouterst_with_leader_pid(lpid),
+    raftrouterst_with_no_chaos(nc)
   );
 }
 
@@ -3373,6 +3617,11 @@ struct RaftRouterSt;
       const auto packed = xar_v->packed;
       xar_mdone = true;
       (void)(al_send(p, packed));
+    }
+    if (const auto* xar_v = std::get_if<TransportPut>(&xar_m); !xar_mdone && xar_v != nullptr) {
+      const auto fpa = xar_v->put;
+      xar_mdone = true;
+      (void)(al_send(p, fpa));
     }
     if (const auto* xar_v = std::get_if<TransportRpc>(&xar_m); !xar_mdone && xar_v != nullptr) {
       const auto full = xar_v->rpc;
@@ -3506,9 +3755,25 @@ struct RaftRouterSt;
     return rs;
   } else {
     const auto p = spawn_one_node(id, rs.init_voters, al_self(), rs.store);
+    const auto ns = al_put(rs.nodes, id, p);
+    const auto nv = rs.node_vec;
+    const auto nv1 = [&]() -> AlVal {
+      if (id < int64_t{64}) {
+        return build_node_vec(
+          ns,
+          int64_t{0},
+          al_if((al_fx_add(id, int64_t{1}) > al_len(nv)), [&]() { return al_fx_add(id, int64_t{1}); }, [&]() { return al_len(nv); }),
+          {}
+        );
+      } else {
+        return nv;
+      }
+    }();
     return set_st(
       rs,
-      raftrouterst_with_nodes(al_put(rs.nodes, id, p)),
+      raftrouterst_with_nodes(ns),
+      raftrouterst_with_node_vec(nv1),
+      raftrouterst_with_alive_mask(rw::alive_mask_set(rs.alive_mask, id, true)),
       raftrouterst_with_alive(al_put(rs.alive, id, true))
     );
   }
@@ -3536,24 +3801,98 @@ struct RaftRouterSt;
   }
 }
 
-/// Transport router loop: blocks without timers, forwarding peer RPCs and serving controls.
+/// O(1) dense zero-chaos destination lookup; nil falls back to router-forward.
+// local
+[[nodiscard]] std::optional<AlPid<RaftNodeMsg>> router_fast_dest(RaftRouterSt rs, int64_t from, int64_t to) {
+  if (al_truthy(rs.no_chaos) &&
+    al_truthy(rw::alive_bit_p(rs.alive_mask, from)) &&
+    al_truthy(rw::alive_bit_p(rs.alive_mask, to))) {
+    const auto nv = rs.node_vec;
+    if ((from < al_len(nv)) && (to < al_len(nv)) && (!(al_is_null(al_at(nv, from))))) {
+      return al_at(nv, to);
+    } else {
+      return std::nullopt;
+    }
+  } else {
+    return std::nullopt;
+  }
+}
+
+/// Transport router loop: zero-allocation fast paths for FastPut, FastPutAppend and PackedAppend.
 // local
 // effects: !actors
-[[nodiscard]] AlSym router_loop(RaftRouterSt rs) {
+[[nodiscard]] AlSym router_loop(RaftRouterSt rs, int64_t fwd) {
   const auto xar_msg = al_recv(); // recv-match
-  if (const auto* xar_v = al_get_if<RouterRpc>(xar_msg)) {
-    const auto from = xar_v->from;
-    const auto to = xar_v->to;
-    const auto rpc = xar_v->rpc;
-    return router_loop(router_forward(rs, from, to, TransportRpc{rpc}));
-  }
   if (al_is_pair(xar_msg) && true && true) {
     const auto a = al_head(xar_msg);
     const auto b = al_tail(xar_msg);
     if (al_truthy(fixnump(a)) && al_truthy(fixnump(b))) {
-      return router_loop(router_forward(rs, rw::packed_from(a), rw::packed_to(a), TransportPacked{al_cons(a, b)}));
+      const auto from = rw::packed_from(a);
+      const auto to = rw::packed_to(a);
+      const auto p = router_fast_dest(rs, from, to);
+      if (!al_is_null(p)) {
+        (void)(al_send(p, al_cons(a, b)));
+        return router_loop(rs, al_fx_add(fwd, int64_t{1}));
+      } else {
+        const auto rs1 = router_forward(
+          raftrouterst_with_stat_fwd(rs, fwd),
+          from,
+          to,
+          TransportPacked{al_cons(a, b)}
+        );
+        return router_loop(rs1, rs1.stat_fwd);
+      }
     } else {
-      return router_loop(rs);
+      return router_loop(rs, fwd);
+    }
+  }
+  if (false) {
+    const auto from = rw::fpa_from(a);
+    const auto to = rw::fpa_to(a);
+    const auto p = router_fast_dest(rs, from, to);
+    const auto fpa = rw::make_fastputappend(a, b, c, k, v);
+    if (!al_is_null(p)) {
+      (void)(al_send(p, fpa));
+      return router_loop(rs, al_fx_add(fwd, int64_t{1}));
+    } else {
+      const auto rs1 = router_forward(raftrouterst_with_stat_fwd(rs, fwd), from, to, TransportPut{fpa});
+      return router_loop(rs1, rs1.stat_fwd);
+    }
+  }
+  if (const auto* xar_v = al_get_if<FastPut>(xar_msg)) {
+    const auto reply_to = xar_v->reply_to;
+    const auto ref_2 = xar_v->ref;
+    const auto target = xar_v->target;
+    const auto k = xar_v->key;
+    const auto v = xar_v->val;
+    const auto fp = make_fastput(reply_to, ref_2, target, k, v);
+    const auto lp = rs.leader_pid;
+    if ((target < int64_t{0}) && (!al_is_null(lp))) {
+      (void)(al_send(lp, fp));
+    } else if (target >= int64_t{0}) {
+      if (router_alive_p(rs, target)) {
+        (void)(router_to_node(rs, target, fp, reply_to, ref_2, ResNotLeader{int64_t{-1}}));
+      } else {
+        (void)(al_send(reply_to, RaftReply{ref_2, ResNotLeader{int64_t{-1}}}));
+        (void)(true);
+      }
+    } else {
+      (void)(al_send(reply_to, RaftReply{ref_2, ResNotLeader{int64_t{-1}}}));
+      (void)(true);
+    }
+    return router_loop(rs, fwd);
+  }
+  if (const auto* xar_v = al_get_if<RouterRpc>(xar_msg)) {
+    const auto from = xar_v->from;
+    const auto to = xar_v->to;
+    const auto rpc = xar_v->rpc;
+    const auto p = router_fast_dest(rs, from, to);
+    if (!al_is_null(p)) {
+      (void)(al_send(p, NodeRpc{from, rpc}));
+      return router_loop(rs, al_fx_add(fwd, int64_t{1}));
+    } else {
+      const auto rs1 = router_forward(raftrouterst_with_stat_fwd(rs, fwd), from, to, TransportRpc{rpc});
+      return router_loop(rs1, rs1.stat_fwd);
     }
   }
   if (const auto* xar_v = al_get_if<RouterRole>(xar_msg)) {
@@ -3566,21 +3905,31 @@ struct RaftRouterSt;
           raftrouterst_with_terms(rs, al_put(rs.terms, id, term)),
           al_put(rs.roles, id, role)
         )
-      )
+      ),
+      fwd
     );
   }
   if (const auto* xar_v = al_get_if<RouterVoters>(xar_msg)) {
     const auto vs = xar_v->voters;
-    return router_loop(router_refresh_leader(raftrouterst_with_voters(rs, vs)));
+    return router_loop(router_refresh_leader(raftrouterst_with_voters(rs, vs)), fwd);
   }
   if (const auto* xar_v = al_get_if<RouterAttach>(xar_msg)) {
     const auto nodes = xar_v->nodes;
-    return router_loop(raftrouterst_with_nodes(rs, nodes));
+    const auto k = al_if((rs.n > int64_t{64}), [&]() { return int64_t{64}; }, [&]() { return rs.n; });
+    return router_loop(
+      router_refresh_leader(
+        raftrouterst_with_node_vec(
+          raftrouterst_with_nodes(rs, nodes),
+          build_node_vec(nodes, int64_t{0}, k, {})
+        )
+      ),
+      fwd
+    );
   }
   if (const auto* xar_v = al_get_if<RouterNewRef>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     (void)(al_send(reply_to, RaftRefReply{rs.next_ref}));
-    return router_loop(raftrouterst_with_next_ref(rs, al_fx_add(rs.next_ref, int64_t{1})));
+    return router_loop(raftrouterst_with_next_ref(rs, al_fx_add(rs.next_ref, int64_t{1})), fwd);
   }
   if (const auto* xar_v = al_get_if<RouterClient>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3601,7 +3950,7 @@ struct RaftRouterSt;
       (void)(al_send(reply_to, RaftReply{ref_2, ResNotLeader{int64_t{-1}}}));
       (void)(true);
     }
-    return router_loop(rs);
+    return router_loop(rs, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterInspect>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3615,20 +3964,20 @@ struct RaftRouterSt;
       ref_2,
       ResState{std::nullopt}
     ));
-    return router_loop(rs);
+    return router_loop(rs, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterNodeVoters>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref_2 = xar_v->ref;
     const auto id = xar_v->id;
     (void)(router_to_node(rs, id, NodeVoters{reply_to, ref_2}, reply_to, ref_2, ResVoters{{}}));
-    return router_loop(rs);
+    return router_loop(rs, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterGetVoters>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref_2 = xar_v->ref;
     (void)(al_send(reply_to, RaftReply{ref_2, ResVoters{rs.voters}}));
-    return router_loop(rs);
+    return router_loop(rs, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterSpawnNode>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3636,13 +3985,13 @@ struct RaftRouterSt;
     const auto id = xar_v->id;
     const auto rs1 = router_spawn_node(rs, id);
     (void)(al_send(reply_to, RaftReply{ref_2, ResBool{al_has(rs1.nodes, id)}}));
-    return router_loop(rs1);
+    return router_loop(rs1, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterLeader>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref_2 = xar_v->ref;
     (void)(al_send(reply_to, RaftReply{ref_2, ResLeader{rs.cached_leader}}));
-    return router_loop(rs);
+    return router_loop(rs, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterPartition>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3662,13 +4011,13 @@ struct RaftRouterSt;
       nodes
     );
     (void)(al_send(reply_to, RaftReply{ref_2, ResBool{true}}));
-    return router_loop(router_refresh_leader(raftrouterst_with_groups(rs, g)));
+    return router_loop(router_refresh_leader(raftrouterst_with_groups(rs, g)), fwd);
   }
   if (const auto* xar_v = al_get_if<RouterHeal>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref_2 = xar_v->ref;
     (void)(al_send(reply_to, RaftReply{ref_2, ResBool{true}}));
-    return router_loop(router_refresh_leader(raftrouterst_with_groups(rs, AlMap{})));
+    return router_loop(router_refresh_leader(raftrouterst_with_groups(rs, AlMap{})), fwd);
   }
   if (const auto* xar_v = al_get_if<RouterAlive>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3676,20 +4025,31 @@ struct RaftRouterSt;
     const auto id = xar_v->id;
     const auto alive = xar_v->alive;
     if (al_has(rs.nodes, id)) {
-      const auto rs1 = router_refresh_leader(raftrouterst_with_alive(rs, al_put(rs.alive, id, alive)));
+      const auto rs1 = router_refresh_leader(
+        raftrouterst_with_alive_mask(
+          raftrouterst_with_alive(rs, al_put(rs.alive, id, alive)),
+          rw::alive_mask_set(rs.alive_mask, id, alive)
+        )
+      );
       (void)(al_send(al_get(rs1.nodes, id), al_if(al_truthy(alive), [&]() { return NodeRestart{reply_to, ref_2}; }, [&]() { return NodeCrash{reply_to, ref_2}; })));
-      return router_loop(rs1);
+      return router_loop(rs1, fwd);
     } else {
       (void)(al_send(reply_to, RaftReply{ref_2, ResBool{false}}));
-      return router_loop(rs);
+      return router_loop(rs, fwd);
     }
   }
   if (const auto* xar_v = al_get_if<RouterSnapshot>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref_2 = xar_v->ref;
-    const auto lid = rs.cached_leader;
-    (void)(router_to_node(rs, lid, NodeCompact{reply_to, ref_2}, reply_to, ref_2, ResBool{false}));
-    return router_loop(rs);
+    (void)(router_to_node(
+      rs,
+      rs.cached_leader,
+      NodeCompact{reply_to, ref_2},
+      reply_to,
+      ref_2,
+      ResBool{false}
+    ));
+    return router_loop(rs, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterChaos>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3698,20 +4058,20 @@ struct RaftRouterSt;
     const auto dup_every = xar_v->dup_every;
     const auto reorder_every = xar_v->reorder_every;
     const auto rs1 = set_st(
-      rs,
+      raftrouterst_with_stat_fwd(rs, fwd),
       raftrouterst_with_drop_every(drop_every),
       raftrouterst_with_dup_every(dup_every),
       raftrouterst_with_reorder_every(reorder_every)
     );
-    const auto rs2 = al_if((reorder_every > int64_t{0}), [&]() { return rs1; }, [&]() { return release_held(rs1); });
+    const auto rs2 = router_refresh_leader(al_if((reorder_every > int64_t{0}), [&]() { return rs1; }, [&]() { return release_held(rs1); }));
     (void)(al_send(reply_to, RaftReply{ref_2, ResBool{true}}));
-    return router_loop(rs2);
+    return router_loop(rs2, rs2.stat_fwd);
   }
   if (const auto* xar_v = al_get_if<RouterStats>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
     const auto ref_2 = xar_v->ref;
-    (void)(al_send(reply_to, RaftReply{ref_2, ResStats{rs.stat_fwd, rs.stat_drop, rs.stat_dup, rs.stat_reord}}));
-    return router_loop(rs);
+    (void)(al_send(reply_to, RaftReply{ref_2, ResStats{fwd, rs.stat_drop, rs.stat_dup, rs.stat_reord}}));
+    return router_loop(rs, fwd);
   }
   if (const auto* xar_v = al_get_if<RouterStop>(xar_msg)) {
     const auto reply_to = xar_v->reply_to;
@@ -3732,11 +4092,15 @@ struct RaftRouterSt;
   return make_raftrouterst(
     n,
     AlMap{},
+    std::vector<AlVal>{},
+    rw::alive_mask_all(n),
+    nullptr,
+    true,
     vs,
     vs,
     store,
     AlMap{},
-    alive_all(int64_t{0}, n, {}),
+    rw::alive_all(int64_t{0}, n, AlMap{}),
     AlMap{},
     AlMap{},
     int64_t{-1},
@@ -3753,16 +4117,6 @@ struct RaftRouterSt;
     int64_t{0},
     int64_t{0}
   );
-}
-
-/// Mark node ids [id, n) alive.
-// local
-[[nodiscard]] std::unordered_map<int64_t, bool> alive_all(int64_t id, int64_t n, std::unordered_map<int64_t, bool> acc) {
-  if (id >= n) {
-    return acc;
-  } else {
-    return alive_all(al_fx_add(id, int64_t{1}), n, al_put(acc, id, true));
-  }
 }
 
 /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
@@ -3831,6 +4185,47 @@ template <typename M = AlVal>
   }
 }
 
+/// Receive one reply matching ref within w ms; on a stale reply (r < ref), drain queued stale replies immediately
+/// and halve the remaining slice wait so total time stays bounded (< 2*w) without requiring !io.
+// local
+// effects: !actors
+[[nodiscard]] std::optional<RaftResult> await_reply_slice(int64_t ref, int64_t w) {
+  const auto xar_msg = al_recv_timeout(w); // recv-match
+  if (al_is_null(xar_msg)) {
+    return std::nullopt;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (al_is_pair(xar_m) && al_eq(al_head(xar_m), al_sym("raft-write-ok")) && true) {
+      const auto r = al_tail(xar_m);
+      if (al_truthy(fixnump(r)) && (r == ref)) {
+        return ResBool{true};
+      }
+    }
+    if (al_is_pair(xar_m) && al_eq(al_head(xar_m), al_sym("raft-write-ok")) && true) {
+      const auto r = al_tail(xar_m);
+      if (al_truthy(fixnump(r)) && (r < ref)) {
+        (void)(drain_stale(ref));
+        return await_reply_slice(ref, al_shr(w, int64_t{1}));
+      }
+    }
+    if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
+      const auto r = xar_v->ref;
+      const auto res = xar_v->res;
+      if (r == ref) {
+        return res;
+      }
+    }
+    if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
+      const auto r = xar_v->ref;
+      if (r < ref) {
+        (void)(drain_stale(ref));
+        return await_reply_slice(ref, al_shr(w, int64_t{1}));
+      }
+    }
+    return std::nullopt;
+  }
+}
+
 /// Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors).
 // local
 // effects: !actors
@@ -3844,30 +4239,9 @@ template <typename M = AlVal>
       return slice;
     }
   }();
-  const auto got = [&]() -> AlVal {
-    const auto xar_msg = al_recv_timeout(w); // recv-match
-    if (al_is_null(xar_msg)) {
-      return nullptr;
-    } else {
-      const auto xar_m = al_at_c<1>(xar_msg);
-      if (al_is_pair(xar_m) && al_eq(al_head(xar_m), al_sym("raft-write-ok")) && true) {
-        const auto r = al_tail(xar_m);
-        if (al_truthy(fixnump(r)) && (r == ref)) {
-          return ResBool{true};
-        }
-      }
-      if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
-        const auto r = xar_v->ref;
-        const auto res = xar_v->res;
-        if (r == ref) {
-          return res;
-        }
-      }
-      return nullptr;
-    }
-  }();
+  const auto got = await_reply_slice(ref, w);
   if (!al_is_null(got)) {
-    return got;
+    return al_narrow<std::optional<RaftResult>>(got);
   } else if (al_fx_sub(rem, w) <= int64_t{0}) {
     return std::nullopt;
   } else if (_x_acr_rt_pid_alive(router)) {
@@ -3878,26 +4252,7 @@ template <typename M = AlVal>
       al_fx_sub(rem, w)
     );
   } else {
-    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
-    if (al_is_null(xar_msg)) {
-      return std::nullopt;
-    } else {
-      const auto xar_m = al_at_c<1>(xar_msg);
-      if (al_is_pair(xar_m) && al_eq(al_head(xar_m), al_sym("raft-write-ok")) && true) {
-        const auto r = al_tail(xar_m);
-        if (al_truthy(fixnump(r)) && (r == ref)) {
-          return ResBool{true};
-        }
-      }
-      if (const auto* xar_v = al_get_if<RaftReply>(xar_m)) {
-        const auto r = xar_v->ref;
-        const auto res = xar_v->res;
-        if (r == ref) {
-          return res;
-        }
-      }
-      return std::nullopt;
-    }
+    return await_reply_slice(ref, int64_t{0});
   }
 }
 
@@ -3909,7 +4264,6 @@ template <typename M = AlVal>
   if ((ref < int64_t{0}) || (!_x_acr_rt_pid_alive(rt))) {
     return std::nullopt;
   } else {
-    (void)(drain_stale(ref));
     (void)(al_send(rt, msg));
     return await_reply(rt, ref, int64_t{25}, ((timeout_ms > int64_t{0}) ? timeout_ms : int64_t{0}));
   }
@@ -3939,7 +4293,6 @@ template <typename M = AlVal>
     if (ref_2 < int64_t{0}) {
       return std::nullopt;
     } else {
-      (void)(drain_stale(ref_2));
       (void)(al_send(rt, RouterClient{al_self(), ref_2, target, req}));
       const auto res = await_reply(rt, ref_2, int64_t{25}, ((budget > int64_t{0}) ? budget : int64_t{0}));
       if (al_is_null(res)) {
@@ -3961,6 +4314,44 @@ template <typename M = AlVal>
         return client_call(cluster, target, req, al_fx_sub(budget, int64_t{20}));
       } else {
         return al_narrow<std::optional<RaftResult>>(res);
+      }
+    }
+  }
+}
+
+/// Route one flat client 'put request (target -1 = discovered leader) without ClientWrite/vec allocations.
+// local
+// effects: !actors
+[[nodiscard]] bool client_put_call(RaftCluster cluster, int64_t target, std::string key, std::string val, int64_t budget) {
+  const auto rt = cluster.router;
+  if (!_x_acr_rt_pid_alive(rt)) {
+    return false;
+  } else {
+    const auto ref_2 = new_ref(cluster);
+    if (ref_2 < int64_t{0}) {
+      return false;
+    } else {
+      (void)(al_send(rt, make_fastput(al_self(), ref_2, target, key, val)));
+      const auto res = await_reply(rt, ref_2, int64_t{25}, ((budget > int64_t{0}) ? budget : int64_t{0}));
+      if (al_is_null(res)) {
+        return false;
+      } else if ((budget > int64_t{20}) &&
+        al_truthy([&]() -> AlVal {
+          const auto xar_m = res;
+          if (const auto* xar_v = al_get_if<ResNotLeader>(xar_m)) {
+            (void)xar_v;
+            return (target < int64_t{0});
+          }
+          if (const auto* xar_v = al_get_if<ResNotReady>(xar_m)) {
+            (void)xar_v;
+            return true;
+          }
+          return nullptr;
+        }())) {
+        (void)(sleep_ms(int64_t{15}));
+        return client_put_call(cluster, target, key, val, al_fx_sub(budget, int64_t{20}));
+      } else {
+        return result_bool(res);
       }
     }
   }
@@ -4003,7 +4394,7 @@ template <typename M = AlVal>
     throw std::runtime_error(al_str("raft-cluster-start: n must be positive"));
   } else {
     const auto vs = rs::voters_init(n);
-    const auto router = al_spawn(router_loop, al_list(initial_router_st(n, std::nullopt)));
+    const auto router = al_spawn(router_loop, al_list(initial_router_st(n, std::nullopt), int64_t{0}));
     const auto nodes = spawn_nodes(int64_t{0}, n, vs, router, std::nullopt, {});
     const auto cluster = make_raftcluster(n, router);
     (void)(al_send(router, RouterAttach{nodes}));
@@ -4021,7 +4412,7 @@ template <typename M = AlVal>
   } else {
     const auto vs = rs::voters_init(n);
     const auto store = rs::raft_store_actor_start(data_dir);
-    const auto router = al_spawn(router_loop, al_list(initial_router_st(n, store)));
+    const auto router = al_spawn(router_loop, al_list(initial_router_st(n, store), int64_t{0}));
     const auto nodes = spawn_nodes(int64_t{0}, n, vs, router, store, {});
     const auto cluster = make_raftcluster(n, router);
     (void)(al_send(router, RouterAttach{nodes}));
@@ -4105,27 +4496,13 @@ template <typename M = AlVal>
 /// Linearizable put via the discovered leader; nil means not acknowledged within timeout-ms.
 // effects: !actors
 [[nodiscard]] bool raft_kv_put(RaftCluster cluster, std::string key, std::string val, int64_t timeout_ms) {
-  return result_bool(
-    client_call(
-      cluster,
-      int64_t{-1},
-      ClientWrite{std::make_tuple(al_sym("put"), key, val, "")},
-      timeout_ms
-    )
-  );
+  return client_put_call(cluster, int64_t{-1}, key, val, timeout_ms);
 }
 
 /// Put submitted directly to one replica (fails on followers, stale or minority leaders).
 // effects: !actors
 [[nodiscard]] bool raft_kv_put_on(RaftCluster cluster, int64_t node_id, std::string key, std::string val, int64_t timeout_ms) {
-  return result_bool(
-    client_call(
-      cluster,
-      node_id,
-      ClientWrite{std::make_tuple(al_sym("put"), key, val, "")},
-      timeout_ms
-    )
-  );
+  return client_put_call(cluster, node_id, key, val, timeout_ms);
 }
 
 /// Linearizable ReadIndex get via the discovered leader (nil when absent or unavailable).

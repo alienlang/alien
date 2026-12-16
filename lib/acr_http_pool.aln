@@ -39,6 +39,7 @@
     HttpPoolErr PoolErrInvalid PoolErrTrust PoolErrConnect PoolErrTlsOrConnect PoolErrReset0 PoolErrReset PoolErrTimeout
     PoolErrHeadTooLarge PoolErrBodyTooLarge PoolErrProtocol PoolErrBusy PoolErrClosed http-pool-request-pinned-ex)
   (import result :as res)
+  (import acr_ref :as ref)
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_tls_asn1 :as asn1)
@@ -100,11 +101,13 @@
   (data TokReply (TokVal (tok i64)))
   (data TokCmd (TokNext (reply-to (pid TokReply))) (TokStop))
 
-  ;; Opaque handle to an actor-supervised connection pool.
+  ;; Opaque handle to an actor-supervised connection pool (base-h1/h2-tail precompute sorted TLS option hashes when 'sni is fixed).
   (struct HttpPool
     (coord (pid PoolCmd))
-    (tok-gen (pid TokCmd))
-    (opts HttpPoolOpts))
+    (tok-gen (? (pid TokCmd)))
+    (opts HttpPoolOpts)
+    (base-h1-tail str)
+    (base-h2-tail str))
 
   ;; Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn.
   (def http-pool-default-opts () -> HttpPoolOpts
@@ -138,12 +141,18 @@
       ((list 'down p _) :when (equal p coord) 'stopped)))
 
   ;; Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped.
+  ;; Uses ACR's lock-free process-wide reference generator when available, falling back to tok-gen on stock.
   (def- next-tok ((pool HttpPool)) -> i64 !actors
-    (let (((me (pid TokReply)) (self)))
-      (send (httppool-tok-gen pool) (TokNext me))
-      (recv-match
-        ((TokVal t0) t0)
-        ((:after 2000) -1))))
+    (if (not (__acr_rt_pid_alive (httppool-coord pool))) -1
+      (let ((r (ref/acr-make-ref)))
+        (if (not (null r)) r
+          (let ((tg (httppool-tok-gen pool)))
+            (if (null tg) -1
+              (let (((me (pid TokReply)) (self)))
+                (send tg (TokNext me))
+                (recv-match
+                  ((TokVal t0) t0)
+                  ((:after 2000) -1)))))))))
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the runtime's registration-free liveness probe
   ;; (no monitor): whether a local pid names a live actor.
@@ -192,6 +201,15 @@
              (v (get m k)))
         (hash-tls-opts-loop m (cdr ks) (cons (cat (sha256 ks0) (sha256 v)) acc)))))
 
+  ;; Precompute the sorted hashed TLS-option tail when 'sni is already present in topts, else "" (fallback).
+  (def- tls-scope-tail ((topts (map sym str)) (alpn str)) -> str
+    (if (not (has topts 'sni)) ""
+      (let* ((insec (if (equal (get-or topts 'insecure-skip-verify "false") "true") "true" "false"))
+             (m0 (del (del (del topts 'session-ticket) 'timeout-ms) 'ephemeral-seed))
+             (m1 (put (put m0 'alpn alpn) 'insecure-skip-verify insec))
+             (sorted (sort-sym-keys (map-keys m1) nil)))
+        (bytes-concat (hash-tls-opts-loop m1 sorted nil)))))
+
   ;; Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
   ;; options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
   (def- tls-scope-digest ((scheme str) (host str) (port i64) (topts (map sym str)) (alpn str)) -> str
@@ -204,13 +222,19 @@
            (parts (hash-tls-opts-loop m1 sorted (list hdr))))
       (sha256 (bytes-concat parts))))
 
-  ;; Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest.
-  (def- origin-key-for ((scheme str) (host str) (port i64) (topts (map sym str))) -> str
+  ;; Canonical origin + security scope key using precomputed TLS option tail when available (byte-identical digest).
+  (def- origin-key-for-fast ((scheme str) (host str) (port i64) (topts (map sym str)) (tail str)) -> str
     (cond
       ((equal scheme "https")
-       (cat "https://" host ":" (str port) "#" (tls-scope-digest "https" host port topts "http/1.1")))
+       (let ((d (if (fx> (len tail) 0)
+                  (sha256 (cat "alien-http-pool-tls-scope-v1" (sha256 "https") (sha256 host) (sha256 (str port)) tail))
+                  (tls-scope-digest "https" host port topts "http/1.1"))))
+         (cat "https://" host ":" (str port) "#" d)))
       ((equal scheme "h2")
-       (cat "h2://" host ":" (str port) "#" (tls-scope-digest "h2" host port topts "h2")))
+       (let ((d (if (fx> (len tail) 0)
+                  (sha256 (cat "alien-http-pool-tls-scope-v1" (sha256 "h2") (sha256 host) (sha256 (str port)) tail))
+                  (tls-scope-digest "h2" host port topts "h2"))))
+         (cat "h2://" host ":" (str port) "#" d)))
       (t (cat scheme "://" host ":" (str port)))))
 
   ;; ---------------------------------------------------------------------------
@@ -301,7 +325,7 @@
     (PoolStatsReq (reply-to (pid PoolReply)) (tok i64))
     (PoolClose (reply-to (pid PoolReply)) (tok i64)))
 
-  ;; Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters.
+  ;; Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket (plus cached wall-clock bounds), and waiters.
   (struct OriginSt
     (idle (list IdleConn))
     (active i64)
@@ -309,9 +333,11 @@
     (h2-slots (list H2Slot))
     (h2-connecting i64)
     (h2-waiters (list (pair (pid PoolReply) i64)))
-    (ticket str))
+    (ticket str)
+    (ticket-recv i64)
+    (ticket-exp i64))
 
-  ;; Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state.
+  ;; Complete pool coordinator state including active holder leases, monitored PIDs, next idle eviction, and drain state.
   (struct PoolSt
     (opts HttpPoolOpts)
     (origins (map str OriginSt))
@@ -320,6 +346,7 @@
     (closing bool)
     (close-waiters (list (pair (pid PoolReply) i64)))
     (next-h2-id i64)
+    (next-evict i64)
     (requests i64)
     (connects i64)
     (reuses i64)
@@ -331,7 +358,32 @@
 
   ;; Empty per-origin state record.
   (def- empty-origin () -> OriginSt
-    (make-originst nil 0 nil nil 0 nil ""))
+    (make-originst nil 0 nil nil 0 nil "" 0 0))
+
+  ;; Parse (received-at . expires-at) unix seconds from a scoped ACT1 ticket header in O(1), or (0 . 0) when invalid.
+  (def- ticket-bounds ((ticket str)) -> (pair i64 i64)
+    (if (or (fx< (len ticket) 94) (not (fx= (byte ticket 32) 65)) (not (fx= (byte ticket 33) 67))
+            (not (fx= (byte ticket 34) 84)) (not (fx= (byte ticket 35) 49)))
+      (cons 0 0)
+      (let* ((rhi (bytes-u32be-at ticket 38))
+             (rlo (bytes-u32be-at ticket 42))
+             (recv (fxor (fxshl rhi 32) rlo))
+             (life (bytes-u32be-at ticket 46)))
+        (if (or (fx< rhi 0) (fx>= rhi 268435456) (fx< recv 0) (fx<= life 0) (fx> life 604800))
+          (cons 0 0)
+          (cons recv (fx+ recv life))))))
+
+  ;; Store a validated ticket and its O(1) wall-clock bounds on o.
+  (def- origin-set-ticket ((o OriginSt) (ticket str)) -> OriginSt
+    (let ((b (ticket-bounds ticket)))
+      (if (fx<= (cdr b) 0) o
+        (originst-with-ticket-exp (originst-with-ticket-recv (originst-with-ticket o ticket) (car b)) (cdr b)))))
+
+  ;; Record an earlier idle-connection eviction timestamp on st when exp is positive.
+  (def- note-evict ((st PoolSt) (exp i64)) -> PoolSt
+    (let ((cur (poolst-next-evict st)))
+      (if (or (fx<= exp 0) (and (fx> cur 0) (fx<= cur exp))) st
+        (poolst-with-next-evict st exp))))
 
   ;; True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset.
   (def- idempotent-method-p ((method str)) -> bool
@@ -417,22 +469,36 @@
     (or (null xs) (and (fx= (h2slot-in-flight (car xs)) 0) (h2-slots-idle-p (cdr xs)))))
 
   ;; Evict expired connections and tickets, then drop origins with no remaining state.
-  (def- prune-all-origins ((st PoolSt) (ks (list str)) (now i64)) -> PoolSt (!io !actors !try)
+  (def- prune-all-origins ((st PoolSt) (ks (list str)) (now i64) (now-sec i64)) -> PoolSt (!io !actors !try)
     (if (null ks) st
       (let* ((k (car ks))
              (o (get (poolst-origins st) k))
              (idle-ns (fx* (httppoolopts-max-idle-ms (poolst-opts st)) 1000000))
-             (pr1 (prune-idle-list (originst-idle o) now nil 0))
-             (pr2 (prune-h2-slots (originst-h2-slots o) now idle-ns nil 0))
-             (ticket (fresh-ticket-or-empty (originst-ticket o)))
-             (o1 (originst-with-ticket (originst-with-h2-slots (originst-with-idle o (car pr1)) (car pr2)) ticket))
+             (pr1 (if (null (originst-idle o)) (cons nil 0) (prune-idle-list (originst-idle o) now nil 0)))
+             (pr2 (if (null (originst-h2-slots o)) (cons nil 0) (prune-h2-slots (originst-h2-slots o) now idle-ns nil 0)))
+             (tkt0 (originst-ticket o))
+             (t-ok (and (fx> (len tkt0) 0) (fx>= now-sec 0)
+                        (fx>= (fx+ now-sec 1) (originst-ticket-recv o))
+                        (fx< now-sec (originst-ticket-exp o))))
+             (o1 (if t-ok
+                   (originst-with-h2-slots (originst-with-idle o (car pr1)) (car pr2))
+                   (originst-with-ticket-exp (originst-with-ticket-recv
+                     (originst-with-ticket (originst-with-h2-slots (originst-with-idle o (car pr1)) (car pr2)) "") 0) 0)))
              (ev (fx+ (cdr pr1) (cdr pr2)))
-             (empty (and (null (car pr1)) (null (car pr2)) (equal ticket "") (origin-quiescent-p o1)))
+             (empty (and (null (car pr1)) (null (car pr2)) (not t-ok) (origin-quiescent-p o1)))
              (origins (poolst-origins st))
              (st1 (poolst-with-idle-evictions
                     (poolst-with-origins st (if empty (del origins k) (put origins k o1)))
                     (fx+ (poolst-idle-evictions st) ev))))
-        (prune-all-origins st1 (cdr ks) now))))
+        (prune-all-origins st1 (cdr ks) now now-sec))))
+
+  ;; Run one full prune sweep and refresh PoolSt's cached next-evict deadline.
+  (def- prune-and-refresh ((st PoolSt) (now i64)) -> PoolSt (!io !actors !try)
+    (if (poolst-closing st) st
+      (let* ((st1 (prune-all-origins st (map-keys (poolst-origins st)) now (asn1/x509-now-seconds)))
+             (idle-ns (fx* (httppoolopts-max-idle-ms (poolst-opts st1)) 1000000))
+             (nxt (next-evict-ns (poolst-origins st1) (map-keys (poolst-origins st1)) idle-ns 0)))
+        (poolst-with-next-evict st1 nxt))))
 
   ;; Bound retained origin keys, including those holding only idle sockets or TLS tickets.
   (def- max-origins () -> i64 256)
@@ -621,16 +687,19 @@
     (release-h1-core (car (untrack-lease st holder tok)) origin nil))
 
   ;; Handle an HTTP/1.1 or HTTPS checkout request for origin.
-  (def- coord-checkout-h1 ((st PoolSt) (origin str) (reply-to (pid PoolReply)) (tok i64) (now i64))
+  (def- coord-checkout-h1 ((st PoolSt) (origin str) (reply-to (pid PoolReply)) (tok i64))
       -> PoolSt (!io !actors !try)
     (if (poolst-closing st)
       (progn (safe-send reply-to (CheckoutDenied tok "pool closed")) st)
       (let* ((o0 (get-or (poolst-origins st) origin (empty-origin)))
-             (pr (prune-idle-list (originst-idle o0) now nil 0))
-             (o (originst-with-idle o0 (car pr)))
-             (st0 (poolst-with-idle-evictions
+             (idle0 (originst-idle o0))
+             (pr (if (null idle0) (cons nil 0) (prune-idle-list idle0 (net/acr-monotonic-ns) nil 0)))
+             (o (if (null idle0) o0 (originst-with-idle o0 (car pr))))
+             (st0 (if (fx= (cdr pr) 0)
                     (poolst-with-requests st (fx+ (poolst-requests st) 1))
-                    (fx+ (poolst-idle-evictions st) (cdr pr))))
+                    (poolst-with-idle-evictions
+                      (poolst-with-requests st (fx+ (poolst-requests st) 1))
+                      (fx+ (poolst-idle-evictions st) (cdr pr)))))
              (idle (originst-idle o))
              (max-c (httppoolopts-max-conns-per-origin (poolst-opts st0))))
         (cond
@@ -741,8 +810,9 @@
         (t
          (let* ((act (if (fx> (originst-active o1) 0) (fx- (originst-active o1) 1) 0))
                 (idle1 (if (null conn) (originst-idle o1) (cons conn (originst-idle o1))))
-                (o2 (originst-with-active (originst-with-idle o1 idle1) act)))
-           (poolst-with-origins st (put (poolst-origins st) origin o2)))))))
+                (o2 (originst-with-active (originst-with-idle o1 idle1) act))
+                (st1 (poolst-with-origins st (put (poolst-origins st) origin o2))))
+           (if (null conn) st1 (note-evict st1 (idle-expires conn))))))))
 
   ;; Handle PoolReleaseH1: untrack holder lease, update stats/ticket, and return/close conn.
   (def- coord-release-h1 ((st PoolSt) (origin str) (conn (? IdleConn)) (connected bool) (resumed bool)
@@ -753,7 +823,7 @@
       (if (null lease)
         (progn (if (not (null conn)) (close-idle-conn conn) nil) st0)
         (let* ((o0 (get-or (poolst-origins st0) origin (empty-origin)))
-               (o1 (if (fx> (len ticket) 0) (originst-with-ticket o0 ticket) o0))
+               (o1 (if (fx> (len ticket) 0) (origin-set-ticket o0 ticket) o0))
                (st1 (poolst-with-psk-resumptions
                       (poolst-with-stale-retries
                         (poolst-with-connects
@@ -793,7 +863,7 @@
           (if had-lease (poolst-with-origins st0 (put (poolst-origins st0) origin o1)) st0))
         (let* ((o0 (get-or (poolst-origins st0) origin (empty-origin)))
                (o1 (originst-with-h2-connecting
-                     (if (fx> (len ticket) 0) (originst-with-ticket o0 ticket) o0)
+                     (if (fx> (len ticket) 0) (origin-set-ticket o0 ticket) o0)
                      (if (fx> (originst-h2-connecting o0) 0) (fx- (originst-h2-connecting o0) 1) 0))))
           (if (null client)
             (progn
@@ -811,10 +881,11 @@
                                   (fx+ (poolst-connects st0) 1))
                                 (if resumed (fx+ (poolst-psk-resumptions st0) 1) (poolst-psk-resumptions st0)))
                               (fx+ (poolst-h2-conns-opened st0) 1)))
+                   (idle-ns (fx* (httppoolopts-max-idle-ms (poolst-opts st-base)) 1000000))
                    (st1 (if delivered
                           (track-lease (poolst-with-h2-streams-muxed st-base (fx+ (poolst-h2-streams-muxed st-base) 1))
                             reply-to reg-tok (LeaseH2Stream origin sid))
-                          st-base)))
+                          (note-evict st-base (fx+ now idle-ns)))))
               (h2-wake-waiters st1 origin o2 now)))))))
 
   ;; Update, drain, or evict an H2Slot when one multiplexed stream finishes.
@@ -845,9 +916,11 @@
     (let* ((o (get-or (poolst-origins st) origin (empty-origin)))
            (res (h2-release-slot (originst-h2-slots o) slot-id health (poolst-closing st) now nil))
            (dead-cli (car res))
-           (o1 (originst-with-h2-slots o (cdr res))))
+           (o1 (originst-with-h2-slots o (cdr res)))
+           (idle-ns (fx* (httppoolopts-max-idle-ms (poolst-opts st)) 1000000))
+           (st1 (h2-wake-waiters st origin o1 now)))
       (if (not (null dead-cli)) (close-h2-async dead-cli) nil)
-      (h2-wake-waiters st origin o1 now)))
+      (if (null (cdr res)) st1 (note-evict st1 (fx+ now idle-ns)))))
 
   ;; Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction.
   (def- coord-h2-done ((st PoolSt) (origin str) (slot-id i64) (health sym) (stale-retry bool)
@@ -927,25 +1000,30 @@
   (def- coord-checkout ((st PoolSt) (origin str) (h2-p bool) (holder (pid PoolReply)) (tok i64)) -> PoolSt (!io !actors !try)
     (let* ((os (poolst-origins st))
            (full (and (not (has os origin)) (fx>= (len os) (max-origins))))
-           (s (if (and full (not (poolst-closing st))) (evict-origin st (map-keys os)) st)))
+           (s (if (and full (not (poolst-closing st)))
+                (let ((sp (prune-and-refresh st (net/acr-monotonic-ns))))
+                  (if (fx>= (len (poolst-origins sp)) (max-origins))
+                    (evict-origin sp (map-keys (poolst-origins sp)))
+                    sp))
+                st)))
       (cond
         ((poolst-closing s) (safe-send holder (CheckoutDenied tok "pool closed")) s)
         ((and full (fx>= (len (poolst-origins s)) (max-origins))) (safe-send holder (CheckoutDenied tok "origin capacity")) s)
         (h2-p (coord-checkout-h2 s origin holder tok (net/acr-monotonic-ns)))
-        (t (coord-checkout-h1 s origin holder tok (net/acr-monotonic-ns))))))
+        (t (coord-checkout-h1 s origin holder tok)))))
 
-  ;; Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
+  ;; Pool coordinator actor loop with lazy idle TTL eviction, holder crash reclamation, and drain-on-close.
   (def- pool-coord-loop ((st PoolSt)) -> sym (!io !actors !try)
     (if (and (poolst-closing st) (origins-drained-p (poolst-origins st) (map-keys (poolst-origins st))))
       (progn
         (ack-close-waiters (poolst-close-waiters st) t)
         'closed)
-      (let* ((now (net/acr-monotonic-ns))
-             (idle-ns (fx* (httppoolopts-max-idle-ms (poolst-opts st)) 1000000))
-             (st0 (if (poolst-closing st) st (prune-all-origins st (map-keys (poolst-origins st)) now)))
-             (nxt (if (poolst-closing st0) 0 (next-evict-ns (poolst-origins st0) (map-keys (poolst-origins st0)) idle-ns 0)))
+      (let* ((nxt0 (if (poolst-closing st) 0 (poolst-next-evict st)))
+             (now0 (if (fx> nxt0 0) (net/acr-monotonic-ns) 0))
+             (st0 (if (and (fx> nxt0 0) (fx>= now0 nxt0)) (prune-and-refresh st now0) st))
+             (nxt (if (poolst-closing st0) 0 (poolst-next-evict st0)))
              (wait-ms (if (fx= nxt 0) 60000
-                        (let ((diff (fx- nxt now)))
+                        (let ((diff (fx- nxt now0)))
                           (clamp-pos (fx+ (fx/ diff 1000000) 1) 1 1 60000)))))
         (recv-match
           ((PoolCheckout origin h2-p reply-to tok)
@@ -964,8 +1042,7 @@
            (pool-coord-loop
              (coord-h2-done st0 origin slot-id health stale-retry holder tok (net/acr-monotonic-ns))))
           ((PoolStatsReq reply-to tok)
-           (let ((st1 (if (poolst-closing st0) st0
-                        (prune-all-origins st0 (map-keys (poolst-origins st0)) (net/acr-monotonic-ns)))))
+           (let ((st1 (prune-and-refresh st0 (net/acr-monotonic-ns))))
              (safe-send reply-to (PoolStatsRes tok (build-stats st1)))
              (pool-coord-loop st1)))
           ((PoolClose reply-to tok)
@@ -973,7 +1050,7 @@
           ((list 'down p _)
            (pool-coord-loop (coord-holder-down st0 p (net/acr-monotonic-ns))))
           ((:after wait-ms)
-           (pool-coord-loop st0))))))
+           (pool-coord-loop (prune-and-refresh st0 (net/acr-monotonic-ns))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Client Exchange Helpers (HTTP/1.1, HTTPS + PSK, H2)
@@ -985,41 +1062,40 @@
       (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", "))))
         (ex-join-rev (cdr vs) (strbuf-push-str! sb1 (car vs)) nil))))
 
-  ;; Collect duplicate response header values per lowercase name in reverse order.
-  (def- ex-headers-collect ((hl (list (pair str str))) (acc (map str (list str)))) -> (map str (list str))
-    (if (null hl) acc
-      (let* ((k (hp/http-ascii-lower (car (car hl))))
-             (v (cdr (car hl)))
-             (prev (if (has acc k) (get acc k) nil)))
-        (ex-headers-collect (cdr hl) (put acc k (cons v prev))))))
-
-  ;; Finalize collected header lists into comma-joined values in wire order.
-  (def- ex-headers-finalize ((ks (list str)) (raw (map str (list str))) (out (map str str))) -> (map str str)
+  ;; Finalize only keys that had duplicate response headers, joining wire-order values via !strbuf in O(D).
+  (def- ex-headers-merge-dups ((ks (list str)) (dups (map str (list str))) (out (map str str))) -> (map str str)
     (if (null ks) out
-      (let* ((k (car ks))
-             (vs (get raw k))
-             (joined (if (null (cdr vs)) (car vs) (ex-join-rev (reverse vs) (strbuf-new 64) t))))
-        (ex-headers-finalize (cdr ks) raw (put out k joined)))))
+      (let ((k (car ks)))
+        (ex-headers-merge-dups (cdr ks) dups
+          (put out k (ex-join-rev (reverse (get dups k)) (strbuf-new 64) t))))))
+
+  ;; Single-pass header map builder: inserts unique headers directly into acc, spilling duplicates into dups in O(1).
+  (def- ex-headers-pass ((hl (list (pair str str))) (acc (map str str))
+                         (dups (map str (list str)))) -> (map str str)
+    (if (null hl)
+      (if (fx= (len dups) 0) acc (ex-headers-merge-dups (map-keys dups) dups acc))
+      (let* ((k (hp/http-ascii-lower (car (car hl))))
+             (v (cdr (car hl))))
+        (if (has acc k)
+          (let ((prev (if (has dups k) (get dups k) (list (get acc k)))))
+            (ex-headers-pass (cdr hl) acc (put dups k (cons v prev))))
+          (ex-headers-pass (cdr hl) (put acc k v) dups)))))
 
   ;; Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
   (def- ex-headers-to-map ((hl (list (pair str str))) (acc (map str str))) -> (map str str)
-    (let ((raw (ex-headers-collect hl (map))))
-      (ex-headers-finalize (map-keys raw) raw acc)))
+    (ex-headers-pass hl acc (map)))
 
   ;; Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
   (def- resp-ex-to-struct ((rp hc/HttpRespEx) (reused bool) (resumed bool)) -> HttpPoolResp
     (make-httppoolresp (hc/httprespex-status rp) (ex-headers-to-map (hc/httprespex-header-list rp) (map))
       (hc/httprespex-body rp) reused resumed "http/1.1"))
 
-  ;; Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
+  ;; Return ticket when its scoped ACT1 header shows a valid unexpired lifetime (full decode still runs in acr-tls-connect-opts), else "".
   (def- fresh-ticket-or-empty ((ticket str)) -> str !io
-    (if (fx<= (len ticket) 36)
-      ""
-      (let* ((now0 (asn1/x509-now-seconds))
-             (body (sub ticket 32 (len ticket)))
-             (d0 (if (fx< now0 0) nil (psk/tls-psk-decode-client-ticket body now0)))
-             (d1 (if (and (null d0) (fx>= now0 0)) (psk/tls-psk-decode-client-ticket body (fx+ now0 1)) d0)))
-        (if (and (not (null d1)) (psk/tls-psk-client-fresh-p d1 (if (null d0) (fx+ now0 1) now0))) ticket ""))))
+    (let ((b (ticket-bounds ticket)))
+      (if (fx<= (cdr b) 0) ""
+        (let ((now0 (asn1/x509-now-seconds)))
+          (if (and (fx>= now0 0) (fx>= (fx+ now0 1) (car b)) (fx< now0 (cdr b))) ticket "")))))
 
   ;; Overlay keys from src onto dst.
   (def- merge-sym-map ((dst (map sym str)) (src (map sym str)) (ks (list sym))) -> (map sym str)
@@ -1400,10 +1476,12 @@
   ;; Create a new actor-supervised persistent HTTP/1.1 + HTTPS/TLS-PSK + HTTP/2 connection pool.
   (def http-pool-new ((opts HttpPoolOpts)) -> HttpPool (!io !actors !try)
     (let* ((o (norm-opts opts))
-           (st (make-poolst o (map) (map) (map) nil nil 1 0 0 0 0 0 0 0 0))
+           (base (httppoolopts-tls-opts o))
+           (st (make-poolst o (map) (map) (map) nil nil 1 0 0 0 0 0 0 0 0 0))
            (coord (spawn pool-coord-loop (list st)))
-           (tgen (spawn (lambda () (monitor coord) (tok-gen-loop 1 coord)) nil)))
-      (make-httppool coord tgen o)))
+           (tgen (if (not (null (ref/acr-make-ref))) nil
+                   (spawn (lambda () (monitor coord) (tok-gen-loop 1 coord)) nil))))
+      (make-httppool coord tgen o (tls-scope-tail base "http/1.1") (tls-scope-tail base "h2"))))
 
   ;; Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
   ;; host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
@@ -1443,9 +1521,14 @@
                          (and (not (null tls-override)) (has tls-override 'ephemeral-seed)))))
       (if (and has-seed (or (equal scheme "https") (equal scheme "h2")))
         nil
-        (let ((topts (build-tls-opts base tls-override "" "")))
-          (pool-dispatch pool scheme (origin-key-for scheme host port topts) host "" port method path headers body
-            timeout-ms topts 16777216)))))
+        (let* ((topts (if (null tls-override) (del base 'ephemeral-seed) (build-tls-opts base tls-override "" "")))
+               (tail (cond
+                       ((not (null tls-override)) "")
+                       ((equal scheme "https") (httppool-base-h1-tail pool))
+                       ((equal scheme "h2") (httppool-base-h2-tail pool))
+                       (t ""))))
+          (pool-dispatch pool scheme (origin-key-for-fast scheme host port topts tail) host "" port method path
+            headers body timeout-ms topts 16777216)))))
 
   ;; Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
   (def http-pool-dial ((dial-ip str) (authority str) (partition-key str) (tls-opts (map sym str))) -> HttpPoolDial
@@ -1537,7 +1620,8 @@
                        ok0)
                       ((list 'down p _) :when (equal p coord) t)
                       ((:after 10000) nil))))
-            (send (httppool-tok-gen pool) (TokStop))
+            (let ((tg (httppool-tok-gen pool)))
+              (if (not (null tg)) (send tg (TokStop)) nil))
             ok)))))
   ;; ---------------------------------------------------------------------------
   ;; 7. Typed Pinned Requests Under One Absolute Deadline (http-pool-request-pinned-ex)
@@ -1650,7 +1734,8 @@
   (def- pinned-ex-run ((pool HttpPool) (origin str) (https-p bool) (ip str) (port i64) (topts (map sym str)) (wire str)
                        (method str) (o HttpPoolReqOpts) (mb i64)) -> (res/Result HttpPoolRespEx HttpPoolErr) (!io !fs-ro !actors !try)
     (let* ((coord (httppool-coord pool)) (idle-ns (fx* (httppoolopts-max-idle-ms (httppool-opts pool)) 1000000))
-           (live (and (__acr_rt_pid_alive (httppool-tok-gen pool)) (__acr_rt_pid_alive coord)))
+           (tg (httppool-tok-gen pool))
+           (live (and (or (null tg) (__acr_rt_pid_alive tg)) (__acr_rt_pid_alive coord)))
            (tok (if live (next-tok pool) -1)) (w-ms (ms-left (httppoolreqopts-deadline-ns o))) ((me (pid PoolReply)) (self)))
       (if (or (fx< tok 0) (fx<= w-ms 0) (not (safe-send coord (PoolCheckout origin nil me tok))))
         (res/Err (if (or (fx< tok 0) (fx> w-ms 0)) (PoolErrClosed) (PoolErrTimeout)))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 7 structs | 91 effectful]
+# [Alien pure view (python) | 114 fns, 7 structs | 93 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -289,11 +289,11 @@ def acr_http____acr_rt_tcp_write(fd: int, data: str, timeout_ms: int) -> int | N
 # local
 # !caps: !io
 def acr_http__write_http_wire(fd: int, wire: str, timeout_ms: int) -> bool:
-    __xar_t18_tmp700 = acr_http____acr_rt_tcp_write(fd, wire, timeout_ms)
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = acr_http____acr_rt_tcp_write(fd, wire, timeout_ms)
+    if (__xar_t18_tmp703 is None):
         return None
     else:
-        nw = __xar_t18_tmp700
+        nw = __xar_t18_tmp703
         return al_bool(al_num_eq(nw, al_len(wire)))
 
 # Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
@@ -306,35 +306,42 @@ def acr_http__write_http_response_parts(fd: int, status: int, hdrs: Httpresphead
 # local
 # !caps: !io
 def acr_http__write_http_response(fd: int, resp: AcrHttp__HttpResp, keep_alive: bool, timeout_ms: int, head_p: bool) -> bool:
-    __xar_t18_tmp700 = resp
-    __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-    __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":status")) if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp703 = (
-        ((sym(":status") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-        if al_truthy(__xar_t18_tmp701)
-        else None
-    )
-    __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":headers")) if al_truthy(__xar_t18_tmp704) else None)
+    __xar_t18_tmp703 = resp
+    __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+    __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":status")) if al_truthy(__xar_t18_tmp704) else None)
     __xar_t18_tmp706 = (
-        ((sym(":headers") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+        ((sym(":status") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
         if al_truthy(__xar_t18_tmp704)
         else None
     )
     __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-    __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":body")) if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":headers")) if al_truthy(__xar_t18_tmp707) else None)
     __xar_t18_tmp709 = (
-        ((sym(":body") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+        ((sym(":headers") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
         if al_truthy(__xar_t18_tmp707)
         else None
     )
-    if (al_truthy(__xar_t18_tmp707) and al_truthy(__xar_t18_tmp709)):
-        status = __xar_t18_tmp702
-        hdrs = __xar_t18_tmp705
-        body = __xar_t18_tmp708
+    __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":body")) if al_truthy(__xar_t18_tmp710) else None)
+    __xar_t18_tmp712 = (
+        ((sym(":body") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
+        if al_truthy(__xar_t18_tmp710)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp710) and al_truthy(__xar_t18_tmp712)):
+        status = __xar_t18_tmp705
+        hdrs = __xar_t18_tmp708
+        body = __xar_t18_tmp711
         return acr_http__write_http_response_parts(fd, status, hdrs, body, keep_alive, timeout_ms, head_p)
     else:
         return raise_err("Match failure")
+
+# Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 and coalesces close_notify in one flush.
+# local
+# !caps: !io
+def acr_http__tls_write_http_response_parts_close(conn: tls.Tlsconnection, status: int, hdrs: Httprespheaders, body: str, head_p: bool) -> bool:
+    wire = format_http_response_parts(status, hdrs, body, None, head_p)
+    return tls.acr_tls_write_and_close_notify(conn, wire)
 
 # Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
 # local
@@ -347,32 +354,32 @@ def acr_http__tls_write_http_response_parts(conn: tls.Tlsconnection, status: int
 # local
 # !caps: !io
 def acr_http__tls_write_http_response(conn: tls.Tlsconnection, resp: AcrHttp__HttpResp, keep_alive: bool, head_p: bool) -> tls.Tlsconnection | None:
-    __xar_t18_tmp700 = resp
-    __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-    __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":status")) if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp703 = (
-        ((sym(":status") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-        if al_truthy(__xar_t18_tmp701)
-        else None
-    )
-    __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":headers")) if al_truthy(__xar_t18_tmp704) else None)
+    __xar_t18_tmp703 = resp
+    __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+    __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":status")) if al_truthy(__xar_t18_tmp704) else None)
     __xar_t18_tmp706 = (
-        ((sym(":headers") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+        ((sym(":status") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
         if al_truthy(__xar_t18_tmp704)
         else None
     )
     __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-    __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":body")) if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":headers")) if al_truthy(__xar_t18_tmp707) else None)
     __xar_t18_tmp709 = (
-        ((sym(":body") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+        ((sym(":headers") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
         if al_truthy(__xar_t18_tmp707)
         else None
     )
-    if (al_truthy(__xar_t18_tmp707) and al_truthy(__xar_t18_tmp709)):
-        status = __xar_t18_tmp702
-        hdrs = __xar_t18_tmp705
-        body = __xar_t18_tmp708
+    __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":body")) if al_truthy(__xar_t18_tmp710) else None)
+    __xar_t18_tmp712 = (
+        ((sym(":body") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
+        if al_truthy(__xar_t18_tmp710)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp710) and al_truthy(__xar_t18_tmp712)):
+        status = __xar_t18_tmp705
+        hdrs = __xar_t18_tmp708
+        body = __xar_t18_tmp711
         return acr_http__tls_write_http_response_parts(conn, status, hdrs, body, keep_alive, head_p)
     else:
         return raise_err("Match failure")
@@ -474,14 +481,18 @@ def acr_http__tls_gate_linger(me: Pid[AcrHttp__TlsGateCmd], deadline_ns: int) ->
                 case _:
                     return acr_http__tls_gate_linger(me, deadline_ns)
 
+# Entry point for a connection-scoped TLS stream gate actor (avoids per-connection closure allocation).
+# local
+# !caps: (!io !actors)
+def acr_http__tls_gate_start(owner: Pid[AcrHttp__TlsGateAns]) -> str:
+    monitor(owner)
+    return acr_http__tls_gate_loop(owner, 1, sym("idle"), None, None, None)
+
 # Spawn the gate for connection actor owner; it exits with owner (after the grace period if it streamed).
 # local
 # !caps: (!io !actors)
 def acr_http__tls_gate_spawn(owner: Pid[AcrHttp__TlsGateAns]) -> Pid[AcrHttp__TlsGateCmd]:
-    return spawn(
-        (lambda : (monitor(owner), acr_http__tls_gate_loop(owner, 1, sym("idle"), None, None, None))[-1]),
-        None
-    )
+    return spawn(acr_http__tls_gate_start, [owner])
 
 # Build a GateRes; the typed signature carries the tuple type out of recv-match clauses.
 # local
@@ -549,40 +560,40 @@ def acr_http__tls_gate_request(gate: Pid[AcrHttp__TlsGateCmd], cmd: AcrHttp__Tls
 # local
 # !caps: (!io !actors)
 def acr_http__tls_gate_call(st: AcrHttp__HttpStreamHandle, wire: str, finish: bool) -> bool:
-    __xar_t18_tmp700 = st
-    __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-    __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp703 = (
-        ((sym(":tls-gate") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-        if al_truthy(__xar_t18_tmp701)
-        else None
-    )
-    __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":tls-sid")) if al_truthy(__xar_t18_tmp704) else None)
+    __xar_t18_tmp703 = st
+    __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+    __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp704) else None)
     __xar_t18_tmp706 = (
-        ((sym(":tls-sid") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+        ((sym(":tls-gate") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
         if al_truthy(__xar_t18_tmp704)
         else None
     )
     __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-    __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":tls-fd")) if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":tls-sid")) if al_truthy(__xar_t18_tmp707) else None)
     __xar_t18_tmp709 = (
-        ((sym(":tls-fd") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+        ((sym(":tls-sid") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
         if al_truthy(__xar_t18_tmp707)
         else None
     )
     __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
-    __xar_t18_tmp711 = ((__xar_t18_tmp700).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp710) else None)
+    __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":tls-fd")) if al_truthy(__xar_t18_tmp710) else None)
     __xar_t18_tmp712 = (
-        ((sym(":timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp711 is None) else True)
+        ((sym(":tls-fd") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
         if al_truthy(__xar_t18_tmp710)
         else None
     )
-    if (al_truthy(__xar_t18_tmp710) and al_truthy(__xar_t18_tmp712)):
-        gate = __xar_t18_tmp702
-        sid = __xar_t18_tmp705
-        raw_fd = __xar_t18_tmp708
-        tmo = __xar_t18_tmp711
+    __xar_t18_tmp713 = (__xar_t18_tmp712 if al_truthy(__xar_t18_tmp710) else None)
+    __xar_t18_tmp714 = ((__xar_t18_tmp703).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp713) else None)
+    __xar_t18_tmp715 = (
+        ((sym(":timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp714 is None) else True)
+        if al_truthy(__xar_t18_tmp713)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp713) and al_truthy(__xar_t18_tmp715)):
+        gate = __xar_t18_tmp705
+        sid = __xar_t18_tmp708
+        raw_fd = __xar_t18_tmp711
+        tmo = __xar_t18_tmp714
         me: Pid[AcrHttp__TlsGateAns] = self()
         nonce = sys_time_ns()
         res = acr_http__tls_gate_request(gate, AcrHttp__TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (tmo if (tmo > 0) else 15000), raw_fd)
@@ -598,48 +609,48 @@ def acr_http__tls_gate_call(st: AcrHttp__HttpStreamHandle, wire: str, finish: bo
 # connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_start[K, U](rq: AcrHttp__HttpStreamReq, status0: int, headers: dict[K, U] | None) -> AcrHttp__HttpStreamHandle:
-    __xar_t18_tmp700 = rq
-    __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-    __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":fd")) if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp703 = (
-        ((sym(":fd") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-        if al_truthy(__xar_t18_tmp701)
-        else None
-    )
-    __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":method")) if al_truthy(__xar_t18_tmp704) else None)
+    __xar_t18_tmp703 = rq
+    __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+    __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":fd")) if al_truthy(__xar_t18_tmp704) else None)
     __xar_t18_tmp706 = (
-        ((sym(":method") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+        ((sym(":fd") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
         if al_truthy(__xar_t18_tmp704)
         else None
     )
     __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-    __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":version")) if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":method")) if al_truthy(__xar_t18_tmp707) else None)
     __xar_t18_tmp709 = (
-        ((sym(":version") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+        ((sym(":method") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
         if al_truthy(__xar_t18_tmp707)
         else None
     )
     __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
-    __xar_t18_tmp711 = ((__xar_t18_tmp700).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp710) else None)
+    __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":version")) if al_truthy(__xar_t18_tmp710) else None)
     __xar_t18_tmp712 = (
-        ((sym(":keep-alive") in __xar_t18_tmp700) if (__xar_t18_tmp711 is None) else True)
+        ((sym(":version") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
         if al_truthy(__xar_t18_tmp710)
         else None
     )
     __xar_t18_tmp713 = (__xar_t18_tmp712 if al_truthy(__xar_t18_tmp710) else None)
-    __xar_t18_tmp714 = ((__xar_t18_tmp700).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp713) else None)
+    __xar_t18_tmp714 = ((__xar_t18_tmp703).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp713) else None)
     __xar_t18_tmp715 = (
-        ((sym(":write-timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp714 is None) else True)
+        ((sym(":keep-alive") in __xar_t18_tmp703) if (__xar_t18_tmp714 is None) else True)
         if al_truthy(__xar_t18_tmp713)
         else None
     )
-    if (al_truthy(__xar_t18_tmp713) and al_truthy(__xar_t18_tmp715)):
-        fd = __xar_t18_tmp702
-        method = __xar_t18_tmp705
-        version = __xar_t18_tmp708
-        req_ka = __xar_t18_tmp711
-        tmo = __xar_t18_tmp714
+    __xar_t18_tmp716 = (__xar_t18_tmp715 if al_truthy(__xar_t18_tmp713) else None)
+    __xar_t18_tmp717 = ((__xar_t18_tmp703).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp716) else None)
+    __xar_t18_tmp718 = (
+        ((sym(":write-timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp717 is None) else True)
+        if al_truthy(__xar_t18_tmp716)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp716) and al_truthy(__xar_t18_tmp718)):
+        fd = __xar_t18_tmp705
+        method = __xar_t18_tmp708
+        version = __xar_t18_tmp711
+        req_ka = __xar_t18_tmp714
+        tmo = __xar_t18_tmp717
         status = valid_http_status(status0)
         no_body = al_or(status_no_body_p(status), lambda: al_equal(method, "HEAD"))
         raw = (al_bool((not al_truthy(no_body))) and al_equal(version, "HTTP/1.0"))
@@ -651,40 +662,40 @@ def acr_http__acr_http_stream_start[K, U](rq: AcrHttp__HttpStreamReq, status0: i
             else None
         )
         wire = stream_head_wire(status, hdrs, no_body, raw, ka_eff)
-        __xar_t18_tmp700_2 = rq
-        __xar_t18_tmp701_2 = (isinstance(__xar_t18_tmp700_2, dict))
-        __xar_t18_tmp702_2 = ((__xar_t18_tmp700_2).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp701_2) else None)
-        __xar_t18_tmp703_2 = (
-            ((sym(":tls-conn") in __xar_t18_tmp700_2) if (__xar_t18_tmp702_2 is None) else True)
-            if al_truthy(__xar_t18_tmp701_2)
-            else None
-        )
-        __xar_t18_tmp704_2 = (__xar_t18_tmp703_2 if al_truthy(__xar_t18_tmp701_2) else None)
-        __xar_t18_tmp705_2 = ((__xar_t18_tmp700_2).get(sym(":tls-owner")) if al_truthy(__xar_t18_tmp704_2) else None)
+        __xar_t18_tmp703_2 = rq
+        __xar_t18_tmp704_2 = (isinstance(__xar_t18_tmp703_2, dict))
+        __xar_t18_tmp705_2 = ((__xar_t18_tmp703_2).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp704_2) else None)
         __xar_t18_tmp706_2 = (
-            ((sym(":tls-owner") in __xar_t18_tmp700_2) if (__xar_t18_tmp705_2 is None) else True)
+            ((sym(":tls-conn") in __xar_t18_tmp703_2) if (__xar_t18_tmp705_2 is None) else True)
             if al_truthy(__xar_t18_tmp704_2)
             else None
         )
         __xar_t18_tmp707_2 = (__xar_t18_tmp706_2 if al_truthy(__xar_t18_tmp704_2) else None)
-        __xar_t18_tmp708_2 = ((__xar_t18_tmp700_2).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp707_2) else None)
+        __xar_t18_tmp708_2 = ((__xar_t18_tmp703_2).get(sym(":tls-owner")) if al_truthy(__xar_t18_tmp707_2) else None)
         __xar_t18_tmp709_2 = (
-            ((sym(":tls-gate") in __xar_t18_tmp700_2) if (__xar_t18_tmp708_2 is None) else True)
+            ((sym(":tls-owner") in __xar_t18_tmp703_2) if (__xar_t18_tmp708_2 is None) else True)
             if al_truthy(__xar_t18_tmp707_2)
             else None
         )
         __xar_t18_tmp710_2 = (__xar_t18_tmp709_2 if al_truthy(__xar_t18_tmp707_2) else None)
-        __xar_t18_tmp711_2 = ((__xar_t18_tmp700_2).get(sym(":tls-epoch")) if al_truthy(__xar_t18_tmp710_2) else None)
+        __xar_t18_tmp711_2 = ((__xar_t18_tmp703_2).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp710_2) else None)
         __xar_t18_tmp712_2 = (
-            ((sym(":tls-epoch") in __xar_t18_tmp700_2) if (__xar_t18_tmp711_2 is None) else True)
+            ((sym(":tls-gate") in __xar_t18_tmp703_2) if (__xar_t18_tmp711_2 is None) else True)
             if al_truthy(__xar_t18_tmp710_2)
             else None
         )
-        if (al_truthy(__xar_t18_tmp710_2) and al_truthy(__xar_t18_tmp712_2)):
-            tls_conn = __xar_t18_tmp702_2
-            owner = __xar_t18_tmp705_2
-            gate = __xar_t18_tmp708_2
-            epoch = __xar_t18_tmp711_2
+        __xar_t18_tmp713_2 = (__xar_t18_tmp712_2 if al_truthy(__xar_t18_tmp710_2) else None)
+        __xar_t18_tmp714_2 = ((__xar_t18_tmp703_2).get(sym(":tls-epoch")) if al_truthy(__xar_t18_tmp713_2) else None)
+        __xar_t18_tmp715_2 = (
+            ((sym(":tls-epoch") in __xar_t18_tmp703_2) if (__xar_t18_tmp714_2 is None) else True)
+            if al_truthy(__xar_t18_tmp713_2)
+            else None
+        )
+        if (al_truthy(__xar_t18_tmp713_2) and al_truthy(__xar_t18_tmp715_2)):
+            tls_conn = __xar_t18_tmp705_2
+            owner = __xar_t18_tmp708_2
+            gate = __xar_t18_tmp711_2
+            epoch = __xar_t18_tmp714_2
             me: Pid[AcrHttp__TlsGateAns] = self()
             if al_equal(me, owner):
                 raw_fd = acr_http__tls_conn_fd(tls_conn)
@@ -712,14 +723,14 @@ def acr_http__acr_http_stream_start[K, U](rq: AcrHttp__HttpStreamReq, status0: i
                     sym(":raw"): None
                 }
         else:
-            __xar_t18_tmp701_3 = (isinstance(__xar_t18_tmp700_2, dict))
-            __xar_t18_tmp702_3 = ((__xar_t18_tmp700_2).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp701_3) else None)
-            __xar_t18_tmp703_3 = (
-                ((sym(":tls-conn") in __xar_t18_tmp700_2) if (__xar_t18_tmp702_3 is None) else True)
-                if al_truthy(__xar_t18_tmp701_3)
+            __xar_t18_tmp704_3 = (isinstance(__xar_t18_tmp703_2, dict))
+            __xar_t18_tmp705_3 = ((__xar_t18_tmp703_2).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp704_3) else None)
+            __xar_t18_tmp706_3 = (
+                ((sym(":tls-conn") in __xar_t18_tmp703_2) if (__xar_t18_tmp705_3 is None) else True)
+                if al_truthy(__xar_t18_tmp704_3)
                 else None
             )
-            if (al_truthy(__xar_t18_tmp701_3) and al_truthy(__xar_t18_tmp703_3)):
+            if (al_truthy(__xar_t18_tmp704_3) and al_truthy(__xar_t18_tmp706_3)):
                 return {
                     sym(":fd"): fd,
                     sym(":keep-alive"): None,
@@ -730,11 +741,11 @@ def acr_http__acr_http_stream_start[K, U](rq: AcrHttp__HttpStreamReq, status0: i
                 }
             else:
                 ok = (
-                    lambda __xar_t18_tmp700_3:
+                    lambda __xar_t18_tmp703_3:
                         (
                             None
-                            if (__xar_t18_tmp700_3 is None)
-                            else (lambda nw: al_bool(al_num_eq(nw, al_len(wire))))(__xar_t18_tmp700_3)
+                            if (__xar_t18_tmp703_3 is None)
+                            else (lambda nw: al_bool(al_num_eq(nw, al_len(wire))))(__xar_t18_tmp703_3)
                         )
                 )(net.acr_tcp_write_opt(fd, wire, tmo))
                 return {
@@ -752,69 +763,69 @@ def acr_http__acr_http_stream_start[K, U](rq: AcrHttp__HttpStreamReq, status0: i
 # handle st (HTTP or HTTPS), returning t on success.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_chunk(st: AcrHttp__HttpStreamHandle, data: str) -> bool:
-    __xar_t18_tmp700 = st
-    __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-    __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":ok")) if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp703 = (
-        ((sym(":ok") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-        if al_truthy(__xar_t18_tmp701)
-        else None
-    )
-    __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":no-body")) if al_truthy(__xar_t18_tmp704) else None)
+    __xar_t18_tmp703 = st
+    __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+    __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":ok")) if al_truthy(__xar_t18_tmp704) else None)
     __xar_t18_tmp706 = (
-        ((sym(":no-body") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+        ((sym(":ok") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
         if al_truthy(__xar_t18_tmp704)
         else None
     )
     __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-    __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":fd")) if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":no-body")) if al_truthy(__xar_t18_tmp707) else None)
     __xar_t18_tmp709 = (
-        ((sym(":fd") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+        ((sym(":no-body") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
         if al_truthy(__xar_t18_tmp707)
         else None
     )
     __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
-    __xar_t18_tmp711 = ((__xar_t18_tmp700).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp710) else None)
+    __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":fd")) if al_truthy(__xar_t18_tmp710) else None)
     __xar_t18_tmp712 = (
-        ((sym(":timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp711 is None) else True)
+        ((sym(":fd") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
         if al_truthy(__xar_t18_tmp710)
         else None
     )
     __xar_t18_tmp713 = (__xar_t18_tmp712 if al_truthy(__xar_t18_tmp710) else None)
-    __xar_t18_tmp714 = ((__xar_t18_tmp700).get(sym(":raw")) if al_truthy(__xar_t18_tmp713) else None)
+    __xar_t18_tmp714 = ((__xar_t18_tmp703).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp713) else None)
     __xar_t18_tmp715 = (
-        ((sym(":raw") in __xar_t18_tmp700) if (__xar_t18_tmp714 is None) else True)
+        ((sym(":timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp714 is None) else True)
         if al_truthy(__xar_t18_tmp713)
         else None
     )
     __xar_t18_tmp716 = (__xar_t18_tmp715 if al_truthy(__xar_t18_tmp713) else None)
-    __xar_t18_tmp717 = ((__xar_t18_tmp700).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp716) else None)
+    __xar_t18_tmp717 = ((__xar_t18_tmp703).get(sym(":raw")) if al_truthy(__xar_t18_tmp716) else None)
     __xar_t18_tmp718 = (
-        ((sym(":tls-gate") in __xar_t18_tmp700) if (__xar_t18_tmp717 is None) else True)
+        ((sym(":raw") in __xar_t18_tmp703) if (__xar_t18_tmp717 is None) else True)
         if al_truthy(__xar_t18_tmp716)
         else None
     )
-    if al_truthy(__xar_t18_tmp716):
-        ok = __xar_t18_tmp702
-        no_body = __xar_t18_tmp705
-        fd = __xar_t18_tmp708
-        tmo = __xar_t18_tmp711
-        raw = __xar_t18_tmp714
-        gate = __xar_t18_tmp717
+    __xar_t18_tmp719 = (__xar_t18_tmp718 if al_truthy(__xar_t18_tmp716) else None)
+    __xar_t18_tmp720 = ((__xar_t18_tmp703).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp719) else None)
+    __xar_t18_tmp721 = (
+        ((sym(":tls-gate") in __xar_t18_tmp703) if (__xar_t18_tmp720 is None) else True)
+        if al_truthy(__xar_t18_tmp719)
+        else None
+    )
+    if al_truthy(__xar_t18_tmp719):
+        ok = __xar_t18_tmp705
+        no_body = __xar_t18_tmp708
+        fd = __xar_t18_tmp711
+        tmo = __xar_t18_tmp714
+        raw = __xar_t18_tmp717
+        gate = __xar_t18_tmp720
         if (not al_truthy(ok)):
             return None
         elif (al_truthy(no_body) or al_num_eq(al_len(data), 0)):
             return True
         else:
             frame = (data if al_truthy(raw) else (int_to_hex(al_len(data)) + "\r\n" + data + "\r\n"))
-            __xar_t18_tmp700_2 = gate
-            if (__xar_t18_tmp700_2 is None):
-                __xar_t18_tmp700_3 = net.acr_tcp_write_opt(fd, frame, tmo)
-                if (__xar_t18_tmp700_3 is None):
+            __xar_t18_tmp703_2 = gate
+            if (__xar_t18_tmp703_2 is None):
+                __xar_t18_tmp703_3 = net.acr_tcp_write_opt(fd, frame, tmo)
+                if (__xar_t18_tmp703_3 is None):
                     return None
                 else:
-                    nw = __xar_t18_tmp700_3
+                    nw = __xar_t18_tmp703_3
                     return al_bool(al_num_eq(nw, al_len(frame)))
             else:
                 return acr_http__tls_gate_call(st, frame, None)
@@ -825,64 +836,64 @@ def acr_http__acr_http_stream_chunk(st: AcrHttp__HttpStreamHandle, data: str) ->
 # returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_end(st: AcrHttp__HttpStreamHandle) -> AcrHttp__HttpStreamDone:
-    __xar_t18_tmp700 = st
-    __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-    __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":ok")) if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp703 = (
-        ((sym(":ok") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-        if al_truthy(__xar_t18_tmp701)
-        else None
-    )
-    __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-    __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp704) else None)
+    __xar_t18_tmp703 = st
+    __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+    __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":ok")) if al_truthy(__xar_t18_tmp704) else None)
     __xar_t18_tmp706 = (
-        ((sym(":keep-alive") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+        ((sym(":ok") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
         if al_truthy(__xar_t18_tmp704)
         else None
     )
     __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-    __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":no-body")) if al_truthy(__xar_t18_tmp707) else None)
+    __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp707) else None)
     __xar_t18_tmp709 = (
-        ((sym(":no-body") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+        ((sym(":keep-alive") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
         if al_truthy(__xar_t18_tmp707)
         else None
     )
     __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
-    __xar_t18_tmp711 = ((__xar_t18_tmp700).get(sym(":raw")) if al_truthy(__xar_t18_tmp710) else None)
+    __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":no-body")) if al_truthy(__xar_t18_tmp710) else None)
     __xar_t18_tmp712 = (
-        ((sym(":raw") in __xar_t18_tmp700) if (__xar_t18_tmp711 is None) else True)
+        ((sym(":no-body") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
         if al_truthy(__xar_t18_tmp710)
         else None
     )
     __xar_t18_tmp713 = (__xar_t18_tmp712 if al_truthy(__xar_t18_tmp710) else None)
-    __xar_t18_tmp714 = ((__xar_t18_tmp700).get(sym(":fd")) if al_truthy(__xar_t18_tmp713) else None)
+    __xar_t18_tmp714 = ((__xar_t18_tmp703).get(sym(":raw")) if al_truthy(__xar_t18_tmp713) else None)
     __xar_t18_tmp715 = (
-        ((sym(":fd") in __xar_t18_tmp700) if (__xar_t18_tmp714 is None) else True)
+        ((sym(":raw") in __xar_t18_tmp703) if (__xar_t18_tmp714 is None) else True)
         if al_truthy(__xar_t18_tmp713)
         else None
     )
     __xar_t18_tmp716 = (__xar_t18_tmp715 if al_truthy(__xar_t18_tmp713) else None)
-    __xar_t18_tmp717 = ((__xar_t18_tmp700).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp716) else None)
+    __xar_t18_tmp717 = ((__xar_t18_tmp703).get(sym(":fd")) if al_truthy(__xar_t18_tmp716) else None)
     __xar_t18_tmp718 = (
-        ((sym(":timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp717 is None) else True)
+        ((sym(":fd") in __xar_t18_tmp703) if (__xar_t18_tmp717 is None) else True)
         if al_truthy(__xar_t18_tmp716)
         else None
     )
     __xar_t18_tmp719 = (__xar_t18_tmp718 if al_truthy(__xar_t18_tmp716) else None)
-    __xar_t18_tmp720 = ((__xar_t18_tmp700).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp719) else None)
+    __xar_t18_tmp720 = ((__xar_t18_tmp703).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp719) else None)
     __xar_t18_tmp721 = (
-        ((sym(":tls-gate") in __xar_t18_tmp700) if (__xar_t18_tmp720 is None) else True)
+        ((sym(":timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp720 is None) else True)
         if al_truthy(__xar_t18_tmp719)
         else None
     )
-    if al_truthy(__xar_t18_tmp719):
-        ok = __xar_t18_tmp702
-        ka = __xar_t18_tmp705
-        no_body = __xar_t18_tmp708
-        raw = __xar_t18_tmp711
-        fd = __xar_t18_tmp714
-        tmo = __xar_t18_tmp717
-        gate = __xar_t18_tmp720
+    __xar_t18_tmp722 = (__xar_t18_tmp721 if al_truthy(__xar_t18_tmp719) else None)
+    __xar_t18_tmp723 = ((__xar_t18_tmp703).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp722) else None)
+    __xar_t18_tmp724 = (
+        ((sym(":tls-gate") in __xar_t18_tmp703) if (__xar_t18_tmp723 is None) else True)
+        if al_truthy(__xar_t18_tmp722)
+        else None
+    )
+    if al_truthy(__xar_t18_tmp722):
+        ok = __xar_t18_tmp705
+        ka = __xar_t18_tmp708
+        no_body = __xar_t18_tmp711
+        raw = __xar_t18_tmp714
+        fd = __xar_t18_tmp717
+        tmo = __xar_t18_tmp720
+        gate = __xar_t18_tmp723
         if (not al_truthy(ok)):
             return {sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None}
         elif (not (gate is None)):
@@ -896,11 +907,11 @@ def acr_http__acr_http_stream_end(st: AcrHttp__HttpStreamHandle) -> AcrHttp__Htt
             return {sym(":streamed"): True, sym(":keep-alive"): ka, sym(":ok"): True}
         else:
             wrote_ok = (
-                lambda __xar_t18_tmp700_2:
+                lambda __xar_t18_tmp703_2:
                     (
                         None
-                        if (__xar_t18_tmp700_2 is None)
-                        else (lambda nw: al_bool(al_num_eq(nw, 5)))(__xar_t18_tmp700_2)
+                        if (__xar_t18_tmp703_2 is None)
+                        else (lambda nw: al_bool(al_num_eq(nw, 5)))(__xar_t18_tmp703_2)
                     )
             )(net.acr_tcp_write_opt(fd, "0\r\n\r\n", tmo))
             return {
@@ -952,11 +963,11 @@ def acr_http__send_file_zero_copy[K, U](fd: int, method: str, req_ka: bool, tmo:
     if ((body_cnt + al_len(wire)) > 1152921504606846975):
         return acr_http__acr_http_text(500, "Internal Server Error")
     else:
-        __xar_t18_tmp700 = net.acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = net.acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo)
+        if (__xar_t18_tmp703 is None):
             return {sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None}
         else:
-            nw = __xar_t18_tmp700
+            nw = __xar_t18_tmp703
             if (nw < 0):
                 return acr_http__acr_http_text(404, "Not Found")
             else:
@@ -985,51 +996,51 @@ def acr_http__acr_http_send_file[K, U](rq: AcrHttp__HttpSendFileReq, status0: in
     elif (head(st) > 1152921504606846975):
         return acr_http__acr_http_text(500, "Internal Server Error")
     else:
-        __xar_t18_tmp700 = rq
-        __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-        __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp703 = (
-            ((sym(":tls-conn") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
+        __xar_t18_tmp703 = rq
+        __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+        __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp706 = (
+            ((sym(":tls-conn") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        if (al_truthy(__xar_t18_tmp701) and al_truthy(__xar_t18_tmp703)):
+        if (al_truthy(__xar_t18_tmp704) and al_truthy(__xar_t18_tmp706)):
             return acr_http__send_file_read_fallback(status, hdrs, closes, path)
         else:
-            __xar_t18_tmp701_2 = (isinstance(__xar_t18_tmp700, dict))
-            __xar_t18_tmp702_2 = ((__xar_t18_tmp700).get(sym(":fd")) if al_truthy(__xar_t18_tmp701_2) else None)
-            __xar_t18_tmp703_2 = (
-                ((sym(":fd") in __xar_t18_tmp700) if (__xar_t18_tmp702_2 is None) else True)
-                if al_truthy(__xar_t18_tmp701_2)
+            __xar_t18_tmp704_2 = (isinstance(__xar_t18_tmp703, dict))
+            __xar_t18_tmp705_2 = ((__xar_t18_tmp703).get(sym(":fd")) if al_truthy(__xar_t18_tmp704_2) else None)
+            __xar_t18_tmp706_2 = (
+                ((sym(":fd") in __xar_t18_tmp703) if (__xar_t18_tmp705_2 is None) else True)
+                if al_truthy(__xar_t18_tmp704_2)
                 else None
             )
-            __xar_t18_tmp704 = (__xar_t18_tmp703_2 if al_truthy(__xar_t18_tmp701_2) else None)
-            __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":method")) if al_truthy(__xar_t18_tmp704) else None)
-            __xar_t18_tmp706 = (
-                ((sym(":method") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
-                if al_truthy(__xar_t18_tmp704)
-                else None
-            )
-            __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-            __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp707) else None)
+            __xar_t18_tmp707 = (__xar_t18_tmp706_2 if al_truthy(__xar_t18_tmp704_2) else None)
+            __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":method")) if al_truthy(__xar_t18_tmp707) else None)
             __xar_t18_tmp709 = (
-                ((sym(":keep-alive") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+                ((sym(":method") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
                 if al_truthy(__xar_t18_tmp707)
                 else None
             )
-            __xar_t18_tmp710 = ((__xar_t18_tmp700).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp707) else None)
-            __xar_t18_tmp711 = (
-                ((sym(":write-timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp710 is None) else True)
-                if al_truthy(__xar_t18_tmp707)
+            __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
+            __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp710) else None)
+            __xar_t18_tmp712 = (
+                ((sym(":keep-alive") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
+                if al_truthy(__xar_t18_tmp710)
                 else None
             )
-            if al_truthy(__xar_t18_tmp707):
-                __xar_t18_tmp712 = (__xar_t18_tmp708 if al_truthy(__xar_t18_tmp709) else None)
-                __xar_t18_tmp713 = (__xar_t18_tmp710 if al_truthy(__xar_t18_tmp711) else 15000)
-                fd = __xar_t18_tmp702_2
-                method = __xar_t18_tmp705
-                req_ka = __xar_t18_tmp712
-                tmo = __xar_t18_tmp713
+            __xar_t18_tmp713 = ((__xar_t18_tmp703).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp710) else None)
+            __xar_t18_tmp714 = (
+                ((sym(":write-timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp713 is None) else True)
+                if al_truthy(__xar_t18_tmp710)
+                else None
+            )
+            if al_truthy(__xar_t18_tmp710):
+                __xar_t18_tmp715 = (__xar_t18_tmp711 if al_truthy(__xar_t18_tmp712) else None)
+                __xar_t18_tmp716 = (__xar_t18_tmp713 if al_truthy(__xar_t18_tmp714) else 15000)
+                fd = __xar_t18_tmp705_2
+                method = __xar_t18_tmp708
+                req_ka = __xar_t18_tmp715
+                tmo = __xar_t18_tmp716
                 return acr_http__send_file_zero_copy(fd, method, req_ka, tmo, status, hdrs, closes, path, head(st))
             else:
                 return acr_http__send_file_read_fallback(status, hdrs, closes, path)
@@ -1076,8 +1087,8 @@ def acr_http__index_routes(routes: list[AcrHttp__Route], rank: int, exact: AcrHt
             return acr_http__index_routes(tail(routes), al_wrap((rank + 1)), exact, cons(rank, dynamic))
         else:
             paths = (
-                lambda __xar_t18_tmp700:
-                    ({} if (__xar_t18_tmp700 is None) else (lambda old: old)(__xar_t18_tmp700))
+                lambda __xar_t18_tmp703:
+                    ({} if (__xar_t18_tmp703 is None) else (lambda old: old)(__xar_t18_tmp703))
             )(exact.get(method))
             return acr_http__index_routes(tail(routes), al_wrap((rank + 1)), (exact if (path in paths) else map_put(exact, method, map_put(paths, path, rank))), dynamic)
 
@@ -1135,19 +1146,19 @@ def acr_http__acr_http_router_typed(routes: list[AcrHttp__Route]) -> Callable[[A
         dynamic = tail(table)
         entries: list[AcrHttp__Route] = vec(*routes)
         return (lambda req: (
-            lambda __xar_t18_tmp700:
+            lambda __xar_t18_tmp703:
                 (
-                    lambda __xar_t18_tmp701:
+                    lambda __xar_t18_tmp704:
                         (
-                            lambda __xar_t18_tmp702:
+                            lambda __xar_t18_tmp705:
                                 (
-                                    lambda __xar_t18_tmp703:
+                                    lambda __xar_t18_tmp706:
                                         (
-                                            lambda __xar_t18_tmp704:
+                                            lambda __xar_t18_tmp707:
                                                 (
-                                                    lambda __xar_t18_tmp705:
+                                                    lambda __xar_t18_tmp708:
                                                         (
-                                                            lambda __xar_t18_tmp706:
+                                                            lambda __xar_t18_tmp709:
                                                                 (
                                                                     (
                                                                         lambda method, path:
@@ -1155,31 +1166,31 @@ def acr_http__acr_http_router_typed(routes: list[AcrHttp__Route]) -> Callable[[A
                                                                                 lambda hit:
                                                                                     acr_http__route_dispatch_loop(entries, dynamic, req, method, path, hit)
                                                                             )((
-                                                                                    lambda __xar_t18_tmp700_2:
+                                                                                    lambda __xar_t18_tmp703_2:
                                                                                         (
                                                                                             None
-                                                                                            if (__xar_t18_tmp700_2 is None)
-                                                                                            else (lambda by_path: by_path.get(path))(__xar_t18_tmp700_2)
+                                                                                            if (__xar_t18_tmp703_2 is None)
+                                                                                            else (lambda by_path: by_path.get(path))(__xar_t18_tmp703_2)
                                                                                         )
                                                                                 )(exact.get(method)))
-                                                                    )(__xar_t18_tmp702, __xar_t18_tmp705)
-                                                                    if (al_truthy(__xar_t18_tmp704) and al_truthy(__xar_t18_tmp706))
+                                                                    )(__xar_t18_tmp705, __xar_t18_tmp708)
+                                                                    if (al_truthy(__xar_t18_tmp707) and al_truthy(__xar_t18_tmp709))
                                                                     else raise_err("Match failure")
                                                                 )
                                                         )((
-                                                                ((sym(":path") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
-                                                                if al_truthy(__xar_t18_tmp704)
+                                                                ((sym(":path") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
+                                                                if al_truthy(__xar_t18_tmp707)
                                                                 else None
                                                             ))
-                                                )(((__xar_t18_tmp700).get(sym(":path")) if al_truthy(__xar_t18_tmp704) else None))
-                                        )((__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None))
+                                                )(((__xar_t18_tmp703).get(sym(":path")) if al_truthy(__xar_t18_tmp707) else None))
+                                        )((__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None))
                                 )((
-                                        ((sym(":method") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-                                        if al_truthy(__xar_t18_tmp701)
+                                        ((sym(":method") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
+                                        if al_truthy(__xar_t18_tmp704)
                                         else None
                                     ))
-                        )(((__xar_t18_tmp700).get(sym(":method")) if al_truthy(__xar_t18_tmp701) else None))
-                )((isinstance(__xar_t18_tmp700, dict)))
+                        )(((__xar_t18_tmp703).get(sym(":method")) if al_truthy(__xar_t18_tmp704) else None))
+                )((isinstance(__xar_t18_tmp703, dict)))
         )(req))
 
 # Route table built from a legacy untyped route list: its handlers publish no effects, so the
@@ -1489,11 +1500,11 @@ def acr_http__serve_keep_alive_miss[V](fd: int, resp: dict[str, V], head_p: bool
 def acr_http__serve_keep_alive[V, Q](fd: int, handler: Callable[[Q], dict[str, V]], req: Q, head_p: bool, wr_tmo: int, cache: AcrHttp__WireCache) -> AcrHttp__WireCache | None:
     resp = handler(req)
     if (al_eq(resp, al_at(cache, 7)) and (not (resp is None)) and al_eq(head_p, al_at(cache, 5))):
-        __xar_t18_tmp700 = acr_http____acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = acr_http____acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo)
+        if (__xar_t18_tmp703 is None):
             return None
         else:
-            nw = __xar_t18_tmp700
+            nw = __xar_t18_tmp703
             if al_num_eq(nw, al_at(cache, 4)):
                 return cache
             else:
@@ -1516,11 +1527,11 @@ def acr_http__serve_fresh_keep_alive[V](fd: int, resp: dict[str, V], head_p: boo
         al_eq(body0, al_at(cache, 1)) and
         al_eq(ct, al_at(cache, 2)) and
         al_eq(head_p, al_at(cache, 5))):
-        __xar_t18_tmp700 = acr_http____acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = acr_http____acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo)
+        if (__xar_t18_tmp703 is None):
             return None
         else:
-            nw = __xar_t18_tmp700
+            nw = __xar_t18_tmp703
             if al_num_eq(nw, al_at(cache, 4)):
                 return cache
             else:
@@ -1593,21 +1604,21 @@ def acr_http__conn_serve_delta_enter[V, U, R](fd: int, handler: Callable[[AcrHtt
     wel = al_wrap((wlen - suflen))
     wtail7 = (bytes_u56_at(nwire, al_wrap((wel - 7))) if (wel >= 7) else -1)
     if ((not (cresp is None)) and al_eq(resp, cresp)):
-        __xar_t18_tmp700 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
+        if (__xar_t18_tmp703 is None):
             return sym("done")
         else:
-            nw = __xar_t18_tmp700
+            nw = __xar_t18_tmp703
             if al_num_eq(nw, cwlen):
                 return acr_http__conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, wlen, wtail7, nreq, nhdrs, al_at(memo, 0), al_at(memo, 1), al_at(memo, 2), suflen, al_at(memo, 4), head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
             else:
                 return sym("done")
     else:
-        __xar_t18_tmp700 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
+        if (__xar_t18_tmp703 is None):
             return sym("done")
         else:
-            nc = __xar_t18_tmp700
+            nc = __xar_t18_tmp703
             return acr_http__conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, wlen, wtail7, nreq, nhdrs, al_at(memo, 0), al_at(memo, 1), al_at(memo, 2), suflen, al_at(memo, 4), head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (al_at(nc, 7) if al_eq(head_p, al_at(nc, 5)) else None))
 
 # Cold fallback for conn-serve-memo when the inline 7-byte SWAR fast path sees OWS, obs-text, long values or CTLs.
@@ -1691,21 +1702,21 @@ def acr_http__conn_serve_memo[V, U, R](fd: int, handler: Callable[[AcrHttp__Http
             if al_truthy(same_val):
                 resp = handler((sym("req") if al_num_eq(0, 1) else req))
                 if ((not (cresp is None)) and al_eq(resp, cresp)):
-                    __xar_t18_tmp700 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
-                    if (__xar_t18_tmp700 is None):
+                    __xar_t18_tmp703 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
+                    if (__xar_t18_tmp703 is None):
                         return sym("done")
                     else:
-                        nw = __xar_t18_tmp700
+                        nw = __xar_t18_tmp703
                         if al_num_eq(nw, cwlen):
                             return acr_http__conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                         else:
                             return sym("done")
                 else:
-                    __xar_t18_tmp700 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
-                    if (__xar_t18_tmp700 is None):
+                    __xar_t18_tmp703 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
+                    if (__xar_t18_tmp703 is None):
                         return sym("done")
                     else:
-                        nc = __xar_t18_tmp700
+                        nc = __xar_t18_tmp703
                         return acr_http__conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (al_at(nc, 7) if al_eq(head_p, al_at(nc, 5)) else None))
             else:
                 vl = al_wrap((nel - vlo0))
@@ -1725,21 +1736,21 @@ def acr_http__conn_serve_memo[V, U, R](fd: int, handler: Callable[[AcrHttp__Http
                     nreq = map_put(req, sym(":headers"), (req.get(sym(":headers")) if al_num_eq(0, 1) else nhdrs))
                     resp = handler((sym("req") if al_num_eq(0, 1) else nreq))
                     if ((not (cresp is None)) and al_eq(resp, cresp)):
-                        __xar_t18_tmp700 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
-                        if (__xar_t18_tmp700 is None):
+                        __xar_t18_tmp703 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
+                        if (__xar_t18_tmp703 is None):
                             return sym("done")
                         else:
-                            nw = __xar_t18_tmp700
+                            nw = __xar_t18_tmp703
                             if al_num_eq(nw, cwlen):
                                 return acr_http__conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                             else:
                                 return sym("done")
                     else:
-                        __xar_t18_tmp700 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
-                        if (__xar_t18_tmp700 is None):
+                        __xar_t18_tmp703 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
+                        if (__xar_t18_tmp703 is None):
                             return sym("done")
                         else:
-                            nc = __xar_t18_tmp700
+                            nc = __xar_t18_tmp703
                             return acr_http__conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (al_at(nc, 7) if al_eq(head_p, al_at(nc, 5)) else None))
 
 # Direct keep-alive loop for byte-identical GET/HEAD requests; promotes to conn-serve-memo on a single non-framing
@@ -1765,21 +1776,21 @@ def acr_http__conn_serve_exact[V, U, R](fd: int, handler: Callable[[AcrHttp__Htt
         else:
             resp = handler((sym("req") if al_num_eq(0, 1) else req))
             if ((not (cresp is None)) and al_eq(resp, cresp)):
-                __xar_t18_tmp700 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
-                if (__xar_t18_tmp700 is None):
+                __xar_t18_tmp703 = acr_http____acr_rt_tcp_write(fd, cwire, wr_tmo)
+                if (__xar_t18_tmp703 is None):
                     return sym("done")
                 else:
-                    nw = __xar_t18_tmp700
+                    nw = __xar_t18_tmp703
                     if al_num_eq(nw, cwlen):
                         return acr_http__conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, req, hdrs, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                     else:
                         return sym("done")
             else:
-                __xar_t18_tmp700 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
-                if (__xar_t18_tmp700 is None):
+                __xar_t18_tmp703 = acr_http__serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache)
+                if (__xar_t18_tmp703 is None):
                     return sym("done")
                 else:
-                    nc = __xar_t18_tmp700
+                    nc = __xar_t18_tmp703
                     return acr_http__conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, req, hdrs, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (al_at(nc, 7) if al_eq(head_p, al_at(nc, 5)) else None))
 
 # Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
@@ -1790,40 +1801,40 @@ def acr_http__conn_serve_loop[V](fd: int, buf: str, start: int, handler: Callabl
     if (rem_reqs <= 0):
         return sym("max-requests")
     else:
-        __xar_t18_tmp700 = cfg
-        __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-        __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":read-timeout-ms")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp703 = (
-            ((sym(":read-timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
-            else None
-        )
-        __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp703 = cfg
+        __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+        __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":read-timeout-ms")) if al_truthy(__xar_t18_tmp704) else None)
         __xar_t18_tmp706 = (
-            ((sym(":write-timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+            ((sym(":read-timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
             if al_truthy(__xar_t18_tmp704)
             else None
         )
         __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-        __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":max-header-bytes")) if al_truthy(__xar_t18_tmp707) else None)
+        __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp707) else None)
         __xar_t18_tmp709 = (
-            ((sym(":max-header-bytes") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+            ((sym(":write-timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
             if al_truthy(__xar_t18_tmp707)
             else None
         )
         __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
-        __xar_t18_tmp711 = ((__xar_t18_tmp700).get(sym(":max-body-bytes")) if al_truthy(__xar_t18_tmp710) else None)
+        __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":max-header-bytes")) if al_truthy(__xar_t18_tmp710) else None)
         __xar_t18_tmp712 = (
-            ((sym(":max-body-bytes") in __xar_t18_tmp700) if (__xar_t18_tmp711 is None) else True)
+            ((sym(":max-header-bytes") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
             if al_truthy(__xar_t18_tmp710)
             else None
         )
-        if (al_truthy(__xar_t18_tmp710) and al_truthy(__xar_t18_tmp712)):
-            rd_tmo = __xar_t18_tmp702
-            wr_tmo = __xar_t18_tmp705
-            max_hdr = __xar_t18_tmp708
-            max_body = __xar_t18_tmp711
+        __xar_t18_tmp713 = (__xar_t18_tmp712 if al_truthy(__xar_t18_tmp710) else None)
+        __xar_t18_tmp714 = ((__xar_t18_tmp703).get(sym(":max-body-bytes")) if al_truthy(__xar_t18_tmp713) else None)
+        __xar_t18_tmp715 = (
+            ((sym(":max-body-bytes") in __xar_t18_tmp703) if (__xar_t18_tmp714 is None) else True)
+            if al_truthy(__xar_t18_tmp713)
+            else None
+        )
+        if (al_truthy(__xar_t18_tmp713) and al_truthy(__xar_t18_tmp715)):
+            rd_tmo = __xar_t18_tmp705
+            wr_tmo = __xar_t18_tmp708
+            max_hdr = __xar_t18_tmp711
+            max_body = __xar_t18_tmp714
             rr = read_http_request_from(fd, buf, start, rd_tmo, max_hdr, max_body, wr_tmo, prev)
             req0 = al_at(rr, 2)
             if ((not al_eq(al_at(rr, 0), sym("ok"))) or (req0 is None)):
@@ -1838,32 +1849,32 @@ def acr_http__conn_serve_loop[V](fd: int, buf: str, start: int, handler: Callabl
                     None
                 return tag
             else:
-                __xar_t18_tmp700_2 = req0
-                __xar_t18_tmp701_2 = (isinstance(__xar_t18_tmp700_2, dict))
-                __xar_t18_tmp702_2 = ((__xar_t18_tmp700_2).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp701_2) else None)
-                __xar_t18_tmp703_2 = (
-                    ((sym(":keep-alive") in __xar_t18_tmp700_2) if (__xar_t18_tmp702_2 is None) else True)
-                    if al_truthy(__xar_t18_tmp701_2)
-                    else None
-                )
-                __xar_t18_tmp704_2 = (__xar_t18_tmp703_2 if al_truthy(__xar_t18_tmp701_2) else None)
-                __xar_t18_tmp705_2 = ((__xar_t18_tmp700_2).get(sym(":method")) if al_truthy(__xar_t18_tmp704_2) else None)
+                __xar_t18_tmp703_2 = req0
+                __xar_t18_tmp704_2 = (isinstance(__xar_t18_tmp703_2, dict))
+                __xar_t18_tmp705_2 = ((__xar_t18_tmp703_2).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp704_2) else None)
                 __xar_t18_tmp706_2 = (
-                    ((sym(":method") in __xar_t18_tmp700_2) if (__xar_t18_tmp705_2 is None) else True)
+                    ((sym(":keep-alive") in __xar_t18_tmp703_2) if (__xar_t18_tmp705_2 is None) else True)
                     if al_truthy(__xar_t18_tmp704_2)
                     else None
                 )
                 __xar_t18_tmp707_2 = (__xar_t18_tmp706_2 if al_truthy(__xar_t18_tmp704_2) else None)
-                __xar_t18_tmp708_2 = ((__xar_t18_tmp700_2).get(sym(":headers")) if al_truthy(__xar_t18_tmp707_2) else None)
+                __xar_t18_tmp708_2 = ((__xar_t18_tmp703_2).get(sym(":method")) if al_truthy(__xar_t18_tmp707_2) else None)
                 __xar_t18_tmp709_2 = (
-                    ((sym(":headers") in __xar_t18_tmp700_2) if (__xar_t18_tmp708_2 is None) else True)
+                    ((sym(":method") in __xar_t18_tmp703_2) if (__xar_t18_tmp708_2 is None) else True)
                     if al_truthy(__xar_t18_tmp707_2)
                     else None
                 )
-                if (al_truthy(__xar_t18_tmp707_2) and al_truthy(__xar_t18_tmp709_2)):
-                    req_ka = __xar_t18_tmp702_2
-                    method = __xar_t18_tmp705_2
-                    hdrs = __xar_t18_tmp708_2
+                __xar_t18_tmp710_2 = (__xar_t18_tmp709_2 if al_truthy(__xar_t18_tmp707_2) else None)
+                __xar_t18_tmp711_2 = ((__xar_t18_tmp703_2).get(sym(":headers")) if al_truthy(__xar_t18_tmp710_2) else None)
+                __xar_t18_tmp712_2 = (
+                    ((sym(":headers") in __xar_t18_tmp703_2) if (__xar_t18_tmp711_2 is None) else True)
+                    if al_truthy(__xar_t18_tmp710_2)
+                    else None
+                )
+                if (al_truthy(__xar_t18_tmp710_2) and al_truthy(__xar_t18_tmp712_2)):
+                    req_ka = __xar_t18_tmp705_2
+                    method = __xar_t18_tmp708_2
+                    hdrs = __xar_t18_tmp711_2
                     next_buf = al_at(rr, 3)
                     next_start = al_at(rr, 4)
                     ka = (al_bool((rem_reqs > 1)) if al_truthy(req_ka) else None)
@@ -1873,11 +1884,11 @@ def acr_http__conn_serve_loop[V](fd: int, buf: str, start: int, handler: Callabl
                         acr_http__serve_tcp_request(fd, handler, req, None, head_p, wr_tmo)
                         return sym("done")
                     else:
-                        __xar_t18_tmp700_3 = acr_http__serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache)
-                        if (__xar_t18_tmp700_3 is None):
+                        __xar_t18_tmp703_3 = acr_http__serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache)
+                        if (__xar_t18_tmp703_3 is None):
                             return sym("done")
                         else:
-                            next = __xar_t18_tmp700_3
+                            next = __xar_t18_tmp703_3
                             if al_truthy(al_at(rr, 5)):
                                 lim = al_wrap((max_hdr + 4))
                                 return acr_http__conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, al_len(next_buf), req, hdrs, head_p, (lim if (lim < 4096) else 4096), rd_tmo, wr_tmo, next, al_at(next, 3), al_at(next, 4), (al_at(next, 7) if al_eq(head_p, al_at(next, 5)) else None))
@@ -1959,11 +1970,11 @@ def acr_http__reaper_await_downs(active: dict[Pid[AcrHttp__HttpConnMsg], int], d
         if (rem_ms <= 0):
             return None
         else:
-            __xar_t18_tmp700 = recv_timeout(rem_ms)
-            if (__xar_t18_tmp700 is None):
+            __xar_t18_tmp703 = recv_timeout(rem_ms)
+            if (__xar_t18_tmp703 is None):
                 return None
             else:
-                got = __xar_t18_tmp700
+                got = __xar_t18_tmp703
                 msg = tail(got)
                 if (pairp(msg) and al_eq(head(msg), sym("down"))):
                     cpid = nth(1, msg)
@@ -2106,15 +2117,15 @@ def acr_http__acceptor_park() -> str:
 # local
 # !caps: (!io !actors)
 def acr_http__accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int) -> str:
-    __xar_t18_tmp700 = net.acr_tcp_accept_opt(lfd, poll_ms)
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = net.acr_tcp_accept_opt(lfd, poll_ms)
+    if (__xar_t18_tmp703 is None):
         if al_truthy(acr_http__listener_closed_p(lfd)):
             send(reaper, cons(sym("drained"), cons(self(), None)))
             return acr_http__acceptor_park()
         else:
             return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
     else:
-        cfd = __xar_t18_tmp700
+        cfd = __xar_t18_tmp703
         send(reaper, cfd)
         return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
 
@@ -2135,12 +2146,12 @@ def acr_http__bind_http_listeners(port: int, remaining: int, listeners: list[int
     if (remaining <= 0):
         return reverse(listeners)
     else:
-        __xar_t18_tmp700 = net.acr_tcp_listen_reuseport_opt(port)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = net.acr_tcp_listen_reuseport_opt(port)
+        if (__xar_t18_tmp703 is None):
             acr_http__close_http_listeners(listeners)
             return None
         else:
-            lp = __xar_t18_tmp700
+            lp = __xar_t18_tmp703
             return acr_http__bind_http_listeners(port, al_wrap((remaining - 1)), cons(head(lp), listeners))
 
 # Repeats a shared listener for concurrent accept actors without binding the port again.
@@ -2173,8 +2184,8 @@ def acr_http__http_listener_specs(listeners: list[int], reaper: Pid[AcrHttp__Htt
 # Build an HttpCfg record from optional startup options.
 # local
 def acr_http__build_http_cfg(opts: AcrHttp__HttpStartOpts | None) -> Httpcfg:
-    __xar_t18_tmp700 = opts
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = opts
+    if (__xar_t18_tmp703 is None):
         return {
             sym(":read-timeout-ms"): 15000,
             sym(":write-timeout-ms"): 15000,
@@ -2183,52 +2194,52 @@ def acr_http__build_http_cfg(opts: AcrHttp__HttpStartOpts | None) -> Httpcfg:
             sym(":max-keep-alive-requests"): 1000
         }
     else:
-        __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-        __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":read-timeout-ms")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp703 = (
-            ((sym(":read-timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
+        __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+        __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":read-timeout-ms")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp706 = (
+            ((sym(":read-timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        __xar_t18_tmp704 = ((__xar_t18_tmp700).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp705 = (
-            ((sym(":write-timeout-ms") in __xar_t18_tmp700) if (__xar_t18_tmp704 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
+        __xar_t18_tmp707 = ((__xar_t18_tmp703).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp708 = (
+            ((sym(":write-timeout-ms") in __xar_t18_tmp703) if (__xar_t18_tmp707 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        __xar_t18_tmp706 = ((__xar_t18_tmp700).get(sym(":max-header-bytes")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp707 = (
-            ((sym(":max-header-bytes") in __xar_t18_tmp700) if (__xar_t18_tmp706 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
-            else None
-        )
-        __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":max-body-bytes")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp709 = (
-            ((sym(":max-body-bytes") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
-            else None
-        )
+        __xar_t18_tmp709 = ((__xar_t18_tmp703).get(sym(":max-header-bytes")) if al_truthy(__xar_t18_tmp704) else None)
         __xar_t18_tmp710 = (
-            (__xar_t18_tmp700).get(sym(":max-keep-alive-requests"))
-            if al_truthy(__xar_t18_tmp701)
+            ((sym(":max-header-bytes") in __xar_t18_tmp703) if (__xar_t18_tmp709 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        __xar_t18_tmp711 = (
-            ((sym(":max-keep-alive-requests") in __xar_t18_tmp700) if (__xar_t18_tmp710 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
+        __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":max-body-bytes")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp712 = (
+            ((sym(":max-body-bytes") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        if al_truthy(__xar_t18_tmp701):
-            __xar_t18_tmp712 = (__xar_t18_tmp702 if al_truthy(__xar_t18_tmp703) else 15000)
-            __xar_t18_tmp713 = (__xar_t18_tmp704 if al_truthy(__xar_t18_tmp705) else 15000)
-            __xar_t18_tmp714 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp707) else 65536)
-            __xar_t18_tmp715 = (__xar_t18_tmp708 if al_truthy(__xar_t18_tmp709) else 16777216)
-            __xar_t18_tmp716 = (__xar_t18_tmp710 if al_truthy(__xar_t18_tmp711) else 1000)
-            rd = __xar_t18_tmp712
-            wr = __xar_t18_tmp713
-            mh = __xar_t18_tmp714
-            mb = __xar_t18_tmp715
-            mk = __xar_t18_tmp716
+        __xar_t18_tmp713 = (
+            (__xar_t18_tmp703).get(sym(":max-keep-alive-requests"))
+            if al_truthy(__xar_t18_tmp704)
+            else None
+        )
+        __xar_t18_tmp714 = (
+            ((sym(":max-keep-alive-requests") in __xar_t18_tmp703) if (__xar_t18_tmp713 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
+            else None
+        )
+        if al_truthy(__xar_t18_tmp704):
+            __xar_t18_tmp715 = (__xar_t18_tmp705 if al_truthy(__xar_t18_tmp706) else 15000)
+            __xar_t18_tmp716 = (__xar_t18_tmp707 if al_truthy(__xar_t18_tmp708) else 15000)
+            __xar_t18_tmp717 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp710) else 65536)
+            __xar_t18_tmp718 = (__xar_t18_tmp711 if al_truthy(__xar_t18_tmp712) else 16777216)
+            __xar_t18_tmp719 = (__xar_t18_tmp713 if al_truthy(__xar_t18_tmp714) else 1000)
+            rd = __xar_t18_tmp715
+            wr = __xar_t18_tmp716
+            mh = __xar_t18_tmp717
+            mb = __xar_t18_tmp718
+            mk = __xar_t18_tmp719
             return {
                 sym(":read-timeout-ms"): rd,
                 sym(":write-timeout-ms"): wr,
@@ -2243,15 +2254,15 @@ def acr_http__build_http_cfg(opts: AcrHttp__HttpStartOpts | None) -> Httpcfg:
 # local
 # !caps: (!io !actors !e)
 def acr_http__http_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], opts: AcrHttp__HttpStartOpts | None, n: int, reuseport: bool) -> AcrHttp__HttpServerHandle | None:
-    __xar_t18_tmp700 = (
+    __xar_t18_tmp703 = (
         net.acr_tcp_listen_reuseport_opt(port)
         if al_truthy(reuseport)
         else net.acr_tcp_listen_opt(port)
     )
-    if (__xar_t18_tmp700 is None):
+    if (__xar_t18_tmp703 is None):
         return None
     else:
-        lp = __xar_t18_tmp700
+        lp = __xar_t18_tmp703
         lfd = head(lp)
         bound_port = tail(lp)
         listeners = (
@@ -2265,28 +2276,28 @@ def acr_http__http_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq]
         else:
             cfg = acr_http__build_http_cfg(opts)
             poll_ms = (
-                lambda __xar_t18_tmp700_2:
+                lambda __xar_t18_tmp703_2:
                     (
-                        lambda __xar_t18_tmp701:
+                        lambda __xar_t18_tmp704:
                             (
-                                lambda __xar_t18_tmp702:
+                                lambda __xar_t18_tmp705:
                                     (
-                                        lambda __xar_t18_tmp703:
+                                        lambda __xar_t18_tmp706:
                                             (
                                                 (
-                                                    lambda __xar_t18_tmp704:
-                                                        (lambda p: p)(__xar_t18_tmp704)
-                                                )((__xar_t18_tmp702 if al_truthy(__xar_t18_tmp703) else 200))
-                                                if al_truthy(__xar_t18_tmp701)
+                                                    lambda __xar_t18_tmp707:
+                                                        (lambda p: p)(__xar_t18_tmp707)
+                                                )((__xar_t18_tmp705 if al_truthy(__xar_t18_tmp706) else 200))
+                                                if al_truthy(__xar_t18_tmp704)
                                                 else 200
                                             )
                                     )((
-                                            ((sym(":accept-poll-ms") in __xar_t18_tmp700_2) if (__xar_t18_tmp702 is None) else True)
-                                            if al_truthy(__xar_t18_tmp701)
+                                            ((sym(":accept-poll-ms") in __xar_t18_tmp703_2) if (__xar_t18_tmp705 is None) else True)
+                                            if al_truthy(__xar_t18_tmp704)
                                             else None
                                         ))
-                            )(((__xar_t18_tmp700_2).get(sym(":accept-poll-ms")) if al_truthy(__xar_t18_tmp701) else None))
-                    )((isinstance(__xar_t18_tmp700_2, dict)))
+                            )(((__xar_t18_tmp703_2).get(sym(":accept-poll-ms")) if al_truthy(__xar_t18_tmp704) else None))
+                    )((isinstance(__xar_t18_tmp703_2, dict)))
             )(opts)
             reaper: Pid[AcrHttp__HttpReaperMsg] = spawn((lambda : acr_http__conn_reaper_loop(handler, cfg, self(), {}, None)), None)
             specs = acr_http__http_listener_specs(accept_listeners, reaper, poll_ms, 0)
@@ -2314,28 +2325,28 @@ def acr_http__http_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq]
 # !caps: (!io !actors !e)
 def acr_http__acr_http_start[V](port: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], opts: AcrHttp__HttpStartOpts | None) -> AcrHttp__HttpServerHandle | None:
     def_n = (1 if (port < 0) else 4)
-    __xar_t18_tmp700 = opts
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = opts
+    if (__xar_t18_tmp703 is None):
         return acr_http__http_start_impl(port, handler, opts, def_n, None)
     else:
-        __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-        __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":acceptors")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp703 = (
-            ((sym(":acceptors") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
+        __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+        __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":acceptors")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp706 = (
+            ((sym(":acceptors") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        __xar_t18_tmp704 = ((__xar_t18_tmp700).get(sym(":reuseport")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp705 = (
-            ((sym(":reuseport") in __xar_t18_tmp700) if (__xar_t18_tmp704 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
+        __xar_t18_tmp707 = ((__xar_t18_tmp703).get(sym(":reuseport")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp708 = (
+            ((sym(":reuseport") in __xar_t18_tmp703) if (__xar_t18_tmp707 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        if al_truthy(__xar_t18_tmp701):
-            __xar_t18_tmp706 = (__xar_t18_tmp702 if al_truthy(__xar_t18_tmp703) else def_n)
-            __xar_t18_tmp707 = (__xar_t18_tmp704 if al_truthy(__xar_t18_tmp705) else None)
-            n = __xar_t18_tmp706
-            reuseport = __xar_t18_tmp707
+        if al_truthy(__xar_t18_tmp704):
+            __xar_t18_tmp709 = (__xar_t18_tmp705 if al_truthy(__xar_t18_tmp706) else def_n)
+            __xar_t18_tmp710 = (__xar_t18_tmp707 if al_truthy(__xar_t18_tmp708) else None)
+            n = __xar_t18_tmp709
+            reuseport = __xar_t18_tmp710
             return acr_http__http_start_impl(port, handler, opts, (1 if (n < 1) else (16 if (n > 16) else n)), reuseport)
         else:
             return raise_err("Match failure")
@@ -2352,19 +2363,19 @@ def acr_http__acr_http_serve[V](port: int, handler: Callable[[AcrHttp__HttpReq],
 
 # Returns the bound TCP port number of a running HTTP server handle.
 def acr_http__acr_http_port(handle: AcrHttp__HttpServerHandle | None) -> int:
-    __xar_t18_tmp700 = handle
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = handle
+    if (__xar_t18_tmp703 is None):
         raise RuntimeError("acr-http-port: nil server handle")
     else:
-        __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-        __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":port")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp703 = (
-            ((sym(":port") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
+        __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+        __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":port")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp706 = (
+            ((sym(":port") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
+            if al_truthy(__xar_t18_tmp704)
             else None
         )
-        if (al_truthy(__xar_t18_tmp701) and al_truthy(__xar_t18_tmp703)):
-            port = __xar_t18_tmp702
+        if (al_truthy(__xar_t18_tmp704) and al_truthy(__xar_t18_tmp706)):
+            port = __xar_t18_tmp705
             return port
         else:
             return raise_err("Match failure")
@@ -2398,57 +2409,57 @@ def acr_http__stop_await_down[P](child: P) -> bool:
 # Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
 # !caps: (!io !actors)
 def acr_http__acr_http_stop(handle: AcrHttp__HttpServerHandle | None) -> bool:
-    __xar_t18_tmp700 = handle
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = handle
+    if (__xar_t18_tmp703 is None):
         return None
     else:
-        __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-        __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":sup")) if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp703 = (
-            ((sym(":sup") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-            if al_truthy(__xar_t18_tmp701)
-            else None
-        )
-        __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-        __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":lfd")) if al_truthy(__xar_t18_tmp704) else None)
+        __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+        __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":sup")) if al_truthy(__xar_t18_tmp704) else None)
         __xar_t18_tmp706 = (
-            ((sym(":lfd") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+            ((sym(":sup") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
             if al_truthy(__xar_t18_tmp704)
             else None
         )
         __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
-        __xar_t18_tmp708 = ((__xar_t18_tmp700).get(sym(":reaper")) if al_truthy(__xar_t18_tmp707) else None)
+        __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":lfd")) if al_truthy(__xar_t18_tmp707) else None)
         __xar_t18_tmp709 = (
-            ((sym(":reaper") in __xar_t18_tmp700) if (__xar_t18_tmp708 is None) else True)
+            ((sym(":lfd") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
             if al_truthy(__xar_t18_tmp707)
             else None
         )
         __xar_t18_tmp710 = (__xar_t18_tmp709 if al_truthy(__xar_t18_tmp707) else None)
-        __xar_t18_tmp711 = ((__xar_t18_tmp700).get(sym(":acceptors")) if al_truthy(__xar_t18_tmp710) else None)
+        __xar_t18_tmp711 = ((__xar_t18_tmp703).get(sym(":reaper")) if al_truthy(__xar_t18_tmp710) else None)
         __xar_t18_tmp712 = (
-            ((sym(":acceptors") in __xar_t18_tmp700) if (__xar_t18_tmp711 is None) else True)
+            ((sym(":reaper") in __xar_t18_tmp703) if (__xar_t18_tmp711 is None) else True)
             if al_truthy(__xar_t18_tmp710)
             else None
         )
-        if al_truthy(__xar_t18_tmp710):
-            __xar_t18_tmp713 = (__xar_t18_tmp711 if al_truthy(__xar_t18_tmp712) else 1)
-            sup_pid = __xar_t18_tmp702
-            lfd = __xar_t18_tmp705
-            reaper = __xar_t18_tmp708
-            acceptors = __xar_t18_tmp713
+        __xar_t18_tmp713 = (__xar_t18_tmp712 if al_truthy(__xar_t18_tmp710) else None)
+        __xar_t18_tmp714 = ((__xar_t18_tmp703).get(sym(":acceptors")) if al_truthy(__xar_t18_tmp713) else None)
+        __xar_t18_tmp715 = (
+            ((sym(":acceptors") in __xar_t18_tmp703) if (__xar_t18_tmp714 is None) else True)
+            if al_truthy(__xar_t18_tmp713)
+            else None
+        )
+        if al_truthy(__xar_t18_tmp713):
+            __xar_t18_tmp716 = (__xar_t18_tmp714 if al_truthy(__xar_t18_tmp715) else 1)
+            sup_pid = __xar_t18_tmp705
+            lfd = __xar_t18_tmp708
+            reaper = __xar_t18_tmp711
+            acceptors = __xar_t18_tmp716
             me: Pid[sup.Supnotice] = self()
             monitor(reaper)
             send(reaper, cons(sym("drain"), cons(acceptors, cons(me, None))))
-            __xar_t18_tmp700_2 = handle
-            __xar_t18_tmp701_2 = (isinstance(__xar_t18_tmp700_2, dict))
-            __xar_t18_tmp702_2 = ((__xar_t18_tmp700_2).get(sym(":listeners")) if al_truthy(__xar_t18_tmp701_2) else None)
-            __xar_t18_tmp703_2 = (
-                ((sym(":listeners") in __xar_t18_tmp700_2) if (__xar_t18_tmp702_2 is None) else True)
-                if al_truthy(__xar_t18_tmp701_2)
+            __xar_t18_tmp703_2 = handle
+            __xar_t18_tmp704_2 = (isinstance(__xar_t18_tmp703_2, dict))
+            __xar_t18_tmp705_2 = ((__xar_t18_tmp703_2).get(sym(":listeners")) if al_truthy(__xar_t18_tmp704_2) else None)
+            __xar_t18_tmp706_2 = (
+                ((sym(":listeners") in __xar_t18_tmp703_2) if (__xar_t18_tmp705_2 is None) else True)
+                if al_truthy(__xar_t18_tmp704_2)
                 else None
             )
-            if (al_truthy(__xar_t18_tmp701_2) and al_truthy(__xar_t18_tmp703_2)):
-                ls = __xar_t18_tmp702_2
+            if (al_truthy(__xar_t18_tmp704_2) and al_truthy(__xar_t18_tmp706_2)):
+                ls = __xar_t18_tmp705_2
                 acr_http__close_http_listeners(ls)
             else:
                 net.acr_tcp_close(lfd)
@@ -2505,7 +2516,7 @@ def acr_http__https_close_gate(me: Pid[AcrHttp__TlsGateAns], gate: Pid[AcrHttp__
 # if a stream claimed it, settling the gate on failure). Returns the TLSConnection for close_notify, or nil.
 # local
 # !caps: (!io !actors !e)
-def acr_http__https_conn_serve_loop[V](conn: tls.Tlsconnection, buf: str, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, rem_reqs: int, gate0: Pid[AcrHttp__TlsGateCmd] | None, epoch: int) -> tls.Tlsconnection | None:
+def acr_http__https_conn_serve_loop[V](cfd: int, conn: tls.Tlsconnection, buf: str, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, rem_reqs: int, gate0: Pid[AcrHttp__TlsGateCmd] | None, epoch: int) -> tls.Tlsconnection | None:
     if (rem_reqs <= 0):
         return conn
     else:
@@ -2523,31 +2534,31 @@ def acr_http__https_conn_serve_loop[V](conn: tls.Tlsconnection, buf: str, handle
             else:
                 return c1
         else:
-            __xar_t18_tmp700 = req0
-            __xar_t18_tmp701 = (isinstance(__xar_t18_tmp700, dict))
-            __xar_t18_tmp702 = ((__xar_t18_tmp700).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp701) else None)
-            __xar_t18_tmp703 = (
-                ((sym(":keep-alive") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-                if al_truthy(__xar_t18_tmp701)
-                else None
-            )
-            __xar_t18_tmp704 = (__xar_t18_tmp703 if al_truthy(__xar_t18_tmp701) else None)
-            __xar_t18_tmp705 = ((__xar_t18_tmp700).get(sym(":method")) if al_truthy(__xar_t18_tmp704) else None)
+            __xar_t18_tmp703 = req0
+            __xar_t18_tmp704 = (isinstance(__xar_t18_tmp703, dict))
+            __xar_t18_tmp705 = ((__xar_t18_tmp703).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp704) else None)
             __xar_t18_tmp706 = (
-                ((sym(":method") in __xar_t18_tmp700) if (__xar_t18_tmp705 is None) else True)
+                ((sym(":keep-alive") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
                 if al_truthy(__xar_t18_tmp704)
                 else None
             )
-            if (al_truthy(__xar_t18_tmp704) and al_truthy(__xar_t18_tmp706)):
-                req_ka = __xar_t18_tmp702
-                method = __xar_t18_tmp705
+            __xar_t18_tmp707 = (__xar_t18_tmp706 if al_truthy(__xar_t18_tmp704) else None)
+            __xar_t18_tmp708 = ((__xar_t18_tmp703).get(sym(":method")) if al_truthy(__xar_t18_tmp707) else None)
+            __xar_t18_tmp709 = (
+                ((sym(":method") in __xar_t18_tmp703) if (__xar_t18_tmp708 is None) else True)
+                if al_truthy(__xar_t18_tmp707)
+                else None
+            )
+            if (al_truthy(__xar_t18_tmp707) and al_truthy(__xar_t18_tmp709)):
+                req_ka = __xar_t18_tmp705
+                method = __xar_t18_tmp708
                 me: Pid[AcrHttp__TlsGateAns] = self()
                 gate = (
-                    lambda __xar_t18_tmp700_2:
+                    lambda __xar_t18_tmp703_2:
                         (
                             acr_http__tls_gate_spawn(me)
-                            if (__xar_t18_tmp700_2 is None)
-                            else (lambda g: g)(__xar_t18_tmp700_2)
+                            if (__xar_t18_tmp703_2 is None)
+                            else (lambda g: g)(__xar_t18_tmp703_2)
                         )
                 )(gate0)
                 next_buf = al_at(rr, 3)
@@ -2562,16 +2573,16 @@ def acr_http__https_conn_serve_loop[V](conn: tls.Tlsconnection, buf: str, handle
                 if al_truthy(streamed):
                     closed = acr_http__https_close_gate(me, gate, epoch, cfg, c1)
                     if al_eq(al_at(closed, 0), sym("done")):
-                        __xar_t18_tmp700_2 = al_at(closed, 1)
-                        if (__xar_t18_tmp700_2 is None):
+                        __xar_t18_tmp703_2 = al_at(closed, 1)
+                        if (__xar_t18_tmp703_2 is None):
                             return None
                         else:
-                            cf = __xar_t18_tmp700_2
+                            cf = __xar_t18_tmp703_2
                             if (al_truthy(ka) and
                                 al_truthy(al_at(closed, 2)) and
                                 (sym(":keep-alive") in resp) and
                                 (not (resp.get(sym(":keep-alive")) is None))):
-                                return acr_http__https_conn_serve_loop(cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
+                                return acr_http__https_conn_serve_loop(cfd, cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
                             else:
                                 return cf
                     else:
@@ -2596,20 +2607,27 @@ def acr_http__https_conn_serve_loop[V](conn: tls.Tlsconnection, buf: str, handle
                         if al_truthy(valid)
                         else None
                     )
-                    c2 = acr_http__tls_write_http_response_parts(c1, status, hdrs, body, ka2, (head_p if al_truthy(valid) else None))
-                    __xar_t18_tmp700_2 = c2
-                    if (__xar_t18_tmp700_2 is None):
+                    if al_truthy(ka2):
+                        c2 = acr_http__tls_write_http_response_parts(c1, status, hdrs, body, True, (head_p if al_truthy(valid) else None))
+                        __xar_t18_tmp703_2 = c2
+                        if (__xar_t18_tmp703_2 is None):
+                            closed = acr_http__https_close_gate(me, gate, epoch, cfg, c1)
+                            if al_eq(al_at(closed, 0), sym("done")):
+                                return al_at(closed, 1)
+                            else:
+                                return None
+                        else:
+                            cf = __xar_t18_tmp703_2
+                            return acr_http__https_conn_serve_loop(cfd, cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, epoch)
+                    elif al_truthy(acr_http__tls_write_http_response_parts_close(c1, status, hdrs, body, (head_p if al_truthy(valid) else None))):
+                        acr_http__linger_drain(cfd, 20)
+                        return None
+                    else:
                         closed = acr_http__https_close_gate(me, gate, epoch, cfg, c1)
                         if al_eq(al_at(closed, 0), sym("done")):
                             return al_at(closed, 1)
                         else:
                             return None
-                    else:
-                        cf = __xar_t18_tmp700_2
-                        if al_truthy(ka2):
-                            return acr_http__https_conn_serve_loop(cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, epoch)
-                        else:
-                            return cf
             else:
                 return raise_err("Match failure")
 
@@ -2619,25 +2637,25 @@ def acr_http__https_conn_serve_loop[V](conn: tls.Tlsconnection, buf: str, handle
 # local
 # !caps: (!io !fs-ro !actors !e)
 def acr_http__https_conn_actor[V](cfd: int, tcfg: tls.Tlsservercfg | None, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, hs_tmo: int, reaper: Pid[AcrHttp__HttpsReaperMsg]) -> str:
-    __xar_t18_tmp700 = (
-        lambda __xar_t18_tmp700:
+    __xar_t18_tmp703 = (
+        lambda __xar_t18_tmp703:
             (
                 None
-                if (__xar_t18_tmp700 is None)
-                else (lambda tc: tls.acr_tls_accept_fd_opts(cfd, tc, hs_tmo))(__xar_t18_tmp700)
+                if (__xar_t18_tmp703 is None)
+                else (lambda tc: tls.acr_tls_accept_fd_opts(cfd, tc, hs_tmo))(__xar_t18_tmp703)
             )
     )(tcfg)
-    if (__xar_t18_tmp700 is None):
+    if (__xar_t18_tmp703 is None):
         net.acr_tcp_close(cfd)
         send(reaper, cons(sym("closed"), cons(self(), None)))
         return sym("bad-handshake")
     else:
-        conn = __xar_t18_tmp700
-        __xar_t18_tmp700_2 = acr_http__https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1)
-        if (__xar_t18_tmp700_2 is None):
+        conn = __xar_t18_tmp703
+        __xar_t18_tmp703_2 = acr_http__https_conn_serve_loop(cfd, conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1)
+        if (__xar_t18_tmp703_2 is None):
             None
         else:
-            final_conn = __xar_t18_tmp700_2
+            final_conn = __xar_t18_tmp703_2
             tls.acr_tls_close_notify(final_conn)
             acr_http__linger_drain(cfd, 20)
         net.acr_tcp_close(cfd)
@@ -2655,11 +2673,11 @@ def acr_http__https_reaper_await_downs(active: dict[Pid[AcrHttp__HttpConnMsg], i
         if (rem_ms <= 0):
             return None
         else:
-            __xar_t18_tmp700 = recv_timeout(rem_ms)
-            if (__xar_t18_tmp700 is None):
+            __xar_t18_tmp703 = recv_timeout(rem_ms)
+            if (__xar_t18_tmp703 is None):
                 return None
             else:
-                got = __xar_t18_tmp700
+                got = __xar_t18_tmp703
                 msg = tail(got)
                 if (pairp(msg) and al_eq(head(msg), sym("down"))):
                     cpid = nth(1, msg)
@@ -2716,15 +2734,15 @@ def acr_http__https_reaper_loop[V](tcfg: tls.Tlsservercfg | None, handler: Calla
 # local
 # !caps: (!io !actors)
 def acr_http__https_accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpsReaperMsg], poll_ms: int) -> str:
-    __xar_t18_tmp700 = net.acr_tcp_accept_opt(lfd, poll_ms)
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = net.acr_tcp_accept_opt(lfd, poll_ms)
+    if (__xar_t18_tmp703 is None):
         if al_truthy(acr_http__listener_closed_p(lfd)):
             send(reaper, cons(sym("drained"), cons(self(), None)))
             return acr_http__acceptor_park()
         else:
             return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
     else:
-        cfd = __xar_t18_tmp700
+        cfd = __xar_t18_tmp703
         send(reaper, cons(sym("accept-fd"), cons(cfd, None)))
         return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
 
@@ -2732,66 +2750,66 @@ def acr_http__https_accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpsReaper
 # local
 # !caps: (!io !fs-ro !actors !e)
 def acr_http__https_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], tcfg: tls.Tlsservercfg, opts: AcrHttp__HttpStartOpts | None) -> AcrHttp__HttpServerHandle | None:
-    __xar_t18_tmp700 = net.acr_tcp_listen_opt(port)
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = net.acr_tcp_listen_opt(port)
+    if (__xar_t18_tmp703 is None):
         return None
     else:
-        lp = __xar_t18_tmp700
+        lp = __xar_t18_tmp703
         lfd = head(lp)
         bound_port = tail(lp)
         cfg = acr_http__build_http_cfg(opts)
         rd_tmo = cfg.get(sym(":read-timeout-ms"))
         hs_tmo = (
-            lambda __xar_t18_tmp700_2:
+            lambda __xar_t18_tmp703_2:
                 (
-                    lambda __xar_t18_tmp701:
+                    lambda __xar_t18_tmp704:
                         (
-                            lambda __xar_t18_tmp702:
+                            lambda __xar_t18_tmp705:
                                 (
-                                    lambda __xar_t18_tmp703:
+                                    lambda __xar_t18_tmp706:
                                         (
                                             (
-                                                lambda __xar_t18_tmp704:
-                                                    (lambda h: h)(__xar_t18_tmp704)
-                                            )((__xar_t18_tmp702 if al_truthy(__xar_t18_tmp703) else rd_tmo))
-                                            if al_truthy(__xar_t18_tmp701)
+                                                lambda __xar_t18_tmp707:
+                                                    (lambda h: h)(__xar_t18_tmp707)
+                                            )((__xar_t18_tmp705 if al_truthy(__xar_t18_tmp706) else rd_tmo))
+                                            if al_truthy(__xar_t18_tmp704)
                                             else rd_tmo
                                         )
                                 )((
-                                        ((sym(":handshake-timeout-ms") in __xar_t18_tmp700_2) if (__xar_t18_tmp702 is None) else True)
-                                        if al_truthy(__xar_t18_tmp701)
+                                        ((sym(":handshake-timeout-ms") in __xar_t18_tmp703_2) if (__xar_t18_tmp705 is None) else True)
+                                        if al_truthy(__xar_t18_tmp704)
                                         else None
                                     ))
                         )((
-                                (__xar_t18_tmp700_2).get(sym(":handshake-timeout-ms"))
-                                if al_truthy(__xar_t18_tmp701)
+                                (__xar_t18_tmp703_2).get(sym(":handshake-timeout-ms"))
+                                if al_truthy(__xar_t18_tmp704)
                                 else None
                             ))
-                )((isinstance(__xar_t18_tmp700_2, dict)))
+                )((isinstance(__xar_t18_tmp703_2, dict)))
         )(opts)
         poll_ms = (
-            lambda __xar_t18_tmp700_2:
+            lambda __xar_t18_tmp703_2:
                 (
-                    lambda __xar_t18_tmp701:
+                    lambda __xar_t18_tmp704:
                         (
-                            lambda __xar_t18_tmp702:
+                            lambda __xar_t18_tmp705:
                                 (
-                                    lambda __xar_t18_tmp703:
+                                    lambda __xar_t18_tmp706:
                                         (
                                             (
-                                                lambda __xar_t18_tmp704:
-                                                    (lambda p: p)(__xar_t18_tmp704)
-                                            )((__xar_t18_tmp702 if al_truthy(__xar_t18_tmp703) else 200))
-                                            if al_truthy(__xar_t18_tmp701)
+                                                lambda __xar_t18_tmp707:
+                                                    (lambda p: p)(__xar_t18_tmp707)
+                                            )((__xar_t18_tmp705 if al_truthy(__xar_t18_tmp706) else 200))
+                                            if al_truthy(__xar_t18_tmp704)
                                             else 200
                                         )
                                 )((
-                                        ((sym(":accept-poll-ms") in __xar_t18_tmp700_2) if (__xar_t18_tmp702 is None) else True)
-                                        if al_truthy(__xar_t18_tmp701)
+                                        ((sym(":accept-poll-ms") in __xar_t18_tmp703_2) if (__xar_t18_tmp705 is None) else True)
+                                        if al_truthy(__xar_t18_tmp704)
                                         else None
                                     ))
-                        )(((__xar_t18_tmp700_2).get(sym(":accept-poll-ms")) if al_truthy(__xar_t18_tmp701) else None))
-                )((isinstance(__xar_t18_tmp700_2, dict)))
+                        )(((__xar_t18_tmp703_2).get(sym(":accept-poll-ms")) if al_truthy(__xar_t18_tmp704) else None))
+                )((isinstance(__xar_t18_tmp703_2, dict)))
         )(opts)
         reaper: Pid[AcrHttp__HttpsReaperMsg] = spawn((lambda : acr_http__https_reaper_loop(tcfg, handler, cfg, hs_tmo, self(), {}, None)), None)
         specs = [
@@ -2829,35 +2847,35 @@ def acr_http__https_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq
 # !caps: (!io !fs-ro !actors !e)
 def acr_http__acr_https_serve_opts[V](port: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cert_der: str, priv_seed: str, opts: AcrHttp__HttpStartOpts | None) -> AcrHttp__HttpServerHandle | None:
     tickets = (
-        lambda __xar_t18_tmp700:
+        lambda __xar_t18_tmp703:
             (
-                lambda __xar_t18_tmp701:
+                lambda __xar_t18_tmp704:
                     (
-                        lambda __xar_t18_tmp702:
+                        lambda __xar_t18_tmp705:
                             (
-                                lambda __xar_t18_tmp703:
+                                lambda __xar_t18_tmp706:
                                     (
                                         (
-                                            lambda __xar_t18_tmp704:
-                                                (lambda enabled: enabled)(__xar_t18_tmp704)
-                                        )((__xar_t18_tmp702 if al_truthy(__xar_t18_tmp703) else None))
-                                        if al_truthy(__xar_t18_tmp701)
+                                            lambda __xar_t18_tmp707:
+                                                (lambda enabled: enabled)(__xar_t18_tmp707)
+                                        )((__xar_t18_tmp705 if al_truthy(__xar_t18_tmp706) else None))
+                                        if al_truthy(__xar_t18_tmp704)
                                         else None
                                     )
                             )((
-                                    ((sym(":tls-session-tickets") in __xar_t18_tmp700) if (__xar_t18_tmp702 is None) else True)
-                                    if al_truthy(__xar_t18_tmp701)
+                                    ((sym(":tls-session-tickets") in __xar_t18_tmp703) if (__xar_t18_tmp705 is None) else True)
+                                    if al_truthy(__xar_t18_tmp704)
                                     else None
                                 ))
-                    )(((__xar_t18_tmp700).get(sym(":tls-session-tickets")) if al_truthy(__xar_t18_tmp701) else None))
-            )((isinstance(__xar_t18_tmp700, dict)))
+                    )(((__xar_t18_tmp703).get(sym(":tls-session-tickets")) if al_truthy(__xar_t18_tmp704) else None))
+            )((isinstance(__xar_t18_tmp703, dict)))
     )(opts)
     topts = ({sym("session-tickets"): "true"} if al_truthy(tickets) else {})
-    __xar_t18_tmp700 = tls.acr_tls_server_cfg_opts(cert_der, priv_seed, topts)
-    if (__xar_t18_tmp700 is None):
+    __xar_t18_tmp703 = tls.acr_tls_server_cfg_opts(cert_der, priv_seed, topts)
+    if (__xar_t18_tmp703 is None):
         return None
     else:
-        tcfg = __xar_t18_tmp700
+        tcfg = __xar_t18_tmp703
         return acr_http__https_start_impl(port, handler, tcfg, opts)
 
 # Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
@@ -2905,11 +2923,11 @@ def acr_http__acr_https_connect_pinned(host: str, port: int, expected_pub: str, 
     if (not (al_truthy(wire_atom_p(host)) and al_num_eq(al_len(expected_pub), 32))):
         return None
     else:
-        __xar_t18_tmp700 = tls.acr_tls_connect_pinned(host, port, expected_pub, timeout_ms)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = tls.acr_tls_connect_pinned(host, port, expected_pub, timeout_ms)
+        if (__xar_t18_tmp703 is None):
             return None
         else:
-            conn = __xar_t18_tmp700
+            conn = __xar_t18_tmp703
             return acr_http__make_httpssession(conn, host, port, "")
 
 # Internal implementation of acr-https-session-request returning (? (pair HttpsSession HttpClientResp)).
@@ -2929,11 +2947,11 @@ def acr_http__https_session_request_impl[K, U](sess: AcrHttp__HttpsSession, meth
         port = acr_http__httpssession_port(sess)
         buf = acr_http__httpssession_buf(sess)
         wire = hc.format_http_request_wire(host, port, method, req_path, headers, body, True)
-        __xar_t18_tmp700 = tls.acr_tls_write(conn, wire)
-        if (__xar_t18_tmp700 is None):
+        __xar_t18_tmp703 = tls.acr_tls_write(conn, wire)
+        if (__xar_t18_tmp703 is None):
             return None
         else:
-            c2 = __xar_t18_tmp700
+            c2 = __xar_t18_tmp703
             rr = hc.tls_read_http_response_loop(c2, buf, method, timeout_ms, 16)
             resp = al_at(rr, 1)
             if (al_eq(al_at(rr, 0), sym("ok")) and (not (resp is None))):

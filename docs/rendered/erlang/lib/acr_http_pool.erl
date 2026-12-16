@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 115 fns, 17 structs | 70 effectful]
+% [Alien pure view (erlang) | 120 fns, 17 structs | 71 effectful]
 % effects: spawn=4
 -module(acr_http_pool).
 -export([http_pool_default_opts/0, http_pool_new/1, http_pool_request_opts/10, http_pool_dial/4, http_pool_dial_error/4, http_pool_request_pinned/9, http_pool_request/8, http_pool_stats/1, http_pool_close/1, http_pool_req_opts_default/1, http_pool_request_pinned_ex/9]).
@@ -18,17 +18,17 @@
 %% Aggregate runtime statistics snapshot returned by http-pool-stats.
 -record(httppoolstats, {requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, psk_tickets_cached, h2_conns_opened, h2_streams_muxed, idle_conns, active_conns}).
 
-%% Opaque handle to an actor-supervised connection pool.
--record(httppool, {coord, tok_gen, opts}).
+%% Opaque handle to an actor-supervised connection pool (base-h1/h2-tail precompute sorted TLS option hashes when 'sni is fixed).
+-record(httppool, {coord, tok_gen, opts, base_h1_tail, base_h2_tail}).
 
 %% One active multiplexed HTTP/2 client connection for an h2c/h2 origin (draining stops new checkouts).
 -record(h2slot, {id, client, in_flight, last_used_ns, draining}).
 
-%% Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters.
--record(originst, {idle, active, waiters, h2_slots, h2_connecting, h2_waiters, ticket}).
+%% Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket (plus cached wall-clock bounds), and waiters.
+-record(originst, {idle, active, waiters, h2_slots, h2_connecting, h2_waiters, ticket, ticket_recv, ticket_exp}).
 
-%% Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state.
--record(poolst, {opts, origins, leases, monitored, closing, close_waiters, next_h2_id, requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, h2_conns_opened, h2_streams_muxed}).
+%% Complete pool coordinator state including active holder leases, monitored PIDs, next idle eviction, and drain state.
+-record(poolst, {opts, origins, leases, monitored, closing, close_waiters, next_h2_id, next_evict, requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, h2_conns_opened, h2_streams_muxed}).
 
 %% Options of http-pool-request-pinned-ex: absolute monotonic deadline (net/acr-monotonic-ns), wire head cap
 %% (1..1 MiB, cumulative over interim heads), body cap (0 keeps 16 MiB) and no-reuse (fresh, closed after use).
@@ -130,7 +130,7 @@ httppoolstats_with_idle_conns(Rec, Val) -> Rec#httppoolstats{idle_conns = Val}.
 httppoolstats_active_conns(#httppoolstats{active_conns = Val}) -> Val.
 httppoolstats_with_active_conns(Rec, Val) -> Rec#httppoolstats{active_conns = Val}.
 
-make_httppool(Coord, TokGen, Opts) -> #httppool{coord = Coord, tok_gen = TokGen, opts = Opts}.
+make_httppool(Coord, TokGen, Opts, BaseH1Tail, BaseH2Tail) -> #httppool{coord = Coord, tok_gen = TokGen, opts = Opts, base_h1_tail = BaseH1Tail, base_h2_tail = BaseH2Tail}.
 httppool_p(X) -> is_record(X, httppool).
 httppool_coord(#httppool{coord = Val}) -> Val.
 httppool_with_coord(Rec, Val) -> Rec#httppool{coord = Val}.
@@ -138,6 +138,10 @@ httppool_tok_gen(#httppool{tok_gen = Val}) -> Val.
 httppool_with_tok_gen(Rec, Val) -> Rec#httppool{tok_gen = Val}.
 httppool_opts(#httppool{opts = Val}) -> Val.
 httppool_with_opts(Rec, Val) -> Rec#httppool{opts = Val}.
+httppool_base_h1_tail(#httppool{base_h1_tail = Val}) -> Val.
+httppool_with_base_h1_tail(Rec, Val) -> Rec#httppool{base_h1_tail = Val}.
+httppool_base_h2_tail(#httppool{base_h2_tail = Val}) -> Val.
+httppool_with_base_h2_tail(Rec, Val) -> Rec#httppool{base_h2_tail = Val}.
 
 %% Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn.
 % -spec http_pool_default_opts() -> httppoolopts().
@@ -185,16 +189,31 @@ tok_gen_loop(Seq, Coord) ->
     end.
 
 %% Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped.
+%% Uses ACR's lock-free process-wide reference generator when available, falling back to tok-gen on stock.
 % local
 % !caps: !actors
 % -spec next_tok(httppool()) -> integer().
 next_tok(Pool) ->
-    Me = self(),
-    (httppool_tok_gen(Pool) ! {toknext, Me}),
-    receive
-        {tokval, T0} -> T0
-    after 2000 ->
-        -1
+    case (not al_truthy(a___acr_rt_pid_alive(httppool_coord(Pool)))) of
+        true -> -1;
+        false ->
+            R = acr_ref:acr_make_ref(),
+            case (not (R =:= nil orelse R =:= [])) of
+                true -> R;
+                false ->
+                    Tg = httppool_tok_gen(Pool),
+                    case (Tg =:= nil orelse Tg =:= []) of
+                        true -> -1;
+                        false ->
+                            Me = self(),
+                            (Tg ! {toknext, Me}),
+                            receive
+                                {tokval, T0} -> T0
+                            after 2000 ->
+                                -1
+                            end
+                    end
+            end
     end.
 
 %% Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the runtime's registration-free liveness probe
@@ -281,6 +300,23 @@ hash_tls_opts_loop(M, Ks, Acc) ->
             hash_tls_opts_loop(M, al_cdr(Ks), al_cons((sha256(Ks0) ++ sha256(V)), Acc))
     end.
 
+%% Precompute the sorted hashed TLS-option tail when 'sni is already present in topts, else "" (fallback).
+% local
+% -spec tls_scope_tail(#{atom() => string()}, string()) -> string().
+tls_scope_tail(Topts, Alpn) ->
+    case (not maps:is_key(sni, Topts)) of
+        true -> "";
+        false ->
+            Insec = case (al_map_get_or(Topts, 'insecure-skip-verify', "false") =:= "true") of
+                true -> "true";
+                false -> "false"
+            end,
+            M0 = maps:remove('ephemeral-seed', maps:remove('timeout-ms', maps:remove('session-ticket', Topts))),
+            M1 = al_put(al_put(M0, alpn, Alpn), 'insecure-skip-verify', Insec),
+            Sorted = sort_sym_keys(maps:keys(M1), nil),
+            bytes_concat(hash_tls_opts_loop(M1, Sorted, nil))
+    end.
+
 %% Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
 %% options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
 % local
@@ -298,14 +334,22 @@ tls_scope_digest(Scheme, Host, Port, Topts, Alpn) ->
     Parts = hash_tls_opts_loop(M1, Sorted, [Hdr]),
     sha256(bytes_concat(Parts)).
 
-%% Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest.
+%% Canonical origin + security scope key using precomputed TLS option tail when available (byte-identical digest).
 % local
-% -spec origin_key_for(string(), string(), integer(), #{atom() => string()}) -> string().
-origin_key_for(Scheme, Host, Port, Topts) ->
+% -spec origin_key_for_fast(string(), string(), integer(), #{atom() => string()}, string()) -> string().
+origin_key_for_fast(Scheme, Host, Port, Topts, Tail) ->
     case (Scheme =:= "https") of
-        true -> ("https://" ++ Host ++ ":" ++ al_str(Port) ++ "#" ++ tls_scope_digest("https", Host, Port, Topts, "http/1.1"));
+        true -> D = case (al_len(Tail) > 0) of
+            true -> sha256(("alien-http-pool-tls-scope-v1" ++ sha256("https") ++ sha256(Host) ++ sha256(al_str(Port)) ++ Tail));
+            false -> tls_scope_digest("https", Host, Port, Topts, "http/1.1")
+        end,
+        ("https://" ++ Host ++ ":" ++ al_str(Port) ++ "#" ++ D);
         false -> case (Scheme =:= "h2") of
-            true -> ("h2://" ++ Host ++ ":" ++ al_str(Port) ++ "#" ++ tls_scope_digest("h2", Host, Port, Topts, "h2"));
+            true -> D_1 = case (al_len(Tail) > 0) of
+                true -> sha256(("alien-http-pool-tls-scope-v1" ++ sha256("h2") ++ sha256(Host) ++ sha256(al_str(Port)) ++ Tail));
+                false -> tls_scope_digest("h2", Host, Port, Topts, "h2")
+            end,
+            ("h2://" ++ Host ++ ":" ++ al_str(Port) ++ "#" ++ D_1);
             false -> (Scheme ++ "://" ++ Host ++ ":" ++ al_str(Port))
         end
     end.
@@ -398,7 +442,7 @@ h2slot_with_last_used_ns(Rec, Val) -> Rec#h2slot{last_used_ns = Val}.
 h2slot_draining(#h2slot{draining = Val}) -> Val.
 h2slot_with_draining(Rec, Val) -> Rec#h2slot{draining = Val}.
 
-make_originst(Idle, Active, Waiters, H2Slots, H2Connecting, H2Waiters, Ticket) -> #originst{idle = Idle, active = Active, waiters = Waiters, h2_slots = H2Slots, h2_connecting = H2Connecting, h2_waiters = H2Waiters, ticket = Ticket}.
+make_originst(Idle, Active, Waiters, H2Slots, H2Connecting, H2Waiters, Ticket, TicketRecv, TicketExp) -> #originst{idle = Idle, active = Active, waiters = Waiters, h2_slots = H2Slots, h2_connecting = H2Connecting, h2_waiters = H2Waiters, ticket = Ticket, ticket_recv = TicketRecv, ticket_exp = TicketExp}.
 originst_p(X) -> is_record(X, originst).
 originst_idle(#originst{idle = Val}) -> Val.
 originst_with_idle(Rec, Val) -> Rec#originst{idle = Val}.
@@ -414,8 +458,12 @@ originst_h2_waiters(#originst{h2_waiters = Val}) -> Val.
 originst_with_h2_waiters(Rec, Val) -> Rec#originst{h2_waiters = Val}.
 originst_ticket(#originst{ticket = Val}) -> Val.
 originst_with_ticket(Rec, Val) -> Rec#originst{ticket = Val}.
+originst_ticket_recv(#originst{ticket_recv = Val}) -> Val.
+originst_with_ticket_recv(Rec, Val) -> Rec#originst{ticket_recv = Val}.
+originst_ticket_exp(#originst{ticket_exp = Val}) -> Val.
+originst_with_ticket_exp(Rec, Val) -> Rec#originst{ticket_exp = Val}.
 
-make_poolst(Opts, Origins, Leases, Monitored, Closing, CloseWaiters, NextH2Id, Requests, Connects, Reuses, StaleRetries, IdleEvictions, PskResumptions, H2ConnsOpened, H2StreamsMuxed) -> #poolst{opts = Opts, origins = Origins, leases = Leases, monitored = Monitored, closing = Closing, close_waiters = CloseWaiters, next_h2_id = NextH2Id, requests = Requests, connects = Connects, reuses = Reuses, stale_retries = StaleRetries, idle_evictions = IdleEvictions, psk_resumptions = PskResumptions, h2_conns_opened = H2ConnsOpened, h2_streams_muxed = H2StreamsMuxed}.
+make_poolst(Opts, Origins, Leases, Monitored, Closing, CloseWaiters, NextH2Id, NextEvict, Requests, Connects, Reuses, StaleRetries, IdleEvictions, PskResumptions, H2ConnsOpened, H2StreamsMuxed) -> #poolst{opts = Opts, origins = Origins, leases = Leases, monitored = Monitored, closing = Closing, close_waiters = CloseWaiters, next_h2_id = NextH2Id, next_evict = NextEvict, requests = Requests, connects = Connects, reuses = Reuses, stale_retries = StaleRetries, idle_evictions = IdleEvictions, psk_resumptions = PskResumptions, h2_conns_opened = H2ConnsOpened, h2_streams_muxed = H2StreamsMuxed}.
 poolst_p(X) -> is_record(X, poolst).
 poolst_opts(#poolst{opts = Val}) -> Val.
 poolst_with_opts(Rec, Val) -> Rec#poolst{opts = Val}.
@@ -431,6 +479,8 @@ poolst_close_waiters(#poolst{close_waiters = Val}) -> Val.
 poolst_with_close_waiters(Rec, Val) -> Rec#poolst{close_waiters = Val}.
 poolst_next_h2_id(#poolst{next_h2_id = Val}) -> Val.
 poolst_with_next_h2_id(Rec, Val) -> Rec#poolst{next_h2_id = Val}.
+poolst_next_evict(#poolst{next_evict = Val}) -> Val.
+poolst_with_next_evict(Rec, Val) -> Rec#poolst{next_evict = Val}.
 poolst_requests(#poolst{requests = Val}) -> Val.
 poolst_with_requests(Rec, Val) -> Rec#poolst{requests = Val}.
 poolst_connects(#poolst{connects = Val}) -> Val.
@@ -452,7 +502,56 @@ poolst_with_h2_streams_muxed(Rec, Val) -> Rec#poolst{h2_streams_muxed = Val}.
 % local
 % -spec empty_origin() -> originst().
 empty_origin() ->
-    make_originst(nil, 0, nil, nil, 0, nil, "").
+    make_originst(nil, 0, nil, nil, 0, nil, "", 0, 0).
+
+%% Parse (received-at . expires-at) unix seconds from a scoped ACT1 ticket header in O(1), or (0 . 0) when invalid.
+% local
+% -spec ticket_bounds(string()) -> {integer(), integer()}.
+ticket_bounds(Ticket) ->
+    case ((al_len(Ticket) < 94) orelse
+        (not (al_at(Ticket, 32) =:= 65)) orelse
+        (not (al_at(Ticket, 33) =:= 67)) orelse
+        (not (al_at(Ticket, 34) =:= 84)) orelse
+        (not (al_at(Ticket, 35) =:= 49))) of
+        true -> al_cons(0, 0);
+        false ->
+            Rhi = bytes_u32be_at(Ticket, 38),
+            Rlo = bytes_u32be_at(Ticket, 42),
+            Recv = (al_wrap((Rhi bsl 32)) bor Rlo),
+            Life = bytes_u32be_at(Ticket, 46),
+            case ((Rhi < 0) orelse
+                (Rhi >= 268435456) orelse
+                (Recv < 0) orelse
+                (Life =< 0) orelse
+                (Life > 604800)) of
+                true -> al_cons(0, 0);
+                false -> al_cons(Recv, al_wrap((Recv + Life)))
+            end
+    end.
+
+%% Store a validated ticket and its O(1) wall-clock bounds on o.
+% local
+% -spec origin_set_ticket(originst(), string()) -> originst().
+origin_set_ticket(O, Ticket) ->
+    B = ticket_bounds(Ticket),
+    case (al_cdr(B) =< 0) of
+        true -> O;
+        false ->
+            originst_with_ticket_exp(
+                originst_with_ticket_recv(originst_with_ticket(O, Ticket), al_car(B)),
+                al_cdr(B)
+            )
+    end.
+
+%% Record an earlier idle-connection eviction timestamp on st when exp is positive.
+% local
+% -spec note_evict(poolst(), integer()) -> poolst().
+note_evict(St, Exp) ->
+    Cur = poolst_next_evict(St),
+    case ((Exp =< 0) orelse ((Cur > 0) andalso (Cur =< Exp))) of
+        true -> St;
+        false -> poolst_with_next_evict(St, Exp)
+    end.
 
 %% True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset.
 % local
@@ -623,27 +722,44 @@ h2_slots_idle_p(Xs) ->
 %% Evict expired connections and tickets, then drop origins with no remaining state.
 % local
 % !caps: (!io !actors !try)
-% -spec prune_all_origins(poolst(), list(string()), integer()) -> poolst().
-prune_all_origins(St, Ks, Now) ->
+% -spec prune_all_origins(poolst(), list(string()), integer(), integer()) -> poolst().
+prune_all_origins(St, Ks, Now, NowSec) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> St;
         false ->
             K = al_car(Ks),
             O = maps:get(K, poolst_origins(St), nil),
             IdleNs = al_wrap((httppoolopts_max_idle_ms(poolst_opts(St)) * 1000000)),
-            Pr1 = prune_idle_list(originst_idle(O), Now, nil, 0),
-            Pr2 = prune_h2_slots(originst_h2_slots(O), Now, IdleNs, nil, 0),
-            Ticket = fresh_ticket_or_empty(originst_ticket(O)),
-            O1 = originst_with_ticket(
-                originst_with_h2_slots(originst_with_idle(O, al_car(Pr1)), al_car(Pr2)),
-                Ticket
-            ),
+            Pr1 = case al_null(originst_idle(O)) of
+                true -> al_cons(nil, 0);
+                false -> prune_idle_list(originst_idle(O), Now, nil, 0)
+            end,
+            Pr2 = case al_null(originst_h2_slots(O)) of
+                true -> al_cons(nil, 0);
+                false -> prune_h2_slots(originst_h2_slots(O), Now, IdleNs, nil, 0)
+            end,
+            Tkt0 = originst_ticket(O),
+            TOk = ((al_len(Tkt0) > 0) andalso
+                (NowSec >= 0) andalso
+                (al_wrap((NowSec + 1)) >= originst_ticket_recv(O)) andalso
+                (NowSec < originst_ticket_exp(O))),
+            O1 = case al_truthy(TOk) of
+                true -> originst_with_h2_slots(originst_with_idle(O, al_car(Pr1)), al_car(Pr2));
+                false ->
+                    originst_with_ticket_exp(
+                        originst_with_ticket_recv(
+                            originst_with_ticket(originst_with_h2_slots(originst_with_idle(O, al_car(Pr1)), al_car(Pr2)), ""),
+                            0
+                        ),
+                        0
+                    )
+            end,
             Ev = al_wrap((al_cdr(Pr1) + al_cdr(Pr2))),
             Empty = case al_null(al_car(Pr1)) of
                 true ->
                     case al_null(al_car(Pr2)) of
                         true ->
-                            case (Ticket =:= "") of true -> origin_quiescent_p(O1); false -> nil end;
+                            case (not al_truthy(TOk)) of true -> origin_quiescent_p(O1); false -> nil end;
                         false -> nil
                     end;
                 false -> nil
@@ -659,7 +775,21 @@ prune_all_origins(St, Ks, Now) ->
                 ),
                 al_wrap((poolst_idle_evictions(St) + Ev))
             ),
-            prune_all_origins(St1, al_cdr(Ks), Now)
+            prune_all_origins(St1, al_cdr(Ks), Now, NowSec)
+    end.
+
+%% Run one full prune sweep and refresh PoolSt's cached next-evict deadline.
+% local
+% !caps: (!io !actors !try)
+% -spec prune_and_refresh(poolst(), integer()) -> poolst().
+prune_and_refresh(St, Now) ->
+    case al_truthy(poolst_closing(St)) of
+        true -> St;
+        false ->
+            St1 = prune_all_origins(St, maps:keys(poolst_origins(St)), Now, acr_tls_asn1:x509_now_seconds()),
+            IdleNs = al_wrap((httppoolopts_max_idle_ms(poolst_opts(St1)) * 1000000)),
+            Nxt = next_evict_ns(poolst_origins(St1), maps:keys(poolst_origins(St1)), IdleNs, 0),
+            poolst_with_next_evict(St1, Nxt)
     end.
 
 %% Bound retained origin keys, including those holding only idle sockets or TLS tickets.
@@ -1003,20 +1133,31 @@ abandon_h1(St, Origin, Holder, Tok, Handle) ->
 %% Handle an HTTP/1.1 or HTTPS checkout request for origin.
 % local
 % !caps: (!io !actors !try)
-% -spec coord_checkout_h1(poolst(), string(), pid(), integer(), integer()) -> poolst().
-coord_checkout_h1(St, Origin, ReplyTo, Tok, Now) ->
+% -spec coord_checkout_h1(poolst(), string(), pid(), integer()) -> poolst().
+coord_checkout_h1(St, Origin, ReplyTo, Tok) ->
     case al_truthy(poolst_closing(St)) of
         true ->
             safe_send(ReplyTo, {checkoutdenied, Tok, "pool closed"}),
             St;
         false ->
             O0 = al_map_get_or(poolst_origins(St), Origin, empty_origin()),
-            Pr = prune_idle_list(originst_idle(O0), Now, nil, 0),
-            O = originst_with_idle(O0, al_car(Pr)),
-            St0 = poolst_with_idle_evictions(
-                poolst_with_requests(St, al_wrap((poolst_requests(St) + 1))),
-                al_wrap((poolst_idle_evictions(St) + al_cdr(Pr)))
-            ),
+            Idle0 = originst_idle(O0),
+            Pr = case (Idle0 =:= nil orelse Idle0 =:= []) of
+                true -> al_cons(nil, 0);
+                false -> prune_idle_list(Idle0, acr_net:acr_monotonic_ns(), nil, 0)
+            end,
+            O = case (Idle0 =:= nil orelse Idle0 =:= []) of
+                true -> O0;
+                false -> originst_with_idle(O0, al_car(Pr))
+            end,
+            St0 = case (al_cdr(Pr) =:= 0) of
+                true -> poolst_with_requests(St, al_wrap((poolst_requests(St) + 1)));
+                false ->
+                    poolst_with_idle_evictions(
+                        poolst_with_requests(St, al_wrap((poolst_requests(St) + 1))),
+                        al_wrap((poolst_idle_evictions(St) + al_cdr(Pr)))
+                    )
+            end,
             Idle = originst_idle(O),
             MaxC = httppoolopts_max_conns_per_origin(poolst_opts(St0)),
             case (not (Idle =:= nil orelse Idle =:= [])) of
@@ -1206,7 +1347,11 @@ release_h1_core(St, Origin, Conn) ->
                 false -> al_cons(Conn, originst_idle(O1))
             end,
             O2_2 = originst_with_active(originst_with_idle(O1, Idle1), Act_1),
-            poolst_with_origins(St, al_put(poolst_origins(St), Origin, O2_2))
+            St1_1 = poolst_with_origins(St, al_put(poolst_origins(St), Origin, O2_2)),
+            case (Conn =:= nil orelse Conn =:= []) of
+                true -> St1_1;
+                false -> note_evict(St1_1, idle_expires(Conn))
+            end
         end
     end.
 
@@ -1227,7 +1372,7 @@ coord_release_h1(St, Origin, Conn, Connected, Resumed, StaleRetry, Ticket, Holde
         false ->
             O0 = al_map_get_or(poolst_origins(St0), Origin, empty_origin()),
             O1 = case (al_len(Ticket) > 0) of
-                true -> originst_with_ticket(O0, Ticket);
+                true -> origin_set_ticket(O0, Ticket);
                 false -> O0
             end,
             St1 = poolst_with_psk_resumptions(
@@ -1321,7 +1466,7 @@ coord_h2_register(St, Origin, Client, Resumed, Ticket, ReplyTo, ConnTok, RegTok,
             O0_1 = al_map_get_or(poolst_origins(St0), Origin, empty_origin()),
             O1_1 = originst_with_h2_connecting(
                 case (al_len(Ticket) > 0) of
-                    true -> originst_with_ticket(O0_1, Ticket);
+                    true -> origin_set_ticket(O0_1, Ticket);
                     false -> O0_1
                 end,
                 case (originst_h2_connecting(O0_1) > 0) of
@@ -1364,6 +1509,7 @@ coord_h2_register(St, Origin, Client, Resumed, Ticket, ReplyTo, ConnTok, RegTok,
                         ),
                         al_wrap((poolst_h2_conns_opened(St0) + 1))
                     ),
+                    IdleNs = al_wrap((httppoolopts_max_idle_ms(poolst_opts(StBase)) * 1000000)),
                     St1 = case al_truthy(Delivered) of
                         true ->
                             track_lease(
@@ -1372,7 +1518,7 @@ coord_h2_register(St, Origin, Client, Resumed, Ticket, ReplyTo, ConnTok, RegTok,
                                 RegTok,
                                 {leaseh2stream, Origin, Sid}
                             );
-                        false -> StBase
+                        false -> note_evict(StBase, al_wrap((Now + IdleNs)))
                     end,
                     h2_wake_waiters(St1, Origin, O2, Now)
             end
@@ -1423,11 +1569,16 @@ release_h2_core(St, Origin, SlotId, Health, Now) ->
     Res = h2_release_slot(originst_h2_slots(O), SlotId, Health, poolst_closing(St), Now, nil),
     DeadCli = al_car(Res),
     O1 = originst_with_h2_slots(O, al_cdr(Res)),
+    IdleNs = al_wrap((httppoolopts_max_idle_ms(poolst_opts(St)) * 1000000)),
+    St1 = h2_wake_waiters(St, Origin, O1, Now),
     case (not (DeadCli =:= nil orelse DeadCli =:= [])) of
         true -> close_h2_async(DeadCli);
         false -> nil
     end,
-    h2_wake_waiters(St, Origin, O1, Now).
+    case al_null(al_cdr(Res)) of
+        true -> St1;
+        false -> note_evict(St1, al_wrap((Now + IdleNs)))
+    end.
 
 %% Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction.
 % local
@@ -1560,7 +1711,12 @@ coord_checkout(St, Origin, H2P, Holder, Tok) ->
     Os = poolst_origins(St),
     Full = ((not maps:is_key(Origin, Os)) andalso (al_len(Os) >= max_origins())),
     S = case (al_truthy(Full) andalso (not al_truthy(poolst_closing(St)))) of
-        true -> evict_origin(St, maps:keys(Os));
+        true ->
+            Sp = prune_and_refresh(St, acr_net:acr_monotonic_ns()),
+            case (al_len(poolst_origins(Sp)) >= max_origins()) of
+                true -> evict_origin(Sp, maps:keys(poolst_origins(Sp)));
+                false -> Sp
+            end;
         false -> St
     end,
     case al_truthy(poolst_closing(S)) of
@@ -1571,12 +1727,12 @@ coord_checkout(St, Origin, H2P, Holder, Tok) ->
             S;
             false -> case al_truthy(H2P) of
                 true -> coord_checkout_h2(S, Origin, Holder, Tok, acr_net:acr_monotonic_ns());
-                false -> coord_checkout_h1(S, Origin, Holder, Tok, acr_net:acr_monotonic_ns())
+                false -> coord_checkout_h1(S, Origin, Holder, Tok)
             end
         end
     end.
 
-%% Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
+%% Pool coordinator actor loop with lazy idle TTL eviction, holder crash reclamation, and drain-on-close.
 % local
 % !caps: (!io !actors !try)
 % -spec pool_coord_loop(poolst()) -> atom().
@@ -1587,20 +1743,26 @@ pool_coord_loop(St) ->
             ack_close_waiters(poolst_close_waiters(St), true),
             closed;
         false ->
-            Now = acr_net:acr_monotonic_ns(),
-            IdleNs = al_wrap((httppoolopts_max_idle_ms(poolst_opts(St)) * 1000000)),
-            St0 = case al_truthy(poolst_closing(St)) of
-                true -> St;
-                false -> prune_all_origins(St, maps:keys(poolst_origins(St)), Now)
+            Nxt0 = case al_truthy(poolst_closing(St)) of
+                true -> 0;
+                false -> poolst_next_evict(St)
+            end,
+            Now0 = case (Nxt0 > 0) of
+                true -> acr_net:acr_monotonic_ns();
+                false -> 0
+            end,
+            St0 = case ((Nxt0 > 0) andalso (Now0 >= Nxt0)) of
+                true -> prune_and_refresh(St, Now0);
+                false -> St
             end,
             Nxt = case al_truthy(poolst_closing(St0)) of
                 true -> 0;
-                false -> next_evict_ns(poolst_origins(St0), maps:keys(poolst_origins(St0)), IdleNs, 0)
+                false -> poolst_next_evict(St0)
             end,
             WaitMs = case (Nxt =:= 0) of
                 true -> 60000;
                 false ->
-                    Diff = al_wrap((Nxt - Now)),
+                    Diff = al_wrap((Nxt - Now0)),
                     clamp_pos(al_wrap((al_wrap(al_div(Diff, 1000000)) + 1)), 1, 1, 60000)
             end,
             receive
@@ -1633,16 +1795,13 @@ pool_coord_loop(St) ->
                         acr_net:acr_monotonic_ns()
                     )
                 );
-                {poolstatsreq, ReplyTo_2, Tok_5} -> St1 = case al_truthy(poolst_closing(St0)) of
-                    true -> St0;
-                    false -> prune_all_origins(St0, maps:keys(poolst_origins(St0)), acr_net:acr_monotonic_ns())
-                end,
+                {poolstatsreq, ReplyTo_2, Tok_5} -> St1 = prune_and_refresh(St0, acr_net:acr_monotonic_ns()),
                 safe_send(ReplyTo_2, {poolstatsres, Tok_5, build_stats(St1)}),
                 pool_coord_loop(St1);
                 {poolclose, ReplyTo_3, Tok_6} -> pool_coord_loop(coord_begin_close(St0, ReplyTo_3, Tok_6));
                 [down, P, _] -> pool_coord_loop(coord_holder_down(St0, P, acr_net:acr_monotonic_ns()))
             after WaitMs ->
-                pool_coord_loop(St0)
+                pool_coord_loop(prune_and_refresh(St0, acr_net:acr_monotonic_ns()))
             end
     end.
 
@@ -1661,44 +1820,50 @@ ex_join_rev(Vs, Sb, First) ->
             ex_join_rev(al_cdr(Vs), strbuf_push_str_bang(Sb1, al_car(Vs)), nil)
     end.
 
-%% Collect duplicate response header values per lowercase name in reverse order.
+%% Finalize only keys that had duplicate response headers, joining wire-order values via !strbuf in O(D).
 % local
-% -spec ex_headers_collect(list({string(), string()}), #{string() => list(string())}) -> #{string() => list(string())}.
-ex_headers_collect(Hl, Acc) ->
-    case (Hl =:= nil orelse Hl =:= []) of
-        true -> Acc;
-        false ->
-            K = acr_http_parse:http_ascii_lower(al_car(al_car(Hl))),
-            V = al_cdr(al_car(Hl)),
-            Prev = case maps:is_key(K, Acc) of
-                true -> maps:get(K, Acc, nil);
-                false -> nil
-            end,
-            ex_headers_collect(al_cdr(Hl), al_put(Acc, K, al_cons(V, Prev)))
-    end.
-
-%% Finalize collected header lists into comma-joined values in wire order.
-% local
-% -spec ex_headers_finalize(list(string()), #{string() => list(string())}, #{string() => string()}) -> #{string() => string()}.
-ex_headers_finalize(Ks, Raw, Out) ->
+% -spec ex_headers_merge_dups(list(string()), #{string() => list(string())}, #{string() => string()}) -> #{string() => string()}.
+ex_headers_merge_dups(Ks, Dups, Out) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Out;
         false ->
             K = al_car(Ks),
-            Vs = maps:get(K, Raw, nil),
-            Joined = case al_null(al_cdr(Vs)) of
-                true -> al_car(Vs);
-                false -> ex_join_rev(lists:reverse(Vs), strbuf_new(64), true)
-            end,
-            ex_headers_finalize(al_cdr(Ks), Raw, al_put(Out, K, Joined))
+            ex_headers_merge_dups(
+                al_cdr(Ks),
+                Dups,
+                al_put(Out, K, ex_join_rev(lists:reverse(maps:get(K, Dups, nil)), strbuf_new(64), true))
+            )
+    end.
+
+%% Single-pass header map builder: inserts unique headers directly into acc, spilling duplicates into dups in O(1).
+% local
+% -spec ex_headers_pass(list({string(), string()}), #{string() => string()}, #{string() => list(string())}) -> #{string() => string()}.
+ex_headers_pass(Hl, Acc, Dups) ->
+    case (Hl =:= nil orelse Hl =:= []) of
+        true ->
+            case (al_len(Dups) =:= 0) of
+                true -> Acc;
+                false -> ex_headers_merge_dups(maps:keys(Dups), Dups, Acc)
+            end;
+        false ->
+            K = acr_http_parse:http_ascii_lower(al_car(al_car(Hl))),
+            V = al_cdr(al_car(Hl)),
+            case maps:is_key(K, Acc) of
+                true ->
+                    Prev = case maps:is_key(K, Dups) of
+                        true -> maps:get(K, Dups, nil);
+                        false -> [maps:get(K, Acc, nil)]
+                    end,
+                    ex_headers_pass(al_cdr(Hl), Acc, al_put(Dups, K, al_cons(V, Prev)));
+                false -> ex_headers_pass(al_cdr(Hl), al_put(Acc, K, V), Dups)
+            end
     end.
 
 %% Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
 % local
 % -spec ex_headers_to_map(list({string(), string()}), #{string() => string()}) -> #{string() => string()}.
 ex_headers_to_map(Hl, Acc) ->
-    Raw = ex_headers_collect(Hl, #{}),
-    ex_headers_finalize(maps:keys(Raw), Raw, Acc).
+    ex_headers_pass(Hl, Acc, #{}).
 
 %% Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 % local
@@ -1713,32 +1878,17 @@ resp_ex_to_struct(Rp, Reused, Resumed) ->
         "http/1.1"
     ).
 
-%% Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
+%% Return ticket when its scoped ACT1 header shows a valid unexpired lifetime (full decode still runs in acr-tls-connect-opts), else "".
 % local
 % !caps: !io
 % -spec fresh_ticket_or_empty(string()) -> string().
 fresh_ticket_or_empty(Ticket) ->
-    case (al_len(Ticket) =< 36) of
+    B = ticket_bounds(Ticket),
+    case (al_cdr(B) =< 0) of
         true -> "";
         false ->
             Now0 = acr_tls_asn1:x509_now_seconds(),
-            Body = al_sub(Ticket, 32, al_len(Ticket)),
-            D0 = case (Now0 < 0) of
-                true -> nil;
-                false -> acr_tls_psk:tls_psk_decode_client_ticket(Body, Now0)
-            end,
-            D1 = case ((D0 =:= nil orelse D0 =:= []) andalso (Now0 >= 0)) of
-                true -> acr_tls_psk:tls_psk_decode_client_ticket(Body, al_wrap((Now0 + 1)));
-                false -> D0
-            end,
-            case ((not (D1 =:= nil orelse D1 =:= [])) andalso
-                al_truthy(acr_tls_psk:tls_psk_client_fresh_p(
-                    D1,
-                    case (D0 =:= nil orelse D0 =:= []) of
-                        true -> al_wrap((Now0 + 1));
-                        false -> Now0
-                    end
-                ))) of
+            case ((Now0 >= 0) andalso (al_wrap((Now0 + 1)) >= al_car(B)) andalso (Now0 < al_cdr(B))) of
                 true -> Ticket;
                 false -> ""
             end
@@ -2514,11 +2664,16 @@ run_h2_on_slot(Pool, Origin, TlsP, Host, Auth, Port, Method, Path, Headers, Body
 % -spec http_pool_new(httppoolopts()) -> httppool().
 http_pool_new(Opts) ->
     O = norm_opts(Opts),
-    St = make_poolst(O, #{}, #{}, #{}, nil, nil, 1, 0, 0, 0, 0, 0, 0, 0, 0),
+    Base = httppoolopts_tls_opts(O),
+    St = make_poolst(O, #{}, #{}, #{}, nil, nil, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     Coord = spawn(fun() -> pool_coord_loop(St) end),
-    Tgen = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Coord),
-    tok_gen_loop(1, Coord) end, nil) end),
-    make_httppool(Coord, Tgen, O).
+    Tgen = case (not al_null(acr_ref:acr_make_ref())) of
+        true -> nil;
+        false ->
+            spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Coord),
+    tok_gen_loop(1, Coord) end, nil) end)
+    end,
+    make_httppool(Coord, Tgen, O, tls_scope_tail(Base, "http/1.1"), tls_scope_tail(Base, "h2")).
 
 %% Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
 %% host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
@@ -2600,11 +2755,24 @@ http_pool_request_opts(Pool, Scheme, Host, Port, Method, Path, Headers, Body, Ti
     case (al_truthy(HasSeed) andalso ((Scheme =:= "https") orelse (Scheme =:= "h2"))) of
         true -> nil;
         false ->
-            Topts = build_tls_opts(Base, TlsOverride, "", ""),
+            Topts = case (TlsOverride =:= nil orelse TlsOverride =:= []) of
+                true -> maps:remove('ephemeral-seed', Base);
+                false -> build_tls_opts(Base, TlsOverride, "", "")
+            end,
+            Tail = case (not (TlsOverride =:= nil orelse TlsOverride =:= [])) of
+                true -> "";
+                false -> case (Scheme =:= "https") of
+                    true -> httppool_base_h1_tail(Pool);
+                    false -> case (Scheme =:= "h2") of
+                        true -> httppool_base_h2_tail(Pool);
+                        false -> ""
+                    end
+                end
+            end,
             pool_dispatch(
                 Pool,
                 Scheme,
-                origin_key_for(Scheme, Host, Port, Topts),
+                origin_key_for_fast(Scheme, Host, Port, Topts, Tail),
                 Host,
                 "",
                 Port,
@@ -2771,7 +2939,13 @@ http_pool_close(Pool) ->
             after 10000 ->
                 nil
             end,
-            (httppool_tok_gen(Pool) ! {tokstop}),
+            begin
+                Tg = httppool_tok_gen(Pool),
+                case (not (Tg =:= nil orelse Tg =:= [])) of
+                    true -> (Tg ! {tokstop});
+                    false -> nil
+                end
+            end,
             Ok
     end.
 
@@ -3065,7 +3239,8 @@ reused_ex(Coord, Origin, HttpsP, Ip, Port, Topts, Tkt, Src, Wire, Method, O, Mb,
 pinned_ex_run(Pool, Origin, HttpsP, Ip, Port, Topts, Wire, Method, O, Mb) ->
     Coord = httppool_coord(Pool),
     IdleNs = al_wrap((httppoolopts_max_idle_ms(httppool_opts(Pool)) * 1000000)),
-    Live = case al_truthy(a___acr_rt_pid_alive(httppool_tok_gen(Pool))) of
+    Tg = httppool_tok_gen(Pool),
+    Live = case ((Tg =:= nil orelse Tg =:= []) orelse al_truthy(a___acr_rt_pid_alive(Tg))) of
         true ->
             a___acr_rt_pid_alive(Coord);
         false -> nil

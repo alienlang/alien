@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 16 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 36 fns, 1 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -16,6 +17,14 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+struct AlSym {
+  std::string name;
+  bool operator==(const AlSym&) const = default;
+};
+template <> struct std::hash<AlSym> {
+  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -62,6 +71,7 @@ struct AlVal {
   operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
   explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
   operator std::string() const { return sv; }
+  operator AlSym() const { return AlSym{sv}; }
   template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
   template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
   template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
@@ -158,6 +168,7 @@ struct AlPair {
 
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
+inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
 template <typename T> inline bool al_is_null(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
@@ -175,6 +186,7 @@ template <typename T> inline bool al_list_empty(const T& x) {
                      requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
   else return al_is_null(x);
 }
+template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename R, typename T> inline R al_narrow(T&& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
@@ -199,6 +211,21 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
     return out;
   } else { (void)x; return R{}; }
 }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
 template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -221,6 +248,64 @@ template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
   } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) + static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) + AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
+}
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
+template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) == static_cast<double>(b);
+  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
+    return std::string_view(a) == std::string_view(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
 }
 template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
   using DT = std::decay_t<T>;
@@ -259,6 +344,38 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
+  using D = std::decay_t<C>;
+  const int64_t raw = al_int(idx);
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return static_cast<int64_t>(static_cast<unsigned char>(c[static_cast<std::size_t>(k)]));
+  } else if constexpr (requires { c.size(); c[std::size_t{0}]; typename D::value_type; }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t k = raw < 0 ? raw + n : raw;
+    if (k < 0 || k >= n) throw std::out_of_range("al_at");
+    return c[static_cast<std::size_t>(k)];
+  } else { (void)c; (void)raw; return AlVal{}; }
+}
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
+}
 template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -282,13 +399,46 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
 
 namespace acr_raft_wire {
 
-// export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, min-election-ticks-for, election-stagger-for, node-group, chaos-hit, fill-groups-ids
+// export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, fastputappend, make-fastputappend, fastputappend-a, fastputappend-b, fastputappend-c, fastputappend-key, fastputappend-val, pack-put-append, fpa-from, fpa-to, fpa-term, fpa-prev, fpa-round, fpa-commit, fpa-prev-term, alive-bit-p, alive-mask-all, alive-mask-set, alive-all, apply-command-res, config-cmd-p, apply-cfg-cmd, count-replicated-voters, init-leader-maps-voters, count-votes-voters, count-acked-voters, tick-ms, max-batch, compact-threshold, min-election-ticks, min-election-ticks-for, election-stagger-for, election-ticks-calc, node-group, chaos-hit, fill-groups-ids
+
+// namespace rs = acr_raft_store  (import acr_raft_store)
 
 /// Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
 using PackedAppend = std::pair<int64_t, int64_t>;
+
+/// Flat single-entry 'put AppendEntries message shared unchanged across leader -> router -> follower hops.
+struct FastPutAppend {
+  int64_t a;
+  int64_t b;
+  int64_t c;
+  std::string key;
+  std::string val;
+};
+
+[[nodiscard]] inline FastPutAppend make_fastputappend(int64_t a, int64_t b, int64_t c, std::string key, std::string val) {
+  return FastPutAppend{std::move(a), std::move(b), std::move(c), std::move(key), std::move(val)};
+}
 
 /// Encode [term:39 | destination:10 | source:10 | ok:1] and [match:29 | round:29].
 /// A field outside its unsigned range selects the regular, full-width RPC instead.
@@ -306,6 +456,104 @@ using PackedAppend = std::pair<int64_t, int64_t>;
     return al_cons((al_shl(term, int64_t{21}) | (al_shl(to, int64_t{11}) | (al_shl(from, int64_t{1}) | (ok ? int64_t{1} : int64_t{0})))), (al_shl(idx, int64_t{29}) | round));
   } else {
     return std::nullopt;
+  }
+}
+
+/// Pack a single-entry current-term 'put AppendEntries (entry index = prev + 1, entry term = term), or nil if out of range.
+[[nodiscard]] std::optional<FastPutAppend> pack_put_append(int64_t from, int64_t to, int64_t term, int64_t prev, int64_t prev_term, int64_t leader_commit, int64_t round, std::string key, std::string val) {
+  if ((from >= int64_t{0}) &&
+    (from < int64_t{1024}) &&
+    (to >= int64_t{0}) &&
+    (to < int64_t{1024}) &&
+    (term >= int64_t{0}) &&
+    (term < int64_t{549755813888LL}) &&
+    (prev >= int64_t{0}) &&
+    (prev < int64_t{536870912}) &&
+    (round >= int64_t{0}) &&
+    (round < int64_t{536870912}) &&
+    (leader_commit >= int64_t{0}) &&
+    (leader_commit < int64_t{536870912}) &&
+    (prev_term >= int64_t{0}) &&
+    (prev_term < int64_t{536870912})) {
+    return make_fastputappend(
+      (al_shl(term, int64_t{20}) | (al_shl(to, int64_t{10}) | from)),
+      (al_shl(prev, int64_t{29}) | round),
+      (al_shl(leader_commit, int64_t{29}) | prev_term),
+      key,
+      val
+    );
+  } else {
+    return std::nullopt;
+  }
+}
+
+/// Recover source replica id from FastPutAppend word a.
+[[nodiscard]] int64_t fpa_from(int64_t a) {
+  return (a & int64_t{1023});
+}
+
+/// Recover destination replica id from FastPutAppend word a.
+[[nodiscard]] int64_t fpa_to(int64_t a) {
+  return (al_shr(a, int64_t{10}) & int64_t{1023});
+}
+
+/// Recover leader term (also the single entry's term) from FastPutAppend word a.
+[[nodiscard]] int64_t fpa_term(int64_t a) {
+  return al_shr(a, int64_t{20});
+}
+
+/// Recover prev-index (the single entry's index is prev + 1) from FastPutAppend word b.
+[[nodiscard]] int64_t fpa_prev(int64_t b) {
+  return al_shr(b, int64_t{29});
+}
+
+/// Recover leader heartbeat round from FastPutAppend word b.
+[[nodiscard]] int64_t fpa_round(int64_t b) {
+  return (b & int64_t{536870911});
+}
+
+/// Recover leader commit-index from FastPutAppend word c.
+[[nodiscard]] int64_t fpa_commit(int64_t c) {
+  return al_shr(c, int64_t{29});
+}
+
+/// Recover prev-term from FastPutAppend word c.
+[[nodiscard]] int64_t fpa_prev_term(int64_t c) {
+  return (c & int64_t{536870911});
+}
+
+/// True when node id is in [0, 59] and its bit is set in alive-mask.
+[[nodiscard]] bool alive_bit_p(int64_t mask, int64_t id) {
+  return ((id >= int64_t{0}) &&
+    (id < int64_t{59}) &&
+    (!((mask & al_shl(int64_t{1}, id)) == int64_t{0})));
+}
+
+/// Build a bitmask with bits [0, min(n, 59)) set for initial live dense node ids.
+[[nodiscard]] int64_t alive_mask_all(int64_t n) {
+  const auto k = [&]() -> AlVal {
+    if (n > int64_t{59}) {
+      return int64_t{59};
+    } else if (n < int64_t{0}) {
+      return int64_t{0};
+    } else {
+      return n;
+    }
+  }();
+  return al_fx_sub(al_shl(int64_t{1}, k), int64_t{1});
+}
+
+/// Update bit id in alive-mask when id is in [0, 59].
+[[nodiscard]] int64_t alive_mask_set(int64_t mask, int64_t id, bool alive) {
+  if ((id < int64_t{0}) || (id >= int64_t{59})) {
+    return mask;
+  } else {
+    const auto bit = al_shl(int64_t{1}, id);
+    if (alive) {
+      return (mask | bit);
+    } else {
+      return (mask & (bit ^ int64_t{-1}));
+    }
   }
 }
 
@@ -394,6 +642,124 @@ using PackedAppend = std::pair<int64_t, int64_t>;
     return groups;
   } else {
     return fill_groups_ids(al_tail(ids), label, al_put(groups, al_head(ids), label));
+  }
+}
+
+/// Mark node ids [id, n) alive in a liveness map.
+[[nodiscard]] std::unordered_map<int64_t, bool> alive_all(int64_t id, int64_t n, std::unordered_map<int64_t, bool> acc) {
+  if (id >= n) {
+    return acc;
+  } else {
+    return alive_all(al_fx_add(id, int64_t{1}), n, al_put(acc, id, true));
+  }
+}
+
+/// Deterministic, staggered election timeout in ticks that shifts order across terms (wrap-safe).
+[[nodiscard]] int64_t election_ticks_calc(int64_t id, int64_t term, int64_t n, bool has_store) {
+  const auto slots = ((n > int64_t{0}) ? n : int64_t{1});
+  const auto r0 = al_mod((id & int64_t{1152921504606846975LL}), slots);
+  const auto r1 = al_mod((term & int64_t{1152921504606846975LL}), slots);
+  return al_fx_add(min_election_ticks_for(has_store), al_fx_mul(election_stagger_for(has_store), al_mod(al_fx_add(r0, al_fx_mul(int64_t{3}, r1)), slots)));
+}
+
+/// Apply one replicated key/value command atomically, returning updated map and CAS status.
+[[nodiscard]] std::pair<std::unordered_map<std::string, std::string>, bool> apply_command_res(std::unordered_map<std::string, std::string> kv, std::tuple<AlSym, std::string, std::string, std::string> cmd) {
+  const auto tag = al_at_c<0>(cmd);
+  const auto key = al_at_c<1>(cmd);
+  if (al_eq(tag, al_sym("put"))) {
+    return std::pair<std::unordered_map<std::string, std::string>, bool>{al_put(kv, key, al_at_c<2>(cmd)), true};
+  } else if (al_eq(tag, al_sym("del"))) {
+    return std::pair<std::unordered_map<std::string, std::string>, bool>{al_if(al_has(kv, key), [&]() { return al_del(kv, key); }, [&]() { return kv; }), true};
+  } else if (al_eq(tag, al_sym("cas"))) {
+    if (al_has(kv, key) && al_equal(al_get(kv, key), al_at_c<2>(cmd))) {
+      return std::pair<std::unordered_map<std::string, std::string>, bool>{al_put(kv, key, al_at_c<3>(cmd)), true};
+    } else {
+      return std::pair<std::unordered_map<std::string, std::string>, bool>{kv, nullptr};
+    }
+  } else {
+    return std::pair<std::unordered_map<std::string, std::string>, bool>{kv, true};
+  }
+}
+
+/// True when command cmd is a Raft §6 membership configuration entry.
+[[nodiscard]] bool config_cmd_p(std::tuple<AlSym, std::string, std::string, std::string> cmd) {
+  const auto tag = al_at_c<0>(cmd);
+  return (al_eq(tag, al_sym("cfg-add")) || al_eq(tag, al_sym("cfg-rem")));
+}
+
+/// Apply one config entry to voter list vs.
+[[nodiscard]] std::vector<int64_t> apply_cfg_cmd(std::vector<int64_t> vs, std::tuple<AlSym, std::string, std::string, std::string> cmd) {
+  const auto tag = al_at_c<0>(cmd);
+  const auto nid = rs::parse_node_id(al_at_c<1>(cmd));
+  if (nid < int64_t{0}) {
+    return vs;
+  } else if (al_eq(tag, al_sym("cfg-add"))) {
+    return rs::voters_add(vs, nid);
+  } else if (al_eq(tag, al_sym("cfg-rem"))) {
+    return rs::voters_rem(vs, nid);
+  } else {
+    return vs;
+  }
+}
+
+/// Count voters in vs whose match-index is at least idx (leader counts itself only if in vs).
+[[nodiscard]] int64_t count_replicated_voters(std::vector<int64_t> vs, int64_t idx, int64_t leader_id, int64_t leader_last, std::unordered_map<int64_t, int64_t> match_map, int64_t acc) {
+  if (al_list_empty(vs)) {
+    return acc;
+  } else {
+    const auto id = al_head(vs);
+    const auto mi = al_if((id == leader_id), [&]() { return leader_last; }, [&]() { return al_map_get_or(match_map, id, int64_t{0}); });
+    return count_replicated_voters(
+      al_tail(vs),
+      idx,
+      leader_id,
+      leader_last,
+      match_map,
+      al_if((mi >= idx), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Initialize leader next-index and match-index maps for every voter in vs.
+[[nodiscard]] std::pair<std::unordered_map<int64_t, int64_t>, std::unordered_map<int64_t, int64_t>> init_leader_maps_voters(std::vector<int64_t> vs, int64_t next_val, std::unordered_map<int64_t, int64_t> ni, std::unordered_map<int64_t, int64_t> mi) {
+  if (al_list_empty(vs)) {
+    return std::pair<std::unordered_map<int64_t, int64_t>, std::unordered_map<int64_t, int64_t>>{ni, mi};
+  } else {
+    return init_leader_maps_voters(
+      al_tail(vs),
+      next_val,
+      al_put(ni, al_head(vs), next_val),
+      al_put(mi, al_head(vs), int64_t{0})
+    );
+  }
+}
+
+/// Count votes granted by members of vs.
+[[nodiscard]] int64_t count_votes_voters(std::vector<int64_t> vs, std::unordered_map<int64_t, bool> votes, int64_t acc) {
+  if (al_list_empty(vs)) {
+    return acc;
+  } else {
+    return count_votes_voters(
+      al_tail(vs),
+      votes,
+      al_if(al_truthy(al_map_get_or(votes, al_head(vs), nullptr)), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Count voters in vs (self included if in vs) that acknowledged a heartbeat round >= round.
+[[nodiscard]] int64_t count_acked_voters(std::vector<int64_t> vs, int64_t self_id, std::unordered_map<int64_t, int64_t> acked, int64_t round, int64_t acc) {
+  if (al_list_empty(vs)) {
+    return acc;
+  } else {
+    const auto id = al_head(vs);
+    return count_acked_voters(
+      al_tail(vs),
+      self_id,
+      acked,
+      round,
+      al_if(((id == self_id) || (al_map_get_or(acked, id, int64_t{0}) >= round)), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
+    );
   }
 }
 
