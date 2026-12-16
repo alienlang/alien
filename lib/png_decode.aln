@@ -137,6 +137,22 @@
                        (let ((emp (pngst-plte st)))
                          (res/Ok (make-pngst w h bd ct im t nil emp 0 nil nil emp 0 0 0 -1 -1 0 nil 0)))))))))))))
 
+  ;; Replaces PLTE, tRNS, gamma, sRGB, or IDAT-state fields of PngSt via one shared constructor (avoids 12 struct-with copies).
+  (def- upd-pngst ((st PngSt) (has-plte bool) (plte u8-vec) (plte-n i64)
+                   (saw-trns bool) (has-trns bool) (trns-alpha u8-vec)
+                   (trns-r i64) (trns-g i64) (trns-b i64)
+                   (gamma i64) (srgb i64) (idat-state i64)) -> PngSt
+    (make-pngst (pngst-w st) (pngst-h st) (pngst-bd st) (pngst-ct st) (pngst-interlace st)
+                (pngst-has-ihdr st) has-plte plte plte-n saw-trns has-trns trns-alpha
+                trns-r trns-g trns-b gamma srgb idat-state (pngst-idats st) (pngst-idat-total st)))
+
+  ;; Updates only gamma, sRGB, and idat-state on PngSt while preserving PLTE and tRNS fields.
+  (def- upd-pngst-meta ((st PngSt) (gamma i64) (srgb i64) (idat-state i64)) -> PngSt
+    (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
+               (pngst-saw-trns st) (pngst-has-trns st) (pngst-trns-alpha st)
+               (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
+               gamma srgb idat-state))
+
   ;; Parses and validates a PLTE chunk payload.
   (def- handle-plte ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
     (let ((ct (pngst-ct st)))
@@ -148,7 +164,10 @@
         ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
          (res/Err "png: invalid PLTE chunk length"))
         (t (let ((pv (str-slice-u8 data off clen (u8-vec-make clen 0) 0)))
-             (res/Ok (pngst-with-plte-n (pngst-with-plte (pngst-with-has-plte st t) pv) (fx/ clen 3))))))))
+             (res/Ok (upd-pngst st t pv (fx/ clen 3)
+                                (pngst-saw-trns st) (pngst-has-trns st) (pngst-trns-alpha st)
+                                (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
+                                (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st))))))))
 
   ;; Parses and validates a tRNS chunk payload, re-checking ImageLimits for the added alpha channel.
   (def- handle-trns ((st PngSt) (data str) (off i64) (clen i64) (lim img/ImageLimits)) -> (res/Result PngSt str)
@@ -160,26 +179,32 @@
         ((or (fx= ct 4) (fx= ct 6)) (res/Err "png: tRNS forbidden for color types with alpha"))
         ((and (fx= ct 3) (not (pngst-has-plte st))) (res/Err "png: tRNS before PLTE for indexed image"))
         ((and (fx= ct 3) (fx> clen (pngst-plte-n st))) (res/Err "png: tRNS exceeds palette entry count"))
-        ((and (fx= ct 3) (fx= clen 0)) (res/Ok (pngst-with-saw-trns st t)))
+        ((and (fx= ct 3) (fx= clen 0))
+         (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
+                            t (pngst-has-trns st) (pngst-trns-alpha st)
+                            (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
+                            (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st))))
         (t (match (img/image-check-dims (pngst-w st) (pngst-h st) (out-channels ct t) od lim)
              ((res/Err e) (res/Err (png-err e)))
              ((res/Ok _)
-              (let ((st1 (pngst-with-has-trns (pngst-with-saw-trns st t) t)))
-                (cond
-                  ((fx= ct 3)
-                   (let ((av (str-slice-u8 data off clen (u8-vec-make (pngst-plte-n st) 255) 0)))
-                     (res/Ok (pngst-with-trns-alpha st1 av))))
-                  ((fx= ct 0)
-                   (if (not (fx= clen 2))
-                     (res/Err "png: invalid tRNS length for grayscale")
-                     (res/Ok (pngst-with-trns-r st1 (be16 data off)))))
-                  (t (if (not (fx= clen 6))
-                       (res/Err "png: invalid tRNS length for RGB")
-                       (res/Ok (pngst-with-trns-b
-                                 (pngst-with-trns-g
-                                   (pngst-with-trns-r st1 (be16 data off))
-                                   (be16 data (fx+ off 2)))
-                                 (be16 data (fx+ off 4))))))))))))))
+              (cond
+                ((fx= ct 3)
+                 (let ((av (str-slice-u8 data off clen (u8-vec-make (pngst-plte-n st) 255) 0)))
+                   (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
+                                      t t av (pngst-trns-r st) (pngst-trns-g st) (pngst-trns-b st)
+                                      (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st)))))
+                ((fx= ct 0)
+                 (if (not (fx= clen 2))
+                   (res/Err "png: invalid tRNS length for grayscale")
+                   (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
+                                      t t (pngst-trns-alpha st) (be16 data off) (pngst-trns-g st) (pngst-trns-b st)
+                                      (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st)))))
+                (t (if (not (fx= clen 6))
+                     (res/Err "png: invalid tRNS length for RGB")
+                     (res/Ok (upd-pngst st (pngst-has-plte st) (pngst-plte st) (pngst-plte-n st)
+                                        t t (pngst-trns-alpha st)
+                                        (be16 data off) (be16 data (fx+ off 2)) (be16 data (fx+ off 4))
+                                        (pngst-gamma st) (pngst-srgb st) (pngst-idat-state st))))))))))))
 
   ;; Parses a gAMA chunk (must appear before PLTE and IDAT, length 4).
   (def- handle-gama ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
@@ -187,7 +212,7 @@
       ((fx>= (pngst-gamma st) 0) (res/Err "png: duplicate gAMA chunk"))
       ((or (pngst-has-plte st) (fx> (pngst-idat-state st) 0)) (res/Err "png: gAMA chunk after PLTE or IDAT"))
       ((not (fx= clen 4)) (res/Err "png: invalid gAMA chunk length"))
-      (t (res/Ok (pngst-with-gamma st (be32 data off))))))
+      (t (res/Ok (upd-pngst-meta st (be32 data off) (pngst-srgb st) (pngst-idat-state st))))))
 
   ;; Parses an sRGB chunk (must appear before PLTE and IDAT, length 1, intent in 0..3).
   (def- handle-srgb ((st PngSt) (data str) (off i64) (clen i64)) -> (res/Result PngSt str)
@@ -198,7 +223,7 @@
       (t (let ((intent (byte data off)))
            (if (fx> intent 3)
              (res/Err "png: invalid sRGB rendering intent")
-             (res/Ok (pngst-with-srgb st intent)))))))
+             (res/Ok (upd-pngst-meta st (pngst-gamma st) intent (pngst-idat-state st))))))))
 
   ;; Records one IDAT chunk payload slice in a single struct allocation, enforcing consecutive IDAT and PLTE ordering.
   (def- handle-idat ((st PngSt) (off i64) (clen i64)) -> (res/Result PngSt str)
@@ -215,7 +240,7 @@
 
   ;; Closes an open IDAT run when a non-IDAT chunk is encountered.
   (def- close-idat-run ((st PngSt)) -> PngSt
-    (if (fx= (pngst-idat-state st) 1) (pngst-with-idat-state st 2) st))
+    (if (fx= (pngst-idat-state st) 1) (upd-pngst-meta st (pngst-gamma st) (pngst-srgb st) 2) st))
 
   ;; Scans all PNG chunks sequentially from pos, verifying every length, type code, CRC-32, and chunk ordering rule.
   (def- scan-chunks ((data str) (n i64) (pos i64) (st PngSt) (lim img/ImageLimits)) -> (res/Result PngSt str)
