@@ -10040,6 +10040,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(
               al_sym("$x11"),
               al_sym("claimed"),
+              sexp(
+                al_sym("xadd"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_w_asleep")),
+                int64_t{0},
+                int64_t{-1}
+              ),
               sexp(al_sym("xadd"), al_sym("i64"), al_sym("wp"), int64_t{32}, int64_t{1}),
               sexp(al_sym("ret"), int64_t{1})
             )
@@ -10060,6 +10067,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(
                   al_sym("$x11"),
                   al_sym("claimed2"),
+                  sexp(
+                    al_sym("xadd"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_w_asleep")),
+                    int64_t{0},
+                    int64_t{-1}
+                  ),
                   sexp(al_sym("xadd"), al_sym("i64"), al_sym("wp"), int64_t{32}, int64_t{1}),
                   sexp(al_sym("ret"), int64_t{2})
                 )
@@ -12882,12 +12896,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   sexp(al_sym("+"), int64_t{127792}, sexp(al_sym("shl"), al_sym("b"), int64_t{4}))
                 ),
                 al_sym("wcap"),
-                sexp(
-                  al_sym("if"),
-                  sexp(al_sym(">"), al_sym("b"), int64_t{3}),
-                  int64_t{1},
-                  sexp(al_sym("shr"), int64_t{8}, al_sym("b"))
-                )
+                sexp(al_sym("if"), sexp(al_sym("=="), al_sym("b"), int64_t{0}), int64_t{2}, int64_t{1})
               ),
               sexp(
                 al_sym("$x12"),

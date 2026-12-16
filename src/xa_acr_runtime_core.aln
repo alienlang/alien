@@ -1968,11 +1968,13 @@
         ((wp ptr (i64->ptr w)) (sf i64 (load-acq i64 wp 176)))
         ($x13 sf (ret 0))
         (if (== sf 1)
-          (let-mv ((_old i64) (claimed b1)) (cas i64 wp 176 1 0) ($x11 claimed (xadd i64 wp 32 1) (ret 1))))
+          (let-mv ((_old i64) (claimed b1)) (cas i64 wp 176 1 0)
+            ($x11 claimed (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1) (xadd i64 wp 32 1) (ret 1))))
         (impl (acr-no-reactor (progn))
           (portable
             (if (== sf 2)
-              (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0) ($x11 claimed2 (xadd i64 wp 32 1) (ret 2)))))))
+              (let-mv ((_old2 i64) (claimed2 b1)) (cas i64 wp 176 2 0)
+                ($x11 claimed2 (xadd i64 (i64->ptr (sym-addr "acr_w_asleep")) 0 -1) (xadd i64 wp 32 1) (ret 2)))))))
       (ret 0))
     (routine "rt_acr_claim_worker_wake" ((w i64))
       i64
@@ -2523,7 +2525,7 @@
                 mslot
                 (call "rt_acr_mag_slot" (+ 127792 (shl b 4)))
                 wcap
-                (if (> b 3) 1 (shr 8 b)))
+                (if (== b 0) 2 1))
               ($x12 mslot
                 (let
                   ((cnt i64 (load i64 (i64->ptr mslot) 8)))

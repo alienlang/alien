@@ -79,7 +79,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 
 ### M:N Workers, Work-Stealing, Pooling & Zero-Syscall Switches
 
-- **M:N workers**: ACR maps arbitrarily many green actors onto `ALIEN_ACR_WORKERS` OS worker threads (default `max(1, min(online CPUs, 4))`, range `1..256`) using power-of-two-choices spawn placement.
+- **M:N workers**: ACR maps arbitrarily many green actors onto `ALIEN_ACR_WORKERS` OS worker threads (default `max(1, min(allowed CPUs, online CPUs, 4))`, range `1..256`) using power-of-two-choices spawn placement.
 - **Work-stealing with Dekker idle wakeup**: Idle workers steal runnable actors via non-blocking `cmpxchg` trylocks (`ALIEN_ACR_WORK_STEAL=1`) and wake when a producer enqueues work using Dekker-style synchronization.
 - **Zero-syscall actor resource pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default `256`) recycles actor stacks, Thread Contexts, nurseries, and remembered sets. Workers clear reaped TCs off-stack before reuse.
 - **Zero-syscall context switches**:
@@ -674,7 +674,7 @@ Compiled ACR binaries read these core settings at subsystem init (see [ACR Refer
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`
-  - **Default:** `max(1, min(online CPUs, 4))`
+  - **Default:** `max(1, min(allowed CPUs, online CPUs, 4))`
   - **Purpose:** Number of OS scheduler worker threads
 - **`ALIEN_ACR_BUDGET`:**
   - **Range:** `1..100000000`
@@ -843,7 +843,7 @@ ACR is a specialized server and concurrency runtime, not a blanket replacement f
 
 - **Message sizing**: Keep routine control messages small (fixnums, symbols, small structs/ADTs) or send large immutable payloads as `>= 4 KB` strings/binaries so they take the zero-copy ref-counted `SHARED_BIN` path. Avoid repeatedly sending huge nested lists between actors.
 - **Back-pressure**: Set `ALIEN_ACR_MAX_MBOX` to a realistic bound. If a live recipient's mailbox is full, `send` raises an error in the sender; it does not block or terminate the recipient.
-- **Worker sizing**: Size `ALIEN_ACR_WORKERS` to available physical cores (default `max(1, min(online CPUs, 4))`). Oversubscribing workers beyond physical cores adds contention without improving throughput.
+- **Worker sizing**: Size `ALIEN_ACR_WORKERS` to available physical cores (default `max(1, min(allowed CPUs, online CPUs, 4))`). Oversubscribing workers beyond physical cores adds contention without improving throughput.
 - **Dirty I/O sizing**: If your service runs heavy concurrent disk writes/reads alongside actors, raise `ALIEN_ACR_DIRTY_WORKERS` (up to `16`); otherwise keep the default (`2`).
 - **Supervisor strategy discipline**:
   - Use `'one-for-one` for independent connection/request handlers.

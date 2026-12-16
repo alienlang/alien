@@ -1784,6 +1784,8 @@ def xa_acr_lib_gate_routines():
             [sym("$x48"), [sym("sym-addr"), "acr_lib_map_tab"], 0, 0],
             [sym("$x48"), [sym("sym-addr"), "acr_workers_ptr"], 0, 0],
             [sym("$x48"), [sym("sym-addr"), "acr_nworkers"], 0, 0],
+            [sym("$x48"), [sym("sym-addr"), "acr_allowed_cpus"], 0, 0],
+            [sym("$x48"), [sym("sym-addr"), "acr_w_asleep"], 0, 0],
             [sym("$x48"), [sym("sym-addr"), "acr_tbl_ptr"], 0, 0],
             [sym("$x48"), [sym("sym-addr"), "acr_desc_ptr"], 0, 0],
             [sym("$x48"), [sym("sym-addr"), "acr_desc_end"], 0, 0],
