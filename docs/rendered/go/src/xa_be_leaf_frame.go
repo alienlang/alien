@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 188 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3668,6 +3668,12 @@ func xaBeX64LeafRaTgtCs(win64P any) any {
 // Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan and verified `.rodata` map:
 // returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
 func xaBeX64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, td any, plan any) any {
+	return xaBeX64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, td, plan, nil)
+}
+
+// Extended entry of `xa-be-x64-leaf-u-compile-plan` supporting `no-stk11-p` to suppress caller-stack `r11` spill
+// forwarding when `xa-be-x64-leaf-u-assemble` rejects scratch promotion.
+func xaBeX64LeafUCompilePlanEx(lfn any, flbl any, cSym any, raTgt any, td any, plan any, noStk11P any) any {
 	rp := (pairp(plan) && alEq(alHead(plan), alSym("plan-ro")))
 	p0 := func() any { if alTruthy(rp) { return nth(1, plan) }; return plan }()
 	rns := func() any { if alTruthy(rp) { return nth(2, plan) }; return nil }()
@@ -3675,7 +3681,8 @@ func xaBeX64LeafUCompilePlan(lfn any, flbl any, cSym any, raTgt any, td any, pla
 	rbl := func() any { if (alTruthy(rp) && (xaListLen(plan) > 4)) { return nth(4, plan) }; return nil }()
 	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
 	dm0 := func() any { if (mapp(rbl) && (alLen(rbl) > 0)) { return alPut(map[any]any{}, alSym("xa-leaf-clone-ctx"), []any{alSym("leaf-ctx"), cSym, xaBeLeafBailLbl(cSym), p0, alCat(".Lleaf_bail_ro_", cSym), rbl}) }; return xaBeLeafCtxDataMap(cSym, p0) }()
-	dm := xaBeLeafRoAddDm(dm0, rns, ro)
+	dm1 := xaBeLeafRoAddDm(dm0, rns, ro)
+	dm := func() any { if alTruthy(noStk11P) { return alPut(dm1, alSym("xa-leaf-no-stk11-fwd"), true) }; return dm1 }()
 	cr := xaBeX64CompileFnRaSvTdNhr(
 		xaBeLeafNojtFn(lfn, nil),
 		fm,
@@ -4016,67 +4023,129 @@ func xaBeX64LeafUTryOptU(d any, flbl any, idx any, td any, untagP any, pu any) a
 			}()
 			memP := xaBeLeafMemMode(lfn, tags, roNames)
 			vtgt := func() any { if alTruthy(win64P) { return xaBeX64LeafRaTgtWin64() }; return xaBeX64LeafRaTgtSysv() }()
-			r0 := xaBeX64LeafUCloneCheckedEx(
-				xaBeX64LeafUCompilePlan(lfn, flbl, cSym, vtgt, td, plan),
+			stkCls := func() any { if alTruthy(hasStkP) { return clsList }; return nil }()
+			a0 := xaBeX64LeafUTryStage(
+				lfn,
 				flbl,
 				cSym,
+				vtgt,
+				td,
+				plan,
 				fixr,
 				win64P,
 				nil,
 				memP,
 				nil,
 				wits,
+				params,
+				td0,
+				tags,
+				stkCls,
 			)
-			r1 := func() any {
-				if (r0 == nil) {
-					return xaBeX64LeafUCloneCheckedEx(
-						xaBeX64LeafUCompilePlan(lfn, flbl, cSym, xaBeX64LeafRaTgtCs(win64P), td, plan),
+			a1 := func() any {
+				if (a0 == nil) {
+					return xaBeX64LeafUTryStage(
+						lfn,
 						flbl,
 						cSym,
+						xaBeX64LeafRaTgtCs(win64P),
+						td,
+						plan,
 						fixr,
 						win64P,
 						true,
 						memP,
 						true,
 						wits,
+						params,
+						td0,
+						tags,
+						stkCls,
 					)
 				} else {
-					return r0
+					return a0
 				}
 			}()
-			r2 := func() any {
-				if (r1 == nil) {
-					return xaBeX64LeafUCloneCheckedEx(
-						xaBeX64LeafUCompilePlan(lfn, flbl, cSym, vtgt, td, plan),
-						flbl,
-						cSym,
-						fixr,
-						win64P,
-						nil,
-						memP,
-						true,
-						wits,
-					)
-				} else {
-					return r1
-				}
-			}()
-			if (r2 == nil) {
-				return nil
-			} else if (alTruthy(win64P) && (alVecRef(r2, 1) == 2) && (!alTruthy(xaBeLeafWin64T2P(td0)))) {
-				return alSym("t2-refused")
-			} else {
-				return xaBeX64LeafUAssemble(
+			if (a1 == nil) {
+				return xaBeX64LeafUTryStage(
+					lfn,
+					flbl,
 					cSym,
+					vtgt,
+					td,
+					plan,
+					fixr,
+					win64P,
+					nil,
+					memP,
+					true,
+					wits,
 					params,
-					r2,
 					td0,
 					tags,
-					func() any { if alTruthy(hasStkP) { return clsList }; return nil }(),
+					stkCls,
 				)
+			} else {
+				return a1
 			}
 		}
 	}(), xaBeLeafURetry(u))
+}
+
+// Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance.
+// local
+func xaBeX64LeafUFinR(r any, cSym any, params any, td0 any, tags any, stkCls any, win64P any) any {
+	if (r == nil) {
+		return nil
+	} else if (alTruthy(win64P) && (alVecRef(r, 1) == 2) && (!alTruthy(xaBeLeafWin64T2P(td0)))) {
+		return alSym("t2-refused")
+	} else {
+		return xaBeX64LeafUAssemble(cSym, params, r, td0, tags, stkCls)
+	}
+}
+
+// Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+// caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
+// retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
+// local
+func xaBeX64LeafUTryStage(lfn any, flbl any, cSym any, raTgt any, td any, plan any, fixr any, win64P any, csP any, memP any, spillP any, wits any, params any, td0 any, tags any, stkCls any) any {
+	r0 := xaBeX64LeafUCloneCheckedEx(
+		xaBeX64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, td, plan, nil),
+		flbl,
+		cSym,
+		fixr,
+		win64P,
+		csP,
+		memP,
+		spillP,
+		wits,
+	)
+	a0 := xaBeX64LeafUFinR(r0, cSym, params, td0, tags, stkCls, win64P)
+	if (!(a0 == nil)) {
+		return a0
+	} else if ((!(stkCls == nil)) && alTruthy(spillP)) {
+		return xaBeX64LeafUFinR(
+			xaBeX64LeafUCloneCheckedEx(
+				xaBeX64LeafUCompilePlanEx(lfn, flbl, cSym, raTgt, td, plan, true),
+				flbl,
+				cSym,
+				fixr,
+				win64P,
+				csP,
+				memP,
+				spillP,
+				wits,
+			),
+			cSym,
+			params,
+			td0,
+			tags,
+			stkCls,
+			win64P,
+		)
+	} else {
+		return nil
+	}
 }
 
 // Win64 Tier-2 bailout leaves are opt-in (Section 7.7): true when the target descriptor's implementation chain carries

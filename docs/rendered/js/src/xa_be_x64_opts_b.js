@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -596,6 +596,14 @@ function xaBeX64DeadMvClear(ir, fr, svM) {
  * dead MV-marker clear, scalar XMM peepholes and dead slot-store removal.
  */
 function xaBeX64PeepholeSvEx(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, coldFirst, callArityM, svM, mvRetP) {
+  return xaBeX64PeepholeSvEx2(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, coldFirst, callArityM, svM, mvRetP, null);
+}
+
+/**
+ * Extended entry of `xa-be-x64-peephole-sv-ex`: when `no-stk11-p` is true, suppresses all caller-stack `r11` spill
+ * forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+ */
+function xaBeX64PeepholeSvEx2(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, coldFirst, callArityM, svM, mvRetP, noStk11P) {
   if ((irList === null)) {
     return irList;
   } else {
@@ -610,7 +618,7 @@ function xaBeX64PeepholeSvEx(irList, fr, hasJtblP, hasFpGetP, cmodIn, cmodOut, c
     );
     const li = xaBeX64PeepLabelInfoR2(irList, ref0, new Map(), new Map(), ref0, new Map(), null);
     const refM = cons(nth(0n, li), nth(1n, li));
-    const cfgM = [nth(2n, li), nth(3n, li), ref0, svM, hasJtblP];
+    const cfgM = [nth(2n, li), nth(3n, li), ref0, svM, hasJtblP, (al_truthy(noStk11P) ? 0n : nth(4n, li))];
     const safeSlotMin = (al_truthy(hasFpGetP) ? 0n : ((xaBeX64FrAllocaBase(fr) < 0n) ? xaBeX64FrTmp3(fr) : -1000000000n));
     const ir0 = xaBeX64FwdConstSlots(irList, head(refM), fr, safeSlotMin, hasFpGetP);
     const p1 = xaBeX64PeepRunEx(ir0, refM, safeSlotMin, null, null, null, null, null, null, cfgM, new Map(), null);

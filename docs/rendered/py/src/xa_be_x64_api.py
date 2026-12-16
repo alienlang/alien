@@ -2100,10 +2100,11 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
     sz_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "opt-size")
     leaf_cabi_p = al_bool((not (xa_be_leaf_ctx_of(data_map) is None)))
     mv_ret_p = al_bool((xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2))
+    no_stk11_p = (mapp(data_map) and al_bool((sym("xa-leaf-no-stk11-fwd") in data_map)))
     ir_peep = (
         ir_raw
         if al_truthy(isr_p)
-        else xa_be_x64_peephole_sv_ex(
+        else xa_be_x64_peephole_sv_ex2(
             ir_raw,
             fr,
             has_sw,
@@ -2113,7 +2114,8 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
             cold_first,
             call_ar_m,
             sv_m,
-            mv_ret_p
+            mv_ret_p,
+            no_stk11_p
         )
     )
     ir_rcs = (

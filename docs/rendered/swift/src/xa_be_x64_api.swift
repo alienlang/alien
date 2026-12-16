@@ -2236,11 +2236,12 @@ func xaBeX64EmitFnBodySvTd(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap
     let szP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "opt-size")
     let leafCabiP = xaBeLeafCtxOf(dataMap) != nil
     let mvRetP = xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2
+    let noStk11P = (mapp(dataMap) && (dataMap.index(forKey: "xa-leaf-no-stk11-fwd") != nil))
     let irPeep = ({
         if isrP != nil {
             return irRaw
         } else {
-            return xaBeX64PeepholeSvEx(
+            return xaBeX64PeepholeSvEx2(
                 irRaw,
                 fr,
                 hasSw,
@@ -2250,7 +2251,8 @@ func xaBeX64EmitFnBodySvTd(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap
                 coldFirst,
                 callArM,
                 svM,
-                mvRetP
+                mvRetP,
+                noStk11P
             )
         }
     }())

@@ -1544,6 +1544,11 @@
 ;; Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan and verified `.rodata` map:
 ;; returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
 (def xa-be-x64-leaf-u-compile-plan (lfn flbl c-sym ra-tgt td plan)
+  (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan nil))
+
+;; Extended entry of `xa-be-x64-leaf-u-compile-plan` supporting `no-stk11-p` to suppress caller-stack `r11` spill
+;; forwarding when `xa-be-x64-leaf-u-assemble` rejects scratch promotion.
+(def xa-be-x64-leaf-u-compile-plan-ex (lfn flbl c-sym ra-tgt td plan no-stk11-p)
   (let* ((rp (and (pairp plan) (eq (car plan) 'plan-ro)))
          (p0 (if rp (nth 1 plan) plan)) (rns (if rp (nth 2 plan) nil)) (ro (if rp (nth 3 plan) nil))
          (rbl (if (and rp (fx> (xa-list-len plan) 4)) (nth 4 plan) nil))
@@ -1551,7 +1556,8 @@
          (dm0 (if (and (mapp rbl) (fx> (map-len rbl) 0))
                 (put (map) 'xa-leaf-clone-ctx (vec 'leaf-ctx c-sym (xa-be-leaf-bail-lbl c-sym) p0 (cat ".Lleaf_bail_ro_" c-sym) rbl))
                 (xa-be-leaf-ctx-data-map c-sym p0)))
-         (dm (xa-be-leaf-ro-add-dm dm0 rns ro))
+         (dm1 (xa-be-leaf-ro-add-dm dm0 rns ro))
+         (dm (if no-stk11-p (put dm1 'xa-leaf-no-stk11-fwd t) dm1))
          (cr (xa-be-x64-compile-fn-ra-sv-td-nhr (xa-be-leaf-nojt-fn lfn nil) fm dm (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
     (if (or (xa-air-err-p cr) (not (null (xa-cmod-xcmdata (nth 1 (cdr cr))))))
       nil
@@ -1687,21 +1693,38 @@
                      (xa-be-x64-leaf-fix-regs-tags eps (if win64-p '(1 2 8 9) '(7 6 2 1 8 9)) 0 nil)))
              (mem-p (xa-be-leaf-mem-mode lfn tags ro-names))
              (vtgt (if win64-p (xa-be-x64-leaf-ra-tgt-win64) (xa-be-x64-leaf-ra-tgt-sysv)))
-             (r0 (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan lfn flbl c-sym vtgt td plan)
-                   flbl c-sym fixr win64-p nil mem-p nil wits))
-             (r1 (if (null r0)
-                   (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan lfn flbl c-sym (xa-be-x64-leaf-ra-tgt-cs win64-p) td plan)
-                     flbl c-sym fixr win64-p t mem-p t wits)
-                   r0))
-             (r2 (if (null r1)
-                   (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan lfn flbl c-sym vtgt td plan)
-                     flbl c-sym fixr win64-p nil mem-p t wits)
-                   r1)))
-        (cond
-          ((null r2) nil)
-          ((and win64-p (fx= (vec-ref r2 1) 2) (not (xa-be-leaf-win64-t2-p td0))) 't2-refused)
-          (t (xa-be-x64-leaf-u-assemble c-sym params r2 td0 tags (if has-stk-p cls-list nil))))))
+             (stk-cls (if has-stk-p cls-list nil))
+             (a0 (xa-be-x64-leaf-u-try-stage lfn flbl c-sym vtgt td plan fixr win64-p nil mem-p nil wits params td0 tags stk-cls))
+             (a1 (if (null a0)
+                   (xa-be-x64-leaf-u-try-stage lfn flbl c-sym (xa-be-x64-leaf-ra-tgt-cs win64-p) td plan fixr win64-p t mem-p t wits params td0 tags stk-cls)
+                   a0)))
+        (if (null a1)
+          (xa-be-x64-leaf-u-try-stage lfn flbl c-sym vtgt td plan fixr win64-p nil mem-p t wits params td0 tags stk-cls)
+          a1)))
       (xa-be-leaf-u-retry u))))
+
+;; Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance.
+(def- xa-be-x64-leaf-u-fin-r (r c-sym params td0 tags stk-cls win64-p)
+  (cond
+    ((null r) nil)
+    ((and win64-p (fx= (vec-ref r 1) 2) (not (xa-be-leaf-win64-t2-p td0))) 't2-refused)
+    (t (xa-be-x64-leaf-u-assemble c-sym params r td0 tags stk-cls))))
+
+;; Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+;; caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
+;; retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
+(def- xa-be-x64-leaf-u-try-stage (lfn flbl c-sym ra-tgt td plan fixr win64-p cs-p mem-p spill-p wits params td0 tags stk-cls)
+  (let* ((r0 (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan nil)
+               flbl c-sym fixr win64-p cs-p mem-p spill-p wits))
+         (a0 (xa-be-x64-leaf-u-fin-r r0 c-sym params td0 tags stk-cls win64-p)))
+    (cond
+      ((not (null a0)) a0)
+      ((and (not (null stk-cls)) spill-p)
+       (xa-be-x64-leaf-u-fin-r
+         (xa-be-x64-leaf-u-clone-checked-ex (xa-be-x64-leaf-u-compile-plan-ex lfn flbl c-sym ra-tgt td plan t)
+           flbl c-sym fixr win64-p cs-p mem-p spill-p wits)
+         c-sym params td0 tags stk-cls win64-p))
+      (t nil))))
 
 ;; Win64 Tier-2 bailout leaves are opt-in (Section 7.7): true when the target descriptor's implementation chain carries
 ;; `"win64-leaf-tier2"`, which the object CLI adds for `--win64-leaf-tier2` (`xa-tgt-with-win64-leaf-tier2`).

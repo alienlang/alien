@@ -4688,10 +4688,11 @@ function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
     const rawMvP = xaAirIntFnRawMvP(airLFn);
     const bpLbls = xaBeA64BpLblMap(blks, 0n, nblks, blkLblMap, new Map());
     const irPre = (al_truthy(isrP) ? head(em) : xaBeA64PeepPre(head(em)));
+    const noStk16P = (mapp(dataMap) && al_bool(dataMap.has(sym("xa-leaf-no-stk16-fwd"))));
     const irPeep = (
       al_truthy(isrP)
         ? irPre
-        : xaBeA64PeepholeCoreSvBp(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP, bpLbls)
+        : xaBeA64PeepholeCoreSvBp2(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP, bpLbls, noStk16P)
     );
     const irTco = (
       (al_truthy(isrP) || al_truthy(rawMvP) || al_truthy(leafCabiP))

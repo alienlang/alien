@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 188 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -514,6 +514,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_leaf_prov_eq_ks(auto a, auto b, auto ks);
 [[nodiscard]] AlVal xa_be_x64_leaf_param_homes_loop(auto params, auto cls_list, auto tags, auto loc_map, auto vmap, auto live_m, auto fr, auto acc);
 [[nodiscard]] AlVal xa_be_x64_leaf_chk_cls_loop(auto cls_list, auto tags, auto win64_p, auto l_slow, auto use_bias, auto acc);
+[[nodiscard]] AlVal xa_be_x64_leaf_u_compile_plan_ex(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto td, auto plan, auto no_stk11_p);
 [[nodiscard]] AlVal xa_be_leaf_fn_has_op_p(auto f, auto ops);
 [[nodiscard]] AlVal xa_be_leaf_has_op_blks(auto bs, auto i, auto ops);
 [[nodiscard]] AlVal xa_be_leaf_has_op_insts(auto xs, auto i, auto ops);
@@ -523,6 +524,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_x64_leaf_u_try_plain(auto c);
 [[nodiscard]] AlVal xa_be_x64_leaf_u_try_opt(auto d, auto flbl, auto idx, auto td, auto untag_p);
 [[nodiscard]] AlVal xa_be_x64_leaf_u_try_opt_u(auto d, auto flbl, auto idx, auto td, auto untag_p, auto pu);
+[[nodiscard]] AlVal xa_be_x64_leaf_u_try_stage(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto td, auto plan, auto fixr, auto win64_p, auto cs_p, auto mem_p, auto spill_p, auto wits, auto params, auto td0, auto tags, auto stk_cls);
 [[nodiscard]] AlVal xa_be_leaf_win64_t2_p(auto td);
 [[nodiscard]] AlVal xa_be_x64_leaf_u_assemble(auto c_sym, auto params, auto r, auto td, auto tags, auto stk_cls);
 [[nodiscard]] AlVal xa_be_x64_leaf_final_ok_p(auto fast, auto d, auto tier, auto c_sym);
@@ -4769,6 +4771,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan and verified `.rodata` map:
 /// returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
 [[nodiscard]] AlVal xa_be_x64_leaf_u_compile_plan(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto td, auto plan) {
+  return xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, nullptr);
+}
+
+/// Extended entry of `xa-be-x64-leaf-u-compile-plan` supporting `no-stk11-p` to suppress caller-stack `r11` spill
+/// forwarding when `xa-be-x64-leaf-u-assemble` rejects scratch promotion.
+[[nodiscard]] AlVal xa_be_x64_leaf_u_compile_plan_ex(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto td, auto plan, auto no_stk11_p) {
   const auto rp = (al_is_pair(plan) && al_eq(al_head(plan), al_sym("plan-ro")));
   const auto p0 = al_if(al_truthy(rp), [&]() { return al_nth(int64_t{1}, plan); }, [&]() { return plan; });
   const auto rns = al_if(al_truthy(rp), [&]() { return al_nth(int64_t{2}, plan); }, [&]() { return nullptr; });
@@ -4789,7 +4797,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_be_leaf_ctx_data_map(c_sym, p0);
     }
   }();
-  const auto dm = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+  const auto dm1 = xa_be_leaf_ro_add_dm(dm0, rns, ro);
+  const auto dm = al_if(al_truthy(no_stk11_p), [&]() { return al_put(dm1, al_sym("xa-leaf-no-stk11-fwd"), true); }, [&]() { return dm1; });
   const auto cr = xa_be_x64_compile_fn_ra_sv_td_nhr(
     xa_be_leaf_nojt_fn(lfn, nullptr),
     fm,
@@ -5141,76 +5150,131 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }();
       const auto mem_p = xa_be_leaf_mem_mode(lfn, tags, ro_names);
       const auto vtgt = al_if(al_truthy(win64_p), [&]() { return xa_be_x64_leaf_ra_tgt_win64(); }, [&]() { return xa_be_x64_leaf_ra_tgt_sysv(); });
-      const auto r0 = xa_be_x64_leaf_u_clone_checked_ex(
-        xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, vtgt, td, plan),
+      const auto stk_cls = al_if(al_truthy(has_stk_p), [&]() { return cls_list; }, [&]() { return nullptr; });
+      const auto a0 = xa_be_x64_leaf_u_try_stage(
+        lfn,
         flbl,
         c_sym,
+        vtgt,
+        td,
+        plan,
         fixr,
         win64_p,
         nullptr,
         mem_p,
         nullptr,
-        wits
+        wits,
+        params,
+        td0,
+        tags,
+        stk_cls
       );
-      const auto r1 = [&]() -> AlVal {
-        if (al_is_null(r0)) {
-          return xa_be_x64_leaf_u_clone_checked_ex(
-            xa_be_x64_leaf_u_compile_plan(
-              lfn,
-              flbl,
-              c_sym,
-              xa_be_x64_leaf_ra_tgt_cs(win64_p),
-              td,
-              plan
-            ),
+      const auto a1 = [&]() -> AlVal {
+        if (al_is_null(a0)) {
+          return xa_be_x64_leaf_u_try_stage(
+            lfn,
             flbl,
             c_sym,
+            xa_be_x64_leaf_ra_tgt_cs(win64_p),
+            td,
+            plan,
             fixr,
             win64_p,
             true,
             mem_p,
             true,
-            wits
+            wits,
+            params,
+            td0,
+            tags,
+            stk_cls
           );
         } else {
-          return r0;
+          return a0;
         }
       }();
-      const auto r2 = [&]() -> AlVal {
-        if (al_is_null(r1)) {
-          return xa_be_x64_leaf_u_clone_checked_ex(
-            xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, vtgt, td, plan),
-            flbl,
-            c_sym,
-            fixr,
-            win64_p,
-            nullptr,
-            mem_p,
-            true,
-            wits
-          );
-        } else {
-          return r1;
-        }
-      }();
-      if (al_is_null(r2)) {
-        return nullptr;
-      } else if (al_truthy(win64_p) &&
-        (al_at_c<1>(r2) == int64_t{2}) &&
-        (!al_truthy(xa_be_leaf_win64_t2_p(td0)))) {
-        return al_sym("t2-refused");
-      } else {
-        return xa_be_x64_leaf_u_assemble(
+      if (al_is_null(a1)) {
+        return xa_be_x64_leaf_u_try_stage(
+          lfn,
+          flbl,
           c_sym,
+          vtgt,
+          td,
+          plan,
+          fixr,
+          win64_p,
+          nullptr,
+          mem_p,
+          true,
+          wits,
           params,
-          r2,
           td0,
           tags,
-          al_if(al_truthy(has_stk_p), [&]() { return cls_list; }, [&]() { return nullptr; })
+          stk_cls
         );
+      } else {
+        return a1;
       }
     }
   }(), xa_be_leaf_u_retry(u));
+}
+
+/// Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance.
+// local
+[[nodiscard]] AlVal xa_be_x64_leaf_u_fin_r(auto r, auto c_sym, auto params, auto td0, auto tags, auto stk_cls, auto win64_p) {
+  if (al_is_null(r)) {
+    return nullptr;
+  } else if (al_truthy(win64_p) &&
+    (al_at_c<1>(r) == int64_t{2}) &&
+    (!al_truthy(xa_be_leaf_win64_t2_p(td0)))) {
+    return al_sym("t2-refused");
+  } else {
+    return xa_be_x64_leaf_u_assemble(c_sym, params, r, td0, tags, stk_cls);
+  }
+}
+
+/// Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+/// caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
+/// retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
+// local
+[[nodiscard]] AlVal xa_be_x64_leaf_u_try_stage(auto lfn, auto flbl, auto c_sym, auto ra_tgt, auto td, auto plan, auto fixr, auto win64_p, auto cs_p, auto mem_p, auto spill_p, auto wits, auto params, auto td0, auto tags, auto stk_cls) {
+  const auto r0 = xa_be_x64_leaf_u_clone_checked_ex(
+    xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, nullptr),
+    flbl,
+    c_sym,
+    fixr,
+    win64_p,
+    cs_p,
+    mem_p,
+    spill_p,
+    wits
+  );
+  const auto a0 = xa_be_x64_leaf_u_fin_r(r0, c_sym, params, td0, tags, stk_cls, win64_p);
+  if (!al_is_null(a0)) {
+    return a0;
+  } else if ((!al_is_null(stk_cls)) && al_truthy(spill_p)) {
+    return xa_be_x64_leaf_u_fin_r(
+      xa_be_x64_leaf_u_clone_checked_ex(
+        xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, true),
+        flbl,
+        c_sym,
+        fixr,
+        win64_p,
+        cs_p,
+        mem_p,
+        spill_p,
+        wits
+      ),
+      c_sym,
+      params,
+      td0,
+      tags,
+      stk_cls,
+      win64_p
+    );
+  } else {
+    return nullptr;
+  }
 }
 
 /// Win64 Tier-2 bailout leaves are opt-in (Section 7.7): true when the target descriptor's implementation chain carries

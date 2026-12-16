@@ -127,10 +127,46 @@
       ((equal old fact) m)
       (t (put m lbl 'bad)))))
 
-;; A single predecessor can supply either a slot store or a register copy, never both.
-(def- xa-be-x64-peep-pred-fact (ins)
+;; True when `ins` is a positive caller-stack load `[rbp + >=16]` into scratch register `r11`.
+(def- xa-be-x64-peep-stk-r11-load-p (ins)
+  (let ((op (car ins)))
+    (and (or (fx= op 2) (fx= op 38) (fx= op 135))
+         (equal (nth 1 ins) 11) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 16))))
+
+;; True when `ins` is a straight-line in-place `r11` tag-conversion op emitted between a caller-stack load
+;; `[rbp + >=16]` and its private spill store `(3 5 off 11)`.
+(def- xa-be-x64-peep-stk-r11-conv-p (ins)
+  (or (equal ins '(34 11 3)) (equal ins '(145 32 11 11)) (equal ins '(28 11 11))
+      (equal ins '(10 11 0)) (equal ins '(140 "ne" 11)) (equal ins '(141 11)) (equal ins '(56 11 11))))
+
+;; Step caller-stack `r11` tracker across `ins`: 1..5 holds remaining conversion fuel after a caller-stack load,
+;; -1 marks a caller-stack `(3 5 off 11)` store immediately preceding a jump, and 0 resets on any other op.
+(def- xa-be-x64-peep-stk-r11-step (ins st)
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)) st)
+      ((xa-be-x64-peep-stk-r11-load-p ins) 5)
+      ((and (fx> st 0) (fx= op 3) (fx= (cadr ins) 5) (fx< (nth 2 ins) 0) (fx= (nth 3 ins) 11)) -1)
+      ((and (fx> st 1) (xa-be-x64-peep-stk-r11-conv-p ins)) (fx- st 1))
+      (t 0))))
+
+;; Track the unique negative `[rbp + off]` caller-stack `r11` spill slot with zero subsequent private stack stores
+;; or negative-rbp address-takes (`0` when none or blocked); used by `xa-be-x64-peep-run-ex-tail` to allow `r11`
+;; promotion only when no later private store would force `xa-be-leaf-promo-walk` to reject it.
+(def- xa-be-x64-peep-stk11-upd (ins st1 allow)
   (cond
-    ((null ins) 'bad)
+    ((fx= st1 -1) (let ((off (nth 2 ins))) (if (fx= allow off) 0 off)))
+    ((fx= allow 0) 0)
+    (t (let ((op (car ins)))
+         (if (or (and (or (fx= op 3) (fx= op 39) (fx= op 96) (fx= op 136) (fx= op 142) (fx= op 144))
+                      (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0))
+                 (and (fx= op 14) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0)))
+           0 allow)))))
+
+;; A single predecessor can supply either a slot store or a register copy, never both.
+(def- xa-be-x64-peep-pred-fact (ins stk11)
+  (cond
+    ((or (null ins) (fx= stk11 -1)) 'bad)
     ((and (fx= (car ins) 3) (fx= (cadr ins) 5)
           (fx< (nth 2 ins) 0) (not (fx= (nth 3 ins) 5)))
      (cons 'slot (cons (nth 2 ins) (nth 3 ins))))
@@ -148,10 +184,10 @@
 (def xa-be-x64-peep-label-info-r2 (xs ref-m flag-m seen back-m pred-m prev-ins)
   (let* ((rg (if (fx= (map-len seen) 0) (xa-be-x64-peep-def-lbl-span xs 0 0 nil) nil))
          (res (if (or (null rg) (fx> (fx- (cdr rg) (car rg)) 65535))
-                (xa-be-x64-peep-label-info-m xs ref-m flag-m seen back-m pred-m prev-ins)
+                (xa-be-x64-peep-label-info-m xs ref-m flag-m seen back-m pred-m prev-ins 0 0)
                 (xa-be-x64-peep-label-info-bs xs ref-m flag-m (i64-vec-make (fx+ (fx- (cdr rg) (car rg)) 1) 0) (car rg) (cdr rg)
-                  seen back-m pred-m prev-ins))))
-    (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-be-x64-peep-cold-clobs xs ref-m (nth 3 res)))))
+                  seen back-m pred-m prev-ins 0 0))))
+    (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-be-x64-peep-cold-clobs xs ref-m (nth 3 res)) (nth 4 res))))
 
 ;; `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
 (def xa-be-x64-peep-def-lbl-span (xs lo hi found)
@@ -167,9 +203,9 @@
 
 ;; xa-be-x64-peep-label-info-m with the passed fixnum labels `lo..hi` marked in slot `l - lo` of `sb`, filled in place
 ;; (other labels go to the `seen` map).
-(def- xa-be-x64-peep-label-info-bs (xs ref-m flag-m (sb !i64-vec) (lo i64) (hi i64) seen back-m pred-m prev-ins)
+(def- xa-be-x64-peep-label-info-bs (xs ref-m flag-m (sb !i64-vec) (lo i64) (hi i64) seen back-m pred-m prev-ins stk11 stk-allow)
   (if (null xs)
-    (list ref-m flag-m back-m pred-m)
+    (list ref-m flag-m back-m pred-m stk-allow)
     (let* ((ins (car xs))
            (rest (cdr xs))
            (op (car ins)))
@@ -180,33 +216,36 @@
            (xa-be-x64-peep-label-info-bs rest ref-m
              (if (xa-be-x64-peep-flags-dead-next-p rest nil 8) (put flag-m l t) flag-m)
              (if in-p (i64-vec-set sb (fx- l lo) 1) sb) lo hi
-             (if in-p seen (put seen l t)) back-m pred-m nil)))
+             (if in-p seen (put seen l t)) back-m pred-m nil 0 stk-allow)))
         ((51 191 267)
-         (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m prev-ins))
+         (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m prev-ins stk11 stk-allow))
         ((5 6 7 8)
          (let* ((jcc (fx<= op 6))
                 (l (if jcc (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l)
-                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins)))
+                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins stk11)))
                          pred-m))
                 (seen-p (if (and (numberp l) (fx>= l lo) (fx<= l hi))
                           (fx= (i64-vec-ref sb (fx- l lo)) 1)
                           (has seen l))))
            (xa-be-x64-peep-label-info-bs rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m sb lo hi seen
-             (if seen-p (put back-m l t) back-m) pred1 nil)))
+             (if seen-p (put back-m l t) back-m) pred1 nil 0 stk-allow)))
         ((15 16 17 47)
          (let* ((l (if (fx<= op 16) (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l) (xa-be-x64-peep-note-pred pred-m l 'bad) pred-m)))
            (xa-be-x64-peep-label-info-bs rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m sb lo hi seen
-             (put back-m l t) pred1 nil)))
-        (else (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m ins))))))
+             (put back-m l t) pred1 nil 0 0)))
+        (else
+         (let ((st1 (xa-be-x64-peep-stk-r11-step ins stk11)))
+           (xa-be-x64-peep-label-info-bs rest ref-m flag-m sb lo hi seen back-m pred-m ins st1
+             (xa-be-x64-peep-stk11-upd ins st1 stk-allow))))))))
 
 ;; xa-be-x64-peep-label-info-r2 with every passed label in the `seen` map.
-(def- xa-be-x64-peep-label-info-m (xs ref-m flag-m seen back-m pred-m prev-ins)
+(def- xa-be-x64-peep-label-info-m (xs ref-m flag-m seen back-m pred-m prev-ins stk11 stk-allow)
   (if (null xs)
-    (list ref-m flag-m back-m pred-m)
+    (list ref-m flag-m back-m pred-m stk-allow)
     (let* ((ins (car xs))
            (rest (cdr xs))
            (op (car ins)))
@@ -215,25 +254,28 @@
          (let ((l (cadr ins)))
            (xa-be-x64-peep-label-info-m rest ref-m
              (if (xa-be-x64-peep-flags-dead-next-p rest nil 8) (put flag-m l t) flag-m)
-             (put seen l t) back-m pred-m nil)))
+             (put seen l t) back-m pred-m nil 0 stk-allow)))
         ((51 191 267)
-         (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m prev-ins))
+         (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m prev-ins stk11 stk-allow))
         ((5 6 7 8)
          (let* ((jcc (fx<= op 6))
                 (l (if jcc (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l)
-                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins)))
+                         (xa-be-x64-peep-note-pred pred-m l (if jcc 'bad (xa-be-x64-peep-pred-fact prev-ins stk11)))
                          pred-m)))
            (xa-be-x64-peep-label-info-m rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m seen
-             (if (has seen l) (put back-m l t) back-m) pred1 nil)))
+             (if (has seen l) (put back-m l t) back-m) pred1 nil 0 stk-allow)))
         ((15 16 17 47)
          (let* ((l (if (fx<= op 16) (nth 2 ins) (cadr ins)))
                 (pred1 (if (xa-be-x64-peep-local-lbl-p l) (xa-be-x64-peep-note-pred pred-m l 'bad) pred-m)))
            (xa-be-x64-peep-label-info-m rest
              (if (has ref-m l) ref-m (put ref-m l t)) flag-m seen
-             (put back-m l t) pred1 nil)))
-        (else (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m ins))))))
+             (put back-m l t) pred1 nil 0 0)))
+        (else
+         (let ((st1 (xa-be-x64-peep-stk-r11-step ins stk11)))
+           (xa-be-x64-peep-label-info-m rest ref-m flag-m seen back-m pred-m ins st1
+             (xa-be-x64-peep-stk11-upd ins st1 stk-allow))))))))
 
 ;; Follow copy-m chains (max 4 hops) to find the canonical GPR holding the same value as r.
 (def xa-be-x64-peep-copy-root (r copy-m fuel)
@@ -702,28 +744,21 @@
 ;; Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 ;; exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 ;; elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-;; True when `r11` was just loaded from a positive caller-stack slot `[rbp + >=16]` within the last `steps` emitted ops
-;; AND the private spill slot `[rbp + off]` has >= 2 loads in `rem` (so the store stays alive and `r11` must stay dead
-;; after the store for Wave 4A-3 spilled-home verification, while single-use slots still promote cleanly to `r11`).
-(def- xa-be-x64-peep-slot-multi-load-p (xs off cnt)
-  (cond
-    ((fx>= cnt 2) t)
-    ((null xs) nil)
-    (t (let* ((x (car xs)) (op (car x)))
-         (if (and (fx= op 2) (equal (nth 2 x) 5) (equal (nth 3 x) off))
-           (xa-be-x64-peep-slot-multi-load-p (cdr xs) off (fx+ cnt 1))
-           (xa-be-x64-peep-slot-multi-load-p (cdr xs) off cnt))))))
-(def- xa-be-x64-peep-stk-r11-p (xs steps rem off)
+;; True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
+;; tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
+;; from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
+;; `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
+(def- xa-be-x64-peep-stk-r11-p (xs steps)
   (cond
     ((or (null xs) (fx<= steps 0)) nil)
     (t (let* ((x (car xs)) (op (car x)))
          (cond
-           ((fx= op 50) (xa-be-x64-peep-stk-r11-p (cdr xs) steps rem off))
-           ((and (or (fx= op 2) (fx= op 38) (fx= op 135))
-                 (equal (nth 1 x) 11) (equal (nth 2 x) 5) (numberp (nth 3 x)) (fx>= (nth 3 x) 16))
-            (xa-be-x64-peep-slot-multi-load-p rem off 0))
-           ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)) nil)
-           (t (xa-be-x64-peep-stk-r11-p (cdr xs) (fx- steps 1) rem off)))))))
+           ((or (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267))
+            (xa-be-x64-peep-stk-r11-p (cdr xs) steps))
+           ((xa-be-x64-peep-stk-r11-load-p x) t)
+           ((xa-be-x64-peep-stk-r11-conv-p x)
+            (xa-be-x64-peep-stk-r11-p (cdr xs) (fx- steps 1)))
+           (t nil))))))
 
 (def xa-be-x64-peep-run-ex (xs ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (if (null xs)
@@ -784,7 +819,9 @@
             (if (and (not (null cached)) (fx= cached r))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
               (let* ((sm0 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-overlap off 8 slot-m nil)))
-                     (sm1 (if (or (fx= r 5) (and (fx= r 11) (xa-be-x64-peep-stk-r11-p acc 6 r1 off))) sm0 (cons (cons off r) sm0))))
+                     (stk11-block (and (fx= r 11) (xa-be-x64-peep-stk-r11-p acc 5)
+                                       (not (and (vecp back-m) (fx> (vec-len back-m) 5) (fx= off (vec-ref back-m 5))))))
+                     (sm1 (if (or (fx= r 5) stk11-block) sm0 (cons (cons off r) sm0))))
                 (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m sm1 const-m last-flags back-m edge-cm (cons ins acc))))))
          (t (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m nil const-m last-flags back-m edge-cm (cons ins acc))))))
     (4

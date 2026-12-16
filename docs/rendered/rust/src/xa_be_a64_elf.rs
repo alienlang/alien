@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3043,6 +3043,12 @@ pub fn xa_be_a64_peep_thread_jmps_bp(ir_list: Val, bp_lbls: Val) -> Val {
 /// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 /// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
 pub fn xa_be_a64_peephole_core_sv_bp(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val, raw_mv_p: Val, bp_lbls: Val) -> Val {
+    xa_be_a64_peephole_core_sv_bp2(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, raw_mv_p, bp_lbls, None)
+}
+
+/// Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
+/// spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+pub fn xa_be_a64_peephole_core_sv_bp2(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val, raw_mv_p: Val, bp_lbls: Val, no_stk16_p: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
@@ -3058,13 +3064,15 @@ pub fn xa_be_a64_peephole_core_sv_bp(ir_list: Val, safe_slot_min: Val, has_jtbl_
         );
         let ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, nth(0, info));
         let x16_ok = (!(al_truthy(&(xa_be_a64_peep_x16_ue_p(ir1s, None)))));
+        let stk16_allow = (if al_truthy(&(no_stk16_p)) { 0 } else { xa_be_a64_peep_stk16_allow_off(ir1s, 0, 0) });
         let cfg = vec![
             nth(0, info),
             nth(1, info),
             (if al_truthy(&(raw_mv_p)) { HashMap::new() } else { nth(2, info) }),
             nth(3, info),
             sv_m,
-            x16_ok
+            x16_ok,
+            stk16_allow
         ];
         let ir2 = xa_be_a64_peep_run_r6(
             ir1s,

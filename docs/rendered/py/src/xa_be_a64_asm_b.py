@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 111 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -817,7 +817,8 @@ def xa_be_a64_peep_build_cmpbr(xs, back_m, m):
         else:
             return xa_be_a64_peep_build_cmpbr(r1, back_m, m)
 
-# Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+# Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+# and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 # Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 # local
 def xa_be_a64_peep_cfg_upgrade(xs, cfg):
@@ -830,6 +831,7 @@ def xa_be_a64_peep_cfg_upgrade(xs, cfg):
         if pairp(xs)
         else None
     )
+    stk16_allow = (cfg[6] if (al_len(cfg) > 6) else 0)
     return [
         cfg[0],
         cfg[1],
@@ -838,7 +840,8 @@ def xa_be_a64_peep_cfg_upgrade(xs, cfg):
         cfg[4],
         cfg[5],
         xa_be_a64_peep_build_cmpbr(xs, cfg[3], {}),
-        user_fn_p
+        user_fn_p,
+        stk16_allow
     ]
 
 # Try statically threading an unconditional `(b tgt)` through a forward `cmp-i; bcond` or `cbz`/`cbnz` label using `kt`.
@@ -890,7 +893,7 @@ def xa_be_a64_peep_cfg_retarget(cfg, old_tgt, new_tgt):
             if al_truthy(xa_be_x64_peep_local_lbl_p(new_tgt))
             else rm1
         )
-        return [rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+        return [rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8]]
 
 # Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
 # local
@@ -1578,7 +1581,7 @@ def xa_be_a64_peep_kt_and_bm(op, d, rn, immr, imms, kt):
 def xa_be_a64_peep_run_r6(xs, cfg, safe_slot_min, fpd_env, fpd, copy_m, and_m, slot_m0, qslot_m0, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc):
     if (xs is None):
         return reverse(acc)
-    elif ((acc is None) and al_num_eq(al_len(cfg), 6)):
+    elif ((acc is None) and (al_len(cfg) <= 7)):
         return xa_be_a64_peep_run_r6(xs, xa_be_a64_peep_cfg_upgrade(xs, cfg), safe_slot_min, fpd_env, fpd, copy_m, and_m, slot_m0, qslot_m0, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
     else:
         ins0 = head(xs)
@@ -2222,6 +2225,99 @@ def xa_be_a64_peep_run_r6_g4(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
     else:
         return xa_be_a64_peep_run_r6_g5(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc, ins, r1, op, slot_m, qslot_m, fpd1)
 
+# True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+# `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+# local
+def xa_be_a64_peep_stk_x16_conv_p(ins):
+    op = head(ins)
+    return (
+        (
+            (al_eq(op, sym("ubfm")) or al_eq(op, sym("sbfm"))) and
+            (al_equal(nth(1, ins), 16) and al_equal(nth(2, ins), 16))
+        ) or
+        (
+            al_equal(ins, [sym("tst-bm"), 16, 0, 7]) or
+            (al_equal(ins, [sym("cmp-i"), 16, 0]) or al_equal(ins, [sym("cset"), 16, "ne"]))
+        )
+    )
+
+# True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+# tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+# from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+# `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+# local
+def xa_be_a64_peep_stk_x16_p(xs, steps):
+    if ((xs is None) or (steps <= 0)):
+        return None
+    else:
+        x = head(xs)
+        op = head(x)
+        if al_eq(op, sym("nop")):
+            return xa_be_a64_peep_stk_x16_p(tail(xs), steps)
+        elif ((al_eq(op, sym("ldr-x")) or
+                al_eq(op, sym("ldrsw-x")) or
+                al_eq(op, sym("ldr-w")) or
+                al_eq(op, sym("ldr-b"))) and
+            al_equal(nth(1, x), 16) and
+            al_equal(nth(2, x), 29) and
+            numberp(nth(3, x)) and
+            (nth(3, x) >= 16)):
+            return True
+        elif al_truthy(xa_be_a64_peep_stk_x16_conv_p(x)):
+            return xa_be_a64_peep_stk_x16_p(tail(xs), al_wrap((steps - 1)))
+        else:
+            return None
+
+# Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+# subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+def xa_be_a64_peep_stk16_allow_off(xs, st, allow):
+    if (xs is None):
+        return allow
+    else:
+        ins = head(xs)
+        op = head(ins)
+        st1 = (st if al_eq(op, sym("nop")) else (4 if ((al_eq(op, sym("ldr-x")) or
+                al_eq(op, sym("ldrsw-x")) or
+                al_eq(op, sym("ldr-w")) or
+                al_eq(op, sym("ldr-b"))) and
+            al_equal(nth(1, ins), 16) and
+            al_equal(nth(2, ins), 29) and
+            numberp(nth(3, ins)) and
+            (nth(3, ins) >= 16)) else (-1 if ((st > 0) and
+            al_eq(op, sym("stur-x")) and
+            al_equal(nth(1, ins), 16) and
+            al_equal(nth(2, ins), 29) and
+            numberp(nth(3, ins)) and
+            (nth(3, ins) < 0)) else (al_wrap((st - 1)) if ((st > 1) and al_truthy(xa_be_a64_peep_stk_x16_conv_p(ins))) else 0))))
+        allow1 = ((lambda off: (0 if al_num_eq(allow, off) else off))(nth(3, ins)) if al_num_eq(st1, -1) else (0 if al_num_eq(allow, 0) else (0 if (al_eq(op, sym("bl")) or
+            al_eq(op, sym("blr")) or
+            al_eq(op, sym("br")) or
+            ((al_eq(op, sym("stur-x")) or
+                    al_eq(op, sym("stur-w")) or
+                    al_eq(op, sym("stur-h")) or
+                    al_eq(op, sym("stur-b")) or
+                    al_eq(op, sym("stur-d")) or
+                    al_eq(op, sym("stur-s")) or
+                    al_eq(op, sym("stur-q"))) and
+                al_equal(nth(2, ins), 29) and
+                numberp(nth(3, ins)) and
+                (nth(3, ins) < 0)) or
+            ((al_eq(op, sym("str-x")) or
+                    al_eq(op, sym("str-w")) or
+                    al_eq(op, sym("str-h")) or
+                    al_eq(op, sym("str-b")) or
+                    al_eq(op, sym("str-d")) or
+                    al_eq(op, sym("str-s")) or
+                    al_eq(op, sym("str-q"))) and
+                (al_equal(nth(2, ins), 29) or al_equal(nth(2, ins), 31))) or
+            ((al_eq(op, sym("stp-off")) or al_eq(op, sym("stp-pre")) or al_eq(op, sym("stp-d"))) and
+                (al_equal(nth(3, ins), 29) or al_equal(nth(3, ins), 31))) or
+            (al_eq(op, sym("sub-i")) and
+                al_equal(nth(2, ins), 29) and
+                numberp(nth(3, ins)) and
+                (nth(3, ins) > 0))) else allow)))
+        return xa_be_a64_peep_stk16_allow_off(tail(xs), st1, allow1)
+
 # Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
 # respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
 # local
@@ -2372,7 +2468,20 @@ def xa_be_a64_peep_run_r6_g5(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
                 return xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
             else:
                 sm0 = (None if (slot_m is None) else xa_be_a64_peep_al_del_slot_overlap(off, 8, slot_m, None))
-                sm1 = (cons(cons(off, rt), sm0) if ((rt < 31) and (not al_num_eq(rt, 29))) else sm0)
+                stk16_block = (
+                    (
+                        al_bool((not ((al_len(cfg) > 8) and al_num_eq(off, cfg[8]))))
+                        if al_truthy(xa_be_a64_peep_stk_x16_p(acc, 4))
+                        else None
+                    )
+                    if al_num_eq(rt, 16)
+                    else None
+                )
+                sm1 = (
+                    cons(cons(off, rt), sm0)
+                    if ((rt < 31) and (not al_num_eq(rt, 29)) and (not al_truthy(stk16_block)))
+                    else sm0
+                )
                 return xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, sm1, None, ext_m, kt, cmp_sig, mvclr_p, edge_m, cons(ins, acc))
         else:
             return xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, None, None, ext_m, kt, cmp_sig, mvclr_p, edge_m, cons(ins, acc))
