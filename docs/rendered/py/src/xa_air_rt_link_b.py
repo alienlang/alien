@@ -503,6 +503,7 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
         else xa_append_fast(
             [
                 cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+                cons("rt_w1s_acr_arena_unspill", "rt_lib_stop_threads_nopar"),
                 cons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
                 cons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
                 cons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
@@ -517,15 +518,18 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
     a3 = (
         a2
         if al_truthy(daemon_p)
-        else cons(
-            cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
-            cons(
+        else xa_append_fast(
+            [
+                cons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
                 cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
-                cons(
-                    cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-                    cons(cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)
-                )
-            )
+                cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+                cons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+                cons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+                cons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+                cons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+                cons("rt_w1s_exit_detach", "rt_freeze_noop")
+            ],
+            a2
         )
     )
     a3b = (
@@ -789,7 +793,16 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
             xa_air_rt_standalone_jit_alts(),
             xa_append_fast(
                 xa_air_rt_nonjit_sb_alts(),
-                [cons("rt_ffi_sb_cap_val", "rt_err_type"), cons("rt_ffi_sb_cap_i64", "rt_err_type")]
+                [
+                    cons("rt_ffi_sb_cap_val", "rt_err_type"),
+                    cons("rt_ffi_sb_cap_i64", "rt_err_type"),
+                    cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+                    cons("rt_w1s_helper_reap", "rt_aot_jit_unwind"),
+                    cons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+                    cons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+                    cons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+                    cons("rt_w1s_exit_detach", "rt_freeze_noop")
+                ]
             )
         )
     )
@@ -807,17 +820,33 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
             xa_append_fast(xa_air_rt_compact_nopar_alts(), a0)
         )
     )
-    a1 = (
+    daemon_obj_p = (
+        (
+            (
+                xa_air_rt_in_list_p("xa-daemon-compile", xa_cmod_xcmfunord(cmod))
+                if al_truthy(xa_air_rt_in_list_p("xa-daemon-prefix", xa_cmod_xcmfunord(cmod)))
+                else None
+            )
+            if (not (cmod is None))
+            else None
+        )
+        if (not al_truthy(lib_p))
+        else None
+    )
+    a1b = (
         a1a
+        if al_truthy(daemon_obj_p)
+        else cons(cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
+    )
+    a1 = (
+        a1b
         if (not al_truthy(lib_p))
         else xa_append_fast(
             [
-                cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-                cons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
                 cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
                 cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
             ],
-            a1a
+            a1b
         )
     )
     i64_err_p = al_or(

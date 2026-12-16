@@ -428,6 +428,7 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			return xaAppendFast(
 				[]any{
 					alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
+					alCons("rt_w1s_acr_arena_unspill", "rt_lib_stop_threads_nopar"),
 					alCons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
 					alCons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
 					alCons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
@@ -448,7 +449,25 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			return alCons(alCons("rt_apply_list", "rt_apply_list_plain"), a1)
 		}
 	}()
-	a3 := func() any { if alTruthy(daemonP) { return a2 }; return alCons(alCons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"), alCons(alCons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"), a2)))) }()
+	a3 := func() any {
+		if alTruthy(daemonP) {
+			return a2
+		} else {
+			return xaAppendFast(
+				[]any{
+					alCons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
+					alCons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
+					alCons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
+					alCons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+					alCons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+					alCons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+					alCons("rt_w1s_exit_detach", "rt_freeze_noop"),
+				},
+				a2,
+			)
+		}
+	}()
 	a3b := func() any { if ((!(cmod == nil)) && (xaCmodXcmprof(cmod) == nil)) { return alCons(alCons("rt_print_profile", "rt_print_profile_empty"), a3) }; return a3 }()
 	a3c := func() any { if alTruthy(cloP) { return a3b }; return alCons(alCons("rt_err_arity_clo", "rt_err_arity"), a3b) }()
 	a3c1 := func() any {
@@ -640,7 +659,16 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 		xaAirRtStandaloneJitAlts(),
 		xaAppendFast(
 			xaAirRtNonjitSbAlts(),
-			[]any{alCons("rt_ffi_sb_cap_val", "rt_err_type"), alCons("rt_ffi_sb_cap_i64", "rt_err_type")},
+			[]any{
+				alCons("rt_ffi_sb_cap_val", "rt_err_type"),
+				alCons("rt_ffi_sb_cap_i64", "rt_err_type"),
+				alCons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
+				alCons("rt_w1s_helper_reap", "rt_aot_jit_unwind"),
+				alCons("rt_w1s_prefault_nursery", "rt_freeze_noop"),
+				alCons("rt_w1s_prefault_init", "rt_aot_jit_unwind"),
+				alCons("rt_w1s_nursery_grow_pf", "rt_aot_jit_unwind"),
+				alCons("rt_w1s_exit_detach", "rt_freeze_noop"),
+			},
 		),
 	))
 	a1a := func() any {
@@ -659,18 +687,33 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 			)
 		}
 	}()
+	daemonObjP := alAnd(
+		(!alTruthy(libP)),
+		func() any {
+			return alAnd(
+				(!(cmod == nil)),
+				func() any {
+					return alAnd(
+						xaAirRtInListP("xa-daemon-prefix", xaCmodXcmfunord(cmod)),
+						func() any {
+							return xaAirRtInListP("xa-daemon-compile", xaCmodXcmfunord(cmod))
+						},
+					)
+				},
+			)
+		},
+	)
+	a1b := func() any { if alTruthy(daemonObjP) { return a1a }; return alCons(alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a) }()
 	a1 := func() any {
 		if (!alTruthy(libP)) {
-			return a1a
+			return a1b
 		} else {
 			return xaAppendFast(
 				[]any{
-					alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-					alCons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
 					alCons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
 					alCons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar"),
 				},
-				a1a,
+				a1b,
 			)
 		}
 	}()
