@@ -3512,6 +3512,7 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                 ["!=", "mode", 11],
                 ["!=", "mode", 12],
                 ["!=", "mode", 13],
+                ["!=", "mode", 14],
                 ["!=", "mode", 15]
             ],
             ["<", "dlen", 64],
@@ -3551,7 +3552,7 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                 ],
                 [
                     "if",
-                    ["!=", ["and", "mode", 8], 0],
+                    ["or", ["==", "mode", 11], ["==", "mode", 15]],
                     [
                         "if",
                         [
@@ -3563,7 +3564,7 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                     ],
                     [
                         "if",
-                        ["==", ["and", "mode", 1], 0],
+                        ["or", ["==", "mode", 0], ["==", "mode", 4]],
                         [
                             "if",
                             [
@@ -3606,7 +3607,7 @@ private func xaAirRtW1r5JpegEncRowExtRoutine() -> Any? {
                                 "if",
                                 ["or", ["==", "mode", 12], ["==", "mode", 13]],
                                 6,
-                                ["if", ["!=", ["and", "mode", 1], 0], 12, 2]
+                                ["if", ["or", ["==", "mode", 0], ["==", "mode", 4]], 2, 12]
                             ]
                         ]
                     ]

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -120,6 +120,16 @@ func alLen(v any) int64 {
 		return n
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -635,110 +645,47 @@ func xaBeWasmPeepCount(xs any, gc any, sc any, tc any) any {
 }
 
 // Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
-func xaBeWasmDietStubSpecs() any {
-	return []any{
-		[]any{"__wasm_pro_nat", []any{"i32"}, nil, []any{127}, nil},
-		[]any{"__wasm_pro_nat_ng", []any{"i32"}, nil, []any{127}, nil},
-		[]any{"__wasm_epi_ssp", []any{"i32"}, nil, []any{127}, nil},
-		[]any{"__wasm_pro_ssp384", nil, nil, nil, nil},
-		[]any{"__wasm_pro_ssp384_ng", nil, nil, nil, nil},
-		[]any{"__wasm_epi_ssp384", nil, nil, nil, nil},
-		[]any{"__wasm_ld32", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld32_o", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_st32", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-		[]any{"__wasm_st32_o", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-		[]any{
-			"__wasm_ld64_x8",
-			[]any{"i64", "i64", "i64"},
-			[]any{"i64"},
-			[]any{126, 126, 126},
-			[]any{126},
-		},
-		[]any{"__wasm_st64_x8", []any{"i64", "i64", "i64", "i64"}, nil, []any{126, 126, 126, 126}, nil},
-		[]any{"__wasm_ld64_x8_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_st64_x8_11", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-		[]any{
-			"__wasm_ld32_x4",
-			[]any{"i64", "i64", "i64"},
-			[]any{"i64"},
-			[]any{126, 126, 126},
-			[]any{126},
-		},
-		[]any{"__wasm_st32_x4", []any{"i64", "i64", "i64", "i64"}, nil, []any{126, 126, 126, 126}, nil},
-		[]any{"__wasm_ld32_x4_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_st32_x4_11", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-		[]any{"__wasm_ld8u", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_ld8u_o", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_ld8_x1_14", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_ld8u_x1_14", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_ld8_x1_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_ld8u_x1_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_st8_x1_11", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-		[]any{"__wasm_st8_x1_19", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-		[]any{"__wasm_tag1_ne", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-		[]any{"__wasm_tag1_eq", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-		[]any{"__wasm_tag5_ne", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-		[]any{"__wasm_tag5_eq", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-		[]any{"__wasm_tag2_ne", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-		[]any{"__wasm_tag2_eq", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-		[]any{"__wasm_vec_wr", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
-		[]any{"__wasm_shl3_ovf", []any{"i64"}, []any{"i32", "i64"}, []any{126}, []any{127, 126}},
-		[]any{"__wasm_shl3_ok", []any{"i64"}, []any{"i32", "i64"}, []any{126}, []any{127, 126}},
-		[]any{"__wasm_sdiv", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_udiv", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_srem", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_urem", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
-		[]any{"__wasm_f64_to_i64", []any{"f64"}, []any{"i64"}, []any{124}, []any{126}},
-		[]any{"__wasm_memcpy", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-		[]any{"__wasm_memset", []any{"i64", "i32", "i64"}, nil, []any{126, 127, 126}, nil},
-		[]any{"__wasm_chk32", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
-		[]any{"__wasm_chk32_off", []any{"i64", "i64"}, []any{"i32"}, []any{126, 126}, []any{127}},
-		[]any{
-			"rt_wasm_qs_unpack",
-			[]any{"i32", "i32", "i32", "i32", "i32", "i32"},
-			nil,
-			[]any{127, 127, 127, 127, 127, 127},
-			nil,
-		},
-		[]any{"__wasm_r0", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r1", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r2", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r3", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r4", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r5", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r6", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r7", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r8", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r9", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r10", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r11", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r12", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r13", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r14", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_r15", nil, []any{"i64"}, nil, []any{126}},
-		[]any{"__wasm_w0", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w1", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w2", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w3", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w4", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w5", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w6", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w7", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w8", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w9", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w10", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w11", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w12", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w13", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w14", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_w15", []any{"i64"}, nil, []any{126}, nil},
-		[]any{"__wasm_r01", nil, []any{"i64", "i64"}, nil, []any{126, 126}},
-		[]any{"__wasm_r012", nil, []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}},
-		[]any{"__wasm_r23", nil, []any{"i64", "i64"}, nil, []any{126, 126}},
-		[]any{"__wasm_w01", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
-		[]any{"__wasm_w012", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
-		[]any{"__wasm_w23", []any{"i64", "i64"}, nil, []any{126, 126}, nil},
+// local
+func xaBeWasmStubTys(s any, i int64, end int64, syms any, bytes any) any {
+	if (i >= end) {
+		return alCons(reverse(syms), reverse(bytes))
+	} else {
+		c := alAt(s, i)
+		if (c == 45) {
+			return alCons(nil, nil)
+		} else if (c == 51) {
+			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("i32", syms), alCons(127, bytes))
+		} else if (c == 54) {
+			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("i64", syms), alCons(126, bytes))
+		} else {
+			return xaBeWasmStubTys(s, alWrap((i + 1)), end, alCons("f64", syms), alCons(124, bytes))
+		}
 	}
+}
+
+// local
+func xaBeWasmParseStubs(s any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		sp := stringFind(s, " ", i)
+		end := func() any { if (sp < 0) { return n }; return sp }()
+		c1 := stringFind(s, ":", i)
+		c2 := stringFind(s, ":", alWrap((c1 + 1)))
+		ps := xaBeWasmStubTys(s, alWrap((c1 + 1)), c2, nil, nil)
+		rs := xaBeWasmStubTys(s, alWrap((c2 + 1)), end, nil, nil)
+		return xaBeWasmParseStubs(
+			s,
+			alWrap((end + 1)),
+			n,
+			alCons([]any{alSub(s, i, c1), alHead(ps), alHead(rs), alTail(ps), alTail(rs)}, acc),
+		)
+	}
+}
+
+func xaBeWasmDietStubSpecs() any {
+	s := "__wasm_pro_nat:3:- __wasm_pro_nat_ng:3:- __wasm_epi_ssp:3:- __wasm_pro_ssp384:-:- __wasm_pro_ssp384_ng:-:- __wasm_epi_ssp384:-:- __wasm_ld32:6:6 __wasm_ld32_o:66:6 __wasm_st32:66:- __wasm_st32_o:666:- __wasm_ld64_x8:666:6 __wasm_st64_x8:6666:- __wasm_ld64_x8_11:66:6 __wasm_st64_x8_11:666:- __wasm_ld32_x4:666:6 __wasm_st32_x4:6666:- __wasm_ld32_x4_11:66:6 __wasm_st32_x4_11:666:- __wasm_ld8u:6:6 __wasm_ld8u_o:66:6 __wasm_ld8_x1_14:66:6 __wasm_ld8u_x1_14:66:6 __wasm_ld8_x1_11:66:6 __wasm_ld8u_x1_11:66:6 __wasm_st8_x1_11:666:- __wasm_st8_x1_19:666:- __wasm_tag1_ne:6:3 __wasm_tag1_eq:6:3 __wasm_tag5_ne:6:3 __wasm_tag5_eq:6:3 __wasm_tag2_ne:6:3 __wasm_tag2_eq:6:3 __wasm_vec_wr:6:6 __wasm_shl3_ovf:6:36 __wasm_shl3_ok:6:36 __wasm_sdiv:66:6 __wasm_udiv:66:6 __wasm_srem:66:6 __wasm_urem:66:6 __wasm_f64_to_i64:f:6 __wasm_memcpy:666:- __wasm_memset:636:- __wasm_chk32:6:3 __wasm_chk32_off:66:3 rt_wasm_qs_unpack:333333:- __wasm_r0:-:6 __wasm_r1:-:6 __wasm_r2:-:6 __wasm_r3:-:6 __wasm_r4:-:6 __wasm_r5:-:6 __wasm_r6:-:6 __wasm_r7:-:6 __wasm_r8:-:6 __wasm_r9:-:6 __wasm_r10:-:6 __wasm_r11:-:6 __wasm_r12:-:6 __wasm_r13:-:6 __wasm_r14:-:6 __wasm_r15:-:6 __wasm_w0:6:- __wasm_w1:6:- __wasm_w2:6:- __wasm_w3:6:- __wasm_w4:6:- __wasm_w5:6:- __wasm_w6:6:- __wasm_w7:6:- __wasm_w8:6:- __wasm_w9:6:- __wasm_w10:6:- __wasm_w11:6:- __wasm_w12:6:- __wasm_w13:6:- __wasm_w14:6:- __wasm_w15:6:- __wasm_r01:-:66 __wasm_r012:-:666 __wasm_r23:-:66 __wasm_w01:66:- __wasm_w012:666:- __wasm_w23:66:- "
+	return xaBeWasmParseStubs(s, 0, alLen(s), nil)
 }
 
 // Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.

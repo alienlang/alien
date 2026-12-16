@@ -4380,6 +4380,7 @@ private fun xaAirRtW1r5JpegEncRowExtRoutine(): Any? {
                 listOf("!=", "mode", 11L),
                 listOf("!=", "mode", 12L),
                 listOf("!=", "mode", 13L),
+                listOf("!=", "mode", 14L),
                 listOf("!=", "mode", 15L)
             ),
             listOf("<", "dlen", 64L),
@@ -4429,7 +4430,7 @@ private fun xaAirRtW1r5JpegEncRowExtRoutine(): Any? {
                 ),
                 listOf(
                     "if",
-                    listOf("!=", listOf("and", "mode", 8L), 0L),
+                    listOf("or", listOf("==", "mode", 11L), listOf("==", "mode", 15L)),
                     listOf(
                         "if",
                         listOf(
@@ -4441,7 +4442,7 @@ private fun xaAirRtW1r5JpegEncRowExtRoutine(): Any? {
                     ),
                     listOf(
                         "if",
-                        listOf("==", listOf("and", "mode", 1L), 0L),
+                        listOf("or", listOf("==", "mode", 0L), listOf("==", "mode", 4L)),
                         listOf(
                             "if",
                             listOf(
@@ -4484,7 +4485,7 @@ private fun xaAirRtW1r5JpegEncRowExtRoutine(): Any? {
                                 "if",
                                 listOf("or", listOf("==", "mode", 12L), listOf("==", "mode", 13L)),
                                 6L,
-                                listOf("if", listOf("!=", listOf("and", "mode", 1L), 0L), 12L, 2L)
+                                listOf("if", listOf("or", listOf("==", "mode", 0L), listOf("==", "mode", 4L)), 2L, 12L)
                             )
                         )
                     )
