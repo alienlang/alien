@@ -310,10 +310,12 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
         sexp(
           al_sym("portable"),
           sexp(
-            al_sym("$x9"),
+            al_sym("$x8"),
             sexp(
+              al_sym("hp"),
+              sexp(al_sym("sym-addr"), "rt_perm_chunk_head"),
               al_sym("cur"),
-              sexp(al_sym("$x6"), sexp(al_sym("sym-addr"), "rt_perm_chunk_head"), int64_t{0})
+              sexp(al_sym("$x6"), al_sym("hp"), int64_t{0})
             ),
             sexp(
               al_sym("while"),
@@ -330,12 +332,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                 sexp(al_sym("set!"), al_sym("cur"), al_sym("nxt"))
               )
             ),
-            sexp(
-              al_sym("$x45"),
-              sexp(al_sym("sym-addr"), "rt_perm_chunk_head"),
-              int64_t{0},
-              int64_t{0}
-            ),
+            sexp(al_sym("$x45"), al_sym("hp"), int64_t{0}, int64_t{0}),
             sexp(al_sym("$x45"), sexp(al_sym("sym-addr"), "rt_perm_ptr"), int64_t{0}, int64_t{0}),
             sexp(al_sym("$x45"), sexp(al_sym("sym-addr"), "rt_perm_end"), int64_t{0}, int64_t{0}),
             sexp(
@@ -1610,17 +1607,13 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
         sexp(
           al_sym("portable"),
           sexp(
-            al_sym("let"),
+            al_sym("let*"),
             sexp(
+              sexp(al_sym("sbp"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_sym_buckets")),
               sexp(
                 al_sym("sb"),
                 al_sym("i64"),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_sym_buckets")),
-                  int64_t{0}
-                )
+                sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("sbp")), int64_t{0})
               )
             ),
             sexp(
@@ -1628,7 +1621,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               sexp(al_sym("!="), al_sym("sb"), int64_t{0}),
               sexp(
                 al_sym("progn"),
-                sexp(al_sym("$x45"), sexp(al_sym("sym-addr"), "rt_sym_buckets"), int64_t{0}, int64_t{0}),
+                sexp(al_sym("$x45"), al_sym("sbp"), int64_t{0}, int64_t{0}),
                 sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("sb"), int64_t{135168})
               )
             )
@@ -1910,7 +1903,11 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
           al_sym("portable"),
           sexp(
             al_sym("let"),
-            sexp(sexp(al_sym("spins"), al_sym("i64"), int64_t{0})),
+            sexp(
+              sexp(al_sym("spins"), al_sym("i64"), int64_t{0}),
+              sexp(al_sym("ist"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
+              sexp(al_sym("iow"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_init_owner"))
+            ),
             sexp(
               al_sym("while"),
               sexp(al_sym("=="), int64_t{1}, int64_t{1}),
@@ -1924,7 +1921,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                     sexp(
                       al_sym("load-acq"),
                       al_sym("i64"),
-                      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
+                      sexp(al_sym("i64->ptr"), al_sym("ist")),
                       int64_t{0}
                     )
                   )
@@ -1945,27 +1942,17 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                     al_sym("progn"),
                     sexp(
                       al_sym("$x45"),
-                      sexp(al_sym("sym-addr"), "rt_lib_init_owner"),
+                      al_sym("iow"),
                       int64_t{0},
                       sexp(al_sym("call-ext-raw"), "pthread_self", int64_t{0})
                     ),
-                    sexp(
-                      al_sym("$x48"),
-                      sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                      int64_t{0},
-                      int64_t{2}
-                    ),
+                    sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{2}),
                     sexp(al_sym("call-void"), "rt_lib_lock_release"),
                     sexp(
                       al_sym("$x9"),
                       sexp(al_sym("rc"), sexp(al_sym("call"), "rt_lib_do_init")),
                       sexp(al_sym("call-void"), "rt_lib_lock_acquire"),
-                      sexp(
-                        al_sym("$x45"),
-                        sexp(al_sym("sym-addr"), "rt_lib_init_owner"),
-                        int64_t{0},
-                        int64_t{0}
-                      ),
+                      sexp(al_sym("$x45"), al_sym("iow"), int64_t{0}, int64_t{0}),
                       sexp(
                         al_sym("if"),
                         sexp(al_sym("=="), al_sym("rc"), int64_t{0}),
@@ -1990,16 +1977,11 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                             int64_t{0},
                             sexp(al_sym("trunc"), al_sym("i8"), int64_t{0})
                           ),
-                          sexp(
-                            al_sym("$x48"),
-                            sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                            int64_t{0},
-                            int64_t{1}
-                          )
+                          sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{1})
                         ),
                         sexp(
                           al_sym("$x48"),
-                          sexp(al_sym("sym-addr"), "rt_lib_init_state"),
+                          al_sym("ist"),
                           int64_t{0},
                           sexp(
                             al_sym("if"),
@@ -2029,7 +2011,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                     al_sym("$x11"),
                     sexp(
                       al_sym("=="),
-                      sexp(al_sym("$x6"), sexp(al_sym("sym-addr"), "rt_lib_init_owner"), int64_t{0}),
+                      sexp(al_sym("$x6"), al_sym("iow"), int64_t{0}),
                       sexp(al_sym("call-ext-raw"), "pthread_self", int64_t{0})
                     ),
                     sexp(
@@ -4309,15 +4291,17 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
           al_sym("portable"),
           sexp(al_sym("call-void"), "rt_lib_lock_acquire"),
           sexp(
-            al_sym("let"),
+            al_sym("let*"),
             sexp(
+              sexp(al_sym("ist"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
+              sexp(al_sym("tcc"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_tc_count")),
               sexp(
                 al_sym("st"),
                 al_sym("i64"),
                 sexp(
                   al_sym("load-acq"),
                   al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
+                  sexp(al_sym("i64->ptr"), al_sym("ist")),
                   int64_t{0}
                 )
               )
@@ -4336,12 +4320,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               sexp(al_sym("=="), al_sym("st"), int64_t{0}),
               sexp(
                 al_sym("progn"),
-                sexp(
-                  al_sym("$x48"),
-                  sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                  int64_t{0},
-                  int64_t{-2}
-                ),
+                sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{-2}),
                 sexp(al_sym("call-void"), "rt_lib_lock_release"),
                 sexp(al_sym("ret"), int64_t{0})
               )
@@ -4380,24 +4359,14 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                   sexp(al_sym("ret"), int64_t{-1})
                 )
               ),
-              sexp(
-                al_sym("$x48"),
-                sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                int64_t{0},
-                int64_t{-2}
-              ),
+              sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{-2}),
               sexp(al_sym("call-void"), "rt_lib_lock_release"),
               sexp(al_sym("ret"), int64_t{0})
             ),
             sexp(
               al_sym("$x11"),
               sexp(al_sym("=="), al_sym("st"), int64_t{-3}),
-              sexp(
-                al_sym("$x48"),
-                sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                int64_t{0},
-                int64_t{4}
-              ),
+              sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{4}),
               sexp(al_sym("call-void"), "rt_lib_lock_release"),
               sexp(
                 al_sym("$x9"),
@@ -4406,21 +4375,11 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                 sexp(
                   al_sym("$x11"),
                   sexp(al_sym("!="), al_sym("frc"), int64_t{0}),
-                  sexp(
-                    al_sym("$x48"),
-                    sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                    int64_t{0},
-                    int64_t{-3}
-                  ),
+                  sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{-3}),
                   sexp(al_sym("call-void"), "rt_lib_lock_release"),
                   sexp(al_sym("ret"), int64_t{-1})
                 ),
-                sexp(
-                  al_sym("$x48"),
-                  sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                  int64_t{0},
-                  int64_t{-2}
-                ),
+                sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{-2}),
                 sexp(al_sym("call-void"), "rt_lib_release_globals"),
                 sexp(al_sym("call-void"), "rt_lib_lock_release"),
                 sexp(al_sym("ret"), int64_t{0})
@@ -4439,12 +4398,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
               al_sym("if"),
               sexp(
                 al_sym("!="),
-                sexp(
-                  al_sym("load"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_tc_count")),
-                  int64_t{0}
-                ),
+                sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("tcc")), int64_t{0}),
                 int64_t{0}
               ),
               sexp(
@@ -4453,49 +4407,29 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                 sexp(al_sym("ret"), int64_t{-1})
               )
             ),
+            sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{3}),
+            sexp(al_sym("call-void"), "rt_lib_lock_release"),
             sexp(
-              al_sym("$x48"),
-              sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-              int64_t{0},
-              int64_t{3}
-            ),
-            sexp(al_sym("call-void"), "rt_lib_lock_release")
-          ),
-          sexp(
-            al_sym("$x9"),
-            sexp(al_sym("src"), sexp(al_sym("call"), "rt_lib_stop_threads")),
-            sexp(al_sym("call-void"), "rt_lib_lock_acquire"),
-            sexp(
-              al_sym("$x11"),
+              al_sym("$x9"),
+              sexp(al_sym("src"), sexp(al_sym("call"), "rt_lib_stop_threads")),
+              sexp(al_sym("call-void"), "rt_lib_lock_acquire"),
               sexp(
-                al_sym("or"),
-                sexp(al_sym("!="), al_sym("src"), int64_t{0}),
+                al_sym("$x11"),
                 sexp(
-                  al_sym("!="),
+                  al_sym("or"),
+                  sexp(al_sym("!="), al_sym("src"), int64_t{0}),
                   sexp(
-                    al_sym("load"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_tc_count")),
+                    al_sym("!="),
+                    sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("tcc")), int64_t{0}),
                     int64_t{0}
-                  ),
-                  int64_t{0}
-                )
-              ),
-              sexp(
-                al_sym("$x48"),
-                sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-                int64_t{0},
-                int64_t{1}
-              ),
-              sexp(al_sym("call-void"), "rt_lib_lock_release"),
-              sexp(al_sym("ret"), int64_t{-1})
-            )
-          ),
-          sexp(
-            al_sym("$x48"),
-            sexp(al_sym("sym-addr"), "rt_lib_init_state"),
-            int64_t{0},
-            int64_t{-2}
+                  )
+                ),
+                sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{1}),
+                sexp(al_sym("call-void"), "rt_lib_lock_release"),
+                sexp(al_sym("ret"), int64_t{-1})
+              )
+            ),
+            sexp(al_sym("$x48"), al_sym("ist"), int64_t{0}, int64_t{-2})
           ),
           sexp(
             al_sym("let"),
@@ -4533,83 +4467,109 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
         sexp(
           al_sym("portable"),
           sexp(
-            al_sym("if"),
+            al_sym("let"),
             sexp(
-              al_sym("=="),
-              sexp(
-                al_sym("load-acq"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
-                int64_t{0}
-              ),
-              int64_t{1}
+              sexp(al_sym("ist"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
+              sexp(al_sym("tkp"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_tc_key"))
             ),
             sexp(
-              al_sym("$x8"),
+              al_sym("if"),
               sexp(
-                al_sym("key"),
+                al_sym("=="),
                 sexp(
-                  al_sym("load"),
+                  al_sym("load-acq"),
                   al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_tc_key")),
+                  sexp(al_sym("i64->ptr"), al_sym("ist")),
                   int64_t{0}
                 ),
-                al_sym("tc"),
-                sexp(al_sym("call-ext-raw"), "pthread_getspecific", int64_t{0}, al_sym("key"))
+                int64_t{1}
               ),
               sexp(
-                al_sym("if"),
-                sexp(al_sym("!="), al_sym("tc"), int64_t{0}),
+                al_sym("$x8"),
                 sexp(
-                  al_sym("ret"),
+                  al_sym("key"),
+                  sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("tkp")), int64_t{0}),
+                  al_sym("tc"),
+                  sexp(al_sym("call-ext-raw"), "pthread_getspecific", int64_t{0}, al_sym("key"))
+                ),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("!="), al_sym("tc"), int64_t{0}),
                   sexp(
-                    al_sym("if"),
+                    al_sym("ret"),
                     sexp(
-                      al_sym("!="),
+                      al_sym("if"),
                       sexp(
-                        al_sym("load"),
-                        al_sym("i64"),
-                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70048})),
+                        al_sym("!="),
+                        sexp(
+                          al_sym("load"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70048})),
+                          int64_t{0}
+                        ),
                         int64_t{0}
                       ),
+                      sexp(al_sym("+"), al_sym("tc"), int64_t{65536}),
                       int64_t{0}
-                    ),
-                    sexp(al_sym("+"), al_sym("tc"), int64_t{65536}),
-                    int64_t{0}
+                    )
                   )
                 )
               )
-            )
-          ),
-          sexp(al_sym("call-void"), "rt_lib_lock_acquire"),
-          sexp(
-            al_sym("$x9"),
-            sexp(
-              al_sym("st"),
-              sexp(
-                al_sym("load-acq"),
-                al_sym("i64"),
-                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_init_state")),
-                int64_t{0}
-              ),
-              al_sym("res"),
-              int64_t{0}
             ),
+            sexp(al_sym("call-void"), "rt_lib_lock_acquire"),
             sexp(
-              al_sym("$x13"),
-              al_sym("st"),
+              al_sym("$x9"),
               sexp(
-                al_sym("$x9"),
-                sexp(al_sym("eb0"), sexp(al_sym("sym-addr"), "rt_lib_init_errbuf")),
+                al_sym("st"),
                 sexp(
-                  al_sym("$x12"),
-                  sexp(al_sym("$x5"), sexp(al_sym("i64->ptr"), al_sym("eb0")), int64_t{0}),
-                  sexp(al_sym("set!"), al_sym("res"), al_sym("eb0"))
+                  al_sym("load-acq"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("ist")),
+                  int64_t{0}
+                ),
+                al_sym("res"),
+                int64_t{0},
+                al_sym("chk_eb"),
+                int64_t{1}
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("st"), int64_t{1}),
+                sexp(
+                  al_sym("$x8"),
+                  sexp(
+                    al_sym("key"),
+                    sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("tkp")), int64_t{0}),
+                    al_sym("tc"),
+                    sexp(al_sym("call-ext-raw"), "pthread_getspecific", int64_t{0}, al_sym("key"))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("!="), al_sym("tc"), int64_t{0}),
+                    sexp(
+                      al_sym("progn"),
+                      sexp(al_sym("set!"), al_sym("chk_eb"), int64_t{0}),
+                      sexp(
+                        al_sym("if"),
+                        sexp(
+                          al_sym("!="),
+                          sexp(
+                            al_sym("load"),
+                            al_sym("i64"),
+                            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70048})),
+                            int64_t{0}
+                          ),
+                          int64_t{0}
+                        ),
+                        sexp(al_sym("set!"), al_sym("res"), sexp(al_sym("+"), al_sym("tc"), int64_t{65536}))
+                      )
+                    )
+                  )
                 )
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("!="), al_sym("st"), int64_t{1}),
+                sexp(al_sym("!="), al_sym("chk_eb"), int64_t{0}),
                 sexp(
                   al_sym("let"),
                   sexp(sexp(al_sym("eb"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_init_errbuf"))),
@@ -4626,60 +4586,11 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
                     ),
                     sexp(al_sym("set!"), al_sym("res"), al_sym("eb"))
                   )
-                ),
-                sexp(
-                  al_sym("$x8"),
-                  sexp(
-                    al_sym("key"),
-                    sexp(
-                      al_sym("load"),
-                      al_sym("i64"),
-                      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_lib_tc_key")),
-                      int64_t{0}
-                    ),
-                    al_sym("tc"),
-                    sexp(al_sym("call-ext-raw"), "pthread_getspecific", int64_t{0}, al_sym("key"))
-                  ),
-                  sexp(
-                    al_sym("if"),
-                    sexp(al_sym("=="), al_sym("tc"), int64_t{0}),
-                    sexp(
-                      al_sym("let"),
-                      sexp(sexp(al_sym("eb"), al_sym("i64"), sexp(al_sym("sym-addr"), "rt_lib_init_errbuf"))),
-                      sexp(
-                        al_sym("if"),
-                        sexp(
-                          al_sym("!="),
-                          sexp(
-                            al_sym("zext"),
-                            al_sym("i64"),
-                            sexp(al_sym("load"), al_sym("i8"), sexp(al_sym("i64->ptr"), al_sym("eb")), int64_t{0})
-                          ),
-                          int64_t{0}
-                        ),
-                        sexp(al_sym("set!"), al_sym("res"), al_sym("eb"))
-                      )
-                    ),
-                    sexp(
-                      al_sym("if"),
-                      sexp(
-                        al_sym("!="),
-                        sexp(
-                          al_sym("load"),
-                          al_sym("i64"),
-                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{70048})),
-                          int64_t{0}
-                        ),
-                        int64_t{0}
-                      ),
-                      sexp(al_sym("set!"), al_sym("res"), sexp(al_sym("+"), al_sym("tc"), int64_t{65536}))
-                    )
-                  )
                 )
-              )
-            ),
-            sexp(al_sym("call-void"), "rt_lib_lock_release"),
-            sexp(al_sym("ret"), al_sym("res"))
+              ),
+              sexp(al_sym("call-void"), "rt_lib_lock_release"),
+              sexp(al_sym("ret"), al_sym("res"))
+            )
           )
         )
       )

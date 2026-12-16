@@ -1359,9 +1359,7 @@ function xaObjX64CompactStubsLive(alts: unknown, rtFns: unknown, refM: unknown, 
 function xaObjX64ImplStaticArmP(arms: unknown): unknown {
   if ((arms === null)) {
     return null;
-  } else if ((pairp(head(arms)) &&
-    symbolp(head(head(arms))) &&
-    al_equal(stringDowncase(al_str(head(head(arms)))), "static"))) {
+  } else if ((pairp(head(arms)) && al_eq(head(head(arms)), sym("static")))) {
     return true;
   } else {
     return xaObjX64ImplStaticArmP(tail(arms));
@@ -1378,9 +1376,7 @@ function xaObjX64HasStaticImplP(stk: unknown): unknown {
     const rem = tail(stk);
     if ((!pairp(x))) {
       return xaObjX64HasStaticImplP(rem);
-    } else if ((symbolp(head(x)) &&
-      al_equal(stringDowncase(al_str(head(x))), "impl") &&
-      al_truthy(xaObjX64ImplStaticArmP(tail(x))))) {
+    } else if ((al_eq(head(x), sym("impl")) && al_truthy(xaObjX64ImplStaticArmP(tail(x))))) {
       return true;
     } else {
       return xaObjX64HasStaticImplP(cons(head(x), cons(tail(x), rem)));

@@ -810,8 +810,7 @@
 (def- xa-obj-x64-impl-static-arm-p (arms)
   (cond
     ((null arms) nil)
-    ((and (pairp (car arms)) (symbolp (car (car arms)))
-          (equal (string-downcase (str (car (car arms)))) "static"))
+    ((and (pairp (car arms)) (eq (car (car arms)) 'static))
      t)
     (t (xa-obj-x64-impl-static-arm-p (cdr arms)))))
 
@@ -822,8 +821,7 @@
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((not (pairp x)) (xa-obj-x64-has-static-impl-p rem))
-        ((and (symbolp (car x)) (equal (string-downcase (str (car x))) "impl")
-              (xa-obj-x64-impl-static-arm-p (cdr x)))
+        ((and (eq (car x) 'impl) (xa-obj-x64-impl-static-arm-p (cdr x)))
          t)
         (t (xa-obj-x64-has-static-impl-p (cons (car x) (cons (cdr x) rem))))))))
 

@@ -4830,7 +4830,6 @@ func xaAirRtPalDarwinReuseRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("impl"),
-				[]any{alSym("static"), []any{alSym("ret"), 0}},
 				[]any{alSym("windows"), []any{alSym("ret"), 0}},
 				[]any{alSym("wasm32"), []any{alSym("ret"), 0}},
 				[]any{
@@ -4937,7 +4936,6 @@ func xaAirRtPalDarwinReuseRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
 				alSym("impl"),
-				[]any{alSym("static"), []any{alSym("ret"), 0}},
 				[]any{alSym("windows"), []any{alSym("ret"), 0}},
 				[]any{alSym("wasm32"), []any{alSym("ret"), 0}},
 				[]any{
@@ -5526,7 +5524,6 @@ func xaAirRtPalLibTrimRoutines() any {
 		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{
 			alSym("impl"),
-			[]any{alSym("static"), []any{alSym("ret")}},
 			[]any{alSym("windows"), []any{alSym("ret")}},
 			[]any{alSym("wasm32"), []any{alSym("ret")}},
 			[]any{

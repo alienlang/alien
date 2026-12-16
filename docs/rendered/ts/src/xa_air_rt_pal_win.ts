@@ -3715,7 +3715,6 @@ export function xaAirRtPalDarwinReuseRoutines(): unknown {
       [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("impl"),
-        [sym("static"), [sym("ret"), 0n]],
         [sym("windows"), [sym("ret"), 0n]],
         [sym("wasm32"), [sym("ret"), 0n]],
         [
@@ -3797,7 +3796,6 @@ export function xaAirRtPalDarwinReuseRoutines(): unknown {
       [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("impl"),
-        [sym("static"), [sym("ret"), 0n]],
         [sym("windows"), [sym("ret"), 0n]],
         [sym("wasm32"), [sym("ret"), 0n]],
         [
@@ -4227,7 +4225,6 @@ export function xaAirRtPalLibTrimRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("impl"),
-        [sym("static"), [sym("ret")]],
         [sym("windows"), [sym("ret")]],
         [sym("wasm32"), [sym("ret")]],
         [

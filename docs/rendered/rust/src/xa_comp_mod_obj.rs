@@ -1338,9 +1338,7 @@ fn xa_obj_x64_compact_stubs_live(alts: Val, rt_fns: Val, ref_m: Val, seen: Val, 
 fn xa_obj_x64_impl_static_arm_p(arms: Val) -> Val {
     if arms.is_none() {
         None
-    } else if (pairp(head(arms)) &&
-        symbolp(head(head(arms))) &&
-        (string_downcase(head(head(arms)).to_string()) == "static")) {
+    } else if (pairp(head(arms)) && al_eq(head(head(arms)), sym("static"))) {
         true
     } else {
         xa_obj_x64_impl_static_arm_p(tail(arms))
@@ -1357,9 +1355,7 @@ fn xa_obj_x64_has_static_impl_p(stk: Val) -> Val {
         let rem = tail(stk);
         if (!pairp(x)) {
             xa_obj_x64_has_static_impl_p(rem)
-        } else if (symbolp(head(x)) &&
-            (string_downcase(head(x).to_string()) == "impl") &&
-            al_truthy(&(xa_obj_x64_impl_static_arm_p(tail(x))))) {
+        } else if (al_eq(head(x), sym("impl")) && al_truthy(&(xa_obj_x64_impl_static_arm_p(tail(x))))) {
             true
         } else {
             xa_obj_x64_has_static_impl_p(cons(head(x), cons(tail(x), rem)))
