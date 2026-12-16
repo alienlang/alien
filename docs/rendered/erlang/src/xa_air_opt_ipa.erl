@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 220 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 221 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_twin_attrs/1, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_raw_box_op/4, xa_air_sroa_bx_canon_insts/6, xa_air_sroa_bx_canon_blks/6, xa_air_sroa_bx_canon/1, xa_air_sroa_bx_fn/2, xa_air_opt_l_sbpos_split_cands/8, xa_air_opt_par_any_loop_opt_p/1, xa_air_opt_par_merge_runs_idx/1, xa_air_opt_par_lpt_buckets/2, xa_air_opt_par_merge_res/1, xa_air_opt_par_strip_idx/2, xa_air_opt_par_tag_all/4, xa_air_opt_par_mk_tasks/3, xa_air_opt_par_h_worker/1, xa_air_opt_par_h_fns_opts/5, xa_air_opt_par_h_fns/3, xa_air_opt_par_l_worker/1, xa_air_opt_par_l_fns_opts/3, xa_air_opt_par_tc_devirt_fns/3, xa_air_opt_par_known_clo_fns/2, xa_air_opt_par_sroa_clo_fns/2, xa_air_opt_gvn_ref_root/2, xa_air_opt_gvn_key_ref/6, xa_air_opt_gvn_track_vdef/6, xa_air_opt_gvn_vpred_info/4, xa_air_opt_gvn_vpred_lookup/2, xa_air_opt_gvn_vpred_edge/3, xa_air_opt_gvn_only_vpreds/1, xa_air_opt_gvn_edge_dead_p/2, xa_air_opt_gvn_live_preds/5, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_preds_ok_p/2, xa_air_opt_gvn_in_multi/3, xa_air_opt_l_sr_len_load_fit61_p/2, xa_air_opt_l_sr_cmp_attrs_ok_p/1, xa_air_opt_shl3_any_watched_flat_p/2, xa_air_opt_shl3_build_bad/1, xa_air_opt_l_sr_cmp_shl3/10, xa_air_opt_collapse_same_br/1, xa_air_opt_dp_srng_fit61_p/2, xa_air_opt_dp_cmp_shl3_lazy/7, xa_air_opt_dp_cmp_shl3/6, xa_air_opt_dp_track_i64/6, xa_air_opt_dp_sub104_edge/2, xa_air_opt_l_can_cascade_p/3, xa_air_opt_l_post_dce_cascade/6, xa_be_x64_ovf_collect_defs/2, xa_be_x64_r11_ext_clobber_p/2, xa_be_x64_xs_post_mask/2, xa_be_x64_fwd_imm_ovf_stores/2, xa_be_x64_tc_ovf_leaf_fwd/1, xa_air_ipa_fix_args_ok_p/6, xa_air_ipa_fix_fresh_name/3, xa_air_ipa_fix_make_clone/3, xa_air_opt_h_inline_const_args/3, xa_air_ipa_spec_fixnum/1]).
 
@@ -1395,10 +1395,30 @@ xa_air_ipa_insts_clo_new_p(Insts, I, N) ->
         end
     end.
 
-%% Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
+%% True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`.
+% local
+xa_air_ipa_any_hot_loop_opt_p(Fns) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            At = xa_air_fn_attrs(al_car(Fns)),
+            case al_truthy(xa_air_v_has_attr_p(At, "loop-opt")) of
+                true ->
+                    ((not al_truthy(xa_air_v_has_attr_p(At, "opt-size"))) andalso
+                        (not al_truthy(xa_air_v_has_attr_p(At, "wasm-compact"))));
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xa_air_ipa_any_hot_loop_opt_p(al_cdr(Fns))
+        end
+    end.
+
+%% Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
 xa_air_ipa_hof_caller(Fn, St) ->
     case ((not al_truthy(xa_air_ipa_loop_opt_p(Fn))) orelse
         al_truthy(xa_air_ipa_top_init_p(Fn)) orelse
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "opt-size")) orelse
         (not al_truthy(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)))))) of
         true -> al_cons(Fn, St);
         false ->
@@ -1445,10 +1465,7 @@ xa_air_ipa_spec_hof_loop(Fs, Orig, St, Acc, Chg) ->
 
 %% Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 xa_air_ipa_spec_hof(Funcs, DataKinds) ->
-    case ((not al_truthy(xa_air_opt_par_any_loop_opt_p(Funcs))) orelse
-        ((is_list(Funcs) andalso Funcs =/= []) andalso
-            (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_car(Funcs)), "opt-size")) orelse
-                al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_car(Funcs)), "wasm-compact"))))) of
+    case (not al_truthy(xa_air_ipa_any_hot_loop_opt_p(Funcs))) of
         true -> Funcs;
         false ->
             Fm = xa_air_sroa_fn_map(Funcs, #{}),

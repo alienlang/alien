@@ -4509,20 +4509,23 @@ def xa_be_wasm_v_count_vals(ks, vt, n):
         return xa_be_wasm_v_count_vals(tail(ks), vt, n)
 
 # Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-# local
 def xa_be_wasm_v_shadow_one(f, max_slots, avail_bytes, mc):
-    vt = xa_air_fn_valtbl(f)
+    ns = (xa_be_wasm_o(mc, "no-simd") if (not (mc is None)) else None)
+    f0 = (f if (mc is None) else (xa_air_opt_lv_avx2_strip_fn(f) if al_truthy(ns) else xa_be_wasm_w256_fn(f, mc)))
+    f1 = (xa_be_wasm_nosimd_fn(f0) if al_truthy(ns) else f0)
+    f2 = xa_be_wasm_prune_fn(f1)
+    vt = xa_air_fn_valtbl(f2)
     nv = xa_be_wasm_v_count_vals(map_keys(vt), vt, 0)
-    blks = xa_air_fn_blocks(f)
+    blks = xa_air_fn_blocks(f2)
     nb = xa_air_v_nblks(blks)
     nogc = ({} if (mc is None) else (lambda g: ({} if (g is None) else g))(mc.get("nogc")))
     fn_res = (
         lambda info:
-            (xa_be_wasm_res_vts(xa_air_fn_rets(f)) if (info is None) else xa_be_wasm_info_rvts(info))
+            (xa_be_wasm_res_vts(xa_air_fn_rets(f2)) if (info is None) else xa_be_wasm_info_rvts(info))
     )((
             None
             if ((mc is None) or (mc.get("fns") is None))
-            else xa_be_wasm_fn_info(xa_air_fn_name(f), mc)
+            else xa_be_wasm_fn_info(xa_air_fn_name(f2), mc)
         ))
     scan = (
         None
@@ -4532,49 +4535,90 @@ def xa_be_wasm_v_shadow_one(f, max_slots, avail_bytes, mc):
     s = (0 if (scan is None) else nth(0, scan))
     r = (0 if (scan is None) else nth(1, scan))
     has_call = (None if (scan is None) else nth(4, scan))
+    fps = xa_air_fn_params(f2)
+    np = xa_list_len(fps)
+    np3 = al_wrap((3 * np))
+    al = (
+        None
+        if (not al_truthy(has_call))
+        else (
+            lambda eps:
+                (
+                    lambda sp:
+                        xa_be_wasm_assign_locals(blks, 0, nb, head(sp), tail(sp), np, None)
+                )(xa_be_wasm_seed_params(fps, eps, 0, {}, {}))
+        )((xa_air_blk_params(xa_air_v_blk_at(blks, 0)) if (nb > 0) else None))
+    )
+    ntemp = (0 if (al is None) else (21 if (al_truthy(xa_be_wasm_has_v128_local_p(nth(3, al))) or
+        al_truthy(xa_be_wasm_fn_has_sdot_p(blks, 0, nb)) or
+        al_truthy(xa_be_wasm_fn_has_f64_loadx_p(blks, 0, nb))) else 17))
+    nloc_raw = (0 if (al is None) else xa_list_len(nth(3, al)))
     nat = (
         0
         if (not al_truthy(has_call))
-        else (
-            lambda fps:
-                (
-                    lambda np:
-                        (
-                            lambda eps:
-                                (
-                                    lambda sp:
-                                        (
-                                            lambda al:
-                                                (
-                                                    lambda ntemp:
-                                                        xa_be_wasm_native_reserve(al_wrap((np + al_wrap((ntemp + xa_list_len(nth(3, al)))))))
-                                                )((
-                                                        21
-                                                        if (al_truthy(xa_be_wasm_has_v128_local_p(nth(3, al))) or
-                                                            al_truthy(xa_be_wasm_fn_has_sdot_p(blks, 0, nb)) or
-                                                            al_truthy(xa_be_wasm_fn_has_f64_loadx_p(blks, 0, nb)))
-                                                        else 17
-                                                    ))
-                                        )(xa_be_wasm_assign_locals(blks, 0, nb, head(sp), tail(sp), np, None))
-                                )(xa_be_wasm_seed_params(fps, eps, 0, {}, {}))
-                        )((xa_air_blk_params(xa_air_v_blk_at(blks, 0)) if (nb > 0) else None))
-                )(xa_list_len(fps))
-        )(xa_air_fn_params(f))
+        else xa_be_wasm_native_reserve(al_wrap((np3 + al_wrap((ntemp + nloc_raw)))))
     )
-    rb = al_wrap((xa_be_wasm_align(r, 16) + nat))
-    worst_tot = al_wrap((al_wrap((8 * al_wrap((al_wrap((nv + s)) + 2)))) + rb))
+    r_al = xa_be_wasm_align(r, 16)
+    ssp384_p = (
+        (
+            (
+                (
+                    (
+                        (
+                            lambda ng:
+                                (
+                                    al_bool((not (xa_be_wasm_fn_info(("__wasm_pro_ssp384_ng" if al_truthy(ng) else "__wasm_pro_ssp384"), mc) is None))) and
+                                    al_bool((not (xa_be_wasm_fn_info("__wasm_epi_ssp384", mc) is None)))
+                                )
+                        )(xa_air_v_has_attr_p(xa_air_fn_attrs(f2), "noguard"))
+                        if (not (mc.get("fns") is None))
+                        else None
+                    )
+                    if (not (mc is None))
+                    else None
+                )
+                if al_num_eq(r, 0)
+                else None
+            )
+            if al_num_eq(s, 0)
+            else None
+        )
+        if al_truthy(has_call)
+        else None
+    )
+    worst_tot0 = al_wrap((al_wrap((8 * al_wrap((al_wrap((nv + s)) + 2)))) + al_wrap((r_al + nat))))
+    worst_tot = (384 if (al_truthy(ssp384_p) and (worst_tot0 < 384)) else worst_tot0)
     if ((nv <= max_slots) and ((avail_bytes <= 0) or (worst_tot <= avail_bytes))):
         return None
     else:
         cfg = xa_be_wasm_cfg_info(blks, vt)
         livein = xa_be_wasm_live_fix(nth(2, cfg), {}, nb)
         across = xa_be_wasm_across_all(blks, nth(2, cfg), livein, 0, nb, vt, nogc, {})
-        k = tail(xa_be_wasm_assign_slots(map_keys(across), across, {}, 0))
-        tot = al_wrap((al_wrap((8 * al_wrap((al_wrap((k + s)) + 2)))) + rb))
+        sl = xa_be_wasm_assign_slots(map_keys(across), across, {}, 0)
+        k = tail(sl)
+        nat_est = (
+            0
+            if (not al_truthy(has_call))
+            else (
+                lambda kc:
+                    (
+                        lambda __th_1:
+                            (
+                                lambda __th_2:
+                                    (
+                                        lambda __th_3:
+                                            (lambda __th_4: xa_be_wasm_native_reserve(__th_4))(al_wrap((np3 + __th_3)))
+                                    )(al_wrap((ntemp + __th_2)))
+                            )(xa_be_wasm_est_nlocals(nloc_raw, kc, {}, __th_1))
+                    )(xa_be_wasm_build_trees(blks, nb, kc, {}, head(sl)))
+            )(head(xa_be_wasm_kconst_map(blks, nb, nth(1, al), None)))
+        )
+        tot0 = al_wrap((al_wrap((8 * al_wrap((al_wrap((k + s)) + 2)))) + al_wrap((r_al + nat_est))))
+        tot = (384 if (al_truthy(ssp384_p) and al_num_eq(k, 0) and (tot0 < 384)) else tot0)
         if (k > max_slots):
-            return ("function " + (str(xa_air_fn_name(f)) + (" requires " + (str(k) + (" shadow slots exceeding target cap " + str(max_slots))))))
+            return ("function " + (str(xa_air_fn_name(f2)) + (" requires " + (str(k) + (" shadow slots exceeding target cap " + str(max_slots))))))
         elif ((avail_bytes > 0) and (tot > avail_bytes)):
-            return ("function " + (str(xa_air_fn_name(f)) + (" requires " + (str(tot) + (" shadow-frame bytes exceeding target cap " + str(avail_bytes))))))
+            return ("function " + (str(xa_air_fn_name(f2)) + (" requires " + (str(tot) + (" shadow-frame bytes exceeding target cap " + str(avail_bytes))))))
         else:
             return None
 

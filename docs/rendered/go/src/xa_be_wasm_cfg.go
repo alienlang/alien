@@ -3048,18 +3048,13 @@ func xaBeWasmInlineMemP(bi any, fx_2 any, mc any) any {
 						}(),
 						func() any {
 							return alAnd(
-								(!(alTruthy(xaBeWasmO(mc, "compact")))),
+								alGet(fx_2, "use-tlim8"),
 								func() any {
-									return alAnd(
-										alGet(fx_2, "use-tlim8"),
-										func() any {
-											return func() any {
-												scfg := alGet(fx_2, "scfg")
-												return ((!(scfg == nil)) &&
-													(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
-											}()
-										},
-									)
+									return func() any {
+										scfg := alGet(fx_2, "scfg")
+										return ((!(scfg == nil)) &&
+											(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
+									}()
 								},
 							)
 						},

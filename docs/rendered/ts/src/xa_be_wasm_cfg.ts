@@ -2366,18 +2366,14 @@ export function xaBeWasmInlineMemP(bi: unknown, fx_2: unknown, mc: unknown): unk
               return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
             })(),
             () => (
-              (!(al_truthy(xaBeWasmO(mc, "compact"))))
-                ? (
-                  al_truthy((fx_2.get("use-tlim8") ?? null))
-                    ? (() => {
-                      const scfg = (fx_2.get("scfg") ?? null);
-                      return (
-                        al_bool((!(scfg === null))) &&
-                        al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
-                      );
-                    })()
-                    : null
-                )
+              al_truthy((fx_2.get("use-tlim8") ?? null))
+                ? (() => {
+                  const scfg = (fx_2.get("scfg") ?? null);
+                  return (
+                    al_bool((!(scfg === null))) &&
+                    al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
+                  );
+                })()
                 : null
             )
           )

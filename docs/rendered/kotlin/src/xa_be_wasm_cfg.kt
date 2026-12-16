@@ -2629,8 +2629,7 @@ fun xaBeWasmInlineMemP(bi: Any?, fx_2: Any?, mc: Any?): Any? {
                 val ilb = fx_2["in-loop-blks"]
                 (ilb != null && ilb[bi] != null)
             } ||
-            (!((xaBeWasmO(mc, "compact")) != null) &&
-                fx_2["use-tlim8"] != null &&
+            (fx_2["use-tlim8"] != null &&
                 run {
                     val scfg = fx_2["scfg"]
                     (scfg != null &&

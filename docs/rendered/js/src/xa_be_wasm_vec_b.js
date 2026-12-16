@@ -4942,11 +4942,14 @@ function xaBeWasmVCountVals(ks, vt, n) {
 }
 
 /** Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`. */
-// local
 function xaBeWasmVShadowOne(f, maxSlots, availBytes, mc) {
-  const vt = xaAirFnValtbl(f);
+  const ns = ((!(mc === null)) ? xaBeWasmO(mc, "no-simd") : null);
+  const f0 = ((mc === null) ? f : (al_truthy(ns) ? xaAirOptLvAvx2StripFn(f) : xaBeWasmW256Fn(f, mc)));
+  const f1 = (al_truthy(ns) ? xaBeWasmNosimdFn(f0) : f0);
+  const f2 = xaBeWasmPruneFn(f1);
+  const vt = xaAirFnValtbl(f2);
   const nv = xaBeWasmVCountVals(mapKeys(vt), vt, 0n);
-  const blks = xaAirFnBlocks(f);
+  const blks = xaAirFnBlocks(f2);
   const nb = xaAirVNblks(blks);
   const nogc = (
     (mc === null)
@@ -4964,10 +4967,10 @@ function xaBeWasmVShadowOne(f, maxSlots, availBytes, mc) {
     const info = (
       ((mc === null) || ((mc.get("fns") ?? null) === null))
         ? null
-        : xaBeWasmFnInfo(xaAirFnName(f), mc)
+        : xaBeWasmFnInfo(xaAirFnName(f2), mc)
     );
     if ((info === null)) {
-      return xaBeWasmResVts(xaAirFnRets(f));
+      return xaBeWasmResVts(xaAirFnRets(f2));
     } else {
       return xaBeWasmInfoRvts(info);
     }
@@ -4980,39 +4983,83 @@ function xaBeWasmVShadowOne(f, maxSlots, availBytes, mc) {
   const s = ((scan === null) ? 0n : nth(0n, scan));
   const r = ((scan === null) ? 0n : nth(1n, scan));
   const hasCall = ((scan === null) ? null : nth(4n, scan));
+  const fps = xaAirFnParams(f2);
+  const np = xaListLen(fps);
+  const np3 = al_wrap((3n * np));
+  const al = (
+    (!al_truthy(hasCall))
+      ? null
+      : (() => {
+        const eps = ((nb > 0n) ? xaAirBlkParams(xaAirVBlkAt(blks, 0n)) : null);
+        const sp = xaBeWasmSeedParams(fps, eps, 0n, new Map(), new Map());
+        return xaBeWasmAssignLocals(blks, 0n, nb, head(sp), tail(sp), np, null);
+      })()
+  );
+  const ntemp = ((al === null) ? 0n : ((al_truthy(xaBeWasmHasV128LocalP(nth(3n, al))) ||
+    al_truthy(xaBeWasmFnHasSdotP(blks, 0n, nb)) ||
+    al_truthy(xaBeWasmFnHasF64LoadxP(blks, 0n, nb))) ? 21n : 17n));
+  const nlocRaw = ((al === null) ? 0n : xaListLen(nth(3n, al)));
   const nat = (
     (!al_truthy(hasCall))
       ? 0n
-      : (() => {
-        const fps = xaAirFnParams(f);
-        const np = xaListLen(fps);
-        const eps = ((nb > 0n) ? xaAirBlkParams(xaAirVBlkAt(blks, 0n)) : null);
-        const sp = xaBeWasmSeedParams(fps, eps, 0n, new Map(), new Map());
-        const al = xaBeWasmAssignLocals(blks, 0n, nb, head(sp), tail(sp), np, null);
-        const ntemp = (
-          (al_truthy(xaBeWasmHasV128LocalP(nth(3n, al))) ||
-            al_truthy(xaBeWasmFnHasSdotP(blks, 0n, nb)) ||
-            al_truthy(xaBeWasmFnHasF64LoadxP(blks, 0n, nb)))
-            ? 21n
-            : 17n
-        );
-        return xaBeWasmNativeReserve(al_wrap((np + al_wrap((ntemp + xaListLen(nth(3n, al)))))));
-      })()
+      : xaBeWasmNativeReserve(al_wrap((np3 + al_wrap((ntemp + nlocRaw)))))
   );
-  const rb = al_wrap((xaBeWasmAlign(r, 16n) + nat));
-  const worstTot = al_wrap((al_wrap((8n * al_wrap((al_wrap((nv + s)) + 2n)))) + rb));
+  const rAl = xaBeWasmAlign(r, 16n);
+  const ssp384P = (
+    al_truthy(hasCall)
+      ? (
+        (s === 0n)
+          ? (
+            (r === 0n)
+              ? (
+                (!(mc === null))
+                  ? (
+                    (!((mc.get("fns") ?? null) === null))
+                      ? (() => {
+                        const ng = xaAirVHasAttrP(xaAirFnAttrs(f2), "noguard");
+                        return (
+                          al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ssp384_ng" : "__wasm_pro_ssp384"), mc) === null))) &&
+                          al_bool((!(xaBeWasmFnInfo("__wasm_epi_ssp384", mc) === null)))
+                        );
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const worstTot0 = al_wrap((al_wrap((8n * al_wrap((al_wrap((nv + s)) + 2n)))) + al_wrap((rAl + nat))));
+  const worstTot = ((al_truthy(ssp384P) && (worstTot0 < 384n)) ? 384n : worstTot0);
   if (((nv <= maxSlots) && ((availBytes <= 0n) || (worstTot <= availBytes)))) {
     return null;
   } else {
     const cfg = xaBeWasmCfgInfo(blks, vt);
     const livein = xaBeWasmLiveFix(nth(2n, cfg), new Map(), nb);
     const across = xaBeWasmAcrossAll(blks, nth(2n, cfg), livein, 0n, nb, vt, nogc, new Map());
-    const k = tail(xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n));
-    const tot = al_wrap((al_wrap((8n * al_wrap((al_wrap((k + s)) + 2n)))) + rb));
+    const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
+    const k = tail(sl);
+    const natEst = (
+      (!al_truthy(hasCall))
+        ? 0n
+        : (() => {
+          const kc = head(xaBeWasmKconstMap(blks, nb, nth(1n, al), null));
+          const __th_1 = xaBeWasmBuildTrees(blks, nb, kc, new Map(), head(sl));
+          const __th_2 = xaBeWasmEstNlocals(nlocRaw, kc, new Map(), __th_1);
+          const __th_3 = al_wrap((ntemp + __th_2));
+          const __th_4 = al_wrap((np3 + __th_3));
+          return xaBeWasmNativeReserve(__th_4);
+        })()
+    );
+    const tot0 = al_wrap((al_wrap((8n * al_wrap((al_wrap((k + s)) + 2n)))) + al_wrap((rAl + natEst))));
+    const tot = ((al_truthy(ssp384P) && (k === 0n) && (tot0 < 384n)) ? 384n : tot0);
     if ((k > maxSlots)) {
-      return ("function " + (al_str(xaAirFnName(f)) + (" requires " + (al_str(k) + (" shadow slots exceeding target cap " + al_str(maxSlots))))));
+      return ("function " + (al_str(xaAirFnName(f2)) + (" requires " + (al_str(k) + (" shadow slots exceeding target cap " + al_str(maxSlots))))));
     } else if (((availBytes > 0n) && (tot > availBytes))) {
-      return ("function " + (al_str(xaAirFnName(f)) + (" requires " + (al_str(tot) + (" shadow-frame bytes exceeding target cap " + al_str(availBytes))))));
+      return ("function " + (al_str(xaAirFnName(f2)) + (" requires " + (al_str(tot) + (" shadow-frame bytes exceeding target cap " + al_str(availBytes))))));
     } else {
       return null;
     }

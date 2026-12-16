@@ -5346,11 +5346,22 @@ func xaBeWasmVCountVals(ks any, vt any, n any) any {
 }
 
 // Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-// local
 func xaBeWasmVShadowOne(f any, maxSlots any, availBytes any, mc any) any {
-	vt := xaAirFnValtbl(f)
+	ns := alAnd((!(mc == nil)), func() any { return xaBeWasmO(mc, "no-simd") })
+	f0 := func() any {
+		if (mc == nil) {
+			return f
+		} else if alTruthy(ns) {
+			return xaAirOptLvAvx2StripFn(f)
+		} else {
+			return xaBeWasmW256Fn(f, mc)
+		}
+	}()
+	f1 := func() any { if alTruthy(ns) { return xaBeWasmNosimdFn(f0) }; return f0 }()
+	f2 := xaBeWasmPruneFn(f1)
+	vt := xaAirFnValtbl(f2)
 	nv := xaBeWasmVCountVals(mapKeys(vt), vt, 0)
-	blks := xaAirFnBlocks(f)
+	blks := xaAirFnBlocks(f2)
 	nb := xaAirVNblks(blks)
 	nogc := func() any {
 		if (mc == nil) {
@@ -5365,9 +5376,9 @@ func xaBeWasmVShadowOne(f any, maxSlots any, availBytes any, mc any) any {
 		}
 	}()
 	fnRes := func() any {
-		info := func() any { if ((mc == nil) || (alGet(mc, "fns") == nil)) { return nil }; return xaBeWasmFnInfo(xaAirFnName(f), mc) }()
+		info := func() any { if ((mc == nil) || (alGet(mc, "fns") == nil)) { return nil }; return xaBeWasmFnInfo(xaAirFnName(f2), mc) }()
 		if (info == nil) {
-			return xaBeWasmResVts(xaAirFnRets(f))
+			return xaBeWasmResVts(xaAirFnRets(f2))
 		} else {
 			return xaBeWasmInfoRvts(info)
 		}
@@ -5376,41 +5387,93 @@ func xaBeWasmVShadowOne(f any, maxSlots any, availBytes any, mc any) any {
 	s := func() any { if (scan == nil) { return 0 }; return nth(0, scan) }()
 	r := func() any { if (scan == nil) { return 0 }; return nth(1, scan) }()
 	hasCall := func() any { if (scan == nil) { return nil }; return nth(4, scan) }()
-	nat := func() any {
+	fps := xaAirFnParams(f2)
+	np := xaListLen(fps)
+	np3 := alWrap((3 * np))
+	al := func() any {
 		if (!alTruthy(hasCall)) {
-			return 0
+			return nil
 		} else {
-			fps := xaAirFnParams(f)
-			np := xaListLen(fps)
 			eps := func() any { if (nb > 0) { return xaAirBlkParams(xaAirVBlkAt(blks, 0)) }; return nil }()
 			sp := xaBeWasmSeedParams(fps, eps, 0, map[any]any{}, map[any]any{})
-			al := xaBeWasmAssignLocals(blks, 0, nb, alHead(sp), alTail(sp), np, nil)
-			ntemp := func() any {
-				if (alTruthy(xaBeWasmHasV128LocalP(nth(3, al))) ||
-					alTruthy(xaBeWasmFnHasSdotP(blks, 0, nb)) ||
-					alTruthy(xaBeWasmFnHasF64LoadxP(blks, 0, nb))) {
-					return 21
-				} else {
-					return 17
-				}
-			}()
-			return xaBeWasmNativeReserve(alWrap((np + alWrap((ntemp + xaListLen(nth(3, al)))))))
+			return xaBeWasmAssignLocals(blks, 0, nb, alHead(sp), alTail(sp), np, nil)
 		}
 	}()
-	rb := alWrap((xaBeWasmAlign(r, 16) + nat))
-	worstTot := alWrap((alWrap((8 * alWrap((alWrap((nv + s)) + 2)))) + rb))
+	ntemp := func() any {
+		if (al == nil) {
+			return 0
+		} else if (alTruthy(xaBeWasmHasV128LocalP(nth(3, al))) ||
+			alTruthy(xaBeWasmFnHasSdotP(blks, 0, nb)) ||
+			alTruthy(xaBeWasmFnHasF64LoadxP(blks, 0, nb))) {
+			return 21
+		} else {
+			return 17
+		}
+	}()
+	nlocRaw := func() any { if (al == nil) { return 0 }; return xaListLen(nth(3, al)) }()
+	nat := func() any { if (!alTruthy(hasCall)) { return 0 }; return xaBeWasmNativeReserve(alWrap((np3 + alWrap((ntemp + nlocRaw))))) }()
+	rAl := xaBeWasmAlign(r, 16)
+	ssp384P := alAnd(
+		hasCall,
+		func() any {
+			return alAnd(
+				(s == 0),
+				func() any {
+					return alAnd(
+						(r == 0),
+						func() any {
+							return alAnd(
+								(!(mc == nil)),
+								func() any {
+									return alAnd(
+										(!(alGet(mc, "fns") == nil)),
+										func() any {
+											return func() any {
+												ng := xaAirVHasAttrP(xaAirFnAttrs(f2), "noguard")
+												return ((!(xaBeWasmFnInfo(
+														func() any { if alTruthy(ng) { return "__wasm_pro_ssp384_ng" }; return "__wasm_pro_ssp384" }(),
+														mc,
+													) == nil)) &&
+													(!(xaBeWasmFnInfo("__wasm_epi_ssp384", mc) == nil)))
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	worstTot0 := alWrap((alWrap((8 * alWrap((alWrap((nv + s)) + 2)))) + alWrap((rAl + nat))))
+	worstTot := func() any { if (alTruthy(ssp384P) && (worstTot0 < 384)) { return 384 }; return worstTot0 }()
 	if ((nv <= maxSlots) && ((availBytes <= 0) || (worstTot <= availBytes))) {
 		return nil
 	} else {
 		cfg := xaBeWasmCfgInfo(blks, vt)
 		livein := xaBeWasmLiveFix(nth(2, cfg), map[any]any{}, nb)
 		across := xaBeWasmAcrossAll(blks, nth(2, cfg), livein, 0, nb, vt, nogc, map[any]any{})
-		k := alTail(xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0))
-		tot := alWrap((alWrap((8 * alWrap((alWrap((k + s)) + 2)))) + rb))
+		sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
+		k := alTail(sl)
+		natEst := func() any {
+			if (!alTruthy(hasCall)) {
+				return 0
+			} else {
+				kc := alHead(xaBeWasmKconstMap(blks, nb, nth(1, al), nil))
+				__th_1 := xaBeWasmBuildTrees(blks, nb, kc, map[any]any{}, alHead(sl))
+				__th_2 := xaBeWasmEstNlocals(nlocRaw, kc, map[any]any{}, __th_1)
+				__th_3 := alWrap((ntemp + __th_2))
+				__th_4 := alWrap((np3 + __th_3))
+				return xaBeWasmNativeReserve(__th_4)
+			}
+		}()
+		tot0 := alWrap((alWrap((8 * alWrap((alWrap((k + s)) + 2)))) + alWrap((rAl + natEst))))
+		tot := func() any { if (alTruthy(ssp384P) && (k == 0) && (tot0 < 384)) { return 384 }; return tot0 }()
 		if (k > maxSlots) {
-			return alCat("function ", alCat(alStr(xaAirFnName(f)), alCat(" requires ", alCat(alStr(k), alCat(" shadow slots exceeding target cap ", alStr(maxSlots))))))
+			return alCat("function ", alCat(alStr(xaAirFnName(f2)), alCat(" requires ", alCat(alStr(k), alCat(" shadow slots exceeding target cap ", alStr(maxSlots))))))
 		} else if ((availBytes > 0) && (tot > availBytes)) {
-			return alCat("function ", alCat(alStr(xaAirFnName(f)), alCat(" requires ", alCat(alStr(tot), alCat(" shadow-frame bytes exceeding target cap ", alStr(availBytes))))))
+			return alCat("function ", alCat(alStr(xaAirFnName(f2)), alCat(" requires ", alCat(alStr(tot), alCat(" shadow-frame bytes exceeding target cap ", alStr(availBytes))))))
 		} else {
 			return nil
 		}
