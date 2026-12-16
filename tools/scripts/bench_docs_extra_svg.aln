@@ -263,7 +263,7 @@
                       (cat (fmt-pct-better q4-f fp32-f) " smaller Q4 weights (" (ml-fmt-x (f64/ fp32-f q4-f)) ")")
                       nil))
            (rc-part (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm) rc-win)
-                      (cat (fmt-pct-better rc-warm rc-cold) " faster warm TTFT (" (ml-fmt-x (f64/ rc-cold rc-warm)) ")")
+                      (cat (fmt-pct-better rc-warm rc-cold) " lower warm TTFT (" (ml-fmt-x (f64/ rc-cold rc-warm)) ")")
                       nil))
            (p4-parts (keep-some (list q4-part rc-part)))
            (p4-badge (if (null p4-parts) nil (string-join p4-parts mdot-sep))))

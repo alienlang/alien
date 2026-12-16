@@ -276,7 +276,13 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - A100 43-cell RecSys suite (`36W/7T/0L`, `43/43` faster in raw latency, up to **13.37x** faster, `0` PyTorch wins; dual-scope `A100-80GB` + retained `A100-40GB` interleaved).
   - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0 (**#1** on 37/38 metrics per model): **3.95x-6.03x** faster cold start, **1.14x-1.52x** higher throughput, **11.0x-25.5x** lower worst-request ITL stall, and **30-46% less VRAM**.
   - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.40x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
-  - 192-vCPU Genoa CPU: up to **1.95x** faster continuous-batch Llama-3 than PyTorch and **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` at half the RAM.
+  - 192-vCPU Genoa CPU (PyTorch): up to **1.95x** faster continuous-batch Llama-3.
+  - 192-vCPU Genoa CPU (`llama.cpp` `Q8_0` decode): **1.15x-1.49x** faster (`1T-16T`).
+  - 192-vCPU Genoa CPU (`llama.cpp` `Q8_0` prefill): **3.05x-3.97x** faster.
+  - 192-vCPU Genoa CPU (`llama.cpp` `Q8_0` memory): `~same` RSS (`1,321.0` vs `1,345.5 MiB` at `16T`).
+  - 192-vCPU Genoa CPU (`llama.cpp` `Q4_0` decode): **1.06x-1.76x** faster (`1T-16T`).
+  - 192-vCPU Genoa CPU (`llama.cpp` `Q4_0` prefill): **1.86x-2.05x** faster.
+  - 192-vCPU Genoa CPU (`llama.cpp` `Q4_0` memory): `~half` RSS (`732.5` vs `1,420.5 MiB` at `16T`).
 
 ### AlienDW (Columnar Lakehouse; [`ALIEN-DW-GUIDE.md`](ALIEN-DW-GUIDE.md))
 

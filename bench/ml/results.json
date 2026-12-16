@@ -2,13 +2,28 @@
   "inference": {
     "active_handles": 0,
     "fork_rollouts": {
-      "fork_ms": 1.084069,
+      "fork_ms": 1.076403,
+      "fork_trials_ms": [
+        1.057095,
+        1.076403,
+        1.079129,
+        1.12619,
+        1.070444
+      ],
       "group_size": 4,
-      "indep_ms": 1.509833,
+      "indep_ms": 1.427544,
+      "indep_trials_ms": [
+        1.412412,
+        1.460605,
+        1.394756,
+        1.427544,
+        1.454504
+      ],
       "max_new_tokens": 8,
+      "n_trials": 5,
       "prompt_tokens": 24,
       "shared_tokens": 23,
-      "speedup": 1.392746218183529
+      "speedup": 1.3262170395288753
     },
     "model": {
       "arch": "llama",
@@ -27,64 +42,157 @@
     "modes": {
       "fp32": {
         "compression_x": 1.0,
-        "decode_tok_per_sec": 29214.936233532513,
+        "decode_tok_per_sec": 28383.93242353369,
+        "decode_tok_s_trials": [
+          28408.66047484129,
+          28565.9330300266,
+          28060.145987586195,
+          28383.93242353369,
+          26473.422448756282
+        ],
         "fp32_baseline_bytes": 1179648,
         "label": "FP32",
         "linear_bytes": 1179648,
-        "median_tpot_ms": 0.03422906666666667,
-        "median_ttft_ms": 0.144568,
-        "p95_ttft_ms": 0.154665,
-        "storage_ratio": 1.0
+        "median_tpot_ms": 0.0352312,
+        "median_ttft_ms": 0.148714,
+        "p95_ttft_ms": 0.162625,
+        "storage_ratio": 1.0,
+        "tpot_ms_trials": [
+          0.03520053333333333,
+          0.03500673333333334,
+          0.03563773333333333,
+          0.0352312,
+          0.03777373333333333
+        ],
+        "ttft_ms_trials": [
+          0.162625,
+          0.15221,
+          0.144088,
+          0.148714,
+          0.143456
+        ]
       },
       "q4_g32": {
         "compression_x": 6.4,
-        "decode_tok_per_sec": 33844.84170767534,
+        "decode_tok_per_sec": 32539.654992884665,
+        "decode_tok_s_trials": [
+          32539.654992884665,
+          34565.87564580578,
+          31535.196432738576,
+          33160.016977928695,
+          28996.825814134212
+        ],
         "fp32_baseline_bytes": 1179648,
         "label": "Q4_G32",
         "linear_bytes": 184320,
-        "median_tpot_ms": 0.029546599999999996,
-        "median_ttft_ms": 0.150078,
-        "p95_ttft_ms": 0.154022,
-        "storage_ratio": 0.15625
+        "median_tpot_ms": 0.03073173333333333,
+        "median_ttft_ms": 0.154463,
+        "p95_ttft_ms": 0.171599,
+        "storage_ratio": 0.15625,
+        "tpot_ms_trials": [
+          0.03073173333333333,
+          0.028930266666666662,
+          0.031710600000000005,
+          0.0301568,
+          0.03448653333333333
+        ],
+        "ttft_ms_trials": [
+          0.154463,
+          0.159942,
+          0.15308,
+          0.171599,
+          0.149357
+        ]
       },
       "q8_0": {
         "compression_x": 3.891891891891892,
-        "decode_tok_per_sec": 36326.38530670367,
+        "decode_tok_per_sec": 35791.57848019413,
+        "decode_tok_s_trials": [
+          36247.20594454177,
+          33316.23100141928,
+          36009.304804361454,
+          35791.57848019413,
+          34636.11299685504
+        ],
         "fp32_baseline_bytes": 1179648,
         "label": "Q8_0",
         "linear_bytes": 303104,
-        "median_tpot_ms": 0.0275282,
-        "median_ttft_ms": 0.156988,
-        "p95_ttft_ms": 0.168465,
-        "storage_ratio": 0.2569444444444444
+        "median_tpot_ms": 0.027939533333333332,
+        "median_ttft_ms": 0.141112,
+        "p95_ttft_ms": 0.150337,
+        "storage_ratio": 0.2569444444444444,
+        "tpot_ms_trials": [
+          0.027588333333333336,
+          0.030015399999999994,
+          0.027770599999999996,
+          0.027939533333333332,
+          0.028871600000000004
+        ],
+        "ttft_ms_trials": [
+          0.150337,
+          0.141112,
+          0.142164,
+          0.139801,
+          0.139991
+        ]
       },
       "q8_vnni": {
         "compression_x": 3.891891891891892,
-        "decode_tok_per_sec": 45319.958909903915,
+        "decode_tok_per_sec": 42550.53585308151,
+        "decode_tok_s_trials": [
+          41830.26949848295,
+          43565.26512368179,
+          42550.53585308151,
+          42424.17385992104,
+          44070.72469899695
+        ],
         "fp32_baseline_bytes": 1179648,
         "label": "Q8_VNNI",
         "linear_bytes": 303104,
-        "median_tpot_ms": 0.022065333333333336,
-        "median_ttft_ms": 0.114774,
-        "p95_ttft_ms": 0.128294,
-        "storage_ratio": 0.2569444444444444
+        "median_tpot_ms": 0.02350146666666667,
+        "median_ttft_ms": 0.118589,
+        "p95_ttft_ms": 0.131227,
+        "storage_ratio": 0.2569444444444444,
+        "tpot_ms_trials": [
+          0.023906133333333336,
+          0.022954066666666665,
+          0.02350146666666667,
+          0.023571466666666666,
+          0.0226908
+        ],
+        "ttft_ms_trials": [
+          0.131227,
+          0.121603,
+          0.118589,
+          0.118179,
+          0.118269
+        ]
       }
     },
     "peak_bytes": 7271960,
+    "provenance": {
+      "generated_utc": "2026-12-16T16:40:45Z",
+      "git_commit": "0488cecd91c727bc236117093458d3b2116b0f63",
+      "git_dirty": false,
+      "host_loadavg": "14.27 19.32 19.67 9/30164 564144",
+      "host_loadavg_1m": 14.27,
+      "rt_bin_sha256": "f6412319534b28ba06df0edf58e036c4704be5e0ee1dc752fdabe0d5a4c25fa1",
+      "rt_cpu_avx512": 1
+    },
     "radix_prefix_cache": {
       "cached_tokens": 32,
-      "cold_ttft_ms": 0.620209,
+      "cold_ttft_ms": 0.598713,
       "prefix_tokens": 32,
-      "speedup": 8.118343892350385,
-      "warm_ttft_ms": 0.076396
+      "speedup": 7.430874632311874,
+      "warm_ttft_ms": 0.080571
     },
     "speculative_decode": {
       "draft_k": 4,
       "draft_mode": "q4_g32",
       "exact_parity": true,
-      "fp32_ref_ms": 0.759348,
-      "spec_ms": 1.271844,
-      "speedup": 0.5970449206034703,
+      "fp32_ref_ms": 0.551121,
+      "spec_ms": 0.735299,
+      "speedup": 0.7495195831899676,
       "target_mode": "fp32",
       "tokens": 12
     }

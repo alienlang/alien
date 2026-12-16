@@ -2516,7 +2516,7 @@
                       nil))
            (rc-part (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm) rc-win)
                       (let ((pr (fmt-pct-better rc-warm rc-cold)))
-                        (if (null pr) nil (cat pr " faster warm TTFT (" (ml-fmt-x (f64/ rc-cold rc-warm)) ")")))
+                        (if (null pr) nil (cat pr " lower warm TTFT (" (ml-fmt-x (f64/ rc-cold rc-warm)) ")")))
                       nil))
            (fk-part (if (and (null rc-part) (pos-f64-p fk-indep) (pos-f64-p fk-fork) fk-win)
                       (let ((pf (fmt-pct-better fk-fork fk-indep)))
@@ -2703,7 +2703,7 @@
            (cpu (get-ml-meta-str ml "host_cpu" ""))
            (threads (get-ml-meta-int-opt ml "threads"))
            (trials (get-ml-inf-trials ml))
-           (commit (get-ml-meta-str ml "alien_commit" ""))
+           (fk-n (get-ml-inf-int ml "fork_rollouts" "n_trials"))
            (zero-leaks (ml-zero-leaks-p ml))
            (exact-parity (ml-exact-parity-p ml))
            (m-fp32 (get-ml-inf-mode ml "fp32"))
@@ -2726,7 +2726,12 @@
                                                        rc-cold rc-warm fk-indep fk-fork))))
                         (pos-int-p b-fp32) (pos-int-p b-q8) (pos-int-p b-vnni) (pos-int-p b-q4)))
            (mdot-sep (cat " " (u-mdot) " "))
-           (count-part (if (not (null trials)) (cat "Median of " (str trials) " trials/mode") nil))
+           (count-part (cond
+                         ((and (not (null trials)) (pos-int-p fk-n) (> fk-n 1))
+                          (cat "Med/" (str trials) " modes & fork (radix 1-trial)"))
+                         ((not (null trials))
+                          (cat "Per-mode median of " (str trials) " trials (radix/fork single-trial)"))
+                         (t nil)))
            (sub-txt (build-ml-svg-subtitle "Alien-ML config options" cpu threads count-part zero-leaks has-any
                       "ML inference data unavailable (run bench/ml with --with-infer to populate)" mdot-sep))
            (title "Alien-ML Quantized Inference (Alien-Only Settings, No PyTorch)")
@@ -2736,7 +2741,7 @@
                           (vec "ml_q8" "Q8 Quantized")
                           (vec "ml_q4" "Q4_G32 Quantized")
                           (vec "alien_pure" "KV Cache / CoW Fork")))
-           (acc1 (svg-card-head w h title desc (xesc title) "15.0" (xesc sub-txt) "10.5"))
+           (acc1 (svg-card-head w h title desc (xesc title) "15.0" (xesc sub-txt) "11.0"))
            (acc2 (emit-legend-loop legend-arms (list 166 114 140 160) 22.0 65.0 "10.2" acc1))
            (acc3 (svg-divider w "76" acc2))
            (panel-w 382.0)
@@ -2749,9 +2754,8 @@
            (acc5 (emit-ml-panel4-inf p2 y1 panel-w panel-h mdot-sep
                    m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4
                    rc-cold rc-warm fk-indep fk-fork acc4))
-           (commit-tag (if (fx> (len commit) 0) (cat " (" commit ")") ""))
            (foot (svg-elem "text" (("x" "22") ("y" "376.0") ("font-size" "9.8") ("fill" (text-muted)))
-                   "Source: bench/ml/results.json" (xesc commit-tag)
-                   (if exact-parity (cat mdot-sep "Exact speculative-decode parity verified") "")
+                   "Source: bench/ml/results.json"
+                   (if exact-parity (cat mdot-sep "Exact speculative-decode parity verified (single-trial)") "")
                    (if zero-leaks (cat mdot-sep "0 leaked handles") ""))))
       (svg-finish (cons foot acc5)))))
