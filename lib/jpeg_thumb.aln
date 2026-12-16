@@ -634,12 +634,11 @@
          (t (res/Err "jpeg: truncated stream (missing EOI marker)"))))
       ((and lenient (fx>= pmk 2) (fx<= pmk 191)) (res/Ok (cons t rw)))
       ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1))
-       (if (fx< rw 2) (res/Err "jpeg: work budget exceeded") (verify-eoi data n pos 0 (fx- rw 2) lenient)))
+       (verify-eoi data n pos 0 rw lenient))
       ((not (fx= pmk 0))
        (let ((ok-len-seg (and lenient (not (fx= pmk 196)) (not (fx= pmk 219)) (not (fx= pmk 221))))
              (rem (fx- n pos)))
          (cond
-           ((fx< rw 2) (res/Err "jpeg: work budget exceeded"))
            ((fx> (fx+ pos 2) n)
             (if ok-len-seg
               (if (fx< rw rem) (res/Err "jpeg: work budget exceeded") (res/Ok (cons t (fx- rw rem))))
