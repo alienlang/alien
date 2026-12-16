@@ -1,0 +1,127 @@
+;; regress: modes=o1,o2,a64,gc64k,eval
+;; Regression coverage for Wave B3 single-pass nursery-compacting with-arena evacuation
+;; (rt_w1s_arena_evac_nur), shared DAG identity preservation, older-nursery references, nested
+;; arenas, pointer-free payload integrity, and streaming heap-returning with-arena frames.
+
+;; Build a shared DAG inside an arena referencing an older nursery cons cell `outer`.
+(def- mk-shared-dag (outer (k i64))
+  (let* ((leaf (cons k outer))
+         (mid (cons leaf leaf))
+         (v (u8-vec-make 128 (fxand k 255)))
+         (fv (f64-vec-make 16 (f64 k)))
+         (_trash (u8-vec-make 2048 7)))
+    (vec mid leaf v fv (cat "fr-" (str k)))))
+
+;; Verify exact shared pointer identity (`eq`), older-nursery pointer survival, and payloads.
+(def- check-dag (dag outer (k i64)) -> i64
+  (let* ((mid (at dag 0))
+         (leaf (at dag 1))
+         (v (at dag 2))
+         (fv (at dag 3))
+         (s (at dag 4)))
+    (if (and (eq (car mid) (cdr mid))
+             (eq (car mid) leaf)
+             (eq (cdr leaf) outer)
+             (fx= (car leaf) k)
+             (fx= (u8-vec-ref v 0) (fxand k 255))
+             (fx= (u8-vec-ref v 127) (fxand k 255))
+             (f64= (f64-vec-ref fv 15) (f64 k))
+             (equal s (cat "fr-" (str k))))
+      1 0)))
+
+;; Nested with-arena returning a shared graph through an inner and outer scope.
+(def- nested-shared (outer (k i64))
+  (with-arena
+    (let* ((_pad1 (u8-vec-make 1024 3))
+           (inner (with-arena (mk-shared-dag outer k)))
+           (_pad2 (u8-vec-make 1024 5)))
+      (cons inner inner))))
+
+;; Nested with-arena whose inner frame returns a heap value while the outer frame returns a scalar.
+(def- nested-scalar ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((v (with-arena
+               (let ((inner (with-arena (u8-vec-make 1536 (fxand n 255)))))
+                 (fx+ (u8-vec-ref inner 0) (u8-vec-ref inner 1535))))))
+      (nested-scalar (fx- n 1) (fx+ acc v)))))
+
+;; Streaming heap-returning with-arena loop keeping a shared older-nursery anchor live across GCs.
+(def- stream-dags ((n i64) outer (ok i64) (acc i64))
+  (if (fx<= n 0)
+    (list ok acc (car outer) (cdr outer))
+    (let* ((pair (nested-shared outer n))
+           (dag (car pair))
+           (same (if (eq (car pair) (cdr pair)) 1 0))
+           (good (fx* same (check-dag dag outer n)))
+           (b0 (u8-vec-ref (at dag 2) 0)))
+      (stream-dags (fx- n 1) outer (fx+ ok good) (fx+ acc b0)))))
+
+;; Compiler-unique -> !map arena return: exercises rt_w1s_arena_evac_nur's root HAMT map
+;; guard (header 6312, ok == 2 zero-copy old-gen fallback) followed by FBIP mutation.
+(def- build-uniq-map ((n i64) (m !map)) -> !map
+  (if (fx<= n 0) m (build-uniq-map (fx- n 1) (put m n n))))
+
+(def- scope-uniq-map () -> !map
+  (with-arena
+    (let* ((s (build-uniq-map 64 (map)))
+           ((m !map) (build-uniq-map 32 (map)))
+           ((m2 !map) (put m 'snapshot s)))
+      m2)))
+
+(def- upd-uniq-map ((m !map) (k i64) (v i64)) -> !map
+  (put m k v))
+
+(def- check-fbip-map () -> i64
+  (let* (((m !map) (scope-uniq-map))
+         ((n !map) (upd-uniq-map m 1 -1))
+         (snap (get n 'snapshot)))
+    (if (and (fx= (get n 1) -1) (fx= (get snap 1) 1)
+             (fx= (get n 32) 32) (fx= (get snap 64) 64))
+      1 0)))
+
+;; Mid-BFS child HAMT map unwind + exponential-backoff cooldown + re-entry check: places a
+;; HAMT map at the tail of a shared DAG + 32 KiB vector graph so rt_w1s_arena_evac_nur copies
+;; >= 32 KiB prefix, then hits child header 6312, unwinds via rt_w1s_evac_unfwd_bfs (ok == 3:
+;; exits 1, 2, 3, 5, 8, 13, and 22 probe and escalate TC+73816 skips 0->0->1->2->4->8->(16..31)
+;; via the 55-bit LCG across the 40 iterations).
+(def- check-late-map-unwind ((n i64) outer (ok i64)) -> i64
+  (if (fx<= n 0)
+    (if (fx= ok 40) 1 0)
+    (let* ((res (with-arena
+                  (let* ((leaf (cons n outer))
+                         (mid (cons leaf leaf))
+                         (v (u8-vec-make 32768 (fxand n 255)))
+                         (fv (f64-vec-make 16 (f64 n)))
+                         (_trash (u8-vec-make 2048 9))
+                         (mp (put (put (map) 'k n) 'tag (fx+ n 100))))
+                    (vec mid leaf v fv mp))))
+           (mid (at res 0))
+           (leaf (at res 1))
+           (v (at res 2))
+           (fv (at res 3))
+           (mp (at res 4))
+           (good (if (and (eq (car mid) (cdr mid))
+                          (eq (car mid) leaf)
+                          (eq (cdr leaf) outer)
+                          (fx= (car leaf) n)
+                          (fx= (u8-vec-ref v 0) (fxand n 255))
+                          (fx= (u8-vec-ref v 32767) (fxand n 255))
+                          (f64= (f64-vec-ref fv 15) (f64 n))
+                          (fx= (get mp 'k) n)
+                          (fx= (get mp 'tag) (fx+ n 100)))
+                   1 0)))
+      (check-late-map-unwind (fx- n 1) outer (fx+ ok good)))))
+
+;; Entry point: verify 200 streaming nested shared-DAG evacuations, 200 nested scalar resets,
+;; compiler-unique -> !map root 6312 fallback, and 40 mid-BFS child 6312 unwind/cooldown cycles.
+(def main ()
+  (let* ((anchor (cons 777 888))
+         (st (stream-dags 200 anchor 0 0))
+         (sc (nested-scalar 200 0))
+         (fm (check-fbip-map))
+         (lm (check-late-map-unwind 40 anchor 0)))
+    (cond
+      ((not (fx= fm 1)) 'fbip-map-fail)
+      ((not (fx= lm 1)) 'late-map-fail)
+      (t (list st sc)))))
