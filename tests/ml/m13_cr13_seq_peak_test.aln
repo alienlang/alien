@@ -152,15 +152,15 @@
     (check "s2 guard grid covers cols" (s/contains s2 "mul.wide.u32 %rd67, %r196, 32"))
     (check "cs1k guard gridDim.z == 1" (and (s/contains c1k "mov.u32 %r195, %nctaid.z")
                                             (s/contains c1k "setp.ne.u32 %p31, %r195, 1")))
-    (check "cs1k guard gridDim.x <= 2^26" (s/contains c1k "setp.gt.u32 %p31, %r196, 67108864"))
+    (check "cs1k guard gridDim.x <= 2^25" (s/contains c1k "setp.gt.u32 %p31, %r196, 33554432"))
     (check "cs1k guard part/out wrap & alias" (and (s/contains c1k "shl.b64 %rd78, %rd66, 2;\n  add.u64 %rd77, %rd2, %rd78")
                                                    (s/contains c1k "shl.b64 %rd79, %rd67, 2;\n  add.u64 %rd78, %rd3, %rd79")
                                                    (s/contains c1k "setp.lt.u64 %p31, %rd77, %rd2")
                                                    (s/contains c1k "setp.lt.u64 %p31, %rd78, %rd3")
                                                    (s/contains c1k (cat "setp.lt.u64 %p31, %rd2, %rd78;\n  setp.lt.u64 %p32, %rd3, %rd77;\n"
                                                                         "  and.pred %p31, %p31, %p32"))))
-    (check "cs1k 4x-unrolled fast loop" (and (s/contains c1k "L_fast4:")
-                                             (s/contains c1k "add.u32 %r30, %r13, 384")))
+    (check "cs1k 8x-unrolled 128B fast loop" (and (s/contains c1k "L_fast8:")
+                                                  (s/contains c1k "add.u32 %r30, %r13, 224")))
     (check "ln guard cols == 0" (s/contains ln "setp.eq.u32 %p31, %r101, 0"))
     (check "ln guard rows * cols < 2^31" (s/contains ln "setp.gt.u64 %p31, %rd65, 2147483647"))
     (check "ln guard blockDim 256" (s/contains ln "setp.ne.u32 %p31, %r198, 256"))
@@ -575,7 +575,7 @@
   (test-ln-cancel-one! sess ks 'bf16 384 1048576.0)
   (test-ln-cancel-one! sess ks 'f16 384 32768.0))
 
-;; Gate 2a over bf16 and f16: [65536, 384] plus odd / L_fast4+L_tail (rem 0,1,2,3) / warp LN cancellation shapes.
+;; Gate 2a over bf16 and f16: [65536, 384] plus odd / L_fast8+L_tail / warp LN cancellation shapes.
 (def- gate-parity! ((sess rt/RtSession) (ks (map str i64))) -> bool (!io !fs !fs-ro !net !try)
   (let ((ew (fmax (fmax (test-ew! sess ks 'bf16 65536 384 'silu) (test-ew! sess ks 'f16 65536 384 'silu))
                   (fmax (fmax (test-ew! sess ks 'bf16 7 13 'silu) (test-ew! sess ks 'f16 3 8 'none))
@@ -590,7 +590,7 @@
                   (fmax (fmax (test-ln! sess ks 'bf16 33 8) (test-ln! sess ks 'f16 17 520)) (fmax (test-ln! sess ks 'bf16 5 1024) (test-ln! sess ks 'f16 1 384)))))
         (_lc (test-ln-cancel! sess ks)))
     (print (cat "  CR13_PARITY ew_max_ulp=" (str ew) " reduction_err=" (str red) " (1 = 1e-5 sum|terms|) ln_max_ulp=" (str ln)))
-    (print "[PASS] Gate 2a: ams / bar / colsum / dwdb / LayerNorm match FP64 (bf16 + f16, [65536, 384] + odd / L_fast4+L_tail rem 0..3 / warp LN cancel)")
+    (print "[PASS] Gate 2a: ams / bar / colsum / dwdb / LayerNorm match FP64 (bf16 + f16, [65536, 384] + odd / L_fast8+L_tail / warp LN cancel)")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -947,29 +947,34 @@
         ((eq kind 's2-cols0) (s2-guard-line ks p y 1 512 0 4))
         ((eq kind 's2-block) (s2-guard-line ks p y 1 256 32 4))
         ((eq kind 's2-ok) (s2-guard-line ks p y 2 512 64 4))
-        ((eq kind 'cs1k-ok) (cs1k-guard-line ks a p y 2 1 1 512 8 64 8))
-        ((eq kind 'cs1k-block) (cs1k-guard-line ks a p y 2 1 1 256 8 64 8))
-        ((eq kind 'cs1k-grid) (cs1k-guard-line ks a p y 1 1 1 512 8 64 8))
-        ((eq kind 'cs1k-gridz) (cs1k-guard-line ks a p y 2 1 2 512 8 64 8))
-        ((eq kind 'cs1k-cols0) (cs1k-guard-line ks a p y 1 1 1 512 8 0 8))
-        ((eq kind 'cs1k-short) (cs1k-guard-line ks a y y 2 2 1 512 8 64 4))
-        ((eq kind 'cs1k-alias) (cs1k-guard-line ks a p p 2 1 1 512 8 64 8))
+        ((eq kind 'cs1k-ok) (cs1k-guard-line ks a p y 1 1 1 256 8 64 8))
+        ((eq kind 'cs1k-block) (cs1k-guard-line ks a p y 1 1 1 512 8 64 8))
+        ((eq kind 'cs1k-grid) (cs1k-guard-line ks a p y 1 1 1 256 8 128 8))
+        ((eq kind 'cs1k-gridz) (cs1k-guard-line ks a p y 1 1 2 256 8 64 8))
+        ((eq kind 'cs1k-cols0) (cs1k-guard-line ks a p y 1 1 1 256 8 0 8))
+        ((eq kind 'cs1k-short) (cs1k-guard-line ks a y y 1 2 1 256 8 64 4))
+        ((eq kind 'cs1k-alias) (cs1k-guard-line ks a p p 1 1 1 256 8 64 8))
+        ((eq kind 'bar-2d-wrap) (fru/fmt-cuda-launch (kid ks (v8/pk-ew-name 'bar 'silu 'bf16)) '(65536 256 1) '(256 1 1)
+                                                     (list (ar 'bf16 a) (ar 'bf16 a) (ar 'bf16 w) (aw 'bf16 o) (au 31) (au 128))))
+        ((eq kind 'bar-2d-ok) (fru/fmt-cuda-launch (kid ks (v8/pk-ew-name 'bar 'silu 'bf16)) '(1 2 1) '(256 1 1)
+                                                   (list (ar 'bf16 a) (ar 'bf16 a) (ar 'bf16 w) (aw 'bf16 o) (au 31) (au 128))))
         (t (s2-guard-line ks p y 1 512 64 4))))
 
 ;; One guard case on a fresh daemon: kind 'ams-short (output one element short), 'ln-wide (cols beyond the kernel's
 ;; V vectors per lane), 'ln-cols0 (cols 0, rows 2^32 - 1), 'ln-block (blockDim 128), 'sr-vc0 (vc = 0), 'sr-cols0,
-;; 'sr-grid (one 16-vector CTA for 64 column vectors), 's2-cols0, 's2-block (blockDim 256), 's2-grid (32 < cols)
-;; or an -ok control kind; want-fail is the expected outcome.
+;; 'sr-grid (one 16-vector CTA for 64 column vectors), 's2-cols0, 's2-block (blockDim 256), 's2-grid (32 < cols),
+;; 'bar-2d-wrap (gridDim.x * gridDim.y * blockDim.x > 536870911), or an -ok control kind; want-fail is expected.
 (def- guard-case! ((bin str) (kind sym) (want-fail bool)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (ok "guard daemon" (rt/rt-start bin "cuda")))
          (ks (load-kernels! sess (list (list (v8/pk-ew-name 'ams 'none 'bf16) 256 (v8/pk-ew-ptx-module 'ams 'none 'bf16 4 8))
+                                       (list (v8/pk-ew-name 'bar 'silu 'bf16) 256 (v8/pk-ew-ptx-module 'bar 'silu 'bf16 32 128))
                                        (list (lw/ln-pk-name-for 'bf16 384) 256 (lw/ln-pk-module 'bf16 384))
                                        (list (v8/pk-sr-s1-name 'colsum 'bf16) 256 (v8/pk-sr-s1-module 'colsum 'bf16))
                                        (list (v8/pk-cs-1k-name 'bf16) (car (v8/pk-cs-1k-block)) (v8/pk-cs-1k-module 'bf16))
                                        (list (v8/pk-sr-s2-name 'colsum) (car (v8/pk-sr-s2-block)) (v8/pk-sr-s2-module 'colsum)))
                             (map)))
          (a (fill! sess 'bf16 4096 0.5)) (o (fill! sess 'bf16 4095 0.0)) (w (fill! sess 'bf16 1024 1.0)) (p (fill! sess 'f32 4096 0.0))
-         (y (fill! sess 'f32 64 0.0))
+         (y (fill! sess 'f32 128 0.0))
          (failed (launch-fails! sess (guard-line ks kind a o w p y) y)))
     (rt/rt-stop sess)
     (check (cat "device guard " (str kind) (if want-fail " fails closed" " control launch succeeds")) (eq failed want-fail))
@@ -982,15 +987,17 @@
   (guard-case! bin 's2-cols0 t) (guard-case! bin 's2-block t) (guard-case! bin 's2-grid t)
   (guard-case! bin 'cs1k-block t) (guard-case! bin 'cs1k-grid t) (guard-case! bin 'cs1k-gridz t)
   (guard-case! bin 'cs1k-cols0 t) (guard-case! bin 'cs1k-short t) (guard-case! bin 'cs1k-alias t)
-  (guard-case! bin 'ln-ok nil) (guard-case! bin 'sr-ok nil) (guard-case! bin 's2-ok nil) (guard-case! bin 'cs1k-ok nil)
-  (print "[PASS] Gate 2d: device launch guards trap short slices, wide rows, cols = 0, vc = 0, wrong blockDim and short grids")
+  (guard-case! bin 'bar-2d-wrap t)
+  (guard-case! bin 'ln-ok nil) (guard-case! bin 'sr-ok nil) (guard-case! bin 's2-ok nil)
+  (guard-case! bin 'cs1k-ok nil) (guard-case! bin 'bar-2d-ok nil)
+  (print "[PASS] Gate 2d: device launch guards trap short slices, wide rows, cols = 0, vc = 0, wrong blockDim, short grids and 2D bar wrap")
   t)
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: compute-sanitizer (ALIEN_CR13_SANITIZE=1)
 ;; ---------------------------------------------------------------------------
 
-;; Small-shape + L_fast4 workload over every kernel (parity checked) plus one untimed DLRM f32 pass for a sanitizer daemon.
+;; Small-shape + L_fast8 workload over every kernel (parity checked) plus one untimed DLRM f32 pass for a sanitizer daemon.
 (def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let ((ks (load-kernels! sess (kernel-specs) (map))))
     (test-ew! sess ks 'bf16 33 264 'silu) (test-ew! sess ks 'f16 7 13 'none) (test-ew! sess ks 'bf16 3 8 'relu)
@@ -1004,25 +1011,30 @@
 ;; Runs the workload on a daemon under one compute-sanitizer tool; the log must be clean.
 (def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((log (sh/path-join dir (cat tool ".log"))) (path (sh/path-join dir (cat "cuda-" tool)))
+         (extra (if (equal tool "racecheck") "--racecheck-report=all " ""))
          (_w (check (cat "write " tool " launcher")
-                    (sh/write-atomic path (cat "#!/bin/sh\nexec '" cs "' --tool " tool " --log-file '" log "' '"
+                    (sh/write-atomic path (cat "#!/bin/sh\nexec '" cs "' --tool " tool " " extra "--log-file '" log "' '"
                                                (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
          (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
          (_r (sanitize-work! sess))
          (_s (rt/rt-stop sess))
          (txt (read-file log)))
     (check (cat "compute-sanitizer " tool ": " txt)
-           (if (equal tool "racecheck") (s/contains txt "RACECHECK SUMMARY: 0 hazards") (s/contains txt "ERROR SUMMARY: 0 errors")))
+           (if (equal tool "racecheck")
+             (s/contains txt "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)")
+             (s/contains txt "ERROR SUMMARY: 0 errors")))
     (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean over every CR13 kernel and the DLRM f32 plans"))
     t))
 
-;; Gate 3 (opt-in).
+;; Gate 3 (opt-in): runs all 3 tools (memcheck, synccheck, racecheck --racecheck-report=all).
 (def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((p0 (sh/which "compute-sanitizer"))
          (cs (cond ((not (null p0)) p0) ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer") (t ""))))
     (cond ((not (equal (sh/getenv-or "ALIEN_CR13_SANITIZE" "") "1")) (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR13_SANITIZE=1)"))
           ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
-          (t (sanitize-tool! dir bin cs "memcheck") (sanitize-tool! dir bin cs "racecheck")))
+          (t (sanitize-tool! dir bin cs "memcheck")
+             (sanitize-tool! dir bin cs "synccheck")
+             (sanitize-tool! dir bin cs "racecheck")))
     t))
 
 ;; ---------------------------------------------------------------------------
