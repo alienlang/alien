@@ -853,8 +853,8 @@
          (load-a (not (fx= ra ag)))
          (load-b (not (fx= rb bg)))
          (r-d (if (fx>= dg 0) dg 16))
-         (s0 (if save-t0 (xa-be-a64-emit-store-off 'x ra 29 tmp0 17 st) st))
-         (s1 (if save-t1 (xa-be-a64-emit-store-off 'x rb 29 tmp1 17 s0) s0))
+         (s0 (if save-t0 (xa-be-a64-store-gpr (xa-be-a64-mem-xloc tmp0 fr) ra st) st))
+         (s1 (if save-t1 (xa-be-a64-store-gpr (xa-be-a64-mem-xloc tmp1 fr) rb s0) s0))
          (s2 (if load-a
                (->> s1
                  (xa-be-a64-load-op-gpr op-a ra loc-map vmap fr nil data-map)
@@ -881,8 +881,8 @@
                (xa-be-a64-emit (list div-op r-d ra rb) s4)))
          ;; Canonical sub-64-bit GPR convention: sign-extend result (matches xa_be_x64-emit-divrem).
          (s6 (xa-be-a64-wrap-reg-width r-d wty t s5))
-         (s7 (if (and save-t1 (not (fx= rb r-d))) (xa-be-a64-emit-load-off 'x rb 29 tmp1 17 s6) s6))
-         (s8 (if (and save-t0 (not (fx= ra r-d))) (xa-be-a64-emit-load-off 'x ra 29 tmp0 17 s7) s7)))
+         (s7 (if (and save-t1 (not (fx= rb r-d))) (xa-be-a64-load-gpr (xa-be-a64-mem-xloc tmp1 fr) rb s6) s6))
+         (s8 (if (and save-t0 (not (fx= ra r-d))) (xa-be-a64-load-gpr (xa-be-a64-mem-xloc tmp0 fr) ra s7) s7)))
     (xa-be-a64-store-gpr dst-xloc r-d s8)))
 
 ;; Compute effective address (base + off) into `addr-reg` (never clobbers addr-reg before reading base/off)
@@ -914,13 +914,13 @@
               (xa-be-a64-emit (list 'add-r addr-reg addr-reg 17))))
            (t
             (let ((t0 (xa-be-a64-pick-gpr-temp (if (fx>= bg 0) (list addr-reg bg) (list addr-reg))))
-                  (tmp2 (xa-be-a64-fr-tmp2 fr)))
+                  (tmp2 (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp2 fr) fr)))
               (->> st
-                (xa-be-a64-emit-store-off 'x t0 29 tmp2 17)
+                (xa-be-a64-store-gpr tmp2 t0)
                 (xa-be-a64-load-op-gpr op-off t0 loc-map vmap fr nil data-map)
                 (xa-be-a64-load-op-gpr op-base addr-reg loc-map vmap fr nil data-map)
                 (xa-be-a64-emit (list 'add-r addr-reg addr-reg t0))
-                (xa-be-a64-emit-load-off 'x t0 29 tmp2 17))))))))))
+                (xa-be-a64-load-gpr tmp2 t0))))))))))
 
 ;; Load a typed value (f64/f32/b1/i8/i16/i32/i64/val) from `[base + disp]` with sign extension or b1 normalization.
 (def xa-be-a64-load-from-mem (dst-xloc ty base-reg disp fr st)
@@ -1175,14 +1175,14 @@
               (xa-be-a64-emit-store-off 'b 17 base-reg disp 17)))
            (t
             (let ((t0 (xa-be-a64-pick-gpr-temp (list base-reg)))
-                  (tmp1 (xa-be-a64-fr-tmp1 fr)))
+                  (tmp1 (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp1 fr) fr)))
               (->> st
-                (xa-be-a64-emit-store-off 'x t0 29 tmp1 17)
+                (xa-be-a64-store-gpr tmp1 t0)
                 (xa-be-a64-load-op-gpr op-val t0 loc-map vmap fr nil data-map)
                 (xa-be-a64-emit (list 'cmp-i t0 0))
                 (xa-be-a64-emit (list 'cset t0 "ne"))
                 (xa-be-a64-emit-store-off 'b t0 base-reg disp th)
-                (xa-be-a64-emit-load-off 'x t0 29 tmp1 17)))))))
+                (xa-be-a64-load-gpr tmp1 t0)))))))
       (t
        (let ((wk (cond ((equal ty "i8") 'b) ((equal ty "i16") 'h) ((equal ty "i32") 'w) (t 'x)))
              (th (if (fx= base-reg 17) 16 17)))
@@ -1201,12 +1201,12 @@
               (xa-be-a64-emit-store-off wk 17 base-reg disp 17)))
            (t
             (let ((t0 (xa-be-a64-pick-gpr-temp (list base-reg)))
-                  (tmp1 (xa-be-a64-fr-tmp1 fr)))
+                  (tmp1 (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp1 fr) fr)))
               (->> st
-                (xa-be-a64-emit-store-off 'x t0 29 tmp1 17)
+                (xa-be-a64-store-gpr tmp1 t0)
                 (xa-be-a64-load-op-gpr op-val t0 loc-map vmap fr nil data-map)
                 (xa-be-a64-emit-store-off wk t0 base-reg disp th)
-                (xa-be-a64-emit-load-off 'x t0 29 tmp1 17))))))))))
+                (xa-be-a64-load-gpr tmp1 t0))))))))))
 
 ;; Lower `l.store` / `l.store.vol` / `l.store.rel` / `l.store.sc` via direct `[base + disp]` or computed address in `x16`.
 (def xa-be-a64-emit-store (args atom-p loc-map vmap fr data-map st)
@@ -1298,8 +1298,8 @@
              (forb1 (if (fx>= sg 0) (cons sg forb0) forb0))
              (forb (if (fx>= dg 0) (cons dg forb1) forb1))
              (t0 (xa-be-a64-pick-gpr-temp forb))
-             (tmp1 (xa-be-a64-fr-tmp1 fr))
-             (s0 (xa-be-a64-emit-store-off 'x t0 29 tmp1 17 st))
+             (tmp1 (xa-be-a64-mem-xloc (xa-be-a64-fr-tmp1 fr) fr))
+             (s0 (xa-be-a64-store-gpr tmp1 t0 st))
              (s1 (xa-be-a64-load-op-gpr op-idx t0 loc-map vmap fr nil data-map s0))
              (s2 (cond
                    ((fx= sc-val 1) s1)
@@ -1325,7 +1325,7 @@
              (s5 (if (and disp-imm-p (not (equal disp-val 0)))
                    (xa-be-a64-emit-add-off areg areg disp-val 17 s4)
                    s4)))
-        (xa-be-a64-emit-load-off 'x t0 29 tmp1 17 s5)))))
+        (xa-be-a64-load-gpr tmp1 t0 s5)))))
 
 ;; Extract an i32-bounded immediate displacement for indexed addressing, or nil if dynamic.
 (def xa-be-a64-disp-imm (op-disp)

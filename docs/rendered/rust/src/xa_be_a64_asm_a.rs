@@ -431,7 +431,7 @@ pub fn xa_be_a64_peep_strip_unref_lbls_loop(xs: Val, ref_m: Val, acc: Val) -> Va
 
 /// Check whether `xs` contains any unreferenced local `(lbl L)` entry.
 pub fn xa_be_a64_peep_has_unref_lbl_p(xs: Val, ref_m: Val) -> Val {
-    if xs.is_none() {
+    if (xs.is_none() || ref_m.is_none()) {
         None
     } else if (al_eq(head(head(xs)), sym("lbl")) &&
         al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, head(xs))))) &&
@@ -453,7 +453,7 @@ pub fn xa_be_a64_peep_strip_unref_lbls(xs: Val, ref_m: Val) -> Val {
 
 /// Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 pub fn xa_be_a64_peep_skip_unref_lbls(xs: Val, ref_m: Val) -> Val {
-    if xs.is_none() {
+    if (xs.is_none() || ref_m.is_none()) {
         xs
     } else if (al_eq(head(head(xs)), sym("lbl")) &&
         al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, head(xs))))) &&
@@ -3465,6 +3465,7 @@ pub fn xa_be_a64_peep_fold_mov_cmp_br(d: Val, s: Val, r1: Val, ret1_m: Val) -> V
         if ((al_eq(op1, sym("cmp-i")) || al_eq(op1, sym("tst-bm")) || al_eq(op1, sym("tst-bm0"))) &&
             (nth(1, ins1) == d) &&
             al_eq(head(ins2), sym("bcond")) &&
+            (!ret1_m.is_none()) &&
             ret1_m.contains_key(nth(2, ins2))) {
             let f3 = xa_be_a64_peep_fold_mov_op(d, s, ins3);
             if f3.is_none() {
@@ -4082,10 +4083,10 @@ fn xa_be_a64_peep_td_s_no_x1617_ue_p(xs: Val, defd: Val) -> Val {
 /// Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 /// `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 pub fn xa_be_a64_peep_fold_tail_diamond(br: Val, r1: Val, tgt: Val, ref_m: Val, back_m: Val) -> Val {
-    if (ref_m.is_none() ||
-        (!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+    if ((!al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt)))) ||
+        ((!back_m.is_none()) && back_m.contains_key(tgt)) ||
+        ref_m.is_none() ||
         (!(ref_m.get(tgt) == 1)) ||
-        back_m.contains_key(tgt) ||
         (xa_be_a64_peep_invert_br(br, tgt)).is_none()) {
         None
     } else {

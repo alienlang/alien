@@ -238,8 +238,9 @@ fun xaBeA64PeepFoldSelectEx(br: Any?, r1: Any?, tgt: Any?, refM: Any?, backM: An
             }
         }
         (xaBeX64PeepLocalLblP(tgt) != null &&
+            (backM == null || !backM.containsKey(tgt)) &&
+            refM != null &&
             refM[tgt] == 1L &&
-            !backM.containsKey(tgt) &&
             pairp(r1.second) &&
             r1.second.first.first == "b" &&
             pairp(r1.second.second) &&
@@ -990,7 +991,7 @@ private fun xaBeA64PeepBuildCmpbr(xs: Any?, backM: Any?, m: Any?): Any? {
         val r1 = xs.second
         if (ins.first == "lbl" &&
             (xaBeX64PeepLocalLblP(nth(1L, ins))) != null &&
-            !(backM.containsKey(nth(1L, ins)))) {
+            (backM == null || !(backM.containsKey(nth(1L, ins))))) {
             val lbl = nth(1L, ins)
             val body = xaBeA64PeepSkipLbls(r1)
             val i1 = if (pairp(body)) body.first else null
@@ -1111,13 +1112,17 @@ private fun xaBeA64PeepThreadCmpbr(tgt: Any?, kt: Any?, cmpbrM: Any?, flagM: Any
         when {
             (stat == true &&
                 !(btgt == tgt) &&
-                (!(kind == "cmp") || !(xaBeX64PeepLocalLblP(btgt) != null) || flagM.containsKey(btgt))) -> {
+                (!(kind == "cmp") ||
+                    !(xaBeX64PeepLocalLblP(btgt) != null) ||
+                    (flagM != null && flagM.containsKey(btgt)))) -> {
                 return btgt
             }
             (stat == "f" &&
                 fl != null &&
                 !(fl == tgt) &&
-                (!(kind == "cmp") || !(xaBeX64PeepLocalLblP(fl) != null) || flagM.containsKey(fl))) -> {
+                (!(kind == "cmp") ||
+                    !(xaBeX64PeepLocalLblP(fl) != null) ||
+                    (flagM != null && flagM.containsKey(fl)))) -> {
                 return fl
             }
             else -> {
@@ -1131,10 +1136,14 @@ private fun xaBeA64PeepThreadCmpbr(tgt: Any?, kt: Any?, cmpbrM: Any?, flagM: Any
 // Only an exact single-ref count (`1`) drops to 0; saturated counts (`>= 2`) stay saturated so live refs are never orphaned.
 private fun xaBeA64PeepCfgRetarget(cfg: Any?, oldTgt: Any?, newTgt: Any?): Any? {
     val rm0 = cfg[0]
-    val rc = rm0[oldTgt]
-    val rm1 = if (rc == 1L) (rm0 - oldTgt) else rm0
-    val rm2 = if (xaBeX64PeepLocalLblP(newTgt) != null) (rm1 + (newTgt to if (rm1.containsKey(newTgt)) 2L else 1L)) else rm1
-    return listOf(rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7])
+    if (rm0 == null) {
+        return cfg
+    } else {
+        val rc = rm0[oldTgt]
+        val rm1 = if (rc == 1L) (rm0 - oldTgt) else rm0
+        val rm2 = if (xaBeX64PeepLocalLblP(newTgt) != null) (rm1 + (newTgt to if (rm1.containsKey(newTgt)) 2L else 1L)) else rm1
+        return listOf(rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7])
+    }
 }
 
 // Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
@@ -1832,7 +1841,9 @@ fun xaBeA64PeepDedupTraps(xs: Any?): Any? {
 // Record/intersect forward-only incoming edge state `(copy and slot ext const tag csig mvclr)` at local label `tgt`.
 // Strip `x16`/`x17` from every register-tracked map to preserve strict intra-block scratch register discipline.
 fun xaBeA64PeepRecordEdge(tgt: Any?, copyM: Any?, andM: Any?, slotM: Any?, extM: Any?, kt: Any?, cmpSig: Any?, mvclrP: Any?, backM: Any?, edgeM: Any?): Any? {
-    if (!(xaBeX64PeepLocalLblP(tgt) != null) || backM.containsKey(tgt)) {
+    if (!(xaBeX64PeepLocalLblP(tgt) != null) ||
+        (backM != null && backM.containsKey(tgt)) ||
+        edgeM == null) {
         return edgeM
     } else {
         val cm0 = if (copyM == null) null else xaBeA64PeepAlDelCopy(17L, xaBeA64PeepAlDelCopy(16L, copyM, null), null)
@@ -1995,13 +2006,16 @@ fun xaBeA64PeepRunR6(xs: Any?, cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, fpd: 
                         }) != null))
                     val acc1 = xaBeA64PeepTrimAccLbl(acc, lbl)
                     when {
-                        (xaBeX64PeepLocalLblP(lbl) != null && !refM.containsKey(lbl)) -> {
+                        (xaBeX64PeepLocalLblP(lbl) != null && refM != null && !refM.containsKey(lbl)) -> {
                             return xaBeA64PeepRunR6(
                                 r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt,
                                 cmpSig, mvclrP, edgeM, acc1
                             )
                         }
-                        (xaBeX64PeepLocalLblP(lbl) != null && !backM.containsKey(lbl) && edgeM.containsKey(lbl)) -> {
+                        (xaBeX64PeepLocalLblP(lbl) != null &&
+                            (backM == null || !backM.containsKey(lbl)) &&
+                            edgeM != null &&
+                            edgeM.containsKey(lbl)) -> {
                             val ec = edgeM[lbl]
                             val cmIn = if (fallP != null) xaBeX64PeepAlIsect(copyM, nth(0L, ec), null) else nth(0L, ec)
                             val amIn = if (fallP != null) xaBeX64PeepAlIsect(andM, nth(1L, ec), null) else nth(1L, ec)
@@ -2619,7 +2633,7 @@ private fun xaBeA64PeepRunR6G3(cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, copyM
                             (raw == true &&
                                 run {
                                     val btgt = nth(2L, r1.first)
-                                    (!(xaBeX64PeepLocalLblP(btgt) != null) || flagM.containsKey(btgt))
+                                    (!(xaBeX64PeepLocalLblP(btgt) != null) || (flagM != null && flagM.containsKey(btgt)))
                                 }) -> {
                                 true
                             }
@@ -2743,7 +2757,7 @@ private fun xaBeA64PeepRunR6G3(cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, copyM
                             }
                         }
                         (cc1 == "cs" || cc1 == "hs" || cc1 == "ae") -> {
-                            if (!(xaBeX64PeepLocalLblP(tgt1) != null) || flagM.containsKey(tgt1)) {
+                            if (!(xaBeX64PeepLocalLblP(tgt1) != null) || (flagM != null && flagM.containsKey(tgt1))) {
                                 return xaBeA64PeepRunR6(
                                     Pair(listOf("b", tgt1), r1.second),
                                     cfg,
@@ -2882,7 +2896,8 @@ private fun xaBeA64PeepRunR6G3(cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, copyM
                         val taken = if (nth(1L, r1.first) == "ne") !(tv == 0L) else tv == 0L
                         val btgt = nth(2L, r1.first)
                         when {
-                            (taken != null && (!(xaBeX64PeepLocalLblP(btgt) != null) || flagM.containsKey(btgt))) -> {
+                            (taken != null &&
+                                (!(xaBeX64PeepLocalLblP(btgt) != null) || (flagM != null && flagM.containsKey(btgt)))) -> {
                                 true
                             }
                             (!(taken != null) && (xaBeA64PeepFlagsDeadNextP(r1.second, flagM, 16L)) != null) -> {

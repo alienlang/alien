@@ -554,6 +554,57 @@
          (ck (and (fx= (vec-ref r2 0) 0) (equal o2 "((stur-q 0 29 -32) (v-eor b16 3 0 2) (ret))"))
            "peep-run-r6 still elides redundant ldur-q after 4-arg (v-eor b16 vd vn vm)" o2))))
 
+;; Verify `xa-be-a64-peep-run-r6` and its label/select/diamond/edge/cmpbr helpers handle nil maps cleanly without crashing.
+(def- check-peep-nil-map-guards ((comp str)) -> i64 (!io !exec)
+  (let* ((r-cs (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                 "(((cmp-i 0 0) (bcond \"cs\" \".L1\") (lbl \".L1\") (ret)) #(() () () () () nil () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)") ""))
+         (r-eq (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                 "(((movz 0 0 0) (cmp-i 0 0) (bcond \"eq\" \".L1\") (lbl \".L1\") (ret)) #(() () () () () nil () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)") ""))
+         (r-tb (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                 "(((movz 0 7 0) (tst-bm 0 0 2) (bcond \"ne\" \".L1\") (lbl \".L1\") (ret)) #(() () () () () nil () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)") ""))
+         (r-mcb (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                  "(((mov-rr 1 0) (cmp-i 1 0) (bcond \"eq\" \".L1\") (add-i 1 1 1) (lbl \".L1\") (ret)) #(() () () () () nil () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)") ""))
+         (r-stp (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-strip-unref-lbls" "--args"
+                  "(((lbl \".L1\") (ret)) nil)") ""))
+         (r-skp (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-skip-unref-lbls" "--args"
+                  "(((lbl \".L1\") (ret)) nil)") ""))
+         (r-td (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-fold-tail-diamond" "--args"
+                 "((bcond \"eq\" \".L1\") ((movz 0 1 0) (b \".L2\") (lbl \".L1\") (movz 0 2 0) (movz 0 1 0) (lbl \".L2\") (ret)) \".L1\" nil nil)") ""))
+         (r-sel (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-fold-select-ex" "--args"
+                  "((bcond \"eq\" \".L1\") ((movz 0 1 0) (b \".L2\") (lbl \".L1\") (movz 0 2 0) (lbl \".L2\") (ret)) \".L1\" nil nil nil nil)") ""))
+         (r-edg (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-record-edge" "--args"
+                  "(\".L1\" nil nil nil nil (nil) nil nil nil nil)") ""))
+         (r-tht (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                  "(((movz 0 0 0) (b \".L1\") (ret) (lbl \".L1\") (cmp-i 0 0) (bcond \"eq\" \".L2\") (lbl \".L3\") (ret) (lbl \".L2\") (ret)) #(() () () () () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)") ""))
+         (r-thf (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                  "(((movz 0 1 0) (b \".L1\") (ret) (lbl \".L1\") (cmp-i 0 0) (bcond \"eq\" \".L2\") (lbl \".L3\") (ret) (lbl \".L2\") (ret)) #(() () () () () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)") ""))
+         (r-rtg (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-run-r6" "--args"
+                  "(((movz 0 0 0) (b \".L1\") (lbl \".L1\") (cbz 0 \".L2\") (ret) (lbl \".L2\") (ret)) #(() () () () () nil) -64 nil 0 nil nil nil nil nil (nil) nil nil () nil)") "")))
+    (fx+ (ck (and (fx= (vec-ref r-cs 0) 0) (fx>= (string-find (vec-ref r-cs 1) "(lbl \".L1\")" 0) 0))
+           "peep-run-r6 cmp-i bcond cs handles nil flag-m/ref-m/back-m/edge-m" (cat (vec-ref r-cs 1) (vec-ref r-cs 2)))
+      (fx+ (ck (and (fx= (vec-ref r-eq 0) 0) (fx>= (string-find (vec-ref r-eq 1) "(lbl \".L1\")" 0) 0))
+             "peep-run-r6 cmp-i static-taken handles nil flag-m" (cat (vec-ref r-eq 1) (vec-ref r-eq 2)))
+        (fx+ (ck (and (fx= (vec-ref r-tb 0) 0) (fx>= (string-find (vec-ref r-tb 1) "(lbl \".L1\")" 0) 0))
+               "peep-run-r6 tst-bm static-taken handles nil flag-m" (cat (vec-ref r-tb 1) (vec-ref r-tb 2)))
+          (fx+ (ck (and (fx= (vec-ref r-mcb 0) 0) (fx>= (string-find (vec-ref r-mcb 1) "(lbl \".L1\")" 0) 0))
+                 "peep-run-r6 fold-mov-cmp-br handles nil ret1-m" (cat (vec-ref r-mcb 1) (vec-ref r-mcb 2)))
+            (fx+ (ck (and (fx= (vec-ref r-stp 0) 0) (equal (s/trim (vec-ref r-stp 1)) "((lbl \".L1\") (ret))"))
+                   "peep-strip-unref-lbls handles nil ref-m" (cat (vec-ref r-stp 1) (vec-ref r-stp 2)))
+              (fx+ (ck (and (fx= (vec-ref r-skp 0) 0) (equal (s/trim (vec-ref r-skp 1)) "((lbl \".L1\") (ret))"))
+                     "peep-skip-unref-lbls handles nil ref-m" (cat (vec-ref r-skp 1) (vec-ref r-skp 2)))
+                (fx+ (ck (and (fx= (vec-ref r-td 0) 0) (equal (s/trim (vec-ref r-td 1)) "nil"))
+                       "peep-fold-tail-diamond handles nil back-m/ref-m" (cat (vec-ref r-td 1) (vec-ref r-td 2)))
+                  (fx+ (ck (and (fx= (vec-ref r-sel 0) 0) (equal (s/trim (vec-ref r-sel 1)) "nil"))
+                         "peep-fold-select-ex handles nil back-m/ref-m" (cat (vec-ref r-sel 1) (vec-ref r-sel 2)))
+                    (fx+ (ck (and (fx= (vec-ref r-edg 0) 0) (equal (s/trim (vec-ref r-edg 1)) "nil"))
+                           "peep-record-edge handles nil back-m/edge-m" (cat (vec-ref r-edg 1) (vec-ref r-edg 2)))
+                      (fx+ (ck (and (fx= (vec-ref r-tht 0) 0) (fx>= (string-find (vec-ref r-tht 1) "(b \".L1\")" 0) 0))
+                             "peep-thread-cmpbr stat=t handles nil back-m/flag-m" (cat (vec-ref r-tht 1) (vec-ref r-tht 2)))
+                        (fx+ (ck (and (fx= (vec-ref r-thf 0) 0) (fx>= (string-find (vec-ref r-thf 1) "(b \".L1\")" 0) 0))
+                               "peep-thread-cmpbr stat=f handles nil back-m/flag-m" (cat (vec-ref r-thf 1) (vec-ref r-thf 2)))
+                             (ck (and (fx= (vec-ref r-rtg 0) 0) (fx>= (string-find (vec-ref r-rtg 1) "(b \".L2\")" 0) 0))
+                               "peep-cfg-retarget handles nil ref-m when cbz threads" (cat (vec-ref r-rtg 1) (vec-ref r-rtg 2))))))))))))))))
+
 ;; Verify compiler-level ldp guards (xA==xBase, xA==xB, out-of-range >504) and exact +/-32 KiB tbz & +/-1 MiB cbz layout boundaries.
 (def- check-compiler-guards ((comp str)) -> i64 (!io !fs-ro !exec)
   (let* ((st-comp (tk/resolve-selftest-compiler))
@@ -568,7 +619,7 @@
          (r9 (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-be-a64-peep-pair-ldst" "--args" "(((ldr-x 30 29 8) (str-x 30 29 16) (ldr-x 29 29 0) (ret)) nil)") ""))
          (r10 (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-be-a64-peep-pair-ldst" "--args" "(((stp-off 16 16 29 -4) (ldr-x 29 29 0) (stur-x 0 29 -32) (ret)) nil)") ""))
          (r11 (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-be-a64-peep-pair-ldst" "--args" "(((stp-off 16 16 29 -4) (str-x 5 29 -28) (stur-x 0 29 -32) (ret)) nil)") "")))
-    (fx+ (fx+ (check-compiler-guards-ext comp) (check-v-eor-qslot-guard comp))
+    (fx+ (fx+ (check-compiler-guards-ext comp) (fx+ (check-v-eor-qslot-guard comp) (check-peep-nil-map-guards comp)))
       (fx+ (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "t"))
              "xa-be-a64-selftest (incl. +/-32 KiB tbz, +/-1 MiB cbz, scalar peepholes)" (cat (vec-ref r1 1) (vec-ref r1 2)))
         (fx+ (ck (and (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "((ldr-x 0 0 0) (ldr-x 1 0 8) (ret))"))

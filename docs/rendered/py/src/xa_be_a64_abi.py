@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1385,6 +1385,33 @@ def xa_be_a64_build_xlocs(vregs, i, n, locs, fr, acc):
         )
         return xa_be_a64_build_xlocs(vregs, al_wrap((i + 1)), n, locs, fr, cons(xloc, acc))
 
+# True when block instruction vector `insts` contains any op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP.
+# local
+def xa_be_a64_blk_has_atomic_p(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        op = xa_be_a64_op_str(xa_air_inst_op(xa_air_v_inst_at(insts, i)))
+        if (al_equal(op, "l.cas") or
+            al_equal(op, "l.xchg") or
+            al_equal(op, "l.xadd") or
+            al_equal(op, "l.icache.flush")):
+            return True
+        else:
+            return xa_be_a64_blk_has_atomic_p(insts, al_wrap((i + 1)), n)
+
+# True when any block in `blks` contains an op (`l.cas`/`l.xchg`/`l.xadd`/`l.icache.flush`) that shifts SP in body code.
+# local
+def xa_be_a64_fn_has_atomic_p(blks, i, n):
+    if (i >= n):
+        return None
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i))
+        if al_truthy(xa_be_a64_blk_has_atomic_p(insts, 0, xa_air_v_ninsts(insts))):
+            return True
+        else:
+            return xa_be_a64_fn_has_atomic_p(blks, al_wrap((i + 1)), n)
+
 # Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan.
 def xa_be_a64_build_frame_with_scan(air_fn, mfn, ra_res, vrep_m, fscan, force_frame_p):
     blks = xa_air_fn_blocks(air_fn)
@@ -1540,7 +1567,13 @@ def xa_be_a64_build_frame_with_scan(air_fn, mfn, ra_res, vrep_m, fscan, force_fr
                                     al_bool((prof_fid is None)) and
                                     (
                                         al_bool(al_num_eq(t2_out, 0)) and
-                                        (al_bool((total_below > 256)) and al_bool((total_below <= 4080)))
+                                        (
+                                            al_bool((total_below > 256)) and
+                                            (
+                                                al_bool((total_below <= 4080)) and
+                                                al_bool((not al_truthy(xa_be_a64_fn_has_atomic_p(blks, 0, nb))))
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -1630,9 +1663,15 @@ def xa_be_a64_resolve_loc_typed(loc, simd_p, fr):
         elif al_eq(tag, sym("scratch-slot")):
             return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr)
         elif al_eq(tag, sym("fp-tmp")):
-            return cons(sym("mem-16tmp"), xa_be_a64_fr_tmp0(fr))
+            if al_truthy(xa_be_a64_fr_has_simd(fr)):
+                return cons(sym("mem-16tmp"), xa_be_a64_fr_tmp0(fr))
+            else:
+                return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp0(fr), fr)
         elif al_eq(tag, sym("fp-tmp2")):
-            return cons(sym("mem-16tmp"), xa_be_a64_fr_tmp1(fr))
+            if al_truthy(xa_be_a64_fr_has_simd(fr)):
+                return cons(sym("mem-16tmp"), xa_be_a64_fr_tmp1(fr))
+            else:
+                return xa_be_a64_mem_xloc(xa_be_a64_fr_tmp1(fr), fr)
         elif al_eq(tag, sym("simd-tmp")):
             return cons(sym("mem-simd"), xa_be_a64_fr_tmp0(fr))
         elif al_eq(tag, sym("simd-tmp2")):
@@ -1899,15 +1938,66 @@ def xa_be_a64_resolve_parcopy_fast(pairs):
     else:
         return xa_air_ra_resolve_parcopy(pairs, "x16")
 
-# Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
-def xa_be_a64_emit_parcopy_movs(movs, fr, st):
+# True when RA location `loc` is an FP parcopy scratch marker (`fp-tmp` or `fp-tmp2`).
+# local
+def xa_be_a64_fp_tmp_loc_p(loc):
+    return (pairp(loc) and (al_eq(head(loc), sym("fp-tmp")) or al_eq(head(loc), sym("fp-tmp2"))))
+
+# True when any move in `movs` pairs a GPR with `fp-tmp`/`fp-tmp2` (mixed GPR/FP cycle that must use memory temps).
+# local
+def xa_be_a64_movs_gpr_fptmp_p(movs):
+    if (movs is None):
+        return None
+    elif al_truthy((
+        lambda m:
+            (
+                lambda d:
+                    (
+                        lambda s:
+                            al_or(
+                                (
+                                    (stringp(s) and al_bool((xa_be_a64_gpr_id(s) >= 0)))
+                                    if al_truthy(xa_be_a64_fp_tmp_loc_p(d))
+                                    else None
+                                ),
+                                lambda: (
+                                    (stringp(d) and al_bool((xa_be_a64_gpr_id(d) >= 0)))
+                                    if al_truthy(xa_be_a64_fp_tmp_loc_p(s))
+                                    else None
+                                )
+                            )
+                    )(nth(2, m))
+            )(nth(1, m))
+    )(head(movs))):
+        return True
+    else:
+        return xa_be_a64_movs_gpr_fptmp_p(tail(movs))
+
+# Resolve one parcopy endpoint; when `reg-fp-p`, lower `fp-tmp`/`fp-tmp2` to reserved scratch FPRs `d31`/`d30`
+# so FPR cycles and scalar FP slot swaps preserve full 128-bit lanes and 64-bit scalar A-CSP tokens without `stur-q`/`ldur-q`.
+# local
+def xa_be_a64_resolve_parcopy_loc(loc, reg_fp_p, fr):
+    if (al_truthy(reg_fp_p) and pairp(loc) and al_eq(head(loc), sym("fp-tmp"))):
+        return cons(sym("fpr"), 31)
+    elif (al_truthy(reg_fp_p) and pairp(loc) and al_eq(head(loc), sym("fp-tmp2"))):
+        return cons(sym("fpr"), 30)
+    else:
+        return xa_be_a64_resolve_loc(loc, fr)
+
+# Tail loop lowering resolved parcopy `movs` with `reg-fp-p` controlling `d31`/`d30` vs memory temps.
+# local
+def xa_be_a64_emit_parcopy_movs_loop(movs, reg_fp_p, fr, st):
     if (movs is None):
         return st
     else:
         m = head(movs)
-        dloc = xa_be_a64_resolve_loc(nth(1, m), fr)
-        sloc = xa_be_a64_resolve_loc(nth(2, m), fr)
-        return xa_be_a64_emit_parcopy_movs(tail(movs), fr, xa_be_a64_mov_xloc(dloc, sloc, fr, st))
+        dloc = xa_be_a64_resolve_parcopy_loc(nth(1, m), reg_fp_p, fr)
+        sloc = xa_be_a64_resolve_parcopy_loc(nth(2, m), reg_fp_p, fr)
+        return xa_be_a64_emit_parcopy_movs_loop(tail(movs), reg_fp_p, fr, xa_be_a64_mov_xloc(dloc, sloc, fr, st))
+
+# Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
+def xa_be_a64_emit_parcopy_movs(movs, fr, st):
+    return xa_be_a64_emit_parcopy_movs_loop(movs, al_bool((not al_truthy(xa_be_a64_movs_gpr_fptmp_p(movs)))), fr, st)
 
 # Emit an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer.
 def xa_be_a64_emit_static_f64_box(bits, reg, st):

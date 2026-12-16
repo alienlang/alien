@@ -812,7 +812,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 return al_and(
                   al_equal(al_nth(int64_t{2}, ins), int64_t{29}),
                   [&]() -> AlVal {
-                    return xa_be_leaf_priv_slot_p(al_nth(int64_t{3}, ins), frame_lo, frame_hi);
+                    return al_and(
+                      al_is_int(al_nth(int64_t{3}, ins)),
+                      [&]() -> AlVal {
+                        return al_and(
+                          (al_nth(int64_t{3}, ins) >= int64_t{-256}),
+                          [&]() -> AlVal {
+                            return al_and(
+                              xa_be_leaf_priv_slot_p(al_nth(int64_t{3}, ins), frame_lo, frame_hi),
+                              [&]() -> AlVal {
+                                return (al_eq(al_head(ins), al_sym("ldur-x")) ? (!(al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(int64_t{1}, ins))))) : (!(al_truthy(xa_be_leaf_a64_fp_p(al_nth(int64_t{1}, ins))))));
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
                   }
                 );
               }
@@ -1878,8 +1893,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_truthy(xa_be_leaf_priv_slot_p(al_tail(rm), flo, fhi)) &&
       (((op == int64_t{2}) && (!(al_truthy(xa_be_leaf_x64_fp_sp_p(al_nth(int64_t{1}, ins)))))) ||
         ((op == int64_t{3}) && (!(al_truthy(xa_be_leaf_x64_fp_sp_p(al_nth(int64_t{3}, ins)))))) ||
-        (op == int64_t{95}) ||
-        (op == int64_t{96}) ||
+        ((op == int64_t{95}) &&
+          al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(int64_t{1}, ins), "x86-64", win64_p))) ||
+        ((op == int64_t{96}) &&
+          al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(int64_t{3}, ins), "x86-64", win64_p))) ||
         (op == int64_t{142}))) {
       return int64_t{0};
     } else {
@@ -2025,13 +2042,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if ((!al_is_int(al_tail(rm))) || (al_tail(rm) < int64_t{0})) {
     const auto op = al_head(ins);
     if (al_is_int(al_tail(rm)) &&
+      (al_tail(rm) >= int64_t{-256}) &&
       al_truthy(xa_be_leaf_priv_slot_p(al_tail(rm), flo, fhi)) &&
       ((al_eq(op, al_sym("ldur-x")) &&
           (!(al_truthy(xa_be_leaf_a64_fp_sp_p(al_nth(int64_t{1}, ins)))))) ||
         (al_eq(op, al_sym("stur-x")) &&
           (!(al_truthy(xa_be_leaf_a64_fp_p(al_nth(int64_t{1}, ins)))))) ||
-        al_eq(op, al_sym("ldur-d")) ||
-        al_eq(op, al_sym("stur-d")))) {
+        (al_truthy(xa_be_x64_leaf_in_p(op, sexp(al_sym("ldur-d"), al_sym("stur-d")))) &&
+          al_truthy(xa_be_leaf_stk_fpr_ok_p(al_nth(int64_t{1}, ins), "aarch64", nullptr))))) {
       return int64_t{0};
     } else {
       return al_sym("bad");
@@ -2531,9 +2549,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
                           al_equal(al_nth(int64_t{2}, ins), int64_t{29}),
                           [&]() -> AlVal {
                             return al_and(
-                              xa_be_leaf_priv_slot_p(al_nth(int64_t{3}, ins), flo, fhi),
+                              al_is_int(al_nth(int64_t{3}, ins)),
                               [&]() -> AlVal {
-                                return xa_be_leaf_stk_fpr_ok_p(al_nth(int64_t{1}, ins), isa, nullptr);
+                                return al_and(
+                                  (al_nth(int64_t{3}, ins) >= int64_t{-256}),
+                                  [&]() -> AlVal {
+                                    return al_and(
+                                      xa_be_leaf_priv_slot_p(al_nth(int64_t{3}, ins), flo, fhi),
+                                      [&]() -> AlVal {
+                                        return xa_be_leaf_stk_fpr_ok_p(al_nth(int64_t{1}, ins), isa, nullptr);
+                                      }
+                                    );
+                                  }
+                                );
                               }
                             );
                           }

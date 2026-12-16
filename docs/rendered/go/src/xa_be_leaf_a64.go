@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1679,54 +1679,85 @@ func xaBeA64LeafNzBcondP(testIns any, cc any, takenP any, cur any) any {
 // `movz`/`movn` + `movk` chain or an `orr` bitmask with xzr; copy links only), never a zero test. W2: every path must
 // reach a zero or ordered nonzero test whose nonzero edge leads to the division (`cbz`/`cbnz`, `tbz`/`tbnz` bit 63,
 // or reaching `cmp-i`/`cmn-i`/`cmp-r xzr`/`ccmp-i` chain + `bcond`, with straight-line copy alias), never a constant.
-// True when AArch64 instruction ins writes private frame slot `[x29 + off]` (under optional SP-relative frame size
-// `ra-s`) or an unknown x29/sp store.
-func xaBeA64LeafSlotWrittenSP(ins any, off any, raS any) any {
-	op := alHead(ins)
+// Negative x29 offset of a private AArch64 8-byte spill load or store (`op-fp` via x29 in `[-256, 0)`, or `op-sp`
+// via sp in `[0, ra-s)` mapping to `< -256` when `256 < ra-s <= 4080`), else nil.
+func xaBeA64LeafPrivOff(ins any, opFp any, opSp any, raS any) any {
+	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+	if (alEq(op, opFp) &&
+		(xaListLen(ins) == 4) &&
+		alEqual(nth(2, ins), 29) &&
+		numberp(nth(3, ins)) &&
+		(nth(3, ins) < 0) &&
+		(nth(3, ins) >= -256) &&
+		((nth(3, ins) & 7) == 0)) {
+		return nth(3, ins)
+	} else if (alEq(op, opSp) &&
+		(xaListLen(ins) == 4) &&
+		alEqual(nth(2, ins), 31) &&
+		(raS > 256) &&
+		(raS <= 4080) &&
+		numberp(nth(3, ins)) &&
+		(nth(3, ins) >= 0) &&
+		(nth(3, ins) < raS) &&
+		((nth(3, ins) & 7) == 0) &&
+		(alWrap((nth(3, ins) - raS)) < -256)) {
+		return alWrap((nth(3, ins) - raS))
+	} else {
+		return nil
+	}
+}
+
+// True when AArch64 MIR opcode `op` is a known pure register/control/load instruction that never writes memory.
+// local
+func xaBeA64LeafNonStoreOpP(op any) any {
 	return alAnd(
-		xaBeX64LeafInP(
-			op,
-			[]any{
-				alSym("stur-x"),
-				alSym("stur-w"),
-				alSym("stur-h"),
-				alSym("stur-b"),
-				alSym("stur-d"),
-				alSym("stur-s"),
-				alSym("str-x"),
-				alSym("str-w"),
-				alSym("str-h"),
-				alSym("str-b"),
-				alSym("str-d"),
-				alSym("str-s"),
-				alSym("stp-off"),
-			},
-		),
+		symbolp(op),
 		func() any {
 			return func() any {
-				if alTruthy(xaBeX64LeafInP(op, []any{alSym("stur-x"), alSym("stur-d")})) {
-					return (alEqual(nth(2, ins), 29) &&
-						numberp(nth(3, ins)) &&
-						(nth(3, ins) < alWrap((off + 8))) &&
-						(off < alWrap((nth(3, ins) + 8))))
-				} else if (alTruthy(xaBeX64LeafInP(op, []any{alSym("str-x"), alSym("str-d")})) &&
-					alEqual(nth(2, ins), 31) &&
-					(raS > 256)) {
-					return alOr(
-						(!(numberp(nth(3, ins)))),
-						func() any {
-							return func() any {
-								so := alWrap((nth(3, ins) - raS))
-								return ((so < alWrap((off + 8))) && (off < alWrap((so + 8))))
-							}()
-						},
-					)
-				} else {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case alSym("lbl"), alSym("nop"), alSym("ret"), alSym("b"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbnz"), alSym("cbz-far"), alSym("cbnz-far"), alSym("tbz"), alSym("tbnz"), alSym("tbz-far"), alSym("tbnz-far"), alSym("movz"), alSym("movn"), alSym("movk"), alSym("mov-rr"), alSym("neg-r"), alSym("mvn-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("ror-i32"), alSym("ror-i64"), alSym("ubfm"), alSym("sbfm"), alSym("and-bm"), alSym("orr-bm"), alSym("eor-bm"), alSym("and-bm0"), alSym("orr-bm0"), alSym("eor-bm0"), alSym("add-r"), alSym("sub-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("orn-r"), alSym("eor-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("sdiv"), alSym("udiv"), alSym("madd"), alSym("msub"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("adds-r"), alSym("subs-r"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("tst-bm"), alSym("tst-bm0"), alSym("cmp-r"), alSym("cmp-r-asr63"), alSym("tst-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("ccmp-i"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("cset"), alSym("adr-ldr-x"), alSym("adr-lbl-add"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("frintm-d"), alSym("frintp-d"), alSym("frintz-d"), alSym("fmov-dd"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fmov-xd"), alSym("v-movi0"), alSym("fmov-di"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("ldr-x"), alSym("ldr-w"), alSym("ldrsw-x"), alSym("ldr-h"), alSym("ldrsh-x"), alSym("ldr-b"), alSym("ldrsb-x"), alSym("ldur-x"), alSym("ldur-w"), alSym("ldursw-x"), alSym("ldur-h"), alSym("ldursh-x"), alSym("ldur-b"), alSym("ldursb-x"), alSym("ldr-d"), alSym("ldr-s"), alSym("ldur-d"), alSym("ldur-s"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldr-rh"), alSym("ldr-rb"), alSym("ldrsw-rx"), alSym("ldrsh-rx"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldp-off"):
 					return true
+				default:
+					return nil
 				}
 			}()
 		},
 	)
+}
+
+// True when AArch64 instruction `ins` may write private frame slot `[x29 + off]` (under optional SP-relative frame
+// size `ra-s`); strictly fail-closed on any store or unknown opcode not proven disjoint.
+func xaBeA64LeafSlotWrittenSP(ins any, off any, raS any) any {
+	if (!pairp(ins)) {
+		return true
+	} else {
+		op := alHead(ins)
+		if alTruthy(xaBeA64LeafNonStoreOpP(op)) {
+			return nil
+		} else if (alTruthy(xaBeX64LeafInP(op, []any{alSym("stur-x"), alSym("stur-d")})) &&
+			(xaListLen(ins) == 4) &&
+			alEqual(nth(2, ins), 29)) {
+			return ((!(numberp(nth(3, ins)))) ||
+				((nth(3, ins) < alWrap((off + 8))) && (off < alWrap((nth(3, ins) + 8)))))
+		} else if (alTruthy(xaBeX64LeafInP(op, []any{alSym("str-x"), alSym("str-d")})) &&
+			(xaListLen(ins) == 4) &&
+			alEqual(nth(2, ins), 31) &&
+			(raS > 256) &&
+			(raS <= 4080)) {
+			return alOr(
+				(!(numberp(nth(3, ins)))),
+				func() any {
+					return func() any {
+						so := alWrap((nth(3, ins) - raS))
+						return ((so < alWrap((off + 8))) && (off < alWrap((so + 8))))
+					}()
+				},
+			)
+		} else {
+			return true
+		}
+	}
 }
 
 // Backward-compatible 2-argument wrapper for `xa-be-a64-leaf-slot-written-s-p`.
@@ -1734,6 +1765,7 @@ func xaBeA64LeafSlotWrittenP(ins any, off any) any {
 	return xaBeA64LeafSlotWrittenSP(ins, off, 0)
 }
 
+// W1/W2 backward divisor walk on the swept AArch64 MIR stream, following register and private-slot copies.
 func xaBeA64LeafWwalk(code any, preds any, p any, cur any, sarP any, w any, zin any, raS any, seen any, fuel any) any {
 	if ((p < 0) || (fuel <= 0)) {
 		return nil
@@ -1765,12 +1797,7 @@ func xaBeA64LeafWwalk(code any, preds any, p any, cur any, sarP any, w any, zin 
 			}
 		} else if (cur < 0) {
 			if (alTruthy(xaBeA64LeafGprP(nth(1, ins))) &&
-				((alEq(op, alSym("stur-x")) && alEqual(nth(2, ins), 29) && alEqual(nth(3, ins), cur)) ||
-					(alEq(op, alSym("str-x")) &&
-						alEqual(nth(2, ins), 31) &&
-						(raS > 256) &&
-						numberp(nth(3, ins)) &&
-						alEqual(alWrap((nth(3, ins) - raS)), cur)))) {
+				alEqual(xaBeA64LeafPrivOff(ins, alSym("stur-x"), alSym("str-x"), raS), cur)) {
 				return xaBeA64LeafWwalk(
 					code,
 					preds,
@@ -1818,32 +1845,12 @@ func xaBeA64LeafWwalk(code any, preds any, p any, cur any, sarP any, w any, zin 
 				seen,
 				alWrap((fuel - 1)),
 			)
-		} else if (alEq(op, alSym("ldur-x")) &&
-			alEqual(nth(2, ins), 29) &&
-			numberp(nth(3, ins)) &&
-			(nth(3, ins) < 0)) {
+		} else if (!(xaBeA64LeafPrivOff(ins, alSym("ldur-x"), alSym("ldr-x"), raS) == nil)) {
 			return xaBeA64LeafWwalk(
 				code,
 				preds,
 				alWrap((p - 1)),
-				nth(3, ins),
-				sarP,
-				w,
-				zin,
-				raS,
-				seen,
-				alWrap((fuel - 1)),
-			)
-		} else if (alEq(op, alSym("ldr-x")) &&
-			alEqual(nth(2, ins), 31) &&
-			(raS > 256) &&
-			numberp(nth(3, ins)) &&
-			(alWrap((nth(3, ins) - raS)) < 0)) {
-			return xaBeA64LeafWwalk(
-				code,
-				preds,
-				alWrap((p - 1)),
-				alWrap((nth(3, ins) - raS)),
+				xaBeA64LeafPrivOff(ins, alSym("ldur-x"), alSym("ldr-x"), raS),
 				sarP,
 				w,
 				zin,
@@ -2105,25 +2112,97 @@ func xaBeA64LeafZdef(code any, preds any, p any, ins any, op any, r any, zin any
 	}
 }
 
+// True when AArch64 instruction ins may write bound operand location loc (`(gpr . r)` or `(mem . off)`).
+func xaBeA64LeafLocWrittenP(ins any, loc any, raS any) any {
+	if alEq(alHead(loc), alSym("gpr")) {
+		return xaBeA64LeafWritesP(ins, alTail(loc))
+	} else {
+		return xaBeA64LeafSlotWrittenSP(ins, alTail(loc), raS)
+	}
+}
+
+// True when ins copies chain location cur into bound location loc (register move, private spill, or private reload).
+func xaBeA64LeafCopyIntoLocP(ins any, cur any, loc any, raS any) any {
+	return alAnd(
+		pairp(ins),
+		func() any {
+			return func() any {
+				if (alEq(alHead(loc), alSym("gpr")) && alEq(alHead(cur), alSym("gpr"))) {
+					return alEqual(ins, []any{alSym("mov-rr"), alTail(loc), alTail(cur)})
+				} else if (alEq(alHead(loc), alSym("mem")) && alEq(alHead(cur), alSym("gpr"))) {
+					return (alEqual(nth(1, ins), alTail(cur)) &&
+						alEqual(xaBeA64LeafPrivOff(ins, alSym("stur-x"), alSym("str-x"), raS), alTail(loc)))
+				} else if (alEq(alHead(loc), alSym("gpr")) && alEq(alHead(cur), alSym("mem"))) {
+					return (alEqual(nth(1, ins), alTail(loc)) &&
+						alEqual(xaBeA64LeafPrivOff(ins, alSym("ldur-x"), alSym("ldr-x"), raS), alTail(cur)))
+				} else {
+					return nil
+				}
+			}()
+		},
+	)
+}
+
+// Chain location just before AArch64 ins for cur (`(gpr . r)` or `(mem . off)`): cur if untouched, the copy/spill/reload
+// source, `'done` for an exact `(imm . u)` materialization, else `'fail`.
+func xaBeA64LeafChainSrc(code any, p any, ins any, cur any, loc any, raS any) any {
+	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+	if alEq(alHead(cur), alSym("gpr")) {
+		r := alTail(cur)
+		if (!(alTruthy(xaBeA64LeafWritesP(ins, r)))) {
+			return cur
+		} else if (!(alEqual(nth(1, ins), r))) {
+			return alSym("fail")
+		} else if (alEq(op, alSym("mov-rr")) && alTruthy(xaBeA64LeafGprP(nth(2, ins)))) {
+			return alCons(alSym("gpr"), nth(2, ins))
+		} else if (!(xaBeA64LeafPrivOff(ins, alSym("ldur-x"), alSym("ldr-x"), raS) == nil)) {
+			return alCons(alSym("mem"), xaBeA64LeafPrivOff(ins, alSym("ldur-x"), alSym("ldr-x"), raS))
+		} else if (alEq(alHead(loc), alSym("imm")) &&
+			alTruthy(xaBeX64LeafInP(
+				op,
+				[]any{alSym("movz"), alSym("movn"), alSym("movk"), alSym("orr-bm"), alSym("orr-bm0")},
+			))) {
+			v := xaBeA64LeafImmWord(code, p, r, nil)
+			if (numberp(v) && (v == alTail(loc))) {
+				return alSym("done")
+			} else {
+				return alSym("fail")
+			}
+		} else {
+			return alSym("fail")
+		}
+	} else if (alTruthy(xaBeA64LeafGprP(nth(1, ins))) &&
+		alEqual(xaBeA64LeafPrivOff(ins, alSym("stur-x"), alSym("str-x"), raS), alTail(cur))) {
+		return alCons(alSym("gpr"), nth(1, ins))
+	} else if alTruthy(xaBeA64LeafSlotWrittenSP(ins, alTail(cur), raS)) {
+		return alSym("fail")
+	} else {
+		return cur
+	}
+}
+
 // Operand binding (Section 3.4 (a); Sol R2-H1): true when register r holds, just after index p on EVERY path, the value
-// of the AIR operand location loc recorded in the division's identity tag: `(imm . u)` a materialization of the exact
-// word u reached through `mov-rr` copies; `(gpr . g)` a `mov-rr` copy chain that reads g, or copies its value into g, at a
-// point after which g is never rewritten on the way to the division. Any other write of the chain, a revisited label, or
-// the entry fails.
-func xaBeA64LeafBindP(code any, preds any, p any, r any, loc any) any {
+// of the AIR operand location loc recorded in the division's identity tag (`(imm . u)`, `(gpr . g)`, or private
+// `(mem . off)` reached through `mov-rr`, `ldur-x`/`stur-x`, and SP-relative `ldr-x`/`str-x` under frame size `ra-s`).
+func xaBeA64LeafBindSP(code any, preds any, p any, r any, loc any, raS any) any {
 	return alAnd(
 		pairp(loc),
 		func() any {
 			return alAnd(
-				xaBeX64LeafInP(alHead(loc), []any{alSym("imm"), alSym("gpr")}),
+				xaBeX64LeafInP(alHead(loc), []any{alSym("imm"), alSym("gpr"), alSym("mem")}),
 				func() any {
 					return alAnd(
 						numberp(alTail(loc)),
 						func() any {
 							return alAnd(
-								xaBeA64LeafGprP(r),
+								((!(alEq(alHead(loc), alSym("mem")))) || (alTail(loc) < 0)),
 								func() any {
-									return xaBeA64LeafBwalk(code, preds, p, r, loc, nil, map[any]any{}, 512)
+									return alAnd(
+										xaBeA64LeafGprP(r),
+										func() any {
+											return xaBeA64LeafBwalk(code, preds, p, alCons(alSym("gpr"), r), loc, raS, nil, map[any]any{}, 512)
+										},
+									)
 								},
 							)
 						},
@@ -2134,8 +2213,14 @@ func xaBeA64LeafBindP(code any, preds any, p any, r any, loc any) any {
 	)
 }
 
-func xaBeA64LeafBwalk(code any, preds any, p any, cur any, loc any, dirty any, seen any, fuel any) any {
-	if (alEq(alHead(loc), alSym("gpr")) && alEqual(cur, alTail(loc)) && (!alTruthy(dirty))) {
+// Backward-compatible 5-argument wrapper for `xa-be-a64-leaf-bind-s-p`.
+func xaBeA64LeafBindP(code any, preds any, p any, r any, loc any) any {
+	return xaBeA64LeafBindSP(code, preds, p, r, loc, 0)
+}
+
+// Backward CFG walk verifying that chain location cur holds bound location loc without intervening clobber.
+func xaBeA64LeafBwalk(code any, preds any, p any, cur any, loc any, raS any, dirty any, seen any, fuel any) any {
+	if (alEqual(cur, loc) && (!alTruthy(dirty))) {
 		return true
 	} else if ((p < 0) || (fuel <= 0)) {
 		return nil
@@ -2155,73 +2240,61 @@ func xaBeA64LeafBwalk(code any, preds any, p any, cur any, loc any, dirty any, s
 					fp,
 					cur,
 					loc,
+					raS,
 					dirty,
 					alPut(seen, l, true),
 					alWrap((fuel - 1)),
 				)
 			}
-		} else if ((!alTruthy(dirty)) &&
-			alEq(alHead(loc), alSym("gpr")) &&
-			alEqual(ins, []any{alSym("mov-rr"), alTail(loc), cur})) {
-			return true
-		} else if (!(alTruthy(xaBeA64LeafWritesP(ins, cur)))) {
-			return xaBeA64LeafBwalk(
-				code,
-				preds,
-				alWrap((p - 1)),
-				cur,
-				loc,
-				alOr(
-					dirty,
-					func() any {
-						return alAnd(
-							alEq(alHead(loc), alSym("gpr")),
-							func() any {
-								return xaBeA64LeafWritesP(ins, alTail(loc))
-							},
-						)
-					},
-				),
-				seen,
-				alWrap((fuel - 1)),
-			)
-		} else if (alEq(op, alSym("mov-rr")) && alTruthy(xaBeA64LeafGprP(nth(2, ins)))) {
-			return xaBeA64LeafBwalk(
-				code,
-				preds,
-				alWrap((p - 1)),
-				nth(2, ins),
-				loc,
-				dirty,
-				seen,
-				alWrap((fuel - 1)),
-			)
-		} else if (alEq(alHead(loc), alSym("imm")) &&
-			alTruthy(xaBeX64LeafInP(
-				op,
-				[]any{alSym("movz"), alSym("movn"), alSym("movk"), alSym("orr-bm"), alSym("orr-bm0")},
-			))) {
-			v := xaBeA64LeafImmWord(code, p, cur, nil)
-			return (numberp(v) && (v == alTail(loc)))
 		} else {
-			return nil
+			c1 := xaBeA64LeafChainSrc(code, p, ins, cur, loc, raS)
+			if ((!alTruthy(dirty)) && alTruthy(xaBeA64LeafCopyIntoLocP(ins, cur, loc, raS))) {
+				return true
+			} else if alEq(c1, alSym("done")) {
+				return true
+			} else if alEq(c1, alSym("fail")) {
+				return nil
+			} else {
+				return xaBeA64LeafBwalk(
+					code,
+					preds,
+					alWrap((p - 1)),
+					c1,
+					loc,
+					raS,
+					alOr(
+						dirty,
+						func() any {
+							return alAnd(
+								(!(alEq(alHead(loc), alSym("imm")))),
+								func() any {
+									return xaBeA64LeafLocWrittenP(ins, loc, raS)
+								},
+							)
+						},
+					),
+					seen,
+					alWrap((fuel - 1)),
+				)
+			}
 		}
 	}
 }
 
-func xaBeA64LeafBpreds(code any, preds any, js any, fp any, cur any, loc any, dirty any, seen any, fuel any) any {
+// Continue operand-binding walk across all branch predecessors and fallthrough predecessor of a label.
+func xaBeA64LeafBpreds(code any, preds any, js any, fp any, cur any, loc any, raS any, dirty any, seen any, fuel any) any {
 	if (js == nil) {
 		return alOr(
 			(fp < 0),
 			func() any {
-				return xaBeA64LeafBwalk(code, preds, fp, cur, loc, dirty, seen, fuel)
+				return xaBeA64LeafBwalk(code, preds, fp, cur, loc, raS, dirty, seen, fuel)
 			},
 		)
 	} else {
 		return alAnd(
-			xaBeA64LeafBwalk(code, preds, alHead(js), cur, loc, dirty, seen, fuel),
+			xaBeA64LeafBwalk(code, preds, alHead(js), cur, loc, raS, dirty, seen, fuel),
 			func() any {
-				return xaBeA64LeafBpreds(code, preds, alTail(js), fp, cur, loc, dirty, seen, fuel)
+				return xaBeA64LeafBpreds(code, preds, alTail(js), fp, cur, loc, raS, dirty, seen, fuel)
 			},
 		)
 	}
@@ -2270,10 +2343,10 @@ func xaBeA64LeafDivScan(code any, preds any, i any, wits any, zin any, raS any, 
 								xaBeA64LeafGprP(nth(3, ins)),
 								func() any {
 									return alAnd(
-										xaBeA64LeafBindP(code, preds, alWrap((i - 1)), nth(2, ins), nth(2, tag)),
+										xaBeA64LeafBindSP(code, preds, alWrap((i - 1)), nth(2, ins), nth(2, tag), raS),
 										func() any {
 											return alAnd(
-												xaBeA64LeafBindP(code, preds, alWrap((i - 1)), nth(3, ins), nth(3, tag)),
+												xaBeA64LeafBindSP(code, preds, alWrap((i - 1)), nth(3, ins), nth(3, tag), raS),
 												func() any {
 													return alAnd(
 														xaBeA64LeafWwalk(
@@ -3290,7 +3363,7 @@ func xaBeA64LeafUAssemble(cSym any, ps any, r any, tags any, stkCls any) any {
 			)
 		} else {
 			return alOr(
-				(!(alTruthy(rawP) && (n > 256))),
+				(!(alTruthy(rawP) && ((n > 256) || (raS > 256)))),
 				func() any {
 					return xaBeLeafPrefixOkEx3P(
 						xaAirListToVec(body1),

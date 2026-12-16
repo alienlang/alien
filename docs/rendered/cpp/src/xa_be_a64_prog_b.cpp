@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 142 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 144 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -502,6 +502,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_a64_build_elf_from_cmod(auto cmod, auto prof);
 [[nodiscard]] AlVal xa_be_a64_cmod_with_tgt(auto cmod);
 [[nodiscard]] AlVal xa_be_a64_build_elf_from_cmod_tgt(auto cmod0, auto prof);
+[[nodiscard]] AlVal xa_be_a64_leaf_branch_pos(auto op);
 [[nodiscard]] AlVal xa_be_a64_leaf_check_i64(auto ps, auto i, auto slow, auto acc);
 
 /// Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
@@ -6187,20 +6188,93 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Skip a short label-free, branch-free cold trap-edge stub ending in `(b|b-far L_trap)` (`L_trap != tgt`)
+/// immediately followed by `(lbl tgt)`, returning the tail after `(lbl tgt)` or `nil`.
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_skip_cold_edge(auto xs, auto tgt, auto left) {
+  if (al_is_null(xs) || (left < int64_t{0})) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_if(al_is_pair(ins), [&]() { return al_head(ins); }, [&]() { return nullptr; });
+    if (al_eq(op, al_sym("lbl"))) {
+      return nullptr;
+    } else if ((al_eq(op, al_sym("b")) || al_eq(op, al_sym("b-far"))) &&
+      (!(al_equal(al_nth(int64_t{1}, ins), tgt))) &&
+      al_is_pair(al_tail(xs)) &&
+      al_equal(al_head(al_tail(xs)), al_list(al_sym("lbl"), tgt))) {
+      return al_tail(al_tail(xs));
+    } else if ((!al_is_null(xa_be_a64_leaf_branch_pos(op))) ||
+      al_eq(op, al_sym("b-far")) ||
+      al_eq(op, al_sym("ret")) ||
+      al_eq(op, al_sym("bl")) ||
+      al_eq(op, al_sym("blr")) ||
+      al_eq(op, al_sym("br")) ||
+      al_eq(op, al_sym("brk"))) {
+      return nullptr;
+    } else {
+      return xa_be_a64_leaf_skip_cold_edge(al_tail(xs), tgt, al_fx_sub(left, int64_t{1}));
+    }
+  }
+}
+
+/// True when any instruction in `xs` references label `tgt` as a branch, address, or jump-table target.
+// local
+[[nodiscard]] AlVal xa_be_a64_leaf_lbl_targeted_p(auto xs, auto tgt) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto idx = [&]() -> AlVal {
+      const auto xar_case_k = al_if(al_is_pair(ins), [&]() { return al_head(ins); }, [&]() { return nullptr; });
+      if (al_equal(xar_case_k, al_sym("b")) || al_equal(xar_case_k, al_sym("b-far")) || al_equal(xar_case_k, al_sym("u64-lbl")) || al_equal(xar_case_k, al_sym("addr"))) {
+        return int64_t{1};
+      } else if (al_equal(xar_case_k, al_sym("bcond")) || al_equal(xar_case_k, al_sym("bcond-far")) || al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbz-far")) || al_equal(xar_case_k, al_sym("cbnz")) || al_equal(xar_case_k, al_sym("cbnz-far")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("adr-ldr-x"))) {
+        return int64_t{2};
+      } else if (al_equal(xar_case_k, al_sym("tbz")) || al_equal(xar_case_k, al_sym("tbz-far")) || al_equal(xar_case_k, al_sym("tbnz")) || al_equal(xar_case_k, al_sym("tbnz-far")) || al_equal(xar_case_k, al_sym("adr-str-x"))) {
+        return int64_t{3};
+      } else {
+        return nullptr;
+      }
+    }();
+    if ((!al_is_null(idx)) && al_equal(al_nth(idx, ins), tgt)) {
+      return true;
+    } else {
+      return xa_be_a64_leaf_lbl_targeted_p(al_tail(xs), tgt);
+    }
+  }
+}
+
 /// Remove only entry tag-check branches on proven fixnum arguments/copies.
 /// Do not carry facts beyond the straight-line prefix. The MIR walk below
 /// starts with *no* valid NZCV or scratch values, including any from a removed guard.
 [[nodiscard]] AlVal xa_be_a64_leaf_strip_head(auto xs, auto fixr, auto acc) {
-  const auto ins = al_head(xs);
-  const auto op = al_head(ins);
-  const auto r = al_nth(int64_t{1}, ins);
-  const auto next = al_nth(int64_t{1}, xs);
+  const auto ins = al_if(al_is_pair(xs), [&]() { return al_head(xs); }, [&]() { return nullptr; });
+  const auto op = al_if(al_is_pair(ins), [&]() { return al_head(ins); }, [&]() { return nullptr; });
+  const auto r = al_if((al_is_pair(ins) && al_is_pair(al_tail(ins))), [&]() { return al_nth(int64_t{1}, ins); }, [&]() { return nullptr; });
+  const auto next = al_if((al_is_pair(xs) && al_is_pair(al_tail(xs))), [&]() { return al_nth(int64_t{1}, xs); }, [&]() { return nullptr; });
   if (al_eq(op, al_sym("tst-bm")) &&
     al_equal(ins, al_list(al_sym("tst-bm"), r, int64_t{0}, int64_t{2})) &&
     al_truthy(xa_be_a64_in_list_p(r, fixr)) &&
-    al_eq(al_head(next), al_sym("bcond")) &&
+    al_is_pair(next) &&
+    (al_eq(al_head(next), al_sym("bcond")) || al_eq(al_head(next), al_sym("bcond-far"))) &&
     al_equal(al_nth(int64_t{1}, next), "ne")) {
     return xa_be_a64_leaf_strip_head(al_tail(al_tail(xs)), fixr, acc);
+  } else if (al_eq(op, al_sym("tst-bm")) &&
+    al_equal(ins, al_list(al_sym("tst-bm"), r, int64_t{0}, int64_t{2})) &&
+    al_truthy(xa_be_a64_in_list_p(r, fixr)) &&
+    al_is_pair(next) &&
+    (al_eq(al_head(next), al_sym("bcond")) || al_eq(al_head(next), al_sym("bcond-far"))) &&
+    al_equal(al_nth(int64_t{1}, next), "eq")) {
+    const auto tgt = al_nth(int64_t{2}, next);
+    const auto tail = xa_be_a64_leaf_skip_cold_edge(al_tail(al_tail(xs)), tgt, int64_t{8});
+    if (al_is_null(tail)) {
+      return xa_rev_prepend(acc, xs);
+    } else if (al_truthy(xa_be_a64_leaf_lbl_targeted_p(tail, tgt))) {
+      return xa_rev_prepend(acc, al_cons(al_list(al_sym("lbl"), tgt), tail));
+    } else {
+      return xa_be_a64_leaf_strip_head(tail, fixr, acc);
+    }
   } else if (al_eq(op, al_sym("mov-rr"))) {
     const auto new_ = xa_be_x64_leaf_drop_reg(r, fixr, nullptr);
     return xa_be_a64_leaf_strip_head(

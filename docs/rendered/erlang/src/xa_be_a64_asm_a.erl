@@ -445,7 +445,7 @@ xa_be_a64_peep_strip_unref_lbls_loop(Xs, RefM, Acc) ->
 
 %% Check whether `xs` contains any unreferenced local `(lbl L)` entry.
 xa_be_a64_peep_has_unref_lbl_p(Xs, RefM) ->
-    case (Xs =:= nil orelse Xs =:= []) of
+    case ((Xs =:= nil orelse Xs =:= []) orelse (RefM =:= nil orelse RefM =:= [])) of
         true -> nil;
         false -> case ((al_car(al_car(Xs)) =:= lbl) andalso
             al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_car(Xs)))) andalso
@@ -464,7 +464,7 @@ xa_be_a64_peep_strip_unref_lbls(Xs, RefM) ->
 
 %% Skip consecutive unreferenced local `(lbl ...)` entries at the front of `xs`.
 xa_be_a64_peep_skip_unref_lbls(Xs, RefM) ->
-    case (Xs =:= nil orelse Xs =:= []) of
+    case ((Xs =:= nil orelse Xs =:= []) orelse (RefM =:= nil orelse RefM =:= [])) of
         true -> Xs;
         false -> case ((al_car(al_car(Xs)) =:= lbl) andalso
             al_truthy(xa_be_x64_peep_local_lbl_p(al_nth(1, al_car(Xs)))) andalso
@@ -3414,6 +3414,7 @@ xa_be_a64_peep_fold_mov_cmp_br(D, S, R1, Ret1M) ->
             case (((Op1 =:= 'cmp-i') orelse (Op1 =:= 'tst-bm') orelse (Op1 =:= 'tst-bm0')) andalso
                 (al_nth(1, Ins1) =:= D) andalso
                 (al_car(Ins2) =:= bcond) andalso
+                (not (Ret1M =:= nil orelse Ret1M =:= [])) andalso
                 maps:is_key(al_nth(2, Ins2), Ret1M)) of
                 true ->
                     F3 = xa_be_a64_peep_fold_mov_op(D, S, Ins3),
@@ -3991,10 +3992,10 @@ xa_be_a64_peep_td_s_no_x1617_ue_p(Xs, Defd) ->
 %% Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 %% `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 xa_be_a64_peep_fold_tail_diamond(Br, R1, Tgt, RefM, BackM) ->
-    case ((RefM =:= nil orelse RefM =:= []) orelse
-        (not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse
+    case ((not al_truthy(xa_be_x64_peep_local_lbl_p(Tgt))) orelse
+        ((not (BackM =:= nil orelse BackM =:= [])) andalso maps:is_key(Tgt, BackM)) orelse
+        (RefM =:= nil orelse RefM =:= []) orelse
         (not (maps:get(Tgt, RefM, nil) =:= 1)) orelse
-        maps:is_key(Tgt, BackM) orelse
         al_null(xa_be_a64_peep_invert_br(Br, Tgt))) of
         true -> nil;
         false ->
