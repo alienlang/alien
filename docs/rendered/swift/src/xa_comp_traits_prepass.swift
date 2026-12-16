@@ -943,7 +943,7 @@ func xaScanExternC(_ f: Any?, _ rem: Any?, _ mod: Any?) -> Any? {
 
 /// Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
 func xaScanExportC(_ f: Any?, _ rem: Any?, _ mod: Any?) -> Any? {
-    let decl = xaFfiParseExport(f)
+    let decl = xaFfiParseExportOpts(f, xaCmodStrictCAbiP(mod))
     let afn = xaFfiExpAlienFn(decl)
     let ffi0 = xaCmodFfi(mod)
     let exts0 = (pairp(ffi0) ? ffi0.0 : nil)
@@ -2098,7 +2098,7 @@ func xaOpRequiredCap(_ hname0: Any?) -> Any? {
             case 102:
                 let c = xaKvCode(
                     nm,
-                    " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f "
+                    " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-u16:f ffi-write-u16:f ffi-read-u64:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f "
                 )
                 if c > 0 {
                     return xaCapDecode(c)

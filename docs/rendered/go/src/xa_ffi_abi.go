@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 199 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 201 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -641,6 +641,20 @@ func xaFfiOnErrorInRangeP(rty any, v any) any {
 	}
 }
 
+// Return the fail-closed default `:on-error` sentinel under `--strict-c-abi` when `:on-error` is omitted:
+// `-1` for signed integers (`i32`/`i64`), `UINT32_MAX`/`UINT64_MAX` for unsigned (`u32`/`u64`), `0` (NULL/0.0/false) otherwise.
+func xaFfiStrictDefaultOnError(rty any) any {
+	if (alEqual(rty, "i32") || alEqual(rty, "i64")) {
+		return -1
+	} else if alEqual(rty, "u32") {
+		return 4294967295
+	} else if alEqual(rty, "u64") {
+		return alBigInt("18446744073709551615")
+	} else {
+		return 0
+	}
+}
+
 // Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
 func xaFfiParseExportOnError(form any, ctx any, rty any) any {
 	kw := nth(6, form)
@@ -659,7 +673,8 @@ func xaFfiParseExportOnError(form any, ctx any, rty any) any {
 }
 
 // Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
-func xaFfiParseExport(form any) any {
+// When `strict-p` is non-nil (`--strict-c-abi`) and `:on-error` is omitted, uses the fail-closed default sentinel.
+func xaFfiParseExportOpts(form any, strictP any) any {
 	flen := func() any { if pairp(form) { return xaFfiListLen(form) }; return -1 }()
 	if (!((flen == 6) || (flen == 8))) {
 		panic("FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])")
@@ -691,11 +706,16 @@ func xaFfiParseExport(form any) any {
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
-				onErr := func() any { if (flen == 8) { return xaFfiParseExportOnError(form, ctx, rty) }; return 0 }()
+				onErr := func() any { if (flen == 8) { return xaFfiParseExportOnError(form, ctx, rty) }; return func() any { if alTruthy(strictP) { return xaFfiStrictDefaultOnError(rty) }; return 0 }() }()
 				return xaFfiMkExportErr(cSym, alStr(afnSym), params, rty, onErr)
 			}
 		}
 	}
+}
+
+// Parse a top-level `(export-c ...)` form with default (non-strict) `:on-error 0` behavior.
+func xaFfiParseExport(form any) any {
+	return xaFfiParseExportOpts(form, nil)
 }
 
 // Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.

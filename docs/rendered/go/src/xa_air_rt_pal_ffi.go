@@ -2857,6 +2857,164 @@ func xaAirRtPalFfiWideScalars() any {
 		},
 		[]any{
 			alSym("r"),
+			"rt_ffi_read_u16",
+			2,
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("w"),
+						alSym("i16"),
+						[]any{
+							alSym("load"),
+							alSym("i16"),
+							[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+							0,
+						},
+					},
+				},
+				[]any{
+					alSym("ret"),
+					[]any{alSym("i64->val"), []any{alSym("shl"), []any{alSym("zext"), alSym("i64"), alSym("w")}, 3}},
+				},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("w"),
+						alSym("i16"),
+						[]any{alSym("load"), alSym("i16"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
+					},
+				},
+				[]any{
+					alSym("ret"),
+					[]any{alSym("i64->val"), []any{alSym("shl"), []any{alSym("zext"), alSym("i64"), alSym("w")}, 3}},
+				},
+			},
+		},
+		[]any{
+			alSym("w"),
+			"rt_ffi_write_u16",
+			2,
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("offv")}},
+					[]any{alSym("wv"), alSym("i64"), []any{alSym("val->i64"), alSym("v")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("and"),
+								[]any{alSym("or"), []any{alSym("or"), alSym("wp"), alSym("wo")}, alSym("wv")},
+								7,
+							},
+							0,
+						},
+						[]any{alSym(">"), alSym("wp"), 0},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("sum"), alSym("i64"), []any{alSym("+"), alSym("wp"), alSym("wo")}},
+							[]any{alSym("iv"), alSym("i64"), []any{alSym("sar"), alSym("wv"), 3}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("sum"), 0},
+								[]any{
+									alSym("if"),
+									[]any{alSym(">="), alSym("wo"), 0},
+									[]any{alSym(">="), alSym("sum"), alSym("wp")},
+									[]any{alSym("<="), alSym("sum"), alSym("wp")},
+								},
+								[]any{alSym("u<="), alSym("iv"), 65535},
+							},
+							[]any{
+								alSym("progn"),
+								[]any{
+									alSym("store"),
+									alSym("i16"),
+									[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+									0,
+									[]any{alSym("trunc"), alSym("i16"), alSym("iv")},
+								},
+								[]any{alSym("ret"), []any{nil}},
+							},
+						},
+					},
+				},
+			},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+					[]any{alSym("off"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("offv")}},
+					[]any{
+						alSym("addr"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("off")},
+					},
+					[]any{alSym("x"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("v")}},
+				},
+				[]any{alSym("if"), []any{alSym("=="), alSym("addr"), 0}, alSym("__nul__")},
+				[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("addr"), 2},
+				[]any{
+					alSym("if"),
+					[]any{alSym("or"), []any{alSym("<"), alSym("x"), 0}, []any{alSym(">"), alSym("x"), 65535}},
+					alSym("__ovf__"),
+				},
+				[]any{
+					alSym("store"),
+					alSym("i16"),
+					[]any{alSym("i64->ptr"), alSym("addr")},
+					0,
+					[]any{alSym("trunc"), alSym("i16"), alSym("x")},
+				},
+				[]any{alSym("ret"), []any{nil}},
+			},
+		},
+		[]any{
+			alSym("r"),
+			"rt_ffi_read_u64",
+			8,
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("x"),
+						alSym("i64"),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sar"), alSym("sum"), 3}},
+							0,
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("u<"), alSym("x"), 1152921504606846976},
+					[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("shl"), alSym("x"), 3}}},
+				},
+				[]any{alSym("tailcall"), "rt_u64_to_val", alSym("x")},
+			},
+			[]any{
+				alSym("tailcall"),
+				"rt_ffi_u64_to_val",
+				[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
+			},
+		},
+		[]any{
+			alSym("r"),
 			"rt_ffi_read_i32",
 			4,
 			[]any{

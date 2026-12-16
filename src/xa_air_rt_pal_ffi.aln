@@ -720,6 +720,27 @@
         (let* ((x i64 (load i64 (i64->ptr addr) 0)) (s i64 (shl x 3)))
           (if (!= (sar s 3) x) __OVF__)
           (ret (i64->val s))))
+      (r "rt_ffi_read_u16" 2
+        (let ((w i16 (load i16 (i64->ptr (sar sum 3)) 0))) (ret (i64->val (shl (zext i64 w) 3))))
+        (let ((w i16 (load i16 (i64->ptr addr) 0))) (ret (i64->val (shl (zext i64 w) 3)))))
+      (w "rt_ffi_write_u16" 2
+        (let ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)) (wv i64 (val->i64 v)))
+          (if (and (== (and (or (or wp wo) wv) 7) 0) (> wp 0))
+            (let ((sum i64 (+ wp wo)) (iv i64 (sar wv 3)))
+              (if (and (> sum 0) (if (>= wo 0) (>= sum wp) (<= sum wp)) (u<= iv 65535))
+                (progn (store i16 (i64->ptr (sar sum 3)) 0 (trunc i16 iv)) (ret (nil)))))))
+        (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (off i64 (call "rt_ffi_val_to_i64" offv))
+               (addr i64 (call "rt_ffi_ptr_add_raw" p off)) (x i64 (call "rt_ffi_val_to_i64" v)))
+          (if (== addr 0) __NUL__)
+          (call "rt_ffi_ptr_add_raw" addr 2)
+          (if (or (< x 0) (> x 65535)) __OVF__)
+          (store i16 (i64->ptr addr) 0 (trunc i16 x))
+          (ret (nil))))
+      (r "rt_ffi_read_u64" 8
+        (let ((x i64 (load i64 (i64->ptr (sar sum 3)) 0)))
+          (if (u< x 1152921504606846976) (ret (i64->val (shl x 3))))
+          (tailcall "rt_u64_to_val" x))
+        (tailcall "rt_ffi_u64_to_val" (load i64 (i64->ptr addr) 0)))
       (r "rt_ffi_read_i32" 4
         (let ((w i32 (load i32 (i64->ptr (sar sum 3)) 0))) (ret (i64->val (shl (sext i64 w) 3))))
         (let ((w i32 (load i32 (i64->ptr addr) 0))) (ret (i64->val (shl (sext i64 w) 3)))))

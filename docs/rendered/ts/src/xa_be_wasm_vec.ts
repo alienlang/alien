@@ -1306,6 +1306,7 @@ function xaBeWasmCapsRtName(nm: unknown, m: unknown): unknown {
       al_equal(nm, "rt_ffi_i64_to_val") ||
       al_equal(nm, "rt_ffi_u64_to_val") ||
       al_equal(nm, "rt_ffi_read_i64") ||
+      al_equal(nm, "rt_ffi_read_u64") ||
       al_equal(nm, "rt_ffi_read_u64_be") ||
       al_truthy(xaBeWasmStrHasP(nm, "i64_vec")))) {
       return mapPut(m13, "has-big", true);

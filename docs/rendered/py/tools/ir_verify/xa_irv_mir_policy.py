@@ -883,14 +883,20 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                                                                     (
                                                                         al_equal(lbl, "rt_ffi_read_str") or
                                                                         (
-                                                                            al_equal(lbl, "rt_ffi_read_u32") or
+                                                                            al_equal(lbl, "rt_ffi_read_u16") or
                                                                             (
-                                                                                al_equal(lbl, "rt_ffi_read_u32_be") or
+                                                                                al_equal(lbl, "rt_ffi_read_u32") or
                                                                                 (
-                                                                                    al_equal(lbl, "rt_ffi_read_u64_be") or
+                                                                                    al_equal(lbl, "rt_ffi_read_u32_be") or
                                                                                     (
-                                                                                        al_equal(lbl, "rt_ffi_read_u8") or
-                                                                                        (al_equal(lbl, "rt_ffi_read_zigzag_array") or al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                                                                        al_equal(lbl, "rt_ffi_read_u64") or
+                                                                                        (
+                                                                                            al_equal(lbl, "rt_ffi_read_u64_be") or
+                                                                                            (
+                                                                                                al_equal(lbl, "rt_ffi_read_u8") or
+                                                                                                (al_equal(lbl, "rt_ffi_read_zigzag_array") or al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                                                                            )
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -974,14 +980,17 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                                                 (
                                                     al_equal(lbl, "rt_ffi_write_leb128") or
                                                     (
-                                                        al_equal(lbl, "rt_ffi_write_u32_be") or
+                                                        al_equal(lbl, "rt_ffi_write_u16") or
                                                         (
-                                                            al_equal(lbl, "rt_ffi_write_u64_be") or
+                                                            al_equal(lbl, "rt_ffi_write_u32_be") or
                                                             (
-                                                                al_equal(lbl, "rt_ffi_write_u8") or
+                                                                al_equal(lbl, "rt_ffi_write_u64_be") or
                                                                 (
-                                                                    al_equal(lbl, "rt_ffi_write_zigzag") or
-                                                                    (al_equal(lbl, "rt_ffi_write_zigzag_array") or al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                                                    al_equal(lbl, "rt_ffi_write_u8") or
+                                                                    (
+                                                                        al_equal(lbl, "rt_ffi_write_zigzag") or
+                                                                        (al_equal(lbl, "rt_ffi_write_zigzag_array") or al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -2086,8 +2095,10 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
                 al_equal(nm, "rt_ffi_read_i64_fx") or
                 al_equal(nm, "rt_ffi_read_i64_vec") or
                 al_equal(nm, "rt_ffi_read_str") or
+                al_equal(nm, "rt_ffi_read_u16") or
                 al_equal(nm, "rt_ffi_read_u32") or
                 al_equal(nm, "rt_ffi_read_u32_be") or
+                al_equal(nm, "rt_ffi_read_u64") or
                 al_equal(nm, "rt_ffi_read_u64_be") or
                 al_equal(nm, "rt_ffi_read_u8")):
                 return 2
@@ -2142,6 +2153,7 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
                 al_equal(nm, "rt_ffi_write_i32_vec") or
                 al_equal(nm, "rt_ffi_write_i64") or
                 al_equal(nm, "rt_ffi_write_i64_vec") or
+                al_equal(nm, "rt_ffi_write_u16") or
                 al_equal(nm, "rt_ffi_write_u32_be") or
                 al_equal(nm, "rt_ffi_write_u64_be") or
                 al_equal(nm, "rt_ffi_write_u8")):

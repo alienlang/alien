@@ -4671,6 +4671,8 @@ fun xaAirFfiNogcP(nm: Any?): Any? {
         nm == "rt_ffi_read_i32" ||
         nm == "rt_ffi_read_u32" ||
         nm == "rt_ffi_write_i32" ||
+        nm == "rt_ffi_read_u16" ||
+        nm == "rt_ffi_write_u16" ||
         nm == "rt_ffi_write_i64" ||
         nm == "rt_ffi_write_f64" ||
         nm == "rt_ffi_write_f32" ||

@@ -1515,6 +1515,7 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_ffi_i64_to_val") orelse
                 (Nm =:= "rt_ffi_u64_to_val") orelse
                 (Nm =:= "rt_ffi_read_i64") orelse
+                (Nm =:= "rt_ffi_read_u64") orelse
                 (Nm =:= "rt_ffi_read_u64_be") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "i64_vec"))) of
                 true -> al_put(M13, "has-big", true);
