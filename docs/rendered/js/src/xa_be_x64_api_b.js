@@ -1815,11 +1815,16 @@ function xaBeX64R1wBlkGuard(blk, blocks, blkidx, pm0, ucm, vmap, locMap) {
 
 /** Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector. */
 // local
-function xaBeX64R1wAllGuards(blocks, b, nb, blkidx, pm0, ucm, vmap, locMap, acc) {
+function xaBeX64R1wAllGuards(blocks, b, nb, blkidx, pm0, ucm, vmap, locMap, acc, hasG) {
   if ((b >= nb)) {
-    return xaAirListToVec(reverse(acc));
+    if (al_truthy(hasG)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
   } else {
-    return xaBeX64R1wAllGuards(blocks, al_wrap((b + 1n)), nb, blkidx, pm0, ucm, vmap, locMap, cons(xaBeX64R1wBlkGuard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, locMap), acc));
+    const g = xaBeX64R1wBlkGuard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, locMap);
+    return xaBeX64R1wAllGuards(blocks, al_wrap((b + 1n)), nb, blkidx, pm0, ucm, vmap, locMap, cons(g, acc), (al_truthy(hasG) ? hasG : al_bool((!(g === null)))));
   }
 }
 
@@ -1838,13 +1843,17 @@ function xaBeX64R1wMapInter(ks, m1, m2, acc) {
 /** Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`. */
 // local
 function xaBeX64R1wEdgeGuards(src, dst, gIn, guards) {
-  const gb0 = (gIn.get(src) ?? null);
-  const gb = ((gb0 === null) ? new Map() : gb0);
-  const gd = al_vec_ref(guards, src);
-  if (((!(gd === null)) && (dst === head(gd)))) {
-    return xaObjX64StrSet(tail(gd), gb);
+  if ((guards === null)) {
+    return new Map();
   } else {
-    return gb;
+    const gb0 = (gIn.get(src) ?? null);
+    const gb = ((gb0 === null) ? new Map() : gb0);
+    const gd = al_vec_ref(guards, src);
+    if (((!(gd === null)) && (dst === head(gd)))) {
+      return xaObjX64StrSet(tail(gd), gb);
+    } else {
+      return gb;
+    }
   }
 }
 
@@ -1925,7 +1934,11 @@ function xaBeX64R1wGfSeedHandlers(blocks, b, nb, m) {
 /** Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow. */
 // local
 function xaBeX64R1wGuardFlow(blocks, nb, blkidx, guards) {
-  return xaBeX64R1wGuardFlowLoop(blocks, nb, blkidx, guards, xaBeX64R1wGfSeedHandlers(blocks, 0n, nb, mapPut(new Map(), 0n, new Map())));
+  if ((guards === null)) {
+    return new Map();
+  } else {
+    return xaBeX64R1wGuardFlowLoop(blocks, nb, blkidx, guards, xaBeX64R1wGfSeedHandlers(blocks, 0n, nb, mapPut(new Map(), 0n, new Map())));
+  }
 }
 
 /** True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`). */
@@ -2790,11 +2803,11 @@ function xaBeX64R1wPtFix(blocks, nb, fn, vtm, tm) {
 function xaBeX64R1wParamRaFn(fn, mfn, vmap, ra, fnLblMap, ipraM) {
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);
-  if (((nb === 0n) || (!(al_truthy(xaBeX64R1wPneedP(blocks, 0n, nb, 0n)))))) {
+  if ((nb === 0n)) {
     return null;
   } else {
     const pm0 = xaBeX64R1wFixParams(xaAirFnParams(fn), new Map());
-    if ((al_len(pm0) === 0n)) {
+    if (((al_len(pm0) === 0n) || (!(al_truthy(xaBeX64R1wPneedP(blocks, 0n, nb, 0n)))))) {
       return null;
     } else {
       const tm0 = xaBeX64R1wPtFix(blocks, nb, fn, pm0, new Map());
@@ -2808,7 +2821,7 @@ function xaBeX64R1wParamRaFn(fn, mfn, vmap, ra, fnLblMap, ipraM) {
         const fnLbl = xaBeX64FnLbl(al_str(xaAirFnName(fn)), fnLblMap);
         const incM = xaBeX64R1wSelfTcEdges(blocks, 0n, nb, fnLbl, xaBeX64FnEntryAliases(xaAirFnAttrs(fn), null), fnLblMap, xaAirBlkName(al_vec_ref(blocks, 0n)), xaBeX64R1wIncEdges(blocks, 0n, nb, new Map()));
         const immPm0 = (((incM.get(xaAirBlkName(al_vec_ref(blocks, 0n))) ?? null) === null) ? pm0 : new Map());
-        const guards = xaBeX64R1wAllGuards(blocks, 0n, nb, blkidx, immPm0, ucm, vmap, locMap, null);
+        const guards = xaBeX64R1wAllGuards(blocks, 0n, nb, blkidx, immPm0, ucm, vmap, locMap, null, null);
         const gIn = xaBeX64R1wGuardFlow(blocks, nb, blkidx, guards);
         const okV0 = xaBeX64R1wEntryVk1Vals(xaAirFnParams(fn), 0n, new Map());
         const seed = xaBeX64R1wVk1SeedBlks(blocks, 0n, nb, vmap, locMap, ipraM, okV0, new Map());

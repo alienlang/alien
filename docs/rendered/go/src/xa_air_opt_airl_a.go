@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2457,7 +2457,8 @@ func xaAirOptLSrBitcast(insts []any, i int64, n int64, valtbl any, blocks any, t
 		alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")))
 	srcOp := func() any { if alTruthy(ok2) { return nth(1, args) }; return nil }()
 	sVar := func() any { if (alTruthy(ok2) && alEq(xaAirVOpTag(srcOp), alSym("var"))) { return xaAirVOpArg1(srcOp) }; return nil }()
-	sTy := func() any { if (sVar == nil) { return "" }; return alStr(xaAirVOpType(srcOp, valtbl)) }()
+	sTy0 := func() any { if (sVar == nil) { return "" }; return xaAirVOpType(srcOp, valtbl) }()
+	sTy := func() any { if stringp(sTy0) { return sTy0 }; return alStr(sTy0) }()
 	sd := func() any { if (sVar == nil) { return nil }; return alGet(defM, sVar) }()
 	ci := func() any { if (alTruthy(ok2) && alEqual(dty, "f64")) { return xaAirOptLOpConstI64(srcOp, ci64M) }; return nil }()
 	if ((!(ci == nil)) &&
@@ -4754,6 +4755,7 @@ func xaQsMarkerP(hd any) any {
 
 // Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
 // `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt`, closed-world `mod-local` IPA, and `xa-air-pwf-ptw-par-prep` all run.
+// !caps: (!fs-ro !try)
 func xaAirM4bWproofRoute(cmod any, topFn any, prof any, chk any) any {
 	sr := xaAirLScanCmod(cmod, topFn, nil)
 	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()

@@ -779,6 +779,18 @@
 ;;; Shared AIR-H inliner fast paths (xa-air-opt-h-inline-local-fns)
 ;;; ---------------------------------------------------------------------------
 
+;; Internal loop re-screening only changed functions against a pre-packed `dk-pack` without per-fn HAMT or map allocs.
+(def- xa-air-opt-h-inline-update-cands-pack (old new dk-pack rets-map cands)
+  (cond
+    ((or (null old) (null new)) cands)
+    ((eq (car old) (car new)) (xa-air-opt-h-inline-update-cands-pack (cdr old) (cdr new) dk-pack rets-map cands))
+    (t
+     (let* ((fn (car new)) (nm (xa-air-fn-name fn)) (blks (xa-air-fn-blocks fn))
+            (ok (and (xa-air-opt-h-inline-callee-ok-pack-p fn dk-pack)
+                     (xa-air-opt-h-inline-tc-rets-match-p blks 0 (vec-len blks) (xa-air-fn-rets fn) rets-map)))
+            (nc (cond (ok (put cands nm fn)) ((has cands nm) (del cands nm)) (t cands))))
+       (xa-air-opt-h-inline-update-cands-pack (cdr old) (cdr new) dk-pack rets-map nc)))))
+
 ;; The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 ;; same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
 ;; `data-kinds`, and no pass changes a signature, so the return map is the same), so only rewritten functions are
@@ -787,12 +799,7 @@
   (cond
     ((or (null old) (null new)) cands)
     ((eq (car old) (car new)) (xa-air-opt-h-inline-update-cands (cdr old) (cdr new) data-kinds rets-map cands))
-    (t
-     (let* ((fn (car new))
-            (nm (xa-air-fn-name fn))
-            (r (xa-air-opt-h-inline-build-cands-loop (list fn) data-kinds rets-map (map)))
-            (nc (cond ((has r nm) (put cands nm (get r nm))) ((has cands nm) (del cands nm)) (t cands))))
-       (xa-air-opt-h-inline-update-cands (cdr old) (cdr new) data-kinds rets-map nc)))))
+    (t (xa-air-opt-h-inline-update-cands-pack old new (xa-air-opt-sroa-inl-kinds-pack data-kinds) rets-map cands))))
 
 ;; True when a block of `blocks` from `b` holds a direct `call` to a `cand-map` name other than `self`: the only sites
 ;; xa-air-opt-h-inline-insts can splice, so a caller without one skips the RPO walk and name seeding.

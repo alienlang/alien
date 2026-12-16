@@ -6298,9 +6298,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         );
         const auto okb = xa_be_leaf_rb_mk(okn, nullptr, al_cons(ni, post), xa_be_leaf_rb_term(hb), nullptr);
         const auto blb = xa_be_leaf_rb_mk(bln, nullptr, nullptr, xa_be_leaf_rw_bail_term(), al_list("cold"));
-        const auto r2 = xa_be_leaf_rw_log(
-          xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(r1, hn, okb), okn, blb),
-          al_list(al_sym("r9g"), hn, okn, bln, jp)
+        const auto r2 = xa_be_leaf_rw_excl_split(
+          xa_be_leaf_rw_log(
+            xa_be_leaf_rw_add_blk(xa_be_leaf_rw_add_blk(r1, hn, okb), okn, blb),
+            al_list(al_sym("r9g"), hn, okn, bln, jp)
+          ),
+          hn,
+          okn
         );
         return xa_be_leaf_rw_log(
           xa_be_leaf_rw_log(r2, al_list(al_sym("r5u64a"), okn, jp, "call.rt")),

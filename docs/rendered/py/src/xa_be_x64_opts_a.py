@@ -3219,7 +3219,12 @@ def xa_be_x64_xs_peep(ir, fr, has_fp_get_p, safe_slot_min):
                     else xa_be_x64_xs_fwd(ir, safe_slot_min, None, None, None)
                 ))
         )
-        return xa_be_x64_xs_dep_break(xa_be_x64_fcmp_br_opt(s1, None), None, None)
+        pm = xa_be_x64_xs_post_mask(s1, 0)
+        s2 = (s1 if al_num_eq((pm & 1), 0) else xa_be_x64_fcmp_br_opt(s1, None))
+        if al_num_eq((pm & 2), 0):
+            return s2
+        else:
+            return xa_be_x64_xs_dep_break(s2, None, None)
 
 # Scan template DAG `tdag` to compute node use-counts, `iv-uses`, `ones`/`zero`/`mul` flags, and `mul-inv`.
 # local

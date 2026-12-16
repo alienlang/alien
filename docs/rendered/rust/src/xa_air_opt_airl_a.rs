@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1538,7 +1538,8 @@ fn xa_air_opt_l_sr_bitcast(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blocks:
     } else {
         None
     };
-    let s_ty = (if s_var.is_none() { "" } else { (xa_air_v_op_type(src_op, valtbl)).to_string() });
+    let s_ty0 = (if s_var.is_none() { "" } else { xa_air_v_op_type(src_op, valtbl) });
+    let s_ty = (if stringp(s_ty0) { s_ty0 } else { s_ty0.to_string() });
     let sd = (if s_var.is_none() { None } else { def_m.get(s_var) });
     let ci = if (al_truthy(&(ok2)) && (dty == "f64")) {
         xa_air_opt_l_op_const_i64(src_op, ci64_m)
@@ -2838,6 +2839,7 @@ pub fn xa_qs_marker_p(hd: Val) -> Val {
 
 /// Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
 /// `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt`, closed-world `mod-local` IPA, and `xa-air-pwf-ptw-par-prep` all run.
+// !caps: (!fs-ro !try)
 pub fn xa_air_m4b_wproof_route(cmod: Val, top_fn: Val, prof: Val, chk: Val) -> Val {
     let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
     let sigs = (if al_truthy(&(xa_air_err_p(sr))) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });

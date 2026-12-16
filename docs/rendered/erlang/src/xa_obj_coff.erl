@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 144 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1, xa_obj_coff_qs_routines_ir/0, xa_obj_coff_init_program_ir_qs/3, xa_obj_coff_emit_dbg/3, xa_be_leaf_has_f64_p/1, xa_be_leaf_count_regs/3, xa_be_leaf_op_ty_p/2, xa_be_x64_leaf_ra_tgt_sysv/0, xa_be_x64_leaf_ra_tgt_win64/0, xa_be_x64_leaf_sig_ok_td_p/5, xa_be_x64_leaf_fix_regs_td/4, xa_be_x64_leaf_cnt_i64/2, xa_be_x64_leaf_chk_loop_td/6, xa_be_x64_leaf_chk_nn_args/2, xa_be_x64_leaf_nn_test_rax/4, xa_be_x64_leaf_chk_args_td/3, xa_be_x64_leaf_tag_args_td/6, xa_be_x64_leaf_emit_tramp_td/7, xa_be_x64_leaf_emit_tramp_tags/8, xa_be_x64_leaf_clone_try_tags/4, xa_be_x64_leaf_clone_try/4, xa_be_x64_leaf_tramp_try/4, xa_be_x64_leaf_compile_clone_tags/7, xa_be_x64_leaf_fix_regs_tags/4, xa_be_x64_leaf_pure_def_p/2, xa_be_x64_leaf_r11_dead_wl/4, xa_be_x64_leaf_r11_dead_p/4, xa_be_x64_leaf_compile_clone_opts/8, xa_be_x64_leaf_compile_clone/7, xa_be_a64_leaf_ra_tgt/0, xa_be_a64_leaf_compile_clone_opts/6, xa_be_a64_leaf_compile_clone_tags/5, xa_be_leaf_ut_peel/7, xa_be_leaf_ut_reach/5, xa_be_leaf_ut_cfg_ok_p/3, xa_be_leaf_ut_al_map/2, xa_be_leaf_untag_air/3, xa_be_leaf_nnz_pmap/2, xa_be_leaf_nnz_roots_in_pm_p/2, xa_be_leaf_untag_nnz_air/1, xa_be_x64_leaf_untag_clone_try_ex/4, xa_be_a64_leaf_untag_clone_try/3]).
 
@@ -1379,7 +1379,60 @@ xa_be_x64_leaf_cnt_i64(Params, N) ->
     end.
 
 %% Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+%% Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
+%% into ONE `mov/or` chain in `rax` followed by ONE `shr rax, 56|60; or r11, rax` (works on both SysV and Win64
+%% using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
+% local
+xa_be_x64_leaf_chk_or_grp(Params, Pos, Gi, Win64P, Ptr56P, Seen, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true ->
+            case al_truthy(Seen) of
+                true ->
+                    [[25, 11, 0] | al_cons([
+    35,
+    0,
+    case al_truthy(Ptr56P) of
+        true -> 56;
+        false -> 60
+    end
+], Acc)];
+                false -> Acc
+            end;
+        false ->
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            case (Fty =:= "f64") of
+                true -> xa_be_x64_leaf_chk_or_grp(al_cdr(Params), al_wrap((Pos + 1)), Gi, Win64P, Ptr56P, Seen, Acc);
+                false ->
+                    Reg = case al_truthy(Win64P) of
+                        true -> al_nth(Pos, [1, 2, 8, 9]);
+                        false -> al_nth(Gi, [7, 6, 2, 1, 8, 9])
+                    end,
+                    Hit = case al_truthy(Ptr56P) of
+                        true -> ((Fty =:= "leaf-ptr56") orelse (Fty =:= "leaf-rawptr56"));
+                        false -> ((Fty =:= "u64") orelse (Fty =:= "c-ptr"))
+                    end,
+                    A1 = case al_truthy(Hit) of
+                        true ->
+                            case al_truthy(Seen) of
+                                true -> al_cons([25, 0, Reg], Acc);
+                                false -> al_cons([1, 0, Reg], Acc)
+                            end;
+                        false -> Acc
+                    end,
+                    xa_be_x64_leaf_chk_or_grp(
+                        al_cdr(Params),
+                        al_wrap((Pos + 1)),
+                        al_wrap((Gi + 1)),
+                        Win64P,
+                        Ptr56P,
+                        case Seen of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Hit end,
+                        A1
+                    )
+            end
+    end.
+
 %% On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+%% Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
 xa_be_x64_leaf_chk_loop_td(Params, Pos, Gi, Win64P, UseBias, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Acc;
@@ -1420,38 +1473,14 @@ xa_be_x64_leaf_chk_loop_td(Params, Pos, Gi, Win64P, UseBias, Acc) ->
                                 UseBias,
                                 _Th6
                             );
-                            false -> case ((Fty =:= "u64") orelse
-                                (Fty =:= "c-ptr") orelse
-                                (Fty =:= "leaf-ptr56") orelse
-                                (Fty =:= "leaf-rawptr56")) of
-                                true -> _Th1_2 = Acc,
-                                _Th2_2 = al_cons([1, 0, Reg], _Th1_2),
-                                _Th3_2 = al_cons([
-    35,
-    0,
-    case ((Fty =:= "leaf-ptr56") orelse (Fty =:= "leaf-rawptr56")) of
-        true -> 56;
-        false -> 60
-    end
-], _Th2_2),
-                                _Th4_2 = al_cons([25, 11, 0], _Th3_2),
-                                xa_be_x64_leaf_chk_loop_td(
-                                    al_cdr(Params),
-                                    al_wrap((Pos + 1)),
-                                    al_wrap((Gi + 1)),
-                                    Win64P,
-                                    UseBias,
-                                    _Th4_2
-                                );
-                                false -> xa_be_x64_leaf_chk_loop_td(
-                                    al_cdr(Params),
-                                    al_wrap((Pos + 1)),
-                                    al_wrap((Gi + 1)),
-                                    Win64P,
-                                    UseBias,
-                                    Acc
-                                )
-                            end
+                            false -> xa_be_x64_leaf_chk_loop_td(
+                                al_cdr(Params),
+                                al_wrap((Pos + 1)),
+                                al_wrap((Gi + 1)),
+                                Win64P,
+                                UseBias,
+                                Acc
+                            )
                         end
                     end
             end
@@ -1489,26 +1518,13 @@ xa_be_x64_leaf_chk_i64_or_loop(Params, Gi, SeenI64, Acc) ->
                 false ->
                     Reg = al_nth(Gi, [7, 6, 2, 1, 8, 9]),
                     case ((Fty =:= "i64") orelse (Fty =:= "int")) of
-                        true -> A1 = case al_truthy(SeenI64) of
-                            true -> [[25, 0, 9] | al_cons([148, 9, Reg, 10, 0, 0], Acc)];
-                            false -> al_cons([148, 0, Reg, 10, 0, 0], Acc)
-                        end,
-                        xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), true, A1);
-                        false -> case ((Fty =:= "u64") orelse
-                            (Fty =:= "c-ptr") orelse
-                            (Fty =:= "leaf-ptr56") orelse
-                            (Fty =:= "leaf-rawptr56")) of
-                            true -> A1_1 = [[25, 11, 9] | [[
-    35,
-    9,
-    case ((Fty =:= "leaf-ptr56") orelse (Fty =:= "leaf-rawptr56")) of
-        true -> 56;
-        false -> 60
-    end
-] | al_cons([1, 9, Reg], Acc)]],
-                            xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), SeenI64, A1_1);
-                            false -> xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), SeenI64, Acc)
-                        end
+                        true ->
+                            A1 = case al_truthy(SeenI64) of
+                                true -> [[25, 0, 9] | al_cons([148, 9, Reg, 10, 0, 0], Acc)];
+                                false -> al_cons([148, 0, Reg, 10, 0, 0], Acc)
+                            end,
+                            xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), true, A1);
+                        false -> xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), SeenI64, Acc)
                     end
             end
     end.
@@ -1562,13 +1578,16 @@ xa_be_x64_leaf_nn_test_rax(Params, Gi, Seen, Acc) ->
             end
     end.
 
-%% Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
+%% Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
+%% coalesces all `ptr56` args into 1 shift+branch and all `u64`/`c-ptr` args into 1 shift+branch before `i64`/`int`.
 xa_be_x64_leaf_chk_args_td(Params, Win64P, Acc) ->
+    AP = xa_be_x64_leaf_chk_or_grp(Params, 0, 0, Win64P, true, nil, Acc),
+    AU = xa_be_x64_leaf_chk_or_grp(Params, 0, 0, Win64P, nil, nil, AP),
     Ni64 = xa_be_x64_leaf_cnt_i64(Params, 0),
     UseBias = (Ni64 >= 2),
     A0 = case al_truthy(UseBias) of
-        true -> al_cons([4, 10, 1152921504606846976], Acc);
-        false -> Acc
+        true -> al_cons([4, 10, 1152921504606846976], AU);
+        false -> AU
     end,
     case (al_truthy(UseBias) andalso
         (not al_truthy(Win64P)) andalso

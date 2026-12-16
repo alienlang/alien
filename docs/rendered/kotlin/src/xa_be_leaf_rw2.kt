@@ -4578,9 +4578,13 @@ fun xaBeLeafRwR5u64aOneSl(ref: Any?, cm: Any?, kind: Any?, _hn: Any?, callI: Any
                     )
                     val okb = xaBeLeafRbMk(okn, null, Pair(ni, post), xaBeLeafRbTerm(hb), null)
                     val blb = xaBeLeafRbMk(bln, null, null, xaBeLeafRwBailTerm(), listOf("cold"))
-                    val r2 = xaBeLeafRwLog(
-                        xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
-                        listOf("r9g", hn, okn, bln, jp)
+                    val r2 = xaBeLeafRwExclSplit(
+                        xaBeLeafRwLog(
+                            xaBeLeafRwAddBlk(xaBeLeafRwAddBlk(r1, hn, okb), okn, blb),
+                            listOf("r9g", hn, okn, bln, jp)
+                        ),
+                        hn,
+                        okn
                     )
                     return xaBeLeafRwLog(
                         xaBeLeafRwLog(r2, listOf("r5u64a", okn, jp, "call.rt")),
