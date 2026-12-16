@@ -476,19 +476,19 @@
       (("null") 1) (("boolean") 2) (("integer") 4) (("number") 8) (("string") 16) (("array") 32) (("object") 64)
       (else -1)))
 
-  ;; Mask of a type keyword value, or -1 when malformed.
+  ;; Mask of a type keyword value, or -1 when malformed (empty or duplicate type arrays rejected per Draft 2020-12).
   (def- type-mask ((v jp/JVal)) -> i64
     (match v
       ((jp/JStr s) (type-bit s))
-      ((jp/JArr xs) (type-mask-arr xs 0 0))
+      ((jp/JArr xs) (if (fx= (len xs) 0) -1 (type-mask-arr xs 0 0)))
       (_ -1)))
 
-  ;; ORs the type bits of xs[i..].
+  ;; ORs the unique type bits of xs[i..], returning -1 on unknown or duplicate type names.
   (def- type-mask-arr ((xs (vec jp/JVal)) (i i64) (acc i64)) -> i64
     (if (fx>= i (len xs))
       acc
-      (let ((b (type-mask (match (at xs i) ((jp/JStr s) (jp/JStr s)) (_ (jp/JNull))))))
-        (if (fx< b 0) -1 (type-mask-arr xs (fx+ i 1) (fxor acc b))))))
+      (let ((b (match (at xs i) ((jp/JStr s) (type-bit s)) (_ -1))))
+        (if (or (fx< b 0) (not (fx= (fxand acc b) 0))) -1 (type-mask-arr xs (fx+ i 1) (fxor acc b))))))
 
   ;; type: one name or an array of names.
   (def- kw-type ((cx Cx) (a Acc)) -> (res/Result Acc str)
@@ -598,7 +598,9 @@
   (def- nonneg ((v jp/JVal)) -> i64
     (match v
       ((jp/JInt n) (if (fx>= n 0) n -1))
-      ((jp/JBig d) (if (and (jpt/json-valid-number? v) (not (fx= (byte d 0) 45))) 1152921504606846975 -1))
+      ((jp/JBig d)
+       (cond ((not (jpt/json-valid-number? v)) -1) ((fx= (byte d 0) 45) (if (equal d "-0") 0 -1))
+             ((fx> (len d) 19) 1152921504606846975) (t (let ((n (int d))) (if (> n 1152921504606846975) 1152921504606846975 n)))))
       ((jp/JFloat x)
        (cond
          ((not (jpt/json-integral? v)) -1)
