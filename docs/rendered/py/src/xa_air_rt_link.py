@@ -246,7 +246,7 @@ def xa_air_rt_full_merged_forms_for_opt(target, lazy_p):
             (xa_air_rt_w2p_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_w2p_routines()),
             (xa_air_rt_pal_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_pal_routines()),
             xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
-            xa_air_rt_pal_win_routines()
+            (xa_air_rt_pal_win_routines_lazy() if al_truthy(lazy_p) else xa_air_rt_pal_win_routines())
         ]
         dlist = xa_air_rt_flatten_data(data_list, None)
         routines = xa_air_rt_merge_routine_groups(routine_lists, None)

@@ -9609,12 +9609,12 @@ fn xa_air_rt_w1d_map_tail_raw() -> Val {
     )
 }
 
-/// Internal helper assembling HAMT map routines with caller-supplied tail (eager or lazy).
+/// Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
 // local
-fn xa_air_rt_w1d_map_routines_with(tail_rs: Val) -> Val {
+fn xa_air_rt_w1d_map_routines_with(hamt_a_rs: Val, tail_rs: Val) -> Val {
     xa_air_rt_w1d_concat(
         vec![
-            xa_air_rt_w1d_hamt_a_routines(),
+            hamt_a_rs,
             xa_air_rt_w1d_hamt_expand(vec![
                 xa_air_rt_w1d_hamt_p17(),
                 xa_air_rt_w1d_hamt_p18(),
@@ -9630,11 +9630,11 @@ fn xa_air_rt_w1d_map_routines_with(tail_rs: Val) -> Val {
 
 /// Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 pub fn xa_air_rt_w1d_map_routines() -> Val {
-    xa_air_rt_w1d_map_routines_with(xa_air_rt_w1n_expand_list(xa_air_rt_w1d_map_tail_raw(), None, xa_air_rt_w1n_stmpl(), None))
+    xa_air_rt_w1d_map_routines_with(xa_air_rt_w1d_hamt_a_routines(), xa_air_rt_w1n_expand_list(xa_air_rt_w1d_map_tail_raw(), None, xa_air_rt_w1n_stmpl(), None))
 }
 
-/// Lazy HAMT map routines keeping compacted tail bodies unexpanded until reachable.
+/// Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
 pub fn xa_air_rt_w1d_map_routines_lazy() -> Val {
-    xa_air_rt_w1d_map_routines_with(xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_map_tail_raw(), sym("w2p"), None, None))
+    xa_air_rt_w1d_map_routines_with(xa_air_rt_w1d_hamt_a_routines_lazy(), xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_map_tail_raw(), sym("w2p"), None, None))
 }
 

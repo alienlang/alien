@@ -1940,11 +1940,11 @@
       (xa-air-rt-w1d-hamt-part-34)
       (xa-air-rt-w1d-hamt-part-35))))
 
-;; Internal helper assembling HAMT map routines with caller-supplied tail (eager or lazy).
-(def- xa-air-rt-w1d-map-routines-with (tail-rs)
+;; Internal helper assembling HAMT map routines with caller-supplied hamt-a and tail (eager or lazy).
+(def- xa-air-rt-w1d-map-routines-with (hamt-a-rs tail-rs)
   (xa-air-rt-w1d-concat
     (list
-      (xa-air-rt-w1d-hamt-a-routines)
+      hamt-a-rs
       (xa-air-rt-w1d-hamt-expand
         (list
           (xa-air-rt-w1d-hamt-p17)
@@ -1960,10 +1960,10 @@
 
 ;; Returns Wave 1 Data persistent 32-way HAMT map routines (eagerly expanded).
 (def xa-air-rt-w1d-map-routines ()
-  (xa-air-rt-w1d-map-routines-with
+  (xa-air-rt-w1d-map-routines-with (xa-air-rt-w1d-hamt-a-routines)
     (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-map-tail-raw) nil (xa-air-rt-w1n-stmpl) nil)))
 
-;; Lazy HAMT map routines keeping compacted tail bodies unexpanded until reachable.
+;; Lazy HAMT map routines keeping compacted hamt-a and tail bodies unexpanded until reachable.
 (def xa-air-rt-w1d-map-routines-lazy ()
-  (xa-air-rt-w1d-map-routines-with
+  (xa-air-rt-w1d-map-routines-with (xa-air-rt-w1d-hamt-a-routines-lazy)
     (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-map-tail-raw) 'w2p nil nil)))
