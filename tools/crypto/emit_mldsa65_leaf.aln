@@ -59,16 +59,16 @@
 (def- list-size-p ((v any) (n i64)) -> bool
   (if (fx= n 0) (null v) (and (pairp v) (list-size-p (cdr v) (fx- n 1)))))
 
-;; Collect sorted unique function names from parsed MIR dump entries, or nil on malformed entry.
-(def- mir-names ((entries any) (prefix str) (acc (list str))) -> (list str)
+;; Collect sorted unique function names from parsed MIR dump entries in O(F log F) using O(1) map dedup, or nil on malformed entry.
+(def- mir-names ((entries any) (prefix str) (seen (map str bool)) (acc (list str))) -> (list str)
   (cond
     ((null entries) (s/sort-strings acc))
     ((not (pairp entries)) nil)
     (t (let ((e (car entries)))
          (if (and (pairp e) (stringp (car e)) (s/starts-with (car e) prefix))
            (let ((nm (sub (car e) (len prefix) (len (car e)))))
-             (if (or (equal nm "") (member nm acc)) nil
-               (mir-names (cdr entries) prefix (cons nm acc))))
+             (if (or (equal nm "") (has seen nm)) nil
+               (mir-names (cdr entries) prefix (put seen nm t) (cons nm acc))))
            nil)))))
 
 ;; Verify that an emitted MIR dump contains the exact 20 ML-DSA-65 leaves and passes `--strict-unpriv`.
@@ -79,7 +79,7 @@
          (root-ok (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
                        (if is-x64 (eq (car form) 'xa-air-mir-dump) (eq (car form) 'xa-air-a64-mir-dump-v2))
                        (list-size-p form 5)))
-         (names (if root-ok (mir-names (nth 4 form) (if is-x64 "xfn:" "") nil) nil))
+         (names (if root-ok (mir-names (nth 4 form) (if is-x64 "xfn:" "") (map) nil) nil))
          (r (sh/exec-timeout 180 nil (list verifier "--strict-unpriv" "--air-file" dump-path) "")))
     (cond
       ((not (equal names (expected-leaf-names)))
