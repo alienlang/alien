@@ -33,7 +33,7 @@
     dwexecconfig-threads dw-default-config
     DwVal DwValNull DwValI64 DwValI32 DwValF64 DwValF32 DwValBool DwValDec64
     DwValStr DwValBytes
-    dw-val-null-p dw-val-cmp dw-val-eq dw-val-to-str
+    dw-val-null-p dw-dec-strip-zeros dw-val-num-f64 dw-val-cmp dw-val-eq dw-val-to-str
     IntSum117 make-intsum117 intsum117-hi intsum117-lo intsum117-cnt
     dw-isum-zero dw-isum-add dw-isum-merge dw-isum-finalize
     dw-dec-valid-p dw-dec-scale-pow10 dw-dec-add dw-dec-sub dw-dec-mul
@@ -879,26 +879,58 @@
       ((fx> k 308) 1)
       (t (pow10-int-lp (fx- k 9) 1000000000))))
 
-  ;; Exact unscaled value of an integer or Dec64 DwVal at scale `to` (at least its own scale; may be a BigInt).
-  (def- dw-val-unscaled ((v DwVal) (to i64)) -> int
-    (match v
-      ((DwValI32 x) (if (fx<= to 0) x (* x (dec-pow10-int to))))
-      ((DwValI64 x) (if (fx<= to 0) x (* x (dec-pow10-int to))))
-      ((DwValDec64 x sc) (if (fx<= to sc) x (* x (dec-pow10-int (fx- to sc)))))
-      (_ 0)))
+  ;; Exact unscaled mantissa of an integer or Dec64 DwVal.
+  (def- dw-val-exact-int ((v DwVal)) -> i64
+    (match v ((DwValI32 x) x) ((DwValI64 x) x) ((DwValDec64 x _) x) (_ 0)))
 
-  ;; DOUBLE cast of a numeric DwVal, the same conversion the vectorized f64 filters apply to integer literals.
-  (def- dw-val-num-f64 ((v DwVal)) -> f64
+  ;; Exact comparison of x1 * 10^(-s1) vs x2 * 10^(-s2) for fixnum mantissas and arbitrary scales.
+  ;; Since |x1|, |x2| <= 2^60 < 10^19, any |s2 - s1| >= 19 decides non-zero operands in O(1) without BigInts.
+  (def- dw-exact-num-cmp ((x1 i64) (s1 i64) (x2 i64) (s2 i64)) -> i64
+    (cond
+      ((fx= x1 0) (cond ((fx= x2 0) 0) ((fx> x2 0) -1) (t 1)))
+      ((fx= x2 0) (if (fx> x1 0) 1 -1))
+      ((not (eq (fx< x1 0) (fx< x2 0))) (if (fx< x1 0) -1 1))
+      (t
+       (let ((d (- s2 s1)))
+         (cond
+           ((>= d 19) (if (fx> x1 0) 1 -1))
+           ((<= d -19) (if (fx> x1 0) -1 1))
+           (t
+            (let* ((lx (if (> d 0) (* x1 (dec-pow10-int (if (fixnump d) d 0))) x1))
+                   (ly (if (< d 0) (* x2 (dec-pow10-int (if (fixnump (- 0 d)) (- 0 d) 0))) x2)))
+              (cond ((< lx ly) -1) ((> lx ly) 1) (t 0)))))))))
+
+  ;; Strip trailing decimal zeros (and normalize negative scale when exact in i64) so equal Dec64 values cast identically.
+  (def dw-dec-strip-zeros ((x i64) (sc i64)) -> (pair i64 i64)
+    (cond
+      ((fx= x 0) (cons 0 0))
+      ((and (fx> sc 0) (fx= (fxmod x 10) 0)) (dw-dec-strip-zeros (fx/ x 10) (fx- sc 1)))
+      ((and (fx< sc 0) (fx>= x -115292150460684697) (fx<= x 115292150460684697))
+       (dw-dec-strip-zeros (fx* x 10) (fx+ sc 1)))
+      (t (cons x sc))))
+
+  ;; DOUBLE cast of a numeric DwVal, invariant under equal Dec64 scales and aligned with dw-val-cmp.
+  (def dw-val-num-f64 ((v DwVal)) -> f64
     (match v
       ((DwValF64 x) x)
       ((DwValF32 x) x)
       ((DwValI32 x) (f64 x))
       ((DwValI64 x) (f64 x))
-      ((DwValDec64 x sc)
-       (cond
-         ((fx< sc 0) (f64* (f64 x) (f64 (dec-pow10-int (fx- 0 sc)))))
-         ((fx<= sc 9) (f64/ (f64 x) (f64 (dw-dec-scale-pow10 sc))))
-         (t (f64/ (f64 x) (f64 (dec-pow10-int sc))))))
+      ((DwValDec64 x0 sc0)
+       (let* ((pr (dw-dec-strip-zeros x0 sc0))
+              (x (car pr))
+              (sc (cdr pr)))
+         (cond
+           ((fx= x 0) 0.0)
+           ((fx= sc 0) (f64 x))
+           ((fx< sc 0)
+            (if (fx<= sc -309)
+              (if (fx< x 0) (mlnum/f64-ninf) (mlnum/f64-inf))
+              (f64* (f64 x) (f64 (dec-pow10-int (fx- 0 sc))))))
+           ((fx<= sc 9) (f64/ (f64 x) (f64 (dw-dec-scale-pow10 sc))))
+           ((fx<= sc 308) (f64/ (f64 x) (f64 (dec-pow10-int sc))))
+           ((fx> sc 343) (if (fx< x 0) (mlnum/f64-neg-zero) 0.0))
+           (t (f64/ (f64/ (f64 x) 1.0e308) (f64 (dec-pow10-int (fx- sc 308))))))))
       (_ 0.0)))
 
   ;; Orders two non-NULL numeric DwVals of different variants by value: exactly across integer and Dec64 scales,
@@ -906,9 +938,7 @@
   (def- dw-num-cmp ((a DwVal) (b DwVal)) -> i64
     (if (or (fx= (dw-val-num-kind a) 3) (fx= (dw-val-num-kind b) 3))
       (dw-f64-cmp-total (dw-val-num-f64 a) (dw-val-num-f64 b))
-      (let* ((sa (dw-val-scale a)) (sb (dw-val-scale b)) (to (if (fx< sa sb) sb sa))
-             (x (dw-val-unscaled a to)) (y (dw-val-unscaled b to)))
-        (cond ((< x y) -1) ((> x y) 1) (t 0)))))
+      (dw-exact-num-cmp (dw-val-exact-int a) (dw-val-scale a) (dw-val-exact-int b) (dw-val-scale b))))
 
   ;; Cross-variant fallback of dw-val-cmp for a numeric a: numeric b compares by value, anything else by tag.
   (def- dw-cmp-mixed ((a DwVal) (b DwVal)) -> i64
@@ -938,11 +968,7 @@
       ((DwValDec64 x s1)
        (match b
          (DwValNull -1)
-         ((DwValDec64 y s2)
-          ;; Exact cross-scale comparison via widened arbitrary-precision int (handles any scale without -1 wrap).
-          (let* ((lx (if (fx< s1 s2) (* x (dec-pow10-int (fx- s2 s1))) x))
-                 (ly (if (fx< s2 s1) (* y (dec-pow10-int (fx- s1 s2))) y)))
-            (cond ((< lx ly) -1) ((> lx ly) 1) (t 0))))
+         ((DwValDec64 y s2) (dw-exact-num-cmp x s1 y s2))
          (_ (dw-cmp-mixed a b))))
       ((DwValF32 x)
        (match b

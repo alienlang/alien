@@ -98,11 +98,18 @@
            (rows (imax cap n)))
       (slab-fill-rows mc vs dim rw 0 n (f32-vec-make (fx* rows rw) 0.0))))
 
-  ;; Copy of slab fl (n live augmented rows of rw lanes) with capacity cap rows and v as row n.
+  ;; Copy the first n lanes of src into dst starting at lane 0.
+  (def- f32-copy-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= i n) dst (f32-copy-loop src (fx+ i 1) n (f32-vec-set dst i (f32-vec-ref src i)))))
+
+  ;; Copy of slab fl (n live augmented rows of rw lanes) with capacity cap rows and v as row n (zero strings).
   (def- slab-push ((mc i64) (fl f32-vec) (dim i64) (rw i64) (n i64) (cap i64) (v f32-vec)) -> f32-vec
-    (bytes-to-f32-vec (bytes-concat (list (bytes-from-tvec fl 0 (fx* n rw)) (row-bytes mc v dim rw)
-                                      (pad-bytes (fx* (fx- cap (fx+ n 1)) rw))))
-      0 (fx* cap rw)))
+    (let* ((off (fx* n rw))
+           (ns (metric-ns mc))
+           (nv (if (f64= ns 0.0) 0.0 (f64* ns (f32-vec-dot v v))))
+           ((d1 !f32-vec) (f32-copy-loop fl 0 off (f32-vec-make (fx* cap rw) 0.0)))
+           ((d2 !f32-vec) (slab-copy-row v 0 dim off d1)))
+      (if (f64= nv 0.0) d2 (f32-vec-set d2 (fx+ off dim) nv))))
 
   ;; Copy of slab fl (n live rows of width rw) grown to cap rows.
   (def- slab-grow ((fl f32-vec) (rw i64) (n i64) (cap i64)) -> f32-vec
@@ -127,9 +134,38 @@
     (let (((out !f32-vec) (qform-fill-at fl (fx* u rw) 0 dim (f64- 0.0 (metric-ds mc)) (f32-vec-make rw 0.0))))
       (f32-vec-set out dim (metric-ns mc))))
 
-  ;; Query forms of a batch of prepared queries.
-  (def- qforms ((mc i64) (qs (vec f32-vec)) (dim i64) (rw i64) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
-    (if (fx< i 0) (apply vec acc) (qforms mc qs dim rw (fx- i 1) (cons (qform mc (vec-ref qs i) dim rw) acc))))
+  ;; Largest |q_i| across lanes i..n-1 of q (returns m).
+  (def- vec-max-abs ((q f32-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx>= i n) m
+      (let* ((x (f32-vec-ref q i))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (vec-max-abs q (fx+ i 1) n (if (f64> ax m) ax m)))))
+
+  ;; Halve power-of-two scale sc while m * sc > 2^40 (floored at 2^-96 so non-finite m always terminates).
+  (def- scale-down-pow2 ((m f64) (sc f64)) -> f64
+    (if (or (not (f64> (f64* m sc) 1099511627776.0)) (not (f64> sc 1.2621774483536189e-29)))
+      sc
+      (scale-down-pow2 m (f64* sc 0.5))))
+
+  ;; Power-of-two prescale for query q: 1.0 when every lane has |q_i| <= 2^40 (keeping ordinary queries
+  ;; bit-identical), else 2^-e so |sc * q_i| <= 2^40 and SIMD f32 products never overflow FLT_MAX.
+  (def- query-scale ((q f32-vec)) -> f64
+    (let* ((m (vec-max-abs q 0 (f32-vec-len q) 0.0)))
+      (if (or (not (f64> m 1099511627776.0)) (not (f64= (f64- m m) 0.0)))
+        1.0
+        (scale-down-pow2 m 1.0))))
+
+  ;; Overflow-safe query form for search: -sc*q then sc*0.5 for L2 (0.0 for cosine/IP), so SIMD f32 products
+  ;; and lane sums stay finite; its dot with an augmented row is sc * (distance - qc) / ds.
+  (def- qform-search ((mc i64) (q f32-vec) (dim i64) (rw i64) (sc f64)) -> f32-vec
+    (let (((out !f32-vec) (qform-fill-at q 0 0 dim (f64- 0.0 sc) (f32-vec-make rw 0.0))))
+      (f32-vec-set out dim (if (fx= mc 0) (f64* sc 0.5) 0.0))))
+
+  ;; Overflow-safe search query forms for a batch of prepared queries.
+  (def- qforms-search ((mc i64) (qs (vec f32-vec)) (dim i64) (rw i64) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
+    (if (fx< i 0) (apply vec acc)
+      (let* ((qi (vec-ref qs i)))
+        (qforms-search mc qs dim rw (fx- i 1) (cons (qform-search mc qi dim rw (query-scale qi)) acc)))))
 
   ;; Copy the first n lanes of src into dst starting at lane 0.
   (def- f64-copy-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
@@ -143,9 +179,15 @@
   (def- i64-copy-loop ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i n) dst (i64-copy-loop src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
 
-  ;; Copy the first n lanes of v into a fresh zeroed i64-vec of length cap.
-  (def- i64-vec-grow ((v i64-vec) (n i64) (cap i64)) -> i64-vec
-    (i64-copy-loop v 0 n (i64-vec-make cap 0)))
+  ;; Fill lanes i..n-1 of dst with their slot indices 0..n-1.
+  (def- i64-iota-loop ((i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (i64-iota-loop (fx+ i 1) n (i64-vec-set dst i i))))
+
+  ;; Copy the first n lanes of v into a fresh zeroed i64-vec of length cap, materializing implicit 0..n-1 ids when v is empty.
+  (def- i64-vec-grow-ids ((v i64-vec) (n i64) (cap i64)) -> i64-vec
+    (if (fx= (i64-vec-len v) 0)
+      (i64-iota-loop 0 n (i64-vec-make cap 0))
+      (i64-copy-loop v 0 n (i64-vec-make cap 0))))
 
   ;; Copy the first n lanes of src into dst starting at lane 0.
   (def- i32-copy-loop ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
@@ -260,14 +302,15 @@
           skip))))
 
   ;; Sorted results j..k-1 of the beam at lane b as an ascending (id . dist) list: payloads map through ext
-  ;; (identity when empty) and distances add the query constant qc.
-  (def- beam-results ((s f64-vec) (b i64) (ext i64-vec) (mc i64) (qc f64) (j i64) (k i64)
+  ;; (identity when empty) and distances unscale qform-search keys by ds / sc before adding qc.
+  (def- beam-results ((s f64-vec) (b i64) (ext i64-vec) (mc i64) (qc f64) (sc f64) (j i64) (k i64)
                       (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (let* ((o (fx+ b (fx+ 4 (fx* 2 j)))))
       (if (or (fx>= j k) (not (f64< (f64-vec-ref s o) 1.0e299))) (reverse acc)
         (let* ((p (f64->int (f64-vec-ref s (fx+ o 1)))))
-          (beam-results s b ext mc qc (fx+ j 1) k
-            (cons (cons (if (fx= (i64-vec-len ext) 0) p (i64-vec-ref ext p)) (report-dist mc (f64+ (f64-vec-ref s o) qc)))
+          (beam-results s b ext mc qc sc (fx+ j 1) k
+            (cons (cons (if (fx= (i64-vec-len ext) 0) p (i64-vec-ref ext p))
+                        (report-dist mc (f64+ (f64* (metric-ds mc) (f64/ (f64-vec-ref s o) sc)) qc)))
                   acc))))))
 
   ;; ---------------------------------------------------------------------------
@@ -321,19 +364,27 @@
       ((not (fx= (f32-vec-len (vec-ref qs i)) dim)) nil)
       (t (all-dim-ok qs dim (fx+ i 1) n))))
 
-  ;; Insert a vector with the given external id (persistent; capacity doubles when full; ignores wrong-dim vectors).
+  ;; Insert a vector with the given external id (persistent; capacity doubles when full; ignores wrong-dim or full indexes).
   (def flat-vec-insert ((idx FlatVecIndex) (id i64) (v f32-vec)) -> FlatVecIndex
     (if (or (not (flat-index-ok? idx)) (not (fx= (f32-vec-len v) (flatvecindex-dim idx))))
       idx
-      (let* ((n (flatvecindex-n idx))
-             (cap (if (fx< n (flatvecindex-cap idx)) (flatvecindex-cap idx) (imax 16 (fx* 2 (flatvecindex-cap idx)))))
-             (mc (flatvecindex-mc idx))
-             (pv (metric-prep mc v)))
-        (make-flatvecindex (flatvecindex-metric idx) (flatvecindex-dim idx) mc
-          (flatvecindex-ns idx) (flatvecindex-ds idx) (fx+ n 1) cap
-          (slab-push mc (flatvecindex-flat idx) (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx)) n cap pv)
-          (f64-vec-set (f64-vec-grow (flatvecindex-norms idx) n cap) n (metric-norm mc pv))
-          (i64-vec-set (i64-vec-grow (flatvecindex-ids idx) n cap) n id)))))
+      (let* ((dim (flatvecindex-dim idx))
+             (fw (flat-width dim))
+             (max-n (fx/ (avec-max-lanes) fw))
+             (n (flatvecindex-n idx)))
+        (if (fx>= n max-n)
+          idx
+          (let* ((cap (imin max-n
+                        (if (fx< n (flatvecindex-cap idx))
+                          (flatvecindex-cap idx)
+                          (imax 16 (fx* 2 (flatvecindex-cap idx))))))
+                 (mc (flatvecindex-mc idx))
+                 (pv (metric-prep mc v)))
+            (make-flatvecindex (flatvecindex-metric idx) dim mc
+              (flatvecindex-ns idx) (flatvecindex-ds idx) (fx+ n 1) cap
+              (slab-push mc (flatvecindex-flat idx) dim fw n cap pv)
+              (f64-vec-set (f64-vec-grow (flatvecindex-norms idx) n cap) n (metric-norm mc pv))
+              (i64-vec-set (i64-vec-grow-ids (flatvecindex-ids idx) n cap) n id)))))))
 
   ;; Return the number of vectors in the flat index.
   (def flat-vec-count ((idx FlatVecIndex)) -> i64
@@ -353,9 +404,10 @@
       nil
       (let* ((mc (flatvecindex-mc idx))
              (q (metric-prep mc query))
+             (sc (query-scale q))
              (kk (imin k (flatvecindex-n idx)))
-             (s (flat-topk idx (f64-zeros (fx+ 524 (fx* 2 kk))) (qform mc q (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx))) kk)))
-        (beam-results s 520 (flatvecindex-ids idx) mc (metric-qc mc (f32-vec-dot q q)) 0 kk nil))))
+             (s (flat-topk idx (f64-zeros (fx+ 524 (fx* 2 kk))) (qform-search mc q (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx)) sc) kk)))
+        (beam-results s 520 (flatvecindex-ids idx) mc (metric-qc mc (f32-vec-dot q q)) sc 0 kk nil))))
 
   ;; Batch exact search: nq*k external ids (row-major, -1 padded). Queries run in blocks of 64 that share each
   ;; 512-row slab chunk while it is cache resident (one beam block per query in a single reusable scratch).
@@ -368,7 +420,7 @@
       (if (or (not ok) (fx= nk 0) (not (all-dim-ok qs (flatvecindex-dim idx) 0 nq)))
         (i64-vec-make (batch-lanes nq kk) -1)
         (flat-blocks idx (f64-zeros (fx+ 520 (fx* 64 (fx+ 4 (fx* 2 nk)))))
-          (qforms mc (metric-prep-all mc qs) (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx)) (fx- nq 1) nil) kk nk 0
+          (qforms-search mc (metric-prep-all mc qs) (flatvecindex-dim idx) (flat-width (flatvecindex-dim idx)) (fx- nq 1) nil) kk nk 0
           (i64-vec-make (batch-lanes nq kk) -1)))))
 
   ;; Lanes of an nq x k batch result: nq * k, or one past the packed-vector ceiling when that product passes it, so the
@@ -666,54 +718,94 @@
               (fx> lanes (fx- (avec-max-lanes) 520))
               (not (all-dim-ok qs (hnswindex-dim ix) 0 nq)))
         out
-        (let* ((v (hq-run ix (qforms mc (metric-prep-all mc qs) (hnswindex-dim ix) (hnswindex-rw ix) (fx- nq 1) nil) kk
+        (let* ((v (hq-run ix (qforms-search mc (metric-prep-all mc qs) (hnswindex-dim ix) (hnswindex-rw ix) (fx- nq 1) nil) kk
                     (beam-width ix (imax kk ef)))))
           (i32->i64 v 520 0 (fx* nq kk) out)))))
 
-  ;; Exact reported distances of the row-major slot results r (-1 lanes get +inf) of the prepared queries qs.
-  (def- slot-dists ((ix HnswIndex) (qs (vec f32-vec)) (r i64-vec) (k i64) (i i64) (d !f64-vec)) -> f64-vec
-    (if (fx>= i (i64-vec-len r)) d
+  ;; Overflow-safe dot of prepared query q (prescaled by sc) with stored row u of the HNSW slab.
+  (def- hnsw-dot-at ((ix HnswIndex) (q f32-vec) (sc f64) (u i64)) -> f64
+    (let* ((qs (if (f64= sc 1.0) q (f32-vec-scale q sc)))
+           (d (f32-vec-dot-at qs 0 (hnswindex-flat ix) (fx* u (hnswindex-rw ix)) (hnswindex-dim ix))))
+      (if (f64= sc 1.0) d (f64/ d sc))))
+
+  ;; Fill scales[i..n-1] with query-scale of each prepared query in qs.
+  (def- query-scales-loop ((qs (vec f32-vec)) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (query-scales-loop qs (fx+ i 1) n (f64-vec-set out i (query-scale (vec-ref qs i))))))
+
+  ;; Overflow-safe search query forms for a batch of prepared queries with precomputed scales scs.
+  (def- qforms-search-sc ((mc i64) (qs (vec f32-vec)) (scs f64-vec) (dim i64) (rw i64) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
+    (if (fx< i 0) (apply vec acc)
+      (qforms-search-sc mc qs scs dim rw (fx- i 1)
+        (cons (qform-search mc (vec-ref qs i) dim rw (f64-vec-ref scs i)) acc))))
+
+  ;; Exact reported distances for slots i..end-1 of one prepared query (prescaled qsc, scale sc, constant qc).
+  (def- slot-dists-q ((ix HnswIndex) (qsc f32-vec) (sc f64) (qc f64) (r i64-vec) (i i64) (end i64) (d !f64-vec)) -> !f64-vec
+    (if (fx>= i end) d
       (let* ((u (i64-vec-ref r i))
-             (q (vec-ref qs (fx/ i k)))
-             (mc (hnswindex-mc ix))
              (x (if (fx< u 0) 1.0e300
-                  (report-dist mc (f64- (f64+ (metric-qc mc (f32-vec-dot q q)) (f64* (hnswindex-ns ix) (f64-vec-ref (hnswindex-norms ix) u)))
-                                        (f64* (hnswindex-ds ix) (f32-vec-dot-at q 0 (hnswindex-flat ix) (fx* u (hnswindex-rw ix)) (hnswindex-dim ix))))))))
-        (slot-dists ix qs r k (fx+ i 1) (f64-vec-set d i x)))))
+                  (let* ((d0 (f32-vec-dot-at qsc 0 (hnswindex-flat ix) (fx* u (hnswindex-rw ix)) (hnswindex-dim ix)))
+                         (dot (if (f64= sc 1.0) d0 (f64/ d0 sc))))
+                    (report-dist (hnswindex-mc ix)
+                      (f64- (f64+ qc (f64* (hnswindex-ns ix) (f64-vec-ref (hnswindex-norms ix) u)))
+                            (f64* (hnswindex-ds ix) dot)))))))
+        (slot-dists-q ix qsc sc qc r (fx+ i 1) end (f64-vec-set d i x)))))
+
+  ;; Exact reported distances of the row-major slot results r (-1 lanes get +inf) of the prepared queries qs.
+  ;; Reuses precomputed per-query scales scs and hoists prescaling and query norm constant to once per query (O(dim)).
+  (def- slot-dists ((ix HnswIndex) (qs (vec f32-vec)) (scs f64-vec) (r i64-vec) (k i64) (qi i64) (d !f64-vec)) -> f64-vec
+    (let* ((base (fx* qi k))
+           (n (i64-vec-len r)))
+      (if (fx>= base n) d
+        (let* ((q (vec-ref qs qi))
+               (mc (hnswindex-mc ix))
+               (qc (metric-qc mc (if (fx= mc 0) (f32-vec-dot q q) 0.0)))
+               (sc (f64-vec-ref scs qi))
+               (qsc (if (f64= sc 1.0) q (f32-vec-scale q sc)))
+               (end (imin (fx+ base k) n)))
+          (slot-dists ix qs scs r k (fx+ qi 1) (slot-dists-q ix qsc sc qc r base end d))))))
 
   ;; Batch search with distances: (slot ids . exact distances), both nq*k row-major (-1 / +inf padded); used to merge
-  ;; the results of several shards.
+  ;; the results of several shards. Shares prepared queries and query-scale across search and distance recomputation.
   (def hnsw-search-batch-dist ((ix HnswIndex) (qs (vec f32-vec)) (k i64) (ef i64)) -> (pair i64-vec f64-vec)
-    (let* ((r (hnsw-search-batch ix qs k ef))
-           (kk (imax k 0)))
-      (cons r (cond
-                ((fx= kk 0) (f64-zeros 0))
-                ((or (not (hnsw-index-ok? ix)) (not (all-dim-ok qs (hnswindex-dim ix) 0 (len qs))))
-                 (f64-vec-make (i64-vec-len r) 1.0e300))
-                (t (slot-dists ix (metric-prep-all (hnswindex-mc ix) qs) r kk 0 (f64-zeros (i64-vec-len r))))))))
+    (let* ((kk (imax k 0))
+           (nq (len qs))
+           (mc (hnswindex-mc ix))
+           (lanes (batch-lanes nq kk))
+           ((out !i64-vec) (i64-vec-make lanes -1)))
+      (if (or (not (hnsw-index-ok? ix)) (fx= kk 0) (fx= nq 0) (fx= (hnswindex-n ix) 0)
+              (fx> lanes (fx- (avec-max-lanes) 520))
+              (not (all-dim-ok qs (hnswindex-dim ix) 0 nq)))
+        (cons out (if (fx= kk 0) (f64-zeros 0) (f64-vec-make lanes 1.0e300)))
+        (let* ((pqs (metric-prep-all mc qs))
+               (scs (query-scales-loop pqs 0 nq (f64-zeros nq)))
+               (v (hq-run ix (qforms-search-sc mc pqs scs (hnswindex-dim ix) (hnswindex-rw ix) (fx- nq 1) nil) kk
+                    (beam-width ix (imax kk ef))))
+               (r (i32->i64 v 520 0 (fx* nq kk) out)))
+          (cons r (slot-dists ix pqs scs r kk 0 (f64-zeros (i64-vec-len r))))))))
 
   ;; Up to k (id . dist) results accepted by pred from the sorted beam ids in lanes i..end-1 of v, with exact
-  ;; distances recomputed from the prepared query q (constant qc).
-  (def- beam-pairs ((ix HnswIndex) (q f32-vec) (qc f64) (v i32-vec) (i i64) (end i64) (k i64)
+  ;; distances recomputed from the prepared query q (constant qc, prescale sc).
+  (def- beam-pairs ((ix HnswIndex) (q f32-vec) (qc f64) (sc f64) (v i32-vec) (i i64) (end i64) (k i64)
                     (pred (fn (i64) bool)) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (or (fx>= i end) (fx<= k 0) (fx< (i32-vec-ref v i) 0)) (reverse acc)
       (let* ((u (i32-vec-ref v i)))
         (if (and (live ix u) (pred u))
-          (beam-pairs ix q qc v (fx+ i 1) end (fx- k 1) pred
+          (beam-pairs ix q qc sc v (fx+ i 1) end (fx- k 1) pred
             (cons (cons u (report-dist (hnswindex-mc ix)
                             (f64- (f64+ qc (f64* (hnswindex-ns ix) (f64-vec-ref (hnswindex-norms ix) u)))
-                                  (f64* (hnswindex-ds ix) (f32-vec-dot-at q 0 (hnswindex-flat ix) (fx* u (hnswindex-rw ix))
-                                                            (hnswindex-dim ix))))))
+                                  (f64* (hnswindex-ds ix) (hnsw-dot-at ix q sc u)))))
                   acc))
-          (beam-pairs ix q qc v (fx+ i 1) end k pred acc)))))
+          (beam-pairs ix q qc sc v (fx+ i 1) end k pred acc)))))
 
   ;; One beam of width ef, then the first k live results accepted by pred.
   (def- hnsw-beam ((ix HnswIndex) (query f32-vec) (k i64) (ef i64) (pred (fn (i64) bool))) -> (list (pair i64 f64))
     (let* ((mc (hnswindex-mc ix))
            (q (metric-prep mc query))
+           (sc (query-scale q))
            (pl (beam-width ix ef))
-           (v (hq-run ix (vec (qform mc q (hnswindex-dim ix) (hnswindex-rw ix))) pl pl)))
-      (beam-pairs ix q (metric-qc mc (f32-vec-dot q q)) v 520 (fx+ 520 pl) k pred nil)))
+           (v (hq-run ix (vec (qform-search mc q (hnswindex-dim ix) (hnswindex-rw ix) sc)) pl pl)))
+      (beam-pairs ix q (metric-qc mc (f32-vec-dot q q)) sc v 520 (fx+ 520 pl) k pred nil)))
 
   ;; Search the HNSW index for top-k nearest neighbors (allocates one scratch; returns nil on dim mismatch).
   (def hnsw-search ((idx HnswIndex) (q f32-vec) (k i64) (ef-search i64)) -> (list (pair i64 f64))
@@ -797,19 +889,19 @@
         ((fx<= matched (fx+ (fx* (fx/ n 10) 3) (fx/ (fx* (fxmod n 10) 3) 10))) 2)
         (t 3))))
 
-  ;; Exact reported distance of slot u from prepared query q (with query constant qc).
-  (def- slot-dist ((ix HnswIndex) (q f32-vec) (qc f64) (u i64)) -> f64
+  ;; Exact reported distance of slot u from prepared query q (with query constant qc and prescale sc).
+  (def- slot-dist ((ix HnswIndex) (q f32-vec) (qc f64) (sc f64) (u i64)) -> f64
     (report-dist (hnswindex-mc ix)
       (f64- (f64+ qc (f64* (hnswindex-ns ix) (f64-vec-ref (hnswindex-norms ix) u)))
-            (f64* (hnswindex-ds ix) (f32-vec-dot-at q 0 (hnswindex-flat ix) (fx* u (hnswindex-rw ix)) (hnswindex-dim ix))))))
+            (f64* (hnswindex-ds ix) (hnsw-dot-at ix q sc u)))))
 
   ;; Extract sorted results j..k-1 from a beam at lane 520 as ascending (slot . exact-dist) pairs.
-  (def- beam520-pairs ((ix HnswIndex) (q f32-vec) (qc f64) (s f64-vec) (j i64) (k i64)
+  (def- beam520-pairs ((ix HnswIndex) (q f32-vec) (qc f64) (sc f64) (s f64-vec) (j i64) (k i64)
                        (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (let* ((o (fx+ 524 (fx* 2 j))))
       (if (or (fx>= j k) (not (f64< (f64-vec-ref s o) 1.0e299))) (reverse acc)
         (let* ((u (f64->int (f64-vec-ref s (fx+ o 1)))))
-          (beam520-pairs ix q qc s (fx+ j 1) k (cons (cons u (slot-dist ix q qc u)) acc))))))
+          (beam520-pairs ix q qc sc s (fx+ j 1) k (cons (cons u (slot-dist ix q qc sc u)) acc))))))
 
   ;; Extract set bits of byte b at base slot base0 into chunk buf[0..511], keeping write count in buf[512].
   (def- pf-byte-bits ((ix HnswIndex) (b i64) (bit i64) (base0 i64) (n i64) (buf !i32-vec) (w i64)) -> !i32-vec
@@ -841,7 +933,7 @@
              (pf-scan-loop ix qf bm (fx+ bi 1) nbytes n (pf-byte-bits ix b 0 (fxshl bi 3) n buf w) s)))))))
 
   ;; Regime 1: Direct pre-filter exact SIMD scan over matching live slots in bm (100% Recall@k).
-  (def- hnsw-prefilter-scan ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (bm u8-vec))
+  (def- hnsw-prefilter-scan ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (sc f64) (k i64) (bm u8-vec))
       -> (list (pair i64 f64))
     (let* ((n (hnswindex-n ix))
            (kk (imin k n))
@@ -849,7 +941,7 @@
            ((s1 !f64-vec) (pf-scan-loop ix qf bm 0 (imin (u8-vec-len bm) (fxshr (fx+ n 7) 3)) n
                             (i32-vec-make 513 0) s0))
            (s2 (f64-beam-sort s1 520 kk)))
-      (beam520-pairs ix q qc s2 0 kk nil)))
+      (beam520-pairs ix q qc sc s2 0 kk nil)))
 
   ;; Clear skip[u] = 0 for each live set bit in byte b starting at base0.
   (def- bm-clear-bits ((ix HnswIndex) (b i64) (bit i64) (base0 i64) (n i64) (skip !u8-vec)) -> !u8-vec
@@ -889,7 +981,7 @@
 
   ;; Regime 2: Native predicate-aware HNSW traversal via f32-beam-search with skip mask (traverses through non-matching
   ;; nodes while keeping only matching live slots in the top-ef result heap; exact pre-filter fallback if < k found).
-  (def- hnsw-acorn-search ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (ef i64)
+  (def- hnsw-acorn-search ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (sc f64) (k i64) (ef i64)
                            (bm u8-vec) (matched i64)) -> (list (pair i64 f64))
     (let* ((n (hnswindex-n ix))
            (kk (imin k matched))
@@ -900,11 +992,11 @@
            (s3 (f64-beam-sort (filt-beam-descent ix qf skip (hnsw-scratch ix) ep0 (qkey ix qf ep0)
                                 (hnswindex-max-level ix) pl)
                  520 kk))
-           (res (beam520-pairs ix q qc s3 0 kk nil)))
-      (if (fx>= (length res) kk) res (hnsw-prefilter-scan ix q qf qc kk bm))))
+           (res (beam520-pairs ix q qc sc s3 0 kk nil)))
+      (if (fx>= (length res) kk) res (hnsw-prefilter-scan ix q qf qc sc kk bm))))
 
   ;; Regime 3: Fast HNSW beam with inline predicate and adaptive ef scaling (avoids building a skip mask).
-  (def- hnsw-highsel-pred ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (ef i64)
+  (def- hnsw-highsel-pred ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (sc f64) (k i64) (ef i64)
                            (sel-pct i64) (pred (fn (i64) bool))) -> (list (pair i64 f64))
     (let* ((n (hnswindex-n ix))
            (kk (imin k n))
@@ -912,16 +1004,16 @@
            (ef-sc (imax kk (fx/ (fx* (imax kk ef-c) 130) (imax 31 sel-pct))))
            (pl (beam-width ix ef-sc))
            (v (hq-run ix (vec qf) pl pl)))
-      (beam-pairs ix q qc v 520 (fx+ 520 pl) kk pred nil)))
+      (beam-pairs ix q qc sc v 520 (fx+ 520 pl) kk pred nil)))
 
   ;; Regime 3 (bitmap): Fast HNSW beam with inline bitmap filter and adaptive ef scaling (fallback to regime 2 if < k).
-  (def- hnsw-highsel-search ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (k i64) (ef i64)
+  (def- hnsw-highsel-search ((ix HnswIndex) (q f32-vec) (qf f32-vec) (qc f64) (sc f64) (k i64) (ef i64)
                              (bm u8-vec) (matched i64)) -> (list (pair i64 f64))
     (let* ((n (hnswindex-n ix))
            (kk (imin k matched))
            (sel-pct (imax 31 (fx/ (fx* matched 100) (imax 1 n))))
-           (res (hnsw-highsel-pred ix q qf qc kk ef sel-pct (lambda ((u i64)) (hnsw-bitmap-test bm u)))))
-      (if (fx>= (length res) kk) res (hnsw-acorn-search ix q qf qc kk ef bm matched))))
+           (res (hnsw-highsel-pred ix q qf qc sc kk ef sel-pct (lambda ((u i64)) (hnsw-bitmap-test bm u)))))
+      (if (fx>= (length res) kk) res (hnsw-acorn-search ix q qf qc sc kk ef bm matched))))
 
   ;; Strided sample of pred across 0..n-1 (up to 256 probes) to estimate selectivity without an O(N) scan.
   (def- sample-pred-hits ((pred (fn (i64) bool)) (i i64) (step i64) (n i64) (rem i64) (hits i64)) -> i64
@@ -939,12 +1031,13 @@
         (if (or (fx= plan 0) (fx< (u8-vec-len bm) need-bm) (not (fx= (f32-vec-len query) (hnswindex-dim idx)))) nil
           (let* ((mc (hnswindex-mc idx))
                  (q (metric-prep mc query))
-                 (qf (qform mc q (hnswindex-dim idx) (hnswindex-rw idx)))
+                 (sc (query-scale q))
+                 (qf (qform-search mc q (hnswindex-dim idx) (hnswindex-rw idx) sc))
                  (qc (metric-qc mc (f32-vec-dot q q))))
             (cond
-              ((fx= plan 1) (hnsw-prefilter-scan idx q qf qc k bm))
-              ((fx= plan 2) (hnsw-acorn-search idx q qf qc k ef bm matched))
-              (t (hnsw-highsel-search idx q qf qc k ef bm matched))))))))
+              ((fx= plan 1) (hnsw-prefilter-scan idx q qf qc sc k bm))
+              ((fx= plan 2) (hnsw-acorn-search idx q qf qc sc k ef bm matched))
+              (t (hnsw-highsel-search idx q qf qc sc k ef bm matched))))))))
 
   ;; Selectivity-aware filtered HNSW search accepting a slot predicate: for large n (> 2048), samples 256 slots first
   ;; to avoid an O(N) full-table scan on broad (> 30%) filters; builds a packed bitmap for low/medium selectivity or
@@ -963,9 +1056,10 @@
              (if (fx> est-pct 30)
                (let* ((mc (hnswindex-mc idx))
                       (q (metric-prep mc query))
-                      (qf (qform mc q (hnswindex-dim idx) (hnswindex-rw idx)))
+                      (sc (query-scale q))
+                      (qf (qform-search mc q (hnswindex-dim idx) (hnswindex-rw idx) sc))
                       (qc (metric-qc mc (f32-vec-dot q q)))
-                      (res (hnsw-highsel-pred idx q qf qc k ef est-pct pred)))
+                      (res (hnsw-highsel-pred idx q qf qc sc k ef est-pct pred)))
                  (if (fx>= (length res) k) res
                    (let* ((bp (hnsw-bitmap-from-pred n pred)))
                      (hnsw-search-filtered-bitmap idx query k ef (car bp) (cdr bp)))))
@@ -1701,14 +1795,14 @@
   (def- ivf-np ((ix IvfSq8Index) (nprobe i64)) -> i64
     (imax 1 (imin nprobe (ivfsq8index-nlist ix))))
 
-  ;; Sorted IVF results j..k-1 as ascending (external id . dist) pairs.
-  (def- ivf-results ((ix IvfSq8Index) (s f64-vec) (qc f64) (j i64) (k i64) (acc (list (pair i64 f64))))
+  ;; Sorted IVF results j..k-1 as ascending (external id . dist) pairs (unscaling qform-search keys by ds / sc before adding qc).
+  (def- ivf-results ((ix IvfSq8Index) (s f64-vec) (qc f64) (sc f64) (j i64) (k i64) (acc (list (pair i64 f64))))
       -> (list (pair i64 f64))
     (let* ((o (fx+ 524 (fx* 2 j))))
       (if (or (fx>= j k) (not (f64< (f64-vec-ref s o) 1.0e299))) (reverse acc)
-        (ivf-results ix s qc (fx+ j 1) k
+        (ivf-results ix s qc sc (fx+ j 1) k
           (cons (cons (ivf-ext ix (f64->int (f64-vec-ref s (fx+ o 1))))
-                      (report-dist (ivfsq8index-mc ix) (f64+ (f64-vec-ref s o) qc)))
+                      (report-dist (ivfsq8index-mc ix) (f64+ (f64* (ivfsq8index-ds ix) (f64/ (f64-vec-ref s o) sc)) qc)))
                 acc)))))
 
   ;; Probe the nprobe nearest lists and scan them with the SIMD gather-dot; top-k ascending (nil on dim mismatch or forged index).
@@ -1720,8 +1814,9 @@
              (kk (imin k (ivfsq8index-n idx)))
              (mc (ivfsq8index-mc idx))
              (q (metric-prep mc query))
-             (s (ivf-topk idx (f64-zeros (fx+ 528 (fx* 2 (fx+ kk np)))) (qform mc q (ivfsq8index-dim idx) (row-width (ivfsq8index-dim idx))) kk np)))
-        (ivf-results idx s (metric-qc mc (f32-vec-dot q q)) 0 kk nil))))
+             (sc (query-scale q))
+             (s (ivf-topk idx (f64-zeros (fx+ 528 (fx* 2 (fx+ kk np)))) (qform-search mc q (ivfsq8index-dim idx) (row-width (ivfsq8index-dim idx)) sc) kk np)))
+        (ivf-results idx s (metric-qc mc (f32-vec-dot q q)) sc 0 kk nil))))
 
   ;; Batch IVF search sharing one scratch: nq*k external ids (row-major, -1 padded). At most n results exist per query,
   ;; so the scratch and beams use nk = min(k, n) while rows keep stride k.
@@ -1734,7 +1829,7 @@
       (if (or (not ok) (fx= nk 0) (fx= (len qs) 0) (not (all-dim-ok qs (ivfsq8index-dim idx) 0 (len qs))))
         (i64-vec-make (batch-lanes (len qs) kk) -1)
         (ivf-batch idx (f64-zeros (fx+ 528 (fx* 2 (fx+ nk np))))
-          (qforms mc (metric-prep-all mc qs) (ivfsq8index-dim idx) (row-width (ivfsq8index-dim idx)) (fx- (len qs) 1) nil) kk nk np 0
+          (qforms-search mc (metric-prep-all mc qs) (ivfsq8index-dim idx) (row-width (ivfsq8index-dim idx)) (fx- (len qs) 1) nil) kk nk np 0
           (i64-vec-make (batch-lanes (len qs) kk) -1)))))
 
   ;; Search query form i of an IVF batch (nk results) into the shared scratch, then emit its ids into a row of stride k.
