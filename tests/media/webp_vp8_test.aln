@@ -1419,29 +1419,21 @@
 
 ;; Builds a compact RFC 6386 VP8 skip-all keyframe of size (w, h) (all-1 bits with skip-prob=1 -> I16x16 TM_PRED skip=1).
 (def- mk-vp8-skip-frame ((w i64) (h i64)) -> str
-  (let* ((mbw (fxshr (fx+ w 15) 4))
-         (mbh (fxshr (fx+ h 15) 4))
-         (mbs (fx* mbw mbh))
+  (let* ((mbs (fx* (fxshr (fx+ w 15) 4) (fxshr (fx+ h 15) 4)))
          (p0-hdr (be-finish (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 1)))
-         (pad-n (fx+ mbs 64))
-         (p0 (cat p0-hdr (bytes-from-tvec (u8-vec-make pad-n 255) 0 pad-n))))
-    (mk-vp8-frame w h p0 (bytes-u32 0))))
+         (pad-n (fx+ mbs 64)))
+    (mk-vp8-frame w h (cat p0-hdr (bytes-from-tvec (u8-vec-make pad-n 255) 0 pad-n)) (bytes-u32 0))))
 
 ;; Verifies one pixel at byte offset o in u8-vec v matches expected straight RGBA (r, g, b, a).
 (def- px-eq? ((v u8-vec) (o i64) (r i64) (g i64) (b i64) (a i64)) -> bool
-  (and (fx= (u8-vec-ref v o) r)
-       (fx= (u8-vec-ref v (fx+ o 1)) g)
-       (fx= (u8-vec-ref v (fx+ o 2)) b)
-       (fx= (u8-vec-ref v (fx+ o 3)) a)))
+  (and (fx= (u8-vec-ref v o) r) (fx= (u8-vec-ref v (fx+ o 1)) g) (fx= (u8-vec-ref v (fx+ o 2)) b) (fx= (u8-vec-ref v (fx+ o 3)) a)))
 
 ;; Exact libwebp BlendPixelNonPremult reference for one RGBA pixel (dr,dg,db,da) over (sr,sg,sb,sa).
 (def- ref-blend-rgba ((dr i64) (dg i64) (db i64) (da i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> i64
   (cond
     ((fx= sa 255) (fxor sr (fxor (fxshl sg 8) (fxor (fxshl sb 16) 4278190080))))
     ((fx= sa 0) (fxor dr (fxor (fxshl dg 8) (fxor (fxshl db 16) (fxshl da 24)))))
-    (t (let* ((dfa (fxshr (fx* da (fx- 256 sa)) 8))
-              (ba (fx+ sa dfa))
-              (sc (if (fx= ba 0) 0 (fx/ 16777216 ba)))
+    (t (let* ((dfa (fxshr (fx* da (fx- 256 sa)) 8)) (ba (fx+ sa dfa)) (sc (if (fx= ba 0) 0 (fx/ 16777216 ba)))
               (r0 (fxshr (fx* (fx+ (fx* sr sa) (fx* dr dfa)) sc) 24))
               (g0 (fxshr (fx* (fx+ (fx* sg sa) (fx* dg dfa)) sc) 24))
               (b0 (fxshr (fx* (fx+ (fx* sb sa) (fx* db dfa)) sc) 24)))
@@ -1471,16 +1463,17 @@
 
 ;; Verifies every pixel i..n of got matches ref-blend-rgba(f0[i], f1[i]) bit-for-bit.
 (def- check-blend-matrix ((f0 u8-vec) (f1 u8-vec) (got u8-vec) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    t
+  (if (fx>= i n) t
     (let* ((o (fxshl i 2))
-           (want (ref-blend-rgba (u8-vec-ref f0 o) (u8-vec-ref f0 (fx+ o 1))
-                                 (u8-vec-ref f0 (fx+ o 2)) (u8-vec-ref f0 (fx+ o 3))
-                                 (u8-vec-ref f1 o) (u8-vec-ref f1 (fx+ o 1))
-                                 (u8-vec-ref f1 (fx+ o 2)) (u8-vec-ref f1 (fx+ o 3)))))
-      (if (fx= (u8-vec-u32-at got o) want)
-        (check-blend-matrix f0 f1 got (fx+ i 1) n)
-        nil))))
+           (want (ref-blend-rgba (u8-vec-ref f0 o) (u8-vec-ref f0 (fx+ o 1)) (u8-vec-ref f0 (fx+ o 2)) (u8-vec-ref f0 (fx+ o 3))
+                                 (u8-vec-ref f1 o) (u8-vec-ref f1 (fx+ o 1)) (u8-vec-ref f1 (fx+ o 2)) (u8-vec-ref f1 (fx+ o 3)))))
+      (if (fx= (u8-vec-u32-at got o) want) (check-blend-matrix f0 f1 got (fx+ i 1) n) nil))))
+
+;; Encodes raw RGBA u8-vec as a VP8L chunk payload (without 20-byte RIFF/VP8L header).
+(def- enc-vp8l-body ((w i64) (h i64) (rgba u8-vec)) -> str
+  (match (img/image-make w h 4 8 rgba)
+    ((res/Ok im) (match (wenc/encode im nil (c/codec-default-limits)) ((res/Ok wb) (strip-vp8l-riff wb)) ((res/Err _) "")))
+    ((res/Err _) "")))
 
 ;; Extracts raw VP8L chunk payload bytes from an encoded lossless WebP RIFF container.
 (def- strip-vp8l-riff ((w str)) -> str
@@ -1682,17 +1675,30 @@
     (let ((p (u8-vec-ref upd i)))
       (m2e-encode-p0-upd-probs (if (fx< i 8) (be-put-u (be-put e 1 p) (fx+ 100 (fx* i 13)) 8) (be-put e 0 p)) upd (fx+ i 1)))))
 
-;; Group 18: Wave M2E animated alpha-over 256x16 LUT/SWAR parity, odd-width ALPH filters 0..3, R5 budgeted VP8L, & P0 prob updates.
+;; Fills deterministic alpha plane with levels quantized values (levels <= 0 => full 0..255 gradient).
+(def- m2h-fill-pal-a! ((i i64) (n i64) (levels i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out
+    (let ((v (if (fx> levels 1) (fx* (fxmod (fx+ (fx* i 7) 3) levels) (fx/ 255 (fx- levels 1))) (fxand (fx+ (fx* i 29) (fxshr i 3)) 255))))
+      (m2h-fill-pal-a! (fx+ i 1) n levels (u8-vec-set out i v)))))
+
+;; Packs alpha bytes into the green channel of an opaque RGBA u8-vec for VP8L ALPH compression.
+(def- m2h-pack-green! ((a u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out (m2h-pack-green! a (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) (fxor 4278190080 (fxshl (u8-vec-ref a i) 8))))))
+
+;; Encodes filtered alpha plane via VP8L (comp=1) with optional palette levels into a valid VP8X+ALPH+VP8 WebP.
+(def- m2h-check-vp8l-alph ((w i64) (h i64) (flt i64) (levels i64)) -> bool
+  (let* ((n (fx* w h)) (want (m2h-fill-pal-a! 0 n levels (u8-vec-make n 0)))
+         (falph (m2e-fwd-alph! want w h flt 0 (u8-vec-make n 0)))
+         (vp8l-raw (enc-vp8l-body w h (m2h-pack-green! falph 0 n (u8-vec-make (fxshl n 2) 0))))
+         (alph-pay (cat (bytes-u8 (fxor (fxshl flt 2) 1)) (sub vp8l-raw 5 (len vp8l-raw))))
+         (wbytes (riff-webp (cat (mk-vp8x 16 w h) (cat (riff-chunk "ALPH" alph-pay) (riff-chunk "VP8 " (mk-vp8-skip-frame w h)))))))
+    (match (webp/webp-decode wbytes) ((res/Ok im) (m2e-check-alpha? (img/image-bytes im) want 0 n)) ((res/Err _) nil))))
+
+;; Group 18: Wave M2E/M2H animated alpha-over 256x16 LUT/SWAR parity, odd-width & VP8L/palette ALPH filters 0..3, R5 budgeted VP8L, & P0 prob updates.
 (def- test-m2e-anim-alpha-and-vp8-opts () -> i64 (!io)
   (let* ((das (vec 0 1 2 3 17 63 64 127 128 191 224 251 252 253 254 255))
          (m2 (fill-m2e-alpha256! (u8-vec-make 16384 0) (u8-vec-make 16384 0) das 0))
-         (f0 (car m2)) (f1 (cdr m2))
-         (p0 (match (img/image-make 256 16 4 8 f0)
-               ((res/Ok im) (match (wl/webp-lossless-encode im) ((res/Ok w) (strip-vp8l-riff w)) ((res/Err _) "")))
-               ((res/Err _) "")))
-         (p1 (match (img/image-make 256 16 4 8 f1)
-               ((res/Ok im) (match (wl/webp-lossless-encode im) ((res/Ok w) (strip-vp8l-riff w)) ((res/Err _) "")))
-               ((res/Err _) "")))
+         (f0 (car m2)) (f1 (cdr m2)) (p0 (enc-vp8l-body 256 16 f0)) (p1 (enc-vp8l-body 256 16 f1))
          ;; Partial rect 24x8 at (8, 4) with semi-transparent pixels -> exercises blend-semi-span! (cp != sp) + dispose=1!
          (p2-raw (mk-solid-vp8l-raw 24 8 180 90 45 128))
          (p3-raw (mk-solid-vp8l-raw 256 16 11 22 33 255))
@@ -1703,26 +1709,25 @@
                                     (mk-anmf 0 0 256 16 10 1 0 (riff-chunk "VP8L" p3-raw)))))))
          (f-a256 (check (match (webp/webp-decode-anim anim-256 (webp/webp-anim-default-limits))
                           ((res/Ok an)
-                           (let* ((frs (webp/webpanimation-frames an))
-                                  (im0 (webp/webpframe-image (car frs)))
-                                  (im1 (webp/webpframe-image (car (cdr frs))))
-                                  (im2 (webp/webpframe-image (car (cdr (cdr frs)))))
-                                  (im3 (webp/webpframe-image (car (cdr (cdr (cdr frs))))))
-                                  (b2 (img/image-bytes im2))
-                                  (o2 (fxshl (fx+ (fx* 4 256) 8) 2))
-                                  (b1 (img/image-bytes im1))
+                           (let* ((frs (webp/webpanimation-frames an)) (im0 (webp/webpframe-image (nth 0 frs)))
+                                  (b1 (img/image-bytes (webp/webpframe-image (nth 1 frs))))
+                                  (b2 (img/image-bytes (webp/webpframe-image (nth 2 frs))))
+                                  (im3 (webp/webpframe-image (nth 3 frs))) (o2 (fxshl (fx+ (fx* 4 256) 8) 2))
                                   (want2 (ref-blend-rgba (u8-vec-ref b1 o2) (u8-vec-ref b1 (fx+ o2 1))
-                                                         (u8-vec-ref b1 (fx+ o2 2)) (u8-vec-ref b1 (fx+ o2 3))
-                                                         180 90 45 128)))
+                                                         (u8-vec-ref b1 (fx+ o2 2)) (u8-vec-ref b1 (fx+ o2 3)) 180 90 45 128)))
                              (and (u8-vec-eq-range (img/image-bytes im0) 0 f0 0 16384)
-                                  (check-blend-matrix f0 f1 b1 0 4096)
-                                  (fx= (u8-vec-u32-at b2 o2) want2)
+                                  (check-blend-matrix f0 f1 b1 0 4096) (fx= (u8-vec-u32-at b2 o2) want2)
                                   (px-eq? (img/image-bytes im3) 0 11 22 33 255))))
                           ((res/Err _) nil))
                         "m2e 256x16 all-256 sa x 16 da LUT/SWAR parity + partial blend-semi-span! + full overwrite"))
-         (f-odd (check (and (m2e-check-alph-geom 1 13 0) (m2e-check-alph-geom 3 13 0) (m2e-check-alph-geom 5 13 0)
-                            (m2e-check-alph-geom 17 13 0) (m2e-check-alph-geom 33 13 0))
-                       "m2e odd widths (1,3,5,17,33) x raw ALPH filters 0..3 exact parity"))
+         (f-odd (check (and (m2e-check-alph-geom 1 1 0) (m2e-check-alph-geom 1 13 0) (m2e-check-alph-geom 3 5 0)
+                            (m2e-check-alph-geom 3 13 0) (m2e-check-alph-geom 5 7 0) (m2e-check-alph-geom 5 13 0)
+                            (m2e-check-alph-geom 17 13 0) (m2e-check-alph-geom 17 19 0) (m2e-check-alph-geom 33 13 0)
+                            (m2e-check-alph-geom 65 9 0)
+                            (m2h-check-vp8l-alph 17 19 3 0) (m2h-check-vp8l-alph 65 65 3 0)
+                            (m2h-check-vp8l-alph 65 65 1 16) (m2h-check-vp8l-alph 65 65 3 64)
+                            (m2h-check-vp8l-alph 65 65 2 2))
+                       "m2e/m2h odd widths (1..65) raw ALPH 0..3 + VP8L ALPH (comp=1) grad/horiz/vert + deferred palette (2/16/64)"))
          ;; Lossless ALPH >= 4,096 px (64x64) exercising R5 flt=17 budgeted path + tiny max-work rejection!
          (a64-raw (mk-solid-vp8l-raw 64 64 0 173 0 255))
          (a64-pay (cat (bytes-u8 1) (sub a64-raw 5 (len a64-raw))))

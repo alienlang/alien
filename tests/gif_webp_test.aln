@@ -13,6 +13,7 @@
 (import webp_encode :as we)
 (import webp_encode_p0 :as wep)
 (import webp_encode_huff :as weh)
+(import webp :as wa)
 (import media_decode :as md)
 (import media_frame :as mf)
 (import bmp :as bmp)
@@ -2205,6 +2206,306 @@
          (check-m2g-pal-strided-and-runcache)
          ok-esc ok-trunc ok-neg)))
 
+;; Packs a 24-bit unsigned little-endian integer as a 3-byte string.
+(def- m2h-u24 ((v i64)) -> str (sub (bytes-u32 v) 0 3))
+
+;; Wraps payload bytes in a RIFF chunk with optional even-length padding byte.
+(def- m2h-chunk ((tag str) (body str)) -> str
+  (cat tag (bytes-u32 (len body)) body (if (fx= (fxand (len body) 1) 1) (bytes-byte 0) "")))
+
+;; Wraps concatenated WebP chunks in a RIFF/WEBP container.
+(def- m2h-riff ((body str)) -> str (cat "RIFF" (bytes-u32 (fx+ (len body) 4)) "WEBP" body))
+
+;; Builds a VP8X extended WebP header chunk for canvas (w, h).
+(def- m2h-vp8x ((flags i64) (w i64) (h i64)) -> str
+  (m2h-chunk "VP8X" (cat (bytes-u32 flags) (m2h-u24 (fx- w 1)) (m2h-u24 (fx- h 1)))))
+
+;; Builds an ANIM chunk with background color and loop count.
+(def- m2h-anim ((bg i64) (loops i64)) -> str (m2h-chunk "ANIM" (cat (bytes-u32 bg) (u16 loops))))
+
+;; Builds an ANMF animation frame chunk with sub-rect (x, y, w, h), duration, blend, dispose, and inner chunks.
+(def- m2h-anmf ((x i64) (y i64) (w i64) (h i64) (dur i64) (blend i64) (disp i64) (inner str)) -> str
+  (m2h-chunk "ANMF" (cat (m2h-u24 (fxshr x 1)) (m2h-u24 (fxshr y 1)) (m2h-u24 (fx- w 1))
+                         (m2h-u24 (fx- h 1)) (m2h-u24 dur) (bytes-byte (fxor (fxshl blend 1) disp)) inner)))
+
+;; Reference libwebp BlendPixelNonPremult for one packed RGBA u32 pair.
+(def- m2h-ref-blend ((dst i64) (src i64)) -> i64
+  (let ((sa (fxshr src 24)))
+    (cond
+      ((fx= sa 0) dst)
+      ((fx= sa 255) src)
+      (t (let* ((da (fxshr dst 24)) (dfa (fxshr (fx* da (fx- 256 sa)) 8)) (ba (fx+ sa dfa))
+                (sc (fx/ 16777216 ba))
+                (r (fxshr (fx* (fx+ (fx* (fxand src 255) sa) (fx* (fxand dst 255) dfa)) sc) 24))
+                (g (fxshr (fx* (fx+ (fx* (fxand (fxshr src 8) 255) sa) (fx* (fxand (fxshr dst 8) 255) dfa)) sc) 24))
+                (b (fxshr (fx* (fx+ (fx* (fxand (fxshr src 16) 255) sa) (fx* (fxand (fxshr dst 16) 255) dfa)) sc) 24)))
+           (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl ba 24)))))))))
+
+;; Encodes raw RGBA u8-vec as a VP8L chunk body (without 20-byte RIFF/VP8L header).
+(def- m2h-enc-vp8l-body ((w i64) (h i64) (rgba u8-vec) (pal bool)) -> str
+  (let ((wb (ok (webp/webp-lossless-encode-with-opts (ok (img/image-make w h 4 8 rgba))
+                  (webp/webp-encode-opts 0 pal t 0 0) (c/codec-default-limits)))))
+    (sub wb 20 (fx+ 20 (c/u32le wb 16)))))
+
+;; Verifies composited canvas sub-rect [fx..fx+fw) x [fy..fy+fh) against BlendPixelNonPremult(f0, f1).
+(def- m2h-check-blend-parity? ((got u8-vec) (f0 u8-vec) (f1 u8-vec) (cw i64) (fx i64) (fy i64)
+                               (fw i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((y (fx/ i fw)) (x (fx- i (fx* y fw)))
+           (co (fxshl (fx+ (fx* (fx+ fy y) cw) (fx+ fx x)) 2)) (so (fxshl i 2)))
+      (if (not (fx= (u8-vec-u32-at got co) (m2h-ref-blend (u8-vec-u32-at f0 so) (u8-vec-u32-at f1 so))))
+        nil
+        (m2h-check-blend-parity? got f0 f1 cw fx fy fw (fx+ i 1) n)))))
+
+;; Verifies composited canvas sub-rect [fx..fx+fw) x [fy..fy+fh) equals src pixel-for-pixel (overwrite mode).
+(def- m2h-check-rect-eq? ((got u8-vec) (src u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((y (fx/ i fw)) (x (fx- i (fx* y fw)))
+           (co (fxshl (fx+ (fx* (fx+ fy y) cw) (fx+ fx x)) 2)))
+      (if (not (fx= (u8-vec-u32-at got co) (u8-vec-u32-at src (fxshl i 2))))
+        nil
+        (m2h-check-rect-eq? got src cw fx fy fw (fx+ i 1) n)))))
+
+;; Fills a (w x h) RGBA pair exercising da in {0, 1, 127, 254, 255} and sa across 0..255 (opaque & semi runs).
+(def- m2h-fill-pair! ((f0 !u8-vec) (f1 !u8-vec) (w i64) (i i64) (n i64)) -> (pair u8-vec u8-vec)
+  (if (fx>= i n) (cons f0 f1)
+    (let* ((y (fx/ i w)) (x (fx- i (fx* y w))) (o (fxshl i 2)) (ym (fxmod y 5))
+           (da (cond ((fx= ym 0) 255) ((fx= ym 1) 0) ((fx= ym 2) 127) ((fx= ym 3) 254) (t 1)))
+           (sa (cond ((fx< x 6) 0) ((fx< x 12) 255) ((fx= x 12) 120) ((fx= x 13) 255)
+                     (t (fxand (fx+ x (fx* y 17)) 255))))
+           (dpx (fxor (fxand (fx* x 13) 255) (fxor (fxshl (fxand (fx* y 23) 255) 8)
+                      (fxor (fxshl (fxand (fx+ x y) 255) 16) (fxshl da 24)))))
+           (spx (fxor (fxand (fx+ (fx* x 19) 5) 255) (fxor (fxshl (fxand (fx+ (fx* y 31) 11) 255) 8)
+                      (fxor (fxshl (fxand (fx+ (fx* x 7) (fx* y 3)) 255) 16) (fxshl sa 24))))))
+      (m2h-fill-pair! (u8-vec-set-u32 f0 o dpx) (u8-vec-set-u32 f1 o spx) w (fx+ i 1) n))))
+
+;; Verifies a 3-frame animation (blend=1/disp=0, blend=0/disp=1, full overwrite) against m2h-ref-blend.
+(def- m2h-check-anim-blend ((cw i64) (ch i64) (fx i64) (fy i64) (fw i64) (fh i64)) -> bool
+  (let* ((n (fx* fw fh))
+         (pr (m2h-fill-pair! (u8-vec-make (fxshl n 2) 0) (u8-vec-make (fxshl n 2) 0) fw 0 n))
+         (f0 (car pr)) (f1 (cdr pr))
+         (a0 (m2h-anmf fx fy fw fh 40 1 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body fw fh f0 nil))))
+         (a1 (m2h-anmf fx fy fw fh 40 0 1 (m2h-chunk "VP8L" (m2h-enc-vp8l-body fw fh f1 nil))))
+         (a2 (m2h-anmf 0 0 cw ch 40 1 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body cw ch (u8-vec-make (fxshl (fx* cw ch) 2) 255) t))))
+         (wb (m2h-riff (cat (m2h-vp8x 18 cw ch) (cat (m2h-anim 0 0) (cat a0 (cat a1 a2)))))))
+    (match (wa/webp-decode-anim wb (wa/webp-anim-default-limits))
+      ((res/Err _) nil)
+      ((res/Ok an)
+       (let ((frs (wa/webpanimation-frames an)))
+         (if (not (fx= (len frs) 3)) nil
+           (and (m2h-check-blend-parity? (img/image-bytes (wa/webpframe-image (nth 1 frs))) f0 f1 cw fx fy fw 0 n)
+                (fx= (u8-vec-u32-at (img/image-bytes (wa/webpframe-image (nth 2 frs))) 0) 4294967295))))))))
+
+;; Fills a 64x64 RGBA buffer with 64 distinct colors (8-bit palette, shift=0) across transparent, semi, and opaque alpha.
+(def- m2h-fill-pal64! ((i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out
+    (let* ((c (fxmod (fx+ (fx* i 7) 3) 64))
+           (r (fxand (fx+ (fx* c 17) 5) 255)) (g (fxand (fx+ (fx* c 31) 11) 255))
+           (b (fxand (fx+ (fx* c 43) 19) 255))
+           (a (cond ((fx= c 0) 0) ((fx< c 32) 255) (t (fx+ 40 (fx* c 3)))))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))))
+      (m2h-fill-pal64! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Fills a solid packed RGBA u32 buffer of length n pixels.
+(def- m2h-fill-solid! ((i i64) (n i64) (px i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out (m2h-fill-solid! (fx+ i 1) n px (u8-vec-set-u32 out (fxshl i 2) px))))
+
+;; Writes 64x64 forward-subtract-green pixels into a fixed 8/9-bit VP8L bitstream and fills expected RGBA buffer.
+(def- m2h-write-sg-pxs! ((out !u8-vec) (p i64) (exp !u8-vec) (i i64)) -> (pair (pair u8-vec i64) u8-vec)
+  (if (fx>= i 4096) (cons (cons out p) exp)
+    (let* ((y (fxshr i 6)) (x (fxand i 63)) (ym (fxmod y 5))
+           (r0 (fxand (fx+ (fx* x 7) (fx+ (fx* y 11) 5)) 255))
+           (g0 (fxand (fx+ (fx* x 13) (fx+ (fx* y 5) 17)) 255))
+           (b0 (fxand (fx+ (fx* x 19) (fx+ (fx* y 3) 29)) 255))
+           (a0 (cond ((fx= ym 0) 255) ((fx= ym 1) 0) ((fx= ym 2) 127) ((fx= ym 3) 254) (t 1)))
+           (rg (fxand (fx- r0 g0) 255)) (bg (fxand (fx- b0 g0) 255))
+           (gn (if (fx< g0 232) 8 9)) (gc (if (fx< g0 232) (revb g0 8 0) (revb (fx+ g0 232) 9 0)))
+           ((s1 !u8-vec) (put-bits out p gc gn))
+           ((s2 !u8-vec) (put-bits s1 (fx+ p gn) (revb rg 8 0) 8))
+           ((s3 !u8-vec) (put-bits s2 (fx+ (fx+ p gn) 8) (revb bg 8 0) 8))
+           ((s4 !u8-vec) (put-bits s3 (fx+ (fx+ p gn) 16) (revb a0 8 0) 8))
+           (px (fxor r0 (fxor (fxshl g0 8) (fxor (fxshl b0 16) (fxshl a0 24))))))
+      (m2h-write-sg-pxs! s4 (fx+ (fx+ p gn) 24) (u8-vec-set-u32 exp (fxshl i 2) px) (fx+ i 1)))))
+
+;; Builds a 64x64 VP8L chunk body whose sole transform is subtract-green (kind=2), plus expected RGBA.
+(def- m2h-mk-subgreen-64 () -> (pair str u8-vec)
+  (let* (((b0 !u8-vec) (put-bits (put-bits (u8-vec-make 18432 0) 0 47 8)
+                         8 (fxor 63 (fxor (fxshl 63 14) (fxshl 1 28))) 32))
+         ;; Transform list: has=1, kind=2 (subtract-green), has=0 -> 4 bits 0b0101 = 5.
+         ((b1 !u8-vec) (put-bits b0 40 5 4))
+         ;; Main image: cache=0, meta=0, then 5 fixed-8/9-bit trees (matching vp8l-raw-subimage).
+         (p0 46)
+         ((s0 !u8-vec) (put-bits (put-bits b1 p0 18 5) (fx+ p0 38) 9 6))
+         ((s1 !u8-vec) (put-bits (put-bits (put-bits (put-bits (put-bits (put-bits s0 (fx+ p0 277) 255 8)
+                                 (fx+ p0 285) 255 8) (fx+ p0 293) 255 8) (fx+ p0 301) 255 8)
+                                 (fx+ p0 309) 255 8) (fx+ p0 317) 255 8))
+         (p1 (fx+ p0 325))
+         ((s2 !u8-vec) (put-bits (put-bits s1 p1 16 5) (fx+ p1 38) 1 3))
+         ((s3 !u8-vec) (put-bits (put-bits s2 (fx+ p1 42) 16 5) (fx+ p1 80) 1 3))
+         ((s4 !u8-vec) (put-bits (put-bits s3 (fx+ p1 84) 16 5) (fx+ p1 122) 1 3))
+         ((s5 !u8-vec) (put-bits s4 (fx+ p1 126) 1 4))
+         (res (m2h-write-sg-pxs! s5 (fx+ p1 130) (u8-vec-make 16384 0) 0))
+         (nbytes (fxshr (fx+ (cdr (car res)) 7) 3)))
+    (cons (bytes-from-tvec (car (car res)) 0 nbytes) (cdr res))))
+
+;; Verifies Opus LOW (a) & (b): partial 64x64 VP8L animation frames with 8-bit palette (shift=0) and subtract-green (kind=2).
+(def- m2h-check-partial-pal-and-sg () -> bool
+  (let* ((bgpx (fxor 17 (fxor (fxshl 93 8) (fxor (fxshl 141 16) (fxshl 200 24)))))
+         (bg80 (m2h-fill-solid! 0 6400 bgpx (u8-vec-make 25600 0)))
+         (bg64 (m2h-fill-solid! 0 4096 bgpx (u8-vec-make 16384 0)))
+         (bg-body (m2h-enc-vp8l-body 80 80 bg80 t))
+         (pal-rgba (m2h-fill-pal64! 0 4096 (u8-vec-make 16384 0)))
+         (pal-body (m2h-enc-vp8l-body 64 64 pal-rgba t))
+         ;; Verify pal-body genuinely encodes single transform kind=3 with pal_n=64 (shift=0 -> lib/webp_transform.aln:608).
+         (pal-hdr-ok (and (fx= (fxand (byte pal-body 5) 7) 7)
+                          (fx= (fxand (fxor (fxshr (byte pal-body 5) 3) (fxshl (byte pal-body 6) 5)) 255) 63)))
+         (sg-pair (m2h-mk-subgreen-64)) (sg-body (car sg-pair)) (sg-rgba (cdr sg-pair))
+         ;; Verify sg-body genuinely encodes single transform kind=2 (subtract-green -> lib/webp_transform.aln:603).
+         (sg-hdr-ok (fx= (fxand (byte sg-body 5) 15) 5))
+         (wb (m2h-riff (cat (m2h-vp8x 18 80 80) (m2h-anim 0 0)
+                            (m2h-anmf 4 4 64 64 20 1 1 (m2h-chunk "VP8L" pal-body))
+                            (m2h-anmf 4 4 64 64 20 1 1 (m2h-chunk "VP8L" sg-body))
+                            (m2h-anmf 0 0 80 80 20 1 0 (m2h-chunk "VP8L" bg-body))
+                            (m2h-anmf 4 4 64 64 20 0 0 (m2h-chunk "VP8L" pal-body))
+                            (m2h-anmf 0 0 80 80 20 1 0 (m2h-chunk "VP8L" bg-body))
+                            (m2h-anmf 4 4 64 64 20 0 0 (m2h-chunk "VP8L" sg-body))))))
+    (match (wa/webp-decode-anim wb (wa/webp-anim-default-limits))
+      ((res/Err _) nil)
+      ((res/Ok an)
+       (let* ((frs (wa/webpanimation-frames an))
+              (b0 (img/image-bytes (wa/webpframe-image (nth 0 frs))))
+              (b1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+              (b3 (img/image-bytes (wa/webpframe-image (nth 3 frs))))
+              (b5 (img/image-bytes (wa/webpframe-image (nth 5 frs)))))
+         (and pal-hdr-ok sg-hdr-ok (fx= (len frs) 6)
+              (m2h-check-rect-eq? b0 pal-rgba 80 4 4 64 0 4096)
+              (fx= (u8-vec-u32-at b0 0) 0)
+              (m2h-check-rect-eq? b1 sg-rgba 80 4 4 64 0 4096)
+              (fx= (u8-vec-u32-at b1 0) 0)
+              (m2h-check-blend-parity? b3 bg64 pal-rgba 80 4 4 64 0 4096)
+              (fx= (u8-vec-u32-at b3 0) bgpx)
+              (m2h-check-blend-parity? b5 bg64 sg-rgba 80 4 4 64 0 4096)
+              (fx= (u8-vec-u32-at b5 0) bgpx)))))))
+
+;; Verifies Opus LOW (c): partial key frames with dispose=1 (fresh + non-empty canvas move-c2? hand-over & clear).
+(def- m2h-check-partial-key-dispose1 () -> bool
+  (let* ((cA (fxor 200 (fxor (fxshl 40 8) (fxor (fxshl 60 16) (fxshl 255 24)))))
+         (cB (fxor 30 (fxor (fxshl 180 8) (fxor (fxshl 90 16) (fxshl 200 24)))))
+         (cC (fxor 50 (fxor (fxshl 70 8) (fxor (fxshl 220 16) (fxshl 255 24)))))
+         (cD (fxor 240 (fxor (fxshl 120 8) (fxor (fxshl 20 16) (fxshl 128 24)))))
+         (kA (m2h-chunk "VP8L" (m2h-enc-vp8l-body 24 20 (m2h-fill-solid! 0 480 cA (u8-vec-make 1920 0)) t)))
+         (kB (m2h-chunk "VP8L" (m2h-enc-vp8l-body 24 20 (m2h-fill-solid! 0 480 cB (u8-vec-make 1920 0)) t)))
+         (kC (m2h-chunk "VP8L" (m2h-enc-vp8l-body 20 16 (m2h-fill-solid! 0 320 cC (u8-vec-make 1280 0)) t)))
+         (kD (m2h-chunk "VP8L" (m2h-enc-vp8l-body 20 16 (m2h-fill-solid! 0 320 cD (u8-vec-make 1280 0)) t)))
+         (w1 (m2h-riff (cat (m2h-vp8x 18 64 48) (m2h-anim 0 0)
+                            (m2h-anmf 4 4 24 20 20 0 1 kA) (m2h-anmf 16 10 24 20 20 0 1 kB)
+                            (m2h-anmf 8 8 20 16 20 0 0 kC) (m2h-anmf 8 8 20 16 20 0 0 kD))))
+         (ok1 (match (wa/webp-decode-anim w1 (wa/webp-anim-default-limits))
+                ((res/Err _) nil)
+                ((res/Ok an)
+                 (let* ((frs (wa/webpanimation-frames an))
+                        (b0 (img/image-bytes (wa/webpframe-image (nth 0 frs))))
+                        (b1 (img/image-bytes (wa/webpframe-image (nth 1 frs))))
+                        (b2 (img/image-bytes (wa/webpframe-image (nth 2 frs))))
+                        (b3 (img/image-bytes (wa/webpframe-image (nth 3 frs))))
+                        (o4 (fxshl (fx+ (fx* 4 64) 4) 2)) (o16 (fxshl (fx+ (fx* 10 64) 16) 2))
+                        (o8 (fxshl (fx+ (fx* 8 64) 8) 2)) (o30 (fxshl (fx+ (fx* 20 64) 30) 2)))
+                   (and (fx= (len frs) 4) (fx= (u8-vec-u32-at b0 o4) cA) (fx= (u8-vec-u32-at b0 0) 0)
+                        (fx= (u8-vec-u32-at b1 o4) 0) (fx= (u8-vec-u32-at b1 o16) cB)
+                        (fx= (u8-vec-u32-at b2 o8) cC) (fx= (u8-vec-u32-at b2 o30) 0)
+                        (fx= (u8-vec-u32-at b3 o8) (m2h-ref-blend cC cD))
+                        (fx= (u8-vec-u32-at b2 o8) cC))))))
+         ;; Scenario C2: full disp=0 -> full disp=1 (non-empty canvas) -> partial key disp=1 (u8-vec-fill + move-c2?) -> partial.
+         (c1 (fxor 10 (fxor (fxshl 20 8) (fxor (fxshl 30 16) (fxshl 255 24)))))
+         (c2 (fxor 40 (fxor (fxshl 50 8) (fxor (fxshl 60 16) (fxshl 255 24)))))
+         (c3 (fxor 210 (fxor (fxshl 100 8) (fxor (fxshl 50 16) (fxshl 180 24)))))
+         (c4 (fxor 90 (fxor (fxshl 200 8) (fxor (fxshl 150 16) (fxshl 255 24)))))
+         (w2 (m2h-riff (cat (m2h-vp8x 18 32 32) (m2h-anim 0 0)
+                            (m2h-anmf 0 0 32 32 20 1 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 32 32 (m2h-fill-solid! 0 1024 c1 (u8-vec-make 4096 0)) t)))
+                            (m2h-anmf 0 0 32 32 20 1 1 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 32 32 (m2h-fill-solid! 0 1024 c2 (u8-vec-make 4096 0)) t)))
+                            (m2h-anmf 6 6 16 16 20 0 1 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 16 16 (m2h-fill-solid! 0 256 c3 (u8-vec-make 1024 0)) t)))
+                            (m2h-anmf 0 0 12 12 20 0 0 (m2h-chunk "VP8L" (m2h-enc-vp8l-body 12 12 (m2h-fill-solid! 0 144 c4 (u8-vec-make 576 0)) t))))))
+         (ok2 (match (wa/webp-decode-anim w2 (wa/webp-anim-default-limits))
+                ((res/Err _) nil)
+                ((res/Ok an)
+                 (let* ((frs (wa/webpanimation-frames an))
+                        (b2 (img/image-bytes (wa/webpframe-image (nth 2 frs))))
+                        (b3 (img/image-bytes (wa/webpframe-image (nth 3 frs))))
+                        (o6 (fxshl (fx+ (fx* 6 32) 6) 2)) (o14 (fxshl (fx+ (fx* 14 32) 14) 2)))
+                   (and (fx= (len frs) 4) (fx= (u8-vec-u32-at b2 0) 0) (fx= (u8-vec-u32-at b2 o6) c3)
+                        (fx= (u8-vec-u32-at b2 o14) c3) (fx= (u8-vec-u32-at b3 0) c4)
+                        (fx= (u8-vec-u32-at b3 o14) 0)))))))
+    (and ok1 ok2)))
+
+;; Writes k repeats of a (word, nbits) bit pattern into affine !u8-vec out starting at bit offset p.
+(def- m2h-put-rep! ((out !u8-vec) (p i64) (word i64) (nb i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) out (m2h-put-rep! (put-bits out p word nb) (fx+ p nb) word nb (fx- k 1))))
+
+;; Writes lengths 1..10 (40 bits total) for symbols 0..9 under the 4-bit canonical code-length tree.
+(def- m2h-put-lens10! ((out !u8-vec) (p i64) (k i64)) -> !u8-vec
+  (if (fx> k 10) out (m2h-put-lens10! (put-bits out p (revb k 4 0) 4) (fx+ p 4) (fx+ k 1))))
+
+;; Writes 64 row-0 literals with green = i mod 10 (340 bits total: 6*55 + 10) into affine !u8-vec.
+(def- m2h-put-row0! ((out !u8-vec) (p i64) (i i64)) -> !u8-vec
+  (if (fx>= i 64) out
+    (let* ((g (fxmod i 10)) (nb (fx+ g 1)) (code (fx- (fxshl 1 g) 1)))
+      (m2h-put-row0! (put-bits out p code nb) (fx+ p nb) (fx+ i 1)))))
+
+;; Verifies Opus LOW (d): 64x64 cb==0 VP8L with 11-bit length codes hitting r5-sec-one-u8! -> copy-match-u8! (dist>=mlen & dist==1).
+(def- m2h-check-sec-copy-match-cb0 () -> bool
+  (let* (((b0 !u8-vec) (put-bits (put-bits (u8-vec-make 2048 0) 0 47 8)
+                         8 (fxor 63 (fxor (fxshl 63 14) (fxshl 0 28))) 32))
+         ;; transforms=0 (1b), cache=0 (1b), meta=0 (1b), Green tree normal=0 (1b), num_cl-4=12 (4b) -> 8 bits at p=40.
+         ((b1 !u8-vec) (put-bits b0 40 (fxshl 12 4) 8))
+         ;; 16 cl entries (len=4 -> 0b100, 48b -> p=96), use_max_sym=0 (1b -> p=97), lens 1..10 (40b -> p=137).
+         ((r0 !u8-vec) (m2h-put-rep! b1 48 4 3 16))
+         ((r1 !u8-vec) (m2h-put-lens10! (put-bits r0 96 0 1) 97 1))
+         ;; 249 zeros via two sym-18 runs (138 + 111), sym259=11, sym260=0, sym261=11, 18 zeros via sym-18 (45b -> p=182).
+         (c11 (revb 11 4 0))
+         ((s0 !u8-vec) (put-bits (put-bits r1 137 15 4) 141 127 7))
+         ((s1 !u8-vec) (put-bits (put-bits s0 148 15 4) 152 100 7))
+         ((s2 !u8-vec) (put-bits (put-bits (put-bits s1 159 c11 4) 163 0 4) 167 c11 4))
+         ((s3 !u8-vec) (put-bits (put-bits s2 171 15 4) 175 7 7))
+         ;; R=100, B=150, A=255 (1-sym 8-bit simple: 11b each), D=(0,1) (2-sym simple: 12b = 19) -> 45b -> p=227.
+         ((s4 !u8-vec) (put-bits (put-bits (put-bits s3 182 (fxor 5 (fxshl 100 3)) 11)
+                                           193 (fxor 5 (fxshl 150 3)) 11)
+                                 204 (fxor 5 (fxshl 255 3)) 11))
+         ((s5 !u8-vec) (put-bits s4 215 19 12))
+         ;; Row 0: 64 literals (340b -> p=567); i=64: sym261(11b=2047)+ex=1(1b)+d=0(1b) -> mlen=8,dist=64 (non-overlapping cb=0!);
+         ;; i=72: sym259(11b=1023)+d=1(1b) -> mlen=4,dist=1 (RLE!); i=76..4095: 502*(mlen=8,dist=64) + 1*(mlen=4,dist=64).
+         ((r2 !u8-vec) (m2h-put-row0! s5 227 0))
+         ((s6 !u8-vec) (put-bits r2 567 4095 13))
+         ((s7 !u8-vec) (put-bits s6 580 (fxor 1023 (fxshl 1 11)) 12))
+         ((r3 !u8-vec) (m2h-put-rep! s7 592 4095 13 502))
+         (s8 (put-bits r3 7118 1023 12))
+         (wb (vp8l-wrap s8 7130)))
+    (match (wa/webp-decode wb)
+      ((res/Err _) nil)
+      ((res/Ok im1)
+       (match (webp/webp-lossless-decode wb)
+         ((res/Err _) nil)
+         ((res/Ok im2)
+          (let ((b (img/image-bytes im1)))
+            (and (img/image-equal? im1 im2)
+                 (fx= (u8-vec-ref b 0) 100) (fx= (u8-vec-ref b 1) 0) (fx= (u8-vec-ref b 2) 150) (fx= (u8-vec-ref b 3) 255)
+                 (fx= (u8-vec-ref b (fx+ (fxshl 64 2) 1)) 0)
+                 (fx= (u8-vec-ref b (fx+ (fxshl 71 2) 1)) 7)
+                 (fx= (u8-vec-ref b (fx+ (fxshl 72 2) 1)) 7)
+                 (fx= (u8-vec-ref b (fx+ (fxshl 75 2) 1)) 7)
+                 (fx= (u8-vec-ref b (fx+ (fxshl 76 2) 1)) 2)
+                 (fx= (u8-vec-ref b (fx+ (fxshl 83 2) 1)) 9)
+                 (fx= (u8-vec-u32-at b (fxshl 4095 2)) (u8-vec-u32-at b (fxshl 4031 2)))))))))))
+
+;; Verifies Wave M2H animated blend parity (narrow/wide/partial), partial 64x64 palette/subtract-green unpack,
+;; partial key dispose=1 hand-over + clear, and non-overlapping cb==0 copy-match-u8!.
+(def- vp8l-m2h-anim-and-fast-regressions () -> bool
+  (and (m2h-check-anim-blend 132 35 0 0 132 35)
+       (m2h-check-anim-blend 140 80 4 4 128 64)
+       (m2h-check-anim-blend 260 20 0 0 260 20)
+       (m2h-check-partial-pal-and-sg)
+       (m2h-check-partial-key-dispose1)
+       (m2h-check-sec-copy-match-cb0)))
+
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
   (cond ((not (netpbm-cases)) "FAIL: Netpbm P1-P6")
@@ -2232,4 +2533,5 @@
         ((not (equal (vp8l-w9-encoder-tests) "")) (cat "FAIL: Wave 9 VP8L encoder: " (vp8l-w9-encoder-tests)))
         ((not (equal (vp8l-w4b-d-regressions) "OK")) (cat "FAIL: Wave 4B-D VP8L regressions: " (vp8l-w4b-d-regressions)))
         ((not (vp8l-m2g-p0-fast-regressions)) "FAIL: Wave M2G VP8L Preset-0 fast-path regressions")
+        ((not (vp8l-m2h-anim-and-fast-regressions)) "FAIL: Wave M2H anim & fast-path regressions")
         (t (cat "ALL_TESTS_PASSED " (crypto/sha256-hex (cat (gif-encoded-fixture) (webp-encoded-fixture)))))))
