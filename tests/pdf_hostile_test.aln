@@ -822,7 +822,20 @@
                      (if (and (equal (pw/writer-error w1) "pdf: output exceeds limit")
                               (equal (pw/writer-error w2) "pdf: output exceeds limit")
                               (equal (pw/writer-error w3) "pdf: output exceeds limit"))
-                       "OK" "BAD_WRITER_CAP"))) b))))
+                       "OK" "BAD_WRITER_CAP"))) b)
+          (check "malformed and oversized numeric tokens never forge PRef objects" "OK"
+                 (lambda () -> str
+                   (let ((r1 (po/parse-object "[1x 0 R]"))
+                         (r2 (po/parse-object "[1-2 0 R]"))
+                         (r3 (po/parse-object "[99999999999999999999 0 R]"))
+                         (r4 (po/parse-object "[9999999999 0 R]"))
+                         (r5 (po/parse-object "[1: 0 R]")))
+                     (if (and (match r1 ((r/Err _) t) ((r/Ok _) nil))
+                              (match r2 ((r/Err _) t) ((r/Ok _) nil))
+                              (match r3 ((r/Err _) t) ((r/Ok _) nil))
+                              (match r4 ((r/Ok o) (equal (po/serialize o) "[9999999999 0 R]")) ((r/Err _) nil))
+                              (match r5 ((r/Err _) t) ((r/Ok _) nil)))
+                       "OK" "FORGED_PREF"))) b))))
 
 ;; Entry point.
 ;; Runs every hostile case under a per-case budget in ns.
