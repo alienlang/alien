@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -35,6 +36,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
@@ -488,79 +492,21 @@ def xa_air_rt_nogc_ext_p(fnm):
     )
 
 # Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries.
+# local
+def xa_air_rt_put_sigs_flat(s, i: int, n: int, m):
+    if (i >= n):
+        return m
+    else:
+        sp = string_find(s, " ", i)
+        end = (n if (sp < 0) else sp)
+        co = string_find(s, ":", i)
+        rc = al_at(s, al_wrap((co + 1)))
+        ret = (["i64"] if al_num_eq(rc, 105) else (["val"] if al_num_eq(rc, 118) else None))
+        return xa_air_rt_put_sigs_flat(s, al_wrap((end + 1)), n, xa_sb_put(al_sub(s, i, co), ret, m))
+
 def xa_air_rt_default_sigs():
-    m = {}
-    m_2 = xa_sb_put("rt_gc_entry", None, m)
-    m_3 = xa_sb_put("rt_alloc", ["i64"], m_2)
-    m_4 = xa_sb_put("rt_alloc_slow", ["i64"], m_3)
-    m_5 = xa_sb_put("rt_call_clo", ["val"], m_4)
-    m_6 = xa_sb_put("rt_call_clo_vec", ["val"], m_5)
-    m_7 = xa_sb_put("rt_clone_thread", ["i64"], m_6)
-    m_8 = xa_sb_put("rt_jit_invoke_tramp", ["val"], m_7)
-    m_9 = xa_sb_put("rt_sb_longjmp", None, m_8)
-    m_10 = xa_sb_put("rt_sha256_blocks_shani", None, m_9)
-    m_11 = xa_sb_put("rt_sha1_blocks_shani", None, m_10)
-    m_12 = xa_sb_put("rt_crc32c_hw", ["i64"], m_11)
-    m_13 = xa_sb_put("rt_x64_detect_avx2_fma", None, m_12)
-    m_14 = xa_sb_put("rt_x64_detect_avx512vl_dq", None, m_13)
-    m_15 = xa_sb_put("rt_x64_detect_sse41", None, m_14)
-    m_16 = xa_sb_put("rt_x64_detect_sha_ni", None, m_15)
-    m_17 = xa_sb_put("rt_aead_hw_probe", ["i64"], m_16)
-    m_18 = xa_sb_put("rt_aead_aes128_ecb_hw", ["i64"], m_17)
-    m_19 = xa_sb_put("rt_aead_aes_ecb_hw", ["i64"], m_18)
-    m_20 = xa_sb_put("rt_aead_aes128_cbcmac_hw", ["i64"], m_19)
-    m_21 = xa_sb_put("rt_aead_aes128_ctr_hw", ["i64"], m_20)
-    m_22 = xa_sb_put("rt_aead_aes128_gcm_hw", ["i64"], m_21)
-    m_23 = xa_sb_put("rt_aead_aes256_gcm_hw", ["i64"], m_22)
-    m_24 = xa_sb_put("rt_aead_chacha20_avx2", ["i64"], m_23)
-    m_25 = xa_sb_put("rt_aead_chacha20_avx512", ["i64"], m_24)
-    m_26 = xa_sb_put("rt_aead_aes256_gcm_siv_hw", ["i64"], m_25)
-    m_27 = xa_sb_put("rt_argon2_fill_block_avx512", ["i64"], m_26)
-    m_28 = xa_sb_put("rt_argon2_fill_block_avx2", ["i64"], m_27)
-    m_29 = xa_sb_put("rt_sha512_hw_probe", ["i64"], m_28)
-    m_30 = xa_sb_put("rt_wasm_memory_size", ["i64"], m_29)
-    m_31 = xa_sb_put("rt_sha512_blocks_hw", ["i64"], m_30)
-    m_32 = xa_sb_put("rt_sha512_blocks_avx512", ["i64"], m_31)
-    m_33 = xa_sb_put("rt_pqc_hw_probe", ["i64"], m_32)
-    m_34 = xa_sb_put("rt_keccak4x_hw", ["i64"], m_33)
-    m_35 = xa_sb_put("rt_keccak1x_hw", ["i64"], m_34)
-    m_36 = xa_sb_put("rt_keccak1x_avx512", ["i64"], m_35)
-    m_37 = xa_sb_put("rt_keccak1x_absorb_avx512", ["i64"], m_36)
-    m_38 = xa_sb_put("rt_pqmul_avx2", ["i64"], m_37)
-    m_39 = xa_sb_put("rt_ntt_avx2", ["i64"], m_38)
-    m_40 = xa_sb_put("rt_ecc_hw_probe", ["i64"], m_39)
-    m_41 = xa_sb_put("rt_fe25519_mul_hw", ["i64"], m_40)
-    m_42 = xa_sb_put("rt_fe25519_sq_hw", ["i64"], m_41)
-    m_43 = xa_sb_put("rt_p256_mont_mul_hw", ["i64"], m_42)
-    m_44 = xa_sb_put("rt_p256_mont_sq_hw", ["i64"], m_43)
-    m_45 = xa_sb_put("rt_fe25519_add_hw", ["i64"], m_44)
-    m_46 = xa_sb_put("rt_fe25519_sub_hw", ["i64"], m_45)
-    m_47 = xa_sb_put("rt_p256_add_hw", ["i64"], m_46)
-    m_48 = xa_sb_put("rt_p256_sub_hw", ["i64"], m_47)
-    m_49 = xa_sb_put("rt_p256_dbl_hw", ["i64"], m_48)
-    m_50 = xa_sb_put("rt_p256_madd_hw", ["i64"], m_49)
-    m_51 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["i64"], m_50)
-    m_52 = xa_sb_put("rt_fe25519_ed_add_hw", ["i64"], m_51)
-    m_53 = xa_sb_put("rt_ecc_lookup_hw", ["i64"], m_52)
-    m_54 = xa_sb_put("rt_p384_mont_mul_hw", ["i64"], m_53)
-    m_55 = xa_sb_put("rt_p384_mont_sq_hw", ["i64"], m_54)
-    m_56 = xa_sb_put("rt_p384_add_hw", ["i64"], m_55)
-    m_57 = xa_sb_put("rt_p384_sub_hw", ["i64"], m_56)
-    m_58 = xa_sb_put("rt_p384_lookup_hw", ["i64"], m_57)
-    m_59 = xa_sb_put("rt_modexp_hw_probe", ["i64"], m_58)
-    m_60 = xa_sb_put("rt_mont_mul_hw", ["i64"], m_59)
-    m_61 = xa_sb_put("rt_mont_sqr_hw", ["i64"], m_60)
-    m_62 = xa_sb_put("rt_mont_gather_hw", ["i64"], m_61)
-    m_63 = xa_sb_put("rt_mont_rmodn_hw", ["i64"], m_62)
-    m_64 = xa_sb_put("rt_ffi_bmi2_probe", ["i64"], m_63)
-    m_65 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["val"], m_64)
-    m_66 = xa_sb_put("rt_ffi_leb128_enc_bmi2", ["val"], m_65)
-    m_67 = xa_sb_put("rt_b_xa_try", ["val"], m_66)
-    m_68 = xa_sb_put("rt_unwind_return", None, m_67)
-    m_69 = xa_sb_put("rt_lib_run_init_on_tc", ["i64"], m_68)
-    m_70 = xa_sb_put("rt_restore_heap_regs", None, m_69)
-    m_71 = xa_sb_put("xa_init_program", None, m_70)
-    return m_71
+    s = "rt_gc_entry:n rt_alloc:i rt_alloc_slow:i rt_call_clo:v rt_call_clo_vec:v rt_clone_thread:i rt_jit_invoke_tramp:v rt_sb_longjmp:n rt_sha256_blocks_shani:n rt_sha1_blocks_shani:n rt_crc32c_hw:i rt_x64_detect_avx2_fma:n rt_x64_detect_avx512vl_dq:n rt_x64_detect_sse41:n rt_x64_detect_sha_ni:n rt_aead_hw_probe:i rt_aead_aes128_ecb_hw:i rt_aead_aes_ecb_hw:i rt_aead_aes128_cbcmac_hw:i rt_aead_aes128_ctr_hw:i rt_aead_aes128_gcm_hw:i rt_aead_aes256_gcm_hw:i rt_aead_chacha20_avx2:i rt_aead_chacha20_avx512:i rt_aead_aes256_gcm_siv_hw:i rt_argon2_fill_block_avx512:i rt_argon2_fill_block_avx2:i rt_sha512_hw_probe:i rt_wasm_memory_size:i rt_sha512_blocks_hw:i rt_sha512_blocks_avx512:i rt_pqc_hw_probe:i rt_keccak4x_hw:i rt_keccak1x_hw:i rt_keccak1x_avx512:i rt_keccak1x_absorb_avx512:i rt_pqmul_avx2:i rt_ntt_avx2:i rt_ecc_hw_probe:i rt_fe25519_mul_hw:i rt_fe25519_sq_hw:i rt_p256_mont_mul_hw:i rt_p256_mont_sq_hw:i rt_fe25519_add_hw:i rt_fe25519_sub_hw:i rt_p256_add_hw:i rt_p256_sub_hw:i rt_p256_dbl_hw:i rt_p256_madd_hw:i rt_fe25519_ed_dbl_hw:i rt_fe25519_ed_add_hw:i rt_ecc_lookup_hw:i rt_p384_mont_mul_hw:i rt_p384_mont_sq_hw:i rt_p384_add_hw:i rt_p384_sub_hw:i rt_p384_lookup_hw:i rt_modexp_hw_probe:i rt_mont_mul_hw:i rt_mont_sqr_hw:i rt_mont_gather_hw:i rt_mont_rmodn_hw:i rt_ffi_bmi2_probe:i rt_ffi_leb128_dec_bmi2:v rt_ffi_leb128_enc_bmi2:v rt_b_xa_try:v rt_unwind_return:n rt_lib_run_init_on_tc:i rt_restore_heap_regs:n xa_init_program:n "
+    return xa_air_rt_put_sigs_flat(s, 0, al_len(s), {})
 
 # Pre-scans module forms to collect every routine's declared return-type list before lowering calls.
 def xa_air_rt_scan_mod_sigs(forms, sigs):

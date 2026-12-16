@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 112 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -101,12 +101,13 @@ def xa_r5x_st16(acc, base, disp, r):
 def xa_r5x_st3_eax(acc, base):
     return xa_asm(xa_r5x_st16(acc, base, 0, 0), shr_ri(0, 16), mov_mr8(base, 2, 0))
 
-# Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
-def xa_r5x_vmem(acc, mmmmm, l, pp, opc, reg, base, disp):
+# Emit 3-byte VEX 3-operand memory instruction `opc reg, vvvv, [base + disp]` (handles all 16 GPRs including rsp/r8).
+# local
+def xa_r5x_vex_m(acc, mmmmm, l, pp, vvvv, opc, reg, base, disp):
     r_inv = (0 if (reg >= 8) else 128)
     b_inv = (0 if (base >= 8) else 32)
     b1 = (r_inv + 64 + b_inv + mmmmm)
-    b2 = (120 + (l * 4) + pp)
+    b2 = (((15 - vvvv) * 8) + (l * 4) + pp)
     b3 = (base % 8)
     sib = al_bool(al_num_eq(b3, 4))
     d0 = (al_bool(al_num_eq(disp, 0)) and al_bool((not al_num_eq(b3, 5))))
@@ -117,6 +118,10 @@ def xa_r5x_vmem(acc, mmmmm, l, pp, opc, reg, base, disp):
     tail_2 = (None if al_truthy(d0) else ([((disp + 256) % 256)] if al_truthy(d8) else [(u32 % 256), (al_div(u32, 256) % 256), (al_div(u32, 65536) % 256), (al_div(u32, 16777216) % 256)]))
     ms = (cons(mrm, cons(36, tail_2)) if al_truthy(sib) else cons(mrm, tail_2))
     return xa_r5x_raw(acc, cons(196, cons(b1, cons(b2, cons(opc, ms)))))
+
+# Emit 3-byte VEX memory instruction (`[base + disp]`, handles all 16 GPRs including rsp/rbp/r12/r13).
+def xa_r5x_vmem(acc, mmmmm, l, pp, opc, reg, base, disp):
+    return xa_r5x_vex_m(acc, mmmmm, l, pp, 0, opc, reg, base, disp)
 
 # Emit 8-pixel IJG YCbCr->RGB24/RGBA32 AVX2 body (ymm0=Y, ymm1=Cb, ymm2=Cr, r9=bpp, rsi=dp; advances rsi).
 # local
@@ -1759,172 +1764,126 @@ def xa_r5x_inflate_onto(acc):
     )
     return a5e
 
-# Emit 15-diagonal pure-VEX in-register 8x8 i16 Zigzag from xmm0..xmm7 (rows 0..7) -> [rsp+0..127]
-# AND builds the exact 64-bit zigzag nonzero bitmask directly into r5(rbp) IN REGISTERS (ZERO [rsp] readback = ZERO store-forwarding stall!).
-# Expects rev16 vpshufb mask [14,15,12,13,...,0,1] at [rsp+rev-off] (16B). Clobbers xmm0..xmm15, rax(0), rcx(1), rdx(2), r5(rbp).
+# Emit 256-bit 15-diagonal AVX2 8x8 i16 Zigzag from ymm8..11 -> 4 aligned 32B stores [rsp+0..127] + 14-op AVX2 64-bit mask in rbp!
+# Expects 5x 32B shuffle masks at [rsp+128..287] (rot01, rot23, rot45, rot67, rev_id). Zero unpack, zero overlapping stores!
 # local
-def xa_r5x_zz16_store(acc, rev_off):
-    a0 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(acc, 3, 0, 0, 1, 15, 1, 1, 14), 3, 0, 0, 2, 15, 2, 2, 12), 3, 0, 0, 3, 15, 3, 3, 10), 3, 0, 0, 4, 15, 4, 4, 8), 3, 0, 0, 5, 15, 5, 5, 6), 3, 0, 0, 6, 15, 6, 6, 4), 3, 0, 0, 7, 15, 7, 7, 2)
-    a1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(xa_r5x_tr8x8_reg(a0), 1, 0, 2, 111, 15, 4, rev_off), 2, 0, 0, 0, 0, 0, 15, -1), 2, 0, 0, 4, 0, 4, 15, -1), 2, 0, 0, 8, 0, 8, 15, -1), 2, 0, 0, 10, 0, 10, 15, -1)
-    m0 = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a1, 1, 0, 0, 15, 239, 15, 15, -1), 1, 0, 0, 0, 117, 12, 15, -1), 1, 0, 0, 2, 117, 13, 15, -1), 1, 0, 0, 12, 99, 12, 13, -1), 1, 0, 0, 0, 215, 0, 12, -1),
-        xor_ri(0, 65535),
-        mov_rr(5, 0),
-        shr_ri(5, 7),
-        and_ri(5, 7),
-        mov_rr(2, 0),
-        and_ri(2, 127),
-        shl_ri(2, 36),
-        or_rr(5, 2),
-        shr_ri(0, 10),
-        shl_ri(0, 43),
-        or_rr(5, 0)
-    )
-    m1 = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(m0, 1, 0, 0, 4, 117, 12, 15, -1), 1, 0, 0, 6, 117, 13, 15, -1), 1, 0, 0, 12, 99, 12, 13, -1), 1, 0, 0, 0, 215, 0, 12, -1),
-        xor_ri(0, 65535),
-        mov_rr(2, 0),
-        shr_ri(2, 5),
-        and_ri(2, 127),
-        shl_ri(2, 3),
-        or_rr(5, 2),
-        mov_rr(2, 0),
-        and_ri(2, 31),
-        shl_ri(2, 49),
-        or_rr(5, 2),
-        shr_ri(0, 12),
-        shl_ri(0, 54),
-        or_rr(5, 0)
-    )
-    m2 = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(m1, 1, 0, 0, 8, 117, 12, 15, -1), 1, 0, 0, 9, 117, 13, 15, -1), 1, 0, 0, 12, 99, 12, 13, -1), 1, 0, 0, 0, 215, 0, 12, -1),
-        xor_ri(0, 65535),
-        mov_rr(2, 0),
+def xa_r5x_zz16_store(acc):
+    r0 = xa_r5x_vex_m(xa_r5x_vex_m(xa_r5x_vex_m(xa_r5x_vex_m(acc, 2, 1, 1, 8, 0, 4, 4, 128), 2, 1, 1, 9, 0, 5, 4, 160), 2, 1, 1, 10, 0, 6, 4, 192), 2, 1, 1, 11, 0, 7, 4, 224)
+    tr = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(r0, 3, 0, 1, 4, 70, 0, 6, 32), 3, 0, 1, 4, 70, 1, 6, 49), 3, 0, 1, 5, 70, 2, 7, 32), 3, 0, 1, 5, 70, 3, 7, 49), 1, 0, 1, 0, 97, 4, 1, -1), 1, 0, 1, 0, 105, 5, 1, -1), 1, 0, 1, 2, 97, 6, 3, -1), 1, 0, 1, 2, 105, 7, 3, -1), 1, 0, 1, 4, 98, 0, 6, -1), 1, 0, 1, 4, 106, 1, 6, -1), 1, 0, 1, 5, 98, 2, 7, -1), 1, 0, 1, 5, 106, 3, 7, -1), 3, 1, 1, 0, 0, 0, 0, 216), 3, 1, 1, 0, 0, 1, 1, 216), 3, 1, 1, 0, 0, 2, 2, 216), 3, 1, 1, 0, 0, 3, 3, 216)
+    rv = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex_m(xa_r5x_vex_m(xa_r5x_vex_m(tr, 2, 1, 1, 0, 0, 0, 4, 256), 2, 1, 1, 1, 0, 1, 4, 256), 2, 1, 1, 2, 0, 2, 4, 256), 2, 1, 1, 3, 0, 3, 4, 256), 3, 0, 1, 0, 57, 0, 8, 1), 3, 0, 1, 0, 57, 1, 9, 1), 3, 0, 1, 0, 57, 2, 10, 1), 3, 0, 1, 0, 57, 3, 11, 1)
+    z01 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(rv, 3, 0, 0, 8, 15, 12, 0, 14), 3, 0, 0, 9, 15, 13, 1, 10), 1, 0, 0, 12, 115, 7, 12, 10), 3, 0, 0, 13, 15, 12, 12, 10), 3, 0, 0, 10, 15, 14, 2, 6), 1, 0, 0, 13, 115, 7, 13, 2), 3, 0, 0, 14, 15, 13, 13, 12), 3, 0, 1, 12, 56, 12, 13, 1)
+    z23 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(z01, 3, 0, 0, 11, 15, 14, 3, 2), 1, 0, 0, 15, 115, 7, 10, 4), 3, 0, 0, 14, 15, 14, 15, 6), 3, 0, 0, 11, 15, 15, 3, 8), 3, 0, 1, 14, 56, 14, 15, 1)
+    z45 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(z23, 3, 0, 0, 0, 15, 4, 11, 8), 1, 0, 0, 6, 115, 3, 8, 4), 1, 0, 0, 7, 115, 7, 0, 2), 3, 0, 0, 6, 15, 6, 7, 10), 3, 0, 1, 4, 56, 4, 6, 1)
+    z67 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(z45, 3, 0, 0, 1, 15, 5, 8, 14), 1, 0, 0, 7, 115, 3, 9, 8), 1, 0, 0, 5, 115, 7, 5, 4), 3, 0, 0, 7, 15, 5, 5, 4), 3, 0, 0, 2, 15, 7, 9, 12), 3, 0, 0, 3, 15, 15, 10, 12), 1, 0, 0, 7, 115, 7, 7, 6), 3, 0, 0, 15, 15, 7, 7, 6), 3, 0, 1, 5, 56, 5, 7, 1)
+    st = xa_asm(z67, vmovdqu_my(4, 0, 12), vmovdqu_my(4, 32, 14), vmovdqu_my(4, 64, 4), vmovdqu_my(4, 96, 5))
+    mk = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(st, 1, 0, 1, 0, 239, 0, 0, -1), 1, 0, 1, 12, 117, 2, 0, -1), 1, 0, 1, 14, 117, 3, 0, -1), 1, 0, 1, 2, 99, 2, 3, -1), 3, 1, 1, 0, 0, 2, 2, 216), 1, 0, 1, 0, 215, 0, 2, -1), 1, 0, 1, 4, 117, 6, 0, -1), 1, 0, 1, 5, 117, 7, 0, -1), 1, 0, 1, 6, 99, 6, 7, -1), 3, 1, 1, 0, 0, 6, 6, 216), 1, 0, 1, 0, 215, 5, 6, -1)
+    return xa_asm(mk, shl_ri(5, 32), or_rr(5, 0), xor_ri(5, -1))
+
+# Append (rax=bits, rcx=nb) into MSB-aligned (r12=bb, r13=64-bc) without flushing (4 insns, zero mov 64!).
+# local
+def xa_r5x_msb_put(acc):
+    return xa_asm(acc, sub_rr(13, 1), mov_rr(1, 13), shl_rcl(0), or_rr(12, 0))
+
+# Inline branchless MSB-aligned flush (r13=64-bc in 4..64 -> 57..64): speculative 8B store + direct-mem SWAR 0xFF check!
+# local
+def xa_r5x_msb_fl(acc, lbl_ff):
+    return xa_asm(
+        xa_r5x_raw(xa_asm(
+            xa_r5x_raw(xa_asm(
+                xa_r5x_raw(xa_asm(acc, mov_rr(6, 12)), [72, 15, 206]),
+                mov_mr(14, 0, 6),
+                mov_rr(2, 12),
+                xor_ri(2, -1)
+            ), [72, 43, 148, 36, 112, 2, 0, 0]),
+            and_rr(2, 12)
+        ), [72, 133, 148, 36, 120, 2, 0, 0]),
+        jcc("ne", lbl_ff),
+        mov_ri(1, 64),
+        sub_rr(1, 13),
+        mov_rr(2, 1),
         shr_ri(2, 3),
-        and_ri(2, 2047),
-        shl_ri(2, 10),
-        or_rr(5, 2),
-        mov_rr(2, 0),
-        and_ri(2, 7),
-        shl_ri(2, 58),
-        or_rr(5, 2),
-        shr_ri(0, 14),
-        shl_ri(0, 61),
-        or_rr(5, 0)
-    )
-    m3 = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(m2, 1, 0, 0, 10, 117, 12, 15, -1), 1, 0, 0, 11, 117, 13, 15, -1), 1, 0, 0, 12, 99, 12, 13, -1), 1, 0, 0, 0, 215, 0, 12, -1),
-        xor_ri(0, 65535),
-        mov_rr(2, 0),
-        shr_ri(2, 1),
-        shl_ri(2, 21),
-        or_rr(5, 2),
-        and_ri(0, 1),
-        shl_ri(0, 63),
-        or_rr(5, 0)
-    )
-    a2 = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(m3, 1, 0, 0, 12, 115, 3, 0, 14), 1, 0, 0, 0, 126, 12, 0, -1),
-        mov_mr16(4, 0, 0)
-    )
-    a3 = xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(a2, 1, 0, 1, 126, 2, 4, 2), 1, 0, 0, 12, 115, 3, 4, 10), 1, 0, 1, 214, 12, 4, 6), 1, 0, 1, 214, 6, 4, 12)
-    a4 = xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(a3, 1, 0, 0, 12, 115, 3, 8, 6), 1, 0, 2, 127, 12, 4, 20), 1, 0, 2, 127, 9, 4, 30), 1, 0, 0, 12, 115, 3, 10, 2), 1, 0, 2, 127, 12, 4, 42), 1, 0, 2, 127, 11, 4, 56)
-    a5 = xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(a4, 1, 0, 2, 127, 0, 4, 72), 1, 0, 0, 12, 115, 3, 2, 4), 1, 0, 2, 127, 12, 4, 86), 1, 0, 2, 127, 4, 4, 98), 1, 0, 0, 12, 115, 3, 6, 8), 1, 0, 1, 214, 12, 4, 108), 1, 0, 1, 214, 8, 4, 116)
-    return xa_asm(
-        xa_r5x_vex(xa_r5x_vmem(xa_r5x_vex(a5, 1, 0, 0, 12, 115, 3, 9, 12), 1, 0, 1, 126, 12, 4, 122), 1, 0, 0, 0, 126, 10, 0, -1),
-        mov_mr16(4, 126, 0)
-    )
-
-# Emit inline 64-bit bit-buffer append (`rax=bits, rcx=nb, r12=bb, r13=bc-64 in [-64..-1], r14=out`).
-# Calls Lr5j_fl64_sub when bc+nb >= 64 (r13 >= 0, SF=0). Fast path is 4 instructions (zero r11/cmp-64!).
-# local
-def xa_r5x_jpeg_put64(acc, lbl_ok, lbl_fl):
-    return xa_asm(
-        acc,
+        add_rr(14, 2),
+        and_ri(1, -8),
         add_rr(13, 1),
-        jcc("ns", lbl_fl),
-        shl_rcl(12),
-        or_rr(12, 0),
-        jmp(lbl_ok),
-        label(lbl_fl),
-        call("Lr5j_fl64_sub"),
-        label(lbl_ok)
+        shl_rcl(12)
     )
 
-# Shared callable 64-bit flush + 8-byte SWAR 0xFF check subroutine (`rax=bits, rcx=nb, r12=bb, r13=rem>=0, r14=out`).
-# On entry: r13 = old_bc + nb - 64 = rem in [0..26], so 64 - old_bc = rcx - r13! On exit: r13 = rem - 64 in [-64..-38].
-# Note: `call` pushes 8B, so caller's [rsp+624]/[rsp+632] sit at [rsp+632]/[rsp+640]!
+# Shared MSB-aligned byte-stuffing flush (`Lr5j_msb_ff_sub`) and callable fast-or-ff flush (`Lr5j_msb_fl_sub`), r13=64-bc.
+# Note: `call` pushes 8B, so caller's [rsp+624]/[rsp+632] sit at [rsp+632]/[rsp+640] inside `Lr5j_msb_fl_sub`!
 # local
 def xa_r5x_jpeg_fl64_sub_onto(acc):
-    a0 = xa_asm(
-        acc,
-        label("Lr5j_fl64_sub"),
+    return xa_asm(
+        xa_r5x_raw(xa_asm(
+            xa_r5x_raw(xa_asm(
+                xa_r5x_raw(xa_asm(acc, label("Lr5j_msb_fl_sub"), mov_rr(6, 12)), [72, 15, 206]),
+                mov_mr(14, 0, 6),
+                mov_rr(2, 12),
+                xor_ri(2, -1)
+            ), [72, 43, 148, 36, 120, 2, 0, 0]),
+            and_rr(2, 12)
+        ), [72, 133, 148, 36, 128, 2, 0, 0]),
+        jcc("ne", "Lr5j_msb_ff_sub"),
+        mov_ri(1, 64),
         sub_rr(1, 13),
+        mov_rr(2, 1),
+        shr_ri(2, 3),
+        add_rr(14, 2),
+        and_ri(1, -8),
+        add_rr(13, 1),
         shl_rcl(12),
-        mov_rr(2, 0),
-        mov_rr(1, 13),
-        shr_rcl(2),
-        or_rr(12, 2),
-        mov_rr(6, 12),
-        xor_ri(6, -1),
-        mov_rm(2, 4, 632),
-        sub_rr(6, 2),
-        and_rr(6, 12),
-        mov_rm(2, 4, 640),
-        and_rr(6, 2),
-        cmp_ri(6, 0),
-        jcc("ne", "Lr5j_fl64_ff")
-    )
-    a1 = xa_asm(
-        xa_r5x_raw(a0, [73, 15, 204]),
-        mov_mr(14, 0, 12),
-        add_ri(14, 8),
-        mov_rr(12, 0),
-        sub_ri(13, 64),
         ret(),
-        label("Lr5j_fl64_ff"),
-        mov_ri(1, 56),
-        label("Lr5j_fl64_lp"),
+        label("Lr5j_msb_ff_sub"),
+        mov_ri(1, 64),
+        sub_rr(1, 13),
+        mov_rr(2, 1),
+        and_ri(2, -8),
+        add_rr(13, 2),
+        shr_ri(1, 3),
+        cmp_ri(1, 0),
+        jcc("e", "Lr5j_mff_z"),
+        label("Lr5j_mff_lp"),
         mov_rr(6, 12),
-        shr_rcl(6),
-        and_ri(6, 255),
+        shr_ri(6, 56),
         mov_mr8(14, 0, 6),
         add_ri(14, 1),
+        shl_ri(12, 8),
         cmp_ri(6, 255),
-        jcc("ne", "Lr5j_fl64_nz"),
+        jcc("ne", "Lr5j_mff_nz"),
         xor_rr(6, 6),
         mov_mr8(14, 0, 6),
         add_ri(14, 1),
-        label("Lr5j_fl64_nz"),
-        sub_ri(1, 8),
-        jcc("ge", "Lr5j_fl64_lp"),
-        mov_rr(12, 0),
-        sub_ri(13, 64),
+        label("Lr5j_mff_nz"),
+        sub_ri(1, 1),
+        jcc("ne", "Lr5j_mff_lp"),
+        label("Lr5j_mff_z"),
+        cmp_ri(13, 64),
+        jcc("ne", "Lr5j_mff_ret"),
+        xor_rr(12, 12),
+        label("Lr5j_mff_ret"),
         ret()
     )
-    return a1
 
 # Emit ONE full 16-pixel row of RGB24 -> 16B Y at [ydst] + 8 horizontal Cb pairs in `cdst` (14 or 6) + 8 Cr pairs in `rdst` (15 or 7).
-# Shared AVX2 RGB24 -> 16x i16 (R=ymm3, G=ymm4, B=ymm5) deinterleaver over loaded (ymm0=lo16B, ymm1=hi8B).
+# Shared AVX2 RGB24 -> 16x i16 (R=ymm3, G=ymm4, B=ymm5) deinterleaver using direct-mem 32B vpshufb masks (zero vbroadcasti128!).
 # local
 def xa_r5x_rgb_deint(acc):
-    a1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(acc, 2, 1, 1, 90, 2, 4, 1024), 2, 0, 1, 0, 0, 3, 2, -1), 2, 1, 1, 90, 2, 4, 1040), 2, 0, 1, 1, 0, 4, 2, -1), 1, 0, 1, 3, 235, 3, 4, -1), 1, 0, 1, 3, 96, 3, 7, -1)
-    a2 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(a1, 2, 1, 1, 90, 2, 4, 1056), 2, 0, 1, 0, 0, 4, 2, -1), 2, 1, 1, 90, 2, 4, 1072), 2, 0, 1, 1, 0, 5, 2, -1), 1, 0, 1, 4, 235, 4, 5, -1), 1, 0, 1, 4, 96, 4, 7, -1)
-    return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(a2, 2, 1, 1, 90, 2, 4, 1088), 2, 0, 1, 0, 0, 5, 2, -1), 2, 1, 1, 90, 2, 4, 1104), 2, 0, 1, 1, 0, 6, 2, -1), 1, 0, 1, 5, 235, 5, 6, -1), 1, 0, 1, 5, 96, 5, 7, -1)
+    a1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex_m(acc, 2, 1, 1, 0, 0, 3, 4, 1024), 2, 1, 1, 1, 0, 4, 4, 1056), 1, 0, 1, 3, 235, 3, 4, -1), 1, 0, 1, 3, 96, 3, 7, -1)
+    a2 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex_m(a1, 2, 1, 1, 0, 0, 4, 4, 1088), 2, 1, 1, 1, 0, 5, 4, 1120), 1, 0, 1, 4, 235, 4, 5, -1), 1, 0, 1, 4, 96, 4, 7, -1)
+    return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex_m(a2, 2, 1, 1, 0, 0, 5, 4, 1152), 2, 1, 1, 1, 0, 6, 4, 1184), 1, 0, 1, 5, 235, 5, 6, -1), 1, 0, 1, 5, 96, 5, 7, -1)
 
 # Shared AVX2 YCbCr 16-pixel dot helper: computes Cb_lo->ymm1, Y_lo->ymm0, Y_hi->ymm2 from (R=3,G=4,B=5,zero=7).
 # local
 def xa_r5x_rgb_ycb_lo(acc):
     return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(acc, 1, 0, 1, 3, 97, 0, 4, -1), 1, 0, 1, 0, 245, 1, 10, -1), 1, 0, 1, 5, 97, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 1, 254, 1, 2, -1), 1, 0, 1, 1, 254, 1, 13, -1), 1, 0, 1, 1, 114, 2, 1, 16), 1, 0, 1, 5, 97, 2, 4, -1), 1, 0, 1, 0, 245, 0, 8, -1), 1, 0, 1, 2, 245, 2, 9, -1), 1, 0, 1, 0, 254, 0, 2, -1), 1, 0, 1, 0, 254, 0, 12, -1), 1, 0, 1, 0, 114, 2, 0, 16), 1, 0, 1, 3, 105, 2, 4, -1), 1, 0, 1, 5, 105, 6, 4, -1), 1, 0, 1, 2, 245, 2, 8, -1), 1, 0, 1, 6, 245, 6, 9, -1), 1, 0, 1, 2, 254, 2, 6, -1), 1, 0, 1, 2, 254, 2, 12, -1), 1, 0, 1, 2, 114, 2, 2, 16)
 
-# Reuses RG_lo & RG_hi across Y and Cb (-64 VEX ops/MCU!). When add-cb!=0, accumulates Cb directly into ymm14 (freeing ymm6!).
+# Emit 16-px RGB24 -> 16B Y at [ydst] + packed 16x u16 Cb in `cdst` & Cr in `rdst` (zero slow vphaddd!).
 # local
 def xa_r5x_rgb16_row(acc, src, ydst, cdst, rdst):
-    a3 = xa_r5x_rgb_deint(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vmem(acc, 1, 0, 2, 111, 0, src, 0), 1, 0, 2, 111, 2, src, 24), 3, 0, 1, 0, 56, 0, 2, 1), 1, 0, 2, 126, 1, src, 16), 1, 0, 2, 126, 2, src, 40), 3, 0, 1, 1, 56, 1, 2, 1), 1, 0, 1, 7, 239, 7, 7, -1))
+    a3 = xa_r5x_rgb_deint(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vmem(xa_r5x_raw(xa_r5x_vex_m(xa_r5x_vmem(acc, 1, 0, 2, 111, 0, src, 0), 3, 1, 1, 0, 56, 0, src, 24), [1]), 1, 0, 2, 126, 1, src, 16), 1, 0, 2, 126, 2, src, 40), 3, 0, 1, 1, 56, 1, 2, 1), 1, 0, 1, 7, 239, 7, 7, -1))
     ay2 = xa_r5x_vmem(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_rgb_ycb_lo(a3), 2, 0, 1, 0, 43, 0, 2, -1), 1, 0, 1, 0, 103, 0, 0, -1), 3, 1, 1, 0, 0, 0, 0, 216), 1, 0, 2, 127, 0, ydst, 0)
-    ac1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(ay2, 1, 0, 1, 3, 105, 0, 4, -1), 1, 0, 1, 0, 245, 0, 10, -1), 1, 0, 1, 5, 105, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 0, 254, 0, 2, -1), 1, 0, 1, 0, 254, 0, 13, -1), 1, 0, 1, 0, 114, 2, 0, 16), 2, 0, 1, 1, 2, cdst, 0, -1)
+    ac1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(ay2, 1, 0, 1, 3, 105, 0, 4, -1), 1, 0, 1, 0, 245, 0, 10, -1), 1, 0, 1, 5, 105, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 0, 254, 0, 2, -1), 1, 0, 1, 0, 254, 0, 13, -1), 1, 0, 1, 0, 114, 2, 0, 16), 2, 0, 1, 1, 43, cdst, 0, -1)
     ar0 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(ac1, 1, 0, 1, 4, 97, 0, 5, -1), 1, 0, 1, 0, 245, 0, 11, -1), 1, 0, 1, 3, 97, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 0, 254, 0, 2, -1), 1, 0, 1, 0, 254, 0, 13, -1), 1, 0, 1, 0, 114, 2, 0, 16)
-    return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(ar0, 1, 0, 1, 4, 105, 1, 5, -1), 1, 0, 1, 1, 245, 1, 11, -1), 1, 0, 1, 3, 105, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 1, 254, 1, 2, -1), 1, 0, 1, 1, 254, 1, 13, -1), 1, 0, 1, 1, 114, 2, 1, 16), 2, 0, 1, 0, 2, rdst, 1, -1)
+    return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(ar0, 1, 0, 1, 4, 105, 1, 5, -1), 1, 0, 1, 1, 245, 1, 11, -1), 1, 0, 1, 3, 105, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 1, 254, 1, 2, -1), 1, 0, 1, 1, 254, 1, 13, -1), 1, 0, 1, 1, 114, 2, 1, 16), 2, 0, 1, 0, 43, rdst, 1, -1)
 
 # Helper: pack (ymm_lo, ymm_hi) 32-bit values -> 16B [row 2r (8B) | row 2r+1 (8B)] and store to [dst+0].
 # local
@@ -1934,7 +1893,7 @@ def xa_r5x_rgb8_st16(acc, lo, hi, dst):
 # Inline 8x8 RGB24 -> 192B L1-hot stack [rsp+640..831] (Y[64]|Cb[64]|Cr[64]) via 256-bit AVX2 (2 rows/iter, 4 iters).
 # local
 def xa_r5x_rgb8_l1_onto(acc):
-    a0 = xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_asm(
+    a0 = xa_asm(
         acc,
         label("Lr5j_rgb8_l1"),
         mov_rm(0, 4, 432),
@@ -1947,22 +1906,27 @@ def xa_r5x_rgb8_l1_onto(acc):
         mov_rm(11, 4, 400),
         mov_rr(1, 2),
         add_rr(1, 11),
+        shl_ri(11, 1),
         mov_rr(6, 4),
         add_ri(6, 640),
         mov_rr(7, 4),
         add_ri(7, 704),
         mov_rr(9, 4),
         add_ri(9, 768),
-        mov_ri(3, 4)
-    ), 8, 0, xa_r5x_p16(19595, 5703)), 9, 0, xa_r5x_p16(7471, 32767)), 10, 0, xa_r5x_p16(-11059, -21709)), 11, 0, xa_r5x_p16(-27439, -5329)), 12, 0, 32768), 13, 0, 8421375)
+        mov_ri(3, 4),
+        vmovdqu_ym(8, 4, 2304),
+        vmovdqu_ym(9, 4, 2336),
+        vmovdqu_ym(10, 4, 2368),
+        vmovdqu_ym(11, 4, 2400),
+        vmovdqu_ym(12, 4, 2432),
+        vmovdqu_ym(13, 4, 2464)
+    )
     a4 = xa_r5x_rgb_deint(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vmem(xa_r5x_vmem(xa_asm(a0, label("Lr5j_r8_lp")), 1, 0, 2, 111, 0, 2, 0), 1, 0, 2, 111, 2, 1, 0), 3, 0, 1, 0, 56, 0, 2, 1), 1, 0, 2, 126, 1, 2, 16), 1, 0, 2, 126, 2, 1, 16), 3, 0, 1, 1, 56, 1, 2, 1), 1, 0, 1, 7, 239, 7, 7, -1))
     ay = xa_r5x_rgb8_st16(xa_r5x_rgb_ycb_lo(a4), 0, 2, 6)
     ac = xa_r5x_rgb8_st16(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(ay, 1, 0, 1, 3, 105, 0, 4, -1), 1, 0, 1, 0, 245, 0, 10, -1), 1, 0, 1, 5, 105, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 0, 254, 0, 2, -1), 1, 0, 1, 0, 254, 0, 13, -1), 1, 0, 1, 0, 114, 2, 0, 16), 1, 0, 7)
     ar = xa_r5x_rgb8_st16(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(ac, 1, 0, 1, 4, 97, 0, 5, -1), 1, 0, 1, 0, 245, 0, 11, -1), 1, 0, 1, 3, 97, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 0, 254, 0, 2, -1), 1, 0, 1, 0, 254, 0, 13, -1), 1, 0, 1, 0, 114, 2, 0, 16), 1, 0, 1, 4, 105, 1, 5, -1), 1, 0, 1, 1, 245, 1, 11, -1), 1, 0, 1, 3, 105, 2, 7, -1), 1, 0, 1, 2, 114, 6, 2, 15), 1, 0, 1, 1, 254, 1, 2, -1), 1, 0, 1, 1, 254, 1, 13, -1), 1, 0, 1, 1, 114, 2, 1, 16), 0, 1, 9)
     return xa_asm(
         ar,
-        mov_rm(11, 4, 400),
-        shl_ri(11, 1),
         add_rr(2, 11),
         add_rr(1, 11),
         add_ri(6, 16),
@@ -1973,11 +1937,10 @@ def xa_r5x_rgb8_l1_onto(acc):
         jmp("Lr5j_r16_dn")
     )
 
-# Inline 16x16 RGB24 -> 384B L1-hot stack [rsp+640..1023] converter via true 16-px 256-bit AVX2!
-# 8 iterations (32 px/iter), 0 stack spills, 16B Y stores, 8B Cb/Cr stores!
+# Inline 16x16 RGB24 -> 384B L1-hot stack [rsp+640..1023] via 256-bit AVX2 (direct-mem vpshufb, vpmaddwd chroma ds).
 # local
 def xa_r5x_rgb16_l1_onto(acc):
-    a0 = xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_r5x_vsplat32(xa_asm(
+    a0 = xa_asm(
         acc,
         label("Lr5j_rgb16_l1"),
         mov_rm(0, 4, 432),
@@ -1990,6 +1953,7 @@ def xa_r5x_rgb16_l1_onto(acc):
         mov_rm(11, 4, 400),
         mov_rr(1, 2),
         add_rr(1, 11),
+        shl_ri(11, 1),
         mov_rr(6, 4),
         add_ri(6, 640),
         mov_rr(10, 6),
@@ -1998,15 +1962,20 @@ def xa_r5x_rgb16_l1_onto(acc):
         add_ri(7, 896),
         mov_rr(9, 4),
         add_ri(9, 960),
-        mov_ri(3, 8)
-    ), 8, 0, xa_r5x_p16(19595, 5703)), 9, 0, xa_r5x_p16(7471, 32767)), 10, 0, xa_r5x_p16(-11059, -21709)), 11, 0, xa_r5x_p16(-27439, -5329)), 12, 0, 32768), 13, 0, 8421375)
+        mov_ri(3, 8),
+        vmovdqu_ym(8, 4, 2304),
+        vmovdqu_ym(9, 4, 2336),
+        vmovdqu_ym(10, 4, 2368),
+        vmovdqu_ym(11, 4, 2400),
+        vmovdqu_ym(12, 4, 2432),
+        vmovdqu_ym(13, 4, 2464)
+    )
     a1 = xa_r5x_rgb16_row(xa_r5x_rgb16_row(xa_asm(a0, label("Lr5j_r16_lp")), 2, 6, 14, 15), 1, 10, 6, 7)
-    a2 = xa_r5x_vmem(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vmem(a1, 2, 1, 1, 90, 2, 4, 1120), 1, 0, 1, 6, 254, 6, 14, -1), 1, 0, 1, 6, 254, 6, 2, -1), 1, 0, 1, 6, 114, 2, 6, 2), 2, 0, 1, 6, 43, 6, 6, -1), 3, 1, 1, 0, 0, 6, 6, 216), 1, 0, 0, 6, 103, 6, 6, -1), 1, 0, 1, 214, 6, 7, 0)
-    a3 = xa_r5x_vmem(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a2, 1, 0, 1, 7, 254, 7, 15, -1), 1, 0, 1, 7, 254, 7, 2, -1), 1, 0, 1, 7, 114, 2, 7, 2), 2, 0, 1, 7, 43, 7, 7, -1), 3, 1, 1, 0, 0, 7, 7, 216), 1, 0, 0, 7, 103, 7, 7, -1), 1, 0, 1, 214, 7, 9, 0)
+    a2 = xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex_m(xa_r5x_vex(a1, 1, 0, 1, 6, 253, 6, 14, -1), 1, 1, 1, 6, 245, 6, 4, 512), 1, 1, 1, 6, 254, 6, 4, 1216), 1, 0, 1, 6, 114, 2, 6, 2)
+    a3 = xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex_m(xa_r5x_vex(a2, 1, 0, 1, 7, 253, 7, 15, -1), 1, 1, 1, 7, 245, 7, 4, 512), 1, 1, 1, 7, 254, 7, 4, 1216), 1, 0, 1, 7, 114, 2, 7, 2)
+    a4 = xa_r5x_vmem(xa_r5x_vmem(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a3, 2, 0, 1, 6, 43, 6, 7, -1), 1, 0, 1, 6, 103, 6, 6, -1), 3, 1, 1, 0, 0, 6, 6, 8), 1, 0, 0, 0, 112, 6, 6, 216), 1, 0, 1, 214, 6, 7, 0), 1, 0, 0, 23, 6, 9, 0)
     return xa_asm(
-        a3,
-        mov_rm(11, 4, 400),
-        shl_ri(11, 1),
+        a4,
         add_rr(2, 11),
         add_rr(1, 11),
         add_ri(6, 32),
@@ -2217,90 +2186,86 @@ def xa_r5x_vbcast_rsp(acc, ymm, disp):
 def xa_r5x_vdot8_rsp(acc, dst, p1, off1, p2, off2):
     return xa_r5x_vex(xa_r5x_vex(xa_r5x_vbcast_rsp(xa_r5x_vex(xa_r5x_vbcast_rsp(acc, 14, off1), 1, 0, 1, p1, 245, 14, 14, -1), 15, off2), 1, 0, 1, p2, 245, 15, 15, -1), 1, 0, 1, 14, 254, dst, 15, -1)
 
-# Emit IN-REGISTER 1D AVX2 FDCT core from transposed xmm0,2,4,6,8,9,10,11 (zero stack loads/stores!).
-# Outputs 8x i32 rows in ymm0(r0), ymm7(r1), ymm2(r2), ymm6(r3), ymm1(r4), ymm5(r5), ymm3(r6), ymm4(r7).
+# Materialize 32B stack constant [rsp+off..off+31] = (lo32 x4 | hi32 x4) using eax/xmm0.
 # local
-def xa_r5x_fdct_1d_reg(acc, p2, cbase):
+def xa_r5x_st_y32(acc, off, lo32, hi32):
+    a1 = xa_r5x_vmem(xa_r5x_vex(xa_r5x_vex(xa_asm(acc, mov_ri(0, lo32)), 1, 0, 0, 0, 110, 0, 0, -1), 1, 0, 0, 0, 112, 0, 0, 0), 1, 0, 2, 127, 0, 4, off)
+    if al_num_eq(lo32, hi32):
+        return xa_r5x_vmem(a1, 1, 0, 2, 127, 0, 4, (off + 16))
+    else:
+        return xa_r5x_vmem(xa_r5x_vex(xa_r5x_vex(xa_asm(a1, mov_ri(0, hi32)), 1, 0, 0, 0, 110, 0, 0, -1), 1, 0, 0, 0, 112, 0, 0, 0), 1, 0, 2, 127, 0, 4, (off + 16))
+
+# Materialize 32B duplicated 16B shuffle mask at [rsp+off..off+31] from 4 u32 words.
+# local
+def xa_r5x_st_m32(acc, off, ws):
+    return xa_r5x_vmem(xa_r5x_vmem(xa_r5x_st32s(acc, 0, off, ws), 1, 0, 2, 111, 0, 4, off), 1, 0, 2, 127, 0, 4, (off + 16))
+
+# Emit 256-bit 4-YMM 1D FDCT core (2 rows/YMM, hoisted constants in ymm8..14 -> 4B reg-reg VEX, zero stack loads!).
+# Pass 1 (p2=nil): in=(0,1,2,3) -> out=(0,2,3,1); Pass 2 (p2=t): in=(0,1,2,4) -> out=(0,2,4,1).
+# local
+def xa_r5x_fdct4_1d(acc, p2):
+    r_in = (4 if al_truthy(p2) else 3)
+    r_od = (3 if al_truthy(p2) else 4)
+    r_o1 = (4 if al_truthy(p2) else 3)
     sh = (15 if al_truthy(p2) else 11)
-    boff = (cbase + (52 if al_truthy(p2) else 48))
-    a1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(acc, 1, 0, 0, 0, 253, 12, 11, -1), 1, 0, 0, 2, 253, 13, 10, -1), 1, 0, 0, 4, 253, 14, 9, -1), 1, 0, 0, 6, 253, 15, 8, -1), 1, 0, 0, 0, 249, 0, 11, -1), 1, 0, 0, 2, 249, 2, 10, -1), 1, 0, 0, 4, 249, 4, 9, -1), 1, 0, 0, 6, 249, 6, 8, -1)
-    a2 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a1, 1, 0, 0, 12, 253, 8, 15, -1), 1, 0, 0, 12, 249, 9, 15, -1), 1, 0, 0, 13, 253, 10, 14, -1), 1, 0, 0, 13, 249, 11, 14, -1)
-    a2b = xa_r5x_vpair8(xa_r5x_vpair8(a2, 9, 11, 9, 15), 11, 2, 0, 15)
-    a5 = xa_r5x_vpair8(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a2b, 2, 0, 1, 0, 35, 12, 8, -1), 2, 0, 1, 0, 35, 13, 10, -1), 1, 0, 1, 12, 254, 0, 13, -1), 1, 0, 1, 12, 250, 1, 13, -1), 10, 6, 4, 15)
-    a6 = (
-        (
-            lambda b0:
-                xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(b0, 1, 0, 1, 0, 254, 0, 12, -1), 1, 0, 1, 1, 254, 1, 12, -1), 1, 0, 1, 0, 114, 4, 0, 2), 1, 0, 1, 1, 114, 4, 1, 2)
-        )(xa_r5x_vbcast_rsp(a5, 12, (cbase + 56)))
+    breg = (13 if al_truthy(p2) else 12)
+    a1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(acc, 1, 0, 1, 0, 249, r_od, r_in, -1), 1, 0, 1, 0, 253, 5, r_in, -1), 1, 0, 1, 1, 253, 6, 2, -1), 1, 0, 1, 1, 249, 7, 2, -1)
+    a2 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a1, 3, 0, 1, 5, 70, 5, 5, 1), 1, 0, 1, 5, 253, 0, 6, -1), 1, 0, 1, 5, 249, 5, 6, -1), 3, 0, 1, 0, 70, 6, 0, 1), 2, 0, 1, 0, 9, 0, 14, -1), 1, 0, 1, 6, 253, 6, 0, -1), 1, 0, 1, 0, 113, 6, 6, 2), 3, 0, 1, 5, 70, 6, 5, 1)
+    a2b = (
+        xa_r5x_vex(xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a1, 3, 0, 1, 5, 70, 5, 5, 1), 1, 0, 1, 5, 253, 0, 6, -1), 1, 0, 1, 5, 249, 5, 6, -1), 3, 0, 1, 0, 70, 6, 0, 1), 2, 0, 1, 0, 9, 0, 14, -1), 1, 0, 1, 6, 253, 6, 0, -1), 1, 1, 1, 6, 253, 6, 4, 1440), 1, 0, 1, 0, 113, 4, 6, 2), 3, 0, 1, 5, 70, 6, 5, 1)
         if al_truthy(p2)
-        else xa_r5x_vex(xa_r5x_vex(a5, 1, 0, 1, 0, 114, 6, 0, 2), 1, 0, 1, 1, 114, 6, 1, 2)
+        else a2
     )
-    a7 = xa_r5x_vbcast_rsp(a6, 12, boff)
-    a8 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vbcast_rsp(a7, 2, (cbase + 8)), 1, 0, 1, 9, 245, 2, 2, -1), 1, 0, 1, 2, 254, 2, 12, -1), 1, 0, 1, 2, 114, 4, 2, sh)
-    a9 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vbcast_rsp(a8, 3, (cbase + 12)), 1, 0, 1, 9, 245, 3, 3, -1), 1, 0, 1, 3, 254, 3, 12, -1), 1, 0, 1, 3, 114, 4, 3, sh)
-    a11 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vdot8_rsp(a9, 4, 10, (cbase + 16), 11, (cbase + 20)), 1, 0, 1, 4, 254, 4, 12, -1), 1, 0, 1, 4, 114, 4, 4, sh)
-    a12 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vdot8_rsp(a11, 5, 10, (cbase + 24), 11, (cbase + 28)), 1, 0, 1, 5, 254, 5, 12, -1), 1, 0, 1, 5, 114, 4, 5, sh)
-    a13 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vdot8_rsp(a12, 6, 10, (cbase + 32), 11, (cbase + 36)), 1, 0, 1, 6, 254, 6, 12, -1), 1, 0, 1, 6, 114, 4, 6, sh)
-    return xa_r5x_vex(xa_r5x_vex(xa_r5x_vdot8_rsp(a13, 7, 10, (cbase + 40), 11, (cbase + 44)), 1, 0, 1, 7, 254, 7, 12, -1), 1, 0, 1, 7, 114, 4, 7, sh)
+    a3 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a2b, 1, 0, 1, 5, 97, 1, 6, -1), 1, 0, 1, 5, 105, 5, 6, -1), 1, 0, 1, 1, 245, 1, 8, -1), 1, 0, 1, 5, 245, 5, 8, -1), 1, 0, 1, 1, 254, 1, breg, -1), 1, 0, 1, 5, 254, 5, breg, -1), 1, 0, 1, 1, 114, 4, 1, sh), 1, 0, 1, 5, 114, 4, 5, sh), 1, 0, 1, 1, 107, 2, 5, -1)
+    a4 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a3, 1, 0, 1, 7, 253, 6, r_od, -1), 3, 0, 1, 6, 70, 1, 6, 1), 1, 0, 1, 6, 97, 5, 1, -1), 1, 0, 1, 6, 105, 6, 1, -1), 1, 0, 1, 5, 245, 5, 9, -1), 1, 0, 1, 6, 245, 6, 9, -1)
+    a5 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a4, 3, 0, 1, r_od, 70, r_o1, r_od, 1), 1, 0, 1, 7, 97, 1, r_o1, -1), 1, 0, 1, 7, 105, r_o1, r_o1, -1), 1, 0, 1, 1, 245, 1, 10, -1), 1, 0, 1, r_o1, 245, r_o1, 10, -1), 1, 0, 1, 1, 254, 1, 5, -1), 1, 0, 1, r_o1, 254, r_o1, 6, -1), 1, 0, 1, 1, 254, 1, breg, -1), 1, 0, 1, r_o1, 254, r_o1, breg, -1), 1, 0, 1, 1, 114, 4, 1, sh), 1, 0, 1, r_o1, 114, 4, r_o1, sh), 1, 0, 1, 1, 107, r_o1, r_o1, -1)
+    return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a5, 3, 0, 1, 7, 70, 1, 7, 1), 1, 0, 1, r_od, 97, 7, 1, -1), 1, 0, 1, r_od, 105, r_od, 1, -1), 1, 0, 1, 7, 245, 7, 11, -1), 1, 0, 1, r_od, 245, r_od, 11, -1), 1, 0, 1, 7, 254, 7, 5, -1), 1, 0, 1, r_od, 254, r_od, 6, -1), 1, 0, 1, 7, 254, 7, breg, -1), 1, 0, 1, r_od, 254, r_od, breg, -1), 1, 0, 1, 7, 114, 4, 7, sh), 1, 0, 1, r_od, 114, 4, r_od, sh), 1, 0, 1, 7, 107, 1, r_od, -1)
 
-# Quantize 2 i32 rows (ra, rb) directly in registers via 2-op vpmulhuw -> packed signed i16[16] in ymm `dreg` (ZERO stack!).
+# Quantize 2 i16 rows in `src` via direct-mem vpmulhuw (`vpsrlw $1`) -> `dreg`, accumulating |q| OR into ymm15.
 # local
-def xa_r5x_q16_reg(acc, ra, rb, c, dreg):
+def xa_r5x_q16_y(acc, src, c, dreg):
     qo = (c * 32)
-    a0 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(acc, 1, 0, 1, ra, 107, 12, rb, -1), 3, 1, 1, 0, 0, 12, 12, 216), 2, 0, 1, 0, 29, 13, 12, -1)
-    a1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_asm(a0, vmovdqu_ym(14, 8, qo)), 1, 0, 1, 13, 253, 13, 14, -1), 1, 0, 1, 13, 113, 2, 13, 3), 1, 0, 1, 13, 113, 6, 13, 2)
-    a2 = xa_r5x_vex(xa_asm(
-        xa_r5x_vex(xa_asm(a1, vmovdqu_ym(14, 8, (qo + 128))), 1, 0, 1, 13, 228, 13, 14, -1),
-        vmovdqu_ym(14, 8, (qo + 256))
-    ), 1, 0, 1, 13, 228, 13, 14, -1)
-    return xa_r5x_vex(a2, 2, 0, 1, 13, 9, dreg, 12, -1)
-
-# Load 1 row of 8 u8 from [r2] -> i16 - 128 (in xmm14) into xmm `dst` via 1-op vpmovzxbw (`0F 38 30`), advance r2 += r1.
-# local
-def xa_r5x_ld_u8_row(acc, dst):
-    return xa_asm(
-        xa_r5x_vex(xa_r5x_vmem(acc, 2, 0, 1, 48, dst, 2, 0), 1, 0, 0, dst, 249, dst, 14, -1),
-        add_rr(2, 1)
+    a1 = xa_r5x_vex_m(xa_r5x_vex_m(xa_r5x_vex(xa_r5x_vex_m(xa_r5x_vex(acc, 2, 0, 1, 0, 29, 13, src, -1), 1, 1, 1, 13, 253, 13, 8, qo), 1, 0, 1, 13, 113, 2, 13, 1), 1, 1, 1, 13, 228, 13, 8, (qo + 128)), 1, 1, 1, 13, 228, 13, 8, (qo + 256))
+    a2 = (
+        xa_r5x_vex(a1, 1, 0, 1, 0, 111, 15, 13, -1)
+        if al_num_eq(c, 0)
+        else xa_r5x_vex(a1, 1, 0, 1, 15, 235, 15, 13, -1)
     )
+    return xa_r5x_vex(a2, 2, 0, 1, 13, 9, dreg, src, -1)
 
-# Emit ZERO-LOOP IN-REGISTER 8x8 load + 2D FDCT + 4x16-wide vpmulhuw quantize + 15-diag AVX2 Zigzag + 64-bit rbp mask!
+# Load 2 rows of 8 u8 from [r2], [r6] into `ymm dst` (16x i16 - 128 in ymm15), advancing r2/r6 by r7=2*stride if adv.
+# local
+def xa_r5x_ld2_y(acc, dst, tmp, adv):
+    a0 = xa_r5x_vmem(xa_r5x_vmem(acc, 1, 0, 2, 126, dst, 2, 0), 1, 0, 2, 126, tmp, 6, 0)
+    a1 = (xa_asm(a0, add_rr(2, 7), add_rr(6, 7)) if al_truthy(adv) else a0)
+    return xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a1, 1, 0, 0, dst, 108, dst, tmp, -1), 2, 0, 1, 0, 48, dst, dst, -1), 1, 0, 1, dst, 249, dst, 15, -1)
+
+# Emit 256-bit 4-YMM AVX2 load + 2D FDCT + fused mem-op vpmulhuw quantize + 2-insn vptest range check + 15-diag Zigzag!
 # local
 def xa_r5x_jpeg_enc_fdct_q(acc):
-    a0 = xa_r5x_vex(xa_r5x_vex(xa_asm(acc, mov_ri(0, 8388736)), 1, 0, 0, 0, 110, 14, 0, -1), 1, 0, 0, 0, 112, 14, 14, 0)
-    a1 = xa_r5x_ld_u8_row(xa_r5x_ld_u8_row(xa_r5x_ld_u8_row(xa_r5x_ld_u8_row(xa_r5x_ld_u8_row(xa_r5x_ld_u8_row(xa_r5x_ld_u8_row(xa_r5x_ld_u8_row(a0, 0), 1), 2), 3), 4), 5), 6), 7)
-    a2 = xa_r5x_fdct_1d_reg(xa_r5x_tr8x8_reg(a1), None, 512)
-    a2p = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a2, 1, 0, 1, 0, 107, 12, 7, -1), 3, 1, 1, 0, 0, 12, 12, 216), 1, 0, 1, 2, 107, 13, 6, -1), 3, 1, 1, 0, 0, 13, 13, 216), 1, 0, 1, 1, 107, 14, 5, -1), 3, 1, 1, 0, 0, 14, 14, 216), 1, 0, 1, 3, 107, 15, 4, -1), 3, 1, 1, 0, 0, 15, 15, 216)
-    a2q = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a2p, 1, 0, 0, 0, 111, 0, 12, -1), 3, 0, 1, 0, 57, 12, 1, 1), 1, 0, 0, 0, 111, 2, 13, -1), 3, 0, 1, 0, 57, 13, 3, 1), 1, 0, 0, 0, 111, 4, 14, -1), 3, 0, 1, 0, 57, 14, 5, 1), 1, 0, 0, 0, 111, 6, 15, -1), 3, 0, 1, 0, 57, 15, 7, 1)
-    a3 = xa_r5x_fdct_1d_reg(xa_r5x_tr8x8_reg(a2q), True, 512)
-    a3q = xa_r5x_q16_reg(xa_r5x_q16_reg(xa_r5x_q16_reg(xa_r5x_q16_reg(a3, 0, 7, 0, 8), 2, 6, 1, 9), 1, 5, 2, 10), 3, 4, 3, 11)
-    a3d = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a3q, 2, 0, 1, 0, 29, 0, 8, -1), 2, 0, 1, 0, 29, 2, 9, -1), 2, 0, 1, 0, 29, 1, 10, -1), 1, 0, 1, 2, 238, 2, 1, -1), 2, 0, 1, 0, 29, 1, 11, -1), 1, 0, 1, 2, 238, 2, 1, -1), 1, 0, 1, 0, 238, 3, 2, -1)
-    a4 = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(xa_r5x_vbcast_rsp(a3d, 1, 596), 1, 0, 1, 3, 101, 4, 1, -1), 1, 0, 1, 0, 215, 0, 4, -1),
-        cmp_ri(0, 0),
-        jcc("e", "Lr5j_rng_ok")
+    a0 = xa_asm(
+        xa_r5x_raw(acc, [72, 141, 52, 10, 72, 141, 60, 9]),
+        vmovdqu_ym(15, 4, 544),
+        vmovdqu_ym(8, 4, 1248),
+        vmovdqu_ym(9, 4, 1280),
+        vmovdqu_ym(10, 4, 1312),
+        vmovdqu_ym(11, 4, 1344),
+        vmovdqu_ym(12, 4, 1376),
+        vmovdqu_ym(13, 4, 1408),
+        vmovdqu_ym(14, 4, 1472)
     )
-    a4b = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(a4, 1, 0, 1, 2, 101, 2, 1, -1), 1, 0, 1, 0, 215, 0, 2, -1),
-        cmp_ri(0, 0),
-        jcc("ne", "Lr5j_enc_err")
-    )
-    a4c = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(a4b, 1, 0, 1, 0, 101, 0, 1, -1), 1, 0, 1, 0, 215, 0, 0, -1),
-        and_ri(0, -4),
-        cmp_ri(0, 0),
-        jcc("ne", "Lr5j_enc_err")
-    )
-    a4d = xa_asm(
-        xa_r5x_vex(xa_r5x_vex(xa_r5x_vbcast_rsp(a4c, 1, 592), 1, 0, 1, 3, 101, 3, 1, -1), 1, 0, 1, 0, 215, 0, 3, -1),
-        cmp_ri(0, 0),
-        jcc("ne", "Lr5j_enc_err"),
+    a1 = xa_r5x_ld2_y(xa_r5x_ld2_y(xa_r5x_ld2_y(xa_r5x_ld2_y(a0, 4, 0, True), 5, 1, True), 6, 2, True), 7, 3, None)
+    t1 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a1, 3, 0, 1, 4, 70, 0, 6, 32), 3, 0, 1, 4, 70, 1, 6, 49), 3, 0, 1, 5, 70, 2, 7, 32), 3, 0, 1, 5, 70, 3, 7, 49), 1, 0, 1, 0, 97, 4, 1, -1), 1, 0, 1, 0, 105, 5, 1, -1), 1, 0, 1, 2, 97, 6, 3, -1), 1, 0, 1, 2, 105, 7, 3, -1), 1, 0, 1, 4, 98, 0, 6, -1), 1, 0, 1, 4, 106, 1, 6, -1), 1, 0, 1, 5, 98, 2, 7, -1), 1, 0, 1, 5, 106, 3, 7, -1), 3, 1, 1, 0, 0, 0, 0, 141), 3, 1, 1, 0, 0, 1, 1, 141), 3, 1, 1, 0, 0, 2, 2, 216), 3, 1, 1, 0, 0, 3, 3, 216)
+    p1 = xa_r5x_fdct4_1d(t1, None)
+    t2 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(p1, 3, 0, 1, 1, 70, 4, 3, 32), 3, 0, 1, 1, 70, 1, 3, 49), 1, 0, 1, 0, 97, 3, 1, -1), 1, 0, 1, 0, 105, 5, 1, -1), 1, 0, 1, 2, 97, 6, 4, -1), 1, 0, 1, 2, 105, 7, 4, -1), 1, 0, 1, 3, 98, 0, 6, -1), 1, 0, 1, 3, 106, 1, 6, -1), 1, 0, 1, 5, 98, 2, 7, -1), 1, 0, 1, 5, 106, 4, 7, -1), 3, 1, 1, 0, 0, 0, 0, 141), 3, 1, 1, 0, 0, 1, 1, 141), 3, 1, 1, 0, 0, 2, 2, 216), 3, 1, 1, 0, 0, 4, 4, 216)
+    p2 = xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_fdct4_1d(t2, True), 3, 0, 1, 0, 70, 3, 1, 48), 3, 0, 1, 2, 70, 5, 1, 32), 3, 0, 1, 0, 70, 6, 4, 49), 3, 0, 1, 2, 70, 7, 4, 33)
+    aq = xa_r5x_q16_y(xa_r5x_q16_y(xa_r5x_q16_y(xa_r5x_q16_y(p2, 3, 0, 8), 5, 1, 9), 6, 2, 10), 7, 3, 11)
+    ar = xa_asm(
+        xa_r5x_vex_m(aq, 2, 1, 1, 0, 23, 15, 4, 1504),
+        jcc("ne", "Lr5j_rng_slow"),
         label("Lr5j_rng_ok")
     )
-    a5 = xa_asm(
-        xa_r5x_zz16_store(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(a4d, 1, 0, 0, 0, 111, 0, 8, -1), 3, 0, 1, 0, 57, 8, 1, 1), 1, 0, 0, 0, 111, 2, 9, -1), 3, 0, 1, 0, 57, 9, 3, 1), 1, 0, 0, 0, 111, 4, 10, -1), 3, 0, 1, 0, 57, 10, 5, 1), 1, 0, 0, 0, 111, 6, 11, -1), 3, 0, 1, 0, 57, 11, 7, 1), 576),
-        label("Lr5j_zz_dn")
-    )
-    return a5
+    return xa_asm(xa_r5x_zz16_store(ar), label("Lr5j_zz_dn"))
 
 # Emit Pass-1 Opt-Huffman u32 tokens + histogram increments (mode 4=Gray8, 5=Y420) with branchless sign-magnitude.
 # local
@@ -2464,7 +2429,7 @@ def xa_r5x_jpeg_enc_tok_blk(acc):
     )
     return a2
 
-# Emit direct DC+AC Huffman encoding from zigzag i16[64] at [rsp+0..127] + 64-bit nz_mask in rbp(5) (zero-skip bsf!).
+# Emit 2x-unrolled MSB-aligned branchless DC+AC Huffman encoder (zero flush branch mispredicts, zero call/ret!).
 # local
 def xa_r5x_jpeg_enc_huff_blk(acc):
     a0 = xa_asm(
@@ -2476,7 +2441,7 @@ def xa_r5x_jpeg_enc_huff_blk(acc):
         jcc("e", "Lr5j_dc_z"),
         mov_rr(11, 4)
     )
-    a0b = xa_asm(
+    a0b = xa_r5x_msb_put(xa_asm(
         xa_r5x_raw(a0, [73, 15, 191, 3]),
         label("Lr5j_dc_z"),
         mov_rm(7, 4, 448),
@@ -2520,10 +2485,11 @@ def xa_r5x_jpeg_enc_huff_blk(acc):
         mov_rm32(0, 11, 1792),
         mov_rm32(1, 11, 1796),
         or_rr(0, 2)
-    )
-    a1 = xa_r5x_jpeg_put64(a0b, "Lr5j_dc_nf", "Lr5j_dc_fl")
+    ))
+    a1 = xa_r5x_msb_fl(a0b, "Lr5j_dc_ff")
     a2 = xa_asm(
         a1,
+        label("Lr5j_dc_ok"),
         mov_rr(10, 15),
         add_ri(10, 14336),
         cmp_ri(7, 0),
@@ -2538,32 +2504,49 @@ def xa_r5x_jpeg_enc_huff_blk(acc):
         jcc("e", "Lr5j_ac_end"),
         label("Lr5j_ac_lp")
     )
-    a2b = xa_asm(
-        xa_r5x_raw(a2, [76, 15, 188, 197]),
-        mov_rr(11, 5),
-        sub_ri(11, 1),
-        and_rr(5, 11),
-        mov_rr(9, 8),
-        sub_rr(9, 3),
-        mov_rr(3, 8),
-        add_ri(3, 1)
+    s1 = xa_asm(
+        xa_r5x_raw(xa_r5x_msb_put(xa_asm(
+            xa_r5x_raw(xa_asm(
+                xa_r5x_raw(xa_asm(
+                    xa_r5x_raw(xa_r5x_raw(xa_asm(
+                        xa_r5x_raw(a2, [76, 15, 188, 197]),
+                        mov_rr(11, 5),
+                        sub_ri(11, 1),
+                        and_rr(5, 11),
+                        mov_rr(9, 8),
+                        sub_rr(9, 3)
+                    ), [73, 141, 88, 1]), [74, 15, 191, 68, 68, 2]),
+                    cmp_ri(9, 16),
+                    jcc("ae", "Lr5j_zrl1"),
+                    label("Lr5j_sym1")
+                ), [15, 183, 20, 135, 15, 183, 76, 135, 2]),
+                shl_ri(9, 4),
+                or_rr(9, 1)
+            ), [67, 139, 4, 202, 67, 139, 76, 202, 4]),
+            or_rr(0, 2)
+        )), [72, 133, 237]),
+        jcc("e", "Lr5j_ac_odd")
     )
-    a2c = xa_asm(
-        xa_r5x_raw(a2b, [74, 15, 191, 68, 68, 2]),
-        cmp_ri(9, 16),
-        jcc("ae", "Lr5j_zrl_lp"),
-        label("Lr5j_ac_sym")
-    )
-    a4b = xa_asm(xa_r5x_raw(a2c, [15, 183, 20, 135, 15, 183, 76, 135, 2]), shl_ri(9, 4), or_rr(9, 1))
-    a5 = xa_asm(
-        xa_r5x_raw(a4b, [67, 139, 4, 202, 67, 139, 76, 202, 4]),
-        or_rr(0, 2),
-        add_rr(13, 1),
-        jcc("ns", "Lr5j_ac_fl"),
-        shl_rcl(12),
-        or_rr(12, 0),
-        label("Lr5j_ac_nf"),
-        cmp_ri(5, 0),
+    s2 = xa_asm(
+        xa_r5x_raw(xa_r5x_msb_fl(xa_r5x_msb_put(xa_asm(
+            xa_r5x_raw(xa_asm(
+                xa_r5x_raw(xa_asm(
+                    xa_r5x_raw(xa_r5x_raw(xa_asm(
+                        xa_r5x_raw(s1, [76, 15, 188, 197]),
+                        mov_rr(11, 5),
+                        sub_ri(11, 1),
+                        and_rr(5, 11),
+                        mov_rr(9, 8),
+                        sub_rr(9, 3)
+                    ), [73, 141, 88, 1]), [74, 15, 191, 68, 68, 2]),
+                    cmp_ri(9, 16),
+                    jcc("ae", "Lr5j_zrl2")
+                ), [15, 183, 20, 135, 15, 183, 76, 135, 2]),
+                shl_ri(9, 4),
+                or_rr(9, 1)
+            ), [67, 139, 4, 202, 67, 139, 76, 202, 4]),
+            or_rr(0, 2)
+        )), "Lr5j_ac_ff"), [72, 133, 237]),
         jcc("ne", "Lr5j_ac_lp"),
         label("Lr5j_ac_end"),
         cmp_ri(3, 63),
@@ -2571,32 +2554,56 @@ def xa_r5x_jpeg_enc_huff_blk(acc):
         mov_rm32(0, 10, 0),
         mov_rm32(1, 10, 4)
     )
-    a6 = xa_r5x_jpeg_put64(a5, "Lr5j_eb_nf", "Lr5j_eb_fl")
+    a6 = xa_r5x_msb_put(s2)
     a7 = xa_asm(
-        xa_r5x_jpeg_put64(xa_asm(
-            a6,
+        xa_r5x_msb_put(xa_asm(
+            xa_r5x_msb_fl(xa_asm(
+                xa_r5x_msb_put(xa_asm(
+                    a6,
+                    jmp("Lr5j_blk_done"),
+                    label("Lr5j_ac_odd"),
+                    cmp_ri(3, 63),
+                    jcc("ge", "Lr5j_odd_fl"),
+                    mov_rm32(0, 10, 0),
+                    mov_rm32(1, 10, 4)
+                )),
+                label("Lr5j_odd_fl")
+            ), "Lr5j_odd_ff"),
             jmp("Lr5j_blk_done"),
-            label("Lr5j_ac_fl"),
-            call("Lr5j_fl64_sub"),
-            jmp("Lr5j_ac_nf"),
-            label("Lr5j_zrl_lp"),
+            label("Lr5j_odd_ff"),
+            call("Lr5j_msb_ff_sub"),
+            jmp("Lr5j_blk_done"),
+            label("Lr5j_dc_ff"),
+            call("Lr5j_msb_ff_sub"),
+            jmp("Lr5j_dc_ok"),
+            label("Lr5j_ac_ff"),
+            call("Lr5j_msb_ff_sub"),
+            cmp_ri(5, 0),
+            jcc("ne", "Lr5j_ac_lp"),
+            jmp("Lr5j_ac_end"),
+            label("Lr5j_zrl2"),
+            mov_mr(4, 504, 0),
+            call("Lr5j_msb_fl_sub"),
+            mov_rm(0, 4, 504),
+            label("Lr5j_zrl1"),
             sub_ri(9, 16),
             mov_mr(4, 504, 0),
             mov_rm32(0, 10, 1920),
             mov_rm32(1, 10, 1924)
-        ), "Lr5j_zr_nf", "Lr5j_zr_fl"),
+        )),
+        call("Lr5j_msb_fl_sub"),
         mov_rm(0, 4, 504),
         cmp_ri(9, 16),
-        jcc("ae", "Lr5j_zrl_lp"),
-        jmp("Lr5j_ac_sym")
+        jcc("ae", "Lr5j_zrl1"),
+        jmp("Lr5j_sym1")
     )
     return a7
 
-# Emit flt 15 (fused MCU-row pure-VEX AVX2 FDCT + 16-bit vpmulhuw quant + 64-bit Huffman/Token encoder).
-# Modes: 0=Gray8 fast, 1=Y420 fast, 4=Gray8 opt, 5=Y420 opt, 11=Fused RGB24->Y420 fast, 12=Y444 strip, 13=Fused RGB24->Y444, 15=Fused RGB24->Y420 opt!
+# Emit flt 15 (fused MCU-row 256-bit 4-YMM AVX2 FDCT + 32B-aligned vpmulhuw quant + 2x MSB branchless Huffman).
+# Modes: 0=Gray8, 1=Y420, 4=Gray8 opt, 5=Y420 opt, 11=RGB24->Y420, 12=Y444, 13=RGB24->Y444, 14=Y420 half, 15=RGB24->Y420 opt!
 # local
 def xa_r5x_jpeg_enc_row_onto(acc):
-    a0 = xa_r5x_st32s(xa_asm(
+    a0c = xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st32s(xa_r5x_st32s(xa_asm(
         acc,
         label("Lr5j_enc_row"),
         push(5),
@@ -2605,7 +2612,10 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         push(13),
         push(14),
         push(15),
-        sub_ri(4, 1216),
+        mov_rr(0, 4),
+        sub_ri(4, 2560),
+        and_ri(4, -32),
+        mov_mr(4, 496, 0),
         mov_mr(4, 384, 6),
         mov_mr(4, 392, 2),
         shr_ri(11, 8),
@@ -2613,42 +2623,73 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         mov_mr(4, 408, 8),
         mov_mr(4, 416, 9),
         mov_rr(15, 1)
-    ), 0, 512, [
-        xa_r5x_p16(1, 1),
-        xa_r5x_p16(1, -1),
-        xa_r5x_p16(4433, 10703),
-        xa_r5x_p16(-10704, 4433),
-        xa_r5x_p16(-11363, 9633),
-        xa_r5x_p16(-6436, 2260),
-        xa_r5x_p16(9633, 2261),
-        xa_r5x_p16(-11362, 6437),
-        xa_r5x_p16(-6436, -11362),
-        xa_r5x_p16(-2259, 9633),
-        xa_r5x_p16(2260, 6437),
-        xa_r5x_p16(9633, 11363),
-        1024,
-        16384,
-        2,
-        0,
+    ), 0, 128, [
+        50462976,
+        117835012,
+        185207048,
+        252579084,
+        16781070,
+        84148994,
+        151521030,
+        218893066,
+        252579084,
+        50462976,
+        117835012,
+        185207048,
+        218893066,
+        16781070,
+        84148994,
+        151521030,
+        185207048,
+        252579084,
+        50462976,
+        117835012,
+        151521030,
+        218893066,
+        16781070,
+        84148994,
+        117835012,
+        185207048,
+        252579084,
+        50462976,
+        84148994,
+        151521030,
+        218893066,
+        16781070,
         218894094,
         151522058,
         84150022,
         16777986,
-        134154239,
-        67044351,
-        65536,
-        458755,
-        2031631,
-        8323135,
-        33489151,
-        134153215,
-        16843009,
-        16843009,
-        -2139062144,
-        -2139062144
-    ])
+        50462976,
+        117835012,
+        185207048,
+        252579084
+    ]), 0, 624, [16843009, 16843009, -2139062144, -2139062144]), 512, 65537, 65537), 544, 8388736, 8388736), 1248, xa_r5x_p16(10703, 4433), xa_r5x_p16(-10704, 4433)), 1280, xa_r5x_p16(-6436, 9633), xa_r5x_p16(6437, 9633)), 1312, xa_r5x_p16(-4927, -7373), xa_r5x_p16(-4176, -20995)), 1344, xa_r5x_p16(4177, -20995), xa_r5x_p16(4926, -7373)), 1376, 1024, 1024), 1408, 16384, 16384), 1440, 131074, 131074), 1472, 65537, -1), 1504, xa_r5x_p16(-1024, -1024), xa_r5x_p16(-1024, -1024))
+    a0q0 = xa_asm(
+        a0c,
+        xor_rr(0, 0),
+        label("Lr5j_qcp"),
+        mov_rr(1, 15),
+        add_rr(1, 0),
+        vmovdqu_ym(0, 1, 0),
+        mov_rr(1, 4),
+        add_rr(1, 0),
+        vmovdqu_my(1, 1536, 0),
+        add_ri(0, 32),
+        cmp_ri(0, 768),
+        jcc("b", "Lr5j_qcp")
+    )
     a0m = xa_asm(
-        xa_r5x_st32s(xa_r5x_st32s(xa_r5x_st32s(xa_r5x_st32s(xa_r5x_st32s(xa_r5x_st32s(xa_r5x_st32s(xa_asm(a0, mov_rr(0, 9), and_ri(0, 8), cmp_ri(0, 0), jcc("e", "Lr5j_nomsk")), 0, 1024, [151388928, 2155876108, 2155905152, 2155905152]), 0, 1040, [2155905152, 84050048, 2155905152, 2155905152]), 0, 1056, [168231937, 2155905037, 2155905152, 2155905152]), 0, 1072, [2155905152, 100860032, 2155905152, 2155905152]), 0, 1088, [185074946, 2155905038, 2155905152, 2155905152]), 0, 1104, [2155905152, 117703040, 2155905152, 2155905152]), 0, 1120, [1, 2, 1, 2]),
+        xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_y32(xa_r5x_st_m32(xa_r5x_st_m32(xa_r5x_st_m32(xa_r5x_st_m32(xa_r5x_st_m32(xa_r5x_st_m32(xa_r5x_st_m32(xa_asm(
+            a0q0,
+            cmp_ri(9, 11),
+            jcc("e", "Lr5j_domsk"),
+            cmp_ri(9, 13),
+            jcc("e", "Lr5j_domsk"),
+            cmp_ri(9, 15),
+            jcc("ne", "Lr5j_nomsk"),
+            label("Lr5j_domsk")
+        ), 1024, [151388928, 2155876108, 2155905152, 2155905152]), 1056, [2155905152, 84050048, 2155905152, 2155905152]), 1088, [168231937, 2155905037, 2155905152, 2155905152]), 1120, [2155905152, 100860032, 2155905152, 2155905152]), 1152, [185074946, 2155905038, 2155905152, 2155905152]), 1184, [2155905152, 117703040, 2155905152, 2155905152]), 1216, [1, 2, 1, 2]), 2304, xa_r5x_p16(19595, 5703), xa_r5x_p16(19595, 5703)), 2336, xa_r5x_p16(7471, 32767), xa_r5x_p16(7471, 32767)), 2368, xa_r5x_p16(-11059, -21709), xa_r5x_p16(-11059, -21709)), 2400, xa_r5x_p16(-27439, -5329), xa_r5x_p16(-27439, -5329)), 2432, 32768, 32768), 2464, 8421375, 8421375),
         label("Lr5j_nomsk")
     )
     a0b = xa_asm(
@@ -2657,21 +2698,17 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         add_rr(14, 6),
         mov_rm32(0, 6, 4),
         sub_ri(0, 3072),
-        cmp_ri(9, 12),
-        jcc("e", "Lr5j_rsv"),
-        cmp_ri(9, 13),
-        jcc("e", "Lr5j_rsv"),
-        mov_rr(1, 9),
-        and_ri(1, 4),
-        cmp_ri(1, 0),
-        jcc("e", "Lr5j_rsv"),
+        cmp_ri(9, 4),
+        jcc("e", "Lr5j_rsv_o"),
+        cmp_ri(9, 5),
+        jcc("e", "Lr5j_rsv_o"),
+        cmp_ri(9, 15),
+        jcc("ne", "Lr5j_rsv"),
+        label("Lr5j_rsv_o"),
         add_ri(0, 1472),
         label("Lr5j_rsv"),
         add_rr(0, 6),
         mov_mr(4, 424, 0),
-        mov_rm(12, 6, 12),
-        mov_rm32(13, 6, 20),
-        sub_ri(13, 64),
         mov_rm32(0, 6, 28),
         sub_ri(0, 2048),
         mov_mr(4, 464, 0),
@@ -2683,6 +2720,27 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         mov_mr(4, 480, 0),
         xor_rr(0, 0),
         mov_mr(4, 432, 0),
+        mov_rm(12, 6, 12),
+        mov_rm32(13, 6, 20),
+        cmp_ri(9, 4),
+        jcc("e", "Lr5j_bc_ok"),
+        cmp_ri(9, 5),
+        jcc("e", "Lr5j_bc_ok"),
+        cmp_ri(9, 15),
+        jcc("e", "Lr5j_bc_ok"),
+        mov_ri(1, 64),
+        sub_rr(1, 13),
+        mov_rr(13, 1),
+        cmp_ri(13, 64),
+        jcc("ne", "Lr5j_bc_sh"),
+        xor_rr(12, 12),
+        jmp("Lr5j_bc_ok"),
+        label("Lr5j_bc_sh"),
+        shl_rcl(12),
+        cmp_ri(13, 56),
+        jcc("a", "Lr5j_bc_ok"),
+        call("Lr5j_msb_ff_sub"),
+        label("Lr5j_bc_ok"),
         label("Lr5j_mcu_lp"),
         mov_rm(0, 4, 432),
         mov_rm(1, 4, 408),
@@ -2694,11 +2752,10 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         mov_rm(0, 4, 416),
         cmp_ri(0, 13),
         jcc("e", "Lr5j_rgb8_l1"),
-        cmp_ri(0, 12),
-        jcc("e", "Lr5j_r16_dn"),
-        and_ri(0, 8),
-        cmp_ri(0, 0),
-        jcc("ne", "Lr5j_rgb16_l1"),
+        cmp_ri(0, 11),
+        jcc("e", "Lr5j_rgb16_l1"),
+        cmp_ri(0, 15),
+        jcc("e", "Lr5j_rgb16_l1"),
         label("Lr5j_r16_dn"),
         xor_rr(1, 1),
         mov_mr(4, 440, 1),
@@ -2711,14 +2768,17 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         jcc("e", "Lr5j_y444_blk"),
         cmp_ri(6, 13),
         jcc("e", "Lr5j_y444_blk"),
-        and_ri(6, 1),
         cmp_ri(6, 0),
+        jcc("e", "Lr5j_g8_blk"),
+        cmp_ri(6, 4),
         jcc("ne", "Lr5j_y420_blk"),
+        label("Lr5j_g8_blk"),
         shl_ri(0, 3),
         add_rr(2, 0),
         xor_rr(6, 6),
         mov_mr(4, 448, 6),
-        mov_rr(8, 15),
+        mov_rr(8, 4),
+        add_ri(8, 1536),
         jmp("Lr5j_blk_go"),
         label("Lr5j_y444_blk"),
         mov_rm(7, 4, 440),
@@ -2744,16 +2804,19 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         add_rr(2, 6),
         label("Lr5j_y444_q"),
         mov_mr(4, 448, 7),
-        mov_rr(8, 15),
+        mov_rr(8, 4),
+        add_ri(8, 1536),
         cmp_ri(7, 0),
         jcc("e", "Lr5j_blk_go"),
         add_ri(8, 384),
         jmp("Lr5j_blk_go"),
         label("Lr5j_y420_blk"),
         mov_rm(6, 4, 416),
-        and_ri(6, 8),
-        cmp_ri(6, 0),
-        jcc("e", "Lr5j_y420_s"),
+        cmp_ri(6, 11),
+        jcc("e", "Lr5j_y420_l1"),
+        cmp_ri(6, 15),
+        jcc("ne", "Lr5j_y420_s"),
+        label("Lr5j_y420_l1"),
         xor_rr(0, 0),
         mov_ri(1, 16),
         mov_rr(2, 4),
@@ -2762,6 +2825,11 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         mov_rm(7, 4, 440),
         cmp_ri(7, 4),
         jcc("ae", "Lr5j_y420_c"),
+        cmp_ri(6, 14),
+        jcc("ne", "Lr5j_y420_ny"),
+        cmp_ri(7, 2),
+        jcc("ae", "Lr5j_dummy"),
+        label("Lr5j_y420_ny"),
         shl_ri(0, 4),
         add_rr(2, 0),
         mov_rr(6, 7),
@@ -2776,7 +2844,8 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         label("Lr5j_y420_y0"),
         xor_rr(6, 6),
         mov_mr(4, 448, 6),
-        mov_rr(8, 15),
+        mov_rr(8, 4),
+        add_ri(8, 1536),
         jmp("Lr5j_blk_go"),
         label("Lr5j_y420_c"),
         shl_ri(0, 3),
@@ -2793,83 +2862,106 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         shr_ri(1, 1),
         sub_ri(7, 3),
         mov_mr(4, 448, 7),
-        mov_rr(8, 15),
-        add_ri(8, 384),
+        mov_rr(8, 4),
+        add_ri(8, 1920),
         label("Lr5j_blk_go")
     )
     a0q = xa_asm(
         xa_r5x_jpeg_enc_fdct_q(a0b),
         mov_rm(6, 4, 416),
-        cmp_ri(6, 12),
-        jcc("e", "Lr5j_q_fast"),
-        cmp_ri(6, 13),
-        jcc("e", "Lr5j_q_fast"),
-        and_ri(6, 4),
-        cmp_ri(6, 0),
-        jcc("ne", "Lr5j_tok_blk"),
+        cmp_ri(6, 4),
+        jcc("e", "Lr5j_tok_blk"),
+        cmp_ri(6, 5),
+        jcc("e", "Lr5j_tok_blk"),
+        cmp_ri(6, 15),
+        jcc("e", "Lr5j_tok_blk"),
         label("Lr5j_q_fast")
     )
-    a1 = xa_r5x_jpeg_enc_tok_blk(xa_asm(xa_r5x_jpeg_enc_huff_blk(a0q), jmp("Lr5j_blk_done")))
+    a1d = xa_asm(
+        xa_r5x_msb_put(xa_asm(
+            xa_r5x_msb_put(xa_asm(
+                xa_r5x_jpeg_enc_huff_blk(a0q),
+                jmp("Lr5j_blk_done"),
+                label("Lr5j_dummy"),
+                mov_rm32(0, 15, 1792),
+                mov_rm32(1, 15, 1796)
+            )),
+            call("Lr5j_msb_fl_sub"),
+            mov_rm32(0, 15, 14336),
+            mov_rm32(1, 15, 14340)
+        )),
+        call("Lr5j_msb_fl_sub")
+    )
+    a1 = xa_r5x_jpeg_enc_tok_blk(xa_asm(a1d, jmp("Lr5j_blk_done")))
+    a1r = xa_asm(
+        xa_r5x_vex_m(xa_r5x_vex(xa_asm(
+            xa_r5x_vex_m(xa_r5x_vex(xa_asm(
+                xa_r5x_vex(xa_r5x_vex(xa_asm(
+                    xa_r5x_vex_m(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_r5x_vex(xa_asm(
+                        a1,
+                        label("Lr5j_blk_done"),
+                        mov_rm(6, 4, 416),
+                        mov_ri(0, 3),
+                        cmp_ri(6, 12),
+                        jcc("e", "Lr5j_bd_c"),
+                        cmp_ri(6, 13),
+                        jcc("e", "Lr5j_bd_c"),
+                        cmp_ri(6, 0),
+                        jcc("e", "Lr5j_mcu_next"),
+                        cmp_ri(6, 4),
+                        jcc("e", "Lr5j_mcu_next"),
+                        mov_ri(0, 6),
+                        label("Lr5j_bd_c"),
+                        mov_rm(7, 4, 440),
+                        add_ri(7, 1),
+                        mov_mr(4, 440, 7),
+                        cmp_rr(7, 0),
+                        jcc("b", "Lr5j_blk_lp"),
+                        label("Lr5j_mcu_next"),
+                        mov_rm(0, 4, 432),
+                        add_ri(0, 1),
+                        mov_mr(4, 432, 0),
+                        jmp("Lr5j_mcu_lp"),
+                        label("Lr5j_rng_slow")
+                    ), 2, 0, 1, 0, 29, 0, 9, -1), 2, 0, 1, 0, 29, 1, 10, -1), 1, 0, 1, 0, 235, 0, 1, -1), 2, 0, 1, 0, 29, 1, 11, -1), 1, 0, 1, 0, 235, 0, 1, -1), 2, 1, 1, 0, 23, 0, 4, 1504),
+                    jcc("ne", "Lr5j_enc_err")
+                ), 2, 0, 1, 0, 29, 0, 8, -1), 1, 0, 0, 0, 126, 0, 0, -1),
+                and_ri(0, 65535),
+                cmp_ri(0, 2047),
+                jcc("a", "Lr5j_enc_err")
+            ), 3, 0, 1, 0, 57, 0, 1, 1), 2, 0, 1, 0, 23, 1, 4, 1504),
+            jcc("ne", "Lr5j_enc_err")
+        ), 1, 0, 0, 0, 115, 3, 0, 2), 2, 0, 1, 0, 23, 0, 4, 1504),
+        jcc("ne", "Lr5j_enc_err"),
+        jmp("Lr5j_rng_ok")
+    )
     return xa_r5x_rgb8_l1_onto(xa_r5x_rgb16_l1_onto(xa_r5x_jpeg_fl64_sub_onto(xa_asm(
-        a1,
-        label("Lr5j_blk_done"),
-        mov_rm(6, 4, 416),
-        mov_ri(0, 3),
-        cmp_ri(6, 12),
-        jcc("e", "Lr5j_bd_c"),
-        cmp_ri(6, 13),
-        jcc("e", "Lr5j_bd_c"),
-        and_ri(6, 1),
-        cmp_ri(6, 0),
-        jcc("e", "Lr5j_mcu_next"),
-        mov_ri(0, 6),
-        label("Lr5j_bd_c"),
-        mov_rm(7, 4, 440),
-        add_ri(7, 1),
-        mov_mr(4, 440, 7),
-        cmp_rr(7, 0),
-        jcc("b", "Lr5j_blk_lp"),
-        label("Lr5j_mcu_next"),
-        mov_rm(0, 4, 432),
-        add_ri(0, 1),
-        mov_mr(4, 432, 0),
-        jmp("Lr5j_mcu_lp"),
+        a1r,
         label("Lr5j_enc_err"),
         mov_rm(6, 4, 384),
         mov_ri(0, 2),
         mov_mr32(6, 24, 0),
         label("Lr5j_enc_done"),
-        add_ri(13, 64),
         mov_rm(6, 4, 416),
-        cmp_ri(6, 12),
-        jcc("e", "Lr5j_enc_dr"),
-        cmp_ri(6, 13),
-        jcc("e", "Lr5j_enc_dr"),
-        and_ri(6, 4),
-        cmp_ri(6, 0),
-        jcc("ne", "Lr5j_enc_st"),
-        label("Lr5j_enc_dr"),
-        cmp_ri(13, 8),
-        jcc("b", "Lr5j_enc_msk"),
-        sub_ri(13, 8),
-        mov_rr(6, 12),
+        cmp_ri(6, 4),
+        jcc("e", "Lr5j_enc_st"),
+        cmp_ri(6, 5),
+        jcc("e", "Lr5j_enc_st"),
+        cmp_ri(6, 15),
+        jcc("e", "Lr5j_enc_st"),
+        cmp_ri(13, 56),
+        jcc("a", "Lr5j_enc_lsb"),
+        call("Lr5j_msb_ff_sub"),
+        label("Lr5j_enc_lsb"),
         mov_rr(1, 13),
-        shr_rcl(6),
-        and_ri(6, 255),
-        mov_mr8(14, 0, 6),
-        add_ri(14, 1),
-        cmp_ri(6, 255),
-        jcc("ne", "Lr5j_enc_dr"),
-        xor_rr(6, 6),
-        mov_mr8(14, 0, 6),
-        add_ri(14, 1),
-        jmp("Lr5j_enc_dr"),
-        label("Lr5j_enc_msk"),
-        mov_rr(1, 13),
-        mov_ri(11, 1),
-        shl_rcl(11),
-        sub_ri(11, 1),
-        and_rr(12, 11),
+        mov_ri(13, 64),
+        sub_rr(13, 1),
+        cmp_ri(1, 64),
+        jcc("ne", "Lr5j_enc_sh"),
+        xor_rr(12, 12),
+        jmp("Lr5j_enc_st"),
+        label("Lr5j_enc_sh"),
+        shr_rcl(12),
         label("Lr5j_enc_st"),
         mov_rm(6, 4, 384),
         sub_rr(14, 6),
@@ -2888,7 +2980,7 @@ def xa_r5x_jpeg_enc_row_onto(acc):
         mov_rm(0, 4, 432),
         mov_mr32(6, 56, 0),
         vzeroupper(),
-        add_ri(4, 1216),
+        mov_rm(4, 4, 496),
         pop(15),
         pop(14),
         pop(13),

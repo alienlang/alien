@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 150 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -40,6 +40,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
@@ -669,79 +673,23 @@ export function xaAirRtNogcExtP(fnm: unknown): unknown {
 }
 
 /** Seeds the routine signature map with return types for hand-assembled trampolines and GC/allocator entries. */
+// local
+function xaAirRtPutSigsFlat(s: unknown, i: bigint, n: bigint, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const sp = stringFind(s, " ", i);
+    const end = ((sp < 0n) ? n : sp);
+    const co = stringFind(s, ":", i);
+    const rc = al_at(s, al_wrap((co + 1n)));
+    const ret = ((rc === 105n) ? ["i64"] : ((rc === 118n) ? ["val"] : null));
+    return xaAirRtPutSigsFlat(s, al_wrap((end + 1n)), n, xaSbPut(al_sub(s, i, co), ret, m));
+  }
+}
+
 export function xaAirRtDefaultSigs(): unknown {
-  const m = new Map();
-  const m_2 = xaSbPut("rt_gc_entry", null, m);
-  const m_3 = xaSbPut("rt_alloc", ["i64"], m_2);
-  const m_4 = xaSbPut("rt_alloc_slow", ["i64"], m_3);
-  const m_5 = xaSbPut("rt_call_clo", ["val"], m_4);
-  const m_6 = xaSbPut("rt_call_clo_vec", ["val"], m_5);
-  const m_7 = xaSbPut("rt_clone_thread", ["i64"], m_6);
-  const m_8 = xaSbPut("rt_jit_invoke_tramp", ["val"], m_7);
-  const m_9 = xaSbPut("rt_sb_longjmp", null, m_8);
-  const m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9);
-  const m_11 = xaSbPut("rt_sha1_blocks_shani", null, m_10);
-  const m_12 = xaSbPut("rt_crc32c_hw", ["i64"], m_11);
-  const m_13 = xaSbPut("rt_x64_detect_avx2_fma", null, m_12);
-  const m_14 = xaSbPut("rt_x64_detect_avx512vl_dq", null, m_13);
-  const m_15 = xaSbPut("rt_x64_detect_sse41", null, m_14);
-  const m_16 = xaSbPut("rt_x64_detect_sha_ni", null, m_15);
-  const m_17 = xaSbPut("rt_aead_hw_probe", ["i64"], m_16);
-  const m_18 = xaSbPut("rt_aead_aes128_ecb_hw", ["i64"], m_17);
-  const m_19 = xaSbPut("rt_aead_aes_ecb_hw", ["i64"], m_18);
-  const m_20 = xaSbPut("rt_aead_aes128_cbcmac_hw", ["i64"], m_19);
-  const m_21 = xaSbPut("rt_aead_aes128_ctr_hw", ["i64"], m_20);
-  const m_22 = xaSbPut("rt_aead_aes128_gcm_hw", ["i64"], m_21);
-  const m_23 = xaSbPut("rt_aead_aes256_gcm_hw", ["i64"], m_22);
-  const m_24 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_23);
-  const m_25 = xaSbPut("rt_aead_chacha20_avx512", ["i64"], m_24);
-  const m_26 = xaSbPut("rt_aead_aes256_gcm_siv_hw", ["i64"], m_25);
-  const m_27 = xaSbPut("rt_argon2_fill_block_avx512", ["i64"], m_26);
-  const m_28 = xaSbPut("rt_argon2_fill_block_avx2", ["i64"], m_27);
-  const m_29 = xaSbPut("rt_sha512_hw_probe", ["i64"], m_28);
-  const m_30 = xaSbPut("rt_wasm_memory_size", ["i64"], m_29);
-  const m_31 = xaSbPut("rt_sha512_blocks_hw", ["i64"], m_30);
-  const m_32 = xaSbPut("rt_sha512_blocks_avx512", ["i64"], m_31);
-  const m_33 = xaSbPut("rt_pqc_hw_probe", ["i64"], m_32);
-  const m_34 = xaSbPut("rt_keccak4x_hw", ["i64"], m_33);
-  const m_35 = xaSbPut("rt_keccak1x_hw", ["i64"], m_34);
-  const m_36 = xaSbPut("rt_keccak1x_avx512", ["i64"], m_35);
-  const m_37 = xaSbPut("rt_keccak1x_absorb_avx512", ["i64"], m_36);
-  const m_38 = xaSbPut("rt_pqmul_avx2", ["i64"], m_37);
-  const m_39 = xaSbPut("rt_ntt_avx2", ["i64"], m_38);
-  const m_40 = xaSbPut("rt_ecc_hw_probe", ["i64"], m_39);
-  const m_41 = xaSbPut("rt_fe25519_mul_hw", ["i64"], m_40);
-  const m_42 = xaSbPut("rt_fe25519_sq_hw", ["i64"], m_41);
-  const m_43 = xaSbPut("rt_p256_mont_mul_hw", ["i64"], m_42);
-  const m_44 = xaSbPut("rt_p256_mont_sq_hw", ["i64"], m_43);
-  const m_45 = xaSbPut("rt_fe25519_add_hw", ["i64"], m_44);
-  const m_46 = xaSbPut("rt_fe25519_sub_hw", ["i64"], m_45);
-  const m_47 = xaSbPut("rt_p256_add_hw", ["i64"], m_46);
-  const m_48 = xaSbPut("rt_p256_sub_hw", ["i64"], m_47);
-  const m_49 = xaSbPut("rt_p256_dbl_hw", ["i64"], m_48);
-  const m_50 = xaSbPut("rt_p256_madd_hw", ["i64"], m_49);
-  const m_51 = xaSbPut("rt_fe25519_ed_dbl_hw", ["i64"], m_50);
-  const m_52 = xaSbPut("rt_fe25519_ed_add_hw", ["i64"], m_51);
-  const m_53 = xaSbPut("rt_ecc_lookup_hw", ["i64"], m_52);
-  const m_54 = xaSbPut("rt_p384_mont_mul_hw", ["i64"], m_53);
-  const m_55 = xaSbPut("rt_p384_mont_sq_hw", ["i64"], m_54);
-  const m_56 = xaSbPut("rt_p384_add_hw", ["i64"], m_55);
-  const m_57 = xaSbPut("rt_p384_sub_hw", ["i64"], m_56);
-  const m_58 = xaSbPut("rt_p384_lookup_hw", ["i64"], m_57);
-  const m_59 = xaSbPut("rt_modexp_hw_probe", ["i64"], m_58);
-  const m_60 = xaSbPut("rt_mont_mul_hw", ["i64"], m_59);
-  const m_61 = xaSbPut("rt_mont_sqr_hw", ["i64"], m_60);
-  const m_62 = xaSbPut("rt_mont_gather_hw", ["i64"], m_61);
-  const m_63 = xaSbPut("rt_mont_rmodn_hw", ["i64"], m_62);
-  const m_64 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_63);
-  const m_65 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_64);
-  const m_66 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_65);
-  const m_67 = xaSbPut("rt_b_xa_try", ["val"], m_66);
-  const m_68 = xaSbPut("rt_unwind_return", null, m_67);
-  const m_69 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_68);
-  const m_70 = xaSbPut("rt_restore_heap_regs", null, m_69);
-  const m_71 = xaSbPut("xa_init_program", null, m_70);
-  return m_71;
+  const s = "rt_gc_entry:n rt_alloc:i rt_alloc_slow:i rt_call_clo:v rt_call_clo_vec:v rt_clone_thread:i rt_jit_invoke_tramp:v rt_sb_longjmp:n rt_sha256_blocks_shani:n rt_sha1_blocks_shani:n rt_crc32c_hw:i rt_x64_detect_avx2_fma:n rt_x64_detect_avx512vl_dq:n rt_x64_detect_sse41:n rt_x64_detect_sha_ni:n rt_aead_hw_probe:i rt_aead_aes128_ecb_hw:i rt_aead_aes_ecb_hw:i rt_aead_aes128_cbcmac_hw:i rt_aead_aes128_ctr_hw:i rt_aead_aes128_gcm_hw:i rt_aead_aes256_gcm_hw:i rt_aead_chacha20_avx2:i rt_aead_chacha20_avx512:i rt_aead_aes256_gcm_siv_hw:i rt_argon2_fill_block_avx512:i rt_argon2_fill_block_avx2:i rt_sha512_hw_probe:i rt_wasm_memory_size:i rt_sha512_blocks_hw:i rt_sha512_blocks_avx512:i rt_pqc_hw_probe:i rt_keccak4x_hw:i rt_keccak1x_hw:i rt_keccak1x_avx512:i rt_keccak1x_absorb_avx512:i rt_pqmul_avx2:i rt_ntt_avx2:i rt_ecc_hw_probe:i rt_fe25519_mul_hw:i rt_fe25519_sq_hw:i rt_p256_mont_mul_hw:i rt_p256_mont_sq_hw:i rt_fe25519_add_hw:i rt_fe25519_sub_hw:i rt_p256_add_hw:i rt_p256_sub_hw:i rt_p256_dbl_hw:i rt_p256_madd_hw:i rt_fe25519_ed_dbl_hw:i rt_fe25519_ed_add_hw:i rt_ecc_lookup_hw:i rt_p384_mont_mul_hw:i rt_p384_mont_sq_hw:i rt_p384_add_hw:i rt_p384_sub_hw:i rt_p384_lookup_hw:i rt_modexp_hw_probe:i rt_mont_mul_hw:i rt_mont_sqr_hw:i rt_mont_gather_hw:i rt_mont_rmodn_hw:i rt_ffi_bmi2_probe:i rt_ffi_leb128_dec_bmi2:v rt_ffi_leb128_enc_bmi2:v rt_b_xa_try:v rt_unwind_return:n rt_lib_run_init_on_tc:i rt_restore_heap_regs:n xa_init_program:n ";
+  return xaAirRtPutSigsFlat(s, 0n, al_len(s), new Map());
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
