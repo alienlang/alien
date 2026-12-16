@@ -1824,7 +1824,7 @@
                   (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
                         ;; The post-emission check's frame facts, so a checked caller can re-check its peepholed IR.
                         (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)
-                        (if (not (null leaf-plan)) (xa-be-x64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr) nil))))))))))))
+                        (if (not (null leaf-plan)) (xa-be-x64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil))))))))))))
 
 ;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
 ;; the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
