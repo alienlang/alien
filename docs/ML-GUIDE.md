@@ -21,7 +21,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - The local runtime daemon loads `libcuda.so.1`, `libcublas.so.*`, and `libnccl.so.2` via `dlopen` at runtime.
 - **One AST from Transformer blocks down to PTX**:
   - Pure graph construction (`--caps none`), higher-order reverse-mode autodiff, mixed precision (`bf16`/`f16`), automatic kernel fusion, and static SIMT barrier and 32-bank SMEM verification share one representation.
-  - Backed by **600 Lean 4 `0 sorry` theorems** (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`), full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives.
+  - Backed by **600 Lean 4 machine-checked theorems** (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`), full-stack LLM serving & closed-loop online RLVR, and deadlock-safe multi-GPU collectives.
 
 ---
 
@@ -39,7 +39,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
   - Transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys.
 - **Verification & Performance Engineers**:
   - *Jump to*: [Full-Stack Verifiability](#full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks), [Full-Stack Inference & Closed-Loop RLVR](#full-stack-inference-and-closed-loop-online-rlvr).
-  - *Verification*: 600 Lean 4 `0 sorry` theorems (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
+  - *Verification*: 600 Lean 4 machine-checked theorems (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
   - *Testing & hardening*: 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, and TSan/ASan/UBSan/DST suites.
   - *Performance*: AVX-512F CPU microkernels, SHM-IPC quantized inference, and closed-loop online RLVR.
 - **GPU Infrastructure / Ops** -> [Turnkey NVIDIA GPU Runbook](#turnkey-nvidia-gpu-runbook-sm_80)
@@ -145,7 +145,7 @@ Do not modify input files while a reader is open.
 - **Static Kernel Safety**:
   - *PyTorch + Triton + NCCL*: Runtime illegal-memory-access / silent warp deadlock on divergent `bar.sync`.
   - *Alien-ML (`ml`)*: Compile-time control-dependence uniformity verifier, 32-bank static SMEM analyzer (`gpu_bank_check.aln`), `cp.async` drain checks, `:alias` RMW checks, and non-trapping `_err_flag` fault model.
-  - *Formal Proofs*: Backed by **600 Lean 4 `0 sorry` theorems** (`209` extracted across `10` pure modules + `391` hand-modeled).
+  - *Formal Proofs*: Backed by **600 Lean 4 machine-checked theorems** (`209` extracted across `10` pure modules + `391` hand-modeled).
 - **Distributed Safety**:
   - *PyTorch + Triton + NCCL*: Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout.
   - *Alien-ML (`ml`)*: Preflight schedule digest rejects mismatches immediately (`ERR_DIST_SCHEDULE_MISMATCH`); bounded `poll()` deadlines; auth-token TCP ring; fail-closed `ERR_DIST_GROUP_ABORTED`.
@@ -1620,13 +1620,13 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
   - [`lib/ml/verify_mem_plan.aln`](../lib/ml/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
   - [`lib/ml/verify_checkpoint.aln`](../lib/ml/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
   - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
-- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`416` theorems, `0 sorry`, `0 sorryAx`)**:
+- **Hand-Modeled Standalone Init-Only Lean 4 Suites (`416` theorems, zero unproven gaps)**:
   - [`bench/verify/ml/ArenaPlanProofs.lean`](../bench/verify/ml/ArenaPlanProofs.lean) (`42`): Static arena planning, interval non-overlap, and slot reuse safety.
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
   - [`bench/verify/ml/SpecDecodeProofs.lean`](../bench/verify/ml/SpecDecodeProofs.lean) (`46`): Lossless speculative decoding acceptance, rollback, and cursor invariants.
   - [`bench/verify/ml/ServingSafetyProofs.lean`](../bench/verify/ml/ServingSafetyProofs.lean) (`139`): TP4 OpenAI server safety: aged-SRPF and FCFS post-admission starvation bounds with 61-bit wrap freedom, radix KV block conservation with zero-leak drain, LIFO KV-pressure victim preemption leak-freedom/retry-termination/token-conservation proofs, padded `SHM_DMA_AR_ASYNC` bounds and tail isolation, and exact `tp4-ceil-bucket` coverage.
   - [`bench/verify/ml/RecSysProofs.lean`](../bench/verify/ml/RecSysProofs.lean) (`134`): Sections 1-6 covering TBE/Jagged-HSTU CSR offsets and bucket routing, PTX 64-bit overflow and pointer-disjointness guards, 4-GPU AllToAllV partition conservation, two-phase hot-reload FSM with step-by-step multi-worker commit-barrier fencing (including worker exclusion) and retired-victim LRU pool tracking, ideal and parameterized rounded-arithmetic (`O(ulp)` f32 slack) quantization bounds, and Fisher-Yates shuffle plus `floor(N/B)` dropped-tail checkpoint resume conservation.
-- **Grand Total**: **`625` Lean 4 proofs (`0 sorry`)** = **`209` mechanically extracted + `416` hand-modeled**.
+- **Grand Total**: **`625` Lean 4 proofs (zero unproven gaps)** = **`209` mechanically extracted + `416` hand-modeled**.
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
@@ -1911,9 +1911,9 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 - **Multi-Tenant Zero-Copy LoRA Hot-Swapping & Closed-Loop Online RLVR/GRPO**:
   - Single-binary prefill-once + `infer-fork-rollouts!` copy-on-write rollouts, pure `--caps none` deterministic grading, and GRPO with differentiable Schulman `k3` KL against the frozen base policy (`adapter = nil`).
   - Live in-memory `infer-publish-lora!` and OpenAI-compatible SSE serving ([`lib/ml/infer_openai.aln`](../lib/ml/infer_openai.aln), [`examples/ml/serve_llm.aln`](../examples/ml/serve_llm.aln)).
-- **35 Lean 4 `0 sorry` Serving Theorems**:
+- **35 Lean 4 machine-checked Serving Theorems**:
   - [`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln) (18 theorems) and [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln) (17 theorems).
-  - Part of the **600 Lean 4 `0 sorry` theorem** corpus (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
+  - Part of the **600 Lean 4 machine-checked theorem** corpus (`209` extracted across `10` pure modules + `391` hand-modeled in `bench/verify/ml/*.lean`).
 
 ### Measured Inference & RLVR Benchmarks (AMD EPYC Genoa AVX-512F, POSIX SHM SPSC Ring IPC)
 

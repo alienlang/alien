@@ -7,6 +7,11 @@ This page documents Alien's formal verification pipeline and security architectu
 
 > **Related docs:** [README](../README.md) · [Cryptography](CRYPTOGRAPHY.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Internals & Known Issues](internals.md) · [AIR Spec](AIR.md)
 
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-verif-lean-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-verif-lean-light.svg"><img src="assets/bench/lang-verif-lean-light.svg" alt="Lean 4 Proof Effort: Alien vs. C11 Machine Model" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-verif-hazards-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-verif-hazards-light.svg"><img src="assets/bench/lang-verif-hazards-light.svg" alt="Static Verification Hazards Across 7 Languages" width="390"></picture>
+</p>
+
 ## Table of Contents
 
 - [Why Formal Verification (and Why Lean 4)?](#why-formal-verification-and-why-lean-4)
