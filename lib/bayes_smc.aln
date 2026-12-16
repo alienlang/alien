@@ -158,21 +158,20 @@
       (let ((w (weight-m lls i peak delta)))
         (moments-safe lls (fx+ i 1) k peak delta (f64+ s w) (f64+ ss (f64* w w))))))
 
-  ;; Safeguarded Newton-bisection solving ESS(b) = floor over [lo, hi] to 2^-40 accuracy in ~6 evaluations.
-  (def- solve-newton ((diffs &f64-vec) (k i64) (beta f64) (floor f64)
+  ;; Safeguarded Newton-bisection solving ESS(b) = floor over [lo, hi] to relative (1 - beta) * 2^-40 accuracy.
+  (def- solve-newton ((diffs &f64-vec) (k i64) (beta f64) (floor f64) (tol f64)
                       (lo f64) (hi f64) (cur f64) (left i64)) -> f64
-    (if (or (fx<= left 0) (not (f64> (f64- hi lo) 9.094947017729282e-13)) (f64= cur lo) (f64= cur hi))
+    (if (or (fx<= left 0) (not (f64> (f64- hi lo) tol)) (f64= cur lo) (f64= cur hi))
       lo
       (bind ((s1 f64) (s2 f64) (t1 f64) (t2 f64)) (moments-deriv diffs 0 k (f64- cur beta) 0.0 0.0 0.0 0.0)
         (let* ((ok (ge? (f64/ (f64* s1 s1) s2) floor))
                (nlo (if ok cur lo)) (nhi (if ok hi cur)))
-          (if (not (f64> (f64- nhi nlo) 9.094947017729282e-13)) nlo
+          (if (not (f64> (f64- nhi nlo) tol)) nlo
             (let* ((fv (f64- (f64* s1 s1) (f64* floor s2)))
                    (df (f64* 2.0 (f64- (f64* s1 t1) (f64* floor t2))))
                    (step (if (and (fin? df) (f64< df 0.0)) (f64/ fv df) (f64/ 0.0 0.0)))
                    (cand (f64- cur step))
                    (mid (f64* 0.5 (f64+ nlo nhi)))
-                   (tol 9.094947017729282e-13)
                    (nxt (cond
                           ((not (and (fin? cand) (f64> cand nlo) (f64< cand nhi))) mid)
                           ((and ok (f64< (f64- cand nlo) tol))
@@ -180,7 +179,7 @@
                           ((and (not ok) (f64< (f64- nhi cand) tol))
                            (let ((p (f64- nhi tol))) (if (f64> p nlo) p mid)))
                           (t cand))))
-              (solve-newton diffs k beta floor nlo nhi nxt (fx- left 1))))))))
+              (solve-newton diffs k beta floor tol nlo nhi nxt (fx- left 1))))))))
 
   ;; Overflow-safe bisection fallback when extreme finite ll - peak overflowed.
   (def- solve-bisect ((lls &f64-vec) (k i64) (peak f64) (beta f64) (floor f64)
@@ -200,7 +199,8 @@
            (s1 (f64-vec-ref w1 k)) (s2 (f64-vec-ref w1 (fx+ k 1))))
       (if (ge? (f64/ (f64* s1 s1) s2) floor)
         (f64-vec-set w1 (fx+ k 2) 1.0)
-        (let ((b1 (if safe (solve-newton diffs k beta floor beta 1.0 (f64* 0.5 (f64+ beta 1.0)) 40)
+        (let ((b1 (if safe (solve-newton diffs k beta floor (f64* (f64- 1.0 beta) 9.094947017729282e-13)
+                             beta 1.0 (f64* 0.5 (f64+ beta 1.0)) 40)
                     (solve-bisect lls k peak beta floor beta 1.0 40))))
           (if (not (f64> (f64- b1 beta) 0.0))
             (f64-vec-set (f64-vec-set (f64-vec-set w1 k (f64 k)) (fx+ k 1) (f64 k)) (fx+ k 2) beta)
