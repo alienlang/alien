@@ -2906,6 +2906,7 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("a64-scalar-codegen", "", xrtAlnScript(repo, "tests/multi_target/a64_scalar_codegen_test.aln", null), env, wd, 300n),
     xrtCmdJob("ffi-u16-u64-strict-on-error", "", xrtAlnScript(repo, "tests/multi_target/ffi_u16_u64_strict_on_error_test.aln", null), env, wd, 180n),
     xrtCmdJob("c-bytes-view", "", xrtAlnScript(repo, "tests/multi_target/c_bytes_view_test.aln", null), env, wd, 180n),
+    xrtCmdJob("lib-cold-start-rss", "", xrtAlnScript(repo, "tests/multi_target/lib_cold_start_rss_test.aln", null), env, wd, 180n),
     xrtCmdJob("a64-branch-mulovf-pairing", "", xrtAlnScript(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", null), env, wd, 300n),
     xrtCmdJob("a64-wasm32-codegen-opt", "", xrtAlnScript(repo, "tests/multi_target/a64_wasm32_codegen_opt_test.aln", null), env, wd, 300n),
     xrtCmdJob("r1-u8-vec-word-copy-fill", "", xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null), env, wd, 180n),

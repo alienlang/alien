@@ -226,8 +226,10 @@
         (as (load i64 (i64->ptr (+ tc 64)) 0) ae (load i64 (i64->ptr (+ tc 72)) 0))
         (if (and (!= as 0) (u> ae as)) (call-void "rt_pal_munmap_raw" as (- ae as))))
       ($x9
-        (ns (load i64 (i64->ptr (+ tc 16)) 0) ne (load i64 (i64->ptr (+ tc 24)) 0))
-        (if (and (!= ns 0) (u> ne ns)) (call-void "rt_pal_munmap_raw" ns (- ne ns))))
+        (ns (load i64 (i64->ptr (+ tc 16)) 0) ne (load i64 (i64->ptr (+ tc 24)) 0) nsz (load i64 (i64->ptr (+ tc 32)) 0))
+        ($x9 (span (if (u> ne ns) (- ne ns) 0))
+          (if (u> nsz span) (set! span nsz))
+          (if (and (!= ns 0) (> span 0)) (call-void "rt_pal_munmap_raw" ns span))))
       (call-void "rt_pal_munmap_raw" tc 131072))
     (routine "rt_lib_tc_destroy" ((tc i64))
       ->
@@ -241,6 +243,8 @@
             ((cp ptr (i64->ptr (sym-addr "rt_lib_tc_count"))) (c i64 (load i64 cp 0)))
             (if (> c 0) (store i64 cp 0 (- c 1))))
           (call-void "rt_lib_lock_release"))))
+    ;; Allocate a `--lib` thread context with a lazy nursery (0 B nursery mmap until first GC allocation,
+    ;; where `rt_alloc_slow` -> `rt_gc_grow_for` maps an initial 64 KiB nursery on demand).
     (routine "rt_lib_alloc_tc_raw" ((non_main i64))
       ->
       (i64)
@@ -250,22 +254,13 @@
         ($x9
           (tc (call "rt_pal_mmap_anon_raw" 131072))
           (if (or (<= tc 0) (u> tc -4096)) (ret 0))
-          ($x9
-            (nur (call "rt_pal_mmap_anon_raw" 4194304))
-            ($x11 (or (<= nur 0) (u> nur -4096)) (call-void "rt_pal_munmap_raw" tc 131072) (ret 0))
-            ($x45 tc 0 tc)
-            ($x45 (+ tc 16) 0 nur)
-            ($x45 (+ tc 24) 0 (+ nur 4194304))
-            ($x45 (+ tc 32) 0 4194304)
-            ($x45 (+ tc 80) 0 4194304)
-            ($x45 (+ tc 272) 0 non_main)
-            ($x45 (+ tc 320) 0 3)
-            ($x45 (+ tc 504) 0 slim)
-            ($x45 (+ tc 73808) 0 slim)
-            ($x45 (+ tc 70136) 0 1)
-            ($x45 (+ tc 70016) 0 nur)
-            ($x45 (+ tc 70024) 0 (+ nur 4194304))
-            (ret tc)))))
+          ($x45 tc 0 tc)
+          ($x45 (+ tc 272) 0 non_main)
+          ($x45 (+ tc 320) 0 3)
+          ($x45 (+ tc 504) 0 slim)
+          ($x45 (+ tc 73808) 0 slim)
+          ($x45 (+ tc 70136) 0 1)
+          (ret tc))))
     (routine "rt_init_main_tc" (($x7 argc argv nursery_bytes))
       ->
       ()

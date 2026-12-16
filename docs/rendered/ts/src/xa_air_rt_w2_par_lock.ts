@@ -142,45 +142,71 @@ function xaAirRtW2pLockG1(): unknown {
               sym("if"),
               [sym("u>"), [sym("+"), sym("p"), 32768n], sym("pend")],
               [
-                sym("$x9"),
-                [sym("m"), [sym("sys"), sym("mmap"), 0n, 8388608n, 3n, 34n, -1n, 0n]],
-                [
-                  sym("$x11"),
-                  [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]],
-                  [
-                    sym("store"),
-                    sym("i64"),
-                    sym("tlp"),
-                    0n,
-                    [sym("and"), [sym("load"), sym("i64"), sym("tlp"), 0n], -2n]
-                  ],
-                  [sym("store-rel"), sym("i64"), sym("lp"), 0n, 0n],
-                  [sym("ret"), 0n]
-                ],
+                sym("let"),
+                [[sym("slab_sz"), sym("i64"), 8388608n]],
                 [
                   sym("impl"),
-                  [
-                    sym("static"),
-                    [sym("$x10"), sym("p"), sym("m"), sym("pend"), [sym("+"), sym("m"), 8388608n]],
-                    [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
-                  ],
+                  [sym("static"), [sym("progn")]],
                   [
                     sym("portable"),
                     [
-                      sym("let"),
-                      [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                      sym("if"),
                       [
-                        sym("$x3"),
-                        [sym("i64->ptr"), sym("m")],
-                        0n,
-                        [sym("load"), sym("i64"), sym("hp_addr"), 0n],
-                        8n,
-                        8388608n
+                        sym("=="),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]], 0n],
+                        0n
                       ],
-                      [sym("store"), sym("i64"), sym("hp_addr"), 0n, sym("m")]
+                      [sym("set!"), sym("slab_sz"), 65536n]
+                    ]
+                  ]
+                ],
+                [
+                  sym("$x9"),
+                  [sym("m"), [sym("sys"), sym("mmap"), 0n, sym("slab_sz"), 3n, 34n, -1n, 0n]],
+                  [
+                    sym("$x11"),
+                    [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]],
+                    [
+                      sym("store"),
+                      sym("i64"),
+                      sym("tlp"),
+                      0n,
+                      [sym("and"), [sym("load"), sym("i64"), sym("tlp"), 0n], -2n]
                     ],
-                    [sym("$x10"), sym("p"), [sym("+"), sym("m"), 16n], sym("pend"), [sym("+"), sym("m"), 8388608n]],
-                    [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                    [sym("store-rel"), sym("i64"), sym("lp"), 0n, 0n],
+                    [sym("ret"), 0n]
+                  ],
+                  [
+                    sym("impl"),
+                    [
+                      sym("static"),
+                      [sym("$x10"), sym("p"), sym("m"), sym("pend"), [sym("+"), sym("m"), sym("slab_sz")]],
+                      [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                    ],
+                    [
+                      sym("portable"),
+                      [
+                        sym("let"),
+                        [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                        [
+                          sym("$x3"),
+                          [sym("i64->ptr"), sym("m")],
+                          0n,
+                          [sym("load"), sym("i64"), sym("hp_addr"), 0n],
+                          8n,
+                          sym("slab_sz")
+                        ],
+                        [sym("store"), sym("i64"), sym("hp_addr"), 0n, sym("m")]
+                      ],
+                      [
+                        sym("$x10"),
+                        sym("p"),
+                        [sym("+"), sym("m"), 16n],
+                        sym("pend"),
+                        [sym("+"), sym("m"), sym("slab_sz")]
+                      ],
+                      [sym("store"), sym("i64"), sym("pe_addr"), 0n, sym("pend")]
+                    ]
                   ]
                 ]
               ]

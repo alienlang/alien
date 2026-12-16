@@ -1148,8 +1148,11 @@ private func xaAirRtCoreGcPart1() -> Any? {
                 [
                     "$x11",
                     ["not", ["and", ["u>=", "np", "p"], ["u<=", "np", ["hl-get"]]]],
-                    ["call-void", "rt_gc_entry"],
-                    ["$x10", "p", ["hp-get"], "np", ["+", "p", "sz"]],
+                    [
+                        "if",
+                        ["!=", ["tc-load", "nursery-start"], 0],
+                        ["progn", ["call-void", "rt_gc_entry"], ["$x10", "p", ["hp-get"], "np", ["+", "p", "sz"]]]
+                    ],
                     [
                         "$x11",
                         ["not", ["and", ["u>=", "np", "p"], ["u<=", "np", ["hl-get"]]]],
@@ -1659,6 +1662,7 @@ private func xaAirRtCoreGcPart2() -> Any? {
                         ["tc-store", "nursery-start", "m"],
                         ["tc-store", "nursery-end", ["+", "m", "new_sz"]],
                         ["tc-store", "nursery-size", "new_sz"],
+                        ["if", ["==", ["tc-load", "semi-size"], 0], ["tc-store", "semi-size", "new_sz"]],
                         ["hp-set", "m"],
                         ["hl-set", ["+", "m", "new_sz"]]
                     ],
