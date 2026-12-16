@@ -132,15 +132,69 @@
          (match (icp/pcloud-icp-plane p-def q ns (icp/pcloud-identity) 1 0.0 'none 1.0 0.0 l)
            ((r/Ok x) (f64> (at x 2) 5.0e-164)) ((r/Err _) nil)))))
 
+;; Mixed-scale 3x3 symmetric matrices must diagonalize tiny off-diagonal sub-blocks with relative tolerance and safe hypot.
+(def- mixed-sym3? () -> bool
+  (let ((a (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0e-18 1.0e-18 0.0 1.0e-18 1.0e-18)))
+        (b (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0e-200 1.0e-200 0.0 1.0e-200 1.0e-200)))
+        (s2 (f64sqrt 0.5)))
+    (and (match (icp/pcloud-symmetric-3 a)
+           ((r/Err _) nil)
+           ((r/Ok out)
+            (let ((l1 (v out 4)) (l2 (v out 8)) (ey (absf (v out 13))) (ez (absf (v out 16))))
+              (and (f64< (absf (f64- (if (f64> l1 l2) l1 l2) 2.0e-18)) 1.0e-30)
+                   (f64< (absf (if (f64< l1 l2) l1 l2)) 1.0e-30)
+                   (f64< (absf (f64- ey s2)) 1.0e-12)
+                   (f64< (absf (f64- ez s2)) 1.0e-12)))))
+         (match (icp/pcloud-symmetric-3 b)
+           ((r/Err _) nil)
+           ((r/Ok out)
+            (let ((l1 (v out 4)) (l2 (v out 8)) (ey (absf (v out 13))) (ez (absf (v out 16))))
+              (and (kd/pcloud-finite? l1) (kd/pcloud-finite? l2)
+                   (f64< (absf (f64- (if (f64> l1 l2) l1 l2) 2.0e-200)) 1.0e-212)
+                   (f64< (absf (if (f64< l1 l2) l1 l2)) 1.0e-212)
+                   (f64< (absf (f64- ey s2)) 1.0e-12)
+                   (f64< (absf (f64- ez s2)) 1.0e-12))))))))
+
+;; Tiny-scale SOR filtering and nonlinear sphere refitting must remain scale-invariant when squared residuals underflow.
+(def- tiny-sor-sphere? ((l kd/PcloudLimits)) -> bool
+  (let ((cloud (f64-vec-from-list (list 0.0 0.0 0.0 1.0e-170 0.0 0.0 0.0 1.0e-170 0.0 1.0e-170 1.0e-170 0.0
+                                        0.0 0.0 1.0e-170 1.0e-170 0.0 1.0e-170 0.0 1.0e-170 1.0e-170
+                                        1.0e-165 1.0e-165 1.0e-165)))
+        (s0 (f64-vec-from-list (list 1.0 0.0 0.0 -1.0 0.0 0.0 0.0 1.0 0.0 0.0 -1.0 0.0 0.0 0.0 1.0 0.0 0.0 -1.0)))
+        (s1 (f64-vec-from-list (list 1.0 0.0 0.0 -1.0 0.0 0.0 0.0 1.0 0.0 0.0 -1.0 0.0 0.0 0.0 1.0 0.0 0.0 -1.01)))
+        (s2 (f64-vec-from-list (list 1.0e-170 0.0 0.0 -1.0e-170 0.0 0.0 0.0 1.0e-170 0.0 0.0 -1.0e-170 0.0
+                                     0.0 0.0 1.0e-170 0.0 0.0 -1.01e-170))))
+    (and (match (kd/pcloud-sor-filter cloud 3 1.0 l)
+           ((r/Err _) nil)
+           ((r/Ok kept) (fx= (len kept) 21)))
+         (match (kd/pcloud-sor-filter cloud 3 5.0 l)
+           ((r/Err _) nil)
+           ((r/Ok kept) (fx= (len kept) 24)))
+         (match (fit/pcloud-ransac-sphere s0 1.0e-6 30 42 l)
+           ((r/Err _) nil)
+           ((r/Ok f0) (and (fx= (len (at f0 1)) 6)
+                           (close? (at f0 0) (f64-vec-from-list (list 0.0 0.0 0.0 1.0)) 1.0e-14 0 4))))
+         (match (fit/pcloud-ransac-sphere s1 5.0e-2 30 42 l)
+           ((r/Err _) nil)
+           ((r/Ok f1)
+            (match (fit/pcloud-ransac-sphere s2 5.0e-172 30 42 l)
+              ((r/Err _) nil)
+              ((r/Ok f2)
+               (let ((cz1 (v (at f1 0) 2)) (cz2 (v (at f2 0) 2)))
+                 (and (f64< cz1 -4.0e-3)
+                      (f64< (absf (f64- (f64/ cz2 1.0e-170) cz1)) 1.0e-12))))))))))
+
 ;; Public so the same fixtures can report independent failures against the unfixed library.
 (def mask () -> i64
   (let ((l (kd/pcloud-default-limits)))
     (fxxor (fxxor (fxxor (fxxor (if (registration? 1.0 1000.0 l) 1 0) (if (registration? 1.0 1.0e6 l) 2 0))
                     (fxxor (if (and (registration? 1.0e-8 0.0 l) (registration? 1.0e-16 0.0 l)) 4 0) (if (horn? l) 8 0)))
                (fxxor (fxxor (if (pca? l) 16 0) (if (plane? l) 32 0)) (fxxor (if (rhs?) 64 0) (if (sphere? l) 128 0))))
-          (fxxor (fxxor (if (knn? l) 256 0) (if (radius? l) 512 0)) (if (tiny-icp? l) 1024 0)))))
+          (fxxor (fxxor (if (knn? l) 256 0) (if (radius? l) 512 0))
+                 (fxxor (if (tiny-icp? l) 1024 0)
+                        (fxxor (if (mixed-sym3?) 2048 0) (if (tiny-sor-sphere? l) 4096 0)))))))
 
 ;; Pins the complete scale-regression bitmask across compiler and heap modes.
 (def main () -> str
   (let ((x (mask)))
-    (if (fx= x 2047) "PCLOUD_SCALING_OK mask=2047 ALL_TESTS_PASSED" (error (cat "pcloud scaling regression mask=" (str x))))))
+    (if (fx= x 8191) "PCLOUD_SCALING_OK mask=8191 ALL_TESTS_PASSED" (error (cat "pcloud scaling regression mask=" (str x))))))
